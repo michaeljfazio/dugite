@@ -926,47 +926,80 @@ struct ParkedPeer {
 
 /// Accept a connection over a real socket whose peer delivers `tx` to the full pool in `f`.
 async fn peer_with_a_parked_tx(f: &Arc<Fixture>, tx: &[u8]) -> ParkedPeer {
+    parked_peer(f, tx, false).await
+}
+
+/// [`peer_with_a_parked_tx`] over a connection WE opened (`outbound`: the production
+/// `PeerConnection::connect`) or one we accepted (`PeerConnection::accept`). Either way the mux
+/// task, the handshake and the release of the responders when the mux ends are the production
+/// ones; the peer is a mux of its own that handshakes and sends the tx.
+async fn parked_peer(f: &Arc<Fixture>, tx: &[u8], outbound: bool) -> ParkedPeer {
+    use dugite_network::handshake::n2n::N2NVersionData;
+    use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_server};
     use dugite_network::mux::Mux;
-    use dugite_network::protocol::{
-        PROTOCOL_N2N_BLOCKFETCH, PROTOCOL_N2N_CHAINSYNC, PROTOCOL_N2N_KEEPALIVE,
-        PROTOCOL_N2N_PEERSHARING, PROTOCOL_N2N_TXSUBMISSION,
-    };
+    use dugite_network::protocol::{PROTOCOL_HANDSHAKE, PROTOCOL_N2N_TXSUBMISSION};
     use dugite_network::TcpBearer;
 
+    const MAGIC: u64 = 42;
     let id = tx_id(tx);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listen_addr = listener.local_addr().unwrap();
-    let accept = tokio::spawn(async move { listener.accept().await });
-    let client_stream = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
-    let (server_stream, _) = accept.await.unwrap().unwrap();
+    let mut conn;
+    let mut cli_tx;
+    let peer_mux;
+    if outbound {
+        // We dial; the peer is the listener's side of the socket and answers the handshake.
+        let dial = tokio::spawn(super::peer_connection::PeerConnection::connect(
+            listen_addr,
+            MAGIC,
+            false,
+            false,
+            None,
+            None,
+        ));
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut peer = Mux::new(TcpBearer::new(stream).unwrap(), false);
+        let mut hs_ch = peer.subscribe(PROTOCOL_HANDSHAKE, Direction::ResponderDir, 64 * 1024);
+        cli_tx = peer.subscribe(
+            PROTOCOL_N2N_TXSUBMISSION,
+            Direction::InitiatorDir,
+            8 * 1024 * 1024,
+        );
+        peer_mux = tokio::spawn(async move { peer.run().await });
+        run_n2n_handshake_server(&mut hs_ch, &N2NVersionData::new(MAGIC, false, false))
+            .await
+            .expect("the peer's handshake");
+        conn = dial
+            .await
+            .unwrap()
+            .expect("the dialled connection completed its handshake");
+    } else {
+        // The connection is the PRODUCTION one: `PeerConnection::accept` builds the mux,
+        // spawns the task that cancels the responders when the mux ends, and runs the
+        // handshake. Nothing of that wiring is a test copy.
+        let accept = tokio::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            super::peer_connection::PeerConnection::accept(stream, peer, MAGIC, false, false).await
+        });
+        let client_stream = tokio::net::TcpStream::connect(listen_addr).await.unwrap();
 
-    let mut srv_mux = Mux::new(TcpBearer::new(server_stream).unwrap(), false);
-    let cs = srv_mux.subscribe(PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir, 512 * 1024);
-    let bf = srv_mux.subscribe(
-        PROTOCOL_N2N_BLOCKFETCH,
-        Direction::ResponderDir,
-        24 * 1024 * 1024,
-    );
-    let txch = srv_mux.subscribe(
-        PROTOCOL_N2N_TXSUBMISSION,
-        Direction::ResponderDir,
-        8 * 1024 * 1024,
-    );
-    let ka = srv_mux.subscribe(PROTOCOL_N2N_KEEPALIVE, Direction::ResponderDir, 65536);
-    let ps = srv_mux.subscribe(PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir, 65536);
-    let srv_handle = srv_mux.take_handle();
-    let srv_task = tokio::spawn(async move { srv_mux.run().await });
-    let mut conn = super::peer_connection::PeerConnection::fake_with_server_channels(
-        listen_addr,
-        "127.0.0.1:1".parse().unwrap(),
-        cs,
-        bf,
-        txch,
-        ka,
-        ps,
-        srv_task,
-        srv_handle,
-    );
+        // The peer: a mux with the handshake and the TxSubmission2 initiator channels.
+        let mut cli_mux = Mux::new(TcpBearer::new(client_stream).unwrap(), true);
+        let mut hs_ch = cli_mux.subscribe(PROTOCOL_HANDSHAKE, Direction::InitiatorDir, 64 * 1024);
+        cli_tx = cli_mux.subscribe(
+            PROTOCOL_N2N_TXSUBMISSION,
+            Direction::InitiatorDir,
+            8 * 1024 * 1024,
+        );
+        peer_mux = tokio::spawn(async move { cli_mux.run().await });
+        run_n2n_handshake_client(&mut hs_ch, &N2NVersionData::new(MAGIC, false, false))
+            .await
+            .expect("the peer's handshake");
+        conn = accept
+            .await
+            .unwrap()
+            .expect("the accepted connection completed its handshake");
+    }
     let validator: Arc<dyn dugite_network::TxValidator> =
         Arc::new(super::serve::LedgerTxValidator {
             ledger: f.validator.ledger.clone(),
@@ -989,14 +1022,6 @@ async fn peer_with_a_parked_tx(f: &Arc<Fixture>, tx: &[u8]) -> ParkedPeer {
         idle_responder(),
     )
     .expect("start server protocols");
-
-    let mut cli_mux = Mux::new(TcpBearer::new(client_stream).unwrap(), true);
-    let mut cli_tx = cli_mux.subscribe(
-        PROTOCOL_N2N_TXSUBMISSION,
-        Direction::InitiatorDir,
-        8 * 1024 * 1024,
-    );
-    let peer_mux = tokio::spawn(async move { cli_mux.run().await });
 
     cli_tx
         .send(encode_message(&TxSubmissionMessage::MsgInit))
@@ -1106,6 +1131,28 @@ async fn a_peer_socket_closed_while_its_tx_is_parked_frees_both_queues_at_once()
     eprintln!("MEASURED socket close -> both queues free: {took:?}");
     // Only the responders are cancelled. The connection's own token, which the CLIENT tasks
     // hang off, is not: their teardown is what it was before (the dead-connection sweep).
+    assert!(
+        !peer.conn.cancel_token_for_test().is_cancelled(),
+        "a bearer death does not cancel the client tasks' token"
+    );
+    a_new_peer_tx_is_admitted_and_the_old_one_never_was(&f, &peer.id).await;
+    drop(peer.conn);
+}
+
+/// The same, over a connection WE opened (`PeerConnection::connect`): its mux task is
+/// supervised by the same helper, and the release at socket death must hold there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outbound_peer_socket_closed_while_its_tx_is_parked_frees_both_queues_at_once() {
+    let p = params();
+    let f = full_pool();
+    let a = tx_bytes(4, dear(), &p);
+    let peer = parked_peer(&f, &a, true).await;
+    assert_turn_is_held(&f, &peer.id, true).await;
+
+    peer.peer_mux.abort();
+    let _ = peer.peer_mux.await;
+    let took = assert_both_queues_free(&f, Duration::from_secs(1)).await;
+    eprintln!("MEASURED outbound socket close -> both queues free: {took:?}");
     assert!(
         !peer.conn.cancel_token_for_test().is_cancelled(),
         "a bearer death does not cancel the client tasks' token"
@@ -1230,6 +1277,11 @@ mod wake {
                 };
                 dugite_network::AdmissionTurn::holding(self.0.enter_admission_queue(origin).await)
             })
+        }
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(
+                async move { dugite_network::AdmissionState::holding(self.0.lock_state().await) },
+            )
         }
         fn room_version(&self) -> u64 {
             self.0.room_version()
@@ -1376,6 +1428,289 @@ mod wake {
         admitted(&pool, id, parked).await;
     }
 
+    // ---- the sync is one step: a parked submitter judges the pool before it or after it ----
+
+    /// A pooled tx the next block's sweep evicts: its input is not in the ledger. `tag` and
+    /// `n` make the hash and the input distinct.
+    fn h32(tag: u8, n: u16) -> Hash32 {
+        let mut id = [tag; 32];
+        id[..2].copy_from_slice(&n.to_be_bytes());
+        Hash32::from_bytes(id)
+    }
+
+    fn doomed(tag: u8, n: u16, input: TransactionInput) -> Transaction {
+        let mut tx = Transaction::empty_with_hash(h32(tag, n));
+        tx.era = Era::Conway;
+        tx.body.inputs = vec![input];
+        tx
+    }
+
+    #[derive(Debug)]
+    enum Verdict {
+        Admitted,
+        /// Judged and fit, but the insert refused it (a claimed input, a duplicate).
+        NotInserted(String),
+        /// The validator's rejection: what the client is told.
+        Rejected(String),
+    }
+
+    fn park_tx<V: dugite_network::TxValidator>(
+        pool: &Arc<Mempool>,
+        validator: V,
+        tx: Transaction,
+        half: usize,
+    ) -> tokio::task::JoinHandle<Verdict> {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let verdict = dugite_network::admit_when_room(
+                "test",
+                &validator,
+                true,
+                Era::Conway.to_era_index() as u16,
+                b"",
+                |_charge, stamp| {
+                    pool.add_tx_at_generation(tx.hash, tx.clone(), half, stamp.expect("a stamp"))
+                        .map(|_| ())
+                        .map_err(|e| crate::node::serve::admit_error_of(&e))
+                },
+            )
+            .await;
+            match verdict {
+                Ok(Ok(())) => Verdict::Admitted,
+                Ok(Err(e)) => Verdict::NotInserted(e.to_string()),
+                Err(e) => Verdict::Rejected(e.to_string()),
+            }
+        })
+    }
+
+    /// The judgement of a submitted tx of `size` bytes, in Haskell's order (`pureTryAddTx`): the
+    /// capacity first (no room: the submitter waits), then the ledger, where a tx that spends
+    /// an output of a pooled `parent` is valid only while that parent is pooled
+    /// (`BadInputsUTxO` otherwise).
+    struct Judge {
+        pool: Arc<Mempool>,
+        size: usize,
+        parent: Option<Hash32>,
+    }
+
+    impl dugite_network::TxValidator for Judge {
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            Ok(())
+        }
+        fn validate_tx_for_admission(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<dugite_network::MempoolCharge, dugite_network::AdmissionBlock> {
+            if self.pool.room_size().1 as u64 + self.size as u64
+                > self.pool.capacity_measure().bytes
+            {
+                return Err(dugite_network::AdmissionBlock::NoRoom);
+            }
+            if self.parent.is_none_or(|p| self.pool.contains(&p)) {
+                Ok(dugite_network::MempoolCharge::default())
+            } else {
+                Err(dugite_network::AdmissionBlock::Rejected(
+                    dugite_network::TxValidationError::Other(
+                        "BadInputsUTxO: the parent is not in the pool".into(),
+                    ),
+                ))
+            }
+        }
+        fn admission_stamp(&self) -> Option<u64> {
+            PoolOnly(self.pool.clone()).admission_stamp()
+        }
+        fn admission_turn(
+            &self,
+            remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(async move {
+                let origin = if remote {
+                    dugite_mempool::TxOrigin::Remote
+                } else {
+                    dugite_mempool::TxOrigin::Local
+                };
+                dugite_network::AdmissionTurn::holding(
+                    self.pool.enter_admission_queue(origin).await,
+                )
+            })
+        }
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(async move {
+                dugite_network::AdmissionState::holding(self.pool.lock_state().await)
+            })
+        }
+        fn room_version(&self) -> u64 {
+            self.pool.room_version()
+        }
+        fn room_size(&self) -> (usize, usize) {
+            self.pool.room_size()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move { self.pool.room_changed(seen).await })
+        }
+    }
+
+    /// A node at the tip, a full pool and the block that is about to sweep it. The pool is, in
+    /// order: `mined` (which the block includes), `pad` small txs the sweep evicts, and `last`
+    /// (the one a submitter's tx will conflict with or depend on, which the sweep evicts
+    /// LAST). Two `half`-sized txs and the pad fill it, so a third `half`-sized one waits.
+    struct Scene {
+        h: Harness,
+        pool: Arc<Mempool>,
+        half: usize,
+        block: Vec<u8>,
+    }
+
+    async fn scene(pad: u16, last: Transaction) -> Scene {
+        let mut h = Harness::new_with(PV, 40, lsm_storage()).await;
+        let mut tip = h.bootstrap(Era::Conway, PV).await;
+        let mut block_no = 1;
+        for _ in 0..2 {
+            block_no += 1;
+            tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        }
+        let sk = spender();
+        let a = TransactionInput {
+            transaction_id: Hash32::from_bytes([0x51; 32]),
+            index: 0,
+        };
+        {
+            let mut ls = h.node.ledger_state.write().await;
+            ls.utxo
+                .utxo_set
+                .insert(a.clone(), output_to(&sk, 10_000_000));
+        }
+        let mined = signed_spend(&sk, a, 10_000_000);
+        let pool = h.node.mempool.clone();
+        let half = half(&pool);
+        pool.add_tx(mined.hash, mined.clone(), half)
+            .expect("pooled");
+        for n in 0..pad {
+            let input = TransactionInput {
+                transaction_id: h32(0x91, n),
+                index: 0,
+            };
+            let tx = doomed(0x90, n, input);
+            pool.add_tx(tx.hash, tx, 5).expect("pooled");
+        }
+        pool.add_tx(last.hash, last, half).expect("pooled");
+        block_no += 1;
+        let (_, block) = block_on(&mut h, tip.0 + 1, block_no, tip.1, vec![mined]).await;
+        Scene {
+            h,
+            pool,
+            half,
+            block,
+        }
+    }
+
+    async fn settle(handle: tokio::task::JoinHandle<Verdict>) -> Verdict {
+        tokio::time::timeout(Duration::from_secs(30), handle)
+            .await
+            .expect("the sync's end woke the parked submitter")
+            .unwrap()
+    }
+
+    /// A parked submitter spends an input that a pooled tx claims, and the block that frees its
+    /// room also invalidates that tx. Haskell commits the whole sync at once: both txs leave in
+    /// one step, the adder wakes to a pool without the claim, and is admitted. Waking it at the
+    /// first removal (the mined tx) judged it against the half-cleaned pool, where the doomed
+    /// tx still claimed the input: a refusal (`InputConflict`) that the sync undid a moment
+    /// later. Through the node's real block-apply path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_parked_tx_is_not_refused_for_a_conflict_with_a_tx_the_same_sweep_evicts() {
+        let claimed = TransactionInput {
+            transaction_id: h32(0xC1, 0),
+            index: 0,
+        };
+        let doomed_claimer = doomed(0xC0, 0, claimed.clone());
+        let mut s = scene(90, doomed_claimer.clone()).await;
+        let submitter = doomed(0xF0, 0, claimed);
+        let judge = Judge {
+            pool: s.pool.clone(),
+            size: s.half,
+            parent: None,
+        };
+        let parked = park_tx(&s.pool, judge, submitter.clone(), s.half);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !parked.is_finished(),
+            "the pool is full: the submitter waits"
+        );
+
+        s.h.deliver(&s.block).await;
+        assert!(
+            !s.pool.contains(&doomed_claimer.hash),
+            "the sweep evicted the tx the submitter conflicts with"
+        );
+        let verdict = settle(parked).await;
+        if let Verdict::NotInserted(why) | Verdict::Rejected(why) = &verdict {
+            panic!("judged against the pool after the sweep it is admitted, not refused: {why}");
+        }
+        assert!(matches!(verdict, Verdict::Admitted));
+        assert!(s.pool.contains(&submitter.hash));
+    }
+
+    /// A parked submitter spends an output of a pooled tx, and the block that frees its room
+    /// also invalidates that parent. After the sweep the parent is gone and the ledger refuses
+    /// the tx (`BadInputsUTxO`). Judged at the first removal, while the parent was still pooled,
+    /// it was told it was accepted, and relayed, with a parent that was about to leave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_parked_tx_is_not_accepted_on_a_parent_the_same_sweep_evicts() {
+        let sk = spender();
+        let input = TransactionInput {
+            transaction_id: h32(0xB1, 0),
+            index: 0,
+        };
+        let mut parent = doomed(0xB0, 0, input);
+        parent.body.outputs = vec![output_to(&sk, 1_000_000)];
+        let mut s = scene(90, parent.clone()).await;
+        let submitter = doomed(
+            0xF0,
+            0,
+            TransactionInput {
+                transaction_id: parent.hash,
+                index: 0,
+            },
+        );
+        let parked = park_tx(
+            &s.pool,
+            Judge {
+                pool: s.pool.clone(),
+                size: s.half,
+                parent: Some(parent.hash),
+            },
+            submitter.clone(),
+            s.half,
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !parked.is_finished(),
+            "the pool is full: the submitter waits"
+        );
+
+        s.h.deliver(&s.block).await;
+        assert!(
+            !s.pool.contains(&parent.hash),
+            "the sweep evicted the parent"
+        );
+        let verdict = settle(parked).await;
+        match &verdict {
+            Verdict::Rejected(why) => assert!(why.contains("BadInputsUTxO"), "{why}"),
+            Verdict::Admitted => panic!(
+                "judged against the pool after the sweep, its parent is gone and it is refused, \
+                 not admitted"
+            ),
+            Verdict::NotInserted(why) => panic!("not inserted: {why}"),
+        }
+        assert!(!s.pool.contains(&submitter.hash));
+    }
+
     /// A larger capacity from the new parameters is NOT a wake: Haskell's parked adder
     /// re-checks only when the pool's (count, bytes) changes (`Update.hs` L202-205), and the sync
     /// that recomputes `isCapacity` removes nothing. The submitter stays parked, with the pool
@@ -1454,5 +1789,185 @@ mod wake {
             "the revalidation pass evicted both"
         );
         admitted(&pool, id, parked).await;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// The sync window and the submitters never deadlock, whatever order they meet in
+// -----------------------------------------------------------------------------
+//
+// Lock order, everywhere (the proof the `state` field of `Mempool` states):
+//
+//   turns (a submitter's place)  ->  state (a submitter judging, a sync running)
+//     ->  ledger / era-history / basis locks  ->  `remote_fifo`, `all_fifo` (the insert)
+//
+// * A submitter takes its turns first, then the state for ONE judgement-and-insert (the ledger
+//   read of its judgement and the insert inside), and gives the state up BEFORE it waits for
+//   room. It never waits for room holding the state, so a sync that needs the room freed
+//   never waits for a submitter that waits for it.
+// * A sync takes the state first, then the ledger / era-history locks it reads (the same order
+//   as the submitter's judgement), then the insert locks inside the mempool's own operations. It
+//   takes no turn: a parked submitter holds the turns, and a sync that took them would wait for
+//   the room it is about to free.
+// * Nothing that holds the ledger lock (the writer of a block) waits for the state or a turn,
+//   and the era-history writers take the ledger first (`sync.rs`'s "ledger -> era_history"),
+//   as the submitter's judgement and the sync do.
+//
+// So every wait is for a lock later in the order than every lock its waiter holds. The test
+// runs the real pieces (real turns, real state, the node's validator over a real ledger, the real
+// revalidation pass, a writer that takes the ledger and era-history locks as a block apply
+// does) through many syncs of both shapes, with submitters that arrive and park throughout, and
+// fails on a deadlock.
+
+mod sync_stress {
+    use super::*;
+    use dugite_mempool::MempoolRemoveReason;
+    use std::sync::atomic::Ordering::SeqCst;
+
+    const SYNCS: usize = 1200;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_thousand_syncs_run_with_parked_and_arriving_submitters_and_nothing_deadlocks() {
+        let p = params();
+        let f = full_pool();
+        let txs: Arc<Vec<Vec<u8>>> = Arc::new((0..8).map(|i| tx_bytes(i, cheap(), &p)).collect());
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let refused = Arc::new(AtomicUsize::new(0));
+
+        // Peers' submitters (both turns) and local clients' (the global turn), looping over the
+        // funded txs: with four in the pool the next one waits for a sync to free room.
+        let mut submitters = Vec::new();
+        for k in 0..6usize {
+            let (f, txs, stop, admitted, refused) = (
+                f.clone(),
+                txs.clone(),
+                stop.clone(),
+                admitted.clone(),
+                refused.clone(),
+            );
+            submitters.push(tokio::spawn(async move {
+                let mut n = k;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let bytes = &txs[n % txs.len()];
+                    n += 1;
+                    let verdict = if k % 3 == 0 {
+                        let tx = dugite_serialization::decode_transaction(CONWAY, bytes).unwrap();
+                        let size = bytes.len();
+                        match crate::node::serve::validate_then_admit(
+                            &f.validator,
+                            &f.mempool,
+                            CONWAY,
+                            bytes,
+                            tx,
+                            size,
+                            dugite_mempool::TxOrigin::Local,
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => TxAdmission::Accepted,
+                            _ => TxAdmission::Rejected,
+                        }
+                    } else {
+                        f.submit_n2n(bytes).await
+                    };
+                    match verdict {
+                        TxAdmission::Accepted => admitted.fetch_add(1, SeqCst),
+                        _ => refused.fetch_add(1, SeqCst),
+                    };
+                }
+            }));
+        }
+
+        let syncer = {
+            let f = f.clone();
+            tokio::spawn(async move {
+                for i in 0..SYNCS {
+                    if i % 2 == 0 {
+                        // The post-block shape: the window, the mined tx's removal, the ledger
+                        // and era-history reads with awaits between, the revalidation.
+                        let window = f.mempool.begin_sync().await;
+                        if let Some(first) = f.mempool.tx_hashes_ordered().first().copied() {
+                            f.mempool
+                                .remove_txs_with_reason(&[first], MempoolRemoveReason::Mined);
+                        }
+                        {
+                            let _ledger = f.validator.ledger.read().await;
+                            tokio::task::yield_now().await;
+                            let _era = f.validator.era_history.read().await;
+                            tokio::task::yield_now().await;
+                            f.mempool.revalidate_all(|_| true);
+                        }
+                        drop(window);
+                    } else {
+                        // The rollback shape: the window, then the owned ledger read, the pass
+                        // on the blocking pool with the window moved into it.
+                        let window = f.mempool.begin_sync().await;
+                        let ledger = f.validator.ledger.clone().read_owned().await;
+                        let era = f.validator.era_history.read().await.current_era();
+                        let pool = f.mempool.clone();
+                        let slot_config = f.validator.slot_config;
+                        tokio::task::spawn_blocking(move || {
+                            crate::node::forge_snapshot::revalidate_pool_after_rollback(
+                                &pool,
+                                &window,
+                                &ledger,
+                                era,
+                                1_000,
+                                &slot_config,
+                                false,
+                            );
+                            drop(window);
+                        })
+                        .await
+                        .unwrap();
+                    }
+                    if i % 5 == 0 {
+                        // A block's apply: the ledger write, the era-history write under it.
+                        let _ledger = f.validator.ledger.write().await;
+                        tokio::task::yield_now().await;
+                        let _era = f.validator.era_history.write().await;
+                    }
+                    if i % 3 == 0 {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            })
+        };
+
+        tokio::time::timeout(Duration::from_secs(240), syncer)
+            .await
+            .expect("DEADLOCK: the syncs did not finish")
+            .unwrap();
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Syncs that empty the pool keep going until every submitter has seen `stop`: each is
+        // woken by one, finishes its last submission and exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while !submitters.iter().all(|s| s.is_finished()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "DEADLOCK: a submitter never finished"
+            );
+            let window = f.mempool.begin_sync().await;
+            f.mempool.drain_all();
+            drop(window);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        for s in submitters {
+            s.await.unwrap();
+        }
+        assert!(
+            admitted.load(SeqCst) > 0,
+            "submitters were admitted throughout"
+        );
+        assert_eq!(
+            refused.load(SeqCst),
+            0,
+            "every tx is valid: a refusal here is a defect of the wait or the sync"
+        );
+        eprintln!(
+            "STRESS: {SYNCS} syncs, {} admissions, 0 refusals, no deadlock",
+            admitted.load(SeqCst)
+        );
     }
 }

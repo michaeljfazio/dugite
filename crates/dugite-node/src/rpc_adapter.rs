@@ -984,6 +984,9 @@ mod admission_stamp_tests {
     }
     impl TxValidator for AdvancesWhileValidating {
         // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
         fn admission_turn(
             &self,
             _remote: bool,

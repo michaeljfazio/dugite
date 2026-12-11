@@ -835,6 +835,9 @@ impl dugite_network::TxValidator for CountingValidator {
     ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
         self.inner.admission_turn(remote)
     }
+    fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+        self.inner.admission_state()
+    }
     fn room_version(&self) -> u64 {
         self.inner.room_version()
     }

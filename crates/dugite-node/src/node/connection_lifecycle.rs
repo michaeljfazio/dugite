@@ -343,18 +343,35 @@ pub(crate) async fn admit_n2n_tx(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return TxAdmission::ConvictUndecodable;
     }
-    // `dispatchDecoder`, then `matchTx` (see [`super::serve::match_tx`]). A tx its tagged era's
-    // decoder refuses, or tagged for no era, is a codec failure: the TxSubmission2 codec fails
-    // and the connection to the peer ends, so the peer is convicted.
-    let matched = match validator.ledger_era_id() {
-        Some(ledger_era) => super::serve::match_tx(era_id, ledger_era, tx_bytes),
+    // `dispatchDecoder`: the tx is read by the era its envelope names. A tx that decoder
+    // refuses, or tagged for no era, is a codec failure: the TxSubmission2 codec fails and the
+    // connection to the peer ends, so the peer is convicted.
+    //
+    // `matchTx` (the ledger's era, [`super::serve::match_tx`]) is NOT run here: Haskell applies
+    // it when the tx is judged, at its turn (`HardFork/Combinator/Mempool.hs` `applyHelper`,
+    // called from `doAddTx`), against the ledger as it is then. The validator runs it on every
+    // attempt, under the turn, so a tx that waits for its turn or for room while a hard fork
+    // lands is judged against the era it is judged in, and `HardForkApplyTxErrWrongEra` is its
+    // verdict.
+    // The era the first attempt is applied in is the ledger's as it stands now when the bytes
+    // read there (`matchTx`), else the tagged era's; a wrong-era verdict is not given here.
+    let decoded = match validator.ledger_era_id() {
+        Some(ledger_era) => match super::serve::match_tx(era_id, ledger_era, tx_bytes) {
+            Err(super::serve::MatchTxError::WrongEra) => {
+                dugite_serialization::decode_transaction(era_id, tx_bytes)
+                    .map(|tx| (era_id, tx))
+                    .map_err(|e| e.to_string())
+            }
+            Ok(m) => Ok(m),
+            Err(super::serve::MatchTxError::Codec(reason)) => Err(reason),
+        },
         None => dugite_serialization::decode_transaction(era_id, tx_bytes)
             .map(|tx| (era_id, tx))
-            .map_err(|e| super::serve::MatchTxError::Codec(e.to_string())),
+            .map_err(|e| e.to_string()),
     };
-    let (tagged_era, tx) = match matched {
+    let (tagged_era, tx) = match decoded {
         Ok(m) => m,
-        Err(super::serve::MatchTxError::Codec(reason)) => {
+        Err(reason) => {
             debug!(
                 %addr,
                 tagged_era = era_id,
@@ -365,17 +382,6 @@ pub(crate) async fn admit_n2n_tx(
                 .transactions_rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return TxAdmission::ConvictUndecodable;
-        }
-        Err(super::serve::MatchTxError::WrongEra) => {
-            debug!(
-                %addr,
-                tagged_era = era_id,
-                "N2N tx rejected: wrong era (HardForkApplyTxErrWrongEra)"
-            );
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Rejected;
         }
     };
     {
@@ -4851,6 +4857,9 @@ struct NoOpTxValidator;
 #[cfg(test)]
 impl TxValidator for NoOpTxValidator {
     // No mempool, so no queue of submitters: an explicit empty turn.
+    fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+        Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+    }
     fn admission_turn(
         &self,
         _remote: bool,
@@ -9252,6 +9261,9 @@ mod blockfetch_leftover_tests {
     struct AcceptAll;
     impl TxValidator for AcceptAll {
         // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
         fn admission_turn(
             &self,
             _remote: bool,
@@ -9345,6 +9357,9 @@ mod blockfetch_leftover_tests {
     struct RecordEra(std::sync::Mutex<Vec<u16>>, Option<u16>);
     impl TxValidator for RecordEra {
         // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
         fn admission_turn(
             &self,
             _remote: bool,
@@ -9369,8 +9384,18 @@ mod blockfetch_leftover_tests {
         fn validate_tx(
             &self,
             era_id: u16,
-            _tx_bytes: &[u8],
+            tx_bytes: &[u8],
         ) -> Result<(), dugite_network::TxValidationError> {
+            // As the node's validator does under the turn: `matchTx` against the ledger era
+            // as it is when the tx is judged, `HardForkApplyTxErrWrongEra` when it cannot read it.
+            if let Some(ledger_era) = self.1 {
+                if matches!(
+                    crate::node::serve::match_tx(era_id, ledger_era, tx_bytes),
+                    Err(crate::node::serve::MatchTxError::WrongEra)
+                ) {
+                    return Err(dugite_network::TxValidationError::Other("wrong era".into()));
+                }
+            }
             self.0.lock().unwrap().push(era_id);
             Ok(())
         }
@@ -9420,6 +9445,9 @@ mod blockfetch_leftover_tests {
     }
     impl TxValidator for AdvancesWhileValidating {
         // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
         fn admission_turn(
             &self,
             _remote: bool,

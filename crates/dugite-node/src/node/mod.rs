@@ -10420,6 +10420,22 @@ impl Node {
         // 2. Mempool sweep.  Remove confirmed txs first, then run the
         //    input-conflict / TTL revalidation just like apply_fetched_block
         //    used to do inline.
+        //
+        // ONE sync, as Haskell's `implSyncWithLedger` commits it in one step under the state
+        // lock (ouroboros-consensus 5.4.0.1 `Mempool/Update.hs` L651-683): the removal of what
+        // the block included, the Phase-2 basis, the re-decode after a hard fork and the
+        // revalidation of the rest. The window keeps every submitter out of it, so none judges
+        // a tx against a pool the sweep has half cleaned (a false `InputConflict` against a tx
+        // the sweep evicts a moment later, a pooled parent the sweep is about to evict), and
+        // sends the room signal once, at the end, so a parked submitter is woken for the pool
+        // as the sweep leaves it.
+        //
+        // Lock order: the window (the mempool's state) BEFORE the ledger, era-history and
+        // basis locks taken below, the order a submitter takes them in (state, then the
+        // ledger read of its judgement). The window does not wait for a parked submitter (it
+        // gave the state up to wait), only for one that is judging, and that one needs no
+        // lock this task holds: the block's ledger write was released before this runs.
+        let sync = self.mempool.begin_sync().await;
         let confirmed: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
         if !confirmed.is_empty() {
             self.mempool
@@ -10551,6 +10567,8 @@ impl Node {
             });
             drop(ls); // Release before update_query_state re-acquires.
         }
+        // The sweep is done: submitters judge the pool as it now is, and the parked ones wake.
+        drop(sync);
         self.metrics.set_mempool_count(self.mempool.len() as u64);
         self.metrics.mempool_bytes.store(
             self.mempool.total_bytes() as u64,

@@ -540,20 +540,7 @@ impl PeerConnection {
         let server_cancel = cancel.child_token();
         let mux_addr_for_log = addr;
         let mux_cancel = server_cancel.clone();
-        let mux_handle = tokio::spawn(async move {
-            let result = mux.run().await;
-            match &result {
-                Ok(()) => debug!(%mux_addr_for_log, "mux exited cleanly"),
-                Err(e) => warn!(%mux_addr_for_log, error = %e, "mux exited with error"),
-            }
-            // The bearer is gone: stop the responder tasks now (Haskell's mux job pool
-            // cancels the mini-protocol threads when the mux ends), so one parked in a
-            // handler does not hold its admission turns until the periodic dead-connection
-            // sweep. The error was reported above; the client tasks are not cancelled here
-            // and are torn down by the sweep, as before.
-            mux_cancel.cancel();
-            result
-        });
+        let mux_handle = supervise_mux(mux_addr_for_log, mux.run(), mux_cancel);
 
         // Abort the mux task (and so close the socket) if the handshake below
         // fails — see `MuxAbortGuard` (#924).
@@ -718,20 +705,7 @@ impl PeerConnection {
         let server_cancel = cancel.child_token();
         let mux_addr_for_log = addr;
         let mux_cancel = server_cancel.clone();
-        let mux_handle = tokio::spawn(async move {
-            let result = mux.run().await;
-            match &result {
-                Ok(()) => debug!(%mux_addr_for_log, "mux exited cleanly"),
-                Err(e) => warn!(%mux_addr_for_log, error = %e, "mux exited with error"),
-            }
-            // The bearer is gone: stop the responder tasks now (Haskell's mux job pool
-            // cancels the mini-protocol threads when the mux ends), so one parked in a
-            // handler does not hold its admission turns until the periodic dead-connection
-            // sweep. The error was reported above; the client tasks are not cancelled here
-            // and are torn down by the sweep, as before.
-            mux_cancel.cancel();
-            result
-        });
+        let mux_handle = supervise_mux(mux_addr_for_log, mux.run(), mux_cancel);
 
         // Abort the mux task (and so close the socket) on any early return
         // below — see `MuxAbortGuard` (#924). This is the inbound path, so a
@@ -1556,18 +1530,20 @@ impl PeerConnection {
         let cancel = tokio_util::sync::CancellationToken::new();
         let server_cancel = cancel.child_token();
         let mux_cancel = server_cancel.clone();
-        let mux_task = tokio::spawn(async move {
-            struct AbortOnDrop(JoinHandle<Result<(), MuxError>>);
-            impl Drop for AbortOnDrop {
-                fn drop(&mut self) {
-                    self.0.abort();
+        let mux_task = supervise_mux(
+            addr,
+            async move {
+                struct AbortOnDrop(JoinHandle<Result<(), MuxError>>);
+                impl Drop for AbortOnDrop {
+                    fn drop(&mut self) {
+                        self.0.abort();
+                    }
                 }
-            }
-            let mut inner = AbortOnDrop(mux_task);
-            let result = (&mut inner.0).await;
-            mux_cancel.cancel();
-            result.unwrap_or(Ok(()))
-        });
+                let mut inner = AbortOnDrop(mux_task);
+                (&mut inner.0).await.unwrap_or(Ok(()))
+            },
+            mux_cancel,
+        );
         Self {
             addr,
             local_addr,
@@ -1690,6 +1666,36 @@ impl PeerConnection {
             server_tasks: Vec::new(),
         }
     }
+}
+
+/// Spawn the task that runs a connection's mux, for the outbound and the inbound path alike,
+/// and the one place the end of the mux is turned into the end of the connection's responders.
+///
+/// When the mux ends (the bearer is gone, or it failed: the failure is logged) the responder
+/// tasks are cancelled at once, as Haskell's mux job pool cancels the mini-protocol threads when
+/// the mux ends. A responder parked in a handler (a tx waiting for mempool room) holds the
+/// submitters' admission turns, and so would block every other submitter until the periodic
+/// dead-connection sweep. The client tasks are not cancelled here: they do not see the bearer
+/// close, and their teardown is the sweep's, as before.
+///
+/// `mux_cancel` is the token the responder tasks are children of (`server_cancel`).
+fn supervise_mux<F>(
+    addr: SocketAddr,
+    mux_run: F,
+    mux_cancel: CancellationToken,
+) -> JoinHandle<Result<(), MuxError>>
+where
+    F: Future<Output = Result<(), MuxError>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let result = mux_run.await;
+        match &result {
+            Ok(()) => debug!(%addr, "mux exited cleanly"),
+            Err(e) => warn!(%addr, error = %e, "mux exited with error"),
+        }
+        mux_cancel.cancel();
+        result
+    })
 }
 
 #[cfg(test)]

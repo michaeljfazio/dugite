@@ -260,6 +260,9 @@ mod tests {
     struct AcceptAllValidator;
     impl TxValidator for AcceptAllValidator {
         // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> crate::BoxFuture<'_, crate::AdmissionState> {
+            Box::pin(std::future::ready(crate::AdmissionState::default()))
+        }
         fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
             Box::pin(std::future::ready(crate::AdmissionTurn::default()))
         }
@@ -282,6 +285,9 @@ mod tests {
     struct RejectAllValidator;
     impl TxValidator for RejectAllValidator {
         // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> crate::BoxFuture<'_, crate::AdmissionState> {
+            Box::pin(std::future::ready(crate::AdmissionState::default()))
+        }
         fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
             Box::pin(std::future::ready(crate::AdmissionTurn::default()))
         }
@@ -438,6 +444,9 @@ mod tests {
         struct FeeTooSmallValidator;
         impl TxValidator for FeeTooSmallValidator {
             // No mempool, so no queue of submitters: an explicit empty turn.
+            fn admission_state(&self) -> crate::BoxFuture<'_, crate::AdmissionState> {
+                Box::pin(std::future::ready(crate::AdmissionState::default()))
+            }
             fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
                 Box::pin(std::future::ready(crate::AdmissionTurn::default()))
             }
@@ -574,6 +583,9 @@ mod tests {
     }
     impl TxValidator for AdvancingValidator {
         // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> crate::BoxFuture<'_, crate::AdmissionState> {
+            Box::pin(std::future::ready(crate::AdmissionState::default()))
+        }
         fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
             Box::pin(std::future::ready(crate::AdmissionTurn::default()))
         }
@@ -711,6 +723,9 @@ mod tests {
         struct Undecodable;
         impl TxValidator for Undecodable {
             // No mempool, so no queue of submitters: an explicit empty turn.
+            fn admission_state(&self) -> crate::BoxFuture<'_, crate::AdmissionState> {
+                Box::pin(std::future::ready(crate::AdmissionState::default()))
+            }
             fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
                 Box::pin(std::future::ready(crate::AdmissionTurn::default()))
             }

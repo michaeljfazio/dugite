@@ -477,8 +477,13 @@ impl Node {
         //    the borrow checker excludes it while this `&self` rollback runs. (The ledger
         //    lock does NOT give this: the rollback drops it several times.)
         //  * a NESTED rollback through the gap-bridge (`reject_stored*` ->
-        //    `rollback_ledger_logged`) is the one other advancer; it advances at most once,
-        //    after its own ledger move.
+        //    `rollback_ledger_logged`) is the one other advancer, and it advances at most once.
+        //    It cannot add to the outer rollback's own advance: the outer reaches the bridge
+        //    only from the "target ahead of the ledger" branch of `handle_rollback_inner`, which
+        //    RETURNS the bridge's result before the revalidation pass (step 3) that advances.
+        //    So an outer that nests has run no pass, and the pair of them advance once. (The
+        //    sync window of step 3 is opened after that branch too, so the nested rollback's
+        //    window is not taken under the outer's: a window is not re-entrant.)
         //  * the submit paths only read the generation.
         // A future `&self` apply path would break this invariant in release builds, where the
         // `debug_assert!` below is compiled out.
@@ -1541,8 +1546,19 @@ impl Node {
         // it empty and open to submissions in between; those filled it to capacity and the
         // re-add, which keeps every valid tx whatever the capacity, then took it past it, again
         // on every slow-path rollback.
+        //
+        // The pass is one sync window (`Mempool::begin_sync`), opened BEFORE the ledger read it
+        // judges against: no submitter judges against the pool, or inserts into it, while the
+        // pass prunes it, and the parked ones are woken once, when it ends. The window is not
+        // opened for the rollback as a whole (this function can be re-entered for a nested
+        // rollback, and a window is not re-entrant): only here, where nothing below re-enters.
+        // Lock order: the window, then the ledger read.
+        let window = self.mempool.begin_sync().await;
         let pending_count = self.mempool.len();
+        // An empty pool needs no pass: its window closes here.
+        let window = (pending_count > 0).then_some(window);
         if pending_count > 0 {
+            let window = window.expect("opened for a non-empty pool");
             // Owned, so the pass can run on the blocking pool.
             let ledger = self.ledger_state.clone().read_owned().await;
             let ledger_era = self.era_history.read().await.current_era();
@@ -1585,14 +1601,18 @@ impl Node {
             // on the blocking pool, so the admission locks it holds never occupy a runtime
             // worker.
             let pass = tokio::task::spawn_blocking(move || {
-                super::forge_snapshot::revalidate_pool_after_rollback(
+                let removed = super::forge_snapshot::revalidate_pool_after_rollback(
                     &pool,
+                    &window,
                     &ledger,
                     ledger_era,
                     current_slot,
                     &slot_config,
                     rerun_phase2,
-                )
+                );
+                // The pass is over: submitters judge the pool it left, and the parked ones wake.
+                drop(window);
+                removed
             });
             match pass.await {
                 Ok(_) => {

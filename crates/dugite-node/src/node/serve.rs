@@ -849,6 +849,8 @@ pub(crate) async fn validate_then_admit(
     origin: dugite_mempool::TxOrigin,
 ) -> Result<Result<dugite_mempool::MempoolAddResult, dugite_network::AdmitError>, TxValidationError>
 {
+    // The caller's decode, in the era the tx is tagged for: used by the first attempt when the
+    // ledger's era is that one still, otherwise the bytes are matched again.
     let mut first = Some(tx);
     dugite_network::admit_when_room(
         "n2n",
@@ -857,19 +859,17 @@ pub(crate) async fn validate_then_admit(
         era_id,
         tx_bytes,
         |charge, stamp| {
+            let ledger_era = validator.ledger_era_id().unwrap_or(era_id);
             let tx = match first.take() {
-                Some(tx) => tx,
-                None => {
-                    let ledger_era = validator.ledger_era_id().unwrap_or(era_id);
-                    match match_tx(era_id, ledger_era, tx_bytes) {
-                        Ok((_, tx)) => tx,
-                        Err(e) => {
-                            return Err(dugite_network::AdmitError::Other(Box::new(
-                                TxValidationError::Other(format!("{e:?}")),
-                            )))
-                        }
+                Some(tx) if ledger_era == era_id => tx,
+                _ => match match_tx(era_id, ledger_era, tx_bytes) {
+                    Ok((_, tx)) => tx,
+                    Err(e) => {
+                        return Err(dugite_network::AdmitError::Other(Box::new(
+                            TxValidationError::Other(format!("{e:?}")),
+                        )))
                     }
-                }
+                },
             };
             admit_validated(mempool, tx.hash, tx, size_bytes, charge, origin, stamp)
                 .map_err(|e| admit_error_of(&e))
@@ -961,6 +961,17 @@ impl TxValidator for LedgerTxValidator {
                     )
                 }
                 None => dugite_network::AdmissionTurn::default(),
+            }
+        })
+    }
+
+    fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+        Box::pin(async move {
+            match self.mempool.as_ref() {
+                Some(mempool) => {
+                    dugite_network::AdmissionState::holding(mempool.lock_state().await)
+                }
+                None => dugite_network::AdmissionState::default(),
             }
         })
     }
@@ -3333,6 +3344,11 @@ mod n2c_admission_stamp_tests {
                 dugite_network::AdmissionTurn::holding(
                     self.mempool.enter_admission_queue(origin).await,
                 )
+            })
+        }
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(async move {
+                dugite_network::AdmissionState::holding(self.mempool.lock_state().await)
             })
         }
         fn room_version(&self) -> u64 {

@@ -5,7 +5,7 @@ use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionO
 use dugite_primitives::value::Lovelace;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, trace, warn};
@@ -231,8 +231,62 @@ struct MempoolEntry {
 /// for as long as this lives.
 #[must_use = "the place in the queue is given up when this drops"]
 pub struct AdmissionTurn {
-    _remote: Option<tokio::sync::OwnedMutexGuard<()>>,
+    // Struct fields drop in declaration order: the global turn is released first, then the
+    // remote one, as Haskell's nested `withMVar`s release (`Mempool/Update.hs` L98-110, the
+    // inner `AllFifo` before the outer `RemoteFifo`).
     _all: tokio::sync::OwnedMutexGuard<()>,
+    _remote: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// The exclusion between an admission and a ledger sync: Haskell's mempool state (the
+/// `TMVar` of `Impl/Common.hs`, `withTMVar`'d by `doAddTx` at `Update.hs` L207 and L431 and by
+/// `implSyncWithLedger` at L651-683). See [`Mempool::lock_state`] and [`Mempool::begin_sync`].
+#[must_use = "the exclusion is given up when this drops"]
+pub struct StateGuard {
+    _state: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// A ledger sync in progress on the pool: the removal of what a block included, the revalidation
+/// of the rest, the rollback's revalidation. Haskell's `implSyncWithLedger` commits all of it in
+/// one step under the state lock (`Update.hs` L651-683), so no submitter ever judges a tx
+/// against the pool half-way through it, and no parked adder is woken before the commit.
+/// While this lives
+///
+/// * no admission holds [`StateGuard`], nor can take it, so a submitter's judgement (its
+///   snapshot of the ledger and of the pool) and its insert are wholly before the sync or
+///   wholly after it;
+/// * the room signal is held back, and sent once, when this drops, if the pool's (count,
+///   bytes) is not what it was when the sync began.
+#[must_use = "the sync ends, and the waiters are woken, when this drops"]
+pub struct SyncWindow {
+    mempool: Arc<Mempool>,
+    began_with: (usize, usize),
+    began_at: std::time::Instant,
+    _state: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for SyncWindow {
+    fn drop(&mut self) {
+        // The flag goes first and the pair is read after it: a removal that saw the flag set
+        // changed the pair before this read; one that saw it clear signals for itself.
+        self.mempool.sync_open.store(false, Ordering::SeqCst);
+        let held = self.began_at.elapsed();
+        if held > std::time::Duration::from_secs(1) {
+            info!(
+                held_ms = held.as_millis() as u64,
+                "Mempool: a ledger sync held the pool; submissions waited for it"
+            );
+        } else {
+            debug!(
+                held_ms = held.as_millis() as u64,
+                "Mempool: ledger sync finished"
+            );
+        }
+        if self.mempool.room_size() != self.began_with {
+            self.mempool.signal_room();
+        }
+        // `_state` drops after this body: the woken submitters find the exclusion free.
+    }
 }
 
 /// What one removal gives back to the pool's accounts.
@@ -347,6 +401,22 @@ pub struct Mempool {
     /// L101, L106); a local client takes this one only, so it is served before the remote
     /// submitters queued on `remote_turn`.
     all_turn: Arc<tokio::sync::Mutex<()>>,
+    /// The pool's STATE exclusion (Haskell's mempool state `TMVar`, `Impl/Common.hs`): held by a
+    /// submitter from the moment it reads the ledger and the pool to judge a tx until the tx is
+    /// inserted or found not to fit, and RELEASED while it waits for room, and held by a
+    /// ledger sync (the post-block sweep, the rollback's revalidation) for the whole of it.
+    /// Haskell's `retry` in `implAddTx` gives up the state lock while the adder waits, which is
+    /// what lets the sync that frees the room run.
+    ///
+    /// It is NOT one of the turns: a submitter holds those WHILE it waits, so a sync that took
+    /// them would wait for the very room it is about to free.
+    ///
+    /// Lock order, everywhere: turns, then this, then the ledger / era-history / basis locks,
+    /// then `remote_fifo`, `all_fifo`. A sync takes this before the ledger lock it reads, and
+    /// nothing that holds the ledger lock (the writer of a block) takes this, so no cycle.
+    state: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a [`SyncWindow`] is open: the room signal is held back until it closes.
+    sync_open: AtomicBool,
     /// Advanced whenever the pool's (tx count, total bytes) can have changed by a removal: a tx
     /// leaves it (a block, an expiry, a revalidation, a rollback drain). A submitter waiting
     /// for room parks until it moves (Haskell's `check $ isMempoolSize is /= prevSize`,
@@ -471,6 +541,8 @@ impl Mempool {
             all_fifo: Mutex::new(()),
             remote_turn: Arc::new(tokio::sync::Mutex::new(())),
             all_turn: Arc::new(tokio::sync::Mutex::new(())),
+            state: Arc::new(tokio::sync::Mutex::new(())),
+            sync_open: AtomicBool::new(false),
             room: tokio::sync::watch::channel(0).0,
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
@@ -525,8 +597,37 @@ impl Mempool {
         };
         let all = self.all_turn.clone().lock_owned().await;
         AdmissionTurn {
-            _remote: remote,
             _all: all,
+            _remote: remote,
+        }
+    }
+
+    /// Take the pool's state exclusion for one judgement-and-insert of a submitter (the caller
+    /// holds its [`AdmissionTurn`]). Hold it from before the ledger and the pool are read for
+    /// the judgement until the tx is inserted or does not fit, and drop it BEFORE waiting for
+    /// room: Haskell holds the state across `doAddTx` and gives it up in `retry`
+    /// (`Update.hs` L207, L431; L202-205). While it is held no ledger sync runs.
+    pub async fn lock_state(&self) -> StateGuard {
+        StateGuard {
+            _state: self.state.clone().lock_owned().await,
+        }
+    }
+
+    /// Open a ledger sync on the pool: wait for the submitter that is judging or inserting, and
+    /// keep every other out until the returned [`SyncWindow`] drops. Take it BEFORE the first
+    /// removal of the sync and before the ledger lock the sync reads, and keep it to the last
+    /// (see the lock order on the `state` field); Haskell's `implSyncWithLedger` is the same one
+    /// step (`Mempool/Update.hs` L651-683).
+    ///
+    /// Not re-entrant: a sync that opens another deadlocks.
+    pub async fn begin_sync(self: &Arc<Self>) -> SyncWindow {
+        let state = self.state.clone().lock_owned().await;
+        self.sync_open.store(true, Ordering::SeqCst);
+        SyncWindow {
+            mempool: self.clone(),
+            began_with: self.room_size(),
+            began_at: std::time::Instant::now(),
+            _state: state,
         }
     }
 
@@ -564,6 +665,10 @@ impl Mempool {
     }
 
     fn signal_room(&self) {
+        // Inside a ledger sync the waiters are woken once, at its end ([`SyncWindow`]).
+        if self.sync_open.load(Ordering::SeqCst) {
+            return;
+        }
         self.room.send_modify(|version| *version += 1);
     }
 
@@ -1041,6 +1146,11 @@ impl Mempool {
     /// waits through `block_in_place` (see `lock_admission`), so the runtime keeps serving its
     /// other tasks for the whole pass.
     ///
+    /// Run it inside a [`SyncWindow`] ([`Mempool::begin_sync`]): the window keeps the submitters
+    /// out of the whole pass (a judgement is of the pool before it or after it) and holds the
+    /// waiters' wake to its end. The insert locks are still taken here, so a caller without a
+    /// window is excluded from the inserts only.
+    ///
     /// The check must be cheap per tx, as the ledger's reapply is: cardano-ledger rev
     /// 95b369053f `reapplyValidatedTx` (`Shelley/API/Mempool.hs` L420-439) reapplies with
     /// `ValidateSuchThat (notElem lblStatic)` (L313-318) and falls back to `ValidateAll` only
@@ -1142,7 +1252,7 @@ impl Mempool {
                 ex_mem = ex_units_mem,
                 ex_steps = ex_units_steps,
                 ref_scripts = ref_scripts_bytes,
-                "Mempool: full, refusing tx"
+                "Mempool: no room for the tx now (the submitter waits for room)"
             );
             return Err(MempoolError::Full { dimension, max });
         }
@@ -1160,7 +1270,10 @@ impl Mempool {
         let count = self.tx_count.fetch_add(1, Ordering::Relaxed);
         if count >= cfg_max_txs {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
-            warn!(max = cfg_max_txs, "Mempool: full, rejecting tx");
+            debug!(
+                max = cfg_max_txs,
+                "Mempool: no room for the tx now (the submitter waits for room)"
+            );
             return Err(MempoolError::Full {
                 dimension: CapacityDimension::Transactions,
                 max: cfg_max_txs as u64,
@@ -1172,11 +1285,11 @@ impl Mempool {
         let total = self.total_measure_bytes.load(Ordering::Relaxed);
         if total.saturating_add(measure_bytes) > cfg_max_bytes {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
-            warn!(
+            debug!(
                 measure_bytes,
                 total,
                 max = cfg_max_bytes,
-                "Mempool: full (bytes), rejecting tx"
+                "Mempool: no room for the tx now, by bytes (the submitter waits for room)"
             );
             return Err(MempoolError::Full {
                 dimension: CapacityDimension::Bytes,
@@ -6636,8 +6749,104 @@ mod tests {
 
     // ─── Submitters' queue and the room signal ───────────────────────────────
 
+    fn pooled(mempool: &Mempool, n: usize) -> Vec<TransactionHash> {
+        (0..n)
+            .map(|_| {
+                let tx = make_dummy_tx();
+                let hash = tx.hash;
+                mempool.add_tx(hash, tx, 200).expect("admit");
+                hash
+            })
+            .collect()
+    }
+
+    /// A ledger sync wakes the parked submitters ONCE, when it ends, however many txs it
+    /// removed: Haskell commits the whole sync at once (`Update.hs` L651-683), so a parked adder
+    /// can see the pool before or after it, never the middle.
+    #[tokio::test]
+    async fn a_sync_window_wakes_the_waiters_once_at_its_end() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let hashes = pooled(&mempool, 3);
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        let window = mempool.begin_sync().await;
+        for hash in &hashes {
+            mempool.remove_tx(hash);
+        }
+        assert_eq!(mempool.room_size(), (0, 0), "the sync emptied the pool");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "no wake while the sync runs");
+        assert_eq!(
+            mempool.room_version(),
+            seen,
+            "no signal while the sync runs"
+        );
+        drop(window);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("woken when the sync ends")
+            .unwrap();
+        assert_eq!(mempool.room_version(), seen + 1, "exactly one signal");
+    }
+
+    /// A sync that leaves the pool's (count, bytes) as it found it sends nothing.
+    #[tokio::test]
+    async fn a_sync_window_that_changes_nothing_sends_no_signal() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        pooled(&mempool, 2);
+        let seen = mempool.room_version();
+        let window = mempool.begin_sync().await;
+        drop(window);
+        assert_eq!(mempool.room_version(), seen);
+        let window = mempool.begin_sync().await;
+        mempool.signal_room_for_test();
+        drop(window);
+        assert_eq!(
+            mempool.room_version(),
+            seen,
+            "a stray signal inside the window is held back too"
+        );
+    }
+
+    /// The window and a judging submitter exclude one another, and neither is held by a
+    /// submitter that waits (it gives the state up), so the sync that frees the room runs.
+    #[tokio::test]
+    async fn the_sync_window_and_a_judging_submitter_exclude_one_another() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let judging = mempool.lock_state().await;
+        let began = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.begin_sync().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !began.is_finished(),
+            "a sync waits for the submitter judging"
+        );
+        drop(judging);
+        let window = tokio::time::timeout(std::time::Duration::from_secs(5), began)
+            .await
+            .expect("the sync starts once the submitter is done")
+            .unwrap();
+        let arriving = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.lock_state().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!arriving.is_finished(), "a submitter waits for the sync");
+        drop(window);
+        let _judging = tokio::time::timeout(std::time::Duration::from_secs(5), arriving)
+            .await
+            .expect("the submitter judges once the sync is done")
+            .unwrap();
+    }
+
     /// `room_changed(seen)` resolves at once when the room has already changed since `seen`,
-    /// and parks until a tx leaves the pool (or the capacity changes) when it has not.
+    /// and parks until a tx leaves the pool when it has not (a capacity change alone does not
+    /// wake it).
     #[tokio::test]
     async fn room_changed_parks_until_a_tx_leaves() {
         let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
