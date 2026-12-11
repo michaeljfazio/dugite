@@ -319,9 +319,9 @@ impl Capture {
 /// Tests that hit the clock's rewind warning (captured or not) run one at a time:
 /// a callsite first reached on a thread with no subscriber caches "never", and a
 /// parallel test's captured subscriber would then miss the line.
-fn one_log_test_at_a_time() -> std::sync::MutexGuard<'static, ()> {
-    static LOG_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOG_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+async fn one_log_test_at_a_time() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOG_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOG_TESTS.lock().await
 }
 
 fn capture_logs() -> (Capture, tracing::subscriber::DefaultGuard) {
@@ -355,7 +355,7 @@ fn steppable_forge_clock(origin: DateTime<Utc>) -> (ForgeClock, StepClock) {
 /// (`TraceSystemClockMovedBack`).
 #[tokio::test(start_paused = true)]
 async fn a_small_rewind_holds_the_slot_and_checks_none_twice() {
-    let _serial = one_log_test_at_a_time();
+    let _serial = one_log_test_at_a_time().await;
     let (logs, _guard) = capture_logs();
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
@@ -408,7 +408,7 @@ async fn the_tolerance_is_twenty_seconds() {
 /// 20.000 s (held: `<=`), and one millisecond more makes it 20.001 s (fatal).
 #[tokio::test(start_paused = true)]
 async fn a_rewind_of_exactly_the_tolerance_is_held_and_a_millisecond_more_is_fatal() {
-    let _serial = one_log_test_at_a_time();
+    let _serial = one_log_test_at_a_time().await;
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
     step.fetch_add(-20_500, std::sync::atomic::Ordering::SeqCst);
@@ -429,7 +429,7 @@ async fn a_rewind_of_exactly_the_tolerance_is_held_and_a_millisecond_more_is_fat
 /// loop cancels and restarts the wait; the trace must not repeat.
 #[tokio::test(start_paused = true)]
 async fn the_wait_for_the_system_start_is_traced_once_across_cancellations() {
-    let _serial = one_log_test_at_a_time();
+    let _serial = one_log_test_at_a_time().await;
     let (logs, _guard) = capture_logs();
     let (mut sc, _step) = steppable_forge_clock(at(&system_start(), -5.0));
     for _ in 0..3 {
@@ -445,7 +445,7 @@ async fn the_wait_for_the_system_start_is_traced_once_across_cancellations() {
 /// the tolerance, fatal beyond it.
 #[tokio::test(start_paused = true)]
 async fn a_forward_excursion_jumps_and_its_correction_is_a_rewind() {
-    let _serial = one_log_test_at_a_time();
+    let _serial = one_log_test_at_a_time().await;
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
     step_clock(&step, 10);
