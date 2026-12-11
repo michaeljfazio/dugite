@@ -592,8 +592,11 @@ impl Mempool {
     /// measure: a valid tx resolves the same reference inputs to the same outputs.
     ///
     /// `capacity_from` recomputes the capacity from these parameters inside the same critical
-    /// section. `make_check` builds the per-tx check once the locks are held, so it can read
-    /// the pool as it stands (its virtual UTxO). Returns the hashes the check rejected.
+    /// section. `is_valid` is called once per pooled tx, in FIFO order, with the locks held;
+    /// it may read the pool as it stands ([`Mempool::lookup_virtual_utxo`]), which already
+    /// lacks the outputs of every tx removed earlier in the pass. Returns every hash that left
+    /// the pool in the pass: the txs `is_valid` rejected AND the in-pool descendants removed
+    /// with them, so its length is the pass's eviction count.
     ///
     /// This blocks for the whole pass, so async code must run it off the runtime's workers
     /// (`tokio::task::spawn_blocking`). A submitter that meets the held locks on a worker
@@ -605,16 +608,15 @@ impl Mempool {
     /// `ValidateSuchThat (notElem lblStatic)` (L313-318) and falls back to `ValidateAll` only
     /// when the protocol version's MAJOR changed; Plutus evaluation is `lblStatic`
     /// (`when2Phase`, `Alonzo/Rules/Utxos.hs` L180-182, L418), so it is not re-run.
-    pub fn revalidate_atomically<G, F>(
+    pub fn revalidate_atomically<F>(
         &self,
         capacity_from: Option<(
             &dugite_primitives::protocol_params::ProtocolParameters,
             dugite_primitives::era::Era,
         )>,
-        make_check: G,
+        mut is_valid: F,
     ) -> Vec<TransactionHash>
     where
-        G: FnOnce(&Self) -> F,
         F: FnMut(&Transaction) -> bool,
     {
         // The order every remote admission takes them in (`add_tx_admit`), so no deadlock.
@@ -623,19 +625,23 @@ impl Mempool {
         if let Some((pp, era)) = capacity_from {
             self.update_capacity_from_params(pp, era);
         }
-        let mut is_valid = make_check(self);
-        let mut removed = Vec::new();
-        for hash in self.tx_hashes_ordered() {
+        let before = self.tx_hashes_ordered();
+        for hash in &before {
             // Cloned so no map shard stays locked while the check runs.
-            let Some(tx) = self.txs.get(&hash).map(|entry| entry.tx.clone()) else {
+            let Some(tx) = self.txs.get(hash).map(|entry| entry.tx.clone()) else {
                 continue; // removed already, as the descendant of an invalid tx
             };
             if !is_valid(&tx) {
-                self.remove_tx_with_reason(&hash, MempoolRemoveReason::Evicted);
-                removed.push(hash);
+                self.remove_tx_with_reason(hash, MempoolRemoveReason::Evicted);
             }
         }
-        removed
+        // Everything that left: the rejected txs and the descendants removed with them. (Block
+        // application, the only other remover, runs on the same task as a rollback and never
+        // during a pass.)
+        before
+            .into_iter()
+            .filter(|hash| !self.txs.contains_key(hash))
+            .collect()
     }
 
     /// Inner admission logic (called under fairness locks)
@@ -1782,10 +1788,13 @@ impl Mempool {
     /// Return a snapshot of the current virtual UTxO entries.
     ///
     /// The snapshot is taken under a brief per-shard lock (DashMap semantics)
-    /// and therefore represents a consistent-at-collection-time view.  Callers
-    /// that need a stable, immutable view for the duration of a validation pass
-    /// should use this snapshot (a `HashMap`) rather than `lookup_virtual_utxo`
-    /// to avoid seeing partial updates from concurrent admissions.
+    /// and therefore represents a consistent-at-collection-time view.  It is
+    /// the right view for a read that must not change under it (a forge selection
+    /// that does not modify the pool).  It is the WRONG view for a pass that removes
+    /// txs as it goes (the rollback pass, the post-block sweep): a removed tx's
+    /// outputs would stay visible, so a later tx that reads them as a reference input
+    /// or collateral would be kept.  Those passes read `lookup_virtual_utxo`, which
+    /// reflects every removal made so far.
     pub fn virtual_utxo_snapshot(&self) -> HashMap<TransactionInput, TransactionOutput> {
         self.virtual_utxo
             .iter()
@@ -3340,7 +3349,7 @@ mod tests {
                 .expect("fits");
         }
         mempool.config.write().max_bytes = 210;
-        let removed = mempool.revalidate_atomically(None, |_| |_: &Transaction| true);
+        let removed = mempool.revalidate_atomically(None, |_: &Transaction| true);
         assert!(removed.is_empty());
         assert_eq!(mempool.len(), 3);
         assert_eq!(mempool.measured_bytes(), 3 * 104);
@@ -3349,6 +3358,28 @@ mod tests {
             matches!(result, Err(MempoolError::Full { .. })),
             "{result:?}"
         );
+    }
+
+    /// The pass reports every hash that left the pool, cascaded descendants included, so its
+    /// length is the eviction count: [A rejected, B spends A, C spends B, D unrelated and valid]
+    /// reports A, B and C and keeps D.
+    #[test]
+    fn a_revalidation_reports_the_cascaded_descendants_it_removed() {
+        let mempool = Mempool::new(default_config());
+        let (a, a_h) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(a_h, a, 100).unwrap();
+        let b = make_tx_spending_virtual(a_h, 0);
+        let b_h = b.hash;
+        mempool.add_tx(b_h, b, 100).unwrap();
+        let c = make_tx_spending_virtual(b_h, 0);
+        let c_h = c.hash;
+        mempool.add_tx(c_h, c, 100).unwrap();
+        let (d, d_h) = make_tx_with_outputs(&[1_000_000]);
+        mempool.add_tx(d_h, d, 100).unwrap();
+
+        let removed = mempool.revalidate_atomically(None, |tx: &Transaction| tx.hash != a_h);
+        assert_eq!(removed, vec![a_h, b_h, c_h]);
+        assert_eq!(mempool.tx_hashes_ordered(), vec![d_h]);
     }
 
     /// Admission is excluded while a revalidation pass runs, and the outcome depends on it.
@@ -3410,8 +3441,8 @@ mod tests {
 
         let mut judged = 0;
         let mut finished_during_revalidation = Vec::new();
-        let removed = mempool.revalidate_atomically(None, |_| {
-            |_tx: &Transaction| {
+        let removed = mempool.revalidate_atomically(None, |_tx: &Transaction| {
+            {
                 judged += 1;
                 if judged == 1 {
                     return false; // the first tx is invalid: a slot is free from here on
@@ -3497,12 +3528,10 @@ mod tests {
                 let in_pass = in_pass.clone();
                 let mempool = mempool.clone();
                 tokio::task::spawn_blocking(move || {
-                    mempool.revalidate_atomically(None, move |_| {
-                        move |_tx: &Transaction| {
-                            in_pass.store(true, Ordering::SeqCst);
-                            std::thread::sleep(Duration::from_millis(10));
-                            true
-                        }
+                    mempool.revalidate_atomically(None, move |_tx: &Transaction| {
+                        in_pass.store(true, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(10));
+                        true
                     })
                 })
             };

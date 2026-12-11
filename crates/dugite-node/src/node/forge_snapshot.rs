@@ -54,12 +54,14 @@ pub(crate) fn pooled_tx_verdict(
 /// The ledger's UTxO plus the pool's LIVE virtual UTxO, read at the moment of each lookup.
 ///
 /// A revalidation pass removes a tx and its outputs leave the virtual UTxO with it, so the txs
-/// judged after it no longer see them. That is what `reapplyTxs` does by threading the ledger
-/// state through the pool in order (`Mempool/Impl/Common.hs` L493-495): once A fails, a later
-/// tx that SPENDS, READS (reference input) or posts as COLLATERAL one of A's outputs fails too.
-/// A snapshot taken before the pass would still list A's outputs, and the spending edge alone
-/// (what the pool's removal cascades along) misses the other two. FIFO order puts a parent
-/// before its children, so a parent's verdict is always in before they are judged.
+/// judged after it no longer see them: once A is removed, a later tx that SPENDS, READS
+/// (reference input) or posts as COLLATERAL one of A's outputs fails too. This reproduces only
+/// that REMOVAL direction of `reapplyTxs`' state threading (`Mempool/Impl/Common.hs`
+/// L493-495); it does not thread the rest of the ledger state (a kept tx's balance changes,
+/// deposits, reward accounts) from tx to tx. A snapshot taken before the pass would still
+/// list A's outputs, and the spending edge alone (what the pool's removal cascades along)
+/// misses the other two. FIFO order puts a parent before its children, so a parent's verdict
+/// is always in before they are judged.
 struct LivePoolView<'a> {
     on_chain: &'a dugite_ledger::utxo::UtxoSet,
     pool: &'a dugite_mempool::Mempool,
@@ -79,14 +81,15 @@ impl UtxoLookup for LivePoolView<'_> {
 /// gives the exact scope: a submission validated before the pass is inserted after it
 /// unjudged, and the LedgerSeq fast-path rollback does not call this at all): the capacity is
 /// recomputed from `ledger` in the same critical section, every tx [`pooled_tx_verdict`] refuses leaves
-/// (with its in-pool descendants), and every other tx stays, whatever the capacity. Returns the
-/// hashes refused.
+/// (with its in-pool descendants), and every other tx stays, whatever the capacity. Returns
+/// every hash that left the pool, cascaded descendants included (its length is the eviction
+/// count).
 ///
 /// Each tx is judged against the ledger's UTxO plus the outputs of the txs still pooled when
-/// its turn comes ([`LivePoolView`]), as `reapplyTxs` threads the state through the pool: a tx
-/// chained on an earlier pooled tx stays, and one that spends, reads or posts as collateral an
-/// output of a tx the pass removed goes too. It blocks for the whole pass: call it off the
-/// runtime's workers.
+/// its turn comes ([`LivePoolView`], which reproduces the removal direction of `reapplyTxs`'
+/// state threading only): a tx chained on an earlier pooled tx stays, and one that spends,
+/// reads or posts as collateral an output of a tx the pass removed goes too. It blocks for
+/// the whole pass: call it off the runtime's workers.
 pub(crate) fn revalidate_pool_after_rollback(
     pool: &dugite_mempool::Mempool,
     ledger: &LedgerState,
@@ -99,19 +102,19 @@ pub(crate) fn revalidate_pool_after_rollback(
         on_chain: &ledger.utxo.utxo_set,
         pool,
     };
-    pool.revalidate_atomically(Some((&ledger.epochs.protocol_params, ledger_era)), |_| {
-        // #996: the ONE shared ledger-derived context, identical to the one N2C admission
-        // and post-block revalidation use. Roots come from the ROLLED-BACK ledger, so a
-        // proposal whose parent was undone is re-rejected rather than silently re-admitted;
-        // likewise a shrunken reward-account map re-evicts a now-oversized withdrawal.
-        // GOVERNANCE INVARIANT: the context carries the live proposals, so a vote whose
-        // `GovActionId` was rolled back is evicted (cardano-node rejects it with
-        // `GovActionsDoNotExist`).
-        let mut ctx = ledger.mempool_validation_context();
-        if let Some(net) = ledger.node_network {
-            ctx = ctx.with_network(net);
-        }
-        move |tx| match pooled_tx_verdict(
+    // The ONE shared ledger-derived context, identical to the one N2C admission and post-block
+    // revalidation use. Roots come from the ROLLED-BACK ledger, so a proposal whose parent was
+    // undone is re-rejected rather than silently re-admitted; likewise a shrunken
+    // reward-account map re-evicts a now-oversized withdrawal. The context carries the live
+    // proposals, so a vote whose `GovActionId` was rolled back is evicted (cardano-node
+    // rejects it with `GovActionsDoNotExist`).
+    let mut ctx = ledger.mempool_validation_context();
+    if let Some(net) = ledger.node_network {
+        ctx = ctx.with_network(net);
+    }
+    pool.revalidate_atomically(
+        Some((&ledger.epochs.protocol_params, ledger_era)),
+        move |tx: &Transaction| match pooled_tx_verdict(
             tx,
             &utxo_view,
             &ledger.epochs.protocol_params,
@@ -129,8 +132,8 @@ pub(crate) fn revalidate_pool_after_rollback(
                 );
                 false
             }
-        }
-    })
+        },
+    )
 }
 
 /// The per-block sweep (`post_block_apply_updates`): after a block is applied, every pooled tx
@@ -651,8 +654,8 @@ mod tests {
         t
     }
 
-    /// Haskell threads the ledger state through `reapplyTxs` (`Mempool/Impl/Common.hs`
-    /// L493-495): once A fails, its outputs are not in the state C is reapplied to, so a C that
+    /// `reapplyTxs` (`Mempool/Impl/Common.hs` L493-495) reapplies each tx to the state the
+    /// earlier ones left: once A fails, its outputs are not in the state C is reapplied to, so a C that
     /// READS A's output (reference input, or collateral) is removed too, though it does not
     /// spend it. The rollback pass must remove exactly that set.
     fn rollback_removes_a_reader_of_a_dropped_tx(as_collateral: bool) {
@@ -667,6 +670,19 @@ mod tests {
             revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false);
         assert_eq!(removed, vec![a_h, c_h], "C read an output of the dropped A");
         assert!(pool.is_empty());
+
+        // Control: the same reader is kept when its parent stays (A's input is on chain).
+        let a = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
+        let (a_h, c_h) = (a.hash, c.hash);
+        let kept = self::pool(vec![a, c]);
+        let removed =
+            revalidate_pool_after_rollback(&kept, &ls, Era::Conway, slot, &slot_config(), false);
+        assert!(
+            removed.is_empty(),
+            "a reader of a kept parent stays: {removed:?}"
+        );
+        assert_eq!(kept.tx_hashes_ordered(), vec![a_h, c_h]);
     }
 
     #[test]
@@ -694,6 +710,20 @@ mod tests {
             sweep_pool_after_block(&pool, &ls, slot, &consumed, &slot_config(), &ctx, false);
         assert_eq!(removed, vec![a_h, c_h], "C read an output of the dropped A");
         assert!(pool.is_empty());
+
+        // Control: the same reader is kept when its parent stays (the block consumed nothing
+        // of A's).
+        let a = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
+        let (a_h, c_h) = (a.hash, c.hash);
+        let kept = self::pool(vec![a, c]);
+        let none = std::collections::HashSet::new();
+        let removed = sweep_pool_after_block(&kept, &ls, slot, &none, &slot_config(), &ctx, false);
+        assert!(
+            removed.is_empty(),
+            "a reader of a kept parent stays: {removed:?}"
+        );
+        assert_eq!(kept.tx_hashes_ordered(), vec![a_h, c_h]);
     }
 
     #[test]
@@ -706,6 +736,23 @@ mod tests {
         sweep_removes_a_reader_of_a_dropped_tx(true);
     }
 
+    /// A chain [A rejected, B spends A, C spends B] reports all three removed, so the rollback's
+    /// log says evicted = 3 and revalidated = 0 (the node logs the length of this list).
+    #[test]
+    fn the_rollback_pass_reports_the_cascaded_descendants_of_a_dropped_tx() {
+        let ls = ledger();
+        let a = tx(0x01, outpoint(0xA9, 0), 10_000_000, 400_000);
+        let b = tx(0x02, outpoint(0x01, 0), 9_600_000, 400_000);
+        let c = tx(0x03, outpoint(0x02, 0), 9_200_000, 400_000);
+        let all = vec![a.hash, b.hash, c.hash];
+        let pool = pool(vec![a, b, c]);
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let removed =
+            revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false);
+        assert_eq!(removed, all);
+        assert!(pool.is_empty());
+    }
+
     /// A ledger at PV 10 whose committee has one authorised hot key; `elected` makes its cold key
     /// an enacted member (not expired), otherwise it is unelected.
     fn ledger_with_committee_hot_key(elected: bool) -> LedgerState {
@@ -713,24 +760,54 @@ mod tests {
         use dugite_primitives::hash::Hash28;
         let mut ls = ledger();
         let cold = Credential::VerificationKey(Hash28::from_bytes([0x66; 28])).to_typed_hash32();
-        let hot = Credential::VerificationKey(Hash28::from_bytes([0x77; 28])).to_typed_hash32();
+        let hot = Credential::VerificationKey(Hash28::from_bytes(byron_fixture::root()))
+            .to_typed_hash32();
         let gov = std::sync::Arc::make_mut(&mut ls.gov.governance);
         gov.committee_hot_keys.insert(cold, hot);
         if elected {
             gov.committee_expiration
                 .insert(cold, dugite_primitives::time::EpochNo(100));
         }
+        // The proposal the vote targets is LIVE, so the plain reapply has nothing to refuse
+        // the vote for: only the MEMPOOL rule's refusal can remove an unelected voter.
+        gov.proposals.insert(
+            GovActionId {
+                transaction_id: Hash32::from_bytes([0x99; 32]),
+                action_index: 0,
+            },
+            dugite_ledger::state::ProposalState {
+                procedure: ProposalProcedure {
+                    deposit: Lovelace(0),
+                    return_addr: vec![],
+                    gov_action: GovAction::ParameterChange {
+                        prev_action_id: None,
+                        protocol_param_update: Box::default(),
+                        policy_hash: None,
+                    },
+                    anchor: Anchor {
+                        url: String::new(),
+                        data_hash: Hash32::ZERO,
+                    },
+                },
+                proposed_epoch: dugite_primitives::time::EpochNo(3),
+                expires_epoch: dugite_primitives::time::EpochNo(100),
+                yes_votes: 0,
+                no_votes: 0,
+                abstain_votes: 0,
+                submission_index: 0,
+            },
+        );
         ls
     }
 
-    /// A tx on an on-chain input that votes as the committee member whose hot key is `0x77`.
+    /// A tx on an on-chain input that votes as the committee member whose hot key is the fixture key (so its own witness covers the vote).
     fn committee_vote_tx(tag: u8, input: TransactionInput) -> Transaction {
         use dugite_primitives::credentials::Credential;
         use dugite_primitives::hash::Hash28;
         let mut t = tx(tag, input, 10_000_000, 400_000);
         t.body.voting_procedures.insert(
             Voter::ConstitutionalCommittee(Credential::VerificationKey(Hash28::from_bytes(
-                [0x77; 28],
+                byron_fixture::root(),
             ))),
             BTreeMap::from([(
                 GovActionId {
@@ -748,14 +825,12 @@ mod tests {
 
     /// The shared verdict raises the MEMPOOL rule's own refusal (`Conway/Rules/Mempool.hs`
     /// L122-134: below PV 11, a vote by a committee member with an authorised hot key who is not
-    /// in the enacted committee) as `UnelectedCommitteeVoter`, not as a reapply failure; the same
-    /// vote by an ELECTED member does not raise it. Both revalidation passes then remove the
-    /// unelected voter and keep a tx that does not vote.
-    ///
-    /// (The vote names a governance action the ledger does not hold, so the reapply refuses it
-    /// too: the VARIANT of the verdict is what separates the MEMPOOL refusal from that.)
+    /// in the enacted committee) as `UnelectedCommitteeVoter`. The vote targets a LIVE proposal,
+    /// so the plain reapply accepts it (an ELECTED member's vote is `Ok`) and only the MEMPOOL
+    /// refusal can remove the unelected voter. The rollback pass, the block sweep and the forge
+    /// snapshot all leave it out and keep a tx that does not vote.
     #[test]
-    fn the_verdict_refuses_a_vote_by_an_unelected_committee_member_and_both_passes_apply_it() {
+    fn the_verdict_refuses_a_vote_by_an_unelected_committee_member_and_all_three_paths_apply_it() {
         let slot = ledger().first_slot_of_epoch(4) + 10;
         let consumed = std::collections::HashSet::new();
 
@@ -763,6 +838,9 @@ mod tests {
             let ls = ledger_with_committee_hot_key(elected);
             let ctx = ls.mempool_validation_context();
             let voter = committee_vote_tx(0x05, outpoint(0xA1, 0));
+            let plain = tx(0x06, outpoint(0xA2, 0), 10_000_000, 400_000);
+            let (voter_h, plain_h) = (voter.hash, plain.hash);
+
             let verdict = pooled_tx_verdict(
                 &voter,
                 &ls.utxo.utxo_set,
@@ -772,40 +850,210 @@ mod tests {
                 &ctx,
                 false,
             );
-            assert_eq!(
-                matches!(verdict, Err(PooledTxRefusal::UnelectedCommitteeVoter)),
-                !elected,
-                "elected={elected}: {verdict:?}"
-            );
-        }
+            if elected {
+                assert!(
+                    verdict.is_ok(),
+                    "an elected member's vote applies: {verdict:?}"
+                );
+            } else {
+                assert!(
+                    matches!(verdict, Err(PooledTxRefusal::UnelectedCommitteeVoter)),
+                    "{verdict:?}"
+                );
+            }
 
-        let ls = ledger_with_committee_hot_key(false);
-        let voter = committee_vote_tx(0x05, outpoint(0xA1, 0));
-        let plain = tx(0x06, outpoint(0xA2, 0), 10_000_000, 400_000);
-        let (voter_h, plain_h) = (voter.hash, plain.hash);
-        let after_rollback = pool(vec![voter.clone(), plain.clone()]);
-        let removed = revalidate_pool_after_rollback(
-            &after_rollback,
+            let expected_removed = if elected { vec![] } else { vec![voter_h] };
+            let expected_pool = if elected {
+                vec![voter_h, plain_h]
+            } else {
+                vec![plain_h]
+            };
+
+            let after_rollback = pool(vec![voter.clone(), plain.clone()]);
+            let removed = revalidate_pool_after_rollback(
+                &after_rollback,
+                &ls,
+                Era::Conway,
+                slot,
+                &slot_config(),
+                false,
+            );
+            assert_eq!(
+                removed, expected_removed,
+                "rollback pass, elected={elected}"
+            );
+            assert_eq!(after_rollback.tx_hashes_ordered(), expected_pool);
+
+            let after_block = pool(vec![voter.clone(), plain.clone()]);
+            let swept = sweep_pool_after_block(
+                &after_block,
+                &ls,
+                slot,
+                &consumed,
+                &slot_config(),
+                &ctx,
+                false,
+            );
+            assert_eq!(swept, expected_removed, "block sweep, elected={elected}");
+            assert_eq!(after_block.tx_hashes_ordered(), expected_pool);
+
+            // The forge snapshot leaves the pool untouched and selects the same set.
+            let forge_pool = pool(vec![voter, plain]);
+            assert_eq!(
+                snapshot(&forge_pool, &ls, slot),
+                expected_pool,
+                "forge snapshot, elected={elected}"
+            );
+            assert_eq!(forge_pool.len(), 2, "the snapshot does not modify the pool");
+        }
+    }
+
+    /// The pool a forger sees after a revalidation pass dropped a parent, forged and then
+    /// applied by the REAL ledger (`apply_block` under `ValidateAll`, on a fresh clone of the
+    /// pre-forge ledger).
+    ///
+    /// Pool, in FIFO order: a valid chain A -> B -> C, with D reading B's output as a reference
+    /// input and E naming it as collateral BEFORE C spends it (a reader after the spender would
+    /// fail the real ledger, and the forge leaves it out); and a dropped family whose parent P has an
+    /// input the ledger does not hold, with Q spending P's output, R reading it as a reference
+    /// input and S naming it as collateral. The pass (`by_sweep`: the post-block sweep, else
+    /// the rollback pass) must remove P, Q, R and S and leave the rest; the forged body must be
+    /// exactly A..E, and the real ledger must apply it.
+    fn forged_block_from_a_pool_after_a_dropped_parent_applies(by_sweep: bool) {
+        use dugite_primitives::block::{
+            Block, BlockHeader, HeaderProtocol, OperationalCert, Point, ProtocolVersion, Tip,
+            VrfOutput,
+        };
+        use dugite_primitives::time::BlockNo;
+
+        let mut ls = ledger();
+        for tag in [0xA3u8, 0xA4, 0xA5, 0xA6] {
+            ls.utxo
+                .utxo_set
+                .insert(outpoint(tag, 0), output(10_000_000));
+        }
+        let prev = Hash32::from_bytes([0xAA; 32]);
+        let tip_slot = ls.first_slot_of_epoch(4) + 5;
+        ls.tip = Tip {
+            point: Point::Specific(SlotNo(tip_slot), prev),
+            block_number: BlockNo(10),
+        };
+        let slot = ls.first_slot_of_epoch(4) + 10;
+
+        let a = tx(0x11, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let b = tx(0x12, outpoint(0x11, 0), 9_600_000, 400_000);
+        let c = tx(0x13, outpoint(0x12, 0), 9_200_000, 400_000);
+        let d = reader_of(0x14, outpoint(0xA3, 0), outpoint(0x12, 0), false);
+        let e = reader_of(0x15, outpoint(0xA4, 0), outpoint(0x12, 0), true);
+        // P's input is on no ledger here.
+        let p = tx(0x21, outpoint(0xA9, 0), 10_000_000, 400_000);
+        let q = tx(0x22, outpoint(0x21, 0), 9_600_000, 400_000);
+        let r = reader_of(0x23, outpoint(0xA5, 0), outpoint(0x21, 0), false);
+        let s = reader_of(0x24, outpoint(0xA6, 0), outpoint(0x21, 0), true);
+        let valid: Vec<Hash32> = [&a, &b, &d, &e, &c].iter().map(|t| t.hash).collect();
+        let dropped: Vec<Hash32> = [&p, &q, &r, &s].iter().map(|t| t.hash).collect();
+        let pool = pool(vec![a, p, b, q, d, r, e, s, c]);
+
+        // The pass removes the dropped parent and every tx that reads or spends its outputs.
+        let removed = if by_sweep {
+            let consumed: std::collections::HashSet<_> = [outpoint(0xA9, 0)].into_iter().collect();
+            let ctx = ls.mempool_validation_context();
+            sweep_pool_after_block(&pool, &ls, slot, &consumed, &slot_config(), &ctx, false)
+        } else {
+            revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false)
+        };
+        // Forge through the production snapshot path.
+        let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let forged = forge_snapshot(
+            &pool,
             &ls,
-            Era::Conway,
-            slot,
             &slot_config(),
-            false,
+            SlotNo(slot),
+            Some(&basis),
+            500,
+            90_000,
+            u64::MAX,
+            u64::MAX,
         );
-        let after_block = pool(vec![voter, plain]);
-        let ctx = ls.mempool_validation_context();
-        let swept = sweep_pool_after_block(
-            &after_block,
-            &ls,
-            slot,
-            &consumed,
-            &slot_config(),
-            &ctx,
-            false,
+        let forged_hashes: Vec<Hash32> = forged.iter().map(|t| t.hash).collect();
+
+        // The real ledger applies it, with full validation, on a fresh clone of the pre-forge
+        // ledger.
+        let block = Block {
+            header: BlockHeader {
+                header_hash: Hash32::from_bytes([0xBB; 32]),
+                prev_hash: prev,
+                issuer_vkey: vec![],
+                vrf_vkey: vec![],
+                vrf_result: VrfOutput {
+                    output: vec![],
+                    proof: vec![],
+                },
+                nonce_vrf_output: vec![],
+                nonce_vrf_proof: vec![],
+                header_protocol: HeaderProtocol::Praos,
+                prev_nonce: None,
+                block_number: BlockNo(11),
+                slot: SlotNo(slot),
+                epoch_nonce: Hash32::ZERO,
+                body_size: 0,
+                body_hash: Hash32::ZERO,
+                operational_cert: OperationalCert {
+                    hot_vkey: vec![],
+                    sequence_number: 0,
+                    kes_period: 0,
+                    sigma: vec![],
+                },
+                protocol_version: ProtocolVersion {
+                    major: 10,
+                    minor: 0,
+                },
+                kes_signature: vec![],
+            },
+            transactions: forged,
+            era: Era::Conway,
+            raw_cbor: None,
+            byron: None,
+        };
+        let mut fresh = ls.clone();
+        fresh
+            .apply_block(
+                &block,
+                dugite_ledger::state::BlockValidationMode::ValidateAll,
+            )
+            .expect("the real ledger applies the forged block");
+        assert_eq!(fresh.tip.block_number, BlockNo(11));
+        // The chain's last output and the readers' own outputs are on chain.
+        assert!(fresh.utxo.utxo_set.contains(&outpoint(0x13, 0)));
+        assert!(!fresh.utxo.utxo_set.contains(&outpoint(0x21, 0)));
+
+        // Only then what the passes and the forge did, so a block the real ledger refuses is
+        // reported as that first.
+        // The rollback pass reports everything that left the pool (Q went with P along the
+        // spending edge); the sweep reports only the txs it judged and refused, so Q is not in
+        // its list. R and S were judged after P was gone and refused for reading its outputs.
+        let expected = if by_sweep {
+            vec![dropped[0], dropped[2], dropped[3]]
+        } else {
+            dropped.clone()
+        };
+        assert_eq!(removed, expected, "the pass removes P and its dependents");
+        assert_eq!(pool.tx_hashes_ordered(), valid, "and keeps the valid chain");
+        assert_eq!(forged_hashes, valid, "the block body is the valid chain");
+        assert!(
+            dropped.iter().all(|h| !forged_hashes.contains(h)),
+            "no dependent of the dropped parent is forged"
         );
-        assert_eq!(removed, vec![voter_h], "rollback pass");
-        assert_eq!(swept, vec![voter_h], "block sweep");
-        assert!(after_rollback.contains(&plain_h) && after_block.contains(&plain_h));
+    }
+
+    #[test]
+    fn a_block_forged_after_the_rollback_pass_dropped_a_parent_applies_under_the_real_ledger() {
+        forged_block_from_a_pool_after_a_dropped_parent_applies(false);
+    }
+
+    #[test]
+    fn a_block_forged_after_the_sweep_dropped_a_parent_applies_under_the_real_ledger() {
+        forged_block_from_a_pool_after_a_dropped_parent_applies(true);
     }
 
     /// A tx spending the output of a tx the snapshot dropped is dropped too: the pool's

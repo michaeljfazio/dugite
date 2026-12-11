@@ -1525,8 +1525,9 @@ impl Node {
             });
             match pass.await {
                 Ok(removed) => {
-                    // The pass's own count: a submission admitted after it must not be
-                    // counted as a tx it replaced.
+                    // The pass's own list, cascaded descendants included: a submission
+                    // admitted after it must not be counted as a tx it replaced, and a
+                    // spending chain that falls with its first tx counts in full.
                     let evicted = removed.len();
                     info!(
                         total = pending_count,
