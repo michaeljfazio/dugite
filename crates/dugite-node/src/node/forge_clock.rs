@@ -68,13 +68,27 @@ pub(crate) enum SlotSignal {
     Fatal(SystemClockMovedBack),
 }
 
+/// Why the run loop stopped on the slot clock's account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ClockStop {
+    /// The clock moved back beyond the tolerance (`SystemClockMovedBack`).
+    MovedBack(SystemClockMovedBack),
+    /// The clock task ended without publishing a fatal (it panicked). Haskell
+    /// runs the clock with `forkLinkedThread` (`HardFork.hs` L82-84), so its
+    /// death kills the node; a silent loop with no leadership checks and no
+    /// rewind detection would be worse than stopping.
+    TaskDied,
+}
+
 /// The slot clock as its own task, the shape of Haskell's
 /// `hardForkBlockchainTime` (a thread of its own, `forkLinkedThread`, writing the
 /// slot variable). The forger waits on the variable (`knownSlotWatcher`,
 /// `blockUntilChanged`) and reads its LATEST value: slots it did not get to are
 /// not replayed. Nothing in the node's run loop (block apply, mempool sweeps,
-/// peer management) can delay the clock, its rewind hold, or its fatal check.
-/// The fatal `SystemClockMovedBack` is published on the same variable
+/// peer management) can delay the clock, its rewind hold, or its fatal
+/// DETECTION. ACTING on a fatal still waits for the run-loop arm body in
+/// progress (the same bound as the leadership check; see the forging-task
+/// issue). The fatal `SystemClockMovedBack` is published on the same variable
 /// (Haskell throws it from the clock thread and the node shuts down).
 pub(crate) struct SlotClock {
     pub(crate) slot_rx: tokio::sync::watch::Receiver<SlotSignal>,

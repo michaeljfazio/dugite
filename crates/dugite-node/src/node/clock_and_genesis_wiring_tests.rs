@@ -90,6 +90,7 @@ fn the_slot_clock_arm_precedes_every_block_arm_in_the_run_loop() {
         "inbound_accept_rx.recv()",
         "peer_failure_rx.recv()",
         "keepalive_rtt_rx.recv()",
+        "loe_watch_rx.changed()",
     ] {
         assert!(
             !before.contains(later),
@@ -111,4 +112,21 @@ fn the_run_loop_does_not_drive_the_clock_itself() {
         !src.contains(".next_wake()"),
         "the run loop awaits the clock's next_wake itself"
     );
+}
+
+/// The slot arm hands the clock's result, including a dead task, to
+/// `on_slot_clock_change` (exercised by `deferred_phase2_tests`), and the run
+/// loop's result for a stopped clock is `clock_stop_exit`.
+#[test]
+fn the_slot_arm_routes_a_dead_clock_task_to_a_stop() {
+    let src = include_str!("mod.rs");
+    let arm = src
+        .find("slot_clock.slot_rx.changed() =>")
+        .expect("the slot clock arm");
+    let body = &src[arm..arm + 400];
+    assert!(
+        body.contains("self.on_slot_clock_change(changed, &mut slot_clock)"),
+        "the arm passes the whole changed() result, not only Ok: {body}"
+    );
+    assert!(src.contains("clock_stop_exit(clock_fatal)"));
 }

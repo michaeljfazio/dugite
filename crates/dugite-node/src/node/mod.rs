@@ -149,6 +149,17 @@ fn clock_fatal_exit(fatal: Option<forge_clock::SystemClockMovedBack>) -> Result<
     }
 }
 
+/// The run loop's result when the slot clock stopped it (non-zero exit).
+fn clock_stop_exit(stop: Option<forge_clock::ClockStop>) -> Result<()> {
+    match stop {
+        Some(forge_clock::ClockStop::MovedBack(fatal)) => clock_fatal_exit(Some(fatal)),
+        Some(forge_clock::ClockStop::TaskDied) => Err(anyhow::anyhow!(
+            "the slot clock task ended without a result (it panicked): terminating the node"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// How long the slot clock waits when no system start is configured, so there is
 /// no slot to read: one Shelley slot, at most one second, after which the caller
 /// reads its own clock. This is NOT Haskell's `BackoffDelay`, which applies when
@@ -6547,7 +6558,7 @@ impl Node {
         // Slot clock — wakes at each slot boundary (era-aware, exact). Runs on
         // every node, as Haskell's `hardForkBlockchainTime` does; a block
         // producer also checks for a leadership opportunity at each wake.
-        let mut clock_fatal: Option<forge_clock::SystemClockMovedBack> = None;
+        let mut clock_fatal: Option<forge_clock::ClockStop> = None;
         // It is its own task (see `forge_clock::spawn_slot_clock`), so nothing
         // this loop does can delay it.
         let mut slot_clock = forge_clock::spawn_slot_clock(forge_clock::ForgeClock::new(
@@ -6669,13 +6680,10 @@ impl Node {
                 // after the fetched-block arm is never polled while that queue
                 // always has a block, so a block-apply burst delays the check by
                 // at most the one arm body in progress.
-                Ok(()) = slot_clock.slot_rx.changed() => {
-                    let signal = slot_clock.slot_rx.borrow_and_update().clone();
-                    if let Some(wake) = signal.as_wake() {
-                        if let Some(fatal) = self.on_clock_wake(wake).await {
-                            clock_fatal = Some(fatal);
-                            break;
-                        }
+                changed = slot_clock.slot_rx.changed() => {
+                    if let Some(stop) = self.on_slot_clock_change(changed, &mut slot_clock).await {
+                        clock_fatal = Some(stop);
+                        break;
                     }
                 }
 
@@ -7544,7 +7552,7 @@ impl Node {
                 std::process::exit(1);
             }
         }
-        clock_fatal_exit(clock_fatal)
+        clock_stop_exit(clock_fatal)
     }
 
     /// What the run loop does with one result of the slot clock.
@@ -7558,6 +7566,25 @@ impl Node {
     /// first, exactly as the shutdown arm does, so the snapshot that follows
     /// holds only Plutus-confirmed blocks. `Some(fatal)` tells the loop to stop
     /// and return the error.
+    /// The run loop's slot arm: the slot clock published a change, or its task is
+    /// gone. A gone task is fatal (Phase-2 confirmed first, as for every stop).
+    async fn on_slot_clock_change(
+        &mut self,
+        changed: std::result::Result<(), tokio::sync::watch::error::RecvError>,
+        slot_clock: &mut forge_clock::SlotClock,
+    ) -> Option<forge_clock::ClockStop> {
+        if changed.is_err() {
+            error!("The slot clock task ended without a result: terminating the node");
+            self.flush_pending_phase2(false, None).await;
+            return Some(forge_clock::ClockStop::TaskDied);
+        }
+        let signal = slot_clock.slot_rx.borrow_and_update().clone();
+        let wake = signal.as_wake()?;
+        self.on_clock_wake(wake)
+            .await
+            .map(forge_clock::ClockStop::MovedBack)
+    }
+
     async fn on_clock_wake(
         &mut self,
         wake: std::result::Result<

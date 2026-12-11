@@ -605,3 +605,39 @@ async fn a_relay_keeps_running_on_a_held_clock_and_forges_nothing() {
     assert_eq!(after, before, "a relay runs no leadership check");
     assert_eq!(h.node.pending_phase2.len(), 1, "the window is untouched");
 }
+
+/// The clock task panics (its wall-clock closure does). `panic = "unwind"` means
+/// tokio swallows it; the run loop's slot arm must still see the task gone and
+/// stop with a non-zero exit, after confirming the Phase-2 window. Driven through
+/// the node's real slot-arm handler with the real `spawn_slot_clock` task.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_clock_task_stops_the_node_with_a_non_zero_exit() {
+    let mut h = relay_with_deferred_block().await;
+    let clock = super::forge_clock::ForgeClock::new(
+        h.node.era_history.clone(),
+        Some(dugite_primitives::time::SystemStart {
+            utc_time: chrono::Utc::now(),
+        }),
+        std::time::Duration::from_secs(1),
+        Box::new(|| panic!("the wall clock panicked")),
+    );
+    let mut slot_clock = super::forge_clock::spawn_slot_clock(clock);
+
+    let changed = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        slot_clock.slot_rx.changed(),
+    )
+    .await
+    .expect("the arm wakes when the task dies");
+    assert!(changed.is_err(), "the sender is gone");
+
+    let stop = h.node.on_slot_clock_change(changed, &mut slot_clock).await;
+
+    assert_eq!(stop, Some(super::forge_clock::ClockStop::TaskDied));
+    assert!(
+        h.node.pending_phase2.is_empty(),
+        "the Phase-2 window was flushed before the stop"
+    );
+    let exit = super::clock_stop_exit(stop).expect_err("a non-zero exit");
+    assert!(exit.to_string().contains("slot clock task"), "{exit}");
+}

@@ -469,6 +469,7 @@ async fn a_forward_excursion_jumps_and_its_correction_is_a_rewind() {
 /// Before the system start the clock waits for it, then reports its first slot.
 #[tokio::test(start_paused = true)]
 async fn the_clock_waits_for_the_system_start() {
+    let _serial = one_log_test_at_a_time().await;
     let (mut sc, _step) = steppable_forge_clock(at(&system_start(), -5.0));
     let before = tokio::time::Instant::now();
     assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(0))));
