@@ -2103,6 +2103,20 @@ impl ImmutableDB {
         Ok(())
     }
 
+    /// Make every block appended so far durable: flush the active chunk's write
+    /// buffer and `sync_data` the chunk file and its secondary index. Unlike
+    /// [`Self::flush`] it writes no primary index and no clean-shutdown marker,
+    /// so it is safe to call mid-run.
+    pub fn sync_active(&mut self) -> Result<(), ImmutableDBError> {
+        use std::io::Write;
+        if let Some(active) = self.active_chunk.as_mut() {
+            active.chunk_file.flush()?;
+            active.chunk_file.get_ref().sync_data()?;
+            active.secondary_file.sync_data()?;
+        }
+        Ok(())
+    }
+
     /// Flush the active chunk's data and secondary index to disk without
     /// starting a new chunk, and stamp the clean-shutdown marker.
     ///

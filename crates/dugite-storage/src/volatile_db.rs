@@ -95,6 +95,19 @@ struct WalWriter {
     /// re-fetchable from peers if the node crashes.  Pair with a periodic
     /// `sync_data()` (every few seconds) to bound the loss window.
     sync_per_write: bool,
+    /// While `true`, `rewrite` and `truncate` refuse. Set when blocks were
+    /// removed from the volatile store because they were copied to the
+    /// ImmutableDB: the WAL still holds them, and a rewrite would drop the only
+    /// durable copy before the ImmutableDB has synced them. Cleared by
+    /// [`VolatileDB::flushed_blocks_durable`].
+    durability_hold: bool,
+}
+
+/// The error a held WAL returns instead of rewriting or truncating.
+fn durability_hold_error() -> io::Error {
+    io::Error::other(
+        "WAL rewrite refused: blocks flushed to the ImmutableDB are not yet durable there",
+    )
 }
 
 impl WalWriter {
@@ -105,6 +118,7 @@ impl WalWriter {
             file: BufWriter::new(file),
             path: path.to_path_buf(),
             sync_per_write: true,
+            durability_hold: false,
         })
     }
 
@@ -172,6 +186,9 @@ impl WalWriter {
 
     /// Truncate the WAL file to zero bytes.
     fn truncate(&mut self) -> io::Result<()> {
+        if self.durability_hold {
+            return Err(durability_hold_error());
+        }
         // Re-open the file in truncate mode
         let file = OpenOptions::new()
             .create(true)
@@ -196,6 +213,9 @@ impl WalWriter {
         &mut self,
         entries: &[(u64, u64, Hash32, Hash32, Vec<u8>)], // (slot, block_no, hash, prev_hash, cbor)
     ) -> io::Result<()> {
+        if self.durability_hold {
+            return Err(durability_hold_error());
+        }
         // Write to a temp file, then rename for atomicity
         let tmp_path = self.path.with_extension("tmp");
         {
@@ -776,6 +796,13 @@ impl VolatileDB {
     /// `WAL_COMPACTION_SLACK_BYTES` doc for the per-block-recompaction
     /// collapse this avoids. Routine maintenance — logged at `debug!`.
     fn maybe_compact_wal(&mut self) {
+        // Held: the flushed blocks are not durable in the ImmutableDB yet, so a
+        // rewrite would drop their only durable copy. The caller releases the
+        // hold (`flushed_blocks_durable`) once the ImmutableDB has synced them,
+        // and the next append compacts.
+        if self.flushed_pending_durability() {
+            return;
+        }
         if let Some(ref wal) = self.wal {
             let threshold = self
                 .wal_size_floor
@@ -793,6 +820,41 @@ impl VolatileDB {
                 _ => {}
             }
         }
+    }
+
+    /// Whether blocks removed by [`remove_flushed_blocks`] are still waiting for
+    /// the ImmutableDB to make them durable. While true the WAL is the only
+    /// durable copy of them and is not rewritten or truncated.
+    pub fn flushed_pending_durability(&self) -> bool {
+        self.wal.as_ref().is_some_and(|w| w.durability_hold)
+    }
+
+    /// The caller has made every block passed to [`remove_flushed_blocks`]
+    /// durable in the ImmutableDB: WAL rewrites may drop them.
+    pub fn flushed_blocks_durable(&mut self) {
+        if let Some(ref mut wal) = self.wal {
+            wal.durability_hold = false;
+        }
+    }
+
+    /// Whether the next append would compact the WAL (the slack gate of
+    /// [`maybe_compact_wal`], ignoring the durability hold).
+    pub fn wal_compaction_due(&self) -> bool {
+        self.wal.as_ref().is_some_and(|wal| {
+            let threshold = self
+                .wal_size_floor
+                .saturating_add(WAL_COMPACTION_SLACK_BYTES);
+            std::fs::metadata(&wal.path).is_ok_and(|m| m.len() > threshold)
+        })
+    }
+
+    /// Whether any orphaned block's GC delay has expired, i.e. whether
+    /// [`gc_orphaned_blocks`] would rewrite the WAL.
+    pub fn gc_would_rewrite_wal(&self) -> bool {
+        let now = Instant::now();
+        self.gc_schedule
+            .iter()
+            .any(|(h, at)| now.duration_since(*at) >= GC_DELAY && !self.selected_chain.contains(h))
     }
 
     pub fn add_block(
@@ -1241,6 +1303,14 @@ impl VolatileDB {
     /// Rollback / fork-prune removals must use [`remove_blocks_by_hashes`].
     pub fn remove_flushed_blocks(&mut self, hashes: &[Hash32]) {
         self.remove_blocks_in_memory(hashes);
+        // The caller copied these to the ImmutableDB, but only into its chunk
+        // write buffer. Hold WAL rewrites until it has synced them (the order
+        // Haskell has: copy to the ImmutableDB, then garbage-collect).
+        if !hashes.is_empty() {
+            if let Some(ref mut wal) = self.wal {
+                wal.durability_hold = true;
+            }
+        }
         // Bound WAL growth without rewriting every batch: compact only once the
         // accumulated garbage exceeds the slack window above the live-set floor.
         self.maybe_compact_wal();
