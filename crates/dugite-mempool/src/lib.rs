@@ -570,11 +570,11 @@ impl Mempool {
         // local acquires only all_fifo. This gives local clients equal weight
         // to ALL remote peers combined.
         let _remote_guard = if origin == TxOrigin::Remote {
-            Some(self.remote_fifo.lock())
+            Some(lock_admission(&self.remote_fifo))
         } else {
             None
         };
-        let _all_guard = self.all_fifo.lock();
+        let _all_guard = lock_admission(&self.all_fifo);
 
         self.add_tx_inner(
             tx_hash,
@@ -600,7 +600,10 @@ impl Mempool {
     /// the same step (`revalidateTxsFor'`, `Mempool/Impl/Common.hs` L485-515, `isCapacity` at
     /// L512). Haskell revalidates off the lock first and re-applies under it only the txs
     /// added meanwhile; dugite holds both admission locks for the whole pass, which admits the
-    /// same interleavings (none) at the cost of a longer hold.
+    /// same interleavings (none) at the cost of a longer hold. The check is the ledger's
+    /// REAPPLY, not a full validation: `revalidateTxsFor'` calls `reapplyTxs` (L494), which
+    /// skips every `lblStatic` predicate, Plutus evaluation included (see
+    /// below).
     ///
     /// Every valid tx is kept, whatever the capacity: a shrunken capacity evicts nothing, the
     /// pool is then over it and treated as full until blocks drain it
@@ -610,27 +613,41 @@ impl Mempool {
     /// measure: a valid tx resolves the same reference inputs to the same outputs.
     ///
     /// `capacity_from` recomputes the capacity from these parameters inside the same critical
-    /// section. Returns the hashes `is_valid` rejected.
-    pub fn revalidate_atomically<F>(
+    /// section. `make_check` builds the per-tx check once the locks are held, so it can read
+    /// the pool as it stands (its virtual UTxO). Returns the hashes the check rejected.
+    ///
+    /// This blocks for the whole pass, so async code must run it off the runtime's workers
+    /// (`tokio::task::spawn_blocking`). A submitter that meets the held locks on a worker
+    /// waits through `block_in_place` (see `lock_admission`), so the runtime keeps serving its
+    /// other tasks for the whole pass.
+    ///
+    /// The check must be cheap per tx, as the ledger's reapply is: cardano-ledger rev
+    /// 95b369053f `reapplyValidatedTx` (`Shelley/API/Mempool.hs` L420-439) reapplies with
+    /// `ValidateSuchThat (notElem lblStatic)` (L313-318) and falls back to `ValidateAll` only
+    /// when the protocol version's MAJOR changed; Plutus evaluation is `lblStatic`
+    /// (`when2Phase`, `Alonzo/Rules/Utxos.hs` L180-182, L418), so it is not re-run.
+    pub fn revalidate_atomically<G, F>(
         &self,
         capacity_from: Option<(
             &dugite_primitives::protocol_params::ProtocolParameters,
             dugite_primitives::era::Era,
         )>,
-        mut is_valid: F,
+        make_check: G,
     ) -> Vec<TransactionHash>
     where
+        G: FnOnce(&Self) -> F,
         F: FnMut(&Transaction) -> bool,
     {
         // The order every remote admission takes them in (`add_tx_admit`), so no deadlock.
-        let _remote_guard = self.remote_fifo.lock();
-        let _all_guard = self.all_fifo.lock();
+        let _remote_guard = lock_admission(&self.remote_fifo);
+        let _all_guard = lock_admission(&self.all_fifo);
         if let Some((pp, era)) = capacity_from {
             self.update_capacity_from_params(pp, era);
         }
+        let mut is_valid = make_check(self);
         let mut removed = Vec::new();
         for hash in self.tx_hashes_ordered() {
-            // Cloned so no map shard stays locked while the (expensive) check runs.
+            // Cloned so no map shard stays locked while the check runs.
             let Some(tx) = self.txs.get(&hash).map(|entry| entry.tx.clone()) else {
                 continue; // removed already, as the descendant of an invalid tx
             };
@@ -1928,6 +1945,23 @@ impl dugite_primitives::mempool::MempoolProvider for Mempool {
             total_bytes: snap.total_bytes,
             tx_hashes: snap.tx_hashes,
         }
+    }
+}
+
+/// Take an admission lock. Held for a whole revalidation pass, so a submitter can meet it
+/// for long: on a multi-threaded tokio runtime the wait goes through `block_in_place`, which
+/// hands this worker's other tasks to another thread instead of parking them behind the lock.
+/// Off a runtime (or on a current-thread one, where `block_in_place` is not allowed) it is a
+/// plain blocking lock.
+fn lock_admission(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
+    if let Some(guard) = lock.try_lock() {
+        return guard;
+    }
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(|| lock.lock())
+        }
+        _ => lock.lock(),
     }
 }
 
@@ -3360,7 +3394,7 @@ mod tests {
                 .expect("fits");
         }
         mempool.config.write().max_bytes = 210;
-        let removed = mempool.revalidate_atomically(None, |_| true);
+        let removed = mempool.revalidate_atomically(None, |_| |_: &Transaction| true);
         assert!(removed.is_empty());
         assert_eq!(mempool.len(), 3);
         assert_eq!(mempool.measured_bytes(), 3 * 104);
@@ -3417,19 +3451,21 @@ mod tests {
 
         let mut seen_during_revalidation = Vec::new();
         let mut finished_during_revalidation = Vec::new();
-        let removed = mempool.revalidate_atomically(None, |_tx| {
-            if seen_during_revalidation.is_empty() {
-                go.wait();
-                // Give the racers every chance to be admitted: wait for both to finish, or
-                // for long enough that they are evidently blocked.
-                for _ in 0..2 {
-                    if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
-                        finished_during_revalidation.push(r);
+        let removed = mempool.revalidate_atomically(None, |_| {
+            |_tx: &Transaction| {
+                if seen_during_revalidation.is_empty() {
+                    go.wait();
+                    // Give the racers every chance to be admitted: wait for both to finish, or
+                    // for long enough that they are evidently blocked.
+                    for _ in 0..2 {
+                        if let Ok(r) = done_rx.recv_timeout(Duration::from_millis(500)) {
+                            finished_during_revalidation.push(r);
+                        }
                     }
                 }
+                seen_during_revalidation.push(mempool.len());
+                true
             }
-            seen_during_revalidation.push(mempool.len());
-            true
         });
         for r in racers {
             r.join().unwrap();
@@ -3457,6 +3493,105 @@ mod tests {
             mempool.len()
         );
         assert_eq!(mempool.tx_hashes_ordered(), old);
+    }
+
+    /// A long revalidation does not starve the runtime: it runs on the blocking pool, and
+    /// submitters that meet its locks on runtime workers wait without parking those workers.
+    /// On a 2-worker runtime, 4 submitter tasks hit the locks during a 0.6 s pass while a
+    /// 10 ms ticker on the same runtime must keep firing; every submission is still refused
+    /// (the pool is at its capacity) and none is admitted mid-pass.
+    #[test]
+    fn a_long_revalidation_does_not_starve_the_runtime() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mempool = Arc::new(Mempool::new(MempoolConfig {
+                max_transactions: 60,
+                ..default_config()
+            }));
+            for i in 0..60u32 {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                mempool
+                    .add_tx(Hash32::from_bytes(id), make_dummy_tx(), 100)
+                    .expect("fits");
+            }
+            let in_pass = Arc::new(AtomicBool::new(false));
+            let pass = {
+                let in_pass = in_pass.clone();
+                let mempool = mempool.clone();
+                tokio::task::spawn_blocking(move || {
+                    mempool.revalidate_atomically(None, move |_| {
+                        move |_tx: &Transaction| {
+                            in_pass.store(true, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(10));
+                            true
+                        }
+                    })
+                })
+            };
+            while !in_pass.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+            let submitters: Vec<_> = (0..4u8)
+                .map(|n| {
+                    let mempool = mempool.clone();
+                    tokio::spawn(async move {
+                        mempool.add_tx_measured(
+                            Hash32::from_bytes([0xF0 | n; 32]),
+                            make_dummy_tx(),
+                            100,
+                            0,
+                            TxOrigin::Remote,
+                        )
+                    })
+                })
+                .collect();
+            // The ticker is a task on the runtime's workers, like every protocol task.
+            let stop = Arc::new(AtomicBool::new(false));
+            let ticker = {
+                let stop = stop.clone();
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(Duration::from_millis(10));
+                    let (mut ticks, mut worst_gap, mut last) =
+                        (0u32, Duration::ZERO, Instant::now());
+                    while !stop.load(Ordering::SeqCst) {
+                        interval.tick().await;
+                        worst_gap = worst_gap.max(last.elapsed());
+                        last = Instant::now();
+                        ticks += 1;
+                    }
+                    (ticks, worst_gap)
+                })
+            };
+            let started = Instant::now();
+            assert!(pass.await.unwrap().is_empty());
+            let elapsed = started.elapsed();
+            stop.store(true, Ordering::SeqCst);
+            let (ticks, worst_gap) = ticker.await.unwrap();
+            for s in submitters {
+                let result = s.await.unwrap();
+                assert!(
+                    matches!(result, Err(MempoolError::Full { .. })),
+                    "{result:?}"
+                );
+            }
+            assert_eq!(mempool.len(), 60);
+            assert!(
+                elapsed >= Duration::from_millis(300),
+                "the pass ran for {elapsed:?}"
+            );
+            assert!(
+                worst_gap < Duration::from_millis(150),
+                "the ticker stalled for {worst_gap:?} ({ticks} ticks in {elapsed:?})"
+            );
+        });
     }
 
     /// The count bound refuses the same way: no eviction, whatever the fee.
