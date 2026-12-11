@@ -141,57 +141,60 @@ pub struct NodeRpcAdapter {
     pub(crate) era_history: Arc<RwLock<EraHistory>>,
 }
 
-/// `submit_tx_once`: the Phase-2 basis changed between validation and insert.
-struct StaleBasis;
-
 impl NodeRpcAdapter {
-    fn submit_tx_once(&self, era: u16, raw_cbor: &[u8]) -> Result<SubmitOutcome, StaleBasis> {
-        // 1. The mempool's capacity, then Phase-1 + Phase-2 validation (mirrors N2C
-        //    LocalTxSubmission). The mempool's Phase-2 generation is read first so an insert
-        //    after a basis change is refused.
-        let stamp = self.tx_validator.admission_stamp();
-        let charge = match self.tx_validator.validate_tx_for_mempool(era, raw_cbor) {
-            Ok(charge) => charge,
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("{e:?}"),
-                });
+    /// The submission, as every admission path runs it (`dugite_network::admit_when_room`): queue
+    /// behind the other submitters, judge the tx (the mempool's capacity, then Phase-1 +
+    /// Phase-2 validation, as N2C LocalTxSubmission does) and insert it through the one insert
+    /// every path shares, charged the tx's full measure (its bytes, its redeemers' ExUnits and the
+    /// reference-script bytes its inputs carry, not the scripts in its witness set, which are
+    /// not part of Haskell's measure), stamped, under the local admission lock. A tx the pool has
+    /// no room for waits for it, and is judged again; one the Phase-2 basis overtook is judged
+    /// again, at most a bounded number of times.
+    async fn submit_tx_waiting(&self, era: u16, raw_cbor: &[u8]) -> SubmitOutcome {
+        use dugite_network::{AdmitError, TxValidationError};
+        let verdict = dugite_network::admit_when_room(
+            "rpc",
+            self.tx_validator.as_ref(),
+            false,
+            era,
+            raw_cbor,
+            |charge, stamp| {
+                let tx = dugite_serialization::decode_transaction(era, raw_cbor).map_err(|e| {
+                    AdmitError::Other(Box::new(TxValidationError::Other(format!(
+                        "decode failed: {e}"
+                    ))))
+                })?;
+                let tx_hash = tx.hash;
+                crate::node::serve::admit_validated(
+                    &self.mempool,
+                    tx_hash,
+                    tx,
+                    raw_cbor.len(),
+                    charge,
+                    dugite_mempool::TxOrigin::Local,
+                    stamp,
+                )
+                .map(|_| tx_hash)
+                .map_err(|e| crate::node::serve::admit_error_of(&e))
+            },
+        )
+        .await;
+        match verdict {
+            Ok(Ok(hash)) => SubmitOutcome::Accepted { hash },
+            Ok(Err(AdmitError::StaleBasis)) => {
+                tracing::warn!(
+                    "RPC submit NOT admitted: the Phase-2 basis kept changing under validation"
+                );
+                SubmitOutcome::Rejected {
+                    reason: "ledger changed during validation, resubmit".to_string(),
+                }
             }
-        };
-
-        // 2. Decode tx to extract hash + body for mempool admission.
-        let tx = match dugite_serialization::decode_transaction(era, raw_cbor) {
-            Ok(t) => t,
-            Err(e) => {
-                return Ok(SubmitOutcome::Rejected {
-                    reason: format!("decode failed: {e}"),
-                });
-            }
-        };
-
-        let size_bytes = raw_cbor.len();
-        let tx_hash = tx.hash;
-
-        // 3. Admit to mempool through the one insert every admission path shares: charged the
-        //    tx's full measure (its bytes, its redeemers' ExUnits and the reference-script bytes
-        //    its inputs carry, not the scripts in its witness set, which are not part of
-        //    Haskell's measure), stamped, under the local admission lock.
-        let admit_result = crate::node::serve::admit_validated(
-            &self.mempool,
-            tx_hash,
-            tx,
-            size_bytes,
-            charge,
-            dugite_mempool::TxOrigin::Local,
-            stamp,
-        );
-
-        match admit_result {
-            Ok(_) => Ok(SubmitOutcome::Accepted { hash: tx_hash }),
-            Err(dugite_mempool::MempoolError::StaleBasis { .. }) => Err(StaleBasis),
-            Err(e) => Ok(SubmitOutcome::Rejected {
+            Ok(Err(e)) => SubmitOutcome::Rejected {
                 reason: format!("mempool admission failed: {e}"),
-            }),
+            },
+            Err(e) => SubmitOutcome::Rejected {
+                reason: format!("{e:?}"),
+            },
         }
     }
 
@@ -529,17 +532,7 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn submit_tx(&self, era: u16, raw_cbor: &[u8]) -> SubmitOutcome {
-        // Validate and admit; when the mempool's Phase-2 basis moved between the two, validate
-        // again (bounded) before telling the client anything.
-        dugite_network::retry_on_stale_basis("rpc", || self.submit_tx_once(era, raw_cbor))
-            .unwrap_or_else(|StaleBasis| {
-                tracing::warn!(
-                    "RPC submit NOT admitted: the Phase-2 basis kept changing under validation"
-                );
-                SubmitOutcome::Rejected {
-                    reason: "ledger changed during validation, resubmit".to_string(),
-                }
-            })
+        self.submit_tx_waiting(era, raw_cbor).await
     }
 
     async fn eval_tx(&self, era: u16, raw_cbor: &[u8]) -> dugite_rpc::EvalOutcome {
@@ -990,6 +983,20 @@ mod admission_stamp_tests {
         advance_first: usize,
     }
     impl TxValidator for AdvancesWhileValidating {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+        }
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn admission_stamp(&self) -> Option<u64> {
             Some(self.mempool.phase2_generation())
         }

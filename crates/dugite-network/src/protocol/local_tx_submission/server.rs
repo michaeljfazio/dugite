@@ -32,14 +32,15 @@ pub struct LocalTxSubmissionServer;
 impl LocalTxSubmissionServer {
     /// Run the LocalTxSubmission server loop.
     ///
-    /// Each submission is judged by [`TxValidator::validate_tx_for_mempool`] (the mempool's
+    /// Each submission is judged by [`TxValidator::validate_tx_for_admission`] (the mempool's
     /// capacity, then the ledger), and `on_accepted` is called with
     /// `(era_id, tx_bytes, charge, stamp)` for each tx it accepts (`stamp` is
     /// [`TxValidator::admission_stamp`], read before validation). It must return `Ok(())` if
     /// the tx was successfully added to the mempool, or `Err(error)` if the mempool refused it
-    /// (e.g. capacity exceeded); the server then sends `MsgRejectTx` carrying the error rather
+    /// (e.g. an input conflict); the server then sends `MsgRejectTx` carrying the error rather
     /// than `MsgAcceptTx`, preventing the protocol violation of claiming acceptance for an
-    /// un-propagated transaction (C12).
+    /// un-propagated transaction (C12). A tx the mempool has no room for is not refused: the
+    /// submission waits until it fits (`on_accepted` reports [`crate::AdmitError::NoRoom`]).
     pub async fn run<V, F>(
         channel: &mut MuxChannel,
         validator: &V,
@@ -130,30 +131,24 @@ impl LocalTxSubmissionServer {
                         }
                     };
 
-                    // Validate via TxValidator: the mempool's capacity, then the ledger. The
-                    // admission stamp is read BEFORE the validation reads the ledger, so an
-                    // insert after a Phase-2 basis change is refused rather than kept with a
-                    // stale verdict.
-                    //
-                    // When the basis moved between the validation and the insert
-                    // (`StaleBasis`) the tx is validated again, a bounded number of times,
-                    // before the client hears anything: the verdict is not about the tx.
-                    let verdict = crate::retry_on_stale_basis("n2c", || {
-                        let stamp = validator.admission_stamp();
-                        match validator.validate_tx_for_mempool(era_id, &tx_bytes) {
-                            Ok(charge) => {
-                                match on_accepted(era_id, tx_bytes.clone(), charge, stamp) {
-                                    Err(crate::AdmitError::StaleBasis) => {
-                                        Err(crate::AdmitError::StaleBasis)
-                                    }
-                                    admitted => Ok(Ok(admitted)),
-                                }
-                            }
-                            Err(e) => Ok(Err(e)),
-                        }
-                    })
-                    // The basis never settled: the client hears `StaleBasis`.
-                    .unwrap_or_else(|stale| Ok(Err(stale)));
+                    // Queue behind the other submitters, judge the tx (the mempool's capacity,
+                    // then the ledger) and insert it. A tx the pool has no room for makes the
+                    // client WAIT, as `cardano-node`'s `addLocalTxs` does (no timeout of ours:
+                    // `localTxSubmissionServer`, ouroboros-consensus release-5.4.0.1
+                    // `MiniProtocol/LocalTxSubmission/Server.hs` L31-36, and no time limit on
+                    // the local protocol), and is judged again, against the ledger as it then
+                    // is, once there is room. The admission stamp is read BEFORE each
+                    // validation reads the ledger, so an insert after a Phase-2 basis change is
+                    // refused and the tx validated again rather than kept with a stale verdict.
+                    let verdict = crate::admit_when_room(
+                        "n2c",
+                        validator,
+                        false,
+                        era_id,
+                        &tx_bytes,
+                        |charge, stamp| on_accepted(era_id, tx_bytes.clone(), charge, stamp),
+                    )
+                    .await;
                     match verdict {
                         Ok(admitted) => {
                             // C12 fix: the `on_accepted` closure must return Ok(()) if the
@@ -187,6 +182,12 @@ impl LocalTxSubmissionServer {
                                                 "ledger changed during validation, resubmit"
                                                     .to_string(),
                                             )
+                                        }
+                                        // `admit_when_room` waits on this and never returns it.
+                                        crate::AdmitError::NoRoom => {
+                                            crate::TxValidationError::ConwayMempoolFailure {
+                                                text: crate::MEMPOOL_FULL_TEXT.to_string(),
+                                            }
                                         }
                                         crate::AdmitError::Other(refusal) => {
                                             tracing::warn!(era_id, reason = ?refusal, "N2C tx rejected: mempool add failed after validator Ok");
@@ -257,6 +258,17 @@ mod tests {
 
     struct AcceptAllValidator;
     impl TxValidator for AcceptAllValidator {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+            Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+        }
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
             Ok(())
         }
@@ -264,6 +276,17 @@ mod tests {
 
     struct RejectAllValidator;
     impl TxValidator for RejectAllValidator {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+            Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+        }
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
             Err(TxValidationError::Other("test rejection".to_string()))
         }
@@ -405,6 +428,17 @@ mod tests {
         // Test that a specific validation error produces correct structured CBOR
         struct FeeTooSmallValidator;
         impl TxValidator for FeeTooSmallValidator {
+            // No mempool, so no queue of submitters: an explicit empty turn.
+            fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+                Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+            }
+            // No mempool, so no room that changes: a test double never reports "no room".
+            fn room_version(&self) -> u64 {
+                0
+            }
+            fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
             fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
                 Err(TxValidationError::FeeTooSmall {
                     minimum: 200_000,
@@ -452,17 +486,18 @@ mod tests {
 
     // ── C12 tests: mempool add failure after validator Ok ─────────────────────
 
-    /// C12: when on_accepted returns Err, server must send MsgRejectTx (not MsgAcceptTx).
+    /// C12: when on_accepted returns an `Err` that is a refusal (not "no room", which waits, and
+    /// not a stale basis, which validates again), server must send MsgRejectTx (not MsgAcceptTx).
     #[tokio::test]
-    async fn c12_mempool_full_after_validation_sends_reject() {
+    async fn c12_a_refused_admission_after_validation_sends_reject() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let validator = AcceptAllValidator;
 
-        // on_accepted returns Err to simulate a full mempool.
+        // on_accepted refuses the tx for a reason other than room.
         let handle = tokio::spawn(async move {
             LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _, _| {
                 Err(crate::AdmitError::Other(Box::new(
-                    TxValidationError::Other("mempool full".to_string()),
+                    TxValidationError::Other("the mempool refused the tx".to_string()),
                 )))
             })
             .await
@@ -478,7 +513,7 @@ mod tests {
         let tag = dec.u64().unwrap();
         assert_eq!(
             tag, TAG_REJECT_TX,
-            "mempool full after validation must send MsgRejectTx (got tag {tag})"
+            "a refused admission after validation must send MsgRejectTx (got tag {tag})"
         );
 
         ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
@@ -525,6 +560,17 @@ mod tests {
         advance_first: usize,
     }
     impl TxValidator for AdvancingValidator {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+            Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+        }
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn admission_stamp(&self) -> Option<u64> {
             Some(self.generation.load(std::sync::atomic::Ordering::SeqCst))
         }
@@ -647,6 +693,17 @@ mod tests {
     async fn a_tx_that_does_not_decode_in_its_tagged_era_ends_the_session() {
         struct Undecodable;
         impl TxValidator for Undecodable {
+            // No mempool, so no queue of submitters: an explicit empty turn.
+            fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+                Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+            }
+            // No mempool, so no room that changes: a test double never reports "no room".
+            fn room_version(&self) -> u64 {
+                0
+            }
+            fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
             fn validate_tx(&self, _era_id: u16, _tx: &[u8]) -> Result<(), TxValidationError> {
                 Err(TxValidationError::DecodeFailed {
                     reason: "unknown era id".into(),

@@ -32,9 +32,9 @@ use dugite_ledger::LedgerState;
 
 const KEY_SEED: [u8; 32] = [7u8; 32];
 const FUND: u64 = 100_000_000;
-const CONWAY: u16 = 6;
+pub(super) const CONWAY: u16 = 6;
 
-fn sk() -> dugite_crypto::keys::PaymentSigningKey {
+pub(super) fn sk() -> dugite_crypto::keys::PaymentSigningKey {
     dugite_crypto::keys::PaymentSigningKey::from_bytes(&KEY_SEED).unwrap()
 }
 
@@ -56,7 +56,7 @@ fn output(address: Address, value: Value) -> TransactionOutput {
     }
 }
 
-fn txin(i: u32, tag: u8) -> TransactionInput {
+pub(super) fn txin(i: u32, tag: u8) -> TransactionInput {
     let mut h = [tag; 32];
     h[..4].copy_from_slice(&i.to_be_bytes());
     TransactionInput {
@@ -66,7 +66,7 @@ fn txin(i: u32, tag: u8) -> TransactionInput {
 }
 
 /// Conway at PV 10 with mainnet's current block and tx limits and its PlutusV3 cost model.
-fn params() -> ProtocolParameters {
+pub(super) fn params() -> ProtocolParameters {
     let mut p = ProtocolParameters::mainnet_defaults();
     p.protocol_version_major = 10;
     p.max_block_body_size = 90_112;
@@ -103,20 +103,20 @@ fn always_succeeds() -> Vec<u8> {
 
 /// What one test tx does beyond spending its own funding input.
 #[derive(Clone, Copy)]
-struct Shape {
-    fee: u64,
+pub(super) struct Shape {
+    pub(super) fee: u64,
     /// `Some`: mint one token under [`always_succeeds`] with a redeemer declaring these units.
-    ex_units: Option<ExUnits>,
+    pub(super) ex_units: Option<ExUnits>,
     /// Reference inputs (see [`ledger_with_funds`]: `txin(r, 0x30)` carries a reference script).
-    reference_inputs: u32,
+    pub(super) reference_inputs: u32,
     /// Length of an inline-datum byte string on the output (`0`: no datum). 23 and 24 differ by
     /// two encoded bytes, any other step by one.
-    datum_len: usize,
+    pub(super) datum_len: usize,
 }
 
 /// The `i`-th tx of a run: spends `txin(i, 0x10)` (collateral `txin(i, 0x11)`), signed, its
 /// script-data hash computed over its own wire bytes. Returns the wire bytes.
-fn tx_bytes(i: u32, shape: Shape, p: &ProtocolParameters) -> Vec<u8> {
+pub(super) fn tx_bytes(i: u32, shape: Shape, p: &ProtocolParameters) -> Vec<u8> {
     tx_bytes_with_script(i, shape, p, always_succeeds())
 }
 
@@ -222,7 +222,7 @@ fn tx_bytes_with_script(i: u32, shape: Shape, p: &ProtocolParameters, script: Ve
 
 /// `n` funding inputs (and their collateral), and `refs` reference inputs each carrying a
 /// `ref_script_size`-byte PlutusV3 reference script.
-fn ledger_with_funds(
+pub(super) fn ledger_with_funds(
     n: u32,
     refs: u32,
     ref_script_size: usize,
@@ -272,15 +272,15 @@ fn conway_era_history() -> dugite_consensus::EraHistory {
     eh
 }
 
-struct Fixture {
-    mempool: Arc<Mempool>,
-    validator: LedgerTxValidator,
-    metrics: Arc<crate::metrics::NodeMetrics>,
+pub(super) struct Fixture {
+    pub(super) mempool: Arc<Mempool>,
+    pub(super) validator: LedgerTxValidator,
+    pub(super) metrics: Arc<crate::metrics::NodeMetrics>,
 }
 
 /// The node's validator over `ledger`, with a mempool whose capacity was set from the ledger's
 /// parameters the way the node sets it.
-fn fixture(ledger: LedgerState) -> Fixture {
+pub(super) fn fixture(ledger: LedgerState) -> Fixture {
     let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
     mempool.update_capacity_from_params(&ledger.epochs.protocol_params, Era::Conway);
     let metrics = Arc::new(crate::metrics::NodeMetrics::new());
@@ -306,13 +306,13 @@ fn fixture(ledger: LedgerState) -> Fixture {
 
 impl Fixture {
     /// N2C LocalTxSubmission: `validate_tx_for_mempool`, then `admit_n2c_tx`.
-    fn submit_n2c(&self, bytes: &[u8]) -> Result<Hash32, Box<TxValidationError>> {
+    pub(super) fn submit_n2c(&self, bytes: &[u8]) -> Result<Hash32, Box<TxValidationError>> {
         let charge = self.validator.validate_tx_for_mempool(CONWAY, bytes)?;
         admit_n2c_tx(&self.validator, &self.mempool, CONWAY, bytes, charge)
     }
 
-    /// N2N TxSubmission2.
-    fn submit_n2n(&self, bytes: &[u8]) -> TxAdmission {
+    /// N2N TxSubmission2. A tx the pool has no room for makes this wait.
+    pub(super) async fn submit_n2n(&self, bytes: &[u8]) -> TxAdmission {
         let id = dugite_serialization::decode_transaction(CONWAY, bytes)
             .unwrap()
             .hash;
@@ -325,6 +325,18 @@ impl Fixture {
             &self.metrics,
             &self.validator,
         )
+        .await
+    }
+
+    /// Does an N2N submission of `bytes` still wait after half a second? The future is dropped
+    /// then, as a closed connection drops it, which gives its place in the queue up.
+    pub(super) async fn n2n_waits(&self, bytes: &[u8]) -> bool {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            self.submit_n2n(bytes),
+        )
+        .await
+        .is_err()
     }
 }
 
@@ -345,7 +357,7 @@ fn is_mempool_full(r: &Result<Hash32, Box<TxValidationError>>) -> bool {
         if text == dugite_network::MEMPOOL_FULL_TEXT)
 }
 
-const MAX_TX_UNITS: ExUnits = ExUnits {
+pub(super) const MAX_TX_UNITS: ExUnits = ExUnits {
     mem: 16_500_000,
     steps: 10_000_000_000,
 };
@@ -378,7 +390,7 @@ async fn a_pool_of_max_ex_units_script_txs_is_refused_at_haskells_capacity() {
         if i % 2 == 0 {
             f.submit_n2c(&bytes).expect("fits");
         } else {
-            assert_eq!(f.submit_n2n(&bytes), TxAdmission::Accepted);
+            assert_eq!(f.submit_n2n(&bytes).await, TxAdmission::Accepted);
         }
     }
     assert_eq!(f.mempool.len(), 4);
@@ -387,10 +399,9 @@ async fn a_pool_of_max_ex_units_script_txs_is_refused_at_haskells_capacity() {
 
     let fifth = f.submit_n2c(&tx_bytes(4, shape, &p));
     assert!(is_mempool_full(&fifth), "N2C: {fifth:?}");
-    assert_eq!(
-        f.submit_n2n(&tx_bytes(5, shape, &p)),
-        TxAdmission::Rejected,
-        "N2N does not admit it"
+    assert!(
+        f.n2n_waits(&tx_bytes(5, shape, &p)).await,
+        "N2N does not admit it: it waits for room"
     );
     assert_eq!(f.mempool.len(), 4, "the pool stays at Haskell's capacity");
 }
@@ -426,10 +437,9 @@ async fn byte_capacity_subtracts_the_block_framing_and_charges_four_bytes_per_tx
     assert_eq!(f.mempool.measured_bytes() as u64, size + 4);
     let one_byte_over = f.submit_n2c(&tx_bytes(1, bigger, &p));
     assert!(is_mempool_full(&one_byte_over), "{one_byte_over:?}");
-    assert_eq!(
-        f.submit_n2n(&tx_bytes(2, bigger, &p)),
-        TxAdmission::Rejected,
-        "N2N refuses it too"
+    assert!(
+        f.n2n_waits(&tx_bytes(2, bigger, &p)).await,
+        "N2N does not admit it either: it waits for room"
     );
     f.submit_n2c(&tx_bytes(1, shape, &p))
         .expect("a tx of exactly the room left fits");
@@ -477,7 +487,7 @@ async fn reference_script_bytes_are_charged_against_the_conway_capacity() {
 }
 
 /// Everything an observer can read of the pool: its txs in order, byte for byte, and its measure.
-fn pool_snapshot(mempool: &Mempool) -> (Vec<Option<Vec<u8>>>, TxMeasure, usize) {
+pub(super) fn pool_snapshot(mempool: &Mempool) -> (Vec<Option<Vec<u8>>>, TxMeasure, usize) {
     let txs = mempool
         .tx_hashes_ordered()
         .iter()
@@ -525,11 +535,11 @@ async fn a_full_pool_refuses_a_higher_fee_tx_and_evicts_nothing() {
     );
 
     let peer_tx = tx_bytes(5, dear, &p);
-    assert_eq!(f.submit_n2n(&peer_tx), TxAdmission::Rejected);
+    assert!(f.n2n_waits(&peer_tx).await);
     assert_eq!(
         pool_snapshot(&f.mempool),
         before,
-        "N2N refusal left the pool unchanged"
+        "the N2N submission that waits left the pool unchanged"
     );
 }
 
@@ -711,12 +721,16 @@ async fn rpc_submission_charges_the_full_measure() {
     assert_eq!(f.mempool.total_ex_steps(), 4 * MAX_TX_UNITS.steps);
     assert_eq!(f.mempool.total_ex_mem(), 4 * MAX_TX_UNITS.mem);
     assert_eq!(f.mempool.total_ref_scripts_bytes(), 4 * 100 * 1024);
-    match adapter.submit_tx(CONWAY, &tx_bytes(4, shape, &p)).await {
-        SubmitOutcome::Rejected { reason } => {
-            assert!(reason.contains("MempoolFull"), "{reason}")
-        }
-        other => panic!("the fifth does not fit: {other:?}"),
-    }
+    let fifth = tx_bytes(4, shape, &p);
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            adapter.submit_tx(CONWAY, &fifth)
+        )
+        .await
+        .is_err(),
+        "the fifth does not fit: the submission waits for room"
+    );
     assert_eq!(f.mempool.len(), 4);
 }
 
@@ -798,9 +812,9 @@ async fn n2n_admits_a_tx_of_exactly_max_tx_size_and_refuses_one_over() {
         "the wire length is sizeTxF + 1"
     );
     assert!(exact.len() > 16_384);
-    assert_eq!(f.submit_n2n(&exact), TxAdmission::Accepted);
+    assert_eq!(f.submit_n2n(&exact).await, TxAdmission::Accepted);
     assert_eq!(
-        f.submit_n2n(&tx_bytes(1, shape(over), &p)),
+        f.submit_n2n(&tx_bytes(1, shape(over), &p)).await,
         TxAdmission::Rejected,
         "sizeTxF {over_size} > maxTxSize {at_size}"
     );
@@ -815,6 +829,18 @@ struct CountingValidator {
 }
 
 impl dugite_network::TxValidator for CountingValidator {
+    fn admission_turn(
+        &self,
+        remote: bool,
+    ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+        self.inner.admission_turn(remote)
+    }
+    fn room_version(&self) -> u64 {
+        self.inner.room_version()
+    }
+    fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+        self.inner.room_changed(seen)
+    }
     fn validate_tx(
         &self,
         era_id: u16,
@@ -832,14 +858,14 @@ impl dugite_network::TxValidator for CountingValidator {
     fn max_tx_size(&self) -> Option<u64> {
         self.inner.max_tx_size()
     }
-    fn validate_tx_for_mempool(
+    fn validate_tx_for_admission(
         &self,
         era_id: u16,
         tx_bytes: &[u8],
-    ) -> Result<dugite_network::MempoolCharge, dugite_network::TxValidationError> {
+    ) -> Result<dugite_network::MempoolCharge, dugite_network::AdmissionBlock> {
         self.past_the_bound
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.validate_tx_for_mempool(era_id, tx_bytes)
+        self.inner.validate_tx_for_admission(era_id, tx_bytes)
     }
 }
 
@@ -879,7 +905,8 @@ async fn the_n2n_size_bound_holds_while_a_block_apply_holds_the_ledger() {
         &f.mempool,
         &f.metrics,
         &counting,
-    );
+    )
+    .await;
     assert_eq!(
         counting
             .past_the_bound
@@ -1148,13 +1175,18 @@ enum Lock {
 struct Row {
     name: &'static str,
     locks: Lock,
+    /// Does a tx the pool has no room for make this entry point wait (as `addTx` blocks its
+    /// submitter), rather than be refused? Every submission path does; the two rows that are
+    /// the bare insert, with no queue and no wait, refuse.
+    waits: bool,
+    /// Admit the tx and report whether it was: blocks until the submission is decided.
     admit: fn(&Env, &[u8]) -> bool,
 }
 
 fn the_shared_step(env: &Env, bytes: &[u8], origin: dugite_mempool::TxOrigin) -> bool {
     let tx = dugite_serialization::decode_transaction(CONWAY, bytes).unwrap();
     matches!(
-        super::serve::validate_then_admit(
+        env.rt.block_on(super::serve::validate_then_admit(
             &env.f.validator,
             &env.f.mempool,
             CONWAY,
@@ -1162,7 +1194,7 @@ fn the_shared_step(env: &Env, bytes: &[u8], origin: dugite_mempool::TxOrigin) ->
             tx,
             bytes.len(),
             origin
-        ),
+        )),
         Ok(Ok(_))
     )
 }
@@ -1186,31 +1218,34 @@ fn the_insert(env: &Env, bytes: &[u8], origin: dugite_mempool::TxOrigin) -> bool
 
 const ROWS: &[Row] = &[
     Row {
-        name: "N2C LocalTxSubmission (n2c_on_accepted)",
+        name: "N2C LocalTxSubmission (admit_when_room, n2c_on_accepted)",
         locks: Lock::AllOnly,
+        waits: true,
         admit: |env, bytes| {
-            let Ok(charge) = env.f.validator.validate_tx_for_mempool(CONWAY, bytes) else {
-                return false;
-            };
             let mut on_accepted =
                 super::serve::n2c_on_accepted(&env.f.validator, &env.f.mempool, &env.f.metrics);
-            on_accepted(
-                CONWAY,
-                bytes.to_vec(),
-                charge,
-                env.f.validator.admission_stamp(),
+            matches!(
+                env.rt.block_on(dugite_network::admit_when_room(
+                    "n2c",
+                    &env.f.validator,
+                    false,
+                    CONWAY,
+                    bytes,
+                    |charge, stamp| on_accepted(CONWAY, bytes.to_vec(), charge, stamp),
+                )),
+                Ok(Ok(()))
             )
-            .is_ok()
         },
     },
     Row {
         name: "N2N TxSubmission2 (admit_n2n_tx)",
         locks: Lock::RemoteAndAll,
+        waits: true,
         admit: |env, bytes| {
             let id = dugite_serialization::decode_transaction(CONWAY, bytes)
                 .unwrap()
                 .hash;
-            super::connection_lifecycle::admit_n2n_tx(
+            env.rt.block_on(super::connection_lifecycle::admit_n2n_tx(
                 "127.0.0.1:3001".parse().unwrap(),
                 CONWAY as u8,
                 *id.as_bytes(),
@@ -1218,12 +1253,13 @@ const ROWS: &[Row] = &[
                 &env.f.mempool,
                 &env.f.metrics,
                 &env.f.validator,
-            ) == TxAdmission::Accepted
+            )) == TxAdmission::Accepted
         },
     },
     Row {
         name: "UTxO-RPC submit_tx",
         locks: Lock::AllOnly,
+        waits: true,
         admit: |env, bytes| {
             use dugite_rpc::{LedgerContext, SubmitOutcome};
             matches!(
@@ -1235,21 +1271,25 @@ const ROWS: &[Row] = &[
     Row {
         name: "shared validate_then_admit, Remote",
         locks: Lock::RemoteAndAll,
+        waits: true,
         admit: |env, bytes| the_shared_step(env, bytes, dugite_mempool::TxOrigin::Remote),
     },
     Row {
         name: "shared validate_then_admit, Local",
         locks: Lock::AllOnly,
+        waits: true,
         admit: |env, bytes| the_shared_step(env, bytes, dugite_mempool::TxOrigin::Local),
     },
     Row {
         name: "shared insert admit_validated, Remote",
         locks: Lock::RemoteAndAll,
+        waits: false,
         admit: |env, bytes| the_insert(env, bytes, dugite_mempool::TxOrigin::Remote),
     },
     Row {
         name: "shared insert admit_validated, Local",
         locks: Lock::AllOnly,
+        waits: false,
         admit: |env, bytes| the_insert(env, bytes, dugite_mempool::TxOrigin::Local),
     },
 ];
@@ -1340,9 +1380,12 @@ async fn charge_row(row: &'static Row, p: ProtocolParameters, shape: Shape) {
     }
 }
 
-/// (b) Every entry point refuses a tx that does not fit and evicts nothing, whatever it pays.
+/// (b) A tx that does not fit evicts nothing, whatever it pays. Every submission path makes its
+/// submitter WAIT for room (the bare insert refuses it), and admits it once a tx leaves the pool,
+/// with no resubmission, leaving every other tx where it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn every_admission_entry_point_refuses_when_full_and_evicts_nothing() {
+async fn every_admission_entry_point_waits_when_full_and_evicts_nothing() {
+    use std::time::Duration;
     let p = params();
     let cheap = Shape {
         fee: 3_000_000,
@@ -1362,17 +1405,40 @@ async fn every_admission_entry_point_refuses_when_full_and_evicts_nothing() {
                 .expect("fills the pool");
         }
         let before = pool_snapshot(&env.f.mempool);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (e, b, admit) = (env.clone(), tx_bytes(4, dear, &p), row.admit);
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(admit(&e, &b));
+        });
+        let early = rx.recv_timeout(Duration::from_millis(1500));
+        if !row.waits {
+            assert_eq!(early, Ok(false), "{}: refused, not waiting", row.name);
+            assert_eq!(pool_snapshot(&env.f.mempool), before, "{}", row.name);
+            worker.join().unwrap();
+            continue;
+        }
         assert!(
-            !admit_off_runtime(&env, row, tx_bytes(4, dear, &p)).await,
-            "{}: a tx that does not fit is refused",
+            early.is_err(),
+            "{}: a tx that does not fit waits for room",
             row.name
         );
         assert_eq!(
             pool_snapshot(&env.f.mempool),
             before,
-            "{}: the refusal evicted nothing",
+            "{}: waiting evicted nothing",
             row.name
         );
+        // A block takes the oldest tx: room appears, and the waiting tx is admitted.
+        let first = env.f.mempool.tx_hashes_ordered()[0];
+        env.f.mempool.remove_tx(&first);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(30)),
+            Ok(true),
+            "{}: admitted once there is room, without being submitted again",
+            row.name
+        );
+        assert_eq!(env.f.mempool.len(), 4, "{}", row.name);
+        worker.join().unwrap();
     }
 }
 

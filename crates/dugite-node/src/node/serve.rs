@@ -706,7 +706,7 @@ pub(crate) fn rematch_mempool_to_ledger_era(
 /// re-encoded, and every field only one of the two decoders reads): it is what is relayed and
 /// forged. The tx id and the size both come from the same `tx_bytes` and the matched decode.
 /// The tx is charged its full mempool measure: its bytes and redeemers, and the `charge`
-/// [`TxValidator::validate_tx_for_mempool`] measured. Returns the tx id.
+/// [`TxValidator::validate_tx_for_admission`] measured. Returns the tx id.
 #[cfg(test)]
 pub(crate) fn admit_n2c_tx(
     validator: &dyn TxValidator,
@@ -720,6 +720,9 @@ pub(crate) fn admit_n2c_tx(
             dugite_network::AdmitError::StaleBasis => {
                 TxValidationError::Other("ledger changed during validation, resubmit".to_string())
             }
+            dugite_network::AdmitError::NoRoom => TxValidationError::ConwayMempoolFailure {
+                text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
+            },
             dugite_network::AdmitError::Other(refusal) => *refusal,
         })
     })
@@ -750,16 +753,26 @@ pub(crate) fn admit_n2c_tx_stamped(
         stamp,
     )
     .map(|_| tx_hash)
-    .map_err(|e| match e {
-        dugite_mempool::MempoolError::StaleBasis { .. } => dugite_network::AdmitError::StaleBasis,
-        other => dugite_network::AdmitError::Other(Box::new(mempool_add_refusal(&other))),
-    })
+    .map_err(|e| admit_error_of(&e))
+}
+
+/// What an insert the mempool refused means to the submitter: wait for room
+/// ([`dugite_network::AdmitError::NoRoom`]) when the tx does not fit, validate again when the
+/// Phase-2 basis moved, otherwise the error the submitter is told.
+pub(crate) fn admit_error_of(e: &dugite_mempool::MempoolError) -> dugite_network::AdmitError {
+    use dugite_mempool::MempoolError;
+    match e {
+        MempoolError::StaleBasis { .. } => dugite_network::AdmitError::StaleBasis,
+        MempoolError::Full { .. } => dugite_network::AdmitError::NoRoom,
+        other => dugite_network::AdmitError::Other(Box::new(mempool_add_refusal(other))),
+    }
 }
 
 /// The rejection a local client gets when the mempool refuses a tx the ledger accepted.
 ///
-/// No room: [`dugite_network::MEMPOOL_FULL_TEXT`] (see there; cardano-node would block). Any
-/// other refusal keeps the generic `ConwayMempoolFailure` it was sent with before.
+/// No room: [`dugite_network::MEMPOOL_FULL_TEXT`] (see there; the submission paths wait for
+/// room instead, so only a non-waiting judgement reports it). Any other refusal keeps the
+/// generic `ConwayMempoolFailure` it was sent with before.
 pub(crate) fn mempool_add_refusal(e: &dugite_mempool::MempoolError) -> TxValidationError {
     use dugite_mempool::MempoolError;
     match e {
@@ -772,7 +785,7 @@ pub(crate) fn mempool_add_refusal(e: &dugite_mempool::MempoolError) -> TxValidat
     }
 }
 
-/// The admission the N2C LocalTxSubmission server runs for a tx `validate_tx_for_mempool`
+/// The admission the N2C LocalTxSubmission server runs for a tx `validate_tx_for_admission`
 /// accepted: the `on_accepted` of
 /// [`dugite_network::protocol::local_tx_submission::server::LocalTxSubmissionServer::run`].
 /// It admits through [`admit_n2c_tx_stamped`] with the charge the validator measured and the stamp the
@@ -806,23 +819,27 @@ pub(crate) fn n2c_on_accepted<'a>(
     }
 }
 
-/// Validate a tx for the mempool and admit it, validating it AGAIN (at most
-/// [`dugite_network::MAX_STALE_BASIS_RETRIES`] times) when the mempool's Phase-2 generation
-/// moved between the validation and the insert. `Err(StaleBasis)` only when it kept moving.
-/// The one loop N2N TxSubmission2 admission runs.
+/// Admit a tx a peer delivered over N2N TxSubmission2 as Haskell's `addTxs` does: queue behind
+/// the other submitters (a peer's submitter queues on both fairness queues), judge the tx, and
+/// insert it; when the pool has no room wait until it changes and judge the tx again against the
+/// ledger as it then is; when the Phase-2 generation moved between the validation and the
+/// insert, judge it again (at most [`dugite_network::MAX_STALE_BASIS_RETRIES`] more times).
+/// See [`dugite_network::admit_when_room`]. The one loop N2N TxSubmission2 admission runs.
 ///
-/// Each attempt judges the tx with [`TxValidator::validate_tx_for_mempool`] (the mempool's
+/// Each attempt judges the tx with [`TxValidator::validate_tx_for_admission`] (the mempool's
 /// capacity, then the ledger), keeps the [`MempoolCharge`] it measured, and inserts through
-/// [`admit_validated`] with the caller's `origin` (`Remote` for N2N: it takes the remote
-/// fairness lock).
+/// [`admit_validated`] with the caller's `origin`.
 ///
 /// `tx` is the caller's decode of `tx_bytes` and is moved into the mempool, not copied. The
-/// mempool consumes it even when it refuses a stale insert, so a retry decodes the bytes again
-/// the way the validator just matched them (`matchTx` in the ledger's era, which a basis change
-/// at a hard fork can have moved).
+/// mempool consumes it even when it refuses an insert, so a later attempt decodes the bytes
+/// again the way the validator just matched them (`matchTx` in the ledger's era, which a basis
+/// change at a hard fork can have moved).
+///
+/// `Ok(Err(..))` is a tx that was judged but could not be inserted: a duplicate input, or a
+/// basis that kept moving. The outer `Err` is the validator's rejection.
 // `TxValidationError` is the error type of every `TxValidator`; it is large by design.
 #[allow(clippy::result_large_err)]
-pub(crate) fn validate_then_admit(
+pub(crate) async fn validate_then_admit(
     validator: &dyn TxValidator,
     mempool: &dugite_mempool::Mempool,
     era_id: u16,
@@ -830,32 +847,35 @@ pub(crate) fn validate_then_admit(
     tx: dugite_primitives::transaction::Transaction,
     size_bytes: usize,
     origin: dugite_mempool::TxOrigin,
-) -> Result<Result<dugite_mempool::MempoolAddResult, dugite_mempool::MempoolError>, TxValidationError>
+) -> Result<Result<dugite_mempool::MempoolAddResult, dugite_network::AdmitError>, TxValidationError>
 {
     let mut first = Some(tx);
-    dugite_network::retry_on_stale_basis("n2n", || {
-        // The stamp is read BEFORE the validator reads the ledger.
-        let stamp = validator.admission_stamp();
-        let charge = match validator.validate_tx_for_mempool(era_id, tx_bytes) {
-            Ok(charge) => charge,
-            Err(e) => return Ok(Err(e)),
-        };
-        let tx = match first.take() {
-            Some(tx) => tx,
-            None => {
-                let ledger_era = validator.ledger_era_id().unwrap_or(era_id);
-                match match_tx(era_id, ledger_era, tx_bytes) {
-                    Ok((_, tx)) => tx,
-                    Err(e) => return Ok(Err(TxValidationError::Other(format!("{e:?}")))),
+    dugite_network::admit_when_room(
+        "n2n",
+        validator,
+        origin == dugite_mempool::TxOrigin::Remote,
+        era_id,
+        tx_bytes,
+        |charge, stamp| {
+            let tx = match first.take() {
+                Some(tx) => tx,
+                None => {
+                    let ledger_era = validator.ledger_era_id().unwrap_or(era_id);
+                    match match_tx(era_id, ledger_era, tx_bytes) {
+                        Ok((_, tx)) => tx,
+                        Err(e) => {
+                            return Err(dugite_network::AdmitError::Other(Box::new(
+                                TxValidationError::Other(format!("{e:?}")),
+                            )))
+                        }
+                    }
                 }
-            }
-        };
-        match admit_validated(mempool, tx.hash, tx, size_bytes, charge, origin, stamp) {
-            Err(stale @ dugite_mempool::MempoolError::StaleBasis { .. }) => Err(stale),
-            admitted => Ok(Ok(admitted)),
-        }
-    })
-    .unwrap_or_else(|stale| Ok(Err(stale)))
+            };
+            admit_validated(mempool, tx.hash, tx, size_bytes, charge, origin, stamp)
+                .map_err(|e| admit_error_of(&e))
+        },
+    )
+    .await
 }
 
 /// THE insert of every admission path (N2N TxSubmission2, N2C LocalTxSubmission, UTxO-RPC):
@@ -906,21 +926,100 @@ impl TxValidator for LedgerTxValidator {
     }
 
     fn validate_tx(&self, era_id: u16, tx_bytes: &[u8]) -> Result<(), TxValidationError> {
-        self.validate(era_id, tx_bytes, false).map(|_| ())
+        self.validate(era_id, tx_bytes, false)
+            .map(|_| ())
+            .map_err(Self::rejection_of)
     }
 
-    fn validate_tx_for_mempool(
+    fn validate_tx_for_admission(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
+        // A refusal was counted where it was given; a tx that waits for room is not refused.
+        self.validate(era_id, tx_bytes, true)
+    }
+
+    fn admission_turn(
+        &self,
+        remote: bool,
+    ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+        Box::pin(async move {
+            match self.mempool.as_ref() {
+                Some(mempool) => {
+                    let origin = if remote {
+                        dugite_mempool::TxOrigin::Remote
+                    } else {
+                        dugite_mempool::TxOrigin::Local
+                    };
+                    dugite_network::AdmissionTurn::holding(
+                        mempool.enter_admission_queue(origin).await,
+                    )
+                }
+                None => dugite_network::AdmissionTurn::default(),
+            }
+        })
+    }
+
+    fn room_version(&self) -> u64 {
+        self.mempool.as_ref().map_or(0, |m| m.room_version())
+    }
+
+    fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+        Box::pin(async move {
+            match self.mempool.as_ref() {
+                Some(mempool) => mempool.room_changed(seen).await,
+                // No mempool (only a test validator): no room ever changes.
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+impl LedgerTxValidator {
+    /// What `validate_tx` reports for a block. It never asks for the capacity judgement, so a
+    /// block is always a rejection; `NoRoom` is not reachable here and is reported as an
+    /// internal error, never as a full mempool.
+    fn rejection_of(block: dugite_network::AdmissionBlock) -> TxValidationError {
+        match block {
+            dugite_network::AdmissionBlock::Rejected(e) => e,
+            dugite_network::AdmissionBlock::NoRoom => {
+                debug_assert!(false, "validate_tx does not judge the mempool's capacity");
+                TxValidationError::Other(
+                    "internal error: mempool capacity judged for a plain validation".to_string(),
+                )
+            }
+        }
+    }
+
+    /// The judgement a test makes of a tx that does not wait for room: a tx that does not fit
+    /// is refused with the mempool-full `ConwayMempoolFailure`. Production submission paths
+    /// cannot reach it (they wait: `validate_tx_for_admission`).
+    #[cfg(test)]
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn validate_tx_for_mempool(
         &self,
         era_id: u16,
         tx_bytes: &[u8],
     ) -> Result<MempoolCharge, TxValidationError> {
         self.validate(era_id, tx_bytes, true)
+            .map_err(|block| match block {
+                dugite_network::AdmissionBlock::Rejected(e) => e,
+                dugite_network::AdmissionBlock::NoRoom => {
+                    self.metrics
+                        .transactions_rejected
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    TxValidationError::ConwayMempoolFailure {
+                        text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
+                    }
+                }
+            })
     }
-}
 
-impl LedgerTxValidator {
     /// `validate_tx`, and with `for_mempool` the mempool admission `validate_tx_for_mempool`:
     /// the tx's measure and the mempool's capacity are judged first, in `pureTryAddTx`'s order.
+    /// A tx that does not fit is [`AdmissionBlock::NoRoom`](dugite_network::AdmissionBlock):
+    /// the submitter waits (Haskell blocks it) and judges the tx again.
     // The body of the `TxValidator` methods, which return `TxValidationError` unboxed (the
     // trait's contract); boxing it here would only be unboxed again by both callers.
     #[allow(clippy::result_large_err)]
@@ -929,7 +1028,7 @@ impl LedgerTxValidator {
         era_id: u16,
         tx_bytes: &[u8],
         for_mempool: bool,
-    ) -> Result<MempoolCharge, TxValidationError> {
+    ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
         // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
         // its `[era, tag24(tx)]` envelope names (`dispatchDecoder`; a failure there, an unknown
@@ -959,7 +1058,7 @@ impl LedgerTxValidator {
         let (_, tx) = match matched {
             Ok(matched) => matched,
             Err(MatchTxError::Codec(reason)) => {
-                return Err(TxValidationError::DecodeFailed { reason });
+                return Err(TxValidationError::DecodeFailed { reason }.into());
             }
             Err(MatchTxError::WrongEra) => {
                 let tx_era = dugite_primitives::era::Era::from_era_index(era_id);
@@ -975,7 +1074,8 @@ impl LedgerTxValidator {
                         .unwrap_or_else(|| format!("UnknownEra{era_id}")),
                     ledger_era_index: ledger_era.to_era_index() as u8,
                     ledger_era_name: ledger_era.to_string(),
-                });
+                }
+                .into());
             }
         };
 
@@ -1056,7 +1156,8 @@ impl LedgerTxValidator {
         // `maxTxSize` or `maxTxExUnits` is rejected with that one error), the capacity for that
         // measure (L227-236), `txMeasurePhase2` (L348-369: reference-script bytes over the
         // per-tx limit, the one error), the capacity for the full measure (L383-425), and only
-        // then `validateNewTransaction` (L431). Where Haskell blocks for room, dugite refuses.
+        // then `validateNewTransaction` (L431). Where Haskell blocks for room, this reports
+        // `NoRoom` and the submitter waits.
         let mut charge = MempoolCharge::default();
         if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
             let pp = &ledger.epochs.protocol_params;
@@ -1069,11 +1170,8 @@ impl LedgerTxValidator {
                 )
             };
             let no_room = |e: dugite_mempool::MempoolError| {
-                tracing::debug!(tx_hash = %tx.hash, reason = %e, "tx refused: mempool full");
-                self.metrics
-                    .transactions_rejected
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                mempool_add_refusal(&e)
+                tracing::debug!(tx_hash = %tx.hash, reason = %e, "tx does not fit the mempool");
+                dugite_network::AdmissionBlock::NoRoom
             };
             let phase1 = dugite_mempool::capacity::measure_phase1(&tx, tx_size, pp, ledger_era)
                 .map_err(reject_measure)?;
@@ -1114,7 +1212,7 @@ impl LedgerTxValidator {
             // the very same code at the same protocol version.
             dugite_tx_admission::rejection_from_validation_errors(errors, &tx, &utxo_view, pv_major)
         });
-        match (mempool_refusal, verdict) {
+        let judged = match (mempool_refusal, verdict) {
             (None, verdict) => verdict.map(|()| charge),
             // `trans LEDGER` still runs after the MEMPOOL failure, so its failures follow.
             (Some(refusal), Ok(())) => {
@@ -1124,7 +1222,8 @@ impl LedgerTxValidator {
                 Err(refusal)
             }
             (Some(refusal), Err(rest)) => Err(TxValidationError::Multiple(vec![refusal, rest])),
-        }
+        };
+        judged.map_err(dugite_network::AdmissionBlock::Rejected)
     }
 }
 
@@ -3187,6 +3286,27 @@ mod n2c_admission_stamp_tests {
             }
             Ok(())
         }
+        fn admission_turn(
+            &self,
+            remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(async move {
+                let origin = if remote {
+                    dugite_mempool::TxOrigin::Remote
+                } else {
+                    dugite_mempool::TxOrigin::Local
+                };
+                dugite_network::AdmissionTurn::holding(
+                    self.mempool.enter_admission_queue(origin).await,
+                )
+            })
+        }
+        fn room_version(&self) -> u64 {
+            self.mempool.room_version()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move { self.mempool.room_changed(seen).await })
+        }
     }
 
     fn conway_fixture_tx() -> (Vec<u8>, dugite_primitives::hash::Hash32) {
@@ -3269,15 +3389,23 @@ mod n2c_admission_stamp_tests {
         assert!(pooled);
     }
 
-    /// A pool with no room answers over the real LocalTxSubmission server with `MsgRejectTx`
-    /// carrying [`dugite_network::MEMPOOL_FULL_TEXT`] (the validator accepts the tx; the
-    /// refusal is the mempool's), and the tx is not pooled.
+    /// A pool with no room makes the real LocalTxSubmission server WAIT (Haskell blocks the
+    /// submitter): no reply while the pool is full, nothing pooled, and then, once a tx leaves,
+    /// `MsgAcceptTx` and the tx is pooled. Before, the client was sent `MsgRejectTx` at once.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_full_pool_rejects_over_the_wire_with_the_mempool_full_text() {
+    async fn a_full_pool_makes_the_submitter_wait_over_the_wire() {
         let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig {
-            max_transactions: 0,
+            max_transactions: 1,
             ..Default::default()
         }));
+        let resident = dugite_primitives::hash::Hash32::from_bytes([0xCC; 32]);
+        mempool
+            .add_tx(
+                resident,
+                dugite_primitives::transaction::Transaction::empty_with_hash(resident),
+                200,
+            )
+            .expect("fills the pool");
         let validator = Arc::new(AdvancesWhileValidating {
             mempool: mempool.clone(),
             validations: AtomicUsize::new(0),
@@ -3304,19 +3432,27 @@ mod n2c_admission_stamp_tests {
             .send(Bytes::from(submit(6, &bytes)))
             .await
             .unwrap();
-        let (_, _, reply) = egress_rx.recv().await.expect("a reply");
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), egress_rx.recv())
+                .await
+                .is_err(),
+            "no reply while the pool is full: the client waits"
+        );
+        assert!(!mempool.contains(&hash));
+        assert!(mempool.contains(&resident), "waiting evicts nothing");
+
+        mempool.remove_tx(&resident);
+        let (_, _, reply) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), egress_rx.recv())
+                .await
+                .expect("answered once there is room")
+                .expect("a reply");
         let mut d = minicbor::Decoder::new(&reply);
         d.array().unwrap();
-        assert_eq!(d.u64().unwrap(), TAG_REJECT_TX, "MsgRejectTx");
-        let text = dugite_network::MEMPOOL_FULL_TEXT.as_bytes();
-        assert!(
-            reply.windows(text.len()).any(|w| w == text),
-            "the rejection names the full mempool: {}",
-            hex::encode(&reply)
-        );
+        assert_eq!(d.u64().unwrap(), TAG_ACCEPT_TX, "MsgAcceptTx");
+        assert!(mempool.contains(&hash));
         drop(ingress_tx);
         server.await.unwrap().expect("server ends cleanly");
-        assert!(!mempool.contains(&hash));
     }
 
     /// A basis that keeps moving is bounded: the original attempt plus the retries, then

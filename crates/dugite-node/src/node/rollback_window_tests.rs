@@ -53,7 +53,7 @@ async fn forge_with(
     .1
 }
 
-async fn block_on(
+pub(super) async fn block_on(
     h: &mut Harness,
     from: u64,
     block_no: u64,
@@ -1430,17 +1430,66 @@ async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_ad
     )
     .expect("decodes");
     let hash = honest.hash;
-    let mut overtaken = 0;
-    let admitted = dugite_network::retry_on_stale_basis("f1", || {
-        let stamp = h.node.mempool.phase2_generation();
-        if overtaken < events {
-            overtaken += 1;
-            h.node.mempool.advance_phase2_generation();
+    // The validator advances the generation while it validates, as a block applied meanwhile
+    // does, for the first `events` attempts.
+    struct Overtaken {
+        mempool: std::sync::Arc<dugite_mempool::Mempool>,
+        left: std::sync::atomic::AtomicU64,
+    }
+    impl dugite_network::TxValidator for Overtaken {
+        // A single submitter: an explicit empty turn.
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
         }
-        h.node
-            .mempool
-            .add_tx_at_generation(hash, honest.clone(), 200, stamp)
-    });
+        fn room_version(&self) -> u64 {
+            self.mempool.room_version()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move { self.mempool.room_changed(seen).await })
+        }
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            use std::sync::atomic::Ordering::SeqCst;
+            if self.left.load(SeqCst) > 0 {
+                self.left.fetch_sub(1, SeqCst);
+                self.mempool.advance_phase2_generation();
+            }
+            Ok(())
+        }
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.mempool.phase2_generation())
+        }
+    }
+    let validator = Overtaken {
+        mempool: h.node.mempool.clone(),
+        left: std::sync::atomic::AtomicU64::new(events),
+    };
+    let admitted = dugite_network::admit_when_room(
+        "f1",
+        &validator,
+        false,
+        Era::Babbage.to_era_index() as u16,
+        b"",
+        |_charge, stamp| {
+            h.node
+                .mempool
+                .add_tx_at_generation(
+                    hash,
+                    honest.clone(),
+                    200,
+                    stamp.expect("the validator reads a stamp"),
+                )
+                .map_err(|e| super::serve::admit_error_of(&e))
+        },
+    )
+    .await
+    .expect("not rejected");
     assert!(
         admitted.is_ok(),
         "an honest tx survives a slow-path switch: {admitted:?}"
