@@ -465,7 +465,8 @@ async fn startup_replay_discards_an_undecodable_stored_block() {
         restarted_with_stored_copy(true, |honest, _| honest.to_vec()).await;
     {
         let mut db = h.node.chain_db.write().await;
-        db.remove_volatile_blocks_durable(&[*stored.hash()]);
+        db.remove_volatile_blocks_durable(&[*stored.hash()])
+            .unwrap();
         db.add_block(
             *stored.hash(),
             stored.slot(),

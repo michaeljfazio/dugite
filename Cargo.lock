@@ -1895,6 +1895,7 @@ dependencies = [
  "dugite-serialization",
  "fs2",
  "io-uring",
+ "libc",
  "memmap2",
  "rand 0.9.4",
  "serde",

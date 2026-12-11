@@ -116,6 +116,59 @@ struct ActiveChunk {
     pending_blocks: HashMap<Hash32, Vec<u8>>,
 }
 
+/// Whether a directory fsync failed because the filesystem does not support
+/// fsync on a directory (`EINVAL`, `ENOTSUP`, `EOPNOTSUPP`), as opposed to a
+/// real I/O error. Only the former is tolerated.
+fn dir_fsync_unsupported(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(code) if code == libc::EINVAL || code == libc::ENOTSUP || code == libc::EOPNOTSUPP
+    )
+}
+
+/// fsync a directory so the entries of the files created in it are durable.
+///
+/// The ONE directory sync every ImmutableDB path uses (the durability handle,
+/// the primary index, the open-time tail sync). A filesystem that cannot fsync
+/// a directory is tolerated with a single WARN; every other error, a failure to
+/// open the directory included, is returned.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+        Err(e) if dir_fsync_unsupported(&e) => {
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "ImmutableDB: this filesystem cannot fsync a directory; chunk file \
+                     creations are not made durable by directory sync"
+                );
+            }
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+/// Ordered log of durability events, for tests that must show one happens
+/// before another (a copy of a directory cannot model fsync).
+#[cfg(test)]
+pub(crate) mod test_events {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static LOG: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(event: &'static str) {
+        LOG.with(|l| l.borrow_mut().push(event));
+    }
+
+    pub(crate) fn take() -> Vec<&'static str> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
+}
+
 /// What a [`DurabilityHandle`] syncs: the active chunk's write buffer, its
 /// data file, its secondary index and (once, after the files were created) the
 /// directory holding them.
@@ -139,7 +192,7 @@ pub struct DurabilityHandle {
     target: Arc<Mutex<Option<SyncTarget>>>,
     /// Test hook: make `make_durable` fail while a chunk is published.
     #[cfg(test)]
-    fail_sync: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) fail_sync: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DurabilityHandle {
@@ -171,7 +224,7 @@ impl DurabilityHandle {
             target.secondary.sync_data()?;
             // A file's data is not durable until its directory entry is.
             if !target.dir_synced {
-                std::fs::File::open(&target.dir)?.sync_all()?;
+                sync_dir(&target.dir)?;
                 target.dir_synced = true;
             }
         }
@@ -2199,6 +2252,33 @@ impl ImmutableDB {
         Ok(())
     }
 
+    /// Make the tail chunk, its secondary index and the directory durable.
+    ///
+    /// Opening does not fsync a pristine tail chunk, so after a crash the blocks
+    /// flushed into it may be in the page cache only. Anything that durably
+    /// drops the WAL entries of such blocks (the open-time prune) must run
+    /// after this, and refuse if it fails. A no-op for a read-only open or an
+    /// empty store.
+    pub fn sync_tail(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        test_events::record("tail_sync");
+        if self.chunk_size.is_none() {
+            return Ok(());
+        }
+        if let Some(chunk) = self.last_chunk_on_disk {
+            for ext in ["chunk", "secondary"] {
+                let path = self.dir.join(format!("{chunk:05}.{ext}"));
+                match std::fs::File::open(&path) {
+                    Ok(f) => f.sync_all()?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            sync_dir(&self.dir)?;
+        }
+        Ok(())
+    }
+
     /// A handle that makes the blocks appended so far durable; see
     /// [`DurabilityHandle`].
     pub fn durability_handle(&self) -> DurabilityHandle {
@@ -2399,11 +2479,7 @@ impl ImmutableDB {
             file.get_ref().sync_data()?;
         }
         std::fs::rename(&tmp_path, &primary_path)?;
-        // Best-effort directory sync: a filesystem that does not support
-        // opening a directory for sync must not fail the write.
-        if let Ok(dirf) = std::fs::File::open(dir) {
-            let _ = dirf.sync_all();
-        }
+        sync_dir(dir)?;
 
         debug!(
             chunk = chunk_num,
@@ -2651,6 +2727,58 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         vol.compact_wal();
         assert!(std::fs::read(&wal_path).unwrap().len() < before.len());
+    }
+
+    /// Only "directory fsync unsupported" errnos are tolerated; a real I/O
+    /// error is not.
+    #[test]
+    fn dir_fsync_classifier_tolerates_only_unsupported_errnos() {
+        for code in [libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP] {
+            assert!(dir_fsync_unsupported(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        for code in [libc::EIO, libc::ENOSPC, libc::EACCES, libc::ENOENT] {
+            assert!(!dir_fsync_unsupported(&std::io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        assert!(!dir_fsync_unsupported(&std::io::Error::other("no errno")));
+    }
+
+    /// A failed roll keeps the chunk active (its sync failed, so its data may
+    /// not be durable): two failed rolls, then an append into the same chunk,
+    /// then a successful roll. Without the restore, the append after the
+    /// failed roll tries to recreate chunk 0 and fails.
+    #[test]
+    fn failed_roll_restores_the_active_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut imm = ImmutableDB::open_for_writing(dir.path(), 100).unwrap();
+        let handle = imm.durability_handle();
+        let block = |n: u8| Hash32::from_bytes([n; 32]);
+        imm.append_block(10, 1, &block(1), &[0x82, 1, 1, 1], false)
+            .unwrap();
+
+        handle
+            .fail_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for n in [2u8, 3] {
+            assert!(imm
+                .append_block(150, n as u64, &block(n), &[0x82, 1, n, n], false)
+                .is_err());
+        }
+        // Still in chunk 0.
+        imm.append_block(20, 2, &block(4), &[0x82, 1, 4, 4], false)
+            .unwrap();
+
+        handle
+            .fail_sync
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        imm.append_block(150, 3, &block(5), &[0x82, 1, 5, 5], false)
+            .unwrap();
+        for n in [1u8, 4, 5] {
+            assert!(imm.get_block(&block(n)).is_some(), "block {n} readable");
+        }
     }
 
     /// Build a minimal chunk file + secondary index for testing.

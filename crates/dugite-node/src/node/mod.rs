@@ -4072,7 +4072,19 @@ impl Node {
                              truncating it to the ledger tip and dropping the stored copies, \
                              which are fetched and validated again"
                         );
-                        db.remove_volatile_blocks_durable(&removed);
+                        if let Err(e) = db.remove_volatile_blocks_durable(&removed) {
+                            // Refused: the stored copies stay in the WAL. Take them
+                            // out of memory so they are not selected again; the
+                            // ledger replay validates anything that comes back.
+                            warn!(
+                                error = %e,
+                                "Could not durably drop the stored copies past the ledger tip; \
+                                 dropped from memory only"
+                            );
+                            for hash in &removed {
+                                db.remove_volatile_block(hash);
+                            }
+                        }
                     }
                     Err(e) => error!(
                         error = %e,
@@ -7998,9 +8010,20 @@ impl Node {
             if let Err(e) = db.rollback_to_point(parent) {
                 error!(error = %e, "Discarding a stored block copy: volatile rollback to parent failed");
             }
-            // DURABLE removal: the WAL is rewritten, so the bad bytes do not
-            // come back under the honest hash after a restart.
-            db.remove_volatile_blocks_durable(&[bad_hash]);
+            // Durable removal: the WAL is rewritten, so the bad bytes do not
+            // come back under the honest hash after a restart. The rewrite can
+            // be refused (the flushed blocks could not be made durable in the
+            // ImmutableDB first); then the block is removed from memory only, so
+            // it is not selected again now, and may return after a restart.
+            if let Err(e) = db.remove_volatile_blocks_durable(&[bad_hash]) {
+                warn!(
+                    error = %e,
+                    hash = %bad_hash.to_hex(),
+                    "Discarding a stored block copy: the WAL rewrite was refused; the bad \
+                     bytes are removed from memory only and may return after a restart"
+                );
+                db.remove_volatile_block(&bad_hash);
+            }
         }
         self.rollback_ledger_logged(parent, "caller").await;
         let peer = match culprit {

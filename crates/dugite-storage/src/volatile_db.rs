@@ -234,6 +234,8 @@ impl WalWriter {
         if self.durability_hold {
             return Err(durability_hold_error());
         }
+        #[cfg(test)]
+        crate::immutable_db::test_events::record("wal_rewrite");
         // Write to a temp file, then rename for atomicity
         let tmp_path = self.path.with_extension("tmp");
         {
@@ -870,8 +872,7 @@ impl VolatileDB {
 
     /// Whether any orphaned block's GC delay has expired, i.e. whether
     /// [`gc_orphaned_blocks`] would rewrite the WAL.
-    fn gc_would_rewrite_wal(&self) -> bool {
-        let now = Instant::now();
+    fn gc_would_rewrite_wal(&self, now: Instant) -> bool {
         // Same count as `gc_orphaned_blocks`, which rewrites whenever any
         // scheduled entry has expired (a re-adopted block included).
         self.gc_schedule
@@ -1301,7 +1302,9 @@ impl VolatileDB {
             })
             .collect();
         if !unreachable.is_empty() {
-            self.remove_blocks_by_hashes(&unreachable);
+            if let Err(e) = self.remove_blocks_by_hashes(&unreachable) {
+                warn!(error = %e, "VolatileDB: open-time prune refused");
+            }
         }
         outcome
     }
@@ -1322,9 +1325,16 @@ impl VolatileDB {
     /// crash recovery cannot reconstruct the post-removal set by pruning, so
     /// the WAL must be made durable immediately.  For the hot volatile→immutable
     /// flush path use [`remove_flushed_blocks`], which defers the rewrite.
-    pub fn remove_blocks_by_hashes(&mut self, hashes: &[Hash32]) {
+    ///
+    /// Returns an error, with memory and the WAL untouched, when the WAL rewrite
+    /// is refused (the flushed blocks cannot be made durable first). A caller
+    /// that must stop a block being selected anyway removes it from memory with
+    /// [`Self::remove_block`].
+    pub fn remove_blocks_by_hashes(&mut self, hashes: &[Hash32]) -> io::Result<()> {
         if self.refuse_while_flush_unsynced("remove_blocks_by_hashes") {
-            return;
+            return Err(io::Error::other(
+                "WAL rewrite refused: flushed blocks are not durable in the ImmutableDB",
+            ));
         }
         self.remove_blocks_in_memory(hashes);
 
@@ -1339,6 +1349,7 @@ impl VolatileDB {
                 warn!(error = %e, "WAL: failed to rewrite after canonical flush");
             }
         }
+        Ok(())
     }
 
     /// Flush-path block removal that DEFERS WAL reclamation to slack-gated
@@ -2303,10 +2314,11 @@ impl VolatileDB {
 
     /// GC orphaned fork blocks whose delay has expired. Returns count removed.
     pub fn gc_orphaned_blocks(&mut self) -> usize {
-        if self.gc_would_rewrite_wal() && self.refuse_while_flush_unsynced("gc_orphaned_blocks") {
+        let now = Instant::now();
+        if self.gc_would_rewrite_wal(now) && self.refuse_while_flush_unsynced("gc_orphaned_blocks")
+        {
             return 0;
         }
-        let now = Instant::now();
         let expired: Vec<Hash32> = self
             .gc_schedule
             .iter()
@@ -2615,7 +2627,7 @@ mod tests {
             } else if op < 88 {
                 let k = 1 + next(&mut rng) % 6;
                 let subset: Vec<Hash32> = (0..k).map(|_| hn(1 + next(&mut rng) % span)).collect();
-                db.remove_blocks_by_hashes(&subset);
+                db.remove_blocks_by_hashes(&subset).unwrap();
             } else if op < 97 {
                 let slot = next(&mut rng) as u64 % (counter as u64 + 2);
                 db.remove_blocks_up_to_slot(slot);
@@ -4383,7 +4395,7 @@ mod tests {
 
         // Remove 3 blocks (simulating flush_to_immutable removing them from memory)
         let hashes_to_remove: Vec<Hash32> = blocks[..3].iter().map(|(h, ..)| *h).collect();
-        db.remove_blocks_by_hashes(&hashes_to_remove);
+        db.remove_blocks_by_hashes(&hashes_to_remove).unwrap();
 
         let size_after_flush = std::fs::metadata(&wal_path).unwrap().len();
         assert!(
@@ -4466,7 +4478,7 @@ mod tests {
         let (mut db, mk) = flushed_wal_fixture(tmp.path(), Durability::NoImmutableStore);
         let wal_before = std::fs::read(&wal_path).unwrap();
 
-        db.remove_blocks_by_hashes(&[mk(4).0]);
+        assert!(db.remove_blocks_by_hashes(&[mk(4).0]).is_err());
         assert!(db.has_block(&mk(4).0), "refused removal kept the block");
         assert!(db.rollback_and_prune(0, None).is_empty());
         assert!(db.remove_blocks_up_to_slot(1000).is_empty());
@@ -4496,7 +4508,7 @@ mod tests {
             Durability::Store(crate::immutable_db::DurabilityHandle::default()),
         );
         let wal_before = std::fs::read(&wal_path).unwrap().len();
-        db.remove_blocks_by_hashes(&[mk(4).0]);
+        db.remove_blocks_by_hashes(&[mk(4).0]).unwrap();
         assert!(!db.has_block(&mk(4).0));
         assert!(std::fs::read(&wal_path).unwrap().len() < wal_before);
         assert!(!db.flushed_pending_durability());
@@ -4509,11 +4521,11 @@ mod tests {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let h = Hash32::from_bytes([7; 32]);
         db.gc_schedule.insert(h, Instant::now());
-        assert!(!db.gc_would_rewrite_wal(), "not expired yet");
+        assert!(!db.gc_would_rewrite_wal(Instant::now()), "not expired yet");
         db.expire_gc_schedule_for_test();
         // On the selected chain (re-adopted): still counted.
         db.selected_chain.push(h);
-        assert!(db.gc_would_rewrite_wal());
+        assert!(db.gc_would_rewrite_wal(Instant::now()));
     }
 
     /// Fix 1 (incremental WAL): the hot flush path (`remove_flushed_blocks`)

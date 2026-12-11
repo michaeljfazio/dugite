@@ -108,7 +108,8 @@ fn crash_after_durable_volatile_removal_loses_nothing() {
     let image = tempfile::tempdir().unwrap();
     let mut db = flushed_store(dir.path());
     let before = wal_len(dir.path());
-    db.remove_volatile_blocks_durable(&[make_hash(BLOCKS)]);
+    db.remove_volatile_blocks_durable(&[make_hash(BLOCKS)])
+        .unwrap();
     assert!(
         wal_len(dir.path()) < before,
         "the removal must have rewritten the WAL (the hold released)"
@@ -153,6 +154,33 @@ fn praos_header(n: u64) -> dugite_primitives::block::BlockHeader {
         header_protocol: HeaderProtocol::Praos,
         prev_nonce: None,
     }
+}
+
+/// A chunk roll between the first flush and the compaction: the second flush
+/// appends into new chunks (a chunk is `10 * k` = 30 slots here), then the WAL
+/// is compacted. The blocks of both flushes must survive a crash image.
+#[test]
+fn chunk_roll_between_flush_and_compaction_loses_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = tempfile::tempdir().unwrap();
+    let mut db = flushed_store(dir.path());
+    for i in BLOCKS + 1..=BLOCKS + 3 {
+        db.add_block(
+            make_hash(i),
+            SlotNo(i * 10),
+            BlockNo(i),
+            make_hash(i - 1),
+            format!("block-{i}").into_bytes(),
+        )
+        .unwrap();
+    }
+    assert_eq!(db.flush_to_immutable().unwrap(), 3);
+    let before = wal_len(dir.path());
+    db.compact_volatile_wal();
+    assert!(wal_len(dir.path()) < before);
+    copy_dir(dir.path(), &image.path().join("db"));
+    drop(db);
+    assert_no_block_lost(&image.path().join("db"), BLOCKS + 3);
 }
 
 /// EVERY public `ChainDB` method that appends a block to the volatile store
