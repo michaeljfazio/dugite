@@ -626,7 +626,9 @@ impl Mempool {
             self.update_capacity_from_params(pp, era);
         }
         // A live hash is listed once in the order (re-admission removes the old entry), so
-        // this dedupe is a guard that must not change the result.
+        // this dedupe normally does nothing. It stays as a guard for a pre-existing race: a
+        // removal of T between `txs.insert` and the order update in `add_tx_inner` can leave
+        // a ghost entry next to the new one.
         let before = {
             let mut seen = std::collections::HashSet::new();
             let mut order = self.tx_hashes_ordered();
@@ -844,23 +846,26 @@ impl Mempool {
         // Re-admission takes the old entry out and appends a fresh one, so a live hash is
         // listed exactly once and at the END, as Haskell's TxSeq gives a re-added tx a new
         // ticket. (Keeping the stale entry would put a re-admitted tx before the parent it
-        // now depends on.) Removing from a VecDeque is O(n); the order holds at most a few
-        // thousand live entries, and this runs only on re-admission of a removed hash.
-        let was_tombstoned = self.order_tombstones.write().remove(&tx_hash);
-        // G5: cap the order VecDeque to prevent unbounded growth under
-        // adversarial add/evict cycling.  Compact first (cheap when below
-        // threshold), then enforce the hard cap.
+        // now depends on.) Removing from a VecDeque is O(n); the order holds at most about
+        // 2 x max_transactions entries (compaction at 50% tombstones), and this runs only
+        // on re-admission of a removed hash.
+        //
+        // G5: cap the order VecDeque to prevent unbounded growth under adversarial
+        // add/evict cycling. Compact first (cheap when below threshold), then do the
+        // tombstone removal, the stale-entry removal and the push under ONE order guard, so
+        // no reader sees the re-admitted tx live at its old place. Lock order is order, then
+        // tombstones, as in `maybe_compact_order`.
         self.maybe_compact_order();
         {
             let mut order = self.order.write();
-            if was_tombstoned {
+            let mut tombstones = self.order_tombstones.write();
+            if tombstones.remove(&tx_hash) {
                 order.retain(|h| h != &tx_hash);
             }
             if order.len() >= ORDER_DEQUE_MAX {
                 // Hard cap hit: drop every tombstoned entry now. A live entry is never
                 // popped (that would hide a pooled tx from the forge and the monitor); the
                 // live count is bounded by the count limit, so this is a safety net.
-                let mut tombstones = self.order_tombstones.write();
                 order.retain(|h| !tombstones.contains(h));
                 tombstones.clear();
                 warn!(
@@ -1373,7 +1378,8 @@ impl Mempool {
 
         // Take FIFO prefix (oldest first) that fits within block capacity.
         // Skip tombstoned entries. A live hash is listed once (re-admission moves it to the
-        // end); the `seen` set is a guard that must not change the result.
+        // end); the `seen` set guards against a ghost entry left by a removal racing the
+        // order update in `add_tx_inner` (pre-existing).
         for tx_hash in order.iter() {
             if result.len() >= max_count {
                 break;
