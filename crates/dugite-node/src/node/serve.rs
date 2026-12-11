@@ -908,15 +908,12 @@ impl LedgerTxValidator {
         let mut charge = MempoolCharge::default();
         if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
             let pp = &ledger.epochs.protocol_params;
-            let reject_one = |e: Box<dugite_ledger::validation::ValidationError>| {
+            let reject_measure = |errors: Vec<dugite_ledger::validation::ValidationError>| {
                 self.metrics
                     .transactions_rejected
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 dugite_tx_admission::rejection_from_validation_errors(
-                    vec![*e],
-                    &tx,
-                    &utxo_view,
-                    pv_major,
+                    errors, &tx, &utxo_view, pv_major,
                 )
             };
             let no_room = |e: dugite_mempool::MempoolError| {
@@ -927,20 +924,16 @@ impl LedgerTxValidator {
                 mempool_add_refusal(&e)
             };
             let phase1 = dugite_mempool::capacity::measure_phase1(&tx, tx_size, pp, ledger_era)
-                .map_err(reject_one)?;
-            mempool
-                .check_capacity(&phase1, tx_bytes.len())
-                .map_err(no_room)?;
+                .map_err(reject_measure)?;
+            mempool.check_capacity(&phase1).map_err(no_room)?;
             let ref_scripts_bytes =
                 dugite_mempool::capacity::measure_ref_scripts(&tx, &utxo_view, pp, ledger_era)
-                    .map_err(reject_one)?;
+                    .map_err(|e| reject_measure(vec![*e]))?;
             let full = dugite_mempool::TxMeasure {
                 ref_scripts_bytes,
                 ..phase1
             };
-            mempool
-                .check_capacity(&full, tx_bytes.len())
-                .map_err(no_room)?;
+            mempool.check_capacity(&full).map_err(no_room)?;
             charge.ref_scripts_bytes = ref_scripts_bytes;
         }
 

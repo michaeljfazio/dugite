@@ -328,6 +328,18 @@ impl Fixture {
     }
 }
 
+/// Haskell's `sizeTxF` of a Conway tx, from its components rather than its wire length:
+/// `toCBORForSizeComputation` is `[body, wits, aux]` (cardano-ledger `Alonzo/Tx.hs` L377-385,
+/// L492-496), a 1-byte `array(3)` head, the body and witness set as sent, and the auxiliary data
+/// (`null`, one byte, here). The `isValid` flag of the wire form is not part of it.
+fn size_tx_f_from_components(bytes: &[u8]) -> u64 {
+    let tx = dugite_serialization::decode_transaction(CONWAY, bytes).expect("decode");
+    assert!(tx.auxiliary_data.is_none());
+    let body = tx.raw_body_cbor.as_ref().expect("body bytes").len() as u64;
+    let wits = tx.raw_witness_cbor.as_ref().expect("witness bytes").len() as u64;
+    1 + body + wits + 1
+}
+
 fn is_mempool_full(r: &Result<Hash32, Box<TxValidationError>>) -> bool {
     matches!(r.as_ref().map_err(|e| &**e), Err(TxValidationError::ConwayMempoolFailure { text })
         if text == dugite_network::MEMPOOL_FULL_TEXT)
@@ -399,8 +411,11 @@ async fn byte_capacity_subtracts_the_block_framing_and_charges_four_bytes_per_tx
         datum_len: 31,
         ..shape
     };
-    let size = tx_bytes(0, shape, &p).len() as u64;
-    assert_eq!(tx_bytes(0, bigger, &p).len() as u64, size + 1);
+    let size = size_tx_f_from_components(&tx_bytes(0, shape, &p));
+    assert_eq!(
+        size_tx_f_from_components(&tx_bytes(0, bigger, &p)),
+        size + 1
+    );
     // Room for exactly two txs of `size`.
     p.max_block_body_size = 1024 + (size + 4);
     let f = fixture(ledger_with_funds(4, 0, 0, &p));
@@ -587,6 +602,147 @@ async fn capacity_follows_the_ledger_parameters_across_apply_and_rollback() {
         expected(&before),
         "a rollback across the change restores the capacity"
     );
+}
+
+/// The byte measure is `sizeTxF`, not the wire length: a tx whose `sizeTxF` is exactly
+/// `maxTxSize` is admitted (`MaxTxSizeUTxO` is `sizeTxF > maxTxSize`), and it is charged
+/// `sizeTxF + 4` (`txInBlockSize`). Measuring the wire length refused it as one byte too large
+/// and charged every Alonzo+ tx one byte too many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_of_exactly_max_tx_size_is_admitted_and_charged_size_tx_f_plus_four() {
+    let mut p = params();
+    let shape = Shape {
+        fee: 1_000_000,
+        ex_units: Some(ExUnits {
+            mem: 1_000_000,
+            steps: 1_000_000_000,
+        }),
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    let bytes = tx_bytes(0, shape, &p);
+    let size_tx_f = size_tx_f_from_components(&bytes);
+    p.max_tx_size = size_tx_f;
+    let f = fixture(ledger_with_funds(1, 0, 0, &p));
+
+    let charge = f.validator.validate_tx_for_mempool(CONWAY, &bytes);
+    assert!(
+        charge.is_ok(),
+        "sizeTxF == maxTxSize is admitted: {charge:?}"
+    );
+    f.submit_n2c(&bytes).expect("admitted");
+    assert_eq!(f.mempool.measured_bytes() as u64, size_tx_f + 4);
+}
+
+/// A tx over both `maxTxSize` and `maxTxExUnits` gets both failures, size first, as
+/// `txMeasureAlonzo`'s applicative `Validation` reports them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_over_size_and_ex_units_reports_both() {
+    let mut p = params();
+    let shape = Shape {
+        fee: 1_000_000,
+        ex_units: Some(ExUnits {
+            mem: MAX_TX_UNITS.mem + 1,
+            steps: MAX_TX_UNITS.steps,
+        }),
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    let bytes = tx_bytes(0, shape, &p);
+    p.max_tx_size = size_tx_f_from_components(&bytes) - 1;
+    let f = fixture(ledger_with_funds(1, 0, 0, &p));
+    let verdict = f.validator.validate_tx_for_mempool(CONWAY, &bytes);
+    let leaves = match &verdict {
+        Err(TxValidationError::Multiple(v)) => v.clone(),
+        other => panic!("expected both failures, got {other:?}"),
+    };
+    assert!(
+        matches!(
+            leaves.as_slice(),
+            [
+                TxValidationError::TxTooLarge { .. },
+                TxValidationError::ExUnitsExceeded { .. }
+            ]
+        ),
+        "{leaves:?}"
+    );
+    assert!(f.mempool.is_empty());
+}
+
+/// UTxO-RPC `SubmitTx` charges the same measure as N2C: the redeemers' ExUnits and the
+/// reference-script bytes the tx's inputs carry, against the same capacity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_submission_charges_the_full_measure() {
+    use dugite_rpc::{LedgerContext, SubmitOutcome};
+
+    let p = params();
+    let f = fixture(ledger_with_funds(6, 1, 100 * 1024, &p));
+    let h =
+        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
+            .await;
+    let adapter = crate::rpc_adapter::NodeRpcAdapter::new(
+        h.node.chain_db.clone(),
+        f.validator.ledger.clone(),
+        f.mempool.clone(),
+        Arc::new(LedgerTxValidator {
+            ledger: f.validator.ledger.clone(),
+            slot_config: f.validator.slot_config,
+            metrics: f.metrics.clone(),
+            mempool: Some(f.mempool.clone()),
+            network: NetworkId::Testnet,
+            era_history: f.validator.era_history.clone(),
+        }),
+        f.validator.slot_config,
+        None,
+        f.validator.era_history.clone(),
+    );
+    let shape = Shape {
+        fee: 10_000_000,
+        ex_units: Some(MAX_TX_UNITS),
+        reference_inputs: 1,
+        datum_len: 0,
+    };
+    for i in 0..4 {
+        match adapter.submit_tx(CONWAY, &tx_bytes(i, shape, &p)).await {
+            SubmitOutcome::Accepted { .. } => {}
+            other => panic!("tx {i}: {other:?}"),
+        }
+    }
+    assert_eq!(f.mempool.total_ex_steps(), 4 * MAX_TX_UNITS.steps);
+    assert_eq!(f.mempool.total_ex_mem(), 4 * MAX_TX_UNITS.mem);
+    assert_eq!(f.mempool.total_ref_scripts_bytes(), 4 * 100 * 1024);
+    match adapter.submit_tx(CONWAY, &tx_bytes(4, shape, &p)).await {
+        SubmitOutcome::Rejected { reason } => {
+            assert!(reason.contains("MempoolFull"), "{reason}")
+        }
+        other => panic!("the fifth does not fit: {other:?}"),
+    }
+    assert_eq!(f.mempool.len(), 4);
+}
+
+/// At startup the node sets the mempool's capacity from the ledger it starts from, before any
+/// submission can arrive (`Node::start_tx_admission`, which `run` calls before it starts the
+/// N2C, N2N and RPC servers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn startup_sets_the_capacity_from_the_ledger_before_admitting() {
+    let h =
+        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
+            .await;
+    let expected = {
+        let ls = h.node.ledger_state.read().await;
+        let era = h.node.era_history.read().await.current_era();
+        dugite_mempool::capacity::compute_mempool_capacity(
+            dugite_mempool::capacity::block_capacity(&ls.epochs.protocol_params, era),
+            None,
+        )
+    };
+    assert_ne!(
+        h.node.mempool.capacity_measure(),
+        expected,
+        "the configured default is not yet the ledger's capacity"
+    );
+    let _ = h.node.start_tx_admission().await;
+    assert_eq!(h.node.mempool.capacity_measure(), expected);
 }
 
 // ── Per-block revalidation cost of a full pool ──────────────────────────────
