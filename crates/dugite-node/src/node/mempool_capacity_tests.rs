@@ -753,13 +753,58 @@ async fn startup_sets_the_capacity_from_the_ledger_before_admitting() {
 fn the_rollback_revalidation_runs_off_the_runtime() {
     let src = include_str!("sync.rs");
     let call = src
-        .find("pool.revalidate_atomically(")
+        .find("forge_snapshot::revalidate_pool_after_rollback(")
         .expect("the slow path revalidates the pool");
     let before = &src[call.saturating_sub(1200)..call];
     assert!(
         before.contains("tokio::task::spawn_blocking(move ||"),
         "the revalidation pass must run inside spawn_blocking"
     );
+}
+
+/// N2N admits a tx whose `sizeTxF` is exactly `maxTxSize` (its wire length is one more) and
+/// refuses one over it: its pre-decode size bound is derived from the ledger's `maxTxSize` and
+/// `sizeTxF`, not a fixed wire length. Mainnet's `maxTxSize` (16 384), so the tx is a real
+/// full-size one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn n2n_admits_a_tx_of_exactly_max_tx_size_and_refuses_one_over() {
+    let mut p = params();
+    let shape = |datum_len| Shape {
+        fee: 2_000_000,
+        ex_units: None,
+        reference_inputs: 0,
+        datum_len,
+    };
+    // The smallest padding whose `sizeTxF` reaches mainnet's `maxTxSize` (a long datum is
+    // chunked, so not every size is reachable), and the next larger size after it.
+    let sizes: Vec<(usize, u64)> = (15_800..16_500)
+        .map(|d| (d, size_tx_f_from_components(&tx_bytes(0, shape(d), &p))))
+        .collect();
+    let (at, at_size) = *sizes
+        .iter()
+        .find(|(_, s)| *s >= 16_384)
+        .expect("a padding reaches 16 384");
+    let (over, over_size) = *sizes
+        .iter()
+        .find(|(_, s)| *s > at_size)
+        .expect("a larger padding");
+    p.max_tx_size = at_size;
+    let f = fixture(ledger_with_funds(2, 0, 0, &p));
+
+    let exact = tx_bytes(0, shape(at), &p);
+    assert_eq!(
+        exact.len() as u64,
+        at_size + 1,
+        "the wire length is sizeTxF + 1"
+    );
+    assert!(exact.len() > 16_384);
+    assert_eq!(f.submit_n2n(&exact), TxAdmission::Accepted);
+    assert_eq!(
+        f.submit_n2n(&tx_bytes(1, shape(over), &p)),
+        TxAdmission::Rejected,
+        "sizeTxF {over_size} > maxTxSize {at_size}"
+    );
+    assert_eq!(f.mempool.len(), 1);
 }
 
 // ── Per-block revalidation cost of a full pool ──────────────────────────────

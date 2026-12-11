@@ -1511,50 +1511,24 @@ impl Node {
             // on the blocking pool, so the admission locks it holds never occupy a runtime
             // worker.
             let pass = tokio::task::spawn_blocking(move || {
-                // The guard lives for the whole closure; the check borrows it.
-                let ledger = &*ledger;
-                let params = &ledger.epochs.protocol_params;
-                pool.revalidate_atomically(Some((params, ledger_era)), |pool| {
-                    // Each tx is judged against the rolled-back ledger's UTxO plus the outputs
-                    // of the pooled txs, as `reapplyTxs` threads the state through the pool.
-                    let utxo_view = dugite_ledger::utxo::CompositeUtxoView::new(
-                        &ledger.utxo.utxo_set,
-                        pool.virtual_utxo_snapshot(),
-                    );
-                    // #996: the ONE shared ledger-derived context, identical to the one N2C
-                    // admission and post-block revalidation use. Roots come from the
-                    // ROLLED-BACK ledger, so a proposal whose parent was undone is re-rejected
-                    // rather than silently re-admitted; likewise a shrunken reward-account map
-                    // re-evicts a now-oversized withdrawal. GOVERNANCE INVARIANT: the context
-                    // carries the live proposals, so a vote whose `GovActionId` was rolled back
-                    // is evicted (cardano-node rejects it with `GovActionsDoNotExist`).
-                    let mut ctx = ledger.mempool_validation_context();
-                    if let Some(net) = ledger.node_network {
-                        ctx = ctx.with_network(net);
-                    }
-                    move |tx| match super::forge_snapshot::pooled_tx_verdict(
-                        tx,
-                        &utxo_view,
-                        &ledger.epochs.protocol_params,
-                        current_slot,
-                        &slot_config,
-                        &ctx,
-                        rerun_phase2,
-                    ) {
-                        Ok(()) => true,
-                        Err(refusal) => {
-                            info!(
-                                tx_hash = %tx.hash.to_hex(),
-                                ?refusal,
-                                "Rollback re-validation: mempool tx dropped, invalid on the rolled-back ledger"
-                            );
-                            false
-                        }
-                    }
-                })
+                super::forge_snapshot::revalidate_pool_after_rollback(
+                    &pool,
+                    &ledger,
+                    ledger_era,
+                    current_slot,
+                    &slot_config,
+                    rerun_phase2,
+                )
             });
-            if let Err(e) = pass.await {
-                std::panic::resume_unwind(e.into_panic());
+            match pass.await {
+                Ok(_) => {}
+                Err(e) => match e.try_into_panic() {
+                    Ok(panic) => std::panic::resume_unwind(panic),
+                    // Only a runtime shutting down cancels a blocking task.
+                    Err(_) => {
+                        warn!("Rollback re-validation of the mempool cancelled (shutdown)")
+                    }
+                },
             }
             let revalidated = self.mempool.len();
             let evicted = pending_count.saturating_sub(revalidated);

@@ -221,16 +221,22 @@ pub(crate) fn admit_n2n_tx(
         .transactions_received
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 
-    // B7: Hard cap on tx body size before any decoding or
-    // Plutus evaluation.  A malicious peer can send a tx at
-    // the maximum protocol size (16,384 bytes) that passes
-    // Phase-1 but triggers worst-case Plutus V3 execution.
-    // Without this pre-flight check, 100 such txs in rapid
-    // succession can saturate the tokio runtime for seconds.
-    // The Cardano protocol max tx size is 16,384 bytes per
-    // protocol parameter `maxTxSize` (Conway value).
-    const MAX_TX_BODY_BYTES: usize = 16_384;
-    if tx_bytes.len() > MAX_TX_BODY_BYTES {
+    // B7: a cheap bound on the tx's size before any decoding or Plutus evaluation.
+    //
+    // TxSubmission2's inbound side applies no tx-size limit of its own: V1 hands the received
+    // txs straight to `mempoolAddTxs` (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs`
+    // L314), and V2 only checks each tx against the size its peer advertised for it
+    // (`Inbound/V2.hs` L384-431, within `const_MAX_TX_SIZE_DISCREPANCY`). The bound is the
+    // ledger's, in the mempool's `txMeasure`: `MaxTxSizeUTxO` when `sizeTxF > maxTxSize`
+    // (ouroboros-consensus-cardano `Shelley/Ledger/Mempool.hs` L426-436). `sizeTxF` is the
+    // wire length less the `isValid` flag from Alonzo (one byte), the wire length before, so a
+    // tx whose wire length exceeds `maxTxSize + 1` cannot pass it in any era; the exact check
+    // is the validator's. A fixed 16 384 on the WIRE length refused, on N2N only, a tx whose
+    // `sizeTxF` is exactly `maxTxSize`.
+    let over_max_size = validator
+        .max_tx_size()
+        .is_some_and(|max| tx_bytes.len() as u64 > max.saturating_add(1));
+    if over_max_size {
         tx_metrics
             .transactions_rejected
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
