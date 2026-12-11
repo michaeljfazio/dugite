@@ -149,6 +149,27 @@ fn forge_tick_period(slot_length: Option<dugite_primitives::time::GenesisSlotLen
     Duration::from_micros(slot_length.map_or(1_000_000, |s| s.as_micros().min(1_000_000)))
 }
 
+/// The forge ticker: [`forge_tick_period`], and a tick the loop was too late
+/// for is DROPPED, not replayed.
+///
+/// tokio's default `MissedTickBehavior::Burst` answers a stall of N seconds with
+/// about N ticks back to back. Haskell's forging loop sees the slot variable
+/// jump and runs once for the slot it lands on: missed slots are skipped, never
+/// replayed (`BlockchainTime/WallClock/HardFork.hs`). `Skip` is that behaviour.
+fn new_forge_ticker(
+    slot_length: Option<dugite_primitives::time::GenesisSlotLength>,
+) -> tokio::time::Interval {
+    let mut ticker = tokio::time::interval(forge_tick_period(slot_length));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker
+}
+
+/// Whether `current_slot` is a slot the forger has not yet checked: strictly
+/// after `last_checked`. See [`Node::last_leadership_slot`].
+fn is_new_leadership_slot(last_checked: Option<u64>, current_slot: u64) -> bool {
+    last_checked.is_none_or(|last| current_slot > last)
+}
+
 /// The start-up rule for the Phase-1 survey switch
 /// (`DUGITE_PHASE1_COUNT_AND_CONTINUE`, see
 /// `dugite_ledger::state::phase1_count_and_continue_enabled`).
@@ -1560,6 +1581,18 @@ pub struct Node {
     /// the WAL is in at-tip mode every write already fsyncs, so this
     /// timestamp is unused.
     last_volatile_wal_sync: Instant,
+
+    /// The last slot the forger ran a leadership check for.
+    ///
+    /// Haskell's forging loop (`NodeKernel.forkBlockForging`) is a `Watcher`
+    /// on the current-slot variable (`knownSlotWatcher`, `blockUntilChanged`):
+    /// it runs once per slot CHANGE, and that variable never decreases. A tick
+    /// timer has neither property, so [`Node::try_forge_block_at`] enforces it
+    /// here: at most one leadership check per slot, and none for a slot at or
+    /// before this one. Without it a process stall let the forger re-enter the
+    /// same slot dozens of times and sign several distinct blocks for it with
+    /// one key.
+    last_leadership_slot: Option<u64>,
 
     /// Forge gate: true once any peer has returned a non-Origin MsgIntersectFound.
     ///
@@ -3790,6 +3823,7 @@ impl Node {
             mempool_phase2_basis: std::sync::Mutex::new(None),
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
+            last_leadership_slot: None,
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -6512,9 +6546,8 @@ impl Node {
         // check for block production opportunities.  Only active when the
         // node is configured as a block producer.
         let has_block_producer = self.block_producer.is_some();
-        let mut forge_ticker = tokio::time::interval(forge_tick_period(
-            self.shelley_genesis.as_ref().map(|g| g.slot_length),
-        ));
+        let mut forge_ticker =
+            new_forge_ticker(self.shelley_genesis.as_ref().map(|g| g.slot_length));
         forge_ticker.tick().await; // skip first immediate tick
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
@@ -12665,6 +12698,25 @@ impl Node {
             }
         }
 
+        // ── Once per slot ────────────────────────────────────────────────────
+        // Every forge entry passes here. Haskell runs the forge once per slot
+        // CHANGE of a slot variable that never goes backwards; this is that
+        // rule for a caller that can arrive more than once in a slot (a tick
+        // timer after a stall, two ticks inside one slot) or with an older one
+        // (a wall clock stepped back). The slot is recorded before any check
+        // runs, so a slot that exits early below is still spent, as in Haskell.
+        if !is_new_leadership_slot(self.last_leadership_slot, current_slot) {
+            drop(ls);
+            debug!(
+                target: "forge",
+                current_slot,
+                last_checked = ?self.last_leadership_slot,
+                "Forge: slot already checked — skipping",
+            );
+            return;
+        }
+        self.last_leadership_slot = Some(current_slot);
+
         // ── Step 1: TraceStartLeadershipCheck ────────────────────────────────
         // Haskell emits this Info trace at the start of every slot tick,
         // before any early-exit checks (we only suppress it during catch-up
@@ -13635,6 +13687,8 @@ mod forge_era_tests;
 mod forge_fork_replay_tests;
 #[cfg(test)]
 mod forge_gate_tests;
+#[cfg(test)]
+mod forge_once_per_slot_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]

@@ -36,6 +36,8 @@
 //! that position, we treat the file as legacy. A one-time warning is logged
 //! and `prev_hash` is set to `Hash32::ZERO` for all legacy entries.
 
+use dugite_consensus::chain_selection::{ChainPreference, ChainSelection};
+use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -568,6 +570,26 @@ pub struct VolatileBlock {
     pub block_no: u64,
     pub prev_hash: Hash32,
     pub cbor: Vec<u8>,
+    /// Arrival order within this database: the WAL's append order, which a WAL
+    /// rewrite preserves (see [`live_wal_set`]). Restart recovery breaks a tie
+    /// that Praos leaves open by it: the block seen first stays selected, as the
+    /// incumbent does while the node runs.
+    pub seq: u64,
+}
+
+/// The live set in the order the WAL replays it: by arrival, not hash-map order.
+///
+/// A WAL rewrite that followed hash-map order would erase which of two
+/// equally-preferred blocks arrived first, and recovery needs exactly that to
+/// keep the adopted block of a same-slot pair selected.
+fn live_wal_set(
+    blocks: &HashMap<Hash32, VolatileBlock>,
+) -> Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> {
+    let mut live: Vec<(&Hash32, &VolatileBlock)> = blocks.iter().collect();
+    live.sort_by_key(|(h, b)| (b.seq, **h));
+    live.into_iter()
+        .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
+        .collect()
 }
 
 /// The default delay before orphaned fork blocks are garbage-collected.
@@ -667,6 +689,8 @@ pub struct VolatileDB {
     /// comparator falls back to the strict-greater block_no rule, preserving
     /// existing behavior.
     headers: HashMap<Hash32, dugite_primitives::block::BlockHeader>,
+    /// The next [`VolatileBlock::seq`] to hand out.
+    next_seq: u64,
 }
 
 impl VolatileDB {
@@ -687,6 +711,7 @@ impl VolatileDB {
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
             headers: HashMap::new(),
+            next_seq: 0,
         }
     }
 
@@ -720,6 +745,7 @@ impl VolatileDB {
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
             headers: HashMap::new(),
+            next_seq: 0,
         };
 
         // Rebuild in-memory state from WAL, using the recovered prev_hash.
@@ -1040,6 +1066,8 @@ impl VolatileDB {
         self.slot_index.entry(slot).or_default().push(hash);
 
         // Store the block
+        let seq = self.next_seq;
+        self.next_seq += 1;
         self.blocks.insert(
             hash,
             VolatileBlock {
@@ -1047,6 +1075,7 @@ impl VolatileDB {
                 block_no,
                 prev_hash,
                 cbor,
+                seq,
             },
         );
 
@@ -1340,11 +1369,7 @@ impl VolatileDB {
 
         // Rewrite WAL with remaining entries (upgrades legacy format)
         if let Some(ref mut wal) = self.wal {
-            let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                .blocks
-                .iter()
-                .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                .collect();
+            let remaining = live_wal_set(&self.blocks);
             if let Err(e) = wal.rewrite(&remaining) {
                 warn!(error = %e, "WAL: failed to rewrite after canonical flush");
             }
@@ -1474,11 +1499,7 @@ impl VolatileDB {
 
         // Rewrite WAL with remaining entries
         if let Some(ref mut wal) = self.wal {
-            let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                .blocks
-                .iter()
-                .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                .collect();
+            let remaining = live_wal_set(&self.blocks);
             if let Err(e) = wal.rewrite(&remaining) {
                 warn!(error = %e, "WAL: failed to rewrite after flush");
             }
@@ -1619,11 +1640,7 @@ impl VolatileDB {
         }
         self.rebuild_selected_chain();
         if let Some(ref mut wal) = self.wal {
-            let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                .blocks
-                .iter()
-                .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                .collect();
+            let remaining = live_wal_set(&self.blocks);
             if let Err(e) = wal.rewrite(&remaining) {
                 warn!(error = %e, "WAL: failed to rewrite after destructive rollback");
             }
@@ -1756,11 +1773,7 @@ impl VolatileDB {
         }
         // Collect the live set first so `self.blocks` is not borrowed while we
         // mutably borrow `self.wal` (and then assign `self.wal_size_floor`).
-        let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-            .blocks
-            .iter()
-            .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-            .collect();
+        let remaining = live_wal_set(&self.blocks);
         let new_floor = match self.wal {
             Some(ref mut wal) => match wal.rewrite(&remaining) {
                 Ok(()) => {
@@ -2287,9 +2300,60 @@ impl VolatileDB {
         })
     }
 
+    /// Which of two equal-length tips Haskell's chain order prefers.
+    ///
+    /// ouroboros-consensus 5.4.0.1 orders equal-length chains by `comparePraos`
+    /// (`Protocol/Praos/Common.hs`): the opcert issue number when both tips come
+    /// from one pool in one slot, otherwise the lower VRF output. There is no
+    /// hash tiebreak. Recovery has no incumbent, so it uses the unrestricted
+    /// order, as `compareAnchoredFragments` does for the candidates of a
+    /// selection (`Util/AnchoredFragment.hs`).
+    ///
+    /// `Equal` when the order is silent: a Byron tip (no VRF), or a tip whose
+    /// header is neither cached nor decodable.
+    fn praos_prefers(&self, best: &Hash32, cand: &Hash32) -> ChainPreference {
+        let header_of = |h: &Hash32| -> Option<dugite_primitives::block::BlockHeader> {
+            if let Some(hdr) = self.headers.get(h) {
+                return Some(hdr.clone());
+            }
+            let block = self.blocks.get(h)?;
+            dugite_serialization::decode_block_minimal(&block.cbor)
+                .ok()
+                .map(|b| b.header)
+        };
+        let (Some(best_h), Some(cand_h)) = (header_of(best), header_of(cand)) else {
+            return ChainPreference::Equal;
+        };
+        let era = best_h.protocol_version.era();
+        if era == dugite_primitives::era::Era::Byron {
+            return ChainPreference::Equal;
+        }
+        let mut sel = ChainSelection::new();
+        sel.set_tip(Tip {
+            point: Point::Specific(best_h.slot, best_h.header_hash),
+            block_number: best_h.block_number,
+        });
+        let cand_tip = Tip {
+            point: Point::Specific(cand_h.slot, cand_h.header_hash),
+            block_number: cand_h.block_number,
+        };
+        sel.prefer_chain_with_headers(&cand_tip, &best_h, &cand_h, era, u64::MAX)
+    }
+
     /// Rebuild selected chain by finding the longest chain from all tips.
+    ///
+    /// Equal-length tips are ordered as Haskell orders them (see
+    /// [`Self::praos_prefers`]). Where that order is silent, the tip with the
+    /// deeper stored ancestry wins, then the one that ARRIVED first: the
+    /// incumbent keeps its place, as it does while the node runs. A hash never
+    /// decides. Two blocks one pool signed for one slot tie on everything
+    /// Praos looks at, so a hash tiebreak would let an unannounced sibling a
+    /// forger stored as a lost slot battle replace the block it adopted and
+    /// announced.
     fn rebuild_selected_chain(&mut self) {
-        let tips = self.get_leaf_tips();
+        let mut tips = self.get_leaf_tips();
+        // Arrival order, so an unresolved tie keeps the earlier block.
+        tips.sort_by_key(|(h, _, _)| (self.blocks.get(h).map_or(u64::MAX, |b| b.seq), *h));
         let mut best_chain: Vec<Hash32> = Vec::new();
         let mut best_block_no: u64 = 0;
         let mut best_tip_hash: Option<Hash32> = None;
@@ -2306,19 +2370,21 @@ impl VolatileDB {
             // written to the WAL.  Using block_no as the primary key means the
             // canonical tip at block_no 4_211_461 always beats a stale fork tip
             // at block_no 4_211_059 regardless of walk depth.
-            //
-            // Tiebreaker (same block_no): prefer deeper walk (more WAL ancestry),
-            // then tip hash for determinism.
-            if *tip_block_no > best_block_no {
+            if *tip_block_no > best_block_no || best_tip_hash.is_none() {
                 best_chain = self.walk_chain_back(tip_hash);
                 best_block_no = *tip_block_no;
                 best_tip_hash = Some(*tip_hash);
             } else if *tip_block_no == best_block_no {
-                let chain = self.walk_chain_back(tip_hash);
-                if chain.len() > best_chain.len()
-                    || (chain.len() == best_chain.len() && Some(tip_hash) > best_tip_hash.as_ref())
-                {
-                    best_chain = chain;
+                let best_hash = best_tip_hash.expect("checked is_none above");
+                let replace = match self.praos_prefers(&best_hash, tip_hash) {
+                    ChainPreference::PreferCandidate => true,
+                    ChainPreference::PreferCurrent => false,
+                    ChainPreference::Equal => {
+                        self.walk_chain_back(tip_hash).len() > best_chain.len()
+                    }
+                };
+                if replace {
+                    best_chain = self.walk_chain_back(tip_hash);
                     best_tip_hash = Some(*tip_hash);
                 }
             }
@@ -2371,11 +2437,7 @@ impl VolatileDB {
         if count > 0 {
             debug!(gc_removed = count, "VolatileDB: GC orphaned blocks");
             if let Some(ref mut wal) = self.wal {
-                let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                    .blocks
-                    .iter()
-                    .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                    .collect();
+                let remaining = live_wal_set(&self.blocks);
                 if let Err(e) = wal.rewrite(&remaining) {
                     warn!(error = %e, "WAL: failed to rewrite after GC");
                 }
@@ -4706,5 +4768,152 @@ mod tests {
         db.keep_out_of_gc(&removed);
         assert_eq!(db.gc_pending_count(), 0);
         assert!(db.get_block(&h2).is_some(), "and the block stays stored");
+    }
+
+    // ── Restart recovery: the tip among equal-length chains ───────────────────
+
+    /// A Praos header for the recovery tiebreak. Only the fields `comparePraos`
+    /// reads are meaningful.
+    fn praos_hdr(
+        hash: u8,
+        parent: u8,
+        slot: u64,
+        block_no: u64,
+        pool: u8,
+        opcert: u64,
+        vrf: u8,
+    ) -> dugite_primitives::block::BlockHeader {
+        use dugite_primitives::block::{
+            BlockHeader, HeaderProtocol, OperationalCert, ProtocolVersion, VrfOutput,
+        };
+        BlockHeader {
+            header_hash: h(hash),
+            prev_hash: h(parent),
+            issuer_vkey: vec![pool; 32],
+            vrf_vkey: vec![],
+            vrf_result: VrfOutput {
+                output: vec![vrf; 32],
+                proof: vec![],
+            },
+            block_number: BlockNo(block_no),
+            slot: SlotNo(slot),
+            epoch_nonce: Hash32::ZERO,
+            body_size: 0,
+            body_hash: Hash32::ZERO,
+            operational_cert: OperationalCert {
+                hot_vkey: vec![],
+                sequence_number: opcert,
+                kes_period: 0,
+                sigma: vec![],
+            },
+            protocol_version: ProtocolVersion { major: 9, minor: 0 },
+            kes_signature: vec![],
+            nonce_vrf_output: vec![],
+            nonce_vrf_proof: vec![],
+            header_protocol: HeaderProtocol::Praos,
+            prev_nonce: None,
+        }
+    }
+
+    /// A forger that stored its own same-slot sibling as a lost slot battle and
+    /// then restarted: the block it adopted and announced (A) must stay the tip,
+    /// not the sibling (B) whose hash happens to be larger. The two tie on every
+    /// Praos key (same pool, same slot, same VRF output, same opcert counter), so
+    /// only arrival order can keep A. Recovery used to take the larger hash.
+    #[test]
+    fn restart_keeps_the_adopted_block_over_a_larger_hash_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("volatile");
+        {
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+            db.add_block(h(0x01), 10, 1, Hash32::ZERO, b"parent".to_vec());
+            // A: forged, adopted, announced.
+            assert!(db.add_block(h(0x10), 20, 2, h(0x01), b"A".to_vec()));
+            // B: re-forged for the same slot, stored as a fork; its hash is larger.
+            assert!(!db.add_block(h(0x20), 20, 2, h(0x01), b"B".to_vec()));
+            assert_eq!(db.get_tip(), Some((20, h(0x10), 2)));
+        }
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+        assert_eq!(
+            db.get_tip(),
+            Some((20, h(0x10), 2)),
+            "the unannounced sibling must not become the tip after a restart"
+        );
+        assert!(db.is_on_selected_chain(&h(0x10)));
+        assert!(!db.is_on_selected_chain(&h(0x20)));
+    }
+
+    /// The arrival order survives a WAL rewrite: compaction and GC rewrite the
+    /// live set, and a rewrite in hash-map order would hand the choice back to
+    /// chance.
+    #[test]
+    fn restart_keeps_the_adopted_block_after_the_wal_was_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("volatile");
+        {
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+            db.add_block(h(0x01), 10, 1, Hash32::ZERO, b"parent".to_vec());
+            for n in 0..40u8 {
+                // Many same-slot siblings, the adopted one first; ascending hashes.
+                db.add_block(h(0x10 + n), 20, 2, h(0x01), vec![n]);
+            }
+            db.compact_wal();
+        }
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+        assert_eq!(db.get_tip(), Some((20, h(0x10), 2)));
+    }
+
+    /// Equal-length tips from different pools are ordered by the lower VRF output
+    /// (`comparePraos`), whatever their hashes and arrival order.
+    #[test]
+    fn recovery_orders_equal_length_tips_by_lower_vrf_not_by_hash() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
+        // First to arrive and larger hash, but the higher VRF output.
+        db.add_block_with_header(
+            h(0xF0),
+            20,
+            2,
+            h(0x01),
+            vec![2],
+            praos_hdr(0xF0, 0x01, 20, 2, 7, 0, 0x90),
+        );
+        // Later, smaller hash, lower VRF output: preferred.
+        db.add_block_with_header(
+            h(0x20),
+            21,
+            2,
+            h(0x01),
+            vec![3],
+            praos_hdr(0x20, 0x01, 21, 2, 8, 0, 0x10),
+        );
+        db.rebuild_selected_chain();
+        assert_eq!(db.get_tip(), Some((21, h(0x20), 2)));
+    }
+
+    /// One pool, one slot: the higher opcert issue number wins, not the hash and
+    /// not the arrival order.
+    #[test]
+    fn recovery_prefers_the_higher_opcert_counter_for_one_pool_and_slot() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
+        db.add_block_with_header(
+            h(0xF0),
+            20,
+            2,
+            h(0x01),
+            vec![2],
+            praos_hdr(0xF0, 0x01, 20, 2, 7, 3, 0x50),
+        );
+        db.add_block_with_header(
+            h(0x20),
+            20,
+            2,
+            h(0x01),
+            vec![3],
+            praos_hdr(0x20, 0x01, 20, 2, 7, 4, 0x50),
+        );
+        db.rebuild_selected_chain();
+        assert_eq!(db.get_tip(), Some((20, h(0x20), 2)));
     }
 }
