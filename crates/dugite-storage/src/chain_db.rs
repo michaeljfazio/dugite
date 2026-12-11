@@ -17,7 +17,7 @@ use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::ImmutableDB;
-use crate::volatile_db::{UnreachablePrune, VolatileDB};
+use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -279,7 +279,7 @@ impl ChainDB {
         Ok(Self {
             _path: db_path.to_path_buf(),
             immutable,
-            volatile: VolatileDB::new(),
+            volatile: VolatileDB::new(Durability::NoImmutableStore),
             immutable_tip,
             last_flushed_block_no,
             security_param_k: DEFAULT_SECURITY_PARAM_K,
@@ -334,11 +334,14 @@ impl ChainDB {
 
         // Open VolatileDB with WAL for crash recovery
         let volatile_dir = db_path.join("volatile");
-        let mut volatile = match VolatileDB::open(&volatile_dir) {
+        let mut volatile = match VolatileDB::open(
+            &volatile_dir,
+            Durability::Store(immutable.durability_handle()),
+        ) {
             Ok(v) => v,
             Err(e) => {
                 warn!(error = %e, "Failed to open VolatileDB with WAL, falling back to in-memory");
-                VolatileDB::new()
+                VolatileDB::new(Durability::Store(immutable.durability_handle()))
             }
         };
 
@@ -459,7 +462,6 @@ impl ChainDB {
 
         self.refresh_loe_view();
         let allow_extend = self.loe_allows_extension(&hash, &prev_hash);
-        self.before_volatile_append();
         let extended_tip =
             self.volatile
                 .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, allow_extend);
@@ -482,7 +484,6 @@ impl ChainDB {
         }
         self.refresh_loe_view();
         let allow_extend = self.loe_allows_extension(&hash, &prev_hash);
-        self.before_volatile_append();
         let extended = self.volatile.add_block_with_header_gated(
             hash,
             slot.0,
@@ -626,7 +627,6 @@ impl ChainDB {
                 trace!(hash = %hash.to_hex(), slot = slot.0, "ChainDB: block already exists, skipping");
                 continue;
             }
-            self.before_volatile_append();
             self.volatile
                 .add_block(hash, slot.0, block_no.0, prev_hash, cbor);
         }
@@ -701,46 +701,13 @@ impl ChainDB {
     /// a fork that no longer connects to the ledger tip (e.g., after crash
     /// or restart with a different chain).
     pub fn clear_volatile(&mut self) {
-        self.make_flushed_blocks_durable();
         self.volatile.clear();
-    }
-
-    /// Make the blocks already copied to the ImmutableDB durable there, then let
-    /// the VolatileDB WAL drop them.
-    ///
-    /// Haskell copies a block to the ImmutableDB and only then garbage-collects
-    /// it from the VolatileDB. Here the copy lands in the active chunk's write
-    /// buffer, so the WAL entries (kept by `remove_flushed_blocks`) are the only
-    /// durable copy until the chunk and its secondary index are synced. Every
-    /// WAL rewrite is held until this runs; it is called before the ones that
-    /// can happen. On a sync failure the hold stays and the WAL keeps the blocks.
-    fn make_flushed_blocks_durable(&mut self) {
-        if !self.volatile.flushed_pending_durability() {
-            return;
-        }
-        match self.immutable.sync_active() {
-            Ok(()) => self.volatile.flushed_blocks_durable(),
-            Err(e) => warn!(
-                error = %e,
-                "ChainDB: could not sync the ImmutableDB; the VolatileDB WAL keeps the flushed blocks"
-            ),
-        }
     }
 
     /// Lower the WAL compaction slack so a test can cross it with a few blocks.
     #[doc(hidden)]
     pub fn set_volatile_wal_compaction_slack(&mut self, bytes: u64) {
         self.volatile.set_wal_compaction_slack(bytes);
-    }
-
-    /// Run before every VolatileDB append: the append compacts the WAL once it
-    /// is due, which drops the entries of blocks already copied to the
-    /// ImmutableDB, so those must be durable there first. Every append entry
-    /// point calls this.
-    fn before_volatile_append(&mut self) {
-        if self.volatile.flushed_pending_durability() && self.volatile.wal_compaction_due() {
-            self.make_flushed_blocks_durable();
-        }
     }
 
     /// Control whether every VolatileDB WAL append issues an `fsync`.
@@ -1409,9 +1376,6 @@ impl ChainDB {
 
     /// GC orphaned fork blocks from volatile. Returns count removed.
     pub fn gc_volatile(&mut self) -> usize {
-        if self.volatile.gc_would_rewrite_wal() {
-            self.make_flushed_blocks_durable();
-        }
         self.volatile.gc_orphaned_blocks()
     }
 
@@ -1441,7 +1405,6 @@ impl ChainDB {
     /// reopen does not bring them back. [`Self::remove_volatile_block`] is
     /// memory-only (it suits GC of blocks the WAL will drop on its own).
     pub fn remove_volatile_blocks_durable(&mut self, hashes: &[Hash32]) {
-        self.make_flushed_blocks_durable();
         self.volatile.remove_blocks_by_hashes(hashes);
     }
 
@@ -1647,7 +1610,6 @@ impl ChainDB {
     ///
     /// This is a no-op when the VolatileDB has no WAL configured.
     pub fn compact_volatile_wal(&mut self) {
-        self.make_flushed_blocks_durable();
         self.volatile.compact_wal();
     }
 

@@ -4,8 +4,10 @@
 //! persists volatile blocks to disk so they survive crashes — on restart
 //! the WAL is replayed to rebuild the in-memory state.
 //!
-//! Use `VolatileDB::new()` for a pure in-memory store (backward compatible)
-//! or `VolatileDB::open(path)` to enable crash recovery via WAL.
+//! Use `VolatileDB::new(durability)` for a pure in-memory store or
+//! `VolatileDB::open(path, durability)` to enable crash recovery via WAL. The
+//! [`Durability`] says how blocks flushed to the ImmutableDB are made durable
+//! there before the WAL drops them; it is required, never defaulted.
 //!
 //! # WAL Format
 //!
@@ -99,8 +101,24 @@ struct WalWriter {
     /// removed from the volatile store because they were copied to the
     /// ImmutableDB: the WAL still holds them, and a rewrite would drop the only
     /// durable copy before the ImmutableDB has synced them. Cleared by
-    /// [`VolatileDB::flushed_blocks_durable`].
+    /// the ImmutableDB sync in `refuse_while_flush_unsynced`.
     durability_hold: bool,
+}
+
+/// How a [`VolatileDB`] makes the blocks flushed out of it durable in the
+/// ImmutableDB before its WAL drops them.
+///
+/// Required at construction, so no code path can forget it: the WAL entry of a
+/// flushed block is the only durable copy until the ImmutableDB has synced it
+/// (it holds appended blocks in a write buffer).
+#[derive(Clone)]
+pub enum Durability {
+    /// There is no ImmutableDB to sync (tools, read-only opens, recovery
+    /// paths). Any rewrite that would drop a block marked as flushed REFUSES,
+    /// because it cannot be made durable.
+    NoImmutableStore,
+    /// Sync this ImmutableDB before any rewrite drops flushed blocks.
+    Store(crate::immutable_db::DurabilityHandle),
 }
 
 /// The error a held WAL returns instead of rewriting or truncating.
@@ -633,6 +651,8 @@ pub struct VolatileDB {
     /// Reclaimable slack tolerated above `wal_size_floor` before an append
     /// compacts the WAL. [`WAL_COMPACTION_SLACK_BYTES`] unless a test lowers it.
     wal_compaction_slack: u64,
+    /// How flushed blocks are made durable before the WAL drops them.
+    durability: Durability,
     /// Currently-selected chain fragment, ordered oldest to newest.
     selected_chain: Vec<Hash32>,
     /// Blocks scheduled for garbage collection (orphaned fork blocks).
@@ -649,7 +669,7 @@ pub struct VolatileDB {
 
 impl VolatileDB {
     /// Create a new in-memory-only VolatileDB (no WAL, no crash recovery).
-    pub fn new() -> Self {
+    pub fn new(durability: Durability) -> Self {
         VolatileDB {
             blocks: HashMap::new(),
             slot_index: BTreeMap::new(),
@@ -661,6 +681,7 @@ impl VolatileDB {
             wal: None,
             wal_size_floor: 0,
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
+            durability,
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
             headers: HashMap::new(),
@@ -674,7 +695,7 @@ impl VolatileDB {
     /// WAL files are automatically detected and replayed with
     /// `prev_hash = Hash32::ZERO`; the successors map will be repopulated
     /// correctly as new blocks arrive.
-    pub fn open(path: &Path) -> io::Result<Self> {
+    pub fn open(path: &Path, durability: Durability) -> io::Result<Self> {
         fs::create_dir_all(path)?;
         let wal_path = path.join(WAL_FILENAME);
 
@@ -693,6 +714,7 @@ impl VolatileDB {
             wal: None,
             wal_size_floor: 0,
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
+            durability,
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
             headers: HashMap::new(),
@@ -801,13 +823,6 @@ impl VolatileDB {
     /// `WAL_COMPACTION_SLACK_BYTES` doc for the per-block-recompaction
     /// collapse this avoids. Routine maintenance — logged at `debug!`.
     fn maybe_compact_wal(&mut self) {
-        // Held: the flushed blocks are not durable in the ImmutableDB yet, so a
-        // rewrite would drop their only durable copy. The caller releases the
-        // hold (`flushed_blocks_durable`) once the ImmutableDB has synced them,
-        // and the next append compacts.
-        if self.flushed_pending_durability() {
-            return;
-        }
         if let Some(ref wal) = self.wal {
             let threshold = self
                 .wal_size_floor
@@ -849,32 +864,13 @@ impl VolatileDB {
     /// Whether blocks removed by [`remove_flushed_blocks`] are still waiting for
     /// the ImmutableDB to make them durable. While true the WAL is the only
     /// durable copy of them and is not rewritten or truncated.
-    pub fn flushed_pending_durability(&self) -> bool {
+    fn flushed_pending_durability(&self) -> bool {
         self.wal.as_ref().is_some_and(|w| w.durability_hold)
-    }
-
-    /// The caller has made every block passed to [`remove_flushed_blocks`]
-    /// durable in the ImmutableDB: WAL rewrites may drop them.
-    pub fn flushed_blocks_durable(&mut self) {
-        if let Some(ref mut wal) = self.wal {
-            wal.durability_hold = false;
-        }
-    }
-
-    /// Whether the next append would compact the WAL (the slack gate of
-    /// [`maybe_compact_wal`], ignoring the durability hold).
-    pub fn wal_compaction_due(&self) -> bool {
-        self.wal.as_ref().is_some_and(|wal| {
-            let threshold = self
-                .wal_size_floor
-                .saturating_add(self.wal_compaction_slack);
-            std::fs::metadata(&wal.path).is_ok_and(|m| m.len() > threshold)
-        })
     }
 
     /// Whether any orphaned block's GC delay has expired, i.e. whether
     /// [`gc_orphaned_blocks`] would rewrite the WAL.
-    pub fn gc_would_rewrite_wal(&self) -> bool {
+    fn gc_would_rewrite_wal(&self) -> bool {
         let now = Instant::now();
         // Same count as `gc_orphaned_blocks`, which rewrites whenever any
         // scheduled entry has expired (a re-adopted block included).
@@ -883,19 +879,46 @@ impl VolatileDB {
             .any(|at| now.duration_since(*at) >= GC_DELAY)
     }
 
-    /// Refuse a WAL-rewriting operation while flushed blocks are unsynced in
-    /// the ImmutableDB. Checked BEFORE the operation mutates memory, so memory
-    /// and the WAL never diverge (a removed block would otherwise reappear after
-    /// a restart). Returns `true` when the operation must not run.
-    fn refuse_while_flush_unsynced(&self, operation: &str) -> bool {
-        if self.flushed_pending_durability() {
-            warn!(
-                operation,
-                "WAL: refused, blocks flushed to the ImmutableDB are not yet durable there"
-            );
-            return true;
+    /// The chokepoint every WAL rewrite or truncate goes through, BEFORE it
+    /// touches memory or the WAL: when blocks were flushed to the ImmutableDB
+    /// since the last sync, make them durable there first (the WAL entry is
+    /// their only durable copy until then). Returns `true` when the operation
+    /// must NOT run: the sync failed, or there is no ImmutableDB to sync.
+    /// Refusing before the operation mutates anything keeps memory and the WAL
+    /// from diverging (a removed block would otherwise reappear after a
+    /// restart).
+    ///
+    /// The sync only runs when a rewrite actually happens and flushed blocks are
+    /// pending, so the hot flush path pays no fsync. The pending flag
+    /// (`WalWriter::durability_hold`) is what tells "nothing flushed since the
+    /// last sync" from "not synced yet"; [`WalWriter`] also refuses on it, so an
+    /// operation added without calling this is refused rather than lossy.
+    fn refuse_while_flush_unsynced(&mut self, operation: &str) -> bool {
+        if !self.flushed_pending_durability() {
+            return false;
         }
-        false
+        let synced = match &self.durability {
+            Durability::Store(handle) => handle.make_durable(),
+            Durability::NoImmutableStore => Err(io::Error::other(
+                "no ImmutableDB to make the flushed blocks durable in",
+            )),
+        };
+        match synced {
+            Ok(()) => {
+                if let Some(ref mut wal) = self.wal {
+                    wal.durability_hold = false;
+                }
+                false
+            }
+            Err(e) => {
+                warn!(
+                    operation,
+                    error = %e,
+                    "WAL: refused, blocks flushed to the ImmutableDB are not durable there"
+                );
+                true
+            }
+        }
     }
 
     pub fn add_block(
@@ -1717,6 +1740,9 @@ impl VolatileDB {
     /// Calling this after each `flush_to_immutable` keeps crash-recovery time
     /// proportional to the volatile window size rather than the full sync history.
     pub fn compact_wal(&mut self) {
+        if self.refuse_while_flush_unsynced("compact_wal") {
+            return;
+        }
         // Collect the live set first so `self.blocks` is not borrowed while we
         // mutably borrow `self.wal` (and then assign `self.wal_size_floor`).
         let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
@@ -2362,12 +2388,6 @@ impl VolatileDB {
     }
 }
 
-impl Default for VolatileDB {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2383,7 +2403,7 @@ mod tests {
     /// and the node wedges.
     #[test]
     fn prune_unreachable_removes_gap_suffix_keeps_connected() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let anchor = h(0xAA); // immutable tip (not in volatile)
                               // Connected chain: anchor <- b1 <- b2, plus fork f1 off anchor.
         db.add_block(h(1), 101, 11, anchor, b"b1".to_vec());
@@ -2413,7 +2433,7 @@ mod tests {
     /// A fully connected volatile chain is untouched.
     #[test]
     fn prune_unreachable_noop_when_fully_connected() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let anchor = h(0xAA);
         db.add_block(h(1), 101, 11, anchor, b"b1".to_vec());
         db.add_block(h(2), 102, 12, h(1), b"b2".to_vec());
@@ -2426,7 +2446,7 @@ mod tests {
     /// so the fresh-node genesis case never reaches this path.
     #[test]
     fn prune_unreachable_clears_fully_disconnected_set() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(6), 110, 15, h(5), b"o1".to_vec());
         db.add_block(h(7), 111, 16, h(6), b"o2".to_vec());
         assert_eq!(db.prune_unreachable_from(&h(0xAA), 100).above_anchor, 2);
@@ -2441,7 +2461,7 @@ mod tests {
     #[test]
     fn prune_unreachable_same_slot_ebb_both_directions() {
         // (i) The immutable tip is an EBB at slot 200.
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let ebb = h(0xE0);
         db.add_block(ebb, 200, 20, h(0xD0), b"ebb".to_vec()); // replayed tip copy
         db.add_block(h(0xE1), 200, 20, ebb, b"main".to_vec()); // same-slot child
@@ -2461,7 +2481,7 @@ mod tests {
 
         // (ii) The immutable tip is the main block at slot 200; its parent
         // EBB at the same slot is a stale replayed ancestor.
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let main = h(0xE1);
         db.add_block(ebb, 200, 20, h(0xD0), b"ebb".to_vec());
         db.add_block(main, 200, 20, ebb, b"main".to_vec()); // replayed tip copy
@@ -2487,7 +2507,7 @@ mod tests {
     /// unreachable block is still removed, and every reachable one kept.
     #[test]
     fn prune_unreachable_splits_garbage_from_disconnected() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Immutable tip at slot 100.
         let anchor = h(0xAA);
         // Stale replayed ancestors: a1 <- anchor (the anchor itself is
@@ -2519,7 +2539,7 @@ mod tests {
     /// `get_next_block_after_slot` cannot express.
     #[test]
     fn get_next_block_after_point_steps_through_same_slot_pair() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // pred(slot 99, block 5) <- ebb(slot 100, block 5) <- main(slot 100, block 6)
         db.add_block(h(1), 99, 5, h(0), b"pred".to_vec());
         db.add_block(h(2), 100, 5, h(1), b"ebb_".to_vec());
@@ -2546,7 +2566,7 @@ mod tests {
     /// successor.
     #[test]
     fn get_next_block_after_point_ignores_fork_cursor() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 10, 1, h(0), b"a".to_vec());
         db.add_block(h(2), 20, 2, h(1), b"b".to_vec());
         // Fork block at the same height, not extending the tip.
@@ -2584,7 +2604,7 @@ mod tests {
             (*rng >> 33) as u32
         };
 
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let mut counter: u32 = 1;
 
         for step in 0..6000u32 {
@@ -2637,7 +2657,7 @@ mod tests {
 
     #[test]
     fn test_add_get_block() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"block1".to_vec());
 
         assert!(db.has_block(&h(1)));
@@ -2649,7 +2669,7 @@ mod tests {
 
     #[test]
     fn test_rollback_truncates_selected_chain() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -2665,7 +2685,7 @@ mod tests {
 
     #[test]
     fn test_fork_two_blocks_same_slot() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 100, 10, h(0), b"b2_fork".to_vec());
 
@@ -2676,7 +2696,7 @@ mod tests {
 
     #[test]
     fn test_remove_blocks_up_to_slot() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -2690,7 +2710,7 @@ mod tests {
 
     #[test]
     fn test_next_block_after_slot() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -2707,7 +2727,7 @@ mod tests {
 
     #[test]
     fn test_get_block_by_number() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
 
@@ -2721,7 +2741,7 @@ mod tests {
 
     #[test]
     fn test_clear() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
 
@@ -2732,7 +2752,7 @@ mod tests {
 
     #[test]
     fn test_get_blocks_in_slot_range() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -2752,7 +2772,7 @@ mod tests {
 
         // Create DB with WAL and add blocks
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"block1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"block2".to_vec());
             db.add_block(h(3), 300, 30, h(2), b"block3".to_vec());
@@ -2765,7 +2785,7 @@ mod tests {
 
         // Re-open: should replay WAL and recover all blocks
         {
-            let db = VolatileDB::open(&wal_dir).unwrap();
+            let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             assert_eq!(db.len(), 3);
             assert!(db.has_block(&h(1)));
             assert!(db.has_block(&h(2)));
@@ -2785,7 +2805,7 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             // Chain: genesis(h0) -> b1(h1) -> b2(h2) -> b3(h3)
             db.add_block(h(1), 100, 10, h(0), b"block1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"block2".to_vec());
@@ -2795,7 +2815,7 @@ mod tests {
 
         // Re-open and check prev_hash was recovered for each block.
         {
-            let db = VolatileDB::open(&wal_dir).unwrap();
+            let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             assert_eq!(db.len(), 3);
 
             let b1 = db.get_block(&h(1)).unwrap();
@@ -2817,7 +2837,7 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             // Two forks from h(1): h(2a) and h(2b)
             db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"b2a".to_vec());
@@ -2826,7 +2846,7 @@ mod tests {
         }
 
         {
-            let db = VolatileDB::open(&wal_dir).unwrap();
+            let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             assert_eq!(db.len(), 3);
 
             // Both fork blocks report h(1) as their parent.
@@ -2853,7 +2873,7 @@ mod tests {
 
         // Create DB, add blocks, then remove some (simulating flush)
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
             db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -2866,7 +2886,7 @@ mod tests {
 
         // Re-open: WAL should only contain block 3
         {
-            let db = VolatileDB::open(&wal_dir).unwrap();
+            let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             assert_eq!(db.len(), 1);
             assert!(!db.has_block(&h(1)));
             assert!(!db.has_block(&h(2)));
@@ -2908,7 +2928,7 @@ mod tests {
         }
 
         // Open should recover the first valid entry and skip the truncated one
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1);
         assert!(db.has_block(&h(1)));
         assert_eq!(db.get_block_cbor(&h(1)).unwrap(), b"block1");
@@ -2940,7 +2960,7 @@ mod tests {
             file.write_all(&[0xAB; 100]).unwrap();
         }
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1);
         assert!(db.has_block(&h(1)));
     }
@@ -2976,7 +2996,7 @@ mod tests {
             file.write_all(&[0u8; 5]).unwrap(); // Only 5 of 1000 bytes
         }
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1);
         assert!(db.has_block(&h(1)));
         assert!(!db.has_block(&h(2)));
@@ -2992,7 +3012,7 @@ mod tests {
         // Create empty WAL file
         File::create(&wal_path).unwrap();
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 0);
         assert!(db.is_empty());
         assert_eq!(db.get_tip(), None);
@@ -3004,7 +3024,7 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         // No WAL file exists yet
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 0);
         assert!(db.is_empty());
     }
@@ -3015,14 +3035,14 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
             db.clear();
         }
 
         // Re-open: WAL should be empty
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 0);
         assert!(db.is_empty());
     }
@@ -3033,7 +3053,7 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
             db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3045,7 +3065,7 @@ mod tests {
         }
 
         // Re-open: ALL blocks recovered, longest chain selected
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 3);
         assert!(db.has_block(&h(1)));
         assert!(db.has_block(&h(2)));
@@ -3059,14 +3079,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let wal_dir = dir.path().join("volatile");
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
             db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
             db.rollback_and_prune(100, Some(&h(1)));
             assert_eq!(db.len(), 1);
         }
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1);
         assert!(db.has_block(&h(1)));
         assert!(!db.has_block(&h(2)));
@@ -3079,14 +3099,14 @@ mod tests {
 
         // Session 1: add blocks 1-2
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         }
 
         // Session 2: recover, add block 3
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             assert_eq!(db.len(), 2);
             db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
             assert_eq!(db.len(), 3);
@@ -3094,7 +3114,7 @@ mod tests {
 
         // Session 3: recover all 3 blocks
         {
-            let db = VolatileDB::open(&wal_dir).unwrap();
+            let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             assert_eq!(db.len(), 3);
             assert!(db.has_block(&h(1)));
             assert!(db.has_block(&h(2)));
@@ -3132,7 +3152,7 @@ mod tests {
             write_legacy_entry(&mut file, 300, 30, h(3), b"block3");
         }
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 3, "all three legacy blocks should be recovered");
         assert!(db.has_block(&h(1)));
         assert!(db.has_block(&h(2)));
@@ -3153,7 +3173,7 @@ mod tests {
             write_legacy_entry(&mut file, 200, 20, h(2), b"b2");
         }
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(
             db.get_block(&h(1)).unwrap().prev_hash,
             Hash32::ZERO,
@@ -3185,7 +3205,7 @@ mod tests {
         // Open (legacy parse), add a new block, remove the first two to
         // trigger a rewrite in new format.
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             assert_eq!(db.len(), 2);
             // Add a block with a real prev_hash
             db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3204,7 +3224,7 @@ mod tests {
         );
 
         // Reopen and verify prev_hash is correct for the surviving block
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1);
         assert_eq!(
             db.get_block(&h(3)).unwrap().prev_hash,
@@ -3226,7 +3246,7 @@ mod tests {
             write_legacy_entry(&mut file, 100, 10, h(1), b"solo");
         }
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1);
         assert!(db.has_block(&h(1)));
         assert_eq!(db.get_block_cbor(&h(1)).unwrap(), b"solo");
@@ -3243,7 +3263,7 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"only_block".to_vec());
             assert_eq!(db.len(), 1);
 
@@ -3254,7 +3274,7 @@ mod tests {
         }
 
         // Reopen: should be empty
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 0);
         assert!(db.is_empty());
         assert_eq!(db.get_tip(), None);
@@ -3284,7 +3304,7 @@ mod tests {
             }
         }
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         // Should have 1 block (duplicate hash -> last wins)
         assert_eq!(db.len(), 1);
         assert!(db.has_block(&h(1)));
@@ -3299,7 +3319,7 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             for i in 0..120u8 {
                 let hash = Hash32::from_bytes([i; 32]);
                 db.add_block(hash, i as u64 * 10, i as u64, h(0), vec![i; 64]);
@@ -3311,7 +3331,7 @@ mod tests {
         }
 
         // Reopen: should only have remaining blocks
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         // Blocks at slots 1000..1190 should remain (indices 100..119)
         assert!(db.len() <= 20);
         assert!(!db.is_empty());
@@ -3331,7 +3351,7 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"block_one".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"block_two".to_vec());
             assert_eq!(db.len(), 2);
@@ -3339,7 +3359,7 @@ mod tests {
         }
 
         // Reopen - all state should be intact
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 2);
         assert!(db.has_block(&h(1)));
         assert!(db.has_block(&h(2)));
@@ -3360,13 +3380,13 @@ mod tests {
         let big_cbor = vec![0xAB; 65536]; // exactly 64KB
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), big_cbor.clone());
             assert_eq!(db.len(), 1);
         }
 
         // Reopen and verify the large block survived
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1);
         assert!(db.has_block(&h(1)));
         assert_eq!(db.get_block_cbor(&h(1)).unwrap().len(), 65536);
@@ -3376,7 +3396,7 @@ mod tests {
 
     #[test]
     fn test_remove_block_updates_tip() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3391,8 +3411,8 @@ mod tests {
     }
 
     #[test]
-    fn test_volatile_default_trait() {
-        let db = VolatileDB::default();
+    fn test_volatile_new_is_empty() {
+        let db = VolatileDB::new(Durability::NoImmutableStore);
         assert!(db.is_empty());
         assert_eq!(db.len(), 0);
         assert_eq!(db.get_tip(), None);
@@ -3402,7 +3422,7 @@ mod tests {
 
     #[test]
     fn test_selected_chain_grows_sequentially() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3412,7 +3432,7 @@ mod tests {
 
     #[test]
     fn test_fork_block_not_on_selected_chain() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 100, 10, h(0), b"b3_fork".to_vec());
@@ -3423,7 +3443,7 @@ mod tests {
 
     #[test]
     fn test_rollback_then_extend_new_chain() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3441,7 +3461,7 @@ mod tests {
 
     #[test]
     fn test_walk_chain_back() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3451,7 +3471,7 @@ mod tests {
 
     #[test]
     fn test_get_leaf_tips() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         assert_eq!(db.get_leaf_tips().len(), 1);
@@ -3466,14 +3486,14 @@ mod tests {
     /// Empty DB has no fork tips.
     #[test]
     fn test_get_all_fork_tips_empty() {
-        let db = VolatileDB::new();
+        let db = VolatileDB::new(Durability::NoImmutableStore);
         assert!(db.get_all_fork_tips().is_empty());
     }
 
     /// A single linear chain has no fork tips.
     #[test]
     fn test_get_all_fork_tips_linear_chain() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3489,7 +3509,7 @@ mod tests {
     /// One fork block produces one fork tip.
     #[test]
     fn test_get_all_fork_tips_one_fork() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Main chain: h1 → h2 → h3
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
@@ -3510,7 +3530,7 @@ mod tests {
     /// a single fork tip at its leaf.
     #[test]
     fn test_get_all_fork_tips_longer_fork() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Main chain: h1 → h2 → h3 (block_nos 10, 20, 30)
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
@@ -3530,7 +3550,7 @@ mod tests {
     /// After a chain switch, the old chain's tip becomes a fork tip.
     #[test]
     fn test_get_all_fork_tips_after_switch() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Build a fork that is longer.
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
@@ -3557,7 +3577,7 @@ mod tests {
     /// real Cardano blocks but should not cause an infinite loop.
     #[test]
     fn test_walk_chain_back_cycle_detection() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Block with hash == prev_hash (self-referential — degenerate).
         let self_ref = h(7);
         db.add_block(self_ref, 100, 10, self_ref, b"self_ref".to_vec());
@@ -3569,7 +3589,7 @@ mod tests {
 
     #[test]
     fn test_switch_chain() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -3596,7 +3616,7 @@ mod tests {
     /// catastrophic `Point::Origin` fallback that stalled the ledger.
     #[test]
     fn test_switch_chain_returns_none_for_unreachable_fork() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Selected chain: h(1) → h(2) → h(3)
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
@@ -3646,7 +3666,7 @@ mod tests {
     /// anchor hash (the immutable tip), the common ancestor IS the anchor.
     #[test]
     fn test_switch_chain_reachable_via_immutable_anchor() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Anchor (immutable tip) is h(200) at slot 50 — NOT in VolatileDB.
         //
         // This anchor MUST NOT be `h(0)`. `h(0)` is `[0u8; 32]` ==
@@ -3712,7 +3732,7 @@ mod tests {
     /// precisely the regime the genesis arm exists to serve.
     #[test]
     fn switch_chain_refuses_genesis_anchor_for_a_legacy_recovered_root() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, Hash32::ZERO, b"mine1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"mine2".to_vec());
 
@@ -3766,7 +3786,7 @@ mod tests {
     /// `testnet/local-devnet/genesis-fork-round.sh`.
     #[test]
     fn test_switch_chain_genesis_anchor_requires_ledger_at_origin() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Selected chain: our own two blocks, rooted at GENESIS.
         db.add_block(h(1), 100, 10, Hash32::ZERO, b"mine1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"mine2".to_vec());
@@ -3810,7 +3830,7 @@ mod tests {
     /// with `allow_genesis_anchor = true`.
     #[test]
     fn test_genesis_anchor_does_not_excuse_unknown_non_genesis_root() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, Hash32::ZERO, b"mine1".to_vec());
         // Fork root's parent h(200) is neither in the DB nor genesis.
         db.add_block(h(10), 150, 11, h(200), b"theirs1".to_vec());
@@ -3829,7 +3849,7 @@ mod tests {
     /// `AnchoredFragment` anchor which is always `(SlotNo, HeaderHash, BlockNo)`.
     #[test]
     fn test_switch_plan_carries_intersection_slot() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 111, 10, h(0), b"b1".to_vec()); // intersection-to-be, slot 111
         db.add_block(h(2), 222, 20, h(1), b"a-chain".to_vec());
         db.add_block(h(3), 333, 30, h(2), b"a-chain".to_vec());
@@ -3853,7 +3873,7 @@ mod tests {
     /// whose ancestry contains a known-invalid block).
     #[test]
     fn test_candidate_contains_invalid() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Chain h(1) → h(2) → h(3) off immutable anchor h(0).
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
@@ -3884,7 +3904,7 @@ mod tests {
     /// the OLDEST invalid block, empty when that parent is not stored.
     #[test]
     fn test_valid_prefix_tip_cuts_before_the_oldest_invalid_block() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // h(1) → h(2) → h(3) → h(4) off immutable anchor h(0).
         for i in 1..=4u8 {
             db.add_block(h(i), 100 * i as u64, 10 * i as u64, h(i - 1), vec![i]);
@@ -3926,7 +3946,7 @@ mod tests {
     /// architecturally impossible.
     #[test]
     fn test_switch_chain_refuses_rollback_beyond_k() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Selected chain off immutable anchor h(0): h(1)→h(2)→h(3)→h(4)→h(5).
         db.add_block(h(1), 100, 10, h(0), b"s1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"s2".to_vec());
@@ -3970,7 +3990,7 @@ mod tests {
     /// back the entire (> k) selected chain must be refused.
     #[test]
     fn test_switch_chain_refuses_full_volatile_rollback_beyond_k() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         // Selected chain h(1)→h(2)→h(3) off immutable anchor h(0).
         db.add_block(h(1), 100, 10, h(0), b"s1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"s2".to_vec());
@@ -3996,7 +4016,7 @@ mod tests {
 
     #[test]
     fn test_slot_battle_scenario() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 90, 9, h(0), b"parent".to_vec());
         db.add_block(h(2), 100, 10, h(1), b"our_forged".to_vec());
         db.add_block(h(3), 100, 10, h(1), b"network_better".to_vec());
@@ -4013,7 +4033,7 @@ mod tests {
 
     #[test]
     fn test_flush_trims_selected_chain() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 300, 30, h(2), b"b3".to_vec());
@@ -4025,7 +4045,7 @@ mod tests {
 
     #[test]
     fn test_rebuild_selected_chain_picks_longest() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 10, h(0), b"b1".to_vec());
         db.add_block(h(2), 200, 20, h(1), b"b2".to_vec());
         db.add_block(h(3), 200, 20, h(1), b"b3".to_vec());
@@ -4058,7 +4078,7 @@ mod tests {
     fn test_rebuild_selected_chain_prefers_highest_block_no_over_walk_length() {
         // Segment A: long chain of historical blocks (h1…h5), all connected.
         // This simulates blocks that were synced before the fork event.
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(1), 100, 1, h(0), b"a1".to_vec()); // prev=h(0): ImmDB anchor
         db.add_block(h(2), 200, 2, h(1), b"a2".to_vec());
         db.add_block(h(3), 300, 3, h(2), b"a3".to_vec());
@@ -4104,14 +4124,14 @@ mod tests {
         let wal_dir = dir.path().join("volatile");
 
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"block1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"block2".to_vec());
             db.add_block(h(3), 300, 30, h(2), b"block3".to_vec());
         }
 
         // Reopen — must recover all three blocks via CRC-validated replay.
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 3);
         assert!(db.has_block(&h(1)));
         assert!(db.has_block(&h(2)));
@@ -4129,7 +4149,7 @@ mod tests {
 
         // Write two valid v3 entries via the API
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"block1".to_vec());
             db.add_block(h(2), 200, 20, h(1), b"block2".to_vec());
         }
@@ -4146,7 +4166,7 @@ mod tests {
         }
 
         // Reopen — should recover only the first (uncorrupted) entry.
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 1, "only the first entry should survive CRC check");
         assert!(db.has_block(&h(1)));
         assert!(!db.has_block(&h(2)));
@@ -4162,7 +4182,7 @@ mod tests {
 
         // Write one valid entry
         {
-            let mut db = VolatileDB::open(&wal_dir).unwrap();
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
             db.add_block(h(1), 100, 10, h(0), b"block1".to_vec());
         }
 
@@ -4176,7 +4196,7 @@ mod tests {
         // detect_crc_format returns false (CRC doesn't validate because
         // it's truncated), so replay treats it as v2 and recovers the
         // entry since the header+cbor are complete.
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(
             db.len(),
             1,
@@ -4213,7 +4233,7 @@ mod tests {
             }
         }
 
-        let db = VolatileDB::open(&wal_dir).unwrap();
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 2, "v2 entries must replay without CRC");
         assert!(db.has_block(&h(1)));
         assert!(db.has_block(&h(2)));
@@ -4266,7 +4286,7 @@ mod tests {
             b
         });
 
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
 
         // Build the selected chain: blocks sel_0 → sel_1 → … → sel_99.
         for i in 0u16..(N as u16) {
@@ -4353,7 +4373,7 @@ mod tests {
     fn test_wal_compact_shrinks_after_flush() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path();
-        let mut db = VolatileDB::open(path).expect("open");
+        let mut db = VolatileDB::open(path, Durability::NoImmutableStore).expect("open");
 
         // Add 5 blocks (simulating a small chain).
         let blocks: Vec<(Hash32, u64, u64, Hash32, Vec<u8>)> = (0u64..5)
@@ -4411,7 +4431,7 @@ mod tests {
     fn test_wal_compact_preserves_replay_integrity() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path();
-        let mut db = VolatileDB::open(path).expect("open");
+        let mut db = VolatileDB::open(path, Durability::NoImmutableStore).expect("open");
 
         let (hash, prev) = {
             let mut h = [0u8; 32];
@@ -4426,21 +4446,18 @@ mod tests {
 
         // Close and reopen to verify replay.
         drop(db);
-        let db2 = VolatileDB::open(path).expect("reopen after compact");
+        let db2 =
+            VolatileDB::open(path, Durability::NoImmutableStore).expect("reopen after compact");
         assert!(
             db2.has_block(&hash),
             "block must survive compact + close + reopen"
         );
     }
 
-    /// While flushed blocks are unsynced in the ImmutableDB the WAL is held:
-    /// a refused rewrite leaves memory AND the WAL untouched (a removed block
-    /// must not reappear after a restart), and releasing the hold lets the same
-    /// operation through.
-    #[test]
-    fn held_wal_refuses_rewrites_without_mutating_memory() {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let wal_path = tmp.path().join("volatile-wal.bin");
+    fn flushed_wal_fixture(
+        dir: &Path,
+        durability: Durability,
+    ) -> (VolatileDB, impl Fn(u64) -> (Hash32, u64, u64, Hash32)) {
         let mk = |i: u64| {
             let mut hb = [0u8; 32];
             hb[0..8].copy_from_slice(&i.to_be_bytes());
@@ -4450,16 +4467,26 @@ mod tests {
             }
             (Hash32::from_bytes(hb), i * 100, i, Hash32::from_bytes(pb))
         };
-        let mut db = VolatileDB::open(tmp.path()).expect("open");
+        let mut db = VolatileDB::open(dir, durability).expect("open");
         for i in 1..=4u64 {
             let (h, slot, bn, prev) = mk(i);
             db.add_block(h, slot, bn, prev, vec![i as u8; 8]);
         }
         db.remove_flushed_blocks(&[mk(1).0]);
         assert!(db.flushed_pending_durability());
+        (db, mk)
+    }
+
+    /// A VolatileDB with no ImmutableDB cannot make flushed blocks durable, so
+    /// every rewrite that would drop them REFUSES, before it touches memory (a
+    /// removed block must not reappear after a restart).
+    #[test]
+    fn no_store_refuses_to_drop_flushed_blocks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wal_path = tmp.path().join("volatile-wal.bin");
+        let (mut db, mk) = flushed_wal_fixture(tmp.path(), Durability::NoImmutableStore);
         let wal_before = std::fs::read(&wal_path).unwrap();
 
-        // Each rewriting operation is refused before it touches memory.
         db.remove_blocks_by_hashes(&[mk(4).0]);
         assert!(db.has_block(&mk(4).0), "refused removal kept the block");
         assert!(db.rollback_and_prune(0, None).is_empty());
@@ -4467,23 +4494,40 @@ mod tests {
         db.clear();
         assert_eq!(db.len(), 3, "refused clear kept every block");
         db.compact_wal();
+        // An append that crosses the slack tries to compact, and is refused too.
+        db.set_wal_compaction_slack(0);
+        db.add_block(mk(5).0, 500, 5, mk(5).3, vec![5; 8]);
+        assert!(db.has_block(&mk(5).0));
+        let wal_after = std::fs::read(&wal_path).unwrap();
         assert_eq!(
-            std::fs::read(&wal_path).unwrap(),
-            wal_before,
-            "WAL untouched"
+            &wal_after[..wal_before.len()],
+            &wal_before[..],
+            "no rewrite happened: the flushed block's entry is still first"
         );
+    }
 
-        db.flushed_blocks_durable();
+    /// With an ImmutableDB to sync, the same operations go through (the sync
+    /// releases the pending flag) and shrink the WAL.
+    #[test]
+    fn store_syncs_then_rewrites() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let wal_path = tmp.path().join("volatile-wal.bin");
+        let (mut db, mk) = flushed_wal_fixture(
+            tmp.path(),
+            Durability::Store(crate::immutable_db::DurabilityHandle::default()),
+        );
+        let wal_before = std::fs::read(&wal_path).unwrap().len();
         db.remove_blocks_by_hashes(&[mk(4).0]);
         assert!(!db.has_block(&mk(4).0));
-        assert!(std::fs::read(&wal_path).unwrap().len() < wal_before.len());
+        assert!(std::fs::read(&wal_path).unwrap().len() < wal_before);
+        assert!(!db.flushed_pending_durability());
     }
 
     /// The GC predicate counts every expired entry, as `gc_orphaned_blocks`
     /// does (which rewrites on any expired entry, a re-adopted block included).
     #[test]
     fn gc_would_rewrite_wal_counts_any_expired_entry() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let h = Hash32::from_bytes([7; 32]);
         db.gc_schedule.insert(h, Instant::now());
         assert!(!db.gc_would_rewrite_wal(), "not expired yet");
@@ -4517,7 +4561,7 @@ mod tests {
         };
         let cbor = |i: u64| vec![i as u8; 8 + i as usize];
 
-        let mut db = VolatileDB::open(path).expect("open");
+        let mut db = VolatileDB::open(path, Durability::NoImmutableStore).expect("open");
         for i in 1..=6u64 {
             let (h, slot, bn, prev) = mk(i);
             db.add_block(h, slot, bn, prev, cbor(i));
@@ -4550,7 +4594,7 @@ mod tests {
         // come back — then prune unreachable-from-anchor exactly as
         // ChainDB::open does. The flushed ancestors b1,b2,b3 must be pruned.
         drop(db);
-        let mut db2 = VolatileDB::open(path).expect("reopen");
+        let mut db2 = VolatileDB::open(path, Durability::NoImmutableStore).expect("reopen");
         assert_eq!(db2.len(), 6, "replay restores the full deferred WAL");
         let anchor = mk(3).0;
         let pruned = db2.prune_unreachable_from(&anchor, mk(3).1);
@@ -4585,7 +4629,7 @@ mod tests {
     fn test_wal_compaction_floor_avoids_per_block_recompaction() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let path = tmp.path();
-        let mut db = VolatileDB::open(path).expect("open");
+        let mut db = VolatileDB::open(path, Durability::NoImmutableStore).expect("open");
         let wal_path = path.join("volatile-wal.bin");
 
         let mk = |i: u64| {
@@ -4639,7 +4683,7 @@ mod tests {
     /// `keep_out_of_gc` takes rolled-back blocks out of the fork-GC schedule.
     #[test]
     fn keep_out_of_gc_unschedules_rolled_back_blocks() {
-        let mut db = VolatileDB::new();
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let h1 = Hash32::from_bytes([1; 32]);
         let h2 = Hash32::from_bytes([2; 32]);
         db.add_block(h1, 1, 1, Hash32::ZERO, vec![1]);

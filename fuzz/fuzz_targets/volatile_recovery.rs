@@ -17,7 +17,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-use dugite_storage::volatile_db::VolatileDB;
+use dugite_storage::volatile_db::{Durability, VolatileDB};
 
 fuzz_target!(|data: &[u8]| {
     let tempdir = match tempfile::tempdir() {
@@ -34,5 +34,5 @@ fuzz_target!(|data: &[u8]| {
     // Open the VolatileDB — this replays the WAL we just wrote.
     // Must not panic. Errors (corrupted WAL, truncated entries, bad magic)
     // are acceptable and expected outcomes.
-    let _ = VolatileDB::open(tempdir.path());
+    let _ = VolatileDB::open(tempdir.path(), Durability::NoImmutableStore);
 });
