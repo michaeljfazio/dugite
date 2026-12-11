@@ -137,6 +137,9 @@ struct SyncTarget {
 #[derive(Clone, Default)]
 pub struct DurabilityHandle {
     target: Arc<Mutex<Option<SyncTarget>>>,
+    /// Test hook: make `make_durable` fail while a chunk is published.
+    #[cfg(test)]
+    fail_sync: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DurabilityHandle {
@@ -158,6 +161,10 @@ impl DurabilityHandle {
         use std::io::Write;
         let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(target) = guard.as_mut() {
+            #[cfg(test)]
+            if self.fail_sync.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(std::io::Error::other("injected sync failure"));
+            }
             let mut chunk = target.chunk.lock().unwrap_or_else(|e| e.into_inner());
             chunk.flush()?;
             chunk.get_ref().sync_data()?;
@@ -269,6 +276,9 @@ pub struct ImmutableDB {
     active_chunk: Option<ActiveChunk>,
     /// See [`DurabilityHandle`]; points at the active chunk.
     durability: DurabilityHandle,
+    /// Test hook: fail `finalize_active_chunk` after its durability steps.
+    #[cfg(test)]
+    fail_finalize_for_test: bool,
     /// Slots per chunk, fixed for the lifetime of the database.
     ///
     /// `None` in read-only mode. cardano-node derives this once from the Byron
@@ -341,6 +351,8 @@ impl ImmutableDB {
                 tip_block_no: 0,
                 active_chunk: None,
                 durability: DurabilityHandle::default(),
+                #[cfg(test)]
+                fail_finalize_for_test: false,
                 chunk_size: None,
                 last_chunk_on_disk: None,
                 checksums: HashMap::new(),
@@ -602,6 +614,8 @@ impl ImmutableDB {
             tip_block_no,
             active_chunk: None,
             durability: DurabilityHandle::default(),
+            #[cfg(test)]
+            fail_finalize_for_test: false,
             chunk_size: None,
             // `chunk_nums` is the filename scan, so this counts gap-filling
             // chunks whose secondary index is empty and which are therefore
@@ -2012,28 +2026,29 @@ impl ImmutableDB {
     /// Finalize the active chunk: fsync its data, write its primary index and
     /// record its slot range. Leaves the DB with no active chunk.
     fn finalize_active_chunk(&mut self, chunk_size: u64) -> Result<(), ImmutableDBError> {
-        use std::io::Write;
-
         let active = match self.active_chunk.take() {
             Some(a) => a,
             None => return Ok(()),
         };
 
-        // Flush and fsync the chunk file to guarantee durability before
-        // syncing the secondary index. Without this, a crash could leave the
-        // chunk file with missing tail data while the secondary index already
-        // references those blocks.
-        {
-            let mut chunk_file = active.chunk_file.lock().unwrap_or_else(|e| e.into_inner());
-            chunk_file.flush()?;
-            chunk_file.get_ref().sync_data()?;
+        // Flush and fsync the chunk file, then the secondary index, then the
+        // directory, in that order: a crash must not leave the chunk with
+        // missing tail data while the secondary index already references those
+        // blocks. The secondary entries were appended incrementally on every
+        // append_block (issue #926), so the fsync makes them recoverable.
+        //
+        // The durability handle keeps pointing at this chunk until the LAST
+        // step below succeeds: if any step fails, the error returns with the
+        // handle intact, so the next `make_durable` re-syncs this chunk or
+        // fails, and the VolatileDB refuses to drop the WAL entries of blocks
+        // that are not durable.
+        if let Err(e) = self.durability.make_durable() {
+            // Keep the chunk active, so a retry finalizes it again instead of
+            // starting a new chunk whose publish would replace the handle's
+            // pointer to this one.
+            self.active_chunk = Some(active);
+            return Err(e.into());
         }
-        self.durability.clear();
-
-        // The secondary entries were appended incrementally on every
-        // append_block (issue #926); fsync so the chunk is fully recoverable
-        // on restart even if the OS crashes immediately after this call.
-        active.secondary_file.sync_data()?;
 
         Self::write_primary_index(
             &self.dir,
@@ -2053,6 +2068,17 @@ impl ImmutableDB {
         ) {
             Self::upsert_chunk_meta(&mut self.chunks, active.chunk_num, first.slot, last.slot);
         }
+
+        #[cfg(test)]
+        if self.fail_finalize_for_test {
+            return Err(ImmutableDBError::Io(std::io::Error::other(
+                "injected finalize failure",
+            )));
+        }
+
+        // Every durability step succeeded (chunk, secondary, directory, primary
+        // index): only now does the handle stop pointing at this chunk.
+        self.durability.clear();
 
         debug!(chunk = active.chunk_num, "ImmutableDB: chunk finalized");
         Ok(())
@@ -2561,6 +2587,71 @@ fn fibonacci_chunk_offsets(total_chunks: usize, max_count: usize) -> Vec<usize> 
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A failure anywhere in `finalize_active_chunk` leaves the durability
+    /// handle pointing at the chunk, so the next WAL rewrite re-syncs it (here:
+    /// fails) and REFUSES instead of dropping blocks that are not durable.
+    #[test]
+    fn failed_finalize_keeps_the_durability_handle_so_the_wal_refuses() {
+        use crate::volatile_db::{Durability, VolatileDB};
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = tempfile::tempdir().unwrap();
+        let mut imm = ImmutableDB::open_for_writing(dir.path(), 100).unwrap();
+        let handle = imm.durability_handle();
+
+        // A block in chunk 0, then a block in chunk 1: rolling finalizes
+        // chunk 0, which fails after its durability steps.
+        imm.append_block(10, 1, &Hash32::from_bytes([1; 32]), &[0x82, 1, 1, 1], false)
+            .unwrap();
+        imm.fail_finalize_for_test = true;
+        assert!(imm
+            .append_block(
+                150,
+                2,
+                &Hash32::from_bytes([2; 32]),
+                &[0x82, 1, 2, 2],
+                false
+            )
+            .is_err());
+
+        // The volatile store flushed block 1 to the (unsynced) ImmutableDB.
+        let mk = |i: u8| {
+            (
+                Hash32::from_bytes([i; 32]),
+                i as u64,
+                i as u64,
+                Hash32::from_bytes([i - 1; 32]),
+            )
+        };
+        let mut vol = VolatileDB::open(wal_dir.path(), Durability::Store(handle.clone())).unwrap();
+        for i in 1..=3u8 {
+            let (h, slot, bn, prev) = mk(i);
+            vol.add_block(h, slot, bn, prev, vec![i; 8]);
+        }
+        vol.remove_flushed_blocks(&[mk(1).0]);
+        let wal_path = wal_dir.path().join("volatile-wal.bin");
+        let before = std::fs::read(&wal_path).unwrap();
+
+        // The sync of the still-published chunk fails: the rewrite refuses.
+        handle
+            .fail_sync
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        vol.compact_wal();
+        assert_eq!(
+            std::fs::read(&wal_path).unwrap(),
+            before,
+            "the WAL must not be rewritten while the chunk cannot be made durable"
+        );
+
+        // Once the sync works again the handle still reaches the chunk and the
+        // rewrite goes through.
+        handle
+            .fail_sync
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        vol.compact_wal();
+        assert!(std::fs::read(&wal_path).unwrap().len() < before.len());
+    }
 
     /// Build a minimal chunk file + secondary index for testing.
     fn create_test_chunk(
