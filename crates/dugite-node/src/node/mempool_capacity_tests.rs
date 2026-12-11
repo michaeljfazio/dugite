@@ -306,7 +306,7 @@ fn fixture(ledger: LedgerState) -> Fixture {
 
 impl Fixture {
     /// N2C LocalTxSubmission: `validate_tx_for_mempool`, then `admit_n2c_tx`.
-    fn submit_n2c(&self, bytes: &[u8]) -> Result<Hash32, TxValidationError> {
+    fn submit_n2c(&self, bytes: &[u8]) -> Result<Hash32, Box<TxValidationError>> {
         let charge = self.validator.validate_tx_for_mempool(CONWAY, bytes)?;
         admit_n2c_tx(&self.validator, &self.mempool, CONWAY, bytes, charge)
     }
@@ -328,8 +328,8 @@ impl Fixture {
     }
 }
 
-fn is_mempool_full(r: &Result<Hash32, TxValidationError>) -> bool {
-    matches!(r, Err(TxValidationError::ConwayMempoolFailure { text })
+fn is_mempool_full(r: &Result<Hash32, Box<TxValidationError>>) -> bool {
+    matches!(r.as_ref().map_err(|e| &**e), Err(TxValidationError::ConwayMempoolFailure { text })
         if text == dugite_network::MEMPOOL_FULL_TEXT)
 }
 
@@ -453,7 +453,7 @@ async fn reference_script_bytes_are_charged_against_the_conway_capacity() {
         reference_inputs: 2,
         ..shape
     };
-    match f.submit_n2c(&tx_bytes(11, two_refs, &p)) {
+    match f.submit_n2c(&tx_bytes(11, two_refs, &p)).map_err(|e| *e) {
         Err(TxValidationError::ConwayTxRefScriptsSizeTooBig { actual, maximum }) => {
             assert_eq!((actual, maximum), (2 * 200 * 1024, 200 * 1024));
         }

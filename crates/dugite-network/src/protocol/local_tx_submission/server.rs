@@ -45,7 +45,8 @@ impl LocalTxSubmissionServer {
     ) -> Result<LocalTxSubmissionStats, ProtocolError>
     where
         V: TxValidator,
-        F: FnMut(u16, Vec<u8>, MempoolCharge) -> Result<(), TxValidationError> + Send,
+        // The refusal is boxed: `TxValidationError` is large (`clippy::result_large_err`).
+        F: FnMut(u16, Vec<u8>, MempoolCharge) -> Result<(), Box<TxValidationError>> + Send,
     {
         let mut stats = LocalTxSubmissionStats::default();
 
@@ -419,7 +420,9 @@ mod tests {
         // on_accepted returns Err to simulate a full mempool.
         let handle = tokio::spawn(async move {
             LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _| {
-                Err(TxValidationError::Other("mempool full".to_string()))
+                Err(Box::new(TxValidationError::Other(
+                    "mempool full".to_string(),
+                )))
             })
             .await
         });

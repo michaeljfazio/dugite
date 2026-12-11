@@ -713,10 +713,10 @@ pub(crate) fn admit_n2c_tx(
     tagged_era: u16,
     tx_bytes: &[u8],
     charge: MempoolCharge,
-) -> Result<dugite_primitives::hash::Hash32, TxValidationError> {
+) -> Result<dugite_primitives::hash::Hash32, Box<TxValidationError>> {
     let ledger_era = validator.ledger_era_id().unwrap_or(tagged_era);
     let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes)
-        .map_err(|e| TxValidationError::Other(format!("{e:?}")))?;
+        .map_err(|e| Box::new(TxValidationError::Other(format!("{e:?}"))))?;
     let tx_hash = tx.hash;
     mempool
         .add_tx_measured(
@@ -727,7 +727,7 @@ pub(crate) fn admit_n2c_tx(
             dugite_mempool::TxOrigin::Local,
         )
         .map(|_| tx_hash)
-        .map_err(|e| mempool_add_refusal(&e))
+        .map_err(|e| Box::new(mempool_add_refusal(&e)))
 }
 
 /// The rejection a local client gets when the mempool refuses a tx the ledger accepted.
@@ -769,6 +769,9 @@ impl TxValidator for LedgerTxValidator {
 impl LedgerTxValidator {
     /// `validate_tx`, and with `for_mempool` the mempool admission `validate_tx_for_mempool`:
     /// the tx's measure and the mempool's capacity are judged first, in `pureTryAddTx`'s order.
+    // The body of the `TxValidator` methods, which return `TxValidationError` unboxed (the
+    // trait's contract); boxing it here would only be unboxed again by both callers.
+    #[allow(clippy::result_large_err)]
     fn validate(
         &self,
         era_id: u16,
@@ -905,12 +908,12 @@ impl LedgerTxValidator {
         let mut charge = MempoolCharge::default();
         if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
             let pp = &ledger.epochs.protocol_params;
-            let reject_one = |e: dugite_ledger::validation::ValidationError| {
+            let reject_one = |e: Box<dugite_ledger::validation::ValidationError>| {
                 self.metrics
                     .transactions_rejected
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 dugite_tx_admission::rejection_from_validation_errors(
-                    vec![e],
+                    vec![*e],
                     &tx,
                     &utxo_view,
                     pv_major,
