@@ -391,6 +391,14 @@ impl ChainDB {
                      (crash-recovery validation); they will be re-fetched from peers"
                 );
             }
+            // The WAL replay selected among ALL stored blocks, before this prune.
+            // Haskell's initial chain selection considers only blocks reachable
+            // from the immutable tip (`ChainSel.initialChainSelection`), so select
+            // again over what is left; the prune alone only dropped the unreachable
+            // blocks from the selection, leaving a tip chosen among them.
+            if open_prune.at_or_below_anchor + open_prune.above_anchor > 0 {
+                volatile.reselect_selected_chain();
+            }
         }
 
         debug!(
@@ -3549,6 +3557,59 @@ mod tests {
             db.get_tip_info(),
             Some((SlotNo(10), make_hash(10), BlockNo(10)))
         );
+    }
+
+    /// Restart selection ranges over what is REACHABLE from the immutable tip
+    /// (Haskell `ChainSel.initialChainSelection`). The WAL replay selects among
+    /// everything stored, before the open-time prune; a stored tip whose ancestry
+    /// does not reach the immutable tip is dropped by the prune and must not have
+    /// decided the selection. Real, decodable blocks: the unreachable tip has the
+    /// LOWER VRF output at the same height, so the Praos order would pick it were
+    /// it a candidate; the reachable tip must be selected.
+    #[test]
+    fn restart_selects_only_among_blocks_reachable_from_the_immutable_tip() {
+        use crate::praos_fixtures::variant;
+        let dir = tempfile::tempdir().unwrap();
+        let k = 3;
+        let reachable = variant(make_hash(9), 1, 0xF0, 0);
+        let unreachable = variant(make_hash(0x77), 2, 0x05, 0);
+        assert!(unreachable.vrf < reachable.vrf);
+        {
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
+            build_chain(&mut db, 9);
+            db.add_block(
+                reachable.hash,
+                SlotNo(10),
+                BlockNo(10),
+                make_hash(9),
+                reachable.cbor.clone(),
+            )
+            .unwrap();
+            // Its parent was never stored: a crash-left gap, at the same height.
+            db.add_block(
+                unreachable.hash,
+                SlotNo(10),
+                BlockNo(10),
+                make_hash(0x77),
+                unreachable.cbor.clone(),
+            )
+            .unwrap();
+            db.flush_k_deep_on_shutdown().unwrap();
+            db.persist().unwrap();
+        }
+        let (db, _warns) = reopen_capturing_unreachable_warns(dir.path(), k);
+        assert_eq!(
+            db.open_prune().above_anchor,
+            1,
+            "the unreachable tip is pruned"
+        );
+        assert_eq!(
+            db.get_tip_info(),
+            Some((SlotNo(10), reachable.hash, BlockNo(10))),
+            "the selection is the reachable tip, not the pruned lower-VRF one"
+        );
+        assert!(!db.has_block(&unreachable.hash));
     }
 
     /// Control: a persisted volatile block ABOVE the immutable tip whose
