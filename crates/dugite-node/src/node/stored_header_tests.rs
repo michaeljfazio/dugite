@@ -736,7 +736,8 @@ async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
     let bad = h.decode(&bad_cbor).expect("decodes");
     {
         let mut db = h.node.chain_db.write().await;
-        db.remove_volatile_blocks_durable(&[*stored.hash()]);
+        db.remove_volatile_blocks_durable(&[*stored.hash()])
+            .unwrap();
         db.add_block(
             *bad.hash(),
             bad.slot(),
