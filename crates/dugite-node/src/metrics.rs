@@ -423,10 +423,17 @@ pub struct NodeMetrics {
     pub conn_outbound: AtomicU64,
     pub conn_terminating: AtomicU64,
     pub sync_progress_pct: AtomicU64,
-    /// Maximum tip slot reported by any peer via ChainSync (`MsgRollForward`
-    /// / `MsgRollBackward` tip field).  Acts as the denominator for sync
-    /// progress so we don't have to read `candidate_chains` from every
-    /// block-apply site.  Monotonic via `fetch_max`.
+    /// Maximum tip slot ADVERTISED by any peer: the `Tip` field of its
+    /// ChainSync `MsgIntersectFound` / `MsgIntersectNotFound` /
+    /// `MsgRollForward` / `MsgRollBackward`.  Monotonic via `fetch_max`.
+    ///
+    /// UNTRUSTED, display only (the `dugite_max_peer_tip_slot` gauge, logs,
+    /// and the forecast-park timeout magnitude). The field is whatever the
+    /// server put there, no header backs it, and the maximum never decreases,
+    /// so one peer on another fork, or one dishonest peer, sets it for the
+    /// life of the process. Nothing that decides forging, chain selection,
+    /// validation or durability may read it: the "at tip" judgements use the
+    /// node's own tip against the wall clock (`node::own_tip_is_current`).
     pub max_peer_tip_slot: AtomicU64,
     pub slot_number: AtomicU64,
     pub block_number: AtomicU64,
@@ -1236,17 +1243,20 @@ impl NodeMetrics {
             .store((pct * 100.0) as u64, Ordering::Relaxed);
     }
 
-    /// Update the maximum peer-reported tip slot.  Monotonic: only grows.
-    /// Called from ChainSync on every `MsgRollForward` / `MsgRollBackward`
-    /// using the message's `tip_slot` field (the peer's current tip,
-    /// independent of how far we've fetched from it).
-    pub fn update_peer_tip(&self, tip_slot: u64) {
+    /// Record a peer-advertised tip slot.  Monotonic: only grows.
+    /// Called from ChainSync with the `tip_slot` field of each intersection
+    /// reply, `MsgRollForward` and `MsgRollBackward` (the peer's claimed tip,
+    /// independent of how far we've fetched from it). Untrusted: see
+    /// [`Self::max_peer_tip_slot`].
+    pub fn record_advertised_peer_tip(&self, tip_slot: u64) {
         self.max_peer_tip_slot
             .fetch_max(tip_slot, Ordering::Relaxed);
     }
 
-    /// Read the current maximum peer-reported tip slot.
-    pub fn get_peer_tip(&self) -> u64 {
+    /// The highest tip slot any peer has advertised. UNTRUSTED and
+    /// never-decreasing (see [`Self::max_peer_tip_slot`]): for display and
+    /// diagnostics only, never for a forging, consensus or durability decision.
+    pub fn max_advertised_peer_tip_untrusted(&self) -> u64 {
         self.max_peer_tip_slot.load(Ordering::Relaxed)
     }
 
@@ -1429,13 +1439,13 @@ impl NodeMetrics {
         &self,
         epoch_length_slots: u64,
         slot_length_ms: u64,
-        active_slots_coeff: f64,
+        active_slots_coeff: (u64, u64),
     ) {
         self.epoch_length_slots
             .store(epoch_length_slots, Ordering::Relaxed);
         self.slot_length_ms.store(slot_length_ms, Ordering::Relaxed);
         self.active_slots_coeff_x1000.store(
-            (active_slots_coeff * 1000.0).round() as u64,
+            (active_slots_coeff.0 as f64 * 1000.0 / active_slots_coeff.1 as f64).round() as u64,
             Ordering::Relaxed,
         );
     }
@@ -1922,7 +1932,7 @@ impl NodeMetrics {
             ),
             (
                 "dugite_max_peer_tip_slot",
-                "Maximum tip slot reported by any peer via ChainSync (denominator for sync_progress_percent)",
+                "Maximum tip slot advertised by any peer via ChainSync (unvalidated, never decreases; display only)",
                 &self.max_peer_tip_slot,
             ),
             (
@@ -2854,17 +2864,17 @@ mod tests {
     }
 
     #[test]
-    fn test_update_peer_tip_is_monotonic() {
+    fn test_record_advertised_peer_tip_is_monotonic() {
         let metrics = NodeMetrics::new();
-        assert_eq!(metrics.get_peer_tip(), 0);
-        metrics.update_peer_tip(1_000);
-        assert_eq!(metrics.get_peer_tip(), 1_000);
+        assert_eq!(metrics.max_advertised_peer_tip_untrusted(), 0);
+        metrics.record_advertised_peer_tip(1_000);
+        assert_eq!(metrics.max_advertised_peer_tip_untrusted(), 1_000);
         // Later peer reports a smaller tip → ignored (monotonic).
-        metrics.update_peer_tip(500);
-        assert_eq!(metrics.get_peer_tip(), 1_000);
+        metrics.record_advertised_peer_tip(500);
+        assert_eq!(metrics.max_advertised_peer_tip_untrusted(), 1_000);
         // Larger tip wins.
-        metrics.update_peer_tip(2_500);
-        assert_eq!(metrics.get_peer_tip(), 2_500);
+        metrics.record_advertised_peer_tip(2_500);
+        assert_eq!(metrics.max_advertised_peer_tip_untrusted(), 2_500);
     }
 
     #[test]

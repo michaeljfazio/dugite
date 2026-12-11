@@ -656,14 +656,41 @@ impl LedgerState {
     //     software-update rules (`svCanFollow`, the null-update check) would then
     //     refuse the next on-chain proposal. That content is not recomputable
     //     from the snapshot, so such a snapshot is quarantined and the ledger is
-    //     rebuilt by replay (see `SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS`).
+    //     rebuilt by replay (until version 47 retired the special case).
     //     Every other version-45 snapshot is byte-for-byte valid and is NOT
     //     discarded: a global bump would have forced every database to replay.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 46;
-
-    /// The last snapshot version written before Byron's application versions
-    /// were tracked. Readable, except with a Byron tip.
-    pub(crate) const SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS: u8 = 45;
+    //
+    // 47: `LedgerStateSnapshot.rupd_pulses` (`EpochSubState::rupd_pulses`), a
+    //     positional `u64` after `rupd_snapshot`: how many times the reward
+    //     pulser has been pulsed since the 4k/f mark, i.e. where Haskell's
+    //     `nesRu` pulser stands. A restart inside the pulsing window rebuilds
+    //     the fold at that position; without it the `Pulsing` arm of `nesRu`
+    //     could not be reported until the next boundary. Not backfillable: the
+    //     count of blocks since the mark is nowhere in an older snapshot. A v46
+    //     or older snapshot is rejected by the version byte, and the special
+    //     case that let version 45 load (version 46 changed no layout) goes
+    //     with it, since this version does change the layout.
+    //
+    //     Version 47 also rejects every snapshot that carries DRep expiries
+    //     computed without the dormant-epoch subtraction at protocol version 9
+    //     for UpdateDRep and the vote-driven refresh (#1744; Haskell skips that
+    //     subtraction only at registration). Those expiries are not
+    //     recomputable from a snapshot, so no older version may ever be
+    //     re-admitted, unlike the version 45/46 special case.
+    //
+    // 48 (#1659; #1717 took 47 first): LAYOUT CHANGE.
+    //     `ProtocolParameters.active_slots_coeff` is the exact genesis
+    //     `PositiveUnitInterval` as a `Rational` (two `u64`), not an `f64`: the
+    //     leader check, the stability windows and the rewards expectation read
+    //     the exact ratio, where the float was re-approximated (12 fixed
+    //     denominators, then millionths) on every use. It is a positional bincode
+    //     change inside EVERY embedded `ProtocolParameters` (live, previous,
+    //     future, the pulser's), so a version-47 snapshot, written by a build that
+    //     still stores the `f64`, cannot be decoded as one. It is REFUSED and
+    //     quarantined (the ledger is rebuilt by replay), like every older version:
+    //     the 47 rule above stands, with no special case re-admitting an older
+    //     snapshot, the DRep-expiry rejection (#1744, #1749) included.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 48;
 
     /// The current on-disk snapshot layout version.
     ///
@@ -891,9 +918,7 @@ impl LedgerState {
             ));
         }
         let version = raw[4];
-        if version != Self::SNAPSHOT_VERSION
-            && version != Self::SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS
-        {
+        if version != Self::SNAPSHOT_VERSION {
             // Quarantine the file so the same unreadable bytes do not get
             // retried on the next restart; ChainDB is untouched so the
             // ledger will be rebuilt by replaying chunks.
@@ -924,19 +949,6 @@ impl LedgerState {
             LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
         })?;
         let mut state = LedgerState::from(snapshot);
-        // A Byron-era snapshot from before application versions were tracked
-        // cannot be continued: see `SNAPSHOT_VERSION` 46.
-        if version == Self::SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS
-            && state.era == dugite_primitives::era::Era::Byron
-        {
-            quarantine_unreadable_snapshot(path, version);
-            return Err(LedgerError::EpochTransition(format!(
-                "Snapshot version {version} has a Byron tip and predates Byron application \
-                 version tracking (SNAPSHOT_VERSION {}). The snapshot has been quarantined; \
-                 the ledger will be rebuilt by replaying ImmutableDB chunks.",
-                Self::SNAPSHOT_VERSION,
-            )));
-        }
         // A registered stake credential must hold a deposit entry; the refund
         // checks fail closed without one (see
         // `CertSubState::accounts_without_deposit`). Snapshots written after a
@@ -1663,12 +1675,12 @@ mod tests {
     //     `.bin` suffix-based enumerator in `dugite_node::startup` does not
     //     pick it back up on the next restart.
 
-    /// A version-45 snapshot (written before Byron application versions were
-    /// tracked) with a Byron tip is refused and quarantined, so the ledger is
-    /// rebuilt by replay; the same bytes with a later-era tip, and a
-    /// version-46 Byron snapshot, still load. See `SNAPSHOT_VERSION` 46.
+    /// Version 47 inserted the reward pulser's position into the layout, and 48 changed
+    /// `active_slots_coeff`, so a version-45 or version-46 snapshot cannot be decoded as one:
+    /// each is refused and quarantined, and the ledger is rebuilt by replay. See
+    /// `SNAPSHOT_VERSION` 47 and 48.
     #[test]
-    fn a_pre_app_versions_byron_snapshot_is_replayed_but_other_v45_snapshots_load() {
+    fn pre_pulser_position_snapshots_are_replayed() {
         use dugite_primitives::era::Era;
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str, era: Era, version: u8| {
@@ -1681,29 +1693,58 @@ mod tests {
             std::fs::write(&path, raw).unwrap();
             path
         };
-        let v45 = LedgerState::SNAPSHOT_VERSION_BEFORE_BYRON_APP_VERSIONS;
-
-        let byron = write("byron-v45.bin", Era::Byron, v45);
-        let err = LedgerState::load_snapshot(&byron).unwrap_err().to_string();
-        assert!(
-            err.contains("Byron tip") && err.contains("replaying"),
-            "{err}"
+        for version in [45u8, 46] {
+            let name = format!("conway-v{version}.bin");
+            let old = write(&name, Era::Conway, version);
+            let err = LedgerState::load_snapshot(&old).unwrap_err().to_string();
+            assert!(err.contains("replaying"), "{err}");
+            assert!(!old.exists(), "quarantined, not retried on the next start");
+            assert!(dir
+                .path()
+                .join(format!("{name}.v{version}-unreadable"))
+                .exists());
+        }
+        let now = write(
+            "byron-current.bin",
+            Era::Byron,
+            LedgerState::SNAPSHOT_VERSION,
         );
-        assert!(
-            !byron.exists(),
-            "quarantined, not retried on the next start"
-        );
-        assert!(dir.path().join("byron-v45.bin.v45-unreadable").exists());
+        assert_eq!(LedgerState::load_snapshot(&now).unwrap().era, Era::Byron);
+    }
 
-        let conway = write("conway-v45.bin", Era::Conway, v45);
-        let loaded = LedgerState::load_snapshot(&conway).expect("a v45 post-Byron snapshot loads");
-        assert_eq!(loaded.era, Era::Conway);
-
-        let byron_now = write("byron-v46.bin", Era::Byron, LedgerState::SNAPSHOT_VERSION);
-        assert_eq!(
-            LedgerState::load_snapshot(&byron_now).unwrap().era,
-            Era::Byron
-        );
+    /// Version 48 changes `ProtocolParameters.active_slots_coeff` from an `f64` to an exact
+    /// ratio, inside every embedded `ProtocolParameters`, so a version-47 snapshot (written by
+    /// the build that stored the `f64`) cannot be decoded: it is REFUSED and quarantined, and
+    /// the ledger is rebuilt by replay, whatever its tip era. The same holds for every older
+    /// version. See `SNAPSHOT_VERSION` 48.
+    #[test]
+    fn pre_exact_active_slots_coeff_snapshots_are_replayed() {
+        use dugite_primitives::era::Era;
+        let dir = tempfile::tempdir().unwrap();
+        for (version, era) in [
+            (45u8, Era::Conway),
+            (45, Era::Byron),
+            (46, Era::Conway),
+            (47, Era::Conway),
+            (47, Era::Byron),
+        ] {
+            let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+            state.era = era;
+            let path = dir.path().join(format!("{era:?}-v{version}.bin"));
+            state.save_snapshot(&path).unwrap();
+            let mut raw = std::fs::read(&path).unwrap();
+            raw[4] = version; // the checksum covers the payload only
+            std::fs::write(&path, raw).unwrap();
+            let err = LedgerState::load_snapshot(&path).unwrap_err().to_string();
+            assert!(err.contains("replaying"), "{version} {era:?}: {err}");
+            assert!(!path.exists(), "quarantined, not retried on the next start");
+        }
+        // The current version loads.
+        let now = dir.path().join("now.bin");
+        LedgerState::new(ProtocolParameters::mainnet_defaults())
+            .save_snapshot(&now)
+            .unwrap();
+        assert!(LedgerState::load_snapshot(&now).is_ok());
     }
 
     /// Build a synthetic snapshot file whose header advertises `version`

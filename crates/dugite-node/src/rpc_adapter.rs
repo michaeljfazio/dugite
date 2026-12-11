@@ -45,39 +45,6 @@ use dugite_storage::ChainDB;
 use tokio::sync::{watch, RwLock};
 use tracing::debug;
 
-/// Reconstruct a `(numerator, denominator)` rational from a genesis
-/// JSON decimal like `activeSlotsCoeff: 0.05`. Deliberately narrow to
-/// the genesis-file use case, NOT a general float-to-rational algorithm
-/// (those don't terminate for values without a short decimal
-/// expansion): every real Cardano genesis file (mainnet/preview/preprod
-/// = 0.05; devnets typically 0.1/0.2/1.0) has at most a few significant
-/// decimal digits, so scaling to 9 digits of precision and reducing by
-/// the GCD recovers the exact value rather than an approximation.
-fn decimal_to_rational(x: f64) -> Option<(i32, u32)> {
-    if !x.is_finite() || x < 0.0 || x > i32::MAX as f64 {
-        return None;
-    }
-    const SCALE: i64 = 1_000_000_000;
-    let scaled = (x * SCALE as f64).round() as i64;
-    if scaled <= 0 {
-        return None;
-    }
-    let divisor = gcd(scaled, SCALE);
-    let numerator = scaled / divisor;
-    let denominator = SCALE / divisor;
-    i32::try_from(numerator)
-        .ok()
-        .zip(u32::try_from(denominator).ok())
-}
-
-fn gcd(a: i64, b: i64) -> i64 {
-    if b == 0 {
-        a
-    } else {
-        gcd(b, a % b)
-    }
-}
-
 /// Convert an `EraHistory` `Bound` (slot/epoch + picoseconds RELATIVE to
 /// system start) into an absolute-wall-clock `EraBoundaryView`, as the
 /// `EraBoundary.time` proto field (ms since Unix epoch) requires. 1 ms =
@@ -471,17 +438,23 @@ impl LedgerContext for NodeRpcAdapter {
             max_kes_evolutions: sg.max_k_e_s_evolutions as u32,
             slots_per_kes_period: sg.slots_per_k_e_s_period as u32,
             update_quorum: sg.update_quorum as u32,
-            active_slots_coeff: decimal_to_rational(sg.active_slots_coeff),
+            active_slots_coeff: i32::try_from(sg.active_slots_coeff.numerator())
+                .ok()
+                .zip(u32::try_from(sg.active_slots_coeff.denominator()).ok()),
         })
     }
 
     async fn submit_tx(&self, era: u16, raw_cbor: &[u8]) -> SubmitOutcome {
-        // 1. Phase-1 + Phase-2 validation (mirrors N2C LocalTxSubmission).
-        if let Err(e) = self.tx_validator.validate_tx(era, raw_cbor) {
-            return SubmitOutcome::Rejected {
-                reason: format!("{e:?}"),
-            };
-        }
+        // 1. The mempool's capacity, then Phase-1 + Phase-2 validation (mirrors N2C
+        //    LocalTxSubmission).
+        let charge = match self.tx_validator.validate_tx_for_mempool(era, raw_cbor) {
+            Ok(charge) => charge,
+            Err(e) => {
+                return SubmitOutcome::Rejected {
+                    reason: format!("{e:?}"),
+                };
+            }
+        };
 
         // 2. Decode tx to extract hash + body for mempool admission.
         let tx = match dugite_serialization::decode_transaction(era, raw_cbor) {
@@ -495,34 +468,15 @@ impl LedgerContext for NodeRpcAdapter {
 
         let size_bytes = raw_cbor.len();
         let tx_hash = tx.hash;
-        let fee = tx.body.fee;
-        let (ex_mem, ex_steps) = {
-            let mut m: u64 = 0;
-            let mut s: u64 = 0;
-            for r in &tx.witness_set.redeemers {
-                m = m.saturating_add(r.ex_units.mem);
-                s = s.saturating_add(r.ex_units.steps);
-            }
-            (m, s)
-        };
-        let ref_scripts_bytes = tx
-            .witness_set
-            .plutus_v1_scripts
-            .iter()
-            .map(|s| s.len())
-            .chain(tx.witness_set.plutus_v2_scripts.iter().map(|s| s.len()))
-            .chain(tx.witness_set.plutus_v3_scripts.iter().map(|s| s.len()))
-            .sum();
 
-        // 3. Admit to mempool.
-        let admit_result = self.mempool.add_tx_full(
+        // 3. Admit to mempool, charged the tx's full measure: its bytes, its redeemers'
+        //    ExUnits and the reference-script bytes its inputs carry (not the scripts in its
+        //    witness set, which are not part of Haskell's measure).
+        let admit_result = self.mempool.add_tx_measured(
             tx_hash,
             tx,
             size_bytes,
-            fee,
-            ex_mem,
-            ex_steps,
-            ref_scripts_bytes,
+            charge.ref_scripts_bytes,
             dugite_mempool::TxOrigin::Local,
         );
 
@@ -879,37 +833,6 @@ mod tests {
         params.cost_models.plutus_v3 = Some(vec![8; 297]);
         let b = eval_cost_models_cbor(&params).expect("passed on");
         assert_ne!(a, b, "the bytes follow the ledger's models");
-    }
-
-    // ─── decimal_to_rational (issue #1009) ─────────────────────────────
-
-    #[test]
-    fn decimal_to_rational_matches_real_genesis_values() {
-        // mainnet / preview / preprod all use exactly this value.
-        assert_eq!(decimal_to_rational(0.05), Some((1, 20)));
-        // Common devnet values.
-        assert_eq!(decimal_to_rational(0.1), Some((1, 10)));
-        assert_eq!(decimal_to_rational(0.2), Some((1, 5)));
-        assert_eq!(decimal_to_rational(1.0), Some((1, 1)));
-    }
-
-    #[test]
-    fn decimal_to_rational_rejects_invalid_input() {
-        assert_eq!(decimal_to_rational(-0.05), None, "negative is invalid");
-        assert_eq!(
-            decimal_to_rational(0.0),
-            None,
-            "zero has no meaningful rational form here"
-        );
-        assert_eq!(decimal_to_rational(f64::NAN), None);
-        assert_eq!(decimal_to_rational(f64::INFINITY), None);
-    }
-
-    #[test]
-    fn gcd_matches_expected_values() {
-        assert_eq!(gcd(50_000_000, 1_000_000_000), 50_000_000);
-        assert_eq!(gcd(6, 4), 2);
-        assert_eq!(gcd(7, 5), 1);
     }
 
     // ─── system_start_unix_seconds ─────────────────────────────────────

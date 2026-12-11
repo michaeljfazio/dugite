@@ -575,7 +575,7 @@ pub struct ShelleyGenesis {
     pub network_id: String,
     pub system_start: String,
     #[serde(deserialize_with = "de_active_slots_coeff")]
-    pub active_slots_coeff: f64,
+    pub active_slots_coeff: AlonzoRational,
     pub security_param: u64,
     pub epoch_length: u64,
     /// Exact, in microseconds; see [`GenesisSlotLength`] for the Haskell parse it reproduces.
@@ -920,7 +920,7 @@ impl ShelleyGenesis {
         params.min_utxo_value = Lovelace(gp.min_u_tx_o_value);
         params.protocol_version_major = gp.protocol_version.major;
         params.protocol_version_minor = gp.protocol_version.minor;
-        params.active_slots_coeff = self.active_slots_coeff;
+        params.active_slots_coeff = self.active_slots_coeff.to_rational();
         params.d = gp.decentralisation_param.to_rational();
     }
 
@@ -1383,16 +1383,13 @@ ratio_field!(
     RatioBounds::Unit
 );
 
-/// serde `deserialize_with` for `activeSlotsCoeff` (`PositiveUnitInterval`), held as the `f64`
-/// every consumer reads. The exact ratio is validated here (Haskell's verdict) and then
-/// discarded, so only the `f64` survives; holding the exact ratio instead is the follow-up
-/// tracked in #1659.
-fn de_active_slots_coeff<'de, D>(d: D) -> std::result::Result<f64, D::Error>
+/// serde `deserialize_with` for `activeSlotsCoeff` (`PositiveUnitInterval`), held as the exact
+/// reduced ratio Haskell's `FromJSON` produces; every consumer reads the ratio, none a float.
+fn de_active_slots_coeff<'de, D>(d: D) -> std::result::Result<AlonzoRational, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let r = de_ratio(d, "activeSlotsCoeff", RatioBounds::PositiveUnit)?;
-    Ok(r.numerator as f64 / r.denominator as f64)
+    de_ratio(d, "activeSlotsCoeff", RatioBounds::PositiveUnit)
 }
 
 fn zero_ratio() -> AlonzoRational {
@@ -2382,7 +2379,7 @@ mod real_genesis_files_tests {
             assert_eq!(shelley.network_magic, magic, "{net}");
             assert_eq!(shelley.epoch_length, epoch_len, "{net}");
             assert_eq!(shelley.security_param, k, "{net}");
-            assert_eq!(shelley.active_slots_coeff, 0.05, "{net}");
+            assert_eq!(shelley.active_slots_coeff.to_rational(), r(1, 20), "{net}");
             assert_eq!(shelley.max_lovelace_supply, 45_000_000_000_000_000, "{net}");
             assert_eq!(shelley.slots_per_k_e_s_period, 129_600, "{net}");
             assert_eq!(shelley.max_k_e_s_evolutions, 62, "{net}");
@@ -2431,7 +2428,7 @@ mod real_genesis_files_tests {
             assert_eq!(p.rho, r(3, 1000), "{net} rho");
             assert_eq!(p.tau, r(1, 5), "{net} tau");
             assert_eq!(p.d, r(1, 1), "{net} d");
-            assert_eq!(p.active_slots_coeff, 0.05, "{net}");
+            assert_eq!(p.active_slots_coeff, r(1, 20), "{net}");
             assert_eq!(p.dvt_no_confidence, r(67, 100), "{net}");
             assert_eq!(p.dvt_committee_normal, r(67, 100), "{net}");
             assert_eq!(p.dvt_committee_no_confidence, r(3, 5), "{net}");
@@ -2542,6 +2539,58 @@ mod genesis_rational_exactness_tests {
         p
     }
 
+    /// `activeSlotsCoeff` is held and applied as the exact ratio, never an `f64`
+    /// (`ProtocolParameters::active_slot_coeff_rational` is what the leader check, the
+    /// windows and the rewards read). Each of these used to be re-approximated: more than six
+    /// decimals rounded to millionths, 1e-7 became `(0, 1)` and panicked, 17+ digits read as a
+    /// different f64.
+    #[test]
+    fn active_slots_coeff_is_applied_exactly() {
+        for (text, want) in [
+            ("0.05", (1u64, 20u64)),
+            ("5e-2", (1, 20)),
+            ("0.0500001", (500_001, 10_000_000)),
+            ("0.0499999", (499_999, 10_000_000)),
+            ("0.0000001", (1, 10_000_000)),
+            (
+                "0.30000000000000001",
+                (30_000_000_000_000_001, 100_000_000_000_000_000),
+            ),
+            (
+                "0.9999999999999999999",
+                (9_999_999_999_999_999_999, 10_000_000_000_000_000_000),
+            ),
+            (r#"{"numerator": 1, "denominator": 3}"#, (1, 3)),
+            ("1", (1, 1)),
+        ] {
+            let g = shelley("activeSlotsCoeff", text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(
+                applied(&g).active_slot_coeff_rational(),
+                want,
+                "activeSlotsCoeff = {text}"
+            );
+        }
+    }
+
+    /// The shipped mainnet, preprod and preview genesis files all carry `0.05`, which is exactly
+    /// `1 % 20`: the exact path hands the leader check, the windows and the rewards the same
+    /// ratio the float round trip produced, so their values are unchanged.
+    #[test]
+    fn shipped_networks_keep_the_one_in_twenty_coefficient() {
+        for net in ["mainnet", "preprod", "preview"] {
+            let text = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join(format!("../../config/{net}/shelley-genesis.json")),
+            )
+            .unwrap();
+            let g: ShelleyGenesis = serde_json::from_str(&text).unwrap();
+            assert_eq!(applied(&g).active_slot_coeff_rational(), (1, 20), "{net}");
+            // 3k/f and 4k/f, as the node derives them.
+            let k = g.security_param;
+            assert_eq!(dugite_consensus::stability_window_slots(k, (1, 20)), 60 * k);
+        }
+    }
+
     /// Values Haskell refuses; each must fail the parse, naming the field.
     #[test]
     fn a_value_haskell_refuses_is_refused_naming_the_field() {
@@ -2637,9 +2686,12 @@ mod genesis_rational_exactness_tests {
         assert_eq!(applied(&g).a0, r(10_000_000_000_000_000_000, 1));
         // PositiveUnitInterval: (0, 1]
         let g = shelley("activeSlotsCoeff", "1e-19").unwrap();
-        assert_eq!(g.active_slots_coeff, 1e-19);
+        assert_eq!(
+            g.active_slots_coeff.to_rational(),
+            r(1, 10_000_000_000_000_000_000)
+        );
         let g = shelley("activeSlotsCoeff", "1").unwrap();
-        assert_eq!(g.active_slots_coeff, 1.0);
+        assert_eq!(g.active_slots_coeff.to_rational(), r(1, 1));
         // Conway thresholds
         let g = conway(
             "dRepVotingThresholds",
@@ -2672,11 +2724,13 @@ mod genesis_rational_exactness_tests {
             assert!(serde_json::from_str::<ShelleyGenesis>(text).is_err());
         }
         // `0.30000000000000001` is exact in Haskell (30000000000000001 % 10^17); an f64 reads it
-        // as 0.3. activeSlotsCoeff is consumed as an f64, so only the verdict is pinned here.
-        assert!(serde_json::from_str::<ShelleyGenesis>(file!(
-            "shelley-asc-17-digits-not-f64.json"
-        ))
-        .is_ok());
+        // as 0.3.
+        let g: ShelleyGenesis =
+            serde_json::from_str(file!("shelley-asc-17-digits-not-f64.json")).unwrap();
+        assert_eq!(
+            g.active_slots_coeff.to_rational(),
+            r(30_000_000_000_000_001, 100_000_000_000_000_000)
+        );
         let g: ShelleyGenesis =
             serde_json::from_str(file!("shelley-a0-19-digits-exact.json")).unwrap();
         assert_eq!(
@@ -3452,7 +3506,13 @@ mod tests {
         let genesis: ShelleyGenesis = serde_json::from_str(json).unwrap();
         assert_eq!(genesis.network_magic, 2);
         assert_eq!(genesis.system_start, "2022-10-25T00:00:00Z");
-        assert_eq!(genesis.active_slots_coeff, 0.05);
+        assert_eq!(
+            genesis.active_slots_coeff.to_rational(),
+            Rational {
+                numerator: 1,
+                denominator: 20
+            }
+        );
         assert_eq!(genesis.epoch_length, 86400);
         assert_eq!(genesis.protocol_params.n_opt, 150);
         assert_eq!(genesis.protocol_params.min_pool_cost, 340000000);
@@ -4158,7 +4218,7 @@ mod tests {
             network_magic: 2,
             network_id: "Testnet".to_string(),
             system_start: "2022-10-25T00:00:00Z".to_string(),
-            active_slots_coeff: 0.05,
+            active_slots_coeff: AlonzoRational::new(1, 20),
             security_param: 2160,
             epoch_length: 432000,
             slot_length: GenesisSlotLength::from_secs(1),
@@ -4272,7 +4332,7 @@ mod tests {
             network_magic: 764824073,
             network_id: "Mainnet".to_string(),
             system_start: system_start.to_string(),
-            active_slots_coeff: 0.05,
+            active_slots_coeff: AlonzoRational::new(1, 20),
             security_param: 2160,
             epoch_length: 432000,
             slot_length: GenesisSlotLength::from_secs(slot_length_s),

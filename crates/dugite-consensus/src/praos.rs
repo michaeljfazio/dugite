@@ -208,7 +208,7 @@ pub struct CryptoVerificationParams {
 
 /// Active slot coefficient (f) - probability that a slot has a block
 /// Mainnet value: 1/20 = 0.05 (one block every ~20 seconds on average)
-pub const ACTIVE_SLOT_COEFF: f64 = 0.05;
+pub const ACTIVE_SLOT_COEFF: (u64, u64) = (1, 20);
 
 /// Security parameter k
 pub const SECURITY_PARAM: u64 = 2160;
@@ -221,11 +221,9 @@ pub const SECURITY_PARAM: u64 = 2160;
 /// authoritative state owned by the body-apply path.
 #[derive(Clone)]
 pub struct OuroborosPraos {
-    /// Active slot coefficient (f64 for backward compat / logging)
-    pub active_slot_coeff: f64,
-    /// Active slot coefficient as exact rational (numerator, denominator).
-    /// E.g., mainnet/preview f=0.05 is stored as (1, 20).
-    /// Used for VRF leader checks to avoid f64 precision loss.
+    /// Active slot coefficient as the exact genesis rational (numerator, denominator).
+    /// E.g., mainnet/preview f=0.05 is stored as (1, 20). The only form consensus holds:
+    /// the leader check, the overlay schedule and the stability window all read it.
     pub active_slot_coeff_rational: (u64, u64),
     /// Security parameter
     pub security_param: u64,
@@ -284,10 +282,8 @@ impl OuroborosPraos {
     /// envelope drift behind the active era silently caps validation at a stale
     /// protocol version (see issue #463).
     pub fn new(max_major_prot_ver: u64) -> Self {
-        let rational = dugite_primitives::protocol_params::f64_to_rational(ACTIVE_SLOT_COEFF);
         OuroborosPraos {
-            active_slot_coeff: ACTIVE_SLOT_COEFF,
-            active_slot_coeff_rational: rational,
+            active_slot_coeff_rational: ACTIVE_SLOT_COEFF,
             security_param: SECURITY_PARAM,
             epoch_length: dugite_primitives::time::mainnet_epoch_length(),
             slots_per_kes_period: KES_PERIOD_SLOTS,
@@ -302,15 +298,13 @@ impl OuroborosPraos {
     }
 
     pub fn with_params(
-        active_slot_coeff: f64,
+        active_slot_coeff: (u64, u64),
         security_param: u64,
         epoch_length: EpochLength,
         max_major_prot_ver: u64,
     ) -> Self {
-        let rational = dugite_primitives::protocol_params::f64_to_rational(active_slot_coeff);
         OuroborosPraos {
-            active_slot_coeff,
-            active_slot_coeff_rational: rational,
+            active_slot_coeff_rational: active_slot_coeff,
             security_param,
             epoch_length,
             slots_per_kes_period: KES_PERIOD_SLOTS,
@@ -325,17 +319,15 @@ impl OuroborosPraos {
     }
 
     pub fn with_genesis_params(
-        active_slot_coeff: f64,
+        active_slot_coeff: (u64, u64),
         security_param: u64,
         epoch_length: EpochLength,
         slots_per_kes_period: u64,
         max_kes_evolutions: u64,
         max_major_prot_ver: u64,
     ) -> Self {
-        let rational = dugite_primitives::protocol_params::f64_to_rational(active_slot_coeff);
         OuroborosPraos {
-            active_slot_coeff,
-            active_slot_coeff_rational: rational,
+            active_slot_coeff_rational: active_slot_coeff,
             security_param,
             epoch_length,
             slots_per_kes_period,
@@ -710,7 +702,7 @@ impl OuroborosPraos {
         // None (e.g. unit tests, or origin where the caller has no tip yet).
         if let Some(tip) = ledger_tip_slot {
             let stability_window =
-                crate::stability_window_slots(self.security_param, self.active_slot_coeff);
+                crate::stability_window_slots(self.security_param, self.active_slot_coeff_rational);
             crate::forecast::forecast_for(Some(tip), stability_window, header.slot)?;
         }
 
@@ -1077,7 +1069,6 @@ impl OuroborosPraos {
         // Every field is named so a field added to the struct is a compile
         // error here, not a silently defaulted one.
         let mut temp = OuroborosPraos {
-            active_slot_coeff: self.active_slot_coeff,
             active_slot_coeff_rational: self.active_slot_coeff_rational,
             security_param: self.security_param,
             epoch_length: self.epoch_length,
@@ -2022,7 +2013,7 @@ pub fn verify_opcert_signature(
 pub fn verify_leader_eligibility(
     vrf_output: &[u8],
     relative_stake: f64,
-    active_slot_coeff: f64,
+    active_slot_coeff: (u64, u64),
 ) -> Result<(), ConsensusError> {
     if dugite_crypto::vrf::check_leader_value(vrf_output, relative_stake, active_slot_coeff) {
         Ok(())
@@ -2196,7 +2187,7 @@ mod tests {
     fn test_new_praos() {
         let praos = OuroborosPraos::new(11);
         assert_eq!(praos.tip, Tip::origin());
-        assert!((praos.active_slot_coeff - 0.05).abs() < f64::EPSILON);
+        assert_eq!(praos.active_slot_coeff_rational, (1, 20));
         assert_eq!(praos.security_param, 2160);
     }
 
@@ -2539,13 +2530,13 @@ mod tests {
     #[test]
     fn test_verify_leader_eligibility_full_stake() {
         // Pool with 100% stake should be eligible with very low VRF output
-        assert!(verify_leader_eligibility(&[0u8; 32], 1.0, 0.05).is_ok());
+        assert!(verify_leader_eligibility(&[0u8; 32], 1.0, (1, 20)).is_ok());
     }
 
     #[test]
     fn test_verify_leader_eligibility_zero_stake() {
         // Pool with 0% stake should never be eligible
-        assert!(verify_leader_eligibility(&[128u8; 32], 0.0, 0.05).is_err());
+        assert!(verify_leader_eligibility(&[128u8; 32], 0.0, (1, 20)).is_err());
     }
 
     #[test]
@@ -3352,13 +3343,13 @@ mod tests {
     #[test]
     fn test_kes_params_from_genesis() {
         let praos =
-            OuroborosPraos::with_genesis_params(0.05, 2160, EpochLength(432000), 129600, 62, 10);
+            OuroborosPraos::with_genesis_params((1, 20), 2160, EpochLength(432000), 129600, 62, 10);
         assert_eq!(praos.slots_per_kes_period, 129600);
         assert_eq!(praos.max_kes_evolutions, 62);
 
         // Custom KES params
         let praos2 =
-            OuroborosPraos::with_genesis_params(0.05, 2160, EpochLength(432000), 86400, 46, 10);
+            OuroborosPraos::with_genesis_params((1, 20), 2160, EpochLength(432000), 86400, 46, 10);
         assert_eq!(praos2.slots_per_kes_period, 86400);
         assert_eq!(praos2.max_kes_evolutions, 46);
     }
@@ -4027,7 +4018,7 @@ mod tests {
     #[test]
     fn test_crypto_params_reflects_state() {
         let mut praos =
-            OuroborosPraos::with_genesis_params(0.05, 2160, EpochLength(432000), 129600, 62, 10);
+            OuroborosPraos::with_genesis_params((1, 20), 2160, EpochLength(432000), 129600, 62, 10);
         let params = praos.crypto_params();
         assert!(!params.strict_verification);
         assert_eq!(params.slots_per_kes_period, 129600);
@@ -4041,14 +4032,14 @@ mod tests {
     #[test]
     fn test_with_genesis_params_custom_values() {
         let praos = OuroborosPraos::with_genesis_params(
-            0.1, // preview active_slot_coeff
-            500, // small k
+            (1, 10), // preview active_slot_coeff
+            500,     // small k
             EpochLength(86400),
             3600, // small KES period
             120,  // more evolutions
             10,   // max major protocol version
         );
-        assert!((praos.active_slot_coeff - 0.1).abs() < f64::EPSILON);
+        assert_eq!(praos.active_slot_coeff_rational, (1, 10));
         assert_eq!(praos.security_param, 500);
         assert_eq!(praos.epoch_length.0, 86400);
         assert_eq!(praos.slots_per_kes_period, 3600);
@@ -4095,7 +4086,7 @@ mod tests {
         assert_eq!(praos.stability_window(), 129600);
 
         // k=500, f=0.1 → 3*500/0.1 = 15000
-        let praos2 = OuroborosPraos::with_params(0.1, 500, EpochLength(86400), 10);
+        let praos2 = OuroborosPraos::with_params((1, 10), 500, EpochLength(86400), 10);
         assert_eq!(praos2.stability_window(), 15000);
     }
 
@@ -4453,9 +4444,9 @@ mod tests {
             let low_output = [0u8; 64];
             let high_output = [0xFFu8; 64];
 
-            let low_result = verify_leader_eligibility(&low_output, stake_fraction, 0.05);
+            let low_result = verify_leader_eligibility(&low_output, stake_fraction, (1, 20));
             // High output should fail for most stake fractions
-            let high_result = verify_leader_eligibility(&high_output, stake_fraction, 0.05);
+            let high_result = verify_leader_eligibility(&high_output, stake_fraction, (1, 20));
 
             // Zero stake should always fail
             if stake_fraction == 0.0 {
@@ -4607,16 +4598,16 @@ mod tests {
     #[test]
     fn test_active_slot_coefficient() {
         let praos = OuroborosPraos::new(11);
-        assert!((praos.active_slot_coeff - 0.05).abs() < f64::EPSILON);
+        assert_eq!(praos.active_slot_coeff_rational, (1, 20));
 
         // Create with custom coefficient
         let praos_custom = OuroborosPraos::with_params(
-            0.1,
+            (1, 10),
             2160,
             dugite_primitives::time::mainnet_epoch_length(),
             10,
         );
-        assert!((praos_custom.active_slot_coeff - 0.1).abs() < f64::EPSILON);
+        assert_eq!(praos_custom.active_slot_coeff_rational, (1, 10));
     }
 
     #[test]
@@ -4937,7 +4928,7 @@ mod tests {
         let mut praos = OuroborosPraos::new(11);
         // Default: k=2160, f=0.05 → stability_window = 129_600.
         let stability_window =
-            crate::stability_window_slots(praos.security_param, praos.active_slot_coeff);
+            crate::stability_window_slots(praos.security_param, praos.active_slot_coeff_rational);
         assert_eq!(stability_window, 129_600);
 
         let tip_slot = SlotNo(1_000);
@@ -4966,7 +4957,7 @@ mod tests {
     fn test_validate_header_full_within_forecast_horizon_ok() {
         let mut praos = OuroborosPraos::new(11);
         let stability_window =
-            crate::stability_window_slots(praos.security_param, praos.active_slot_coeff);
+            crate::stability_window_slots(praos.security_param, praos.active_slot_coeff_rational);
         let tip_slot = SlotNo(1_000);
         // Highest slot still inside the window (max_for is exclusive).
         let ok_slot = tip_slot.0 + stability_window; // = succ(tip) + sw - 1
@@ -5330,6 +5321,139 @@ mod tests {
                 None,
             )
             .expect("elected at full stake");
+    }
+
+    /// `leader value / 2^256` of the Praos leader value of a constant 64-byte VRF output,
+    /// to f64 precision (enough to place a coefficient within 1e-8 of it).
+    fn leader_fraction(output: &[u8]) -> f64 {
+        let lv = crate::slot_leader::vrf_leader_value(output);
+        u64::from_be_bytes(lv[..8].try_into().unwrap()) as f64 / 18_446_744_073_709_551_616.0
+    }
+
+    /// The header verdict at an `activeSlotsCoeff` that is NOT a short decimal.
+    ///
+    /// Haskell carries the coefficient as the exact `PositiveUnitInterval` and the leader check
+    /// is `checkLeaderNatValue` over `activeSlotLog f` (cardano-ledger 95b369053fd3,
+    /// `Cardano/Protocol/TPraos/BlockHeader.hs` L384-404; `BaseTypes.hs` L742-756). At full
+    /// stake the threshold is `f` itself, so a leader value just under `f` is elected and the
+    /// same value is refused at the f rounded to millionths, which is what the f64 round trip
+    /// (12 fixed denominators, then millionths) used to hand the check for such a value.
+    #[test]
+    fn the_header_leader_verdict_uses_the_exact_coefficient() {
+        // A constant output whose leader value sits at 0.001..0.5 and whose position inside its
+        // millionth is below the half, so the rounded coefficient lands BELOW the leader value.
+        let (output, p) = (0u8..=255)
+            .map(|n| vec![n; 64])
+            .map(|o| {
+                let p = leader_fraction(&o);
+                (o, p)
+            })
+            .find(|(_, p)| {
+                *p > 0.001 && *p < 0.5 && (p * 1e6).fract() < 0.4 && (p * 1e6).fract() > 0.05
+            })
+            .expect("an output with a suitable leader value");
+        // f = the 1e-8 step just above p: exact value `n / 10^8`.
+        let n = (p * 1e8).ceil() as u64 + 1;
+        let exact = (n, 100_000_000);
+        // What the old path produced for this value: rounded to millionths.
+        let rounded = ((p * 1e6).round() as u64, 1_000_000);
+        assert!(
+            (rounded.0 as f64 / 1e6) < p,
+            "the rounded coefficient is below the value"
+        );
+        assert!(
+            exact.0 as f64 / 1e8 > p,
+            "the exact coefficient is above the value"
+        );
+
+        let mut header = make_valid_header(100);
+        header.vrf_result.output = output;
+        let info = pool_issuer_info_for(&header); // full stake: sigma = 1
+        let judge = |f: (u64, u64)| {
+            let mut praos = OuroborosPraos::with_genesis_params(
+                f,
+                2160,
+                dugite_primitives::time::mainnet_epoch_length(),
+                KES_PERIOD_SLOTS,
+                MAX_KES_EVOLUTIONS,
+                11,
+            );
+            praos.set_strict_verification(true);
+            praos.validate_header_full(
+                &header,
+                SlotNo(200),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                None,
+            )
+        };
+        judge(exact).expect("elected: the leader value is below the exact coefficient");
+        let refused = judge(rounded);
+        assert!(
+            matches!(&refused, Err(ConsensusError::InvalidBlock(m)) if m.contains("leader eligibility")),
+            "the rounded coefficient refuses it: {refused:?}"
+        );
+    }
+
+    /// A genesis whose coefficient is far below the old converter's floor (`5e-7`, below which
+    /// it produced `(0, 1)` and tripped the `f_num > 0` assertion in the stability-window
+    /// arithmetic) is judged, not panicked on, and its windows are exact.
+    #[test]
+    fn a_tiny_exact_coefficient_neither_panics_nor_drifts() {
+        let f = (1u64, 10_000_000u64); // 1e-7
+        let praos = OuroborosPraos::with_genesis_params(
+            f,
+            2160,
+            dugite_primitives::time::mainnet_epoch_length(),
+            KES_PERIOD_SLOTS,
+            MAX_KES_EVOLUTIONS,
+            11,
+        );
+        // 3k/f and 4k/f, exact: 3 * 2160 * 10^7 and 4 * 2160 * 10^7.
+        assert_eq!(praos.stability_window_for_version(9), 64_800_000_000);
+        assert_eq!(praos.stability_window_for_version(10), 86_400_000_000);
+        // The forecast horizon of the header path reads the same exact value.
+        let header = make_valid_header(100);
+        let info = pool_issuer_info_for(&header);
+        let mut praos = praos;
+        praos.set_strict_verification(false);
+        // A header near the tip is inside the (huge) exact horizon.
+        praos
+            .validate_header_full(
+                &header,
+                SlotNo(200),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                Some(SlotNo(150)),
+            )
+            .expect("a header inside the exact horizon is accepted");
+        // A header past the (exact, huge) horizon is refused by the forecast check, not by
+        // arithmetic that wrapped.
+        let far = make_valid_header(64_800_000_000 + 150 + 2);
+        let err = praos
+            .validate_header_full(
+                &far,
+                SlotNo(64_800_000_000 + 1000),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                Some(SlotNo(150)),
+            )
+            .expect_err("beyond the forecast horizon");
+        // `max_for = succ(tip) + 3k/f`, the exact window: the old f64 path could not even
+        // represent this coefficient.
+        assert!(
+            matches!(
+                &err,
+                ConsensusError::OutsideForecast(e) if e.max_for == SlotNo(151 + 64_800_000_000)
+            ),
+            "refused by the exact horizon, got {err:?}"
+        );
     }
 
     /// Non-strict mode still logs and continues (sync-time tolerance).

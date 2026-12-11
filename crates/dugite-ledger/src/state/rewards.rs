@@ -296,32 +296,6 @@ pub(crate) fn pulse_rupd_member_fold(
     let Some(monetary) = epochs.rupd_monetary else {
         return; // before the mark — nothing frozen, nothing to pulse
     };
-    // #1103: substitute an empty snapshot rather than skip — see this
-    // function's doc. `.epoch` is never read by anything this function calls
-    // (`build_pool_reward_table`, `build_new_likelihoods`, `RewardFold::new`
-    // all read only the map fields), so the placeholder epoch is inert.
-    let go = epochs
-        .snapshots
-        .go
-        .clone()
-        .unwrap_or_else(|| StakeSnapshot::empty(dugite_primitives::time::EpochNo(0)));
-    if epochs.rupd_fold.is_complete() {
-        // `completeStep`'s Pulsing -> Complete transition, for the WIRE arm
-        // (#1071) ONLY — `epochs.rupd_fold`'s own `is_done()` already turned
-        // true the instant the LAST pulse drained the queue, on a PREVIOUS
-        // call to this function; that internal bookkeeping is immediate and
-        // deliberately untouched by this fix (`compute_reward_update`'s
-        // `prepulsed` consumer needs it to be). What was wrong is *this* wire
-        // promotion happening on the SAME tick as that draining pulse — see
-        // the `pulseStep` clause order quoted above the doc comment. `.take()`
-        // + `.complete()` is idempotent (`PulsingRewUpdate::complete` is a
-        // no-op on an already-`Complete` value), so repeating it on every
-        // subsequent tick is harmless; it only actually flips state once.
-        if let Some(snap_state) = epochs.rupd_snapshot.take() {
-            epochs.rupd_snapshot = Some(snap_state.complete());
-        }
-        return; // `completeStep` on an already-complete fold does no fold work
-    }
     // At pv<=6, `rupd_addrs_rew == None` does NOT mean "no prefilter" — it means
     // the frozen `fvAddrsRew` has not been captured yet, and folding under it
     // pays member rewards `rewardOnePoolMember` never creates (Rewards.hs:315).
@@ -340,87 +314,83 @@ pub(crate) fn pulse_rupd_member_fold(
     if prev_protocol_version_major <= 6 && epochs.rupd_addrs_rew.is_none() {
         return;
     }
+    // #1103: substitute an empty snapshot rather than skip — see this
+    // function's doc. `.epoch` is never read by anything this function calls
+    // (`build_pool_reward_table`, `build_new_likelihoods`, `RewardFold::new`
+    // all read only the map fields), so the placeholder epoch is inert.
+    let go = epochs
+        .snapshots
+        .go
+        .clone()
+        .unwrap_or_else(|| StakeSnapshot::empty(dugite_primitives::time::EpochNo(0)));
 
-    let pp = epochs.prev_protocol_params.clone();
-    let bprev = epochs.snapshots.bprev_blocks_by_pool.clone();
-    let addrs = epochs.rupd_addrs_rew.clone();
-    let registered = move |c: &Hash32| -> bool { addrs.as_ref().is_none_or(|set| set.contains(c)) };
-
-    let just_built_table = epochs.rupd_fold.fold.is_none();
-    if just_built_table {
-        // Build the frozen per-pool table ONCE, from the frozen terms.
-        let (d_num, d_den) = (prev_d.numerator as i128, prev_d.denominator.max(1) as i128);
-        let total_active_stake: u64 = go
-            .pool_stake
-            .values()
-            .fold(0u64, |acc, s| acc.saturating_add(s.0));
-        let total_blocks_in_epoch: u64 = bprev.values().sum::<u64>().max(1);
-        let table = build_pool_reward_table(
-            &go,
-            &bprev,
-            &pp,
-            pp.n_opt.max(1),
-            monetary.r,
-            i128::from(monetary.total_stake),
-            total_active_stake,
-            total_blocks_in_epoch,
-            5 * d_num >= 4 * d_den,
-            d_num,
-            d_den,
-            prev_protocol_version_major,
-            &registered,
-            false,
-        );
-
-        // #1071: `rewLikelihoods`/`rewLeaders` — the two `RewardSnapShot`
-        // fields the freeze itself could not populate (`apply.rs`'s capture
-        // runs before the per-pool table exists). Computed HERE from the SAME
-        // table built above, rather than a third copy of
-        // `build_pool_reward_table` (`compute_reward_update` at the boundary
-        // is the second).
-        let likelihoods = build_new_likelihoods(
-            Some(&go),
-            &bprev,
-            pp.active_slot_coeff_rational(),
-            prev_d,
-            i128::from(monetary.total_stake),
-            epoch_length,
-        );
-        let mut leaders: HashMap<Hash32, Vec<RewardEntry>> = HashMap::new();
-        for info in table.values() {
-            if let Some((op_key, amount)) = info.leader {
-                leaders.entry(op_key).or_default().push(RewardEntry {
-                    is_member: false,
-                    pool_id: info.pool_id,
-                    amount: reward_entry_amount(amount),
-                });
+    if epochs.rupd_fold.fold.is_none() {
+        if epochs.rupd_fold.exact_from_mark {
+            // The CREATION tick: `apply.rs` froze the pulser on this very
+            // block and left the fold unbuilt.
+            //
+            // Haskell's `startStep` (the `SNothing -> SJust` arm in `Rupd.hs`)
+            // is a PURE CONSTRUCTOR: it builds the unadvanced pulser and
+            // returns immediately. `pulseStep`'s fold-advancing clause only
+            // matches when `ru` is ALREADY `SJust (Pulsing ...)` on entry to a
+            // tick — true starting the NEXT tick, never this one. Falling
+            // through to the pulse below on the SAME call that just built the
+            // fold would perform a pulse Haskell's creation tick never performs.
+            let (table, likelihoods, leaders) = start_step_member_terms(
+                epochs,
+                &go,
+                &monetary,
+                prev_d,
+                prev_protocol_version_major,
+                epoch_length,
+            );
+            epochs.rupd_fold.table = table;
+            epochs.rupd_fold.fold = Some(RewardFold::new(&go.delegations));
+            // #1071: `rewLikelihoods`/`rewLeaders` — the two `RewardSnapShot`
+            // fields the freeze itself could not populate (`apply.rs`'s
+            // capture runs before the per-pool table exists).
+            if let Some(snap_state) = epochs.rupd_snapshot.as_mut() {
+                let snap = snap_state.snapshot_mut();
+                snap.likelihoods = likelihoods;
+                snap.leaders = leaders;
             }
+            return;
         }
-        // A credential earning leader rewards from more than one pool is rare
-        // but possible, and `table.values()` iterates a `HashMap` — sort each
-        // credential's entries so the persisted bytes do not depend on
-        // iteration order (the #1088 shape, one level up).
-        for entries in leaders.values_mut() {
-            entries.sort_unstable_by_key(|e| e.pool_id);
-        }
-
-        epochs.rupd_fold.table = table;
-        epochs.rupd_fold.fold = Some(RewardFold::new(&go.delegations));
-        if let Some(snap_state) = epochs.rupd_snapshot.as_mut() {
-            let snap = snap_state.snapshot_mut();
-            snap.likelihoods = likelihoods;
-            snap.leaders = leaders;
-        }
-        // Haskell's `startStep` (the `SNothing -> SJust` arm in `Rupd.hs`) is
-        // a PURE CONSTRUCTOR: it builds the unadvanced pulser and returns
-        // immediately. `pulseStep`'s fold-advancing clause only matches when
-        // `ru` is ALREADY `SJust (Pulsing ...)` on entry to a tick — true
-        // starting the NEXT tick, never this one. Falling through to the
-        // pulse below on the SAME call that just built the fold would
-        // perform a pulse Haskell's creation tick never performs.
-        return;
+        // A RESTORED state (a rollback, a failed-apply undo or a snapshot
+        // load) whose fold was dropped. Haskell restores `nesRu` with the rest
+        // of the ledger state, pulser position included, so rebuild the fold
+        // where `rupd_pulses` says it was, then take THIS tick as the forward
+        // path would have.
+        epochs.rupd_fold = restored_fold_at(
+            epochs,
+            &go,
+            &monetary,
+            prev_d,
+            prev_protocol_version_major,
+            security_param_k,
+        );
     }
 
+    if epochs.rupd_fold.is_complete() {
+        // `completeStep`'s Pulsing -> Complete transition, for the WIRE arm
+        // (#1071) ONLY — `epochs.rupd_fold`'s own `is_done()` already turned
+        // true the instant the LAST pulse drained the queue, on a PREVIOUS
+        // call to this function; that internal bookkeeping is immediate and
+        // deliberately untouched by this fix (`compute_reward_update`'s
+        // `prepulsed` consumer needs it to be). What was wrong is *this* wire
+        // promotion happening on the SAME tick as that draining pulse — see
+        // the `pulseStep` clause order quoted above the doc comment. `.take()`
+        // + `.complete()` is idempotent (`PulsingRewUpdate::complete` is a
+        // no-op on an already-`Complete` value), so repeating it on every
+        // subsequent tick is harmless; it only actually flips state once.
+        if let Some(snap_state) = epochs.rupd_snapshot.take() {
+            epochs.rupd_snapshot = Some(snap_state.complete());
+        }
+        return; // `completeStep` on an already-complete fold does no fold work
+    }
+
+    let addrs = epochs.rupd_addrs_rew.clone();
+    let registered = move |c: &Hash32| -> bool { addrs.as_ref().is_none_or(|set| set.contains(c)) };
     let fold_state = &mut epochs.rupd_fold;
     let Some(fold) = fold_state.fold.as_mut() else {
         return;
@@ -434,12 +404,170 @@ pub(crate) fn pulse_rupd_member_fold(
         registered: &registered,
     };
     fold.pulse(n, &ctx);
+    epochs.rupd_pulses += 1;
     // Deliberately NO `is_done()` check/promotion here. Haskell's `pulseStep`
     // wraps the post-pulse state in `Pulsing` UNCONDITIONALLY, even when this
     // exact pulse exhausts the queue — the wire only becomes `Complete`
-    // starting the tick AFTER this one, via the `is_complete()` check at the
-    // top of this function. Promoting here would be the one-tick-early bug
-    // this function exists to avoid.
+    // starting the tick AFTER this one, via the `is_complete()` check above.
+    // Promoting here would be the one-tick-early bug this function exists to
+    // avoid.
+}
+
+/// The member-fold terms `startStep` fixes at the mark: the per-pool table the
+/// fold reads (rewarded pools only), `rewLikelihoods` and `rewLeaders`.
+type StartStepMemberTerms = (
+    HashMap<Hash28, PoolRewardInfo>,
+    HashMap<Hash28, Likelihood>,
+    HashMap<Hash32, Vec<RewardEntry>>,
+);
+
+/// [`StartStepMemberTerms`], from the inputs frozen at the mark.
+fn start_step_member_terms(
+    epochs: &super::substates::EpochSubState,
+    go: &StakeSnapshot,
+    monetary: &super::reward_pulser::MonetaryStep,
+    prev_d: &dugite_primitives::transaction::Rational,
+    prev_protocol_version_major: u64,
+    epoch_length: u64,
+) -> StartStepMemberTerms {
+    let table = frozen_member_table(epochs, go, monetary, prev_d, prev_protocol_version_major);
+    // Computed from the SAME table rather than a third copy of
+    // `build_pool_reward_table` (`compute_reward_update` at the boundary is
+    // the second).
+    let likelihoods = build_new_likelihoods(
+        Some(go),
+        &epochs.snapshots.bprev_blocks_by_pool,
+        epochs.prev_protocol_params.active_slot_coeff_rational(),
+        prev_d,
+        i128::from(monetary.total_stake),
+        epoch_length,
+    );
+    let mut leaders: HashMap<Hash32, Vec<RewardEntry>> = HashMap::new();
+    for info in table.values() {
+        if let Some((op_key, amount)) = info.leader {
+            leaders.entry(op_key).or_default().push(RewardEntry {
+                is_member: false,
+                pool_id: info.pool_id,
+                amount: reward_entry_amount(amount),
+            });
+        }
+    }
+    // A credential earning leader rewards from more than one pool is rare
+    // but possible, and `table.values()` iterates a `HashMap` — sort each
+    // credential's entries so the persisted bytes do not depend on
+    // iteration order (the #1088 shape, one level up).
+    for entries in leaders.values_mut() {
+        entries.sort_unstable_by_key(|e| e.pool_id);
+    }
+    (table, likelihoods, leaders)
+}
+
+/// The per-pool table the member fold reads, built from the frozen terms.
+fn frozen_member_table(
+    epochs: &super::substates::EpochSubState,
+    go: &StakeSnapshot,
+    monetary: &super::reward_pulser::MonetaryStep,
+    prev_d: &dugite_primitives::transaction::Rational,
+    prev_protocol_version_major: u64,
+) -> HashMap<Hash28, PoolRewardInfo> {
+    let pp = &epochs.prev_protocol_params;
+    let bprev = &epochs.snapshots.bprev_blocks_by_pool;
+    let addrs = epochs.rupd_addrs_rew.clone();
+    let registered = move |c: &Hash32| -> bool { addrs.as_ref().is_none_or(|set| set.contains(c)) };
+    let (d_num, d_den) = (prev_d.numerator as i128, prev_d.denominator.max(1) as i128);
+    let total_active_stake: u64 = go
+        .pool_stake
+        .values()
+        .fold(0u64, |acc, s| acc.saturating_add(s.0));
+    let total_blocks_in_epoch: u64 = bprev.values().sum::<u64>().max(1);
+    build_pool_reward_table(
+        go,
+        bprev,
+        pp,
+        pp.n_opt.max(1),
+        monetary.r,
+        i128::from(monetary.total_stake),
+        total_active_stake,
+        total_blocks_in_epoch,
+        5 * d_num >= 4 * d_den,
+        d_num,
+        d_den,
+        prev_protocol_version_major,
+        &registered,
+        false,
+    )
+}
+
+/// The fold `startStep` built, advanced by the `epochs.rupd_pulses` pulses the
+/// forward path took since: the pulser cardano-node holds at this point.
+///
+/// Every input is frozen at the mark (the go snapshot, `bprev`, `prevPParams`,
+/// the monetary step, `fvAddrsRew`) and the pulse size is a function of the go
+/// snapshot and `k`, so replaying the count reproduces the fold credential for
+/// credential, `balance`, `accumRewardAns` and `recentRewardAns` included.
+fn restored_fold_at(
+    epochs: &super::substates::EpochSubState,
+    go: &StakeSnapshot,
+    monetary: &super::reward_pulser::MonetaryStep,
+    prev_d: &dugite_primitives::transaction::Rational,
+    prev_protocol_version_major: u64,
+    security_param_k: u64,
+) -> super::reward_pulser::InFlightFold {
+    let table = frozen_member_table(epochs, go, monetary, prev_d, prev_protocol_version_major);
+    let mut fold = RewardFold::new(&go.delegations);
+    let addrs = epochs.rupd_addrs_rew.clone();
+    let registered = move |c: &Hash32| -> bool { addrs.as_ref().is_none_or(|set| set.contains(c)) };
+    let n = RewardFold::pulse_size(go.delegations.len(), security_param_k);
+    {
+        let ctx = MemberFoldCtx {
+            table: &table,
+            delegations: &go.delegations,
+            stake: &go.stake_distribution,
+            pv_major: prev_protocol_version_major,
+            registered: &registered,
+        };
+        for _ in 0..epochs.rupd_pulses {
+            // The forward path never pulses a finished fold (it promotes the
+            // wire instead), so the count cannot run past the end.
+            if fold.is_done() {
+                break;
+            }
+            fold.pulse(n, &ctx);
+        }
+    }
+    super::reward_pulser::InFlightFold {
+        exact_from_mark: true,
+        table,
+        fold: Some(fold),
+    }
+}
+
+/// [`restored_fold_at`] for a state whose fold was dropped, or `None` when the
+/// state has no pulser to restore (before the mark, or a pv<=6 epoch whose
+/// `fvAddrsRew` is not captured).
+pub(crate) fn restored_rupd_fold(
+    epochs: &super::substates::EpochSubState,
+    prev_d: &dugite_primitives::transaction::Rational,
+    prev_protocol_version_major: u64,
+    security_param_k: u64,
+) -> Option<super::reward_pulser::InFlightFold> {
+    let monetary = epochs.rupd_monetary?;
+    if prev_protocol_version_major <= 6 && epochs.rupd_addrs_rew.is_none() {
+        return None;
+    }
+    let go = epochs
+        .snapshots
+        .go
+        .clone()
+        .unwrap_or_else(|| StakeSnapshot::empty(dugite_primitives::time::EpochNo(0)));
+    Some(restored_fold_at(
+        epochs,
+        &go,
+        &monetary,
+        prev_d,
+        prev_protocol_version_major,
+        security_param_k,
+    ))
 }
 
 /// One pool of `fvPoolRewardInfo`, as the `Pulsing` arm of `nesRu` reports it.
@@ -481,10 +609,10 @@ pub struct PulsingWireView {
 /// `startStep` (`PulsingReward.hs`) fixes the whole pulser at the mark, so
 /// every term below is read from inputs frozen then: the go snapshot, `bprev`,
 /// `prevPParams`, the monetary step and `fvAddrsRew`. What moves is the fold's
-/// cursor, and the answer is only as good as that cursor: `None` is returned
-/// unless this process froze the pulser and has pulsed it ever since
-/// (`InFlightFold::exact_from_mark`), because a fold rebuilt after a restart or
-/// a rollback sits at a position cardano-node does not.
+/// cursor, `epochs.rupd_pulses`. A state restored by a rollback, a failed-apply
+/// undo or a snapshot load has dropped its fold; it is rebuilt here at that
+/// cursor (`restored_rupd_fold`), which is where cardano-node's restored
+/// `nesRu` holds it, so the arm is the same before and after the restore.
 ///
 /// The per-pool table is built with `include_unrewarded`, since
 /// `fvPoolRewardInfo` is `blockProducingPoolInfo`: every pool that made a
@@ -498,10 +626,19 @@ pub fn pulsing_wire_view(
     let Some(PulsingRewUpdate::Pulsing(snap)) = epochs.rupd_snapshot.as_ref() else {
         return None;
     };
-    if !epochs.rupd_fold.exact_from_mark {
-        return None;
-    }
-    let fold = epochs.rupd_fold.fold.as_ref()?;
+    let restored;
+    let fold = match epochs.rupd_fold.fold.as_ref() {
+        Some(fold) if epochs.rupd_fold.exact_from_mark => fold,
+        _ => {
+            restored = restored_rupd_fold(
+                epochs,
+                prev_d,
+                epochs.prev_protocol_version_major,
+                security_param_k,
+            )?;
+            restored.fold.as_ref()?
+        }
+    };
     // `fvAddrsRew` is both a wire field and, up to pv6, the prefilter.
     let addrs = snap.free_vars.addrs_rew.clone()?;
     let pv = epochs.prev_protocol_version_major;
@@ -3255,6 +3392,11 @@ mod tests {
         };
         state.epochs.rupd_monetary = Some(monetary);
         state.epochs.rupd_pulser_started = true;
+        // As `apply.rs`'s freeze does: the fold is the creation tick's to build.
+        state.epochs.rupd_fold = crate::state::reward_pulser::InFlightFold {
+            exact_from_mark: true,
+            ..Default::default()
+        };
         state.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
             fees: Lovelace(0),
             protocol_version: (11, 0),
@@ -3495,22 +3637,31 @@ mod tests {
         assert!(view(&state).is_none());
     }
 
-    /// A fold this process did not freeze and pulse itself — rebuilt after a restart or a
-    /// rollback, or whose account set was never kept — is not cardano-node's pulser, and the
-    /// arm is withheld rather than reported from a position cardano-node is not at.
+    /// A restored state (a rollback, a failed-apply undo, a snapshot load) has dropped its
+    /// fold; the arm rebuilds it at the recorded position, `rupd_pulses`, and reports the
+    /// pulser cardano-node holds there. Only a genuinely missing input withholds the arm.
     #[test]
-    fn pulsing_wire_view_is_withheld_when_the_fold_is_not_the_one_froze_at_the_mark() {
+    fn pulsing_wire_view_rebuilds_a_dropped_fold_at_its_recorded_position() {
         let view = |s: &crate::state::LedgerState| {
-            super::pulsing_wire_view(&s.epochs, &s.epochs.prev_d, 1)
+            super::pulsing_wire_view(&s.epochs, &s.epochs.prev_d, 1).map(|v| {
+                format!(
+                    "{:?}",
+                    (v.pulse_size, v.pools, v.balance, v.accum, v.recent)
+                )
+            })
         };
         let mut state = pulsing_fixture();
-        tick(&mut state, 1);
-        assert!(view(&state).is_some(), "control: reported while exact");
+        for pulses in 0..3u64 {
+            tick(&mut state, 1);
+            assert_eq!(state.epochs.rupd_pulses, pulses);
+            let live = view(&state);
+            assert!(live.is_some(), "control: reported while live");
 
-        state.epochs.rupd_fold.exact_from_mark = false;
-        assert!(view(&state).is_none(), "a rebuilt fold");
+            let mut restored = state.clone();
+            restored.epochs.rupd_fold = Default::default();
+            assert_eq!(view(&restored), live, "after {pulses} pulses");
+        }
 
-        state.epochs.rupd_fold.exact_from_mark = true;
         if let Some(crate::state::reward_pulser::PulsingRewUpdate::Pulsing(s)) =
             state.epochs.rupd_snapshot.as_mut()
         {
@@ -3587,6 +3738,11 @@ mod tests {
         };
         state.epochs.rupd_monetary = Some(monetary);
         state.epochs.rupd_pulser_started = true;
+        // As `apply.rs`'s freeze does: the fold is the creation tick's to build.
+        state.epochs.rupd_fold = crate::state::reward_pulser::InFlightFold {
+            exact_from_mark: true,
+            ..Default::default()
+        };
         state.epochs.rupd_snapshot = Some(PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
             fees: Lovelace(0),
             protocol_version: (11, 0),
@@ -3806,7 +3962,10 @@ mod tests {
         params.tau = rat(1, 5);
         params.a0 = rat(3, 10);
         params.n_opt = 500;
-        params.active_slots_coeff = 0.05;
+        params.active_slots_coeff = dugite_primitives::transaction::Rational {
+            numerator: 1,
+            denominator: 20,
+        };
 
         let reserves = Lovelace(7_804_831_720_526_939);
         let ss_fee = Lovelace(1_277_034_331);
@@ -3959,7 +4118,10 @@ mod tests {
             params.tau = rat(1, 5);
             params.a0 = rat(3, 10);
             params.n_opt = 500;
-            params.active_slots_coeff = 0.05;
+            params.active_slots_coeff = dugite_primitives::transaction::Rational {
+                numerator: 1,
+                denominator: 20,
+            };
 
             super::compute_reward_update(
                 &params,
@@ -4054,7 +4216,10 @@ mod tests {
         params.tau = rat(1, 5);
         params.a0 = rat(3, 10);
         params.n_opt = 500;
-        params.active_slots_coeff = 0.05;
+        params.active_slots_coeff = dugite_primitives::transaction::Rational {
+            numerator: 1,
+            denominator: 20,
+        };
 
         let reserves = Lovelace(14_000_000_000_000_000);
         // Same monetary terms in both runs; ONLY total_stake differs, so any

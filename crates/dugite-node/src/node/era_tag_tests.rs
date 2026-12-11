@@ -188,7 +188,7 @@ pub(super) fn try_build_node_with_credentials(
         compat_metrics: false,
         liveness_threshold_secs: 0,
         mempool_max_tx: 100,
-        mempool_max_bytes: 1 << 20,
+        mempool_max_bytes: None,
         snapshot_max_retained: 2,
         snapshot_bulk_min_blocks: 50_000,
         snapshot_bulk_min_secs: 360,
@@ -246,6 +246,24 @@ impl Harness {
         edit: impl FnOnce(String) -> String,
         magic: u64,
     ) -> Self {
+        let config = NodeConfig {
+            shelley_genesis_file: Some("shelley-genesis.json".into()),
+            network_magic: Some(magic),
+            ..NodeConfig::default()
+        };
+        Self::new_with_config(pv_major, security_param, storage, edit, |_| config).await
+    }
+
+    /// As [`Self::new_with_genesis`], with the node configuration `config`
+    /// returns. It is given the node's directory, to write further files the
+    /// configuration names, and must name `shelley-genesis.json`.
+    pub(super) async fn new_with_config(
+        pv_major: u64,
+        security_param: u64,
+        storage: dugite_storage::StorageConfig,
+        edit: impl FnOnce(String) -> String,
+        config: impl FnOnce(&std::path::Path) -> NodeConfig,
+    ) -> Self {
         let _ = tracing_subscriber::fmt()
             .with_test_writer()
             .with_env_filter(
@@ -259,7 +277,8 @@ impl Harness {
             edit(shelley_genesis_json(pv_major, security_param)),
         )
         .expect("write genesis");
-        let node = try_build_node_for_magic(dir.path(), storage, magic)
+        let config = config(dir.path());
+        let node = try_build_node_with_config(dir.path(), storage, config)
             .expect("Node::new on a temp database");
 
         let (creds, vrf_keyhash) = pool_credentials();
@@ -954,7 +973,9 @@ async fn ledger_site_rejection_is_discarded_durably_and_not_blacklisted() {
     // Durable: a fresh open of the volatile directory (WAL replay) must not
     // contain the re-tagged bytes.
     let volatile = h.dir.path().join("db").join("volatile");
-    let reopened = dugite_storage::VolatileDB::open(&volatile).expect("reopen volatile");
+    let reopened =
+        dugite_storage::VolatileDB::open(&volatile, dugite_storage::Durability::NoImmutableStore)
+            .expect("reopen volatile");
     assert!(
         !reopened.has_block(bad.hash()),
         "the re-tagged bytes must not come back from the WAL"

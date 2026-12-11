@@ -1029,9 +1029,12 @@ pub struct DRepRegistration {
     pub registered_epoch: EpochNo,
     /// Absolute expiry epoch for this DRep, matching Haskell's `drepExpiry`.
     ///
-    /// Computed at registration/vote/update time as:
-    ///   PV >= 10: `(current_epoch + drep_activity) - num_dormant_epochs`
-    ///   PV <  10: `current_epoch + drep_activity` (bootstrap, dormant ignored)
+    /// Computed at registration/vote/update time as
+    /// `(current_epoch + drep_activity) - num_dormant_epochs`, with ONE
+    /// exception: registration at protocol version major 9 (the Conway
+    /// bootstrap phase) skips the subtraction (Haskell
+    /// `computeDRepExpiryVersioned`). UpdateDRep and the vote-driven refresh
+    /// always subtract (`computeDRepExpiry`), at every protocol version.
     ///
     /// A DRep is expired (inactive) when `current_epoch > drep_expiry`.
     pub drep_expiry: EpochNo,
@@ -1507,6 +1510,34 @@ pub struct PoolRegistration {
     pub metadata_hash: Option<Hash32>,
 }
 
+/// Haskell `computeDRepExpiry`: `(current + drepActivity) - numDormantEpochs`,
+/// saturating at zero. Used for DRep update and the vote-driven refresh at
+/// EVERY protocol version.
+pub(crate) fn drep_expiry(current_epoch: EpochNo, drep_activity: u64, num_dormant: u64) -> EpochNo {
+    EpochNo(
+        current_epoch
+            .0
+            .saturating_add(drep_activity)
+            .saturating_sub(num_dormant),
+    )
+}
+
+/// Haskell `computeDRepExpiryVersioned`: registration skips the dormant
+/// subtraction only when the protocol version major is exactly 9
+/// (`hardforkConwayBootstrapPhase`).
+pub(crate) fn drep_expiry_on_registration(
+    pv_major: u64,
+    current_epoch: EpochNo,
+    drep_activity: u64,
+    num_dormant: u64,
+) -> EpochNo {
+    if pv_major == 9 {
+        EpochNo(current_epoch.0.saturating_add(drep_activity))
+    } else {
+        drep_expiry(current_epoch, drep_activity, num_dormant)
+    }
+}
+
 impl LedgerState {
     // NOTE (#989): `reset_to_origin` used to live here. It reset `tip` and
     // `epoch` and nothing else, so a "forced re-replay" restarted at slot 0
@@ -1521,19 +1552,29 @@ impl LedgerState {
     // through `Node::init_fresh_ledger`, the same path a from-genesis start
     // takes, and wipes the UTxO store alongside it.
 
-    /// Compute `drepExpiry` for a DRep whose last activity is the current epoch,
-    /// matching Haskell's `computeDRepExpiryVersioned` / `computeDRepExpiry`.
-    ///
-    /// PV >= 10: `(current_epoch + drep_activity) - num_dormant_epochs`
-    /// PV <  10: `current_epoch + drep_activity`  (bootstrap — dormant ignored)
+    /// `drepExpiry` for a DRep REGISTERED now: Haskell's
+    /// `computeDRepExpiryVersioned` (`Rules/GovCert.hs`). The dormant-epoch
+    /// subtraction is skipped only during the Conway bootstrap phase
+    /// (protocol version major exactly 9).
+    pub fn compute_drep_expiry_on_registration(&self) -> EpochNo {
+        drep_expiry_on_registration(
+            self.epochs.protocol_params.protocol_version_major,
+            self.epoch,
+            self.epochs.protocol_params.drep_activity,
+            self.gov.governance.num_dormant_epochs,
+        )
+    }
+
+    /// `drepExpiry` for a DRep UPDATED or VOTING now: Haskell's
+    /// `computeDRepExpiry`, which always subtracts `numDormantEpochs`
+    /// (`ConwayUpdateDRep` in `Rules/GovCert.hs`, `updateVotingDRepExpiries` in
+    /// `Rules/Certs.hs`), at every protocol version.
     pub fn compute_drep_expiry(&self) -> EpochNo {
-        let activity = self.epochs.protocol_params.drep_activity;
-        let base = self.epoch.0 + activity;
-        if self.epochs.protocol_params.protocol_version_major >= 10 {
-            EpochNo(base.saturating_sub(self.gov.governance.num_dormant_epochs))
-        } else {
-            EpochNo(base)
-        }
+        drep_expiry(
+            self.epoch,
+            self.epochs.protocol_params.drep_activity,
+            self.gov.governance.num_dormant_epochs,
+        )
     }
 
     /// Snapshot the enacted governance roots (Haskell `Proposals.pRoots`) for
@@ -1738,6 +1779,7 @@ impl LedgerState {
                 rupd_monetary: None,
                 rupd_snapshot: None,
                 rupd_fold: Default::default(),
+                rupd_pulses: 0,
                 pending_avvm_return: 0,
             },
             tip: Tip::origin(),
@@ -2346,6 +2388,7 @@ impl LedgerState {
                 rupd_monetary: None,
                 rupd_snapshot: None,
                 rupd_fold: Default::default(),
+                rupd_pulses: 0,
                 pending_avvm_return: 0,
             },
             tip,
@@ -2405,13 +2448,13 @@ impl LedgerState {
     /// frozen pulser's `ensCurPParams`. Leaving them at the decoder's default
     /// would make them differ from the live parameters in one field the moment
     /// `predictFuturePParams` copies the pulser's value into `futurePParams`.
-    pub fn set_imported_active_slots_coeff(&mut self, f: f64) {
-        self.epochs.protocol_params.active_slots_coeff = f;
-        self.epochs.prev_protocol_params.active_slots_coeff = f;
+    pub fn set_imported_active_slots_coeff(&mut self, f: dugite_primitives::transaction::Rational) {
+        self.epochs.protocol_params.active_slots_coeff = f.clone();
+        self.epochs.prev_protocol_params.active_slots_coeff = f.clone();
         let g = Arc::make_mut(&mut self.gov.governance);
         match &mut g.future_pparams {
             FuturePParams::DefinitePParamsUpdate(pp)
-            | FuturePParams::PotentialPParamsUpdate(Some(pp)) => pp.active_slots_coeff = f,
+            | FuturePParams::PotentialPParamsUpdate(Some(pp)) => pp.active_slots_coeff = f.clone(),
             _ => {}
         }
         if let Some(p) = g.drep_pulsing_state.as_mut() {
@@ -2617,10 +2660,22 @@ impl LedgerState {
     /// with no network, skipping `WrongNetwork`, `WrongNetworkWithdrawal`,
     /// `WrongNetworkInTxBody`, `WrongNetworkPOOL` and the withdrawal-balance
     /// rule for the rest of the process.
+    ///
+    /// So are the genesis terms a snapshot does not carry and startup sets after
+    /// loading one: `k` (`security_param`, the reward pulser's pulse size among
+    /// other things), `maxLovelaceSupply` and the Conway genesis. Decoding leaves
+    /// `k` at 0, the supply at mainnet's and no Conway genesis, so a rollback that
+    /// adopted a snapshot without them would pulse the reward fold at the wrong
+    /// size (`nesRu`'s pulser would not be cardano-node's), freeze the next
+    /// pulser's `totalStake` from the wrong supply on a network whose supply is
+    /// not mainnet's, and enter Conway without its genesis.
     pub fn adopt_snapshot_state(&mut self, mut snapshot_state: LedgerState) {
         snapshot_state.hard_fork_triggers = std::mem::take(&mut self.hard_fork_triggers);
         snapshot_state.node_network = self.node_network;
         snapshot_state.network_magic = self.network_magic;
+        snapshot_state.security_param = self.security_param;
+        snapshot_state.max_lovelace_supply = self.max_lovelace_supply;
+        snapshot_state.conway_genesis_init = self.conway_genesis_init.take();
         *self = snapshot_state;
     }
 
