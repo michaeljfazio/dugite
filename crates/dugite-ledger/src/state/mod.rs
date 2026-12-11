@@ -1507,6 +1507,34 @@ pub struct PoolRegistration {
     pub metadata_hash: Option<Hash32>,
 }
 
+/// Haskell `computeDRepExpiry`: `(current + drepActivity) - numDormantEpochs`,
+/// saturating at zero. Used for DRep update and the vote-driven refresh at
+/// EVERY protocol version.
+pub(crate) fn drep_expiry(current_epoch: EpochNo, drep_activity: u64, num_dormant: u64) -> EpochNo {
+    EpochNo(
+        current_epoch
+            .0
+            .saturating_add(drep_activity)
+            .saturating_sub(num_dormant),
+    )
+}
+
+/// Haskell `computeDRepExpiryVersioned`: registration skips the dormant
+/// subtraction only when the protocol version major is exactly 9
+/// (`hardforkConwayBootstrapPhase`).
+pub(crate) fn drep_expiry_on_registration(
+    pv_major: u64,
+    current_epoch: EpochNo,
+    drep_activity: u64,
+    num_dormant: u64,
+) -> EpochNo {
+    if pv_major == 9 {
+        EpochNo(current_epoch.0.saturating_add(drep_activity))
+    } else {
+        drep_expiry(current_epoch, drep_activity, num_dormant)
+    }
+}
+
 impl LedgerState {
     // NOTE (#989): `reset_to_origin` used to live here. It reset `tip` and
     // `epoch` and nothing else, so a "forced re-replay" restarted at slot 0
@@ -1521,19 +1549,29 @@ impl LedgerState {
     // through `Node::init_fresh_ledger`, the same path a from-genesis start
     // takes, and wipes the UTxO store alongside it.
 
-    /// Compute `drepExpiry` for a DRep whose last activity is the current epoch,
-    /// matching Haskell's `computeDRepExpiryVersioned` / `computeDRepExpiry`.
-    ///
-    /// PV >= 10: `(current_epoch + drep_activity) - num_dormant_epochs`
-    /// PV <  10: `current_epoch + drep_activity`  (bootstrap — dormant ignored)
+    /// `drepExpiry` for a DRep REGISTERED now: Haskell's
+    /// `computeDRepExpiryVersioned` (`Rules/GovCert.hs`). The dormant-epoch
+    /// subtraction is skipped only during the Conway bootstrap phase
+    /// (protocol version major exactly 9).
+    pub fn compute_drep_expiry_on_registration(&self) -> EpochNo {
+        drep_expiry_on_registration(
+            self.epochs.protocol_params.protocol_version_major,
+            self.epoch,
+            self.epochs.protocol_params.drep_activity,
+            self.gov.governance.num_dormant_epochs,
+        )
+    }
+
+    /// `drepExpiry` for a DRep UPDATED or VOTING now: Haskell's
+    /// `computeDRepExpiry`, which always subtracts `numDormantEpochs`
+    /// (`ConwayUpdateDRep` in `Rules/GovCert.hs`, `updateVotingDRepExpiries` in
+    /// `Rules/Certs.hs`), at every protocol version.
     pub fn compute_drep_expiry(&self) -> EpochNo {
-        let activity = self.epochs.protocol_params.drep_activity;
-        let base = self.epoch.0 + activity;
-        if self.epochs.protocol_params.protocol_version_major >= 10 {
-            EpochNo(base.saturating_sub(self.gov.governance.num_dormant_epochs))
-        } else {
-            EpochNo(base)
-        }
+        drep_expiry(
+            self.epoch,
+            self.epochs.protocol_params.drep_activity,
+            self.gov.governance.num_dormant_epochs,
+        )
     }
 
     /// Snapshot the enacted governance roots (Haskell `Proposals.pRoots`) for
