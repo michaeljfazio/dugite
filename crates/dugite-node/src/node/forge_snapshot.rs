@@ -60,7 +60,8 @@ pub(crate) fn pooled_tx_verdict(
 /// L493-495); it does not thread the rest of the ledger state (a kept tx's balance changes,
 /// deposits, reward accounts) from tx to tx. A snapshot taken before the pass would still
 /// list A's outputs, and the spending edge alone (what the pool's removal cascades along)
-/// misses the other two. FIFO order puts a parent before its children, so a parent's verdict
+/// misses the other two. FIFO order puts a parent before its children (a re-admitted tx takes
+/// a fresh place at the end, so it follows the parents it now reads), so a parent's verdict
 /// is always in before they are judged.
 struct LivePoolView<'a> {
     on_chain: &'a dugite_ledger::utxo::UtxoSet,
