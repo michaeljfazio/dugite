@@ -20,6 +20,7 @@
 #[allow(dead_code)]
 pub(crate) mod connection_lifecycle;
 pub(crate) mod epoch;
+pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 pub(crate) mod ledger_view;
@@ -139,38 +140,12 @@ fn trusted_catchup_enabled() -> bool {
     })
 }
 
-/// The forge ticker's period: one Shelley slot, at most one second. Haskell's
-/// `BlockchainTime` ticks once per slot, from the era's `SlotLength`. It was a
-/// fixed second, which with a sub-second genesis `slotLength` checked only one
-/// slot in several. The ticker is not aligned to slot boundaries, so for a slot
-/// longer than a second a once-per-slot tick could fire up to a whole slot late;
-/// the one-second cap bounds that delay as before.
+/// How long the forge clock waits when it has no slot to wait for: the era
+/// history cannot place the wall clock (Haskell's `BackoffDelay` after
+/// `CurrentSlotUnknown`), or no system start is configured. One Shelley slot, at
+/// most one second.
 fn forge_tick_period(slot_length: Option<dugite_primitives::time::GenesisSlotLength>) -> Duration {
     Duration::from_micros(slot_length.map_or(1_000_000, |s| s.as_micros().min(1_000_000)))
-}
-
-/// The forge ticker: [`forge_tick_period`], and a tick the loop was too late
-/// for is DROPPED, not replayed.
-///
-/// tokio's default `MissedTickBehavior::Burst` answers a stall of N seconds with
-/// about N ticks back to back. Haskell's forging loop sees the slot variable
-/// jump and runs once for the slot it lands on: missed slots are skipped, never
-/// replayed (`BlockchainTime/WallClock/HardFork.hs`). `Skip` is that behaviour.
-fn new_forge_ticker(
-    slot_length: Option<dugite_primitives::time::GenesisSlotLength>,
-) -> tokio::time::Interval {
-    let mut ticker = tokio::time::interval(forge_tick_period(slot_length));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    ticker
-}
-
-/// The least time between two clock-rewind errors from the forge entry.
-const CLOCK_REWIND_LOG_INTERVAL: Duration = Duration::from_secs(60);
-
-/// Whether a clock-rewind error is due: none yet, or the last one is at least
-/// [`CLOCK_REWIND_LOG_INTERVAL`] old.
-fn clock_rewind_log_due(last_logged: Option<Instant>, now: Instant) -> bool {
-    last_logged.is_none_or(|t| now.saturating_duration_since(t) >= CLOCK_REWIND_LOG_INTERVAL)
 }
 
 /// Whether `current_slot` is a slot the forger has not yet checked: strictly
@@ -1602,10 +1577,6 @@ pub struct Node {
     /// same slot dozens of times and sign several distinct blocks for it with
     /// one key.
     last_leadership_slot: Option<u64>,
-
-    /// When the clock-rewind error was last logged (see
-    /// [`CLOCK_REWIND_LOG_INTERVAL`]).
-    last_clock_rewind_log: Option<Instant>,
 
     /// Forge gate: true once any peer has returned a non-Origin MsgIntersectFound.
     ///
@@ -3837,7 +3808,6 @@ impl Node {
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
-            last_clock_rewind_log: None,
             peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -6556,13 +6526,23 @@ impl Node {
             .take()
             .expect("keepalive_rtt_rx was just set");
 
-        // Forge ticker — fires once per Shelley slot (slot granularity) to
+        // Forge clock — wakes at each slot boundary (era-aware, exact) to
         // check for block production opportunities.  Only active when the
         // node is configured as a block producer.
         let has_block_producer = self.block_producer.is_some();
-        let mut forge_ticker =
-            new_forge_ticker(self.shelley_genesis.as_ref().map(|g| g.slot_length));
-        forge_ticker.tick().await; // skip first immediate tick
+        let mut clock_fatal: Option<forge_clock::SystemClockMovedBack> = None;
+        let mut forge_clock = forge_clock::ForgeClock::new(
+            self.era_history.clone(),
+            self.shelley_genesis.as_ref().and_then(|g| {
+                chrono::DateTime::parse_from_rfc3339(&g.system_start)
+                    .ok()
+                    .map(|t| dugite_primitives::time::SystemStart {
+                        utc_time: t.with_timezone(&chrono::Utc),
+                    })
+            }),
+            forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
+            Box::new(chrono::Utc::now),
+        );
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
         // chain-fragment anchor advance during live sync (issue: from-genesis
@@ -7426,8 +7406,23 @@ impl Node {
                 }
 
                 // ── Forge ticker (block production) ─────────────────────
-                _ = forge_ticker.tick(), if has_block_producer => {
-                    self.try_forge_block().await;
+                wake = forge_clock.next_wake(), if has_block_producer => {
+                    match wake {
+                        Ok(Some(slot)) => self.try_forge_block_at(slot).await,
+                        Ok(None) => self.try_forge_block().await,
+                        Err(fatal) => {
+                            // Haskell: `throwIO (SystemClockMovedBack m n)` from the
+                            // blockchain-time thread, and the rethrow policy shuts
+                            // the node down (`RethrowPolicy.hs`).
+                            error!(
+                                error = %fatal,
+                                "The system clock moved back beyond the tolerance: \
+                                 terminating the node"
+                            );
+                            clock_fatal = Some(fatal);
+                            break;
+                        }
+                    }
                 }
                 // (Shutdown arm moved to the top of the select — see `biased;` above, #760.)
             }
@@ -7523,6 +7518,9 @@ impl Node {
                 );
                 std::process::exit(1);
             }
+        }
+        if let Some(fatal) = clock_fatal {
+            return Err(anyhow::anyhow!("{fatal}"));
         }
         Ok(())
     }
@@ -12724,27 +12722,9 @@ impl Node {
         // ran, and they are dugite preconditions with no Haskell counterpart.
         if !is_new_leadership_slot(self.last_leadership_slot, current_slot) {
             drop(ls);
-            // A slot BEHIND the last checked one is a wall clock stepped back.
-            // Haskell tolerates a small rewind and stops the node on a large one
-            // (`SystemClockMovedBack`); here the forger stops forging until the
-            // clock passes the last checked slot, silently unless said. Say it,
-            // at most once per interval: a producer that has stopped forging must
-            // be visible to the operator.
-            if let Some(last) = self.last_leadership_slot.filter(|&l| current_slot < l) {
-                let now = Instant::now();
-                if clock_rewind_log_due(self.last_clock_rewind_log, now) {
-                    self.last_clock_rewind_log = Some(now);
-                    error!(
-                        target: "forge",
-                        current_slot,
-                        last_checked_slot = last,
-                        slots_behind = last - current_slot,
-                        "Forge: the wall-clock slot is BEHIND the last slot checked \
-                         (system clock moved back) — no block will be forged until the \
-                         clock passes the last checked slot",
-                    );
-                }
-            }
+            // A slot at or before the last checked one: the strict-increase rule that
+            // realises Haskell's "the current slot never decreases". The rewind itself
+            // is reported (and a large one made fatal) by the forge clock.
             debug!(
                 target: "forge",
                 current_slot,
@@ -13719,6 +13699,8 @@ mod era_history_startup_tests;
 mod era_shape_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod forge_clock_tests;
 #[cfg(test)]
 mod forge_era_tests;
 #[cfg(test)]
