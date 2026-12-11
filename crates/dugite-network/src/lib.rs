@@ -190,6 +190,62 @@ pub struct TipInfo {
     pub block_number: u64,
 }
 
+/// Why the mempool refused a transaction the validator accepted.
+#[derive(Debug, Clone)]
+pub enum AdmitError {
+    /// The mempool's Phase-2 basis changed between the validation and the insert, so the
+    /// verdict may not hold. Not a verdict on the transaction: the caller validates it again.
+    StaleBasis,
+    /// Any other refusal (duplicate, full, input conflict, ...), as the error the submitter
+    /// is told (boxed: `TxValidationError` is large).
+    Other(Box<TxValidationError>),
+}
+
+impl std::fmt::Display for AdmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AdmitError::StaleBasis => {
+                f.write_str("validated under a Phase-2 basis that changed before the insert")
+            }
+            AdmitError::Other(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// How many times a submission is validated AGAIN when the mempool's Phase-2 basis moved
+/// between its validation and its insert (`AdmitError::StaleBasis`) before the submitter is
+/// told. Haskell never refuses a valid tx for this: `doAddTx` and the sync commit serialise
+/// on one TMVar, so the tx is validated against the state it is added to.
+pub const MAX_STALE_BASIS_RETRIES: usize = 2;
+
+/// Run one validate-then-insert `attempt` again while it reports that the Phase-2 basis moved
+/// between its validation and its insert (`Err`), at most [`MAX_STALE_BASIS_RETRIES`] more
+/// times. Returns the first `Ok`, or the last `Err` once the retries are spent.
+///
+/// The one retry loop of every admission path (N2N TxSubmission2, N2C LocalTxSubmission, RPC
+/// submit). Each `attempt` must read the admission stamp BEFORE it validates. `path` names
+/// the admission path in the log.
+pub fn retry_on_stale_basis<T, S>(
+    path: &'static str,
+    mut attempt: impl FnMut() -> Result<T, S>,
+) -> Result<T, S> {
+    let mut retries = 0usize;
+    loop {
+        match attempt() {
+            Err(_) if retries < MAX_STALE_BASIS_RETRIES => {
+                retries += 1;
+                tracing::info!(
+                    path,
+                    retries,
+                    "tx validated before a protocol-version or cost-model change was applied \
+                     — validating it again"
+                );
+            }
+            done => return done,
+        }
+    }
+}
+
 /// Validates transactions before mempool admission.
 ///
 /// The node crate implements this over its ledger state to perform Phase-1 and Phase-2
@@ -232,6 +288,14 @@ pub trait TxValidator: Send + Sync + 'static {
     ) -> Result<MempoolCharge, TxValidationError> {
         self.validate_tx(era_id, tx_bytes)
             .map(|()| MempoolCharge::default())
+    }
+
+    /// The mempool's Phase-2 basis generation, to be read BEFORE `validate_tx` and handed to
+    /// the admission that follows it. A mempool refuses a tx validated under a generation that
+    /// has since advanced (the protocol version or cost models may have changed between the
+    /// validation and the insert). A validator with no mempool returns `None`: no check.
+    fn admission_stamp(&self) -> Option<u64> {
+        None
     }
 }
 

@@ -707,6 +707,7 @@ pub(crate) fn rematch_mempool_to_ledger_era(
 /// forged. The tx id and the size both come from the same `tx_bytes` and the matched decode.
 /// The tx is charged its full mempool measure: its bytes and redeemers, and the `charge`
 /// [`TxValidator::validate_tx_for_mempool`] measured. Returns the tx id.
+#[cfg(test)]
 pub(crate) fn admit_n2c_tx(
     validator: &dyn TxValidator,
     mempool: &dugite_mempool::Mempool,
@@ -714,20 +715,45 @@ pub(crate) fn admit_n2c_tx(
     tx_bytes: &[u8],
     charge: MempoolCharge,
 ) -> Result<dugite_primitives::hash::Hash32, Box<TxValidationError>> {
+    admit_n2c_tx_stamped(validator, mempool, tagged_era, tx_bytes, charge, None).map_err(|e| {
+        Box::new(match e {
+            dugite_network::AdmitError::StaleBasis => {
+                TxValidationError::Other("ledger changed during validation, resubmit".to_string())
+            }
+            dugite_network::AdmitError::Other(refusal) => *refusal,
+        })
+    })
+}
+
+/// [`admit_n2c_tx`] for a tx validated while the mempool's Phase-2 generation was `stamp`: a
+/// basis change in between is `AdmitError::StaleBasis` (the server validates again).
+pub(crate) fn admit_n2c_tx_stamped(
+    validator: &dyn TxValidator,
+    mempool: &dugite_mempool::Mempool,
+    tagged_era: u16,
+    tx_bytes: &[u8],
+    charge: MempoolCharge,
+    stamp: Option<u64>,
+) -> Result<dugite_primitives::hash::Hash32, dugite_network::AdmitError> {
     let ledger_era = validator.ledger_era_id().unwrap_or(tagged_era);
-    let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes)
-        .map_err(|e| Box::new(TxValidationError::Other(format!("{e:?}"))))?;
+    let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes).map_err(|e| {
+        dugite_network::AdmitError::Other(Box::new(TxValidationError::Other(format!("{e:?}"))))
+    })?;
     let tx_hash = tx.hash;
-    mempool
-        .add_tx_measured(
-            tx_hash,
-            tx,
-            tx_bytes.len(),
-            charge.ref_scripts_bytes,
-            dugite_mempool::TxOrigin::Local,
-        )
-        .map(|_| tx_hash)
-        .map_err(|e| Box::new(mempool_add_refusal(&e)))
+    admit_validated(
+        mempool,
+        tx_hash,
+        tx,
+        tx_bytes.len(),
+        charge,
+        dugite_mempool::TxOrigin::Local,
+        stamp,
+    )
+    .map(|_| tx_hash)
+    .map_err(|e| match e {
+        dugite_mempool::MempoolError::StaleBasis { .. } => dugite_network::AdmitError::StaleBasis,
+        other => dugite_network::AdmitError::Other(Box::new(mempool_add_refusal(&other))),
+    })
 }
 
 /// The rejection a local client gets when the mempool refuses a tx the ledger accepted.
@@ -746,7 +772,126 @@ pub(crate) fn mempool_add_refusal(e: &dugite_mempool::MempoolError) -> TxValidat
     }
 }
 
+/// The admission the N2C LocalTxSubmission server runs for a tx `validate_tx_for_mempool`
+/// accepted: the `on_accepted` of
+/// [`dugite_network::protocol::local_tx_submission::server::LocalTxSubmissionServer::run`].
+/// It admits through [`admit_n2c_tx_stamped`] with the charge the validator measured and the stamp the
+/// server read BEFORE the validation, so a basis change in between is `AdmitError::StaleBasis`
+/// (the server validates again), and refreshes the mempool gauges on success.
+pub(crate) fn n2c_on_accepted<'a>(
+    validator: &'a dyn TxValidator,
+    mempool: &'a dugite_mempool::Mempool,
+    metrics: &'a crate::metrics::NodeMetrics,
+) -> impl FnMut(u16, Vec<u8>, MempoolCharge, Option<u64>) -> Result<(), dugite_network::AdmitError>
+       + Send
+       + 'a {
+    move |era_id, tx_bytes, charge, stamp| {
+        // Admit EXACTLY the object the validator judged: the tx decoded in the era `matchTx`
+        // applies it in (see `admit_n2c_tx`).
+        match admit_n2c_tx_stamped(validator, mempool, era_id, &tx_bytes, charge, stamp) {
+            Ok(tx_hash) => {
+                tracing::debug!("N2C tx accepted, added to mempool: {}", tx_hash);
+                metrics.set_mempool_count(mempool.len() as u64);
+                metrics.mempool_bytes.store(
+                    mempool.total_bytes() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                Ok(())
+            }
+            Err(e) => {
+                tracing::debug!("N2C tx accepted but mempool admission failed: {e}");
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Validate a tx for the mempool and admit it, validating it AGAIN (at most
+/// [`dugite_network::MAX_STALE_BASIS_RETRIES`] times) when the mempool's Phase-2 generation
+/// moved between the validation and the insert. `Err(StaleBasis)` only when it kept moving.
+/// The one loop N2N TxSubmission2 admission runs.
+///
+/// Each attempt judges the tx with [`TxValidator::validate_tx_for_mempool`] (the mempool's
+/// capacity, then the ledger), keeps the [`MempoolCharge`] it measured, and inserts through
+/// [`admit_validated`] with the caller's `origin` (`Remote` for N2N: it takes the remote
+/// fairness lock).
+///
+/// `tx` is the caller's decode of `tx_bytes` and is moved into the mempool, not copied. The
+/// mempool consumes it even when it refuses a stale insert, so a retry decodes the bytes again
+/// the way the validator just matched them (`matchTx` in the ledger's era, which a basis change
+/// at a hard fork can have moved).
+// `TxValidationError` is the error type of every `TxValidator`; it is large by design.
+#[allow(clippy::result_large_err)]
+pub(crate) fn validate_then_admit(
+    validator: &dyn TxValidator,
+    mempool: &dugite_mempool::Mempool,
+    era_id: u16,
+    tx_bytes: &[u8],
+    tx: dugite_primitives::transaction::Transaction,
+    size_bytes: usize,
+    origin: dugite_mempool::TxOrigin,
+) -> Result<Result<dugite_mempool::MempoolAddResult, dugite_mempool::MempoolError>, TxValidationError>
+{
+    let mut first = Some(tx);
+    dugite_network::retry_on_stale_basis("n2n", || {
+        // The stamp is read BEFORE the validator reads the ledger.
+        let stamp = validator.admission_stamp();
+        let charge = match validator.validate_tx_for_mempool(era_id, tx_bytes) {
+            Ok(charge) => charge,
+            Err(e) => return Ok(Err(e)),
+        };
+        let tx = match first.take() {
+            Some(tx) => tx,
+            None => {
+                let ledger_era = validator.ledger_era_id().unwrap_or(era_id);
+                match match_tx(era_id, ledger_era, tx_bytes) {
+                    Ok((_, tx)) => tx,
+                    Err(e) => return Ok(Err(TxValidationError::Other(format!("{e:?}")))),
+                }
+            }
+        };
+        match admit_validated(mempool, tx.hash, tx, size_bytes, charge, origin, stamp) {
+            Err(stale @ dugite_mempool::MempoolError::StaleBasis { .. }) => Err(stale),
+            admitted => Ok(Ok(admitted)),
+        }
+    })
+    .unwrap_or_else(|stale| Ok(Err(stale)))
+}
+
+/// THE insert of every admission path (N2N TxSubmission2, N2C LocalTxSubmission, UTxO-RPC):
+/// the tx is charged its full mempool measure (`txInBlockSize`, its redeemers' ExUnits and the
+/// `charge`'s reference-script bytes), checked against the capacity under the admission locks
+/// (`origin` `Remote` takes the remote fairness lock as well), and refused when the Phase-2
+/// generation moved since `stamp` was read (`StaleBasis`: the protocol version or cost models
+/// the Phase-2 verdict stands on may have changed and the revalidation sweep that followed the
+/// change never saw this tx). `None` (a validator with no mempool) skips the stamp check only.
+pub(crate) fn admit_validated(
+    mempool: &dugite_mempool::Mempool,
+    tx_hash: dugite_primitives::hash::Hash32,
+    tx: dugite_primitives::transaction::Transaction,
+    size_bytes: usize,
+    charge: MempoolCharge,
+    origin: dugite_mempool::TxOrigin,
+    stamp: Option<u64>,
+) -> Result<dugite_mempool::MempoolAddResult, dugite_mempool::MempoolError> {
+    match stamp {
+        Some(g) => mempool.add_tx_measured_at_generation(
+            tx_hash,
+            tx,
+            size_bytes,
+            charge.ref_scripts_bytes,
+            origin,
+            g,
+        ),
+        None => mempool.add_tx_measured(tx_hash, tx, size_bytes, charge.ref_scripts_bytes, origin),
+    }
+}
+
 impl TxValidator for LedgerTxValidator {
+    fn admission_stamp(&self) -> Option<u64> {
+        self.mempool.as_ref().map(|m| m.phase2_generation())
+    }
+
     /// The era of the node's ledger (`EraHistory::current_era`), as an HFC era index.
     fn ledger_era_id(&self) -> Option<u16> {
         let era = tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
@@ -3006,5 +3151,181 @@ mod tests {
             // `Mismatch RelEQ Coin` is `[supplied, expected]`.
             assert_eq!(tag9_payload, Some((50, 100)), "PV {pv_major}");
         }
+    }
+}
+
+/// The N2C admission the node runs, driven through the REAL LocalTxSubmission server: the stamp
+/// the server reads before `validate_tx` must reach the mempool insert, and a stale insert
+/// must come back as `StaleBasis` so the server validates again.
+#[cfg(test)]
+mod n2c_admission_stamp_tests {
+    use super::n2c_on_accepted;
+    use dugite_mempool::Mempool;
+    use dugite_network::protocol::local_tx_submission::server::LocalTxSubmissionServer;
+    use dugite_network::{Direction, MuxChannel, TxValidationError, TxValidator};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::Arc;
+    type Bytes = tokio_util::bytes::Bytes;
+
+    const TAG_ACCEPT_TX: u64 = 1;
+    const TAG_REJECT_TX: u64 = 2;
+
+    /// Accepts every tx and advances the mempool's Phase-2 generation WHILE it validates (the
+    /// boundary block landing mid-validation) for its first `advance_first` calls.
+    struct AdvancesWhileValidating {
+        mempool: Arc<Mempool>,
+        validations: AtomicUsize,
+        advance_first: usize,
+    }
+    impl TxValidator for AdvancesWhileValidating {
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.mempool.phase2_generation())
+        }
+        fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
+            if self.validations.fetch_add(1, SeqCst) < self.advance_first {
+                self.mempool.advance_phase2_generation();
+            }
+            Ok(())
+        }
+    }
+
+    fn conway_fixture_tx() -> (Vec<u8>, dugite_primitives::hash::Hash32) {
+        let path = format!(
+            "{}/../dugite-serialization/tests/test_vectors/conway.hex",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let block = dugite_serialization::decode_block(
+            &hex::decode(std::fs::read_to_string(path).expect("fixture").trim()).expect("hex"),
+        )
+        .expect("fixture block");
+        let tx = block.transactions.first().expect("a tx");
+        (tx.raw_cbor.clone().expect("tx bytes"), tx.hash)
+    }
+
+    /// `MsgSubmitTx [0, [era, #6.24(tx)]]`.
+    fn submit(era: u16, tx: &[u8]) -> Vec<u8> {
+        let mut e = minicbor::Encoder::new(Vec::new());
+        e.array(2).unwrap().u64(0).unwrap();
+        e.array(2).unwrap().u16(era).unwrap();
+        e.tag(minicbor::data::Tag::new(24))
+            .unwrap()
+            .bytes(tx)
+            .unwrap();
+        e.into_writer()
+    }
+
+    /// Submit the Conway fixture tx over a real LocalTxSubmission channel to the real server
+    /// running the node's `n2c_on_accepted` on a real mempool. Returns the reply tag, the
+    /// number of validations and whether the tx is in the pool.
+    async fn submit_overtaken(advance_first: usize) -> (u64, usize, bool) {
+        let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
+        let validator = Arc::new(AdvancesWhileValidating {
+            mempool: mempool.clone(),
+            validations: AtomicUsize::new(0),
+            advance_first,
+        });
+        let metrics = Arc::new(crate::metrics::NodeMetrics::new());
+        let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel::<(u16, Direction, Bytes)>(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let mut channel = MuxChannel::new(
+            6,
+            Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            1_000_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (v, m, mt) = (validator.clone(), mempool.clone(), metrics.clone());
+        let server = tokio::spawn(async move {
+            let on_accepted = n2c_on_accepted(v.as_ref(), &m, &mt);
+            LocalTxSubmissionServer::run(&mut channel, v.as_ref(), on_accepted).await
+        });
+        let (bytes, hash) = conway_fixture_tx();
+        ingress_tx
+            .send(Bytes::from(submit(6, &bytes)))
+            .await
+            .unwrap();
+        let (_, _, reply) = egress_rx.recv().await.expect("a reply");
+        let mut d = minicbor::Decoder::new(&reply);
+        d.array().unwrap();
+        let tag = d.u64().unwrap();
+        drop(ingress_tx); // the client goes away: the server returns its stats
+        server.await.unwrap().expect("server ends cleanly");
+        (
+            tag,
+            validator.validations.load(SeqCst),
+            mempool.contains(&hash),
+        )
+    }
+
+    /// A basis change during the validation makes the insert stale: the tx is validated again
+    /// and accepted. Passing no stamp to the insert admits it after ONE validation (its verdict
+    /// predates the change); reporting the stale insert as any other refusal rejects it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_n2c_tx_overtaken_by_a_basis_change_is_validated_again() {
+        let (tag, validations, pooled) = submit_overtaken(1).await;
+        assert_eq!(tag, TAG_ACCEPT_TX, "a valid tx is not refused for the race");
+        assert_eq!(validations, 2, "validated again after the stale insert");
+        assert!(pooled);
+    }
+
+    /// A pool with no room answers over the real LocalTxSubmission server with `MsgRejectTx`
+    /// carrying [`dugite_network::MEMPOOL_FULL_TEXT`] (the validator accepts the tx; the
+    /// refusal is the mempool's), and the tx is not pooled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_pool_rejects_over_the_wire_with_the_mempool_full_text() {
+        let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig {
+            max_transactions: 0,
+            ..Default::default()
+        }));
+        let validator = Arc::new(AdvancesWhileValidating {
+            mempool: mempool.clone(),
+            validations: AtomicUsize::new(0),
+            advance_first: 0,
+        });
+        let metrics = Arc::new(crate::metrics::NodeMetrics::new());
+        let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel::<(u16, Direction, Bytes)>(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let mut channel = MuxChannel::new(
+            6,
+            Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            1_000_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let (v, m, mt) = (validator.clone(), mempool.clone(), metrics.clone());
+        let server = tokio::spawn(async move {
+            let on_accepted = n2c_on_accepted(v.as_ref(), &m, &mt);
+            LocalTxSubmissionServer::run(&mut channel, v.as_ref(), on_accepted).await
+        });
+        let (bytes, hash) = conway_fixture_tx();
+        ingress_tx
+            .send(Bytes::from(submit(6, &bytes)))
+            .await
+            .unwrap();
+        let (_, _, reply) = egress_rx.recv().await.expect("a reply");
+        let mut d = minicbor::Decoder::new(&reply);
+        d.array().unwrap();
+        assert_eq!(d.u64().unwrap(), TAG_REJECT_TX, "MsgRejectTx");
+        let text = dugite_network::MEMPOOL_FULL_TEXT.as_bytes();
+        assert!(
+            reply.windows(text.len()).any(|w| w == text),
+            "the rejection names the full mempool: {}",
+            hex::encode(&reply)
+        );
+        drop(ingress_tx);
+        server.await.unwrap().expect("server ends cleanly");
+        assert!(!mempool.contains(&hash));
+    }
+
+    /// A basis that keeps moving is bounded: the original attempt plus the retries, then
+    /// `MsgRejectTx`, and nothing in the pool.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_n2c_tx_whose_basis_keeps_moving_is_bounded() {
+        let (tag, validations, pooled) = submit_overtaken(usize::MAX).await;
+        assert_eq!(tag, TAG_REJECT_TX);
+        assert_eq!(validations, 1 + dugite_network::MAX_STALE_BASIS_RETRIES);
+        assert!(!pooled);
     }
 }

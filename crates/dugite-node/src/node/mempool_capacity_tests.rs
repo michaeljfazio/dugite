@@ -1115,3 +1115,424 @@ async fn per_block_revalidation_of_a_full_pool_of_max_ex_units_txs() {
         );
     }
 }
+
+// ─── One table over EVERY admission entry point ──────────────────────────────────────────────
+
+/// Every way a tx reaches the mempool, as one table. Each row submits a fully valid tx through
+/// ONE entry point and reports whether it was admitted. The same assertions run on every row, so
+/// a path that stops charging the full measure, stops refusing at capacity or stops taking the
+/// admission locks is caught by name, instead of by the one per-path test that happened to
+/// exist. Merging the stale-basis stamp with the capacity charge once lost the charge on the N2N
+/// path; this table is what pins it.
+///
+/// Entry points found with
+/// `grep -rn 'add_tx\|admit_validated\|validate_then_admit\|admit_n2c_tx\|admit_n2n_tx' crates/*/src`
+/// outside tests: every insert in the node goes through `serve::admit_validated`, reached from
+/// `admit_n2c_tx_stamped` (N2C, via `n2c_on_accepted`), `validate_then_admit` (N2N, via
+/// `admit_n2n_tx`) and `NodeRpcAdapter::submit_tx`. The forge and rollback paths remove or
+/// revalidate pooled txs and never insert.
+struct Env {
+    f: Fixture,
+    adapter: crate::rpc_adapter::NodeRpcAdapter,
+    rt: tokio::runtime::Handle,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Lock {
+    /// The remote fairness lock, then the global one (`remote_fifo`, `all_fifo`).
+    RemoteAndAll,
+    /// The global lock only (`all_fifo`).
+    AllOnly,
+}
+
+struct Row {
+    name: &'static str,
+    locks: Lock,
+    admit: fn(&Env, &[u8]) -> bool,
+}
+
+fn the_shared_step(env: &Env, bytes: &[u8], origin: dugite_mempool::TxOrigin) -> bool {
+    let tx = dugite_serialization::decode_transaction(CONWAY, bytes).unwrap();
+    matches!(
+        super::serve::validate_then_admit(
+            &env.f.validator,
+            &env.f.mempool,
+            CONWAY,
+            bytes,
+            tx,
+            bytes.len(),
+            origin
+        ),
+        Ok(Ok(_))
+    )
+}
+
+fn the_insert(env: &Env, bytes: &[u8], origin: dugite_mempool::TxOrigin) -> bool {
+    let Ok(charge) = env.f.validator.validate_tx_for_mempool(CONWAY, bytes) else {
+        return false;
+    };
+    let tx = dugite_serialization::decode_transaction(CONWAY, bytes).unwrap();
+    super::serve::admit_validated(
+        &env.f.mempool,
+        tx.hash,
+        tx,
+        bytes.len(),
+        charge,
+        origin,
+        env.f.validator.admission_stamp(),
+    )
+    .is_ok()
+}
+
+const ROWS: &[Row] = &[
+    Row {
+        name: "N2C LocalTxSubmission (n2c_on_accepted)",
+        locks: Lock::AllOnly,
+        admit: |env, bytes| {
+            let Ok(charge) = env.f.validator.validate_tx_for_mempool(CONWAY, bytes) else {
+                return false;
+            };
+            let mut on_accepted =
+                super::serve::n2c_on_accepted(&env.f.validator, &env.f.mempool, &env.f.metrics);
+            on_accepted(
+                CONWAY,
+                bytes.to_vec(),
+                charge,
+                env.f.validator.admission_stamp(),
+            )
+            .is_ok()
+        },
+    },
+    Row {
+        name: "N2N TxSubmission2 (admit_n2n_tx)",
+        locks: Lock::RemoteAndAll,
+        admit: |env, bytes| {
+            let id = dugite_serialization::decode_transaction(CONWAY, bytes)
+                .unwrap()
+                .hash;
+            super::connection_lifecycle::admit_n2n_tx(
+                "127.0.0.1:3001".parse().unwrap(),
+                CONWAY as u8,
+                *id.as_bytes(),
+                bytes,
+                &env.f.mempool,
+                &env.f.metrics,
+                &env.f.validator,
+            ) == TxAdmission::Accepted
+        },
+    },
+    Row {
+        name: "UTxO-RPC submit_tx",
+        locks: Lock::AllOnly,
+        admit: |env, bytes| {
+            use dugite_rpc::{LedgerContext, SubmitOutcome};
+            matches!(
+                env.rt.block_on(env.adapter.submit_tx(CONWAY, bytes)),
+                SubmitOutcome::Accepted { .. }
+            )
+        },
+    },
+    Row {
+        name: "shared validate_then_admit, Remote",
+        locks: Lock::RemoteAndAll,
+        admit: |env, bytes| the_shared_step(env, bytes, dugite_mempool::TxOrigin::Remote),
+    },
+    Row {
+        name: "shared validate_then_admit, Local",
+        locks: Lock::AllOnly,
+        admit: |env, bytes| the_shared_step(env, bytes, dugite_mempool::TxOrigin::Local),
+    },
+    Row {
+        name: "shared insert admit_validated, Remote",
+        locks: Lock::RemoteAndAll,
+        admit: |env, bytes| the_insert(env, bytes, dugite_mempool::TxOrigin::Remote),
+    },
+    Row {
+        name: "shared insert admit_validated, Local",
+        locks: Lock::AllOnly,
+        admit: |env, bytes| the_insert(env, bytes, dugite_mempool::TxOrigin::Local),
+    },
+];
+
+async fn env_over(ledger: LedgerState) -> Arc<Env> {
+    let f = fixture(ledger);
+    let h =
+        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
+            .await;
+    let adapter = crate::rpc_adapter::NodeRpcAdapter::new(
+        h.node.chain_db.clone(),
+        f.validator.ledger.clone(),
+        f.mempool.clone(),
+        Arc::new(LedgerTxValidator {
+            ledger: f.validator.ledger.clone(),
+            slot_config: f.validator.slot_config,
+            metrics: f.metrics.clone(),
+            mempool: Some(f.mempool.clone()),
+            network: NetworkId::Testnet,
+            era_history: f.validator.era_history.clone(),
+        }),
+        f.validator.slot_config,
+        None,
+        f.validator.era_history.clone(),
+    );
+    Arc::new(Env {
+        f,
+        adapter,
+        rt: tokio::runtime::Handle::current(),
+    })
+}
+
+async fn admit_off_runtime(env: &Arc<Env>, row: &Row, bytes: Vec<u8>) -> bool {
+    let (e, admit) = (env.clone(), row.admit);
+    tokio::task::spawn_blocking(move || admit(&e, &bytes))
+        .await
+        .unwrap()
+}
+
+/// (a) Every entry point charges a tx with a reference script and redeemers its FULL measure:
+/// `txInBlockSize`, its ExUnits and the reference-script bytes its inputs carry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_admission_entry_point_charges_the_full_measure() {
+    let p = params();
+    let shape = Shape {
+        fee: 10_000_000,
+        ex_units: Some(MAX_TX_UNITS),
+        reference_inputs: 1,
+        datum_len: 0,
+    };
+    // Every row runs (a panic is caught per row), so a failure names ALL the paths at fault.
+    let mut failed = vec![];
+    for row in ROWS {
+        let name = row.name;
+        let p = p.clone();
+        if tokio::spawn(charge_row(row, p, shape)).await.is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "entry points that fail: {failed:#?}");
+}
+
+async fn charge_row(row: &'static Row, p: ProtocolParameters, shape: Shape) {
+    {
+        let env = env_over(ledger_with_funds(6, 1, 100 * 1024, &p)).await;
+        let bytes = tx_bytes(0, shape, &p);
+        assert!(
+            admit_off_runtime(&env, row, bytes.clone()).await,
+            "{}: a valid tx is admitted",
+            row.name
+        );
+        let pool = &env.f.mempool;
+        assert_eq!(pool.len(), 1, "{}", row.name);
+        assert_eq!(
+            pool.total_ref_scripts_bytes(),
+            100 * 1024,
+            "{}: the reference-script bytes are charged",
+            row.name
+        );
+        assert_eq!(pool.total_ex_mem(), MAX_TX_UNITS.mem, "{}", row.name);
+        assert_eq!(pool.total_ex_steps(), MAX_TX_UNITS.steps, "{}", row.name);
+        assert_eq!(
+            pool.measured_bytes() as u64,
+            size_tx_f_from_components(&bytes) + 4,
+            "{}: sizeTxF + 4",
+            row.name
+        );
+    }
+}
+
+/// (b) Every entry point refuses a tx that does not fit and evicts nothing, whatever it pays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_admission_entry_point_refuses_when_full_and_evicts_nothing() {
+    let p = params();
+    let cheap = Shape {
+        fee: 3_000_000,
+        ex_units: Some(MAX_TX_UNITS),
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    let dear = Shape {
+        fee: 10_000_000,
+        ..cheap
+    };
+    for row in ROWS {
+        let env = env_over(ledger_with_funds(6, 0, 0, &p)).await;
+        for i in 0..4 {
+            env.f
+                .submit_n2c(&tx_bytes(i, cheap, &p))
+                .expect("fills the pool");
+        }
+        let before = pool_snapshot(&env.f.mempool);
+        assert!(
+            !admit_off_runtime(&env, row, tx_bytes(4, dear, &p)).await,
+            "{}: a tx that does not fit is refused",
+            row.name
+        );
+        assert_eq!(
+            pool_snapshot(&env.f.mempool),
+            before,
+            "{}: the refusal evicted nothing",
+            row.name
+        );
+    }
+}
+
+/// (c) The insert runs under the admission locks: the remote fairness lock and the global one
+/// for a peer's tx, the global one for a local client's. Observed from outside: hold a lock, and
+/// the submission waits for it (or, for the remote lock and a local path, does not).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_admission_entry_point_inserts_under_its_admission_locks() {
+    let p = params();
+    let shape = Shape {
+        fee: 10_000_000,
+        ex_units: None,
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    let mut failed = vec![];
+    for row in ROWS {
+        let name = row.name;
+        let p = p.clone();
+        if tokio::spawn(lock_row(row, p, shape)).await.is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(failed.is_empty(), "entry points that fail: {failed:#?}");
+}
+
+async fn lock_row(row: &'static Row, p: ProtocolParameters, shape: Shape) {
+    use std::time::Duration;
+    {
+        for (held_remote, must_wait) in [(false, true), (true, row.locks == Lock::RemoteAndAll)] {
+            let env = env_over(ledger_with_funds(6, 0, 0, &p)).await;
+            let guard = env.f.mempool.hold_admission_lock_for_test(held_remote);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (e, b, admit) = (env.clone(), tx_bytes(0, shape, &p), row.admit);
+            let worker = std::thread::spawn(move || {
+                let _ = tx.send(admit(&e, &b));
+            });
+            let early = rx.recv_timeout(Duration::from_millis(1500));
+            let what = format!(
+                "{}: holding the {} lock",
+                row.name,
+                if held_remote { "remote" } else { "global" }
+            );
+            if must_wait {
+                assert!(early.is_err(), "{what}: the insert must wait for it");
+            } else {
+                assert_eq!(early, Ok(true), "{what}: this path does not take it");
+            }
+            drop(guard);
+            if must_wait {
+                assert_eq!(
+                    rx.recv_timeout(Duration::from_secs(30)),
+                    Ok(true),
+                    "{what}: admitted once it is released"
+                );
+            }
+            worker.join().unwrap();
+        }
+    }
+}
+
+/// PlutusV3 `\ctx -> error`: fails whatever it is given.
+fn always_fails() -> Vec<u8> {
+    Program {
+        version: Program::version_triple(1, 1, 0),
+        term: Term::Lam(Rc::new(Term::Error)),
+    }
+    .to_cbor()
+    .expect("encode script")
+}
+
+/// The slow path on a real node: a rollback BELOW the in-memory window, with a pooled Plutus tx
+/// whose script fails. The restarted node has no recorded Phase-2 basis (`record_phase2_basis`
+/// fails closed on `None`, which is what a basis change across the rollback looks like to the
+/// pass), so the pass re-runs Phase-2 and evicts the tx; a tx whose script passes stays.
+/// Forcing `rerun_phase2 = false` (the reapply that never runs a script) keeps the failing one,
+/// which is what this test pins.
+///
+/// The harness cannot drive a protocol-version boundary through a real governance enactment or
+/// hard fork; a fresh process's unrecorded basis is the same input to the same decision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_path_rollback_reruns_phase2_and_evicts_a_tx_whose_script_now_fails() {
+    use super::startup_replay_tests::{extend, lsm_storage};
+    use dugite_primitives::block::Point;
+    use dugite_primitives::time::SlotNo;
+
+    std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
+    let storage = lsm_storage();
+    let p = params();
+    let mut h = super::era_tag_tests::Harness::new_with(10, 2, storage.clone()).await;
+    let mut tip = h.bootstrap(Era::Conway, 10).await;
+    let mut block_no = 1;
+    while h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_immutable_tip_point()
+        .is_none()
+    {
+        block_no += 1;
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        h.node.run_background_maintenance().await;
+    }
+    {
+        // The ledger the snapshot is taken of: funded, on the parameters the txs were built for.
+        let mut ls = h.node.ledger_state.write().await;
+        ls.epochs.protocol_params = p.clone();
+        for i in 0..2 {
+            ls.utxo
+                .utxo_set
+                .insert(txin(i, 0x10), output(key_address(), Value::lovelace(FUND)));
+            ls.utxo.utxo_set.insert(
+                txin(i, 0x11),
+                output(key_address(), Value::lovelace(20_000_000)),
+            );
+        }
+    }
+    h.node.save_ledger_snapshot().await;
+    let saved = Point::Specific(SlotNo(tip.0), tip.1);
+    for _ in 0..4 {
+        block_no += 1;
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+    }
+    let (h, _) = super::rollback_window_tests::restart(h, &storage).await;
+    assert!(
+        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
+        "a fresh process has recorded no basis"
+    );
+
+    let shape = Shape {
+        fee: 10_000_000,
+        ex_units: Some(MAX_TX_UNITS),
+        reference_inputs: 0,
+        datum_len: 0,
+    };
+    let pool = |i: u32, script: Vec<u8>| {
+        let bytes = tx_bytes_with_script(i, shape, &p, script);
+        let tx = dugite_serialization::decode_transaction(CONWAY, &bytes).expect("decodes");
+        let hash = tx.hash;
+        let stamp = h.node.mempool.phase2_generation();
+        h.node
+            .mempool
+            .add_tx_at_generation(hash, tx, bytes.len(), stamp)
+            .expect("pooled");
+        hash
+    };
+    let good = pool(0, always_succeeds());
+    let bad = pool(1, always_fails());
+    assert_eq!(h.node.mempool.len(), 2);
+
+    assert!(h.node.handle_ledger_rollback(&saved).await);
+    assert_eq!(h.ledger_tip_point().await, saved, "the slow path ran");
+    let kept: Vec<_> = h.node.mempool.tx_hashes_ordered();
+    assert!(
+        kept.contains(&good),
+        "a tx whose script passes survives the pass: {kept:?}"
+    );
+    assert!(
+        !kept.contains(&bad),
+        "a tx whose script fails is evicted by the pass: Phase-2 was re-run"
+    );
+}

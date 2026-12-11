@@ -679,7 +679,7 @@ async fn update_query_state_serves_the_known_fork_as_get_interpreter_bytes() {
 
 /// `[ {0: [[txid, 0]], 1: [[address, 1_000_000]], 2: fee [, 6: update]}, {}, true, null ]`.
 /// Babbage reads `update` (key 6); Conway has no such key and refuses the body.
-fn alonzo_family_tx(with_update: bool) -> Vec<u8> {
+pub(crate) fn alonzo_family_tx(with_update: bool) -> Vec<u8> {
     let mut tx = vec![
         0x84,
         if with_update { 0xa4 } else { 0xa3 },

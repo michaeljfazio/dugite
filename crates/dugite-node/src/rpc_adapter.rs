@@ -141,7 +141,60 @@ pub struct NodeRpcAdapter {
     pub(crate) era_history: Arc<RwLock<EraHistory>>,
 }
 
+/// `submit_tx_once`: the Phase-2 basis changed between validation and insert.
+struct StaleBasis;
+
 impl NodeRpcAdapter {
+    fn submit_tx_once(&self, era: u16, raw_cbor: &[u8]) -> Result<SubmitOutcome, StaleBasis> {
+        // 1. The mempool's capacity, then Phase-1 + Phase-2 validation (mirrors N2C
+        //    LocalTxSubmission). The mempool's Phase-2 generation is read first so an insert
+        //    after a basis change is refused.
+        let stamp = self.tx_validator.admission_stamp();
+        let charge = match self.tx_validator.validate_tx_for_mempool(era, raw_cbor) {
+            Ok(charge) => charge,
+            Err(e) => {
+                return Ok(SubmitOutcome::Rejected {
+                    reason: format!("{e:?}"),
+                });
+            }
+        };
+
+        // 2. Decode tx to extract hash + body for mempool admission.
+        let tx = match dugite_serialization::decode_transaction(era, raw_cbor) {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(SubmitOutcome::Rejected {
+                    reason: format!("decode failed: {e}"),
+                });
+            }
+        };
+
+        let size_bytes = raw_cbor.len();
+        let tx_hash = tx.hash;
+
+        // 3. Admit to mempool through the one insert every admission path shares: charged the
+        //    tx's full measure (its bytes, its redeemers' ExUnits and the reference-script bytes
+        //    its inputs carry, not the scripts in its witness set, which are not part of
+        //    Haskell's measure), stamped, under the local admission lock.
+        let admit_result = crate::node::serve::admit_validated(
+            &self.mempool,
+            tx_hash,
+            tx,
+            size_bytes,
+            charge,
+            dugite_mempool::TxOrigin::Local,
+            stamp,
+        );
+
+        match admit_result {
+            Ok(_) => Ok(SubmitOutcome::Accepted { hash: tx_hash }),
+            Err(dugite_mempool::MempoolError::StaleBasis { .. }) => Err(StaleBasis),
+            Err(e) => Ok(SubmitOutcome::Rejected {
+                reason: format!("mempool admission failed: {e}"),
+            }),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         chain_db: Arc<RwLock<ChainDB>>,
@@ -476,47 +529,17 @@ impl LedgerContext for NodeRpcAdapter {
     }
 
     async fn submit_tx(&self, era: u16, raw_cbor: &[u8]) -> SubmitOutcome {
-        // 1. The mempool's capacity, then Phase-1 + Phase-2 validation (mirrors N2C
-        //    LocalTxSubmission).
-        let charge = match self.tx_validator.validate_tx_for_mempool(era, raw_cbor) {
-            Ok(charge) => charge,
-            Err(e) => {
-                return SubmitOutcome::Rejected {
-                    reason: format!("{e:?}"),
-                };
-            }
-        };
-
-        // 2. Decode tx to extract hash + body for mempool admission.
-        let tx = match dugite_serialization::decode_transaction(era, raw_cbor) {
-            Ok(t) => t,
-            Err(e) => {
-                return SubmitOutcome::Rejected {
-                    reason: format!("decode failed: {e}"),
-                };
-            }
-        };
-
-        let size_bytes = raw_cbor.len();
-        let tx_hash = tx.hash;
-
-        // 3. Admit to mempool, charged the tx's full measure: its bytes, its redeemers'
-        //    ExUnits and the reference-script bytes its inputs carry (not the scripts in its
-        //    witness set, which are not part of Haskell's measure).
-        let admit_result = self.mempool.add_tx_measured(
-            tx_hash,
-            tx,
-            size_bytes,
-            charge.ref_scripts_bytes,
-            dugite_mempool::TxOrigin::Local,
-        );
-
-        match admit_result {
-            Ok(_) => SubmitOutcome::Accepted { hash: tx_hash },
-            Err(e) => SubmitOutcome::Rejected {
-                reason: format!("mempool admission failed: {e}"),
-            },
-        }
+        // Validate and admit; when the mempool's Phase-2 basis moved between the two, validate
+        // again (bounded) before telling the client anything.
+        dugite_network::retry_on_stale_basis("rpc", || self.submit_tx_once(era, raw_cbor))
+            .unwrap_or_else(|StaleBasis| {
+                tracing::warn!(
+                    "RPC submit NOT admitted: the Phase-2 basis kept changing under validation"
+                );
+                SubmitOutcome::Rejected {
+                    reason: "ledger changed during validation, resubmit".to_string(),
+                }
+            })
     }
 
     async fn eval_tx(&self, era: u16, raw_cbor: &[u8]) -> dugite_rpc::EvalOutcome {
@@ -948,5 +971,122 @@ mod tests {
         assert_eq!(view.time_ms, 1_666_656_000_000);
         assert_eq!(view.slot, 0);
         assert_eq!(view.epoch, 0);
+    }
+}
+
+#[cfg(test)]
+mod admission_stamp_tests {
+    use super::*;
+    use dugite_network::TxValidationError;
+    use dugite_rpc::LedgerContext;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// A validator that accepts every tx and advances the mempool's Phase-2 generation WHILE it
+    /// validates (the boundary block landing mid-validation) for its first `advance_first`
+    /// calls.
+    struct AdvancesWhileValidating {
+        mempool: Arc<Mempool>,
+        validations: AtomicUsize,
+        advance_first: usize,
+    }
+    impl TxValidator for AdvancesWhileValidating {
+        fn admission_stamp(&self) -> Option<u64> {
+            Some(self.mempool.phase2_generation())
+        }
+        fn validate_tx(&self, _era_id: u16, _tx_bytes: &[u8]) -> Result<(), TxValidationError> {
+            if self.validations.fetch_add(1, SeqCst) < self.advance_first {
+                self.mempool.advance_phase2_generation();
+            }
+            Ok(())
+        }
+    }
+
+    fn conway_fixture_tx() -> (Vec<u8>, Hash32) {
+        let path = format!(
+            "{}/../dugite-serialization/tests/test_vectors/conway.hex",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let block = dugite_serialization::decode_block(
+            &hex::decode(std::fs::read_to_string(path).expect("fixture").trim()).expect("hex"),
+        )
+        .expect("fixture block");
+        let tx = block.transactions.first().expect("a tx");
+        (tx.raw_cbor.clone().expect("tx bytes"), tx.hash)
+    }
+
+    /// The REAL `NodeRpc::submit_tx` of the adapter, on a real mempool, with a validator the
+    /// basis overtakes for its first `advance_first` validations. Returns the outcome, the
+    /// number of validations and whether the tx is in the pool.
+    async fn submit_overtaken(advance_first: usize) -> (SubmitOutcome, usize, bool) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
+        let validator = Arc::new(AdvancesWhileValidating {
+            mempool: mempool.clone(),
+            validations: AtomicUsize::new(0),
+            advance_first,
+        });
+        let era_history = EraHistory::from_genesis(
+            dugite_consensus::EraParams {
+                epoch_size: 21600,
+                slot_length_ms: 20000,
+                safe_zone: 4320,
+                genesis_window: 4320,
+            },
+            dugite_consensus::EraParams {
+                epoch_size: 432000,
+                slot_length_ms: 1000,
+                safe_zone: 129600,
+                genesis_window: 129600,
+            },
+            0,
+        );
+        let adapter = NodeRpcAdapter::new(
+            Arc::new(RwLock::new(ChainDB::open(tmp.path()).expect("ChainDB"))),
+            Arc::new(RwLock::new(LedgerState::new(
+                dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+            ))),
+            mempool.clone(),
+            validator.clone(),
+            dugite_ledger::plutus::SlotConfig::preview(),
+            None,
+            Arc::new(RwLock::new(era_history)),
+        );
+        let (bytes, hash) = conway_fixture_tx();
+        let outcome = adapter.submit_tx(6, &bytes).await;
+        (
+            outcome,
+            validator.validations.load(SeqCst),
+            mempool.contains(&hash),
+        )
+    }
+
+    /// `submit_tx` reads the stamp BEFORE it validates and validates again when the basis moved
+    /// in between: a basis change during the first validation costs one more validation, not a
+    /// rejection. Reading the stamp after the validation admits at once (one validation);
+    /// disabling the retry rejects the tx.
+    #[tokio::test]
+    async fn an_rpc_submit_overtaken_by_a_basis_change_is_validated_again() {
+        let (outcome, validations, pooled) = submit_overtaken(1).await;
+        assert!(
+            matches!(outcome, SubmitOutcome::Accepted { .. }),
+            "a valid tx is not refused for the race: {outcome:?}"
+        );
+        assert_eq!(validations, 2, "validated again after the stale insert");
+        assert!(pooled);
+    }
+
+    /// A basis that keeps moving is bounded: the original attempt plus the retries, then a
+    /// rejection that says what happened, and nothing in the pool.
+    #[tokio::test]
+    async fn an_rpc_submit_whose_basis_keeps_moving_is_bounded() {
+        let (outcome, validations, pooled) = submit_overtaken(usize::MAX).await;
+        match outcome {
+            SubmitOutcome::Rejected { reason } => {
+                assert_eq!(reason, "ledger changed during validation, resubmit")
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert_eq!(validations, 1 + dugite_network::MAX_STALE_BASIS_RETRIES);
+        assert!(!pooled);
     }
 }

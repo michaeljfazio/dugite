@@ -466,7 +466,55 @@ impl Node {
     }
 
     async fn handle_ledger_rollback_boxed(&self, rollback_point: &Point) -> bool {
+        let tip_before = self.ledger_state.read().await.tip.point.clone();
+        // The generation before the rollback. The inner rollback's slow path runs the atomic
+        // revalidation (`Mempool::revalidate_atomically`), which ADVANCES the generation under
+        // the admission locks it holds (a submitter parked on them must not insert a tx the
+        // pass never saw). Between this read and the inner rollback's return the generation is
+        // advanced by that pass and by nothing else that runs:
+        //  * block apply (`observe_phase2_basis`) cannot run concurrently: it is reached only
+        //    through `post_block_apply_updates` and `Node::run`, which take `&mut self`, so
+        //    the borrow checker excludes it while this `&self` rollback runs. (The ledger
+        //    lock does NOT give this: the rollback drops it several times.)
+        //  * a NESTED rollback through the gap-bridge (`reject_stored*` ->
+        //    `rollback_ledger_logged`) is the one other advancer; it advances at most once,
+        //    after its own ledger move.
+        //  * the submit paths only read the generation.
+        // A future `&self` apply path would break this invariant in release builds, where the
+        // `debug_assert!` below is compiled out.
+        let generation_before = self.mempool.phase2_generation();
         let rolled_back = self.handle_rollback_inner(rollback_point).await;
+        let generation_after = self.mempool.phase2_generation();
+        // At most the one pass advance (the fast path runs no pass: none).
+        debug_assert!(
+            generation_after.wrapping_sub(generation_before) <= 1,
+            "only the rollback's own revalidation pass advances the generation during a rollback"
+        );
+        // EVERY rollback path that MOVES the ledger (the LedgerSeq fast path included)
+        // forgets the Phase-2 basis: the next applied block re-runs Phase-2 once for what is
+        // pooled. A rollback to the tip the ledger already has (a future-block rejection
+        // rolls back to the current tip, with no penalty for the peer) changes nothing the
+        // Phase-2 verdicts stand on, and must not cost a whole-pool re-run or refuse the
+        // validations in flight.
+        let tip_after = self.ledger_state.read().await.tip.point.clone();
+        if tip_after != tip_before {
+            let mut recorded = self
+                .mempool_phase2_basis
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            // The pass above already advanced the generation for this switch. Advancing again
+            // would spend a second of a submitter's `MAX_STALE_BASIS_RETRIES` on one event: a
+            // slow-path switch would then cost three advances (pass, forget, the next block's
+            // re-run) against three attempts, and an honest tx would be refused. The fast path
+            // ran no pass, so it advances here.
+            super::forget_phase2_basis(
+                &mut recorded,
+                &self.mempool,
+                generation_after == generation_before,
+            );
+            self.phase2_basis_forgotten_by_rollback
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // The re-apply after a rollback can cross era transitions (#1238).
         self.reconcile_era_history_with_ledger().await;
         // A rollback across a protocol-parameter change changes the mempool's capacity.
@@ -1564,6 +1612,9 @@ impl Node {
                     ),
                 },
             }
+            // The basis stays RECORDED above (its return value is `rerun_phase2` of this pass):
+            // `handle_ledger_rollback_boxed` forgets it AFTER this returns, this slow path
+            // included, so the next applied block's sweep re-runs Phase-2 once.
         }
 
         // 4. Notify peers

@@ -15,6 +15,10 @@ tracing = { workspace = true }
 parking_lot = { workspace = true }
 dashmap = { workspace = true }
 
+[features]
+# Test-only helpers for dependants' tests. NEVER enabled by a normal dependency.
+test-support = []
+
 [dev-dependencies]
 dugite-ledger = { workspace = true, features = ["test-fixtures"] }
 dugite-serialization = { workspace = true }
