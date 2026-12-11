@@ -124,6 +124,21 @@ fn assert_in_slot(eh: &EraHistory, slot: u64, when: DateTime<Utc>) {
     );
 }
 
+/// Every wake after the first is AT its slot's start (paused time has no timer
+/// lateness): the clock sleeps the time left in the slot, not a fixed period.
+fn assert_at_start(eh: &EraHistory, checks: &[(u64, DateTime<Utc>)]) {
+    for (slot, when) in &checks[1..] {
+        let start = eh
+            .slot_to_wallclock(SlotNo(*slot), &system_start())
+            .unwrap();
+        assert!(
+            *when - start < chrono::Duration::milliseconds(5),
+            "slot {slot}: woke at {when}, {} after its start",
+            *when - start
+        );
+    }
+}
+
 /// The defect: a fixed-period ticker that starts just before a boundary and has a
 /// late tick reads slot 12 right after slot 10 and never checks slot 11.
 /// The slot clock checks 10, 11, 12, ... once each for the same phase and jitter.
@@ -151,6 +166,7 @@ async fn a_phase_offset_and_jitter_make_the_fixed_period_ticker_skip_a_slot() {
         (10..18).collect::<Vec<u64>>(),
         "every slot exactly once, none skipped, none doubled"
     );
+    assert_at_start(&eh, &new);
     for (slot, when) in new {
         assert_in_slot(&eh, slot, when);
     }
@@ -166,6 +182,7 @@ async fn no_check_runs_before_its_slot_starts() {
     let (sc, eh) = clock_for(eh, origin);
     let checks = new_clock_checks(sc, origin, &[0, 1, 37, 999], 40).await;
     assert_eq!(checks.len(), 40);
+    assert_at_start(&eh, &checks);
     for (slot, when) in &checks {
         assert_in_slot(&eh, *slot, *when);
     }
@@ -224,6 +241,7 @@ async fn one_check_per_slot_across_a_byron_to_shelley_slot_length_change() {
     let slots: Vec<u64> = checks.iter().map(|(s, _)| *s).collect();
     // 7, 8, 9 are Byron (150.2 s, 160 s, 180 s); 10.. are Shelley, a second apart.
     assert_eq!(slots, (7..21).collect::<Vec<u64>>());
+    assert_at_start(&eh, &checks);
     for (slot, when) in &checks {
         assert_in_slot(&eh, *slot, *when);
     }
