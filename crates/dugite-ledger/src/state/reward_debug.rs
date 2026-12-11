@@ -318,7 +318,7 @@ pub fn capture(
             tau_den: params_used.tau.denominator,
             d_num: params_used.d.numerator,
             d_den: params_used.d.denominator,
-            active_slots_coeff: params_used.active_slots_coeff,
+            active_slots_coeff: params_used.active_slot_coeff_display_f64(),
         },
         pools,
     }

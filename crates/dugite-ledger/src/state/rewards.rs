@@ -3962,7 +3962,10 @@ mod tests {
         params.tau = rat(1, 5);
         params.a0 = rat(3, 10);
         params.n_opt = 500;
-        params.active_slots_coeff = 0.05;
+        params.active_slots_coeff = dugite_primitives::transaction::Rational {
+            numerator: 1,
+            denominator: 20,
+        };
 
         let reserves = Lovelace(7_804_831_720_526_939);
         let ss_fee = Lovelace(1_277_034_331);
@@ -4115,7 +4118,10 @@ mod tests {
             params.tau = rat(1, 5);
             params.a0 = rat(3, 10);
             params.n_opt = 500;
-            params.active_slots_coeff = 0.05;
+            params.active_slots_coeff = dugite_primitives::transaction::Rational {
+                numerator: 1,
+                denominator: 20,
+            };
 
             super::compute_reward_update(
                 &params,
@@ -4210,7 +4216,10 @@ mod tests {
         params.tau = rat(1, 5);
         params.a0 = rat(3, 10);
         params.n_opt = 500;
-        params.active_slots_coeff = 0.05;
+        params.active_slots_coeff = dugite_primitives::transaction::Rational {
+            numerator: 1,
+            denominator: 20,
+        };
 
         let reserves = Lovelace(14_000_000_000_000_000);
         // Same monetary terms in both runs; ONLY total_stake differs, so any

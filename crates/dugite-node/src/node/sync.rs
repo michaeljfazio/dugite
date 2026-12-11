@@ -4810,7 +4810,7 @@ pub async fn chainsync_client_task(
     // Active slots coefficient from Shelley genesis (0.05 on mainnet/preview).
     // Used to scale the rollback depth threshold from blocks to slots:
     // with coeff=0.05, ~20 slots per block, so k blocks ≈ k*20 slots.
-    active_slots_coeff: f64,
+    active_slots_coeff: (u64, u64),
     metrics: Arc<crate::metrics::NodeMetrics>,
     cancel: CancellationToken,
     // GSM event sender — emits PeerRegistered, BlockReceived, PeerTipUpdated,
@@ -6391,7 +6391,7 @@ pub async fn chainsync_client_task(
                                     // Scale by active_slots_coeff: e.g. 0.05 → 20 slots/block.
                                     // Use 2x safety margin → k * (1/coeff) * 2.
                                     let slots_per_block =
-                                        (1.0 / active_slots_coeff).ceil() as u64;
+                                        active_slots_coeff.1.div_ceil(active_slots_coeff.0.max(1));
                                     let threshold_slots = security_param
                                         .saturating_mul(slots_per_block)
                                         .saturating_mul(2);

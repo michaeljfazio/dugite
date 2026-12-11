@@ -37,6 +37,6 @@ fuzz_target!(|data: &[u8]| {
     let _ = dugite_crypto::vrf::vrf_proof_to_hash(&proof);
 
     // And the leader-check arithmetic with the proof bytes as output.
-    let _ = dugite_crypto::vrf::check_leader_value(&proof, 0.001, 0.05);
-    let _ = dugite_crypto::vrf::check_leader_value_tpraos(&proof, 0.001, 0.05);
+    let _ = dugite_crypto::vrf::check_leader_value(&proof, 0.001, (1, 20));
+    let _ = dugite_crypto::vrf::check_leader_value_tpraos(&proof, 0.001, (1, 20));
 });

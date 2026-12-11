@@ -99,7 +99,7 @@ fn bench_vrf_leader_check(c: &mut Criterion) {
     let vrf = make_vrf_output(0xDEAD_BEEF);
     // Representative SPO σ values: tiny pool, median preview pool, large pool.
     let stakes = [0.0000247_f64, 0.001_f64, 0.01_f64];
-    let f = 0.05_f64;
+    let f = (1u64, 20u64);
 
     for sigma in stakes {
         group.bench_with_input(
@@ -140,7 +140,7 @@ fn bench_validate_header_light(c: &mut Criterion) {
     let mut group = c.benchmark_group("consensus/validate_header");
 
     let praos =
-        OuroborosPraos::with_genesis_params(0.05, 2160, EpochLength(86_400), 129_600, 62, 10);
+        OuroborosPraos::with_genesis_params((1, 20), 2160, EpochLength(86_400), 129_600, 62, 10);
     let header = make_header(4_265_661, 111_661_041, 0xC0FFEE);
     let current_slot = SlotNo(111_662_000);
 
