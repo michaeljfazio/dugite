@@ -1161,6 +1161,44 @@ async fn an_outbound_peer_socket_closed_while_its_tx_is_parked_frees_both_queues
     drop(peer.conn);
 }
 
+/// The submitter gauges count a parked tx, and both are documented where operators look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_submitter_gauges_count_a_parked_tx_and_are_documented() {
+    fn gauge(text: &str, name: &str) -> u64 {
+        assert!(
+            text.contains(&format!("# TYPE {name} gauge")),
+            "{name} is exposed as a gauge"
+        );
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{name} has a sample"))
+            .trim()
+            .parse()
+            .expect("the sample is an integer")
+    }
+    let p = params();
+    let f = full_pool();
+    let a = tx_bytes(4, dear(), &p);
+    let peer = peer_with_a_parked_tx(&f, &a).await;
+    // The statics are process-wide (other tests in this process may add to them): at least the
+    // one parked here.
+    let text = crate::metrics::NodeMetrics::new().to_prometheus();
+    assert!(gauge(&text, "dugite_mempool_submitters_parked") >= 1);
+    assert!(gauge(&text, "dugite_mempool_submitters_queued") >= 1);
+
+    let docs = include_str!("../../../../docs/src/running/monitoring.md");
+    for name in [
+        "dugite_mempool_submitters_queued",
+        "dugite_mempool_submitters_parked",
+    ] {
+        assert!(
+            docs.contains(&format!("| `{name}` |")),
+            "{name} is in docs/src/running/monitoring.md"
+        );
+    }
+    drop(peer.conn);
+}
+
 /// The connection is shut down (the dead-connection sweep's path) while its tx is parked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_peer_connection_shut_down_while_its_tx_is_parked_frees_both_queues() {

@@ -384,7 +384,7 @@ async fn forged_block_leaves_out_the_child_of_a_parent_whose_ttl_expired() {
 /// A signed Conway tx (real body hash) spending `fund` (10 ADA, fee 2 ADA) to `sk`, posting
 /// `collateral`, and minting one token under the PlutusV1 policy `\_ _ -> error`, whose
 /// evaluation always fails. Its script-integrity hash is over `cost_models`.
-fn signed_failing_mint(
+pub(super) fn signed_failing_mint(
     sk: &dugite_crypto::keys::PaymentSigningKey,
     fund: dugite_primitives::transaction::TransactionInput,
     collateral: dugite_primitives::transaction::TransactionInput,

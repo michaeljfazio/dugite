@@ -193,8 +193,8 @@ pub struct TipInfo {
 /// Why the mempool refused a transaction the validator accepted.
 #[derive(Debug, Clone)]
 pub enum AdmitError {
-    /// The mempool's Phase-2 basis changed between the validation and the insert, so the
-    /// verdict may not hold. Not a verdict on the transaction: the caller validates it again.
+    /// The mempool's Phase-2 basis changed between the validation and the insert (a rollback
+    /// the fast path handled moved the ledger back under it), so the verdict may not hold. Not a verdict on the transaction: the caller validates it again.
     StaleBasis,
     /// The pool has no room for the tx now. Not a verdict on the transaction: the submitter
     /// waits until the pool's room changes and then validates it again against the ledger as
@@ -412,11 +412,14 @@ where
             }
             Err(AdmitError::StaleBasis) if stale < MAX_STALE_BASIS_RETRIES => {
                 stale += 1;
+                // A ledger sync (a block's, a slow-path rollback's) runs inside a window the
+                // submitter's state excludes, so the basis can only move under a validation
+                // for a rollback the fast path handled without one: the ledger moved back
+                // while the tx was being judged.
                 tracing::info!(
                     path,
                     retries = stale,
-                    "tx validated before a change of the admission basis (a protocol-version \
-                     or cost-model change) — validating it again"
+                    "the ledger was rolled back while the tx was validated — validating it again"
                 );
             }
             done => return Ok(done),

@@ -271,18 +271,26 @@ impl Drop for SyncWindow {
         // changed the pair before this read; one that saw it clear signals for itself.
         self.mempool.sync_open.store(false, Ordering::SeqCst);
         let held = self.began_at.elapsed();
+        let changed = self.mempool.room_size() != self.began_with;
         if held > std::time::Duration::from_secs(1) {
             info!(
                 held_ms = held.as_millis() as u64,
-                "Mempool: a ledger sync held the pool; submissions waited for it"
+                "Mempool: a ledger sync held the pool for over a second; a submission that \
+                 arrived meanwhile waited for it"
             );
-        } else {
+        } else if changed {
             debug!(
                 held_ms = held.as_millis() as u64,
                 "Mempool: ledger sync finished"
             );
+        } else {
+            // One per applied block, empty pool or not: not worth a line at debug.
+            trace!(
+                held_ms = held.as_millis() as u64,
+                "Mempool: ledger sync finished, pool unchanged"
+            );
         }
-        if self.mempool.room_size() != self.began_with {
+        if changed {
             self.mempool.signal_room();
         }
         // `_state` drops after this body: the woken submitters find the exclusion free.
@@ -1171,10 +1179,11 @@ impl Mempool {
         // The order every remote admission takes them in (`add_tx_admit`), so no deadlock.
         let _remote_guard = lock_admission(&self.remote_fifo);
         let _all_guard = lock_admission(&self.all_fifo);
-        // A revalidation is a basis event (it runs after a rollback): a submitter that
-        // validated before it and is parked on the locks we hold must not insert once they
-        // are released, because this pass never saw its tx. Advancing under the locks makes
-        // its stamp stale (`StaleBasis`), so it validates again against the new ledger.
+        // A revalidation is a basis event (it runs after a rollback). The caller holds the
+        // sync window, which keeps every submitter out of its judgement-and-insert, so none
+        // can hold a stamp from before this pass; the advance stays as defence in depth (a
+        // path that revalidates without a window would otherwise let a tx this pass never saw
+        // be inserted on the old stamp).
         self.phase2_generation.fetch_add(1, Ordering::SeqCst);
         if let Some((pp, era)) = capacity_from {
             self.update_capacity_from_params(pp, era);

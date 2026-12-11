@@ -526,8 +526,12 @@ mod tests {
 
     /// How long the rollback's revalidation pass holds the sync window (which admission waits
     /// for) over a pool filled to its byte capacity with valid txs on a real ledger, through the
-    /// real pass. Haskell's `implSyncWithLedger` has the same property: it revalidates every
-    /// pooled tx under the state lock (`Update.hs` L651-683), and submitters wait for it.
+    /// real pass. This is longer than Haskell's hold: in ouroboros-consensus 5.4.0.1
+    /// `implSyncWithLedger` revalidates the pool OFF the state lock (`revalidateTxsFor` on a
+    /// `readTMVar` snapshot, `Update.hs` L549-590) and under it reapplies only the residual
+    /// (at most `syncDeltaCap` = 256 txs, L519-520, L651-683), so a submitter waits O(256)
+    /// reapplies there. dugite holds the state for the whole pass, O(pool): the interleavings a
+    /// submitter can see are the same (none inside the commit), the hold time is not.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_rollback_pass_over_a_full_pool_is_timed() {
         let mut ls = ledger();

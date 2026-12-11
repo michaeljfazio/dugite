@@ -8978,6 +8978,8 @@ impl Node {
         if let Some((last_block, last_slot, last_bn)) = last_applied.take() {
             self.post_block_apply_updates(&last_block, last_slot, last_bn)
                 .await;
+            // Every block of the replay was announced as it applied; the mempool follows.
+            self.sync_mempool_with_ledger(&last_block, last_slot).await;
         }
         (ForkSwitchOutcome::Replayed, abandoned)
     }
@@ -9922,7 +9924,9 @@ impl Node {
         self.post_block_apply_updates(&block, block_slot, block_number)
             .await;
 
-        // Announce to downstream peers.
+        // Announce to downstream peers. The block is in the ChainDB (stored above) and the
+        // ledger has applied it: it is adopted. The announcement does not wait for the mempool,
+        // which syncs afterwards in its own step (`sync_mempool_with_ledger`).
         if let Some(ref tx) = self.block_announcement_tx {
             let mut hash_bytes = [0u8; 32];
             hash_bytes.copy_from_slice(block.header.header_hash.as_ref());
@@ -9950,6 +9954,10 @@ impl Node {
                 .blocks_announced
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+
+        // The mempool's sync with the new ledger: after the block is announced, as Haskell's
+        // mempool sync runs in its own thread off the chain's tip point.
+        self.sync_mempool_with_ledger(&block, block_slot).await;
 
         // ChainDB maintenance (copy-to-immutable, GC, fragment-anchor advance)
         // is driven by the main loop's `maintenance_ticker`, NOT inline here:
@@ -10326,10 +10334,10 @@ impl Node {
     /// at live tip.
     ///
     /// Updates the Prometheus block_number/slot/tip_slot_time_ms/epoch gauges,
-    /// refreshes `compute_sync_progress`, sweeps the mempool for confirmed +
-    /// invalid transactions, and refreshes the N2C `NodeStateSnapshot`
+    /// refreshes `compute_sync_progress`, and refreshes the N2C `NodeStateSnapshot`
     /// (rate-limited to once per second to avoid the O(n²) DRep scan stalling
-    /// the apply loop).
+    /// the apply loop). It does NOT touch the mempool's pool: that is
+    /// [`Node::sync_mempool_with_ledger`], which the caller runs AFTER announcing the block.
     ///
     /// Both `apply_fetched_block` and `try_forge_block_at` MUST call this
     /// after a successful block adopt.  Before this helper existed the forge
@@ -10417,7 +10425,121 @@ impl Node {
 
         let t_after_metrics = if timing { Some(Instant::now()) } else { None };
 
-        // 2. Mempool sweep.  Remove confirmed txs first, then run the
+        // 2. N2C snapshot refresh, rate-limited by `query_state_refresh_interval`:
+        //    1 Hz at tip, 30 s during catch-up.  The rebuild is ~1.4 s at
+        //    mainnet scale and runs synchronously on the apply task, so the
+        //    catch-up cadence directly bounds bulk-sync throughput.  Same
+        //    at-tip signal as the WAL/snapshot/LedgerSeq catch-up modes
+        //    (updated per applied block in `apply_fetched_block`).
+        let at_tip = self
+            .volatile_wal_sync_at_tip
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let query_state_ran =
+            if self.last_query_state_update.elapsed() >= query_state_refresh_interval(at_tip) {
+                self.update_query_state().await;
+                self.last_query_state_update = std::time::Instant::now();
+                true
+            } else {
+                false
+            };
+
+        let t_after_query_state = if timing { Some(Instant::now()) } else { None };
+
+        // 3. Ledger snapshot scheduler (Bug F fix, 2026-05-16).
+        //
+        // Previously snapshots were only written by `process_forward_blocks`
+        // (the bulk-sync code path) and by graceful shutdown.  The live-tip
+        // path NEVER drove the scheduler, so on a node that came up clean
+        // (no bulk sync) and then ran at-tip indefinitely, no snapshot was
+        // ever written until shutdown.  When a deep fork-switch then needed
+        // to roll back beyond the k-block LedgerSeq window, the rollback
+        // aborted with "Rollback target outside LedgerSeq volatile window
+        // AND no canonical snapshot available" and the chain stayed stuck
+        // on its current selection until restart.
+        //
+        // The local-devnet 30-min soak hit this within ~5 minutes once the
+        // first fork that diverged > k blocks tried to switch in.
+        //
+        // The fix: drive the scheduler from this shared post-apply helper
+        // so every code path that adopts a block (live-tip apply, forge
+        // adopt, TriggeredFork replay) also gets a chance to snapshot.
+        // The scheduler's own `maybe_snapshot_check` rate-limits — most
+        // calls just bump the counter and return false.  The first call
+        // after boot (last_snapshot_epoch == None) returns true, so we
+        // always have at least an epoch-0 snapshot covering subsequent
+        // rollbacks back to that point.
+        //
+        // Lock order: this runs after the ledger_state write lock for the
+        // apply has already been released by the caller, and the save
+        // re-acquires it via `save_ledger_snapshot`.  No new contention.
+        let current_epoch = self.ledger_state.read().await.epoch;
+        let should_snapshot = self
+            .bg_snapshot_scheduler
+            .maybe_snapshot_check(current_epoch, block_slot);
+        if should_snapshot {
+            // Issue #695: fire via the non-blocking worker so the
+            // apply path doesn't pause for the bincode walk. Only
+            // record on `Enqueued`; skipping leaves the scheduler in
+            // its "pending deadline expired" state so the next block
+            // retries.
+            if matches!(
+                self.try_snapshot_async().await,
+                snapshot_worker::SnapshotEnqueue::Enqueued
+            ) {
+                self.bg_snapshot_scheduler
+                    .record_snapshot_taken(current_epoch, block_slot);
+            }
+        }
+
+        // Emit per-block timing breakdown when DUGITE_POST_APPLY_TIMING=1.
+        //
+        // Each section is timed independently so operators can pinpoint which
+        // step is dominating the apply loop at epoch 28-29 (issue #702).
+        // Log lines use structured fields so they can be extracted with
+        //   grep '"post_apply_timing"' node.log | jq ...
+        if let (Some(t0), Some(t1), Some(t3)) = (t_start, t_after_metrics, t_after_query_state) {
+            let metrics_us = t1.duration_since(t0).as_micros();
+            let query_state_us = t3.duration_since(t1).as_micros();
+            let snapshot_us = t3.elapsed().as_micros();
+            let total_us = t0.elapsed().as_micros();
+            info!(
+                slot = block_slot.0,
+                block = block_number.0,
+                metrics_us,
+                query_state_ran,
+                query_state_us,
+                snapshot_us,
+                total_us,
+                "post_apply_timing"
+            );
+        }
+    }
+
+    /// The mempool's sync with the ledger after a block was adopted: Haskell's
+    /// `implSyncWithLedger`.
+    ///
+    /// Runs AFTER the block's announcement, never before it. In
+    /// ouroboros-consensus 5.4.0.1 the sync is its own thread
+    /// (`Mempool/Init.hs`, `forkSyncStateOnTipPointChange`: a `Watcher` on the ledger's tip
+    /// point whose action is `implSyncWithLedger`), and the chain-selection step that adopts a
+    /// block (`ChainSel.hs`, `writeTVar cdbChain`, then the followers' `followerInstruction`)
+    /// does not wait on it, so ChainSync and BlockFetch see the new tip whether or not the
+    /// mempool has caught up. Here `begin_sync` can wait for a submitter that is mid-judgement,
+    /// so it must not stand in front of the announcement.
+    ///
+    /// The announcement carries only the block's point and era; nothing it announces depends on
+    /// the sweep. The one reader that could is the N2C state snapshot, which
+    /// `post_block_apply_updates` refreshes BEFORE the announcement, so a client that learns the
+    /// tip from ChainSync finds it in the snapshot.
+    async fn sync_mempool_with_ledger(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+        block_slot: dugite_primitives::time::SlotNo,
+    ) {
+        let timing = post_apply_timing_enabled();
+        let t_start = if timing { Some(Instant::now()) } else { None };
+
+        // Mempool sweep.  Remove confirmed txs first, then run the
         //    input-conflict / TTL revalidation just like apply_fetched_block
         //    used to do inline.
         //
@@ -10575,101 +10697,11 @@ impl Node {
             std::sync::atomic::Ordering::Relaxed,
         );
 
-        let t_after_mempool = if timing { Some(Instant::now()) } else { None };
-
-        // 3. N2C snapshot refresh, rate-limited by `query_state_refresh_interval`:
-        //    1 Hz at tip, 30 s during catch-up.  The rebuild is ~1.4 s at
-        //    mainnet scale and runs synchronously on the apply task, so the
-        //    catch-up cadence directly bounds bulk-sync throughput.  Same
-        //    at-tip signal as the WAL/snapshot/LedgerSeq catch-up modes
-        //    (updated per applied block in `apply_fetched_block`).
-        let at_tip = self
-            .volatile_wal_sync_at_tip
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let query_state_ran =
-            if self.last_query_state_update.elapsed() >= query_state_refresh_interval(at_tip) {
-                self.update_query_state().await;
-                self.last_query_state_update = std::time::Instant::now();
-                true
-            } else {
-                false
-            };
-
-        let t_after_query_state = if timing { Some(Instant::now()) } else { None };
-
-        // 4. Ledger snapshot scheduler (Bug F fix, 2026-05-16).
-        //
-        // Previously snapshots were only written by `process_forward_blocks`
-        // (the bulk-sync code path) and by graceful shutdown.  The live-tip
-        // path NEVER drove the scheduler, so on a node that came up clean
-        // (no bulk sync) and then ran at-tip indefinitely, no snapshot was
-        // ever written until shutdown.  When a deep fork-switch then needed
-        // to roll back beyond the k-block LedgerSeq window, the rollback
-        // aborted with "Rollback target outside LedgerSeq volatile window
-        // AND no canonical snapshot available" and the chain stayed stuck
-        // on its current selection until restart.
-        //
-        // The local-devnet 30-min soak hit this within ~5 minutes once the
-        // first fork that diverged > k blocks tried to switch in.
-        //
-        // The fix: drive the scheduler from this shared post-apply helper
-        // so every code path that adopts a block (live-tip apply, forge
-        // adopt, TriggeredFork replay) also gets a chance to snapshot.
-        // The scheduler's own `maybe_snapshot_check` rate-limits — most
-        // calls just bump the counter and return false.  The first call
-        // after boot (last_snapshot_epoch == None) returns true, so we
-        // always have at least an epoch-0 snapshot covering subsequent
-        // rollbacks back to that point.
-        //
-        // Lock order: this runs after the ledger_state write lock for the
-        // apply has already been released by the caller, and the save
-        // re-acquires it via `save_ledger_snapshot`.  No new contention.
-        let current_epoch = self.ledger_state.read().await.epoch;
-        let should_snapshot = self
-            .bg_snapshot_scheduler
-            .maybe_snapshot_check(current_epoch, block_slot);
-        if should_snapshot {
-            // Issue #695: fire via the non-blocking worker so the
-            // apply path doesn't pause for the bincode walk. Only
-            // record on `Enqueued`; skipping leaves the scheduler in
-            // its "pending deadline expired" state so the next block
-            // retries.
-            if matches!(
-                self.try_snapshot_async().await,
-                snapshot_worker::SnapshotEnqueue::Enqueued
-            ) {
-                self.bg_snapshot_scheduler
-                    .record_snapshot_taken(current_epoch, block_slot);
-            }
-        }
-
-        // Emit per-block timing breakdown when DUGITE_POST_APPLY_TIMING=1.
-        //
-        // Each section is timed independently so operators can pinpoint which
-        // step is dominating the apply loop at epoch 28-29 (issue #702).
-        // Log lines use structured fields so they can be extracted with
-        //   grep '"post_apply_timing"' node.log | jq ...
-        if let (Some(t0), Some(t1), Some(t2), Some(t3)) = (
-            t_start,
-            t_after_metrics,
-            t_after_mempool,
-            t_after_query_state,
-        ) {
-            let metrics_us = t1.duration_since(t0).as_micros();
-            let mempool_us = t2.duration_since(t1).as_micros();
-            let query_state_us = t3.duration_since(t2).as_micros();
-            let snapshot_us = t3.elapsed().as_micros();
-            let total_us = t0.elapsed().as_micros();
+        if let Some(t0) = t_start {
             info!(
                 slot = block_slot.0,
-                block = block_number.0,
-                metrics_us,
-                mempool_us,
-                query_state_ran,
-                query_state_us,
-                snapshot_us,
-                total_us,
-                "post_apply_timing"
+                mempool_us = t0.elapsed().as_micros(),
+                "post_apply_timing: mempool sync"
             );
         }
     }
@@ -13456,11 +13488,22 @@ impl Node {
                             } else {
                                 Vec::new()
                             };
+                            // The ledger is restored (above): release the write guard BEFORE the
+                            // eviction, which is a change to the pool and so a sync step that
+                            // runs inside a window, like every other. Lock order: the mempool's
+                            // state, then the ledger (a submitter holds the state while it
+                            // waits for the ledger read of its judgement). Awaiting the state
+                            // while holding the ledger WRITE guard would invert that order and
+                            // deadlock against the submitter that holds the state and waits for
+                            // the ledger.
+                            drop(ls);
                             if !bad_tx_hashes.is_empty() {
+                                let window = self.mempool.begin_sync().await;
                                 self.mempool.remove_txs_with_reason(
                                     &bad_tx_hashes,
                                     dugite_mempool::MempoolRemoveReason::Evicted,
                                 );
+                                drop(window);
                                 error!(
                                     target: "forge",
                                     count = bad_tx_hashes.len(),
@@ -13584,6 +13627,12 @@ impl Node {
                         "Forged block has no announcement channel — block will NOT propagate"
                     );
                 }
+
+                // The mempool's sync with the new ledger runs after the announcement (and only
+                // for a block that was adopted: a forged block the ledger refused returned
+                // above), as Haskell's mempool sync is its own thread (see
+                // `sync_mempool_with_ledger`).
+                self.sync_mempool_with_ledger(&block, next_slot).await;
             }
             Err(e) => {
                 self.metrics
@@ -13625,6 +13674,8 @@ impl Node {
     }
 }
 
+#[cfg(test)]
+mod announce_order_tests;
 #[cfg(test)]
 mod block_no_tests;
 #[cfg(test)]
