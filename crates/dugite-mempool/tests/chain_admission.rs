@@ -22,6 +22,21 @@ use dugite_primitives::transaction::{
 };
 use dugite_primitives::value::{Lovelace, Value};
 use std::collections::HashSet;
+
+/// The default config with the byte, ExUnits and reference-script capacity raised far past what
+/// `max_transactions` (16 384) txs charge. The default capacity is Haskell's (2 x a block, about
+/// 176 KiB), which holds only a few hundred of these txs; the scale tests below are about
+/// `max_transactions` txs, so they lift the capacity and leave the tx count and every assertion
+/// as they were.
+fn full_scale_config() -> MempoolConfig {
+    MempoolConfig {
+        max_bytes: 1 << 30,
+        max_ex_mem: u64::MAX / 2,
+        max_ex_steps: u64::MAX / 2,
+        max_ref_scripts_bytes: 1 << 30,
+        ..MempoolConfig::default()
+    }
+}
 use std::time::{Duration, Instant};
 
 fn hash(tag: u8, n: u32) -> Hash32 {
@@ -295,7 +310,7 @@ fn admit_dag(mempool: &Mempool, tag: u8, layers: u32, width: u32) -> Vec<Hash32>
 /// Remove root 0 of a freshly admitted DAG and time the cascade. Every tx
 /// past layer 0 descends from root 0, so only the other roots stay.
 fn time_dag_cascade(tag: u8, layers: u32, width: u32) -> Duration {
-    let mempool = Mempool::new(MempoolConfig::default());
+    let mempool = Mempool::new(full_scale_config());
     let roots = admit_dag(&mempool, tag, layers, width);
     assert_eq!(mempool.len(), (layers * width) as usize);
     let start = Instant::now();
@@ -349,7 +364,7 @@ fn a_dag_filling_the_pool_cascades_in_linear_time() {
 /// variant of any path costs ~16 384x a linear one and blows through them.
 #[test]
 fn a_chain_filling_the_pool_stays_linear_on_every_path() {
-    let config = MempoolConfig::default();
+    let config = full_scale_config();
     let cap = config.max_transactions;
     let n = cap as u32;
 
