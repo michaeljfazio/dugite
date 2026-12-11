@@ -10761,7 +10761,7 @@ impl Node {
             let on_accepted = |era_id: u16,
                                tx_bytes: Vec<u8>,
                                charge: dugite_network::MempoolCharge|
-             -> Result<(), dugite_network::TxValidationError> {
+             -> Result<(), Box<dugite_network::TxValidationError>> {
                 // Admit EXACTLY the object the validator judged: the tx decoded in the era
                 // `matchTx` applies it in (see `serve::admit_n2c_tx`).
                 let admitted = serve::admit_n2c_tx(

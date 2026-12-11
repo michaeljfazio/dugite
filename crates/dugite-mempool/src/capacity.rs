@@ -125,7 +125,7 @@ pub fn compute_mempool_capacity(block: TxMeasure, override_bytes: Option<u32>) -
             let one = u32::try_from(block.bytes).unwrap_or(u32::MAX).max(1);
             let units = match x.checked_add(one) {
                 None => x / one,
-                Some(_) => (x + one - 1) / one,
+                Some(_) => x.div_ceil(one),
             };
             u64::from(units.max(1))
         }
@@ -182,22 +182,22 @@ pub fn measure_phase1(
     tx_size: u64,
     pp: &ProtocolParameters,
     era: Era,
-) -> Result<TxMeasure, ValidationError> {
+) -> Result<TxMeasure, Box<ValidationError>> {
     if tx_size > pp.max_tx_size {
-        return Err(ValidationError::TxTooLarge {
+        return Err(Box::new(ValidationError::TxTooLarge {
             maximum: pp.max_tx_size,
             actual: tx_size,
-        });
+        }));
     }
     let (ex_mem, ex_steps) = if era >= Era::Alonzo {
         let (mem, steps) = tx_total_ex_units(tx);
         if mem > pp.max_tx_ex_units.mem || steps > pp.max_tx_ex_units.steps {
-            return Err(ValidationError::ExUnitsExceeded {
+            return Err(Box::new(ValidationError::ExUnitsExceeded {
                 total_mem: mem,
                 total_steps: steps,
                 max_mem: pp.max_tx_ex_units.mem,
                 max_steps: pp.max_tx_ex_units.steps,
-            });
+            }));
         }
         (mem, steps)
     } else {
@@ -222,16 +222,16 @@ pub fn measure_ref_scripts(
     utxo: &dyn UtxoLookup,
     pp: &ProtocolParameters,
     era: Era,
-) -> Result<u64, ValidationError> {
+) -> Result<u64, Box<ValidationError>> {
     let Some(limit) = max_ref_scripts_per_tx(pp, era) else {
         return Ok(0);
     };
     let size = ref_scripts_bytes(tx, utxo, era);
     if size > limit {
-        return Err(ValidationError::RefScriptsSizeTooBig {
+        return Err(Box::new(ValidationError::RefScriptsSizeTooBig {
             maximum: limit,
             actual: size,
-        });
+        }));
     }
     Ok(size)
 }
@@ -247,23 +247,6 @@ pub fn ref_scripts_bytes(tx: &Transaction, utxo: &dyn UtxoLookup, era: Era) -> u
         &tx.body.reference_inputs,
         utxo,
     )
-}
-
-/// The full measure ([`measure_phase1`] then [`measure_ref_scripts`]), for paths that do not
-/// interleave a capacity check between the two.
-pub fn measure_tx(
-    tx: &Transaction,
-    tx_size: u64,
-    utxo: &dyn UtxoLookup,
-    pp: &ProtocolParameters,
-    era: Era,
-) -> Result<TxMeasure, ValidationError> {
-    let phase1 = measure_phase1(tx, tx_size, pp, era)?;
-    let ref_scripts_bytes = measure_ref_scripts(tx, utxo, pp, era)?;
-    Ok(TxMeasure {
-        ref_scripts_bytes,
-        ..phase1
-    })
 }
 
 #[cfg(test)]
