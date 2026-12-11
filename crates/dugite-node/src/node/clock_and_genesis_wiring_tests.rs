@@ -1,0 +1,68 @@
+//! Two pieces of wiring whose absence the unit tests of the parts cannot see.
+//!
+//! * The node opens its ChainDB with its configured Byron genesis hash as a
+//!   genesis parent. Without it a Byron chain's epoch-0 EBB (whose parent is
+//!   that hash) has no root under an empty ImmutableDB, and nothing is selected.
+//! * The slot clock arm of the run loop is not gated on being a block
+//!   producer: Haskell starts `hardForkBlockchainTime` for every node
+//!   (`Node.hs` L549-564), so a relay sees a clock rewound beyond the tolerance
+//!   as fatal too.
+
+use dugite_primitives::hash::Hash32;
+
+use super::era_tag_tests::Harness;
+use crate::config::NodeConfig;
+
+/// Preprod's Byron genesis hash (the parent of its epoch-0 EBB).
+const PREPROD_BYRON_GENESIS_HASH: &str =
+    "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937";
+
+/// A real `Node::new` with `ByronGenesisHash` in its configuration opens the
+/// ChainDB with that hash as a genesis parent. Passing an empty list instead
+/// (what the node did before) is what this fails on.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_node_opens_its_chain_db_with_the_configured_byron_genesis_hash() {
+    let h = Harness::new_with_config(
+        10,
+        40,
+        dugite_storage::StorageConfig::default(),
+        |g| g,
+        |_| NodeConfig {
+            shelley_genesis_file: Some("shelley-genesis.json".into()),
+            network_magic: Some(42),
+            byron_genesis_hash: Some(PREPROD_BYRON_GENESIS_HASH.into()),
+            ..NodeConfig::default()
+        },
+    )
+    .await;
+    let parents = h.node.chain_db.read().await.genesis_parents().to_vec();
+    assert_eq!(
+        parents,
+        vec![Hash32::from_hex(PREPROD_BYRON_GENESIS_HASH).unwrap()],
+        "the configured Byron genesis hash is the ChainDB's genesis parent"
+    );
+}
+
+/// The slot clock's select arm has no guard. A source scan, because the arm
+/// lives inside the run loop: the text between the clock's `next_wake()` call
+/// and the arm's `=>` must be empty. A `, if ...` there (for example on
+/// `block_producer`) would stop a relay's clock, and its fatal rewind.
+#[test]
+fn the_slot_clock_arm_of_the_run_loop_is_not_gated() {
+    let src = include_str!("mod.rs");
+    let marker = "wake = forge_clock.next_wake()";
+    let at = src.find(marker).expect("the slot clock arm");
+    assert_eq!(
+        src.matches(marker).count(),
+        1,
+        "exactly one slot clock arm in the run loop"
+    );
+    let rest = &src[at + marker.len()..];
+    let arrow = rest.find("=>").expect("the arm's =>");
+    assert_eq!(
+        rest[..arrow].trim(),
+        "",
+        "the slot clock arm has a guard: {:?}",
+        rest[..arrow].trim()
+    );
+}

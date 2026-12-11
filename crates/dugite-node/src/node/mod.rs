@@ -13739,6 +13739,8 @@ mod byron_pbft_tests;
 #[cfg(test)]
 mod chunk_replay_start_tests;
 #[cfg(test)]
+mod clock_and_genesis_wiring_tests;
+#[cfg(test)]
 mod config_envelope_startup_tests;
 #[cfg(test)]
 mod deferred_phase2_tests;

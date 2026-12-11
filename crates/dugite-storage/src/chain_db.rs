@@ -796,6 +796,11 @@ impl ChainDB {
         }
     }
 
+    /// The genesis parents this ChainDB was opened with (besides `ZERO`).
+    pub fn genesis_parents(&self) -> &[Hash32] {
+        self.volatile.genesis_parents()
+    }
+
     /// Get the tip info (slot, hash, block_no) if available.
     pub fn get_tip_info(&self) -> Option<(SlotNo, BlockHeaderHash, BlockNo)> {
         let vol = self

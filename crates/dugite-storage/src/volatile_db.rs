@@ -2382,6 +2382,12 @@ impl VolatileDB {
         }
     }
 
+    /// The configured genesis parents (see [`Self::is_genesis_parent`]), besides
+    /// the Shelley null prev hash.
+    pub fn genesis_parents(&self) -> &[Hash32] {
+        &self.genesis_parents
+    }
+
     /// The ImmutableDB now holds blocks: the anchor is no longer genesis.
     pub fn clear_genesis_anchor(&mut self) {
         self.genesis_anchored = false;
