@@ -522,7 +522,12 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
              most {first_work} within them: an add costs more on a deeper chain"
         ));
     }
-    if last_min > first_min * 8 + Duration::from_millis(50) {
+    // The margin was measured: over 20 runs at a host load average of 8 to 11 the
+    // min-of-7 last/first ratio was 0.9 to 1.15, so 4x + 20 ms leaves wide room for
+    // noise. It is tight enough to catch an O(depth) scan of a structure the counter
+    // does not wrap, which a loose bound let through: a `Vec<Hash>` of every admitted
+    // hash scanned with `contains` on each add came to 8.7x.
+    if last_min > first_min * 4 + Duration::from_millis(20) {
         failures.push(format!(
             "(b) the last {WINDOW} adds took {last_min:?} at best over {FILLS} fills, the first \
              {WINDOW} {first_min:?}: an add costs more on a deeper chain"
