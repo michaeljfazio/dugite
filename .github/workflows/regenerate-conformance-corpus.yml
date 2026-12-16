@@ -102,6 +102,9 @@ jobs:
       # The header + static lib are installed to /usr/local which pkg-config finds.
       - name: Install system libraries for Haskell build
         run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends \
             pkg-config \

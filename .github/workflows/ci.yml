@@ -39,7 +39,11 @@ jobs:
       - name: Install protoc
         # dugite-rpc's build.rs invokes tonic-build → prost-build → protoc to
         # codegen the vendored utxorpc/spec proto files. See issue #672.
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
@@ -134,7 +138,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
@@ -202,7 +210,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
@@ -256,7 +268,11 @@ jobs:
           fetch-depth: 0
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
@@ -325,7 +341,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
@@ -386,7 +406,11 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@1.97.0
@@ -440,7 +464,11 @@ jobs:
 
       - name: Install protoc (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Install protoc (macOS)
         if: runner.os == 'macOS'
