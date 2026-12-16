@@ -89,6 +89,7 @@ impl TxSubmissionClient {
                 }
                 result = channel.recv() => result.map_err(ProtocolError::from)?
             };
+            super::check_message_size(super::TxSubmissionState::StIdle, msg_bytes.len())?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "TxSubmission2",
                 reason: e,
@@ -663,5 +664,36 @@ mod tests {
 
         handle.abort();
         let _ = handle.await;
+    }
+
+    /// In `StIdle` the client accepts at most `smallByteLimit` (65 535) bytes per message: a
+    /// `MsgRequestTxs` past it ends the session with a protocol error (`ExceededSizeLimit`).
+    #[tokio::test]
+    async fn client_refuses_a_request_over_the_small_byte_limit() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let source = MockTxSource {
+            tx_ids: vec![],
+            txs: vec![],
+        };
+        let handle = tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+        });
+        let _ = egress_rx.recv().await.unwrap();
+        let ids: Vec<(u8, [u8; 32])> = (0..2_000u32)
+            .map(|i| {
+                let mut h = [0u8; 32];
+                h[..4].copy_from_slice(&i.to_be_bytes());
+                (6u8, h)
+            })
+            .collect();
+        let req = encode_message(&TxSubmissionMessage::MsgRequestTxs(ids));
+        assert!(req.len() > 65_535);
+        ingress_tx.send(Bytes::from(req)).await.unwrap();
+        let result = handle.await.unwrap();
+        assert!(
+            matches!(result, Err(ProtocolError::BoundsExceeded { .. })),
+            "{result:?}"
+        );
     }
 }

@@ -1,0 +1,328 @@
+//! The mempool's capacity and each transaction's charge against it, in Haskell's units.
+//!
+//! cardano-node (ouroboros-consensus release-5.4.0.1) bounds its mempool by a multi-dimensional
+//! `TxMeasure`, not by a transaction count:
+//!
+//! - `Mempool/Capacity.hs` L64-90 `computeMempoolCapacity`: with no override the capacity is
+//!   `stimes 2` of one unit, the ledger's `blockCapacityTxMeasure` (plus a Leios endorser-block
+//!   reservation that is `zero` in every era up to Conway). An override of `x` bytes is
+//!   reinterpreted as the least number of units, at least 1, whose byte size is no less than
+//!   `x` (`(x + oneUnitBytes - 1) div oneUnitBytes`, at `Word32`; `x div oneUnitBytes` when the
+//!   addition overflows), and EVERY dimension is that many units.
+//! - `Shelley/Ledger/Mempool.hs` L200-205: `fixedBlockBodyOverhead = 1024`,
+//!   `perTxOverhead = 4`; L414-424 `txsMaxBytes = maxBlockBodySize - fixedBlockBodyOverhead`;
+//!   L426-436 `txInBlockSize`: a tx of `sizeTxF` bytes over `ppMaxTxSizeL` is refused with
+//!   `MaxTxSizeUTxO`, otherwise it measures `txsz + perTxOverhead` bytes.
+//! - L622-633 `blockCapacityAlonzoMeasure` adds `ppMaxBlockExUnitsL`; L635-656
+//!   `txMeasureAlonzo`: a tx whose summed redeemer `ExUnits` exceed `ppMaxTxExUnitsL`
+//!   (pointwise) is refused with `ExUnitsTooBigUTxO`, otherwise it measures those `ExUnits`.
+//! - L739-753 `blockCapacityConwayMeasure` adds `ppMaxRefScriptSizePerBlockG` (Conway: the
+//!   constant `1024 * 1024`, cardano-ledger 95b369053f `Conway/PParams.hs` L983); L755-778
+//!   `txMeasureRefScripts`: `txNonDistinctRefScriptsSize` over the mempool's ledger state,
+//!   refused with `ConwayTxRefScriptsSizeTooBig` over `ppMaxRefScriptSizePerTxG` (`200 * 1024`,
+//!   L982).
+//! - L546-589 (Shelley, Allegra, Mary): bytes only (`TrivialTxMeasurePhase2`); L712-728
+//!   (Alonzo) and L869-885 (Babbage): bytes and `ExUnits`; L887-903 (Conway): bytes, `ExUnits`
+//!   and reference-script bytes. A dimension an era does not have is unbounded here.
+//! - cardano-node 11.2.3 applies no override unless the configuration sets
+//!   `MempoolCapacityBytesOverride` (`Cardano/Node/Configuration/POM.hs` L787
+//!   `pncMaybeMempoolCapacityOverride = mempty`; ouroboros-consensus-diffusion `Node.hs` L976
+//!   `mempoolCapacityOverride = NoMempoolCapacityBytesOverride`).
+
+use dugite_ledger::utxo::UtxoLookup;
+use dugite_ledger::validation::ValidationError;
+use dugite_primitives::era::Era;
+use dugite_primitives::protocol_params::ProtocolParameters;
+use dugite_primitives::transaction::Transaction;
+
+/// `fixedBlockBodyOverhead` (`Shelley/Ledger/Mempool.hs` L200-201).
+pub const FIXED_BLOCK_BODY_OVERHEAD: u64 = 1024;
+/// `perTxOverhead` (`Shelley/Ledger/Mempool.hs` L204-205).
+pub const PER_TX_OVERHEAD: u64 = 4;
+/// Conway `ppMaxRefScriptSizePerBlockG` (cardano-ledger `Conway/PParams.hs` L983).
+pub const CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK: u64 = 1024 * 1024;
+/// Conway `ppMaxRefScriptSizePerTxG` (cardano-ledger `Conway/PParams.hs` L982).
+pub const CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX: u64 = 200 * 1024;
+
+/// One point of Haskell's `TxMeasure`: what a transaction costs, or what the mempool holds.
+///
+/// `bytes` includes the per-transaction overhead of 4. A dimension the era does not measure is
+/// `0` in a transaction's measure and `u64::MAX` in a capacity.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TxMeasure {
+    pub bytes: u64,
+    pub ex_mem: u64,
+    pub ex_steps: u64,
+    pub ref_scripts_bytes: u64,
+}
+
+impl TxMeasure {
+    /// `Measure.plus`, saturating.
+    pub fn plus(self, other: TxMeasure) -> TxMeasure {
+        TxMeasure {
+            bytes: self.bytes.saturating_add(other.bytes),
+            ex_mem: self.ex_mem.saturating_add(other.ex_mem),
+            ex_steps: self.ex_steps.saturating_add(other.ex_steps),
+            ref_scripts_bytes: self
+                .ref_scripts_bytes
+                .saturating_add(other.ref_scripts_bytes),
+        }
+    }
+
+    /// `Measure.<=`: every dimension is no greater.
+    pub fn fits_within(&self, capacity: &TxMeasure) -> bool {
+        self.bytes <= capacity.bytes
+            && self.ex_mem <= capacity.ex_mem
+            && self.ex_steps <= capacity.ex_steps
+            && self.ref_scripts_bytes <= capacity.ref_scripts_bytes
+    }
+
+    fn times(self, n: u64) -> TxMeasure {
+        TxMeasure {
+            bytes: self.bytes.saturating_mul(n),
+            ex_mem: self.ex_mem.saturating_mul(n),
+            ex_steps: self.ex_steps.saturating_mul(n),
+            ref_scripts_bytes: self.ref_scripts_bytes.saturating_mul(n),
+        }
+    }
+}
+
+/// `blockCapacityTxMeasure` for a ledger in `era` with protocol parameters `pp`.
+///
+/// `maxBlockBodySize - 1024` is a `Word32` subtraction in Haskell, which assumes the body size
+/// is the larger; dugite saturates at 0. Dijkstra is measured as Conway (its reference-script
+/// limits read from the protocol parameters); its Leios endorser-block reservation is not
+/// modelled.
+pub fn block_capacity(pp: &ProtocolParameters, era: Era) -> TxMeasure {
+    let unbounded_ex = era < Era::Alonzo;
+    TxMeasure {
+        bytes: pp
+            .max_block_body_size
+            .saturating_sub(FIXED_BLOCK_BODY_OVERHEAD),
+        ex_mem: if unbounded_ex {
+            u64::MAX
+        } else {
+            pp.max_block_ex_units.mem
+        },
+        ex_steps: if unbounded_ex {
+            u64::MAX
+        } else {
+            pp.max_block_ex_units.steps
+        },
+        ref_scripts_bytes: max_ref_scripts_per_block(pp, era).unwrap_or(u64::MAX),
+    }
+}
+
+/// `computeMempoolCapacity`: `unit_count` units of [`block_capacity`], where `unit_count` is 2
+/// with no override and, with an override of `override_bytes`, the least number of units (at
+/// least 1) holding that many bytes.
+pub fn compute_mempool_capacity(block: TxMeasure, override_bytes: Option<u32>) -> TxMeasure {
+    let unit_count = match override_bytes {
+        None => 2,
+        Some(x) => {
+            // `ByteSize32 oneUnitBytes`: a `Word32`. A zero-byte unit would be a division by
+            // zero in Haskell; it is counted as one byte here.
+            let one = u32::try_from(block.bytes).unwrap_or(u32::MAX).max(1);
+            let units = match x.checked_add(one) {
+                None => x / one,
+                Some(_) => x.div_ceil(one),
+            };
+            u64::from(units.max(1))
+        }
+    };
+    block.times(unit_count)
+}
+
+/// The per-block reference-script limit, for the eras that measure reference scripts.
+fn max_ref_scripts_per_block(pp: &ProtocolParameters, era: Era) -> Option<u64> {
+    match era {
+        Era::Conway => Some(CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK),
+        e if e > Era::Conway => Some(
+            pp.max_ref_script_size_per_block
+                .map(u64::from)
+                .unwrap_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_BLOCK),
+        ),
+        _ => None,
+    }
+}
+
+/// The per-transaction reference-script limit, for the eras that measure reference scripts.
+fn max_ref_scripts_per_tx(pp: &ProtocolParameters, era: Era) -> Option<u64> {
+    match era {
+        Era::Conway => Some(CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX),
+        e if e > Era::Conway => Some(
+            pp.max_ref_script_size_per_tx
+                .map(u64::from)
+                .unwrap_or(CONWAY_MAX_REF_SCRIPT_SIZE_PER_TX),
+        ),
+        _ => None,
+    }
+}
+
+/// The summed `ExUnits` the transaction's redeemers declare (`getTotalExUnits`).
+pub fn tx_total_ex_units(tx: &Transaction) -> (u64, u64) {
+    tx.witness_set
+        .redeemers
+        .iter()
+        .fold((0u64, 0u64), |(mem, steps), r| {
+            (
+                mem.saturating_add(r.ex_units.mem),
+                steps.saturating_add(r.ex_units.steps),
+            )
+        })
+}
+
+/// Haskell's `sizeTxF` of a tx whose wire encoding is `wire_size` bytes: from Alonzo,
+/// `toCBORForSizeComputation`, the 3-element `[body, wits, aux]` without the `isValid` flag
+/// (cardano-ledger `Alonzo/Tx.hs` L377-385, L492-496), i.e. one byte less than the 4-element
+/// wire form. The same measure the LEDGER rule checks against `maxTxSize`
+/// ([`dugite_ledger::validation::fee_tx_size`]).
+pub fn size_tx_f(tx: &Transaction, wire_size: u64) -> u64 {
+    dugite_ledger::validation::fee_tx_size(tx, wire_size)
+}
+
+/// `txInBlockSize`: the byte dimension of a tx's measure, `sizeTxF + perTxOverhead`.
+pub fn tx_in_block_size(tx: &Transaction, wire_size: u64) -> u64 {
+    size_tx_f(tx, wire_size).saturating_add(PER_TX_OVERHEAD)
+}
+
+/// `txMeasurePhase1`: the tx's bytes (`txInBlockSize`) and, from Alonzo, its `ExUnits`
+/// (`txMeasureAlonzo`). `wire_size` is the length of the tx's wire encoding; the size judged
+/// and charged is `sizeTxF` ([`size_tx_f`]).
+///
+/// The failures accumulate as Haskell's applicative `Validation` does (`txMeasureAlonzo`,
+/// ouroboros-consensus release-5.4.0.1 `Shelley/Ledger/Mempool.hs` L635-656): a tx both over
+/// `maxTxSize` and over `maxTxExUnits` reports both, size first.
+pub fn measure_phase1(
+    tx: &Transaction,
+    wire_size: u64,
+    pp: &ProtocolParameters,
+    era: Era,
+) -> Result<TxMeasure, Vec<ValidationError>> {
+    let size = size_tx_f(tx, wire_size);
+    let mut errors = Vec::new();
+    if size > pp.max_tx_size {
+        errors.push(ValidationError::TxTooLarge {
+            maximum: pp.max_tx_size,
+            actual: size,
+        });
+    }
+    let (ex_mem, ex_steps) = if era >= Era::Alonzo {
+        let (mem, steps) = tx_total_ex_units(tx);
+        if mem > pp.max_tx_ex_units.mem || steps > pp.max_tx_ex_units.steps {
+            errors.push(ValidationError::ExUnitsExceeded {
+                total_mem: mem,
+                total_steps: steps,
+                max_mem: pp.max_tx_ex_units.mem,
+                max_steps: pp.max_tx_ex_units.steps,
+            });
+        }
+        (mem, steps)
+    } else {
+        (0, 0)
+    };
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    Ok(TxMeasure {
+        bytes: size.saturating_add(PER_TX_OVERHEAD),
+        ex_mem,
+        ex_steps,
+        ref_scripts_bytes: 0,
+    })
+}
+
+/// `txMeasurePhase2`: from Conway, the bytes of the reference scripts the tx's spending and
+/// reference inputs carry (`txNonDistinctRefScriptsSize`) in `utxo`, the ledger state the
+/// mempool's transactions have been applied to. `Ok(0)` before Conway.
+///
+/// Unlike the LEDGER rule's `validateRefScriptSize`, this applies whatever the tx's `isValid`
+/// flag says: `txMeasureRefScripts` does not read it.
+pub fn measure_ref_scripts(
+    tx: &Transaction,
+    utxo: &dyn UtxoLookup,
+    pp: &ProtocolParameters,
+    era: Era,
+) -> Result<u64, Box<ValidationError>> {
+    let Some(limit) = max_ref_scripts_per_tx(pp, era) else {
+        return Ok(0);
+    };
+    let size = ref_scripts_bytes(tx, utxo, era);
+    if size > limit {
+        return Err(Box::new(ValidationError::RefScriptsSizeTooBig {
+            maximum: limit,
+            actual: size,
+        }));
+    }
+    Ok(size)
+}
+
+/// The reference-script dimension of the tx's measure, without the per-tx limit: from Conway,
+/// `txNonDistinctRefScriptsSize` in `utxo`; `0` before.
+pub fn ref_scripts_bytes(tx: &Transaction, utxo: &dyn UtxoLookup, era: Era) -> u64 {
+    if era < Era::Conway {
+        return 0;
+    }
+    dugite_ledger::validation::calculate_ref_script_size(
+        &tx.body.inputs,
+        &tx.body.reference_inputs,
+        utxo,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mainnet_like() -> ProtocolParameters {
+        let mut pp = ProtocolParameters::mainnet_defaults();
+        pp.max_block_body_size = 90_112;
+        pp.max_tx_size = 16_384;
+        pp.max_block_ex_units.mem = 62_000_000;
+        pp.max_block_ex_units.steps = 20_000_000_000;
+        pp.max_tx_ex_units.mem = 16_500_000;
+        pp.max_tx_ex_units.steps = 10_000_000_000;
+        pp
+    }
+
+    #[test]
+    fn conway_capacity_is_two_blocks_in_every_dimension() {
+        let cap = compute_mempool_capacity(block_capacity(&mainnet_like(), Era::Conway), None);
+        assert_eq!(
+            cap,
+            TxMeasure {
+                bytes: 2 * (90_112 - 1024),
+                ex_mem: 124_000_000,
+                ex_steps: 40_000_000_000,
+                ref_scripts_bytes: 2 * 1024 * 1024,
+            }
+        );
+    }
+
+    #[test]
+    fn eras_without_a_dimension_leave_it_unbounded() {
+        let pp = mainnet_like();
+        let babbage = compute_mempool_capacity(block_capacity(&pp, Era::Babbage), None);
+        assert_eq!(babbage.ref_scripts_bytes, u64::MAX);
+        assert_eq!(babbage.ex_steps, 40_000_000_000);
+        let mary = compute_mempool_capacity(block_capacity(&pp, Era::Mary), None);
+        assert_eq!((mary.ex_mem, mary.ex_steps), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn override_is_the_least_multiple_of_a_block_holding_that_many_bytes() {
+        let block = block_capacity(&mainnet_like(), Era::Conway); // 89_088 bytes
+        let one = |x| compute_mempool_capacity(block, Some(x)).bytes / block.bytes;
+        assert_eq!(one(0), 1, "max 1");
+        assert_eq!(one(1), 1);
+        assert_eq!(one(89_088), 1);
+        assert_eq!(one(89_089), 2);
+        assert_eq!(one(3 * 89_088), 3);
+        // `x + oneUnitBytes` overflows Word32: rounds down instead.
+        assert_eq!(one(u32::MAX), u64::from(u32::MAX / 89_088));
+        // Every dimension scales by the same count.
+        let three = compute_mempool_capacity(block, Some(3 * 89_088));
+        assert_eq!(three.ex_steps, 3 * 20_000_000_000);
+        assert_eq!(three.ref_scripts_bytes, 3 * 1024 * 1024);
+    }
+}

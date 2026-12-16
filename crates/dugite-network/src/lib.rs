@@ -206,7 +206,40 @@ pub trait TxValidator: Send + Sync + 'static {
     fn ledger_era_id(&self) -> Option<u16> {
         None
     }
+
+    /// Judge a transaction for admission to the mempool: Haskell's `doAddTx`/`pureTryAddTx`
+    /// (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L207-236, L338-431), i.e. the
+    /// tx's mempool measure and the mempool's capacity BEFORE [`validate_tx`]. A tx that does
+    /// not fit is refused (Haskell would block the submitter) with
+    /// [`TxValidationError::ConwayMempoolFailure`].
+    ///
+    /// On success returns what the tx is charged beyond its own bytes and redeemers, for the
+    /// insert that follows. The default is [`validate_tx`] with no capacity check and no charge.
+    ///
+    /// [`validate_tx`]: Self::validate_tx
+    fn validate_tx_for_mempool(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<MempoolCharge, TxValidationError> {
+        self.validate_tx(era_id, tx_bytes)
+            .map(|()| MempoolCharge::default())
+    }
 }
+
+/// What [`TxValidator::validate_tx_for_mempool`] measured for a tx that needs the ledger to
+/// measure: its reference-script bytes (`txNonDistinctRefScriptsSize`, Conway on).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MempoolCharge {
+    pub ref_scripts_bytes: u64,
+}
+
+/// The text of the `ConwayMempoolFailure` a submission is refused with when the mempool has no
+/// room for it. cardano-node has no such rejection: it blocks the submitter until the tx fits
+/// (`Mempool/Update.hs` L60-64), and refuses a local client's tx with a `ConwayMempoolFailure`
+/// only for its own soft timeout (L267-297, `mkMempoolApplyTxError`). That carrier, LEDGER
+/// tag 7, is the one Haskell itself uses for a mempool-level refusal.
+pub const MEMPOOL_FULL_TEXT: &str = "MempoolFull: the transaction does not fit in the mempool";
 
 /// Transaction validation errors returned to N2C/N2N clients.
 ///
