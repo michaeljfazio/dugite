@@ -20,6 +20,19 @@ fn genesis() -> ShelleyGenesis {
     serde_json::from_str(PREVIEW_SHELLEY).unwrap()
 }
 
+/// The genesis configuration the node builds for `g` on the preview network.
+fn config_of(g: &ShelleyGenesis) -> dugite_ledger::GenesisConfig {
+    Node::build_genesis_config(
+        Some(g),
+        None,
+        2,
+        4320,
+        20_000,
+        None,
+        std::collections::BTreeMap::new(),
+    )
+}
+
 /// The first genesis key of the preview genesis, and a delegate the chain rotated it to.
 fn rotated(g: &ShelleyGenesis) -> (Hash28, (Hash28, Hash32)) {
     let entries = g.gen_delegs_entries();
@@ -45,7 +58,7 @@ fn a_snapshot_load_keeps_an_adopted_genesis_delegate() {
     let path = dir.path().join("adopted.bin");
     state.save_snapshot(&path).unwrap();
     let mut loaded = LedgerState::load_snapshot(&path).unwrap();
-    Node::apply_genesis_config_to_loaded_snapshot(&mut loaded, Some(&g), None, 2, 4320, 20_000);
+    Node::apply_genesis_config_to_loaded_snapshot(&mut loaded, Some(&g), &config_of(&g));
 
     assert_eq!(loaded.genesis_delegates.get(&gkey), Some(&adopted));
     assert_eq!(
@@ -59,7 +72,7 @@ fn a_snapshot_load_keeps_an_adopted_genesis_delegate() {
 fn a_snapshot_without_a_map_takes_the_genesis_files_delegates() {
     let g = genesis();
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
-    Node::apply_genesis_config_to_loaded_snapshot(&mut state, Some(&g), None, 2, 4320, 20_000);
+    Node::apply_genesis_config_to_loaded_snapshot(&mut state, Some(&g), &config_of(&g));
     assert_eq!(state.genesis_delegates.len(), g.gen_delegs_entries().len());
 }
 
@@ -80,9 +93,7 @@ fn a_haskell_import_keeps_its_imported_genesis_delegates() {
         .genesis_delegates
         .insert(gkey, adopted);
 
-    let state =
-        Node::ledger_state_from_decoded_haskell_snapshot(&hs, &pp, Some(&g), None, 2, 4320, 20_000)
-            .unwrap();
+    let state = Node::ledger_state_from_decoded_haskell_snapshot(&hs, &pp, &config_of(&g)).unwrap();
     assert_eq!(state.genesis_delegates.get(&gkey), Some(&adopted));
     assert_eq!(
         state.genesis_delegates.len(),
@@ -95,15 +106,7 @@ fn a_haskell_import_keeps_its_imported_genesis_delegates() {
         pp.clone(),
         pp.clone(),
     );
-    let seeded = Node::ledger_state_from_decoded_haskell_snapshot(
-        &hs2,
-        &pp,
-        Some(&g),
-        None,
-        2,
-        4320,
-        20_000,
-    )
-    .unwrap();
+    let seeded =
+        Node::ledger_state_from_decoded_haskell_snapshot(&hs2, &pp, &config_of(&g)).unwrap();
     assert_eq!(seeded.genesis_delegates.len(), g.gen_delegs_entries().len());
 }

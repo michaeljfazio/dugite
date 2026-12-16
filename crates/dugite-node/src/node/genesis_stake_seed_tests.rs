@@ -25,10 +25,10 @@ use crate::genesis::ShelleyGenesis;
 /// Local devnet magic: not in the known-network table, so the Shelley
 /// transition epoch is 0 — the genesis ledger is Shelley-based, as with
 /// `TestShelleyHardForkAtEpoch: 0` in the devnet's cardano-node config.
-const DEVNET_MAGIC: u64 = 42;
-const EPOCH_LENGTH: u64 = 200;
+pub(super) const DEVNET_MAGIC: u64 = 42;
+pub(super) const EPOCH_LENGTH: u64 = 200;
 /// Block cadence in slots: 40 blocks per epoch, all from the genesis pool.
-const BLOCK_EVERY: u64 = 5;
+pub(super) const BLOCK_EVERY: u64 = 5;
 
 const ISSUER_VKEY: [u8; 32] = [0x11; 32];
 const STAKE_KEY_HASH: [u8; 28] = [0x22; 28];
@@ -60,6 +60,15 @@ fn devnet_genesis() -> ShelleyGenesis {
 /// The same genesis with the given magic, and with `staking` either the
 /// one-pool block or `null`.
 fn genesis_json(magic: u64, with_staking: bool) -> ShelleyGenesis {
+    genesis_json_with_supply(magic, with_staking, 45_000_000_000_000_000)
+}
+
+/// [`genesis_json`] with the genesis `maxLovelaceSupply` given.
+pub(super) fn genesis_json_with_supply(
+    magic: u64,
+    with_staking: bool,
+    supply: u64,
+) -> ShelleyGenesis {
     let pool_hex = hex::encode(pool_id().as_bytes());
     let stake_hex = hex::encode(STAKE_KEY_HASH);
     // Base address, key/key, testnet: header 0x00.
@@ -101,7 +110,7 @@ fn genesis_json(magic: u64, with_staking: bool) -> ShelleyGenesis {
             "securityParam": 2,
             "epochLength": {EPOCH_LENGTH},
             "slotLength": 1,
-            "maxLovelaceSupply": 45000000000000000,
+            "maxLovelaceSupply": {supply},
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
             "updateQuorum": 1,
@@ -131,21 +140,19 @@ fn genesis_ledger() -> LedgerState {
 fn ledger_for(genesis: &ShelleyGenesis, magic: u64) -> LedgerState {
     let mut params = ProtocolParameters::mainnet_defaults();
     genesis.apply_to_protocol_params(&mut params);
-    super::Node::init_fresh_ledger(
-        &params,
-        &params,
+    let config = super::Node::build_genesis_config(
         Some(genesis),
         Some(Hash32::from_bytes([0x07; 32])),
-        &[],
-        None,
         magic,
         21_600,
         20_000,
-        &std::collections::BTreeMap::new(),
-    )
+        None,
+        std::collections::BTreeMap::new(),
+    );
+    super::Node::init_fresh_ledger(&params, &params, Some(genesis), &config, &[], None)
 }
 
-fn pool_block(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
+pub(super) fn pool_block(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
     let mut hash = [0u8; 32];
     hash[..8].copy_from_slice(&block_no.to_be_bytes());
     hash[31] = 0xB1;
@@ -187,13 +194,13 @@ fn pool_block(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
     }
 }
 
-fn total_rewards(ledger: &LedgerState) -> u64 {
+pub(super) fn total_rewards(ledger: &LedgerState) -> u64 {
     ledger.certs.reward_accounts.values().map(|l| l.0).sum()
 }
 
 /// Apply pool blocks every `BLOCK_EVERY` slots, starting at `next`, up to and
 /// including the first block at or after slot `until`.
-fn apply_until(ledger: &mut LedgerState, next: &mut (u64, u64, Hash32), until: u64) {
+pub(super) fn apply_until(ledger: &mut LedgerState, next: &mut (u64, u64, Hash32), until: u64) {
     loop {
         let (slot, block_no, prev) = *next;
         let block = pool_block(slot, block_no, prev);
