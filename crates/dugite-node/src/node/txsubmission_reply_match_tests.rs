@@ -9,9 +9,16 @@
 //! any subset of the requested txs, in any order, and it enforces the outbound side's own
 //! protocol checks (`Outbound.hs`): a txid may not be requested while it is already requested
 //! and unacknowledged (`ProtocolErrorDuplicateTxIds`, ouroboros-network 2.1.1.0), nor
-//! acknowledged beyond what was announced.
+//! acknowledged beyond what was announced, and the window and blocking rules of the
+//! `MsgRequestTxIds` it receives (`ProtocolErrorRequestedTooManyTxids`, `RequestedNothing`,
+//! `RequestBlocking`, `RequestNonBlocking`). All of them are modelled per index, as
+//! `Outbound.hs` L97-104, L113-122, L159-162, L183-186 and L214-249 do.
 
 use std::collections::{HashSet, VecDeque};
+
+/// `maxUnacked` of the outbound side: the default `maxUnacknowledgedTxIds` of the tx decision
+/// policy (`Inbound/V2/Policy.hs` L94).
+const MAX_UNACKED: usize = 10;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,10 +71,13 @@ struct Peer {
     ingress: tokio::sync::mpsc::Sender<Bytes>,
     egress: tokio::sync::mpsc::Receiver<(u16, dugite_network::Direction, Bytes)>,
     server: Option<JoinHandle<Result<TxSubmissionStats, ProtocolError>>>,
-    /// Announced and not yet acknowledged, in announcement order.
-    unacked: VecDeque<Id>,
-    /// Requested with `MsgRequestTxs` and not yet acknowledged.
-    requested_unacked: HashSet<Id>,
+    /// Announced and not yet acknowledged, in announcement order, each with the index of its
+    /// entry (`unackedSeq :: StrictSeq (txid, idx)`; one txid can have several entries).
+    unacked: VecDeque<(Id, u64)>,
+    /// The next fresh entry index.
+    next_idx: u64,
+    /// The indices of the unacknowledged entries that were requested (`requestedIdxs`).
+    requested_idxs: HashSet<u64>,
     /// Every `MsgRequestTxs` the server sent.
     requests: Vec<Vec<Id>>,
     /// Every `MsgRequestTxIds` the server sent: `(blocking, ack_count)`.
@@ -111,7 +121,8 @@ impl Peer {
             egress,
             server: Some(server),
             unacked: VecDeque::new(),
-            requested_unacked: HashSet::new(),
+            next_idx: 0,
+            requested_idxs: HashSet::new(),
             requests: Vec::new(),
             id_requests: Vec::new(),
         };
@@ -149,40 +160,77 @@ impl Peer {
             TxSubmissionMessage::MsgRequestTxIds {
                 blocking,
                 ack_count,
-                ..
+                req_count,
             } => {
+                let (ack, req) = (usize::from(*ack_count), usize::from(*req_count));
                 assert!(
-                    usize::from(*ack_count) <= self.unacked.len(),
-                    "acknowledges {ack_count} of {} announced",
+                    ack <= self.unacked.len(),
+                    "ProtocolErrorAckedTooManyTxids: acknowledges {ack} of {} announced",
                     self.unacked.len()
                 );
-                for _ in 0..*ack_count {
-                    let id = self.unacked.pop_front().expect("checked");
-                    // A duplicate announcement of an id still unacknowledged keeps it live.
-                    if !self.unacked.contains(&id) {
-                        self.requested_unacked.remove(&id);
-                    }
+                assert!(
+                    self.unacked.len() - ack + req <= MAX_UNACKED,
+                    "ProtocolErrorRequestedTooManyTxids: {} unacknowledged - {ack} + {req} \
+                     requested > maxUnacked {MAX_UNACKED}",
+                    self.unacked.len()
+                );
+                for _ in 0..ack {
+                    let (_, idx) = self.unacked.pop_front().expect("checked");
+                    self.requested_idxs.remove(&idx);
+                }
+                if *blocking {
+                    assert!(req != 0, "ProtocolErrorRequestedNothing (blocking)");
+                    assert!(
+                        self.unacked.is_empty(),
+                        "ProtocolErrorRequestBlocking: a blocking request with {} \
+                         unacknowledged ids",
+                        self.unacked.len()
+                    );
+                } else {
+                    assert!(
+                        !(req == 0 && ack == 0),
+                        "ProtocolErrorRequestedNothing (non-blocking)"
+                    );
+                    assert!(
+                        !self.unacked.is_empty(),
+                        "ProtocolErrorRequestNonBlocking: nothing is unacknowledged"
+                    );
                 }
                 self.id_requests.push((*blocking, *ack_count));
             }
             TxSubmissionMessage::MsgRequestTxs(ids) => {
                 let ids: Vec<Id> = ids.iter().map(|(_, id)| *id).collect();
+                let mut seen: HashSet<Id> = HashSet::new();
+                let mut idxs: Vec<u64> = Vec::new();
                 for id in &ids {
-                    // `ProtocolErrorDuplicateTxIds` (ouroboros-network 2.1.1.0 `Outbound.hs`).
+                    // `Outbound.hs` 2.1.1.0 L214-249: a repeat inside one request is
+                    // `ProtocolErrorDuplicateTxIds`; each entry of a txid can be requested
+                    // once, a txid all of whose entries were requested is
+                    // `ProtocolErrorDuplicateTxIds` (commit 3b6f40fc29), a txid with no entry
+                    // `ProtocolErrorRequestedUnavailableTx`.
                     assert!(
-                        !self.requested_unacked.contains(id),
-                        "ProtocolErrorDuplicateTxIds: {} is requested again while requested and \
-                         unacknowledged",
+                        seen.insert(*id),
+                        "ProtocolErrorDuplicateTxIds: {} is named twice in one request",
                         hex::encode(id)
                     );
-                    assert!(
-                        self.unacked.contains(id),
-                        "requested a txid that is not unacknowledged"
-                    );
+                    let free = self
+                        .unacked
+                        .iter()
+                        .find(|(t, i)| t == id && !self.requested_idxs.contains(i));
+                    match free {
+                        Some((_, idx)) => idxs.push(*idx),
+                        None if self.unacked.iter().any(|(t, _)| t == id) => panic!(
+                            "ProtocolErrorDuplicateTxIds: {} is requested again while requested \
+                             and unacknowledged",
+                            hex::encode(id)
+                        ),
+                        None => panic!(
+                            "ProtocolErrorRequestedUnavailableTx: {} is not unacknowledged",
+                            hex::encode(id)
+                        ),
+                    }
                 }
-                let distinct: HashSet<&Id> = ids.iter().collect();
-                assert_eq!(distinct.len(), ids.len(), "one request names an id twice");
-                self.requested_unacked.extend(ids.iter().copied());
+                self.requested_idxs.extend(idxs);
                 self.requests.push(ids);
             }
             other => panic!("unexpected server message {other:?}"),
@@ -191,11 +239,21 @@ impl Peer {
     }
 
     async fn announce(&mut self, txs: &[&(Id, Vec<u8>)]) {
+        self.announce_as(CONWAY as u8, txs).await;
+    }
+
+    /// Announce `txs` tagged with `era` (the era of the announcement need not be the era of
+    /// the body later delivered).
+    async fn announce_as(&mut self, era: u8, txs: &[&(Id, Vec<u8>)]) {
         for t in txs {
-            self.unacked.push_back(t.0);
+            self.unacked.push_back((t.0, self.next_idx));
+            self.next_idx += 1;
         }
-        self.send(TxSubmissionMessage::MsgReplyTxIds(announced(txs)))
-            .await;
+        let mut ids = announced(txs);
+        for id in &mut ids {
+            id.era_id = era;
+        }
+        self.send(TxSubmissionMessage::MsgReplyTxIds(ids)).await;
     }
 
     /// The server's `MsgRequestTxs`, as a set of ids.
@@ -449,7 +507,8 @@ async fn a_body_larger_than_its_advertised_size_is_not_an_error() {
     let f = funded();
     let a = tx(0);
     let mut peer = Peer::start(&f).await;
-    peer.unacked.push_back(a.0);
+    peer.unacked.push_back((a.0, peer.next_idx));
+    peer.next_idx += 1;
     peer.send(TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
         era_id: CONWAY as u8,
         tx_id: a.0,
@@ -502,5 +561,47 @@ async fn an_omitted_last_id_is_released_from_flight_and_fetched_when_reannounced
     peer.reply(&[&b]).await;
     peer.expect_request_txids().await;
     assert_eq!(f.mempool.len(), 2);
+    peer.done().await;
+}
+
+/// One undecodable body fails the whole `MsgReplyTxs` (Haskell decodes the entire message in
+/// its codec, `Codec.hs` L432-436): a codec failure, and the valid tx before it is not admitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undecodable_body_fails_the_whole_reply_and_admits_nothing() {
+    let f = funded();
+    let (a, b) = (tx(0), tx(1));
+    let mut peer = Peer::start(&f).await;
+    peer.announce(&[&a, &b]).await;
+    peer.expect_request_txs().await;
+    peer.send(TxSubmissionMessage::MsgReplyTxs(vec![
+        (CONWAY as u8, a.1.clone()),
+        (CONWAY as u8, vec![0xff, 0x00, 0x01]),
+    ]))
+    .await;
+    assert!(matches!(
+        peer.server_ends_with_error().await,
+        ProtocolError::CborDecode { .. }
+    ));
+    assert_eq!(f.mempool.len(), 0, "nothing of the message is admitted");
+    assert_eq!(received(&f), 0);
+}
+
+/// Haskell compares an announced id with a delivered body's id "ignoring the era"
+/// (`AcrossEras.hs` L449-463): a body announced under one era and delivered tagged with
+/// another matches, and is admitted in the era it carries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_body_tagged_with_another_era_than_announced_is_matched_and_admitted() {
+    let f = funded();
+    let a = tx(0);
+    let mut peer = Peer::start(&f).await;
+    let babbage = (CONWAY - 1) as u8;
+    peer.announce_as(babbage, &[&a]).await;
+    match peer.recv().await {
+        TxSubmissionMessage::MsgRequestTxs(ids) => assert_eq!(ids, vec![(babbage, a.0)]),
+        other => panic!("expected MsgRequestTxs: {other:?}"),
+    }
+    peer.reply(&[&a]).await; // tagged Conway
+    peer.expect_request_txids().await;
+    assert!(f.mempool.contains(&Hash32::from_bytes(a.0)));
     peer.done().await;
 }

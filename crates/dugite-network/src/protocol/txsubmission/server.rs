@@ -4,8 +4,9 @@
 //! tx bodies from the remote peer (client). The server:
 //!
 //! 1. Receives `MsgInit` from the client
-//! 2. Sends `MsgRequestTxIds(blocking=false, ack=0, req=N)` as the **first request**
-//!    (CRITICAL: first request must be non-blocking with ack_count=0)
+//! 2. Sends `MsgRequestTxIds(blocking=true, ack=0, req=N)` as the **first request**
+//!    (the outbound side raises `ProtocolErrorRequestNonBlocking` for a non-blocking request
+//!    while it has no unacknowledged ids, `Outbound.hs` of ouroboros-network 2.1.1.0 L185-186)
 //! 3. Receives tx IDs, tracks them in a FIFO queue
 //! 4. Requests full tx bodies for IDs not already known
 //! 5. Passes received txs to a callback for validation/mempool admission
@@ -24,13 +25,13 @@ use super::{
 /// Maximum number of tx IDs to request in a single MsgRequestTxIds.
 const MAX_TX_IDS_PER_REQUEST: u16 = 10;
 
-/// Maximum unacknowledged tx IDs before the server stops requesting more.
-/// Matches Haskell `maxUnacked` in `Ouroboros.Network.TxSubmission.Inbound`.
-const MAX_UNACKED: usize = 100;
-
-/// Maximum in-flight tx IDs (requested but not yet received).
-/// Peers exceeding this limit are disconnected for protocol violation.
-const MAX_INFLIGHT_TX_IDS: usize = 1000;
+/// Maximum unacknowledged tx IDs (the window). Haskell's `maxUnacknowledgedTxIds` is 10
+/// (`Inbound/V2/Policy.hs` L94, "must be the same as txSubmissionMaxUnacked"), and the outbound
+/// side raises `ProtocolErrorRequestedTooManyTxids` when `unacked - ack + req` exceeds it
+/// (`Outbound.hs` of ouroboros-network 2.1.1.0 L116-122). This server acknowledges everything
+/// it holds in each request, so `unacked` is empty when it asks and a request of
+/// [`MAX_TX_IDS_PER_REQUEST`] sits exactly on the limit.
+const MAX_UNACKED: usize = 10;
 
 /// TxSubmission2 server that requests transactions from remote peers.
 pub struct TxSubmissionServer;
@@ -197,8 +198,9 @@ impl TxSubmissionServer {
                     }
 
                     // ── Bounds check 2: unacked queue must not overflow ──
-                    // Defense-in-depth: even if reply size is within req_count, the
-                    // total unacked count must stay within MAX_UNACKED.
+                    // Defense-in-depth (unreachable while every request acknowledges the whole
+                    // window and `req_count <= MAX_UNACKED`): the total unacked count must stay
+                    // within MAX_UNACKED.
                     if unacked.len() + ids.len() > MAX_UNACKED {
                         return Err(ProtocolError::BoundsExceeded {
                             protocol: "TxSubmission2",
@@ -241,20 +243,6 @@ impl TxSubmissionServer {
                     }
                     stats.tx_ids_received += ids.len() as u64;
 
-                    // ── Bounds check 3: inflight must not overflow ──
-                    // Protects against a peer that advertises many unique tx IDs
-                    // without ever providing the corresponding tx bodies.
-                    if inflight.len() > MAX_INFLIGHT_TX_IDS {
-                        return Err(ProtocolError::BoundsExceeded {
-                            protocol: "TxSubmission2",
-                            reason: format!(
-                                "inflight tx IDs reached {} (max {})",
-                                inflight.len(),
-                                MAX_INFLIGHT_TX_IDS
-                            ),
-                        });
-                    }
-
                     if to_fetch.is_empty() {
                         continue;
                     }
@@ -293,6 +281,9 @@ impl TxSubmissionServer {
                             // each body, and check them ALL before anything is admitted.
                             let mut received: HashMap<[u8; 32], (u8, Vec<u8>)> =
                                 HashMap::with_capacity(txs.len());
+                            // The ids in reply order, so the offending id reported is the
+                            // first unrequested one of the reply, not a hash-order accident.
+                            let mut reply_order: Vec<[u8; 32]> = Vec::with_capacity(txs.len());
                             for (era_id, body) in txs {
                                 let id = txid_of(era_id, &body).map_err(|reason| {
                                     ProtocolError::CborDecode {
@@ -303,11 +294,13 @@ impl TxSubmissionServer {
                                         ),
                                     }
                                 })?;
+                                reply_order.push(id);
                                 received.insert(id, (era_id, body));
                             }
                             let requested: HashSet<[u8; 32]> =
                                 to_fetch.iter().map(|(_, id)| *id).collect();
-                            if let Some(id) = received.keys().find(|id| !requested.contains(*id)) {
+                            if let Some(id) = reply_order.iter().find(|id| !requested.contains(*id))
+                            {
                                 return Err(ProtocolError::TxNotRequested {
                                     protocol: "TxSubmission2",
                                     tx_id: *id,
