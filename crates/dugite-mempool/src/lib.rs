@@ -3,18 +3,18 @@ use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 use dugite_primitives::value::Lovelace;
 use parking_lot::{Mutex, RwLock};
-use probe::{tick, PoolMap};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use probe::{PoolBTree, PoolDeque, PoolHashMap, PoolMap, PoolSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, trace, warn};
 
 pub mod capacity;
+#[cfg(test)]
+mod chain_admission_tests;
 mod probe;
 pub use capacity::TxMeasure;
-#[cfg(any(test, feature = "test-support"))]
-pub use probe::{reset_work, work_done};
 
 /// Every input a tx needs to exist in the UTxO: its spending, collateral and
 /// reference inputs. From Babbage on the ledger requires all three to resolve
@@ -31,7 +31,7 @@ fn all_inputs(tx: &Transaction) -> impl Iterator<Item = &TransactionInput> {
         .chain(&tx.body.reference_inputs)
 }
 
-type DependentsMap = HashMap<TransactionHash, HashSet<TransactionHash>>;
+type DependentsMap = PoolHashMap<TransactionHash, PoolSet<TransactionHash>>;
 
 /// Drop the edge `parent -> child`, and `parent`'s entry once it has no child.
 fn unlink_edge(dep_map: &mut DependentsMap, parent: &TransactionHash, child: &TransactionHash) {
@@ -333,12 +333,12 @@ pub struct Mempool {
     /// FIFO order for fair processing.
     /// Tombstoned entries (in `order_tombstones`) are skipped during iteration
     /// and compacted when the tombstone ratio exceeds 50%.
-    order: RwLock<VecDeque<TransactionHash>>,
+    order: RwLock<PoolDeque<TransactionHash>>,
     /// O(1) tombstone set: hashes removed from the mempool but not yet
     /// compacted out of the `order` VecDeque. Avoids O(n) retain per removal.
-    order_tombstones: RwLock<HashSet<TransactionHash>>,
+    order_tombstones: RwLock<PoolSet<TransactionHash>>,
     /// Fee-density sorted index: iterates highest fee density first
-    fee_index: RwLock<BTreeSet<FeeDensityKey>>,
+    fee_index: RwLock<PoolBTree<FeeDensityKey>>,
     /// Input-conflict index: maps each claimed TransactionInput to the hash of
     /// the mempool tx that spends it.  Allows O(1) conflict detection at
     /// admission without scanning every existing tx's input set.
@@ -527,12 +527,12 @@ impl Mempool {
     pub fn new(config: MempoolConfig) -> Self {
         Mempool {
             txs: PoolMap::new(),
-            order: RwLock::new(VecDeque::new()),
-            order_tombstones: RwLock::new(HashSet::new()),
-            fee_index: RwLock::new(BTreeSet::new()),
+            order: RwLock::new(PoolDeque::new()),
+            order_tombstones: RwLock::new(PoolSet::new()),
+            fee_index: RwLock::new(PoolBTree::new()),
             claimed_inputs: PoolMap::new(),
             virtual_utxo: PoolMap::new(),
-            dependents: RwLock::new(HashMap::new()),
+            dependents: RwLock::new(PoolHashMap::new()),
             total_bytes: RwLock::new(0),
             total_measure_bytes: AtomicUsize::new(0),
             total_ex_mem: AtomicU64::new(0),
@@ -1355,7 +1355,7 @@ impl Mempool {
         // more for the same events: `removeTxsEvenIfValid` and every sync
         // reapply the WHOLE pool (`revalidateTxsFor`). A chain filling the
         // pool is timed on every one of these paths in
-        // `tests/chain_admission.rs`.
+        // `chain_admission_tests.rs`.
         //
         // Note: `claimed_inputs` was populated just above for this tx's own
         // inputs.  We use `virtual_utxo` as the authoritative lookup because
@@ -1375,7 +1375,6 @@ impl Mempool {
                     if parent_hash != tx_hash {
                         // A set: one edge per (parent, child), however many
                         // of the parent's outputs the child needs.
-                        tick(1);
                         dep_map.entry(parent_hash).or_default().insert(tx_hash);
                     }
                 }
@@ -1406,7 +1405,6 @@ impl Mempool {
 
         // Insert into fee-density sorted index
         let key = FeeDensityKey::new(fee.0, size_bytes, tx_hash);
-        tick(1);
         self.fee_index.write().insert(key);
 
         self.txs.insert(tx_hash, entry);
@@ -1428,14 +1426,12 @@ impl Mempool {
             let mut order = self.order.write();
             let mut tombstones = self.order_tombstones.write();
             if tombstones.remove(&tx_hash) {
-                tick(order.len());
                 order.retain(|h| h != &tx_hash);
             }
             if order.len() >= ORDER_DEQUE_MAX {
                 // Hard cap hit: drop every tombstoned entry now. A live entry is never
                 // popped (that would hide a pooled tx from the forge and the monitor); the
                 // live count is bounded by the count limit, so this is a safety net.
-                tick(order.len());
                 order.retain(|h| !tombstones.contains(h));
                 tombstones.clear();
                 warn!(
@@ -1444,7 +1440,6 @@ impl Mempool {
                     "Mempool: order VecDeque cap reached, compacted tombstoned slots"
                 );
             }
-            tick(1);
             order.push_back(tx_hash);
         }
         *self.total_bytes.write() += size_bytes;
@@ -2195,7 +2190,6 @@ impl Mempool {
         if tombstone_count > 100 && tombstone_count * 2 > order_len {
             let mut order = self.order.write();
             let mut tombstones = self.order_tombstones.write();
-            tick(order.len());
             order.retain(|h| !tombstones.contains(h));
             tombstones.clear();
             trace!(new_len = order.len(), "Mempool: compacted order VecDeque");
@@ -6740,7 +6734,7 @@ mod tests {
         (tx, hash)
     }
 
-    // ── G7: chained txs, no depth cap (see tests/chain_admission.rs) ───────
+    // ── G7: chained txs, no depth cap (see chain_admission_tests.rs) ───────
 
     /// Removing the root of a chain cascade-removes every descendant in a
     /// single remove_tx call, however deep the chain.

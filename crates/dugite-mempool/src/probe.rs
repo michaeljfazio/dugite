@@ -1,36 +1,44 @@
-//! A work counter for the pool's per-tx bookkeeping, compiled only for this crate's own tests
-//! and under the `test-support` feature.
+//! A work counter for the pool's per-tx bookkeeping, compiled into this crate's own unit
+//! tests only (`cfg(test)`).
 //!
-//! A release build never sees any of it: [`PoolMap`] is a plain alias for `DashMap` and
-//! [`tick`] is an empty function the compiler removes, so the layout, the code and the speed
-//! are exactly those of a build without this file.
+//! A normal build never sees any of it: every `Pool*` type below is an alias for the std (or
+//! `DashMap`) type it stands for and there is no counting code at all, so layout, code and
+//! speed are those of a build without this file. It is not behind the
+//! `test-support` feature on purpose: that feature is enabled for dependants' tests and for
+//! `cargo build --all-targets` / `cargo bench` by feature unification, and a counting
+//! wrapper must not reach the node binary built there or the benches. `cfg(test)` is set only
+//! when this crate itself is compiled as a test harness, which nothing else links.
 //!
-//! In a test build [`PoolMap`] is a thin wrapper that counts one unit of work per entry it
-//! probes, writes or visits, on the calling thread. The pool's admission path adds the
-//! `dependents` edges, the fee index and the order list to the same tally (`tick`). A test then
-//! asserts what one add costs in these units, which does not vary with host load the way a
-//! wall-clock ratio does. Because the three big maps count themselves, a walk added to
-//! admission that touches them is counted without its author remembering to count it.
+//! In a test build each wrapper counts one unit of work per entry it probes, writes or
+//! visits (a scan counts its length), on the calling thread. Every collection the pool keeps
+//! per tx is wrapped, so a new walk over any of them is counted without its author
+//! remembering to count it. A test reads the tally with [`work_done`] and asserts what one
+//! add costs in these units, which does not vary with host load as a wall-clock ratio does.
 
-#[cfg(not(any(test, feature = "test-support")))]
-pub(crate) type PoolMap<K, V> = dashmap::DashMap<K, V>;
+#[cfg(not(test))]
+mod plain {
+    pub(crate) type PoolMap<K, V> = dashmap::DashMap<K, V>;
+    pub(crate) type PoolDeque<T> = std::collections::VecDeque<T>;
+    pub(crate) type PoolSet<T> = std::collections::HashSet<T>;
+    pub(crate) type PoolBTree<T> = std::collections::BTreeSet<T>;
+    pub(crate) type PoolHashMap<K, V> = std::collections::HashMap<K, V>;
+}
+#[cfg(not(test))]
+pub(crate) use plain::*;
 
-/// Count `n` units of work on this thread. Empty in a release build.
-#[cfg(not(any(test, feature = "test-support")))]
-#[inline(always)]
-pub(crate) fn tick(_n: usize) {}
+#[cfg(test)]
+pub(crate) use counted::*;
 
-#[cfg(any(test, feature = "test-support"))]
-pub use counted::{reset_work, work_done};
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) use counted::{tick, PoolMap};
-
-#[cfg(any(test, feature = "test-support"))]
+// Each wrapper mirrors the std surface the pool may use, not only what it uses today: a walk
+// added later through any of it is counted, and that surface is the point.
+#[cfg(test)]
+#[allow(dead_code)]
 mod counted {
     use dashmap::mapref::multiple::RefMulti;
     use dashmap::mapref::one::{Ref, RefMut};
     use dashmap::DashMap;
     use std::cell::Cell;
+    use std::collections::{hash_map, BTreeSet, HashMap, HashSet, VecDeque};
     use std::hash::Hash;
 
     thread_local! {
@@ -43,13 +51,30 @@ mod counted {
     }
 
     /// The units of work counted on this thread since the last [`reset_work`].
-    pub fn work_done() -> u64 {
+    pub(crate) fn work_done() -> u64 {
         WORK.with(Cell::get)
     }
 
     /// Zero this thread's tally.
-    pub fn reset_work() {
+    pub(crate) fn reset_work() {
         WORK.with(|w| w.set(0));
+    }
+
+    /// An iterator that counts one unit per item it yields.
+    pub(crate) struct Counting<I>(I);
+
+    impl<I: Iterator> Iterator for Counting<I> {
+        type Item = I::Item;
+        fn next(&mut self) -> Option<I::Item> {
+            let item = self.0.next();
+            if item.is_some() {
+                tick(1);
+            }
+            item
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.0.size_hint()
+        }
     }
 
     /// `DashMap` with the calls the pool makes, each counted.
@@ -89,6 +114,183 @@ mod counted {
             self.0.is_empty()
         }
         pub(crate) fn clear(&self) {
+            tick(self.0.len());
+            self.0.clear();
+        }
+    }
+
+    /// `VecDeque` with the calls the pool makes; a scan counts its length.
+    pub(crate) struct PoolDeque<T>(VecDeque<T>);
+
+    impl<T> PoolDeque<T> {
+        pub(crate) fn new() -> Self {
+            Self(VecDeque::new())
+        }
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+        pub(crate) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub(crate) fn push_back(&mut self, v: T) {
+            tick(1);
+            self.0.push_back(v);
+        }
+        pub(crate) fn iter(&self) -> Counting<std::collections::vec_deque::Iter<'_, T>> {
+            Counting(self.0.iter())
+        }
+        pub(crate) fn retain(&mut self, f: impl FnMut(&T) -> bool) {
+            tick(self.0.len());
+            self.0.retain(f);
+        }
+        pub(crate) fn drain(
+            &mut self,
+            r: std::ops::RangeFull,
+        ) -> std::collections::vec_deque::Drain<'_, T> {
+            tick(self.0.len());
+            self.0.drain(r)
+        }
+        pub(crate) fn clear(&mut self) {
+            tick(self.0.len());
+            self.0.clear();
+        }
+    }
+    impl<T: PartialEq> PoolDeque<T> {
+        pub(crate) fn contains(&self, v: &T) -> bool {
+            tick(self.0.len());
+            self.0.contains(v)
+        }
+    }
+
+    /// `HashSet` with the calls the pool makes.
+    pub(crate) struct PoolSet<T>(HashSet<T>);
+
+    impl<T: Eq + Hash> PoolSet<T> {
+        pub(crate) fn new() -> Self {
+            Self(HashSet::new())
+        }
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+        pub(crate) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub(crate) fn insert(&mut self, v: T) -> bool {
+            tick(1);
+            self.0.insert(v)
+        }
+        pub(crate) fn remove(&mut self, v: &T) -> bool {
+            tick(1);
+            self.0.remove(v)
+        }
+        pub(crate) fn contains(&self, v: &T) -> bool {
+            tick(1);
+            self.0.contains(v)
+        }
+        pub(crate) fn iter(&self) -> Counting<std::collections::hash_set::Iter<'_, T>> {
+            Counting(self.0.iter())
+        }
+        pub(crate) fn clear(&mut self) {
+            tick(self.0.len());
+            self.0.clear();
+        }
+    }
+    impl<T: Eq + Hash> Default for PoolSet<T> {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// `BTreeSet` with the calls the pool makes.
+    pub(crate) struct PoolBTree<T>(BTreeSet<T>);
+
+    impl<T: Ord> PoolBTree<T> {
+        pub(crate) fn new() -> Self {
+            Self(BTreeSet::new())
+        }
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+        pub(crate) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub(crate) fn insert(&mut self, v: T) -> bool {
+            tick(1);
+            self.0.insert(v)
+        }
+        pub(crate) fn remove(&mut self, v: &T) -> bool {
+            tick(1);
+            self.0.remove(v)
+        }
+        pub(crate) fn iter(&self) -> Counting<std::collections::btree_set::Iter<'_, T>> {
+            Counting(self.0.iter())
+        }
+        pub(crate) fn clear(&mut self) {
+            tick(self.0.len());
+            self.0.clear();
+        }
+    }
+
+    impl<T> IntoIterator for PoolSet<T> {
+        type Item = T;
+        type IntoIter = Counting<std::collections::hash_set::IntoIter<T>>;
+        fn into_iter(self) -> Self::IntoIter {
+            Counting(self.0.into_iter())
+        }
+    }
+    impl<'a, T> IntoIterator for &'a PoolSet<T> {
+        type Item = &'a T;
+        type IntoIter = Counting<std::collections::hash_set::Iter<'a, T>>;
+        fn into_iter(self) -> Self::IntoIter {
+            Counting(self.0.iter())
+        }
+    }
+
+    impl<K: Eq + Hash, V> std::ops::Index<&K> for PoolHashMap<K, V> {
+        type Output = V;
+        fn index(&self, k: &K) -> &V {
+            tick(1);
+            &self.0[k]
+        }
+    }
+
+    /// `HashMap` with the calls the pool makes.
+    pub(crate) struct PoolHashMap<K, V>(HashMap<K, V>);
+
+    impl<K: Eq + Hash, V> PoolHashMap<K, V> {
+        pub(crate) fn new() -> Self {
+            Self(HashMap::new())
+        }
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+        pub(crate) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub(crate) fn get(&self, k: &K) -> Option<&V> {
+            tick(1);
+            self.0.get(k)
+        }
+        pub(crate) fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+            tick(1);
+            self.0.get_mut(k)
+        }
+        pub(crate) fn contains_key(&self, k: &K) -> bool {
+            tick(1);
+            self.0.contains_key(k)
+        }
+        pub(crate) fn entry(&mut self, k: K) -> hash_map::Entry<'_, K, V> {
+            tick(1);
+            self.0.entry(k)
+        }
+        pub(crate) fn remove(&mut self, k: &K) -> Option<V> {
+            tick(1);
+            self.0.remove(k)
+        }
+        pub(crate) fn iter(&self) -> Counting<hash_map::Iter<'_, K, V>> {
+            Counting(self.0.iter())
+        }
+        pub(crate) fn clear(&mut self) {
             tick(self.0.len());
             self.0.clear();
         }

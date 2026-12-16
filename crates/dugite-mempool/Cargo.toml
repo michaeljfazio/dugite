@@ -20,9 +20,6 @@ dashmap = { workspace = true }
 test-support = []
 
 [dev-dependencies]
-# The work counter the admission-cost test reads (`tests/chain_admission.rs`); a test build of
-# this crate itself has it already, an integration test needs the feature.
-dugite-mempool = { workspace = true, features = ["test-support"] }
 dugite-ledger = { workspace = true, features = ["test-fixtures"] }
 dugite-serialization = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

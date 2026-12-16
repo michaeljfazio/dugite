@@ -12,8 +12,9 @@
 //! Every path a chain touches must stay linear in the pool's size; the last
 //! test fills the whole pool with one chain and times each of them.
 
+use crate::probe::{reset_work, work_done};
+use crate::{Mempool, MempoolConfig, MempoolError, MempoolRemoveReason};
 use dugite_ledger::utxo::{CompositeUtxoView, UtxoLookup, UtxoSet};
-use dugite_mempool::{Mempool, MempoolConfig, MempoolError, MempoolRemoveReason};
 use dugite_primitives::address::{Address, ByronAddress};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
@@ -348,6 +349,59 @@ fn a_dag_filling_the_pool_cascades_in_linear_time() {
     assert!(full < Duration::from_secs(20), "cascade took {full:?}");
 }
 
+/// One fill of a fresh pool with a single chain of `n` txs, timing the first
+/// and last `window` adds and counting the work of every add.
+struct Fill {
+    mempool: Mempool,
+    ids: Vec<Hash32>,
+    /// Sum of the wall time of the first `window` adds.
+    first: Duration,
+    /// Sum of the wall time of the last `window` adds.
+    last: Duration,
+    /// Most work any one of the first `window` adds did.
+    first_work: u64,
+    /// Most work any one add after the first `window` did.
+    later_work: u64,
+}
+
+fn fill_chain(config: &MempoolConfig, n: u32, window: u32) -> Fill {
+    let mempool = Mempool::new(config.clone());
+    let mut ids = Vec::with_capacity(n as usize);
+    let mut input = out0(hash(0xff, 8));
+    let (mut first, mut last) = (Duration::ZERO, Duration::ZERO);
+    let (mut first_work, mut later_work) = (0u64, 0u64);
+    for k in 1..=n {
+        let id = hash(8, k);
+        let tx = tx_spending(id, input);
+        reset_work();
+        let t = Instant::now();
+        mempool
+            .add_tx(id, tx, 300)
+            .unwrap_or_else(|e| panic!("chained tx {k} of {n} was refused: {e}"));
+        let spent = t.elapsed();
+        let work = work_done();
+        if k <= window {
+            first += spent;
+            first_work = first_work.max(work);
+        } else {
+            later_work = later_work.max(work);
+            if k > n - window {
+                last += spent;
+            }
+        }
+        ids.push(id);
+        input = out0(id);
+    }
+    Fill {
+        mempool,
+        ids,
+        first,
+        last,
+        first_work,
+        later_work,
+    }
+}
+
 /// One chain fills the whole pool (the default `max_transactions`, 16 384),
 /// and every path a chain touches stays linear in it:
 ///
@@ -369,39 +423,41 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
     let n = cap as u32;
 
     // Admission, up to the pool's own limit. One add on top of a chain of
-    // depth D must not cost more as D grows. The work each add does is
-    // counted (`dugite_mempool::work_done`: every pool-map probe, dependency
-    // edge, fee-index insert and order-list operation), so the check does not
-    // depend on how loaded the host is: the most work any of the last `WINDOW`
-    // adds (depth ~16 000) did must not exceed the most any of the first
-    // `WINDOW` (depth < 1 024) did. Wall-clock time is reported, not asserted.
+    // depth D must not cost more as D grows. Two checks, because each sees
+    // what the other cannot:
+    //
+    // (a) Counted work, exact and independent of host load. Every collection
+    //     the pool keeps per tx counts the entries it probes, writes or scans
+    //     (`probe.rs`). The most work any add after the first `WINDOW` did
+    //     (depth 1 024 to 16 384) must not exceed the most any of the first
+    //     `WINDOW` did (depth < 1 024). It compares maxima, so it forbids
+    //     amortised work (a periodic compaction, a rebuild) inside the
+    //     compared range, on purpose: such a step is O(pool) in one add.
+    // (b) Wall clock, which sees a walk over a structure that is not
+    //     counted. The chain is filled `FILLS` times, each in a fresh pool.
+    //     The sum over the first `WINDOW` adds and the sum over the last
+    //     `WINDOW` adds are each taken as the MINIMUM over the fills: a
+    //     scheduler spike hits one fill and cannot inflate a minimum, while
+    //     a real O(depth) walk raises every fill.
     const WINDOW: u32 = 1024;
-    let mempool = Mempool::new(config.clone());
-    let mut ids = Vec::with_capacity(cap);
-    let mut input = out0(hash(0xff, 8));
-    let (mut first, mut last) = (Duration::ZERO, Duration::ZERO);
-    let (mut first_work, mut last_work) = (0u64, 0u64);
-    let start = Instant::now();
-    for k in 1..=n {
-        let id = hash(8, k);
-        let tx = tx_spending(id, input);
-        dugite_mempool::reset_work();
-        let t = Instant::now();
-        mempool
-            .add_tx(id, tx, 300)
-            .unwrap_or_else(|e| panic!("chained tx {k} of {n} was refused: {e}"));
-        let spent = t.elapsed();
-        let work = dugite_mempool::work_done();
-        if k <= WINDOW {
-            first += spent;
-            first_work = first_work.max(work);
-        } else if k > n - WINDOW {
-            last += spent;
-            last_work = last_work.max(work);
-        }
-        ids.push(id);
-        input = out0(id);
+    const FILLS: usize = 7;
+    let mut fills: Vec<(Duration, Duration)> = Vec::new();
+    for _ in 1..FILLS {
+        let f = fill_chain(&config, n, WINDOW);
+        fills.push((f.first, f.last));
     }
+    let start = Instant::now();
+    let Fill {
+        mempool,
+        ids,
+        first,
+        last,
+        first_work,
+        later_work,
+    } = fill_chain(&config, n, WINDOW);
+    fills.push((first, last));
+    let first_min = fills.iter().map(|f| f.0).min().expect("fills");
+    let last_min = fills.iter().map(|f| f.1).min().expect("fills");
     let admit = start.elapsed();
     assert_eq!(mempool.len(), cap);
     // The pool is full: the count, not the depth, refuses the next link.
@@ -453,17 +509,26 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
     assert_eq!(mempool.virtual_utxo_count(), 0);
 
     eprintln!(
-        "chain of {n}: admit {admit:?} (first {WINDOW} adds {first:?}, last {WINDOW} \
-         {last:?}; most work in one add: first {first_work}, last {last_work}); virtual-UTxO snapshot {snapshot:?}; revalidate (root mined) \
+        "chain of {n}: admit {admit:?} (best of {FILLS} fills, first {WINDOW} adds {first_min:?}, last {WINDOW} \
+         {last_min:?}; most work in one add: first {first_work}, later {later_work}); virtual-UTxO snapshot {snapshot:?}; revalidate (root mined) \
          {reval_keep:?}; revalidate (root spent, cascade) {reval_evict:?}; cascade on \
          root removal {cascade:?}"
     );
     assert!(first_work > 0, "the work counter counted nothing");
-    assert!(
-        last_work <= first_work,
-        "an add did {last_work} units of work in the last {WINDOW} adds and at most \
-         {first_work} in the first {WINDOW}: an add costs more on a deeper chain"
-    );
+    let mut failures = Vec::new();
+    if later_work > first_work {
+        failures.push(format!(
+            "(a) an add did {later_work} units of work after the first {WINDOW} adds and at \
+             most {first_work} within them: an add costs more on a deeper chain"
+        ));
+    }
+    if last_min > first_min * 8 + Duration::from_millis(50) {
+        failures.push(format!(
+            "(b) the last {WINDOW} adds took {last_min:?} at best over {FILLS} fills, the first \
+             {WINDOW} {first_min:?}: an add costs more on a deeper chain"
+        ));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(admit < Duration::from_secs(10), "admission took {admit:?}");
     assert!(
         reval_keep < Duration::from_secs(2),
