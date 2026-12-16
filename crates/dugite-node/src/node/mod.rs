@@ -13849,6 +13849,8 @@ mod startup_replay_tests;
 #[cfg(test)]
 mod stored_header_tests;
 #[cfg(test)]
+mod txsubmission_reply_match_tests;
+#[cfg(test)]
 mod utxo_pairing_tests;
 
 #[cfg(test)]
