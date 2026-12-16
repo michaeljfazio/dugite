@@ -965,7 +965,11 @@ mod tests {
         let (ret_h, reg_h) = (on_return.hash, on_regular.hash);
         let pool = pool(vec![on_return, on_regular]);
         let removed = sweep_with_block(&pool, &ls, &[f]);
-        assert_eq!(removed, vec![reg_h], "only the spender of the never-created output goes");
+        assert_eq!(
+            removed,
+            vec![reg_h],
+            "only the spender of the never-created output goes"
+        );
         assert!(pool.contains(&ret_h));
     }
 
