@@ -2261,6 +2261,27 @@ impl NodeMetrics {
             ));
         }
 
+        // Mempool submitters (process-wide, kept by `admit_when_room`): those queued for their
+        // turn, being judged, or parked for room, and those of them parked for room. A parked
+        // submitter holds the head of the queue, so a stuck one blocks every submission
+        // behind it: a gauge that stays above zero for long is the sign.
+        for (name, help, value) in [
+            (
+                "dugite_mempool_submitters_queued",
+                "Transaction submissions waiting for their turn, being judged, or parked for mempool room",
+                dugite_network::submitters_queued(),
+            ),
+            (
+                "dugite_mempool_submitters_parked",
+                "Transaction submissions parked waiting for mempool room (the head of the queue; the rest wait behind it)",
+                dugite_network::submitters_parked(),
+            ),
+        ] {
+            out.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {value}\n"
+            ));
+        }
+
         // Uptime gauge
         let uptime_secs = self.startup_instant.elapsed().as_secs();
         out.push_str(&format!(

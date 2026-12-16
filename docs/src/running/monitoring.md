@@ -294,6 +294,8 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_mempool_tx_count` | Number of transactions in the mempool |
 | `dugite_mempool_tx_max` | Maximum transaction capacity of the mempool |
 | `dugite_mempool_bytes` | Size of the mempool in bytes |
+| `dugite_mempool_submitters_queued` | Transaction submissions (peers and local clients) waiting for their turn, being judged, or parked for mempool room. Process-wide |
+| `dugite_mempool_submitters_parked` | Of those, the submissions parked because the pool has no room for the tx yet (Haskell's `addTx` waiting on the full pool). A submission parked at the head of the queue holds up those behind it, so a value above zero for a long time (the node also logs an INFO line for every minute a tx stays parked) means the pool is not draining |
 | `dugite_n2c_txs_submitted_total` / `_accepted_total` / `_rejected_total` | N2C local tx-submission outcomes |
 
 #### Ledger and governance

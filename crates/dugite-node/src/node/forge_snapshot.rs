@@ -92,8 +92,13 @@ impl UtxoLookup for LivePoolView<'_> {
 /// state threading only): a tx chained on an earlier pooled tx stays, and one that spends,
 /// reads or posts as collateral an output of a tx the pass removed goes too. It blocks for
 /// the whole pass: call it off the runtime's workers.
+///
+/// `_window` is the proof that the pass runs inside a sync window ([`dugite_mempool::
+/// Mempool::begin_sync`]): no submitter judges or inserts while it prunes the pool, and the
+/// waiters are woken when the window closes, not at the first eviction.
 pub(crate) fn revalidate_pool_after_rollback(
     pool: &dugite_mempool::Mempool,
+    _window: &dugite_mempool::SyncWindow,
     ledger: &LedgerState,
     ledger_era: dugite_primitives::era::Era,
     slot: u64,
@@ -455,6 +460,7 @@ mod tests {
     use dugite_primitives::transaction::*;
     use dugite_primitives::value::{Lovelace, Value};
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn output(lovelace: u64) -> TransactionOutput {
         TransactionOutput {
@@ -567,6 +573,17 @@ mod tests {
         pool
     }
 
+    /// The rollback pass as the node runs it: inside a sync window on the pool
+    /// ([`dugite_mempool::Mempool::begin_sync`]), without Phase-2 re-run.
+    fn rollback_pass(
+        pool: &Arc<dugite_mempool::Mempool>,
+        ls: &LedgerState,
+        slot: u64,
+    ) -> Vec<Hash32> {
+        let window = futures::executor::block_on(pool.begin_sync());
+        revalidate_pool_after_rollback(pool, &window, ls, Era::Conway, slot, &slot_config(), false)
+    }
+
     fn snapshot(pool: &dugite_mempool::Mempool, ls: &LedgerState, slot: u64) -> Vec<Hash32> {
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
         forge_snapshot(
@@ -614,21 +631,91 @@ mod tests {
         );
     }
 
+    /// How long the rollback's revalidation pass holds the sync window (which admission waits
+    /// for) over a pool filled to its byte capacity with valid txs on a real ledger, through the
+    /// real pass. This is longer than Haskell's hold: in ouroboros-consensus 5.4.0.1
+    /// `implSyncWithLedger` revalidates the pool OFF the state lock (`revalidateTxsFor` on a
+    /// `readTMVar` snapshot, `Update.hs` L549-590) and under it reapplies only the residual
+    /// (at most `syncDeltaCap` = 256 txs, L519-520, L651-683), so a submitter waits O(256)
+    /// reapplies there. dugite holds the state for the whole pass, O(pool): the interleavings a
+    /// submitter can see are the same (none inside the commit), the hold time is not.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rollback_pass_over_a_full_pool_is_timed() {
+        let mut ls = ledger();
+        let pool = Arc::new(dugite_mempool::Mempool::new(
+            dugite_mempool::MempoolConfig::default(),
+        ));
+        let mut n = 0u32;
+        loop {
+            let mut id = [0xE0u8; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let input = TransactionInput {
+                transaction_id: Hash32::from_bytes(id),
+                index: 0,
+            };
+            ls.utxo.utxo_set.insert(input.clone(), output(10_000_000));
+            let mut t = tx(0, input, 10_000_000, 400_000);
+            let mut h = [0xF0u8; 32];
+            h[..4].copy_from_slice(&n.to_be_bytes());
+            t.hash = Hash32::from_bytes(h);
+            t.witness_set.vkey_witnesses = vec![byron_fixture::witness(&t.hash)];
+            if pool.add_tx(t.hash, t, 300).is_err() {
+                break;
+            }
+            n += 1;
+        }
+        assert!(n > 100, "the pool filled to its byte capacity: {n} txs");
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        for rerun_phase2 in [false, true] {
+            let began = std::time::Instant::now();
+            let window = pool.begin_sync().await;
+            let removed = revalidate_pool_after_rollback(
+                &pool,
+                &window,
+                &ls,
+                Era::Conway,
+                slot,
+                &slot_config(),
+                rerun_phase2,
+            );
+            drop(window);
+            eprintln!(
+                "MEASURED rollback pass over a full pool: {n} txs, rerun_phase2={rerun_phase2}, \
+                 {} evicted, window held {:?}",
+                removed.len(),
+                began.elapsed()
+            );
+            assert!(
+                removed.is_empty(),
+                "every tx is valid on this ledger, so none leaves"
+            );
+        }
+    }
+
     /// The rollback revalidation on a real ledger and pool: a tx whose input the ledger holds
     /// stays, a tx whose input the rolled-back ledger no longer holds leaves, and a child
     /// spending the output of the kept tx stays (it resolves against the pool's outputs).
-    #[test]
-    fn the_rollback_revalidation_keeps_valid_and_chained_txs_and_drops_a_vanished_input() {
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_rollback_revalidation_keeps_valid_and_chained_txs_and_drops_a_vanished_input() {
         let ls = ledger();
         let valid = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
         let vanished = tx(0x02, outpoint(0xA9, 0), 10_000_000, 400_000);
         let child = tx(0x03, outpoint(0x01, 0), 9_600_000, 400_000);
         let (valid_h, vanished_h, child_h) = (valid.hash, vanished.hash, child.hash);
-        let pool = pool(vec![valid, vanished, child]);
+        let pool = Arc::new(pool(vec![valid, vanished, child]));
 
         let slot = ls.first_slot_of_epoch(4) + 10;
-        let removed =
-            revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false);
+        let window = pool.begin_sync().await;
+        let removed = revalidate_pool_after_rollback(
+            &pool,
+            &window,
+            &ls,
+            Era::Conway,
+            slot,
+            &slot_config(),
+            false,
+        );
+        drop(window);
         assert_eq!(removed, vec![vanished_h]);
         assert_eq!(pool.tx_hashes_ordered(), vec![valid_h, child_h]);
         assert_eq!(
@@ -669,10 +756,9 @@ mod tests {
         let a = tx(0x01, outpoint(0xA9, 0), 10_000_000, 400_000);
         let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
         let (a_h, c_h) = (a.hash, c.hash);
-        let pool = pool(vec![a, c]);
+        let pool = Arc::new(pool(vec![a, c]));
         let slot = ls.first_slot_of_epoch(4) + 10;
-        let removed =
-            revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false);
+        let removed = rollback_pass(&pool, &ls, slot);
         assert_eq!(removed, vec![a_h, c_h], "C read an output of the dropped A");
         assert!(pool.is_empty());
 
@@ -680,9 +766,8 @@ mod tests {
         let a = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
         let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
         let (a_h, c_h) = (a.hash, c.hash);
-        let kept = self::pool(vec![a, c]);
-        let removed =
-            revalidate_pool_after_rollback(&kept, &ls, Era::Conway, slot, &slot_config(), false);
+        let kept = Arc::new(self::pool(vec![a, c]));
+        let removed = rollback_pass(&kept, &ls, slot);
         assert!(
             removed.is_empty(),
             "a reader of a kept parent stays: {removed:?}"
@@ -757,10 +842,9 @@ mod tests {
         let b = tx(0x02, outpoint(0x01, 0), 9_600_000, 400_000);
         let c = tx(0x03, outpoint(0x02, 0), 9_200_000, 400_000);
         let all = vec![a.hash, b.hash, c.hash];
-        let pool = pool(vec![a, b, c]);
+        let pool = Arc::new(pool(vec![a, b, c]));
         let slot = ls.first_slot_of_epoch(4) + 10;
-        let removed =
-            revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false);
+        let removed = rollback_pass(&pool, &ls, slot);
         assert_eq!(removed, all);
         assert!(pool.is_empty());
     }
@@ -882,15 +966,8 @@ mod tests {
                 vec![plain_h]
             };
 
-            let after_rollback = pool(vec![voter.clone(), plain.clone()]);
-            let removed = revalidate_pool_after_rollback(
-                &after_rollback,
-                &ls,
-                Era::Conway,
-                slot,
-                &slot_config(),
-                false,
-            );
+            let after_rollback = Arc::new(pool(vec![voter.clone(), plain.clone()]));
+            let removed = rollback_pass(&after_rollback, &ls, slot);
             assert_eq!(
                 removed, expected_removed,
                 "rollback pass, elected={elected}"
@@ -966,7 +1043,7 @@ mod tests {
         let s = reader_of(0x24, outpoint(0xA6, 0), outpoint(0x21, 0), true);
         let valid: Vec<Hash32> = [&a, &b, &d, &e, &c].iter().map(|t| t.hash).collect();
         let dropped: Vec<Hash32> = [&p, &q, &r, &s].iter().map(|t| t.hash).collect();
-        let pool = pool(vec![a, p, b, q, d, r, e, s, c]);
+        let pool = Arc::new(pool(vec![a, p, b, q, d, r, e, s, c]));
 
         // The pass removes the dropped parent and every tx that reads or spends its outputs.
         let removed = if by_sweep {
@@ -974,7 +1051,7 @@ mod tests {
             let ctx = ls.mempool_validation_context();
             sweep_pool_after_block(&pool, &ls, slot, &consumed, &slot_config(), &ctx, false)
         } else {
-            revalidate_pool_after_rollback(&pool, &ls, Era::Conway, slot, &slot_config(), false)
+            rollback_pass(&pool, &ls, slot)
         };
         // Forge through the production snapshot path.
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);

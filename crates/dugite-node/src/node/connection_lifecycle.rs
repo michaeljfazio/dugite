@@ -184,6 +184,73 @@ pub(crate) const GENESIS_PARKED_DYNAMO_MARGIN_SLOTS: u64 = 2_000;
 // silent one on ANY network.
 const _: () = assert!(GENESIS_PARKED_DYNAMO_MARGIN_SLOTS < 25_920);
 
+/// The N2N TxSubmission2 responder: one task per connection, independent of every other protocol.
+pub(crate) fn txsubmission_server_task(
+    addr: SocketAddr,
+    mempool: Arc<Mempool>,
+    metrics: Arc<NodeMetrics>,
+    tx_validator: Arc<dyn TxValidator>,
+) -> ServerProtocolTaskFn {
+    Arc::new(move |mut channel, cancel: CancellationToken| {
+        let mempool = mempool.clone();
+        let metrics = metrics.clone();
+        let tx_validator = tx_validator.clone();
+        Box::pin(async move {
+            tokio::select! {
+                result = run_n2n_txsubmission_server(
+                    addr,
+                    &mut channel,
+                    mempool,
+                    metrics,
+                    tx_validator,
+                ) => {
+                    match result {
+                        Ok(stats) => {
+                            debug!(
+                                %addr,
+                                tx_ids = stats.tx_ids_received,
+                                txs_received = stats.txs_received,
+                                accepted = stats.txs_accepted,
+                                rejected = stats.txs_rejected,
+                                "txsubmission2 server: client done",
+                            );
+                            ServerProtocolOutcome::ClientDone
+                        }
+                        Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
+                    }
+                }
+                _ = cancel.cancelled() => {
+                    debug!(%addr, "txsubmission2 server cancelled");
+                    ServerProtocolOutcome::Cancelled
+                }
+            }
+        }) as Pin<Box<dyn Future<Output = ServerProtocolOutcome> + Send>>
+    })
+}
+
+/// The N2N KeepAlive responder.
+pub(crate) fn keepalive_server_task(addr: SocketAddr) -> ServerProtocolTaskFn {
+    Arc::new(move |mut channel, cancel: CancellationToken| {
+        Box::pin(async move {
+            tokio::select! {
+                result = dugite_network::KeepAliveServer::run(&mut channel) => {
+                    match result {
+                        Ok(count) => {
+                            debug!(%addr, count, "keepalive server: client done");
+                            ServerProtocolOutcome::ClientDone
+                        }
+                        Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
+                    }
+                }
+                _ = cancel.cancelled() => {
+                    debug!(%addr, "keepalive server cancelled");
+                    ServerProtocolOutcome::Cancelled
+                }
+            }
+        }) as Pin<Box<dyn Future<Output = ServerProtocolOutcome> + Send>>
+    })
+}
+
 /// Admit one transaction a TxSubmission2 (N2N) peer delivered: the body of the server's
 /// `on_tx` callback.
 ///
@@ -206,7 +273,7 @@ const _: () = assert!(GENESIS_PARKED_DYNAMO_MARGIN_SLOTS < 25_920);
 /// (ouroboros-consensus 5.4.0.1 `Shelley/Node/Serialisation.hs` L224-225), which is
 /// `unwrapCBORinCBOR` (`Shelley/Ledger/Mempool.hs` L285-290) and fails on "trailing bytes
 /// in CBOR-in-CBOR": a tx followed by any byte decodes in no era and is rejected.
-pub(crate) fn admit_n2n_tx(
+pub(crate) async fn admit_n2n_tx(
     addr: SocketAddr,
     era_id: u8,
     tx_hash: [u8; 32],
@@ -258,18 +325,35 @@ pub(crate) fn admit_n2n_tx(
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return TxAdmission::ConvictUndecodable;
     }
-    // `dispatchDecoder`, then `matchTx` (see [`super::serve::match_tx`]). A tx its tagged era's
-    // decoder refuses, or tagged for no era, is a codec failure: the TxSubmission2 codec fails
-    // and the connection to the peer ends, so the peer is convicted.
-    let matched = match validator.ledger_era_id() {
-        Some(ledger_era) => super::serve::match_tx(era_id, ledger_era, tx_bytes),
+    // `dispatchDecoder`: the tx is read by the era its envelope names. A tx that decoder
+    // refuses, or tagged for no era, is a codec failure: the TxSubmission2 codec fails and the
+    // connection to the peer ends, so the peer is convicted.
+    //
+    // `matchTx` (the ledger's era, [`super::serve::match_tx`]) is NOT run here: Haskell applies
+    // it when the tx is judged, at its turn (`HardFork/Combinator/Mempool.hs` `applyHelper`,
+    // called from `doAddTx`), against the ledger as it is then. The validator runs it on every
+    // attempt, under the turn, so a tx that waits for its turn or for room while a hard fork
+    // lands is judged against the era it is judged in, and `HardForkApplyTxErrWrongEra` is its
+    // verdict.
+    // The era the first attempt is applied in is the ledger's as it stands now when the bytes
+    // read there (`matchTx`), else the tagged era's; a wrong-era verdict is not given here.
+    let decoded = match validator.ledger_era_id() {
+        Some(ledger_era) => match super::serve::match_tx(era_id, ledger_era, tx_bytes) {
+            Err(super::serve::MatchTxError::WrongEra) => {
+                dugite_serialization::decode_transaction(era_id, tx_bytes)
+                    .map(|tx| (era_id, tx))
+                    .map_err(|e| e.to_string())
+            }
+            Ok(m) => Ok(m),
+            Err(super::serve::MatchTxError::Codec(reason)) => Err(reason),
+        },
         None => dugite_serialization::decode_transaction(era_id, tx_bytes)
             .map(|tx| (era_id, tx))
-            .map_err(|e| super::serve::MatchTxError::Codec(e.to_string())),
+            .map_err(|e| e.to_string()),
     };
-    let (tagged_era, tx) = match matched {
+    let (tagged_era, tx) = match decoded {
         Ok(m) => m,
-        Err(super::serve::MatchTxError::Codec(reason)) => {
+        Err(reason) => {
             debug!(
                 %addr,
                 tagged_era = era_id,
@@ -280,17 +364,6 @@ pub(crate) fn admit_n2n_tx(
                 .transactions_rejected
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return TxAdmission::ConvictUndecodable;
-        }
-        Err(super::serve::MatchTxError::WrongEra) => {
-            debug!(
-                %addr,
-                tagged_era = era_id,
-                "N2N tx rejected: wrong era (HardForkApplyTxErrWrongEra)"
-            );
-            tx_metrics
-                .transactions_rejected
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return TxAdmission::Rejected;
         }
     };
     {
@@ -326,7 +399,9 @@ pub(crate) fn admit_n2n_tx(
         // the insert (charged its full measure, under the remote fairness lock), keyed on the
         // verified canonical hash (== attested txid) rather than the wire. The mempool's
         // Phase-2 generation is read BEFORE each validation, and a validation the basis
-        // overtook is run again (`serve::validate_then_admit`).
+        // overtook is run again (`serve::validate_then_admit`). A tx the pool has no room for
+        // WAITS here, and the peer's whole exchange with it, until it fits: it is neither
+        // dropped nor acknowledged unhandled (`serve::validate_then_admit`).
         let canonical_hash = tx.hash;
         match super::serve::validate_then_admit(
             validator,
@@ -336,7 +411,9 @@ pub(crate) fn admit_n2n_tx(
             tx,
             size_bytes,
             dugite_mempool::TxOrigin::Remote,
-        ) {
+        )
+        .await
+        {
             Err(e) => {
                 debug!(
                     %addr,
@@ -356,7 +433,7 @@ pub(crate) fn admit_n2n_tx(
                 TxAdmission::Accepted
             }
             Ok(Err(e)) => {
-                if matches!(e, dugite_mempool::MempoolError::StaleBasis { .. }) {
+                if matches!(e, dugite_network::AdmitError::StaleBasis) {
                     debug!(
                         %addr,
                         tx_hash = %canonical_hash.to_hex(),
@@ -390,8 +467,10 @@ pub(crate) async fn run_n2n_txsubmission_server(
         let mempool = mempool.clone();
         move |txid: &[u8; 32]| mempool.contains(&dugite_primitives::hash::Hash32::from_bytes(*txid))
     };
-    let on_tx =
-        move |era_id: u8, tx_hash: [u8; 32], tx_bytes: Vec<u8>| -> dugite_network::TxAdmission {
+    // `admit_n2n_tx` may wait for room, so the callback returns its future.
+    let on_tx = move |era_id: u8, tx_hash: [u8; 32], tx_bytes: Vec<u8>| {
+        let (mempool, metrics, validator) = (mempool.clone(), metrics.clone(), validator.clone());
+        async move {
             admit_n2n_tx(
                 addr,
                 era_id,
@@ -401,7 +480,9 @@ pub(crate) async fn run_n2n_txsubmission_server(
                 &metrics,
                 validator.as_ref(),
             )
-        };
+            .await
+        }
+    };
     dugite_network::TxSubmissionServer::run(channel, known, on_tx).await
 }
 
@@ -4414,45 +4495,12 @@ impl ConnectionLifecycleManager {
     /// verification), and adds only valid ones to the mempool.
     /// Tracks received/validated/rejected metrics.
     fn make_txsubmission_server_task(&self, addr: SocketAddr) -> ServerProtocolTaskFn {
-        let mempool = self.mempool.clone();
-        let metrics = self.metrics.clone();
-        let tx_validator = self.tx_validator.clone();
-
-        Arc::new(move |mut channel, cancel: CancellationToken| {
-            let mempool = mempool.clone();
-            let metrics = metrics.clone();
-            let tx_validator = tx_validator.clone();
-            Box::pin(async move {
-                tokio::select! {
-                    result = run_n2n_txsubmission_server(
-                        addr,
-                        &mut channel,
-                        mempool,
-                        metrics,
-                        tx_validator,
-                    ) => {
-                        match result {
-                            Ok(stats) => {
-                                debug!(
-                                    %addr,
-                                    tx_ids = stats.tx_ids_received,
-                                    txs_received = stats.txs_received,
-                                    accepted = stats.txs_accepted,
-                                    rejected = stats.txs_rejected,
-                                    "txsubmission2 server: client done",
-                                );
-                                ServerProtocolOutcome::ClientDone
-                            }
-                            Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
-                        }
-                    }
-                    _ = cancel.cancelled() => {
-                        debug!(%addr, "txsubmission2 server cancelled");
-                        ServerProtocolOutcome::Cancelled
-                    }
-                }
-            }) as Pin<Box<dyn Future<Output = ServerProtocolOutcome> + Send>>
-        })
+        txsubmission_server_task(
+            addr,
+            self.mempool.clone(),
+            self.metrics.clone(),
+            self.tx_validator.clone(),
+        )
     }
 
     /// Create the KeepAlive server task closure.
@@ -4460,25 +4508,7 @@ impl ConnectionLifecycleManager {
     /// Responds to `MsgKeepAlive` pings from downstream peers with
     /// `MsgKeepAliveResponse` pongs.
     fn make_keepalive_server_task(&self, addr: SocketAddr) -> ServerProtocolTaskFn {
-        Arc::new(move |mut channel, cancel: CancellationToken| {
-            Box::pin(async move {
-                tokio::select! {
-                    result = dugite_network::KeepAliveServer::run(&mut channel) => {
-                        match result {
-                            Ok(count) => {
-                                debug!(%addr, count, "keepalive server: client done");
-                                ServerProtocolOutcome::ClientDone
-                            }
-                            Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
-                        }
-                    }
-                    _ = cancel.cancelled() => {
-                        debug!(%addr, "keepalive server cancelled");
-                        ServerProtocolOutcome::Cancelled
-                    }
-                }
-            }) as Pin<Box<dyn Future<Output = ServerProtocolOutcome> + Send>>
-        })
+        keepalive_server_task(addr)
     }
 
     /// Create the PeerSharing server task closure.
@@ -4844,6 +4874,27 @@ struct NoOpTxValidator;
 
 #[cfg(test)]
 impl TxValidator for NoOpTxValidator {
+    // No mempool, so no queue of submitters: an explicit empty turn.
+    fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+        Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+    }
+    fn admission_turn(
+        &self,
+        _remote: bool,
+    ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+        Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+    }
+    // No mempool, so no room that changes: a test double never reports "no room".
+    fn room_version(&self) -> u64 {
+        0
+    }
+    // No pool, and `room_changed` never resolves: the pair is never consulted.
+    fn room_size(&self) -> (usize, usize) {
+        (0, 0)
+    }
+    fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
     fn validate_tx(
         &self,
         _era_id: u16,
@@ -9206,8 +9257,48 @@ mod blockfetch_leftover_tests {
         }
     }
 
+    /// [`admit_n2n_tx`] run to completion on a throwaway runtime, for the tests whose validators
+    /// have no mempool to wait on.
+    fn admit_n2n_tx_blocking(
+        addr: SocketAddr,
+        era_id: u8,
+        tx_hash: [u8; 32],
+        tx_bytes: &[u8],
+        mempool: &Mempool,
+        metrics: &NodeMetrics,
+        validator: &dyn TxValidator,
+    ) -> dugite_network::TxAdmission {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime")
+            .block_on(admit_n2n_tx(
+                addr, era_id, tx_hash, tx_bytes, mempool, metrics, validator,
+            ))
+    }
+
     struct AcceptAll;
     impl TxValidator for AcceptAll {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+        }
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        // No pool, and `room_changed` never resolves: the pair is never consulted.
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn validate_tx(
             &self,
             _era_id: u16,
@@ -9247,7 +9338,7 @@ mod blockfetch_leftover_tests {
             let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
             let metrics = NodeMetrics::new();
             assert_eq!(
-                admit_n2n_tx(addr, era_id, hash, &exact, &mempool, &metrics, &AcceptAll),
+                admit_n2n_tx_blocking(addr, era_id, hash, &exact, &mempool, &metrics, &AcceptAll),
                 TxAdmission::Accepted,
                 "{name}: the exact tx is admitted"
             );
@@ -9256,7 +9347,9 @@ mod blockfetch_leftover_tests {
                 let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
                 let mut padded = exact.clone();
                 padded.extend_from_slice(junk);
-                let got = admit_n2n_tx(addr, era_id, hash, &padded, &mempool, &metrics, &AcceptAll);
+                let got = admit_n2n_tx_blocking(
+                    addr, era_id, hash, &padded, &mempool, &metrics, &AcceptAll,
+                );
                 // `unwrapCBORinCBOR`: "trailing bytes in CBOR-in-CBOR" is a codec failure, which
                 // ends the TxSubmission2 connection (the peer is convicted), not a mempool
                 // rejection.
@@ -9281,6 +9374,27 @@ mod blockfetch_leftover_tests {
     /// Records the era the validator was asked about.
     struct RecordEra(std::sync::Mutex<Vec<u16>>, Option<u16>);
     impl TxValidator for RecordEra {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+        }
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        // No pool, and `room_changed` never resolves: the pair is never consulted.
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn ledger_era_id(&self) -> Option<u16> {
             self.1
         }
@@ -9288,8 +9402,18 @@ mod blockfetch_leftover_tests {
         fn validate_tx(
             &self,
             era_id: u16,
-            _tx_bytes: &[u8],
+            tx_bytes: &[u8],
         ) -> Result<(), dugite_network::TxValidationError> {
+            // As the node's validator does under the turn: `matchTx` against the ledger era
+            // as it is when the tx is judged, `HardForkApplyTxErrWrongEra` when it cannot read it.
+            if let Some(ledger_era) = self.1 {
+                if matches!(
+                    crate::node::serve::match_tx(era_id, ledger_era, tx_bytes),
+                    Err(crate::node::serve::MatchTxError::WrongEra)
+                ) {
+                    return Err(dugite_network::TxValidationError::Other("wrong era".into()));
+                }
+            }
             self.0.lock().unwrap().push(era_id);
             Ok(())
         }
@@ -9318,7 +9442,7 @@ mod blockfetch_leftover_tests {
             let metrics = NodeMetrics::new();
             let validator = RecordEra(Default::default(), None);
             assert_eq!(
-                admit_n2n_tx(addr, era_id, hash, &exact, &mempool, &metrics, &validator),
+                admit_n2n_tx_blocking(addr, era_id, hash, &exact, &mempool, &metrics, &validator),
                 TxAdmission::Accepted,
                 "{vector}: admitted in its own era"
             );
@@ -9338,6 +9462,27 @@ mod blockfetch_leftover_tests {
         advance_first: usize,
     }
     impl TxValidator for AdvancesWhileValidating {
+        // No mempool, so no queue of submitters: an explicit empty turn.
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(dugite_network::AdmissionState::default()))
+        }
+        fn admission_turn(
+            &self,
+            _remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(dugite_network::AdmissionTurn::default()))
+        }
+        // No mempool, so no room that changes: a test double never reports "no room".
+        fn room_version(&self) -> u64 {
+            0
+        }
+        // No pool, and `room_changed` never resolves: the pair is never consulted.
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn room_changed(&self, _seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
         fn admission_stamp(&self) -> Option<u64> {
             Some(self.mempool.phase2_generation())
         }
@@ -9384,7 +9529,7 @@ mod blockfetch_leftover_tests {
                 advance_first,
             };
             assert_eq!(
-                admit_n2n_tx(addr, 6, hash, &exact, &mempool, &metrics, &v),
+                admit_n2n_tx_blocking(addr, 6, hash, &exact, &mempool, &metrics, &v),
                 want
             );
             assert_eq!(
@@ -9412,7 +9557,7 @@ mod blockfetch_leftover_tests {
             let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
             let validator = RecordEra(Default::default(), None);
             assert_eq!(
-                admit_n2n_tx(
+                admit_n2n_tx_blocking(
                     addr,
                     wrong,
                     hash,
@@ -9447,7 +9592,7 @@ mod blockfetch_leftover_tests {
             let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
             let validator = RecordEra(Default::default(), Some(6));
             assert_eq!(
-                admit_n2n_tx(
+                admit_n2n_tx_blocking(
                     addr,
                     0,
                     [0u8; 32],
@@ -9506,7 +9651,7 @@ mod blockfetch_leftover_tests {
         let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
         let validator = RecordEra(Default::default(), Some(conway));
         assert_eq!(
-            admit_n2n_tx(
+            admit_n2n_tx_blocking(
                 addr,
                 babbage,
                 *tx.hash.as_bytes(),
@@ -9534,7 +9679,7 @@ mod blockfetch_leftover_tests {
         let mempool = Mempool::new(dugite_mempool::MempoolConfig::default());
         let validator = RecordEra(Default::default(), Some(conway));
         assert_eq!(
-            admit_n2n_tx(
+            admit_n2n_tx_blocking(
                 addr,
                 babbage,
                 *tx.hash.as_bytes(),
