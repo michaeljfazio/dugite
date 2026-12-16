@@ -3504,6 +3504,7 @@ mod tests {
             rupd_monetary: None,
             rupd_snapshot: None,
             rupd_fold: Default::default(),
+            rupd_pulses: 0,
             pending_avvm_return: 0,
         }
     }
