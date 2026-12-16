@@ -143,6 +143,15 @@ pub(crate) fn revalidate_pool_after_rollback(
     )
 }
 
+/// The inputs a block's transactions spent, for the per-block sweep's cheap first pass.
+pub(crate) fn block_consumed_inputs(
+    txs: &[Transaction],
+) -> std::collections::HashSet<TransactionInput> {
+    txs.iter()
+        .flat_map(|tx| tx.body.inputs.iter().cloned())
+        .collect()
+}
+
 /// The per-block sweep (`post_block_apply_updates`): after a block is applied, every pooled tx
 /// that the new tip invalidates leaves the pool, in FIFO order. `consumed` is the set of
 /// inputs the block spent. Returns the hashes the sweep refused; their in-pool descendants
@@ -831,6 +840,129 @@ mod tests {
     #[test]
     fn the_block_sweep_removes_a_collateral_reader_of_a_dropped_tx() {
         sweep_removes_a_reader_of_a_dropped_tx(true);
+    }
+
+    /// A block tx whose Phase-2 verdict is `is_valid = false`: it names `regular` as an input and
+    /// `collateral` as collateral, and (with `with_return`) returns change to a collateral
+    /// return output. Its single regular output is NEVER created.
+    fn phase2_failed_tx(
+        tag: u8,
+        regular: TransactionInput,
+        collateral: TransactionInput,
+        with_return: bool,
+    ) -> Transaction {
+        let mut f = tx(tag, regular, 10_000_000, 400_000);
+        f.is_valid = false;
+        f.body.collateral = vec![collateral];
+        if with_return {
+            f.body.collateral_return = Some(output(9_000_000));
+        }
+        f
+    }
+
+    /// The ledger as the real apply leaves it after a block carrying `f` (Phase-2 failed):
+    /// the collateral is gone, the regular inputs are still there, and the collateral return
+    /// (if any) is at index `|outputs|` of `f`.
+    fn ledger_after_phase2_failed_tx(f: &Transaction) -> LedgerState {
+        let mut ls = ledger();
+        for c in &f.body.collateral {
+            ls.utxo.utxo_set.remove(c);
+        }
+        if let Some(ret) = &f.body.collateral_return {
+            ls.utxo.utxo_set.insert(
+                TransactionInput {
+                    transaction_id: f.hash,
+                    index: f.body.outputs.len() as u32,
+                },
+                ret.clone(),
+            );
+        }
+        ls
+    }
+
+    fn sweep_with_block(
+        pool: &dugite_mempool::Mempool,
+        ls: &LedgerState,
+        block_txs: &[Transaction],
+    ) -> Vec<Hash32> {
+        let consumed = block_consumed_inputs(block_txs);
+        let ctx = ls.mempool_validation_context();
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        sweep_pool_after_block(pool, ls, slot, &consumed, &slot_config(), &ctx, false)
+    }
+
+    /// The ledger consumes only the COLLATERAL of a tx whose Phase-2 verdict is false
+    /// (`Babbage.updateUTxOState`, `Phase2Invalid`), so a pooled tx that spends such a tx's
+    /// REGULAR input is still valid after the block and must stay. Run on the pre-block ledger,
+    /// where the consumed set is the only thing that can evict it, and on the post-block one.
+    #[test]
+    fn a_phase2_failed_block_tx_does_not_evict_a_pooled_spender_of_its_regular_input() {
+        for post_block_ledger in [false, true] {
+            let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), false);
+            let ls = if post_block_ledger {
+                ledger_after_phase2_failed_tx(&f)
+            } else {
+                ledger()
+            };
+            // P spends F's regular input (0xA1), which the ledger did NOT consume.
+            let p = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+            let p_h = p.hash;
+            let pool = pool(vec![p]);
+            let removed = sweep_with_block(&pool, &ls, &[f]);
+            assert!(
+                removed.is_empty() && pool.contains(&p_h),
+                "post_block_ledger={post_block_ledger}: P spends an input the ledger left \
+                 unspent and must stay; swept {removed:?}"
+            );
+        }
+    }
+
+    /// Control: the collateral IS consumed, so a pooled tx that spends it is evicted (on the
+    /// pre-block ledger the consumed set alone must do it).
+    #[test]
+    fn a_phase2_failed_block_tx_evicts_a_pooled_spender_of_its_collateral() {
+        for post_block_ledger in [false, true] {
+            let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), true);
+            let ls = if post_block_ledger {
+                ledger_after_phase2_failed_tx(&f)
+            } else {
+                ledger()
+            };
+            let q = tx(0x02, outpoint(0xA2, 0), 10_000_000, 400_000);
+            let q_h = q.hash;
+            let pool = pool(vec![q]);
+            let removed = sweep_with_block(&pool, &ls, &[f]);
+            assert_eq!(removed, vec![q_h], "post_block_ledger={post_block_ledger}");
+            assert!(pool.is_empty());
+        }
+    }
+
+    /// The collateral return is output number `|outputs|` of the failed tx (`mkCollateralTxIn`),
+    /// and it exists after the block; a pooled tx that spends it stays. The failed tx's regular
+    /// outputs are never created, so one that spends output 0 is evicted.
+    #[test]
+    fn a_pooled_tx_spending_the_collateral_return_of_a_phase2_failed_tx_stays() {
+        let f = phase2_failed_tx(0xF1, outpoint(0xA1, 0), outpoint(0xA2, 0), true);
+        let ls = ledger_after_phase2_failed_tx(&f);
+        assert_eq!(f.body.outputs.len(), 1);
+        let on_return = tx(0x03, outpoint(0xF1, 1), 9_000_000, 400_000);
+        let on_regular = tx(0x04, outpoint(0xF1, 0), 9_000_000, 400_000);
+        let (ret_h, reg_h) = (on_return.hash, on_regular.hash);
+        let pool = pool(vec![on_return, on_regular]);
+        let removed = sweep_with_block(&pool, &ls, &[f]);
+        assert_eq!(removed, vec![reg_h], "only the spender of the never-created output goes");
+        assert!(pool.contains(&ret_h));
+    }
+
+    /// Control: a Phase-2-valid block tx consumes its regular inputs.
+    #[test]
+    fn a_valid_block_tx_evicts_a_pooled_spender_of_its_input() {
+        let valid = tx(0x05, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let p = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+        let p_h = p.hash;
+        let pool = pool(vec![p]);
+        let removed = sweep_with_block(&pool, &ledger(), &[valid]);
+        assert_eq!(removed, vec![p_h]);
     }
 
     /// A chain [A rejected, B spends A, C spends B] reports all three removed, so the rollback's

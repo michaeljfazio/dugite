@@ -10720,11 +10720,7 @@ impl Node {
             )
         };
         if !self.mempool.is_empty() {
-            let consumed_inputs: std::collections::HashSet<_> = block
-                .transactions
-                .iter()
-                .flat_map(|tx| tx.body.inputs.iter().cloned())
-                .collect();
+            let consumed_inputs = forge_snapshot::block_consumed_inputs(&block.transactions);
             let tip_slot = block_slot;
             let ls = self.ledger_state.read().await;
             // #996: this is dugite-bp's OWN-FORGE path — the one that minted
