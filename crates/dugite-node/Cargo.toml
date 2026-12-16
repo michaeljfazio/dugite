@@ -76,6 +76,7 @@ parking_lot = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+dugite-mempool = { workspace = true, features = ["test-support"] }
 dugite-ledger = { workspace = true, features = ["test-fixtures"] }
 tempfile = { workspace = true }
 proptest = { workspace = true }
