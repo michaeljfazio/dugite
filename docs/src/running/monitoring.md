@@ -259,7 +259,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_network_magic` | 764824073=mainnet, 2=preview, 1=preprod |
 | `dugite_tip_age_seconds` | Seconds since the tip slot time |
 | `dugite_chainsync_idle_seconds` | Seconds since last ChainSync RollForward event |
-| `dugite_max_peer_tip_slot` | Highest tip slot advertised by any peer |
+| `dugite_max_peer_tip_slot` | Highest tip slot advertised by any peer (unvalidated, never decreases; display only, no node decision reads it) |
 | `dugite_ledger_replay_duration_seconds` | Duration of last ledger replay in seconds |
 | `dugite_gsm_state` | Genesis State Machine state: 0=PreSyncing, 1=Syncing, 2=CaughtUp |
 | `dugite_consensus_mode` | 0=Praos, 1=Ouroboros Genesis |

@@ -267,14 +267,37 @@ impl Node {
     /// era transitions (Byron→Shelley→...→Conway) with their respective
     /// slot durations.
     pub async fn current_wall_clock_slot(&self) -> Option<dugite_primitives::time::SlotNo> {
-        let genesis = self.shelley_genesis.as_ref()?;
+        match self.wall_clock_slot_for_tip_judgement().await {
+            super::WallClockSlot::At(slot) => Some(dugite_primitives::time::SlotNo(slot)),
+            super::WallClockSlot::PastHorizon | super::WallClockSlot::NoSystemStart => None,
+        }
+    }
+
+    /// The wall-clock slot, saying WHY there is none: no system start is
+    /// configured, or the wall clock is past the era history's horizon (or
+    /// before system start). The "at tip" judgement treats the two
+    /// differently: past the horizon the tip is too old (Haskell
+    /// `realDurationUntilTooOld` returns `Already` on `PastHorizon`), while
+    /// with no system start there is nothing to judge by.
+    pub(crate) async fn wall_clock_slot_for_tip_judgement(&self) -> super::WallClockSlot {
+        #[cfg(test)]
+        if let Some(slot) = self.wall_clock_slot_for_test {
+            return super::WallClockSlot::At(slot);
+        }
+        let Some(genesis) = self.shelley_genesis.as_ref() else {
+            return super::WallClockSlot::NoSystemStart;
+        };
+        let Ok(start) = chrono::DateTime::parse_from_rfc3339(&genesis.system_start) else {
+            return super::WallClockSlot::NoSystemStart;
+        };
         let system_start = dugite_primitives::time::SystemStart {
-            utc_time: chrono::DateTime::parse_from_rfc3339(&genesis.system_start)
-                .ok()?
-                .with_timezone(&chrono::Utc),
+            utc_time: start.with_timezone(&chrono::Utc),
         };
         let eh = self.era_history.read().await;
-        eh.wallclock_to_slot(chrono::Utc::now(), &system_start).ok()
+        match eh.wallclock_to_slot(chrono::Utc::now(), &system_start) {
+            Ok(slot) => super::WallClockSlot::At(slot.0),
+            Err(_) => super::WallClockSlot::PastHorizon,
+        }
     }
 
     /// Compute the POSIX wall-clock time (in ms) of an absolute slot.
@@ -3116,7 +3139,7 @@ pub(crate) const FORECAST_PARK_TIMEOUT_BULK: std::time::Duration =
 /// Select the forecast-park no-progress timeout.
 ///
 /// `network_tip_slot` is the highest tip any peer has reported
-/// (`metrics.get_peer_tip()`, a monotonic max). When it leads our
+/// (`metrics.max_advertised_peer_tip_untrusted()`, a monotonic max). When it leads our
 /// `local_tip_slot` by more than a (per-era) `stability_window`, the local
 /// ledger is legitimately behind the network — bulk catch-up — and a header
 /// beyond the forecast horizon is normal apply lag, so we wait patiently
@@ -3530,7 +3553,7 @@ pub(crate) async fn forecast_park_with_window(
     // at the immutable tip, deadlocking the sync). Park and wait instead.
     gsm_snapshot_rx: Option<&watch::Receiver<crate::gsm::GsmSnapshot>>,
     // Highest tip slot reported by any peer (global monotonic max,
-    // `metrics.get_peer_tip()`). In **Praos** mode the GSM is always
+    // `metrics.max_advertised_peer_tip_untrusted()`). In **Praos** mode the GSM is always
     // `CaughtUp`, so `gsm_snapshot_rx` never marks bulk sync — yet a Praos
     // from-genesis resync IS bulk sync and legitimately lags the header tip by
     // far more than a stability window. We compare this against our local tip
@@ -4294,15 +4317,11 @@ pub(crate) async fn read_intersect_reply(
                          residue (reused-mux)",
                     );
                 }
-                // Issue #904: record the peer's tip HERE, not only on
-                // RollForward. `should_skip_forge_for_catch_up` falls back to
-                // the wall clock while `peer_tip == 0`, which wedges a block
-                // producer restarted onto a stalled chain: it intersects fine
-                // but never receives a RollForward, because it is itself the
-                // node that would produce the next block. The intersection
-                // reply already carries the peer's tip, so there is no reason
-                // to keep guessing from the wall clock past this point.
-                metrics.update_peer_tip(tip_slot);
+                // The advertised tip feeds the `dugite_max_peer_tip_slot`
+                // gauge (display only; untrusted). It once also fed the forge
+                // gate (#904, then #1728); no forging or "at tip" decision
+                // reads it now.
+                metrics.record_advertised_peer_tip(tip_slot);
                 info!(
                     %peer_addr,
                     point = %prim_point,
@@ -4331,10 +4350,8 @@ pub(crate) async fn read_intersect_reply(
                     tip_block_number,
                     "ChainSync MsgIntersectNotFound",
                 );
-                // #904: NotFound carries the peer's tip too. We have no
-                // intersection yet, but we do now know where the peer is, and
-                // that beats the wall-clock fallback in the forge gate.
-                metrics.update_peer_tip(tip_slot);
+                // NotFound carries the peer's tip too (display only).
+                metrics.record_advertised_peer_tip(tip_slot);
                 return Ok(None);
             }
             other => match classify_intersect_response(&other) {
@@ -5702,7 +5719,7 @@ pub async fn chainsync_client_task(
                                 // detect Praos bulk sync (behind the network) and
                                 // use the patient timeout, so a transient apply
                                 // stall does not churn the whole peer set.
-                                metrics.get_peer_tip(),
+                                metrics.max_advertised_peer_tip_untrusted(),
                                 // Byron headers are bounded by 2k slots (Haskell's Byron
                                 // forecast); every other era by 3k/f.
                                 is_byron_wrapped_header(&header).then_some(security_param),
@@ -5831,7 +5848,7 @@ pub async fn chainsync_client_task(
                             entry.tip_slot = tip_slot;
                             entry.tip_hash = tip_hash;
                             entry.tip_block_number = tip_block_number;
-                            metrics.update_peer_tip(tip_slot);
+                            metrics.record_advertised_peer_tip(tip_slot);
                             if let Some(ph) = new_pending {
                                 entry.pending_headers.push(ph);
                             }
@@ -6324,7 +6341,7 @@ pub async fn chainsync_client_task(
 
                         // Remove headers after the rollback point and read the
                         // post-trim length so refill can be hysteresis-gated.
-                        metrics.update_peer_tip(tip_slot);
+                        metrics.record_advertised_peer_tip(tip_slot);
                         let pending_count = {
                             let mut chains = candidate_chains.write().await;
                             if let Some(entry) = chains.get_mut(&peer_addr) {
@@ -7589,26 +7606,17 @@ mod chainsync_task_tests {
         );
     }
 
-    /// Issue #904 — the intersection reply must seed `max_peer_tip_slot`.
-    ///
-    /// `should_skip_forge_for_catch_up` treats `peer_tip == 0` as "no peer has
-    /// reported yet" and falls back to comparing our tip against the WALL
-    /// CLOCK. That fallback is only sound before the first ChainSync round.
-    ///
-    /// A block producer restarted onto a stalled chain (devnet, or any network
-    /// whose forgers are all down) reaches an intersection but then receives no
-    /// RollForward — nothing is producing blocks, because this node is what
-    /// would produce them. Pre-fix, `peer_tip` stayed 0, the gate compared
-    /// wall-clock against a static tip, concluded it was hundreds of slots
-    /// behind, and silently skipped every leadership check forever. The chain
-    /// never recovered.
-    ///
-    /// `MsgIntersectFound` carries the peer's tip. Once we have it, it is
-    /// strictly better information than the wall clock and must be recorded.
+    /// The intersection reply records the peer's advertised tip in
+    /// `max_peer_tip_slot` (the `dugite_max_peer_tip_slot` gauge, display
+    /// only: no forging or "at tip" decision reads it).
     #[tokio::test]
     async fn read_intersect_reply_seeds_peer_tip_from_intersection() {
         let metrics = crate::metrics::NodeMetrics::new();
-        assert_eq!(metrics.get_peer_tip(), 0, "precondition: no peer tip yet");
+        assert_eq!(
+            metrics.max_advertised_peer_tip_untrusted(),
+            0,
+            "precondition: no peer tip yet"
+        );
 
         let found = enc(&ChainSyncMessage::MsgIntersectFound {
             point: CodecPoint::Origin,
@@ -7623,9 +7631,9 @@ mod chainsync_task_tests {
             "expected IntersectFound, got {res:?}"
         );
         assert_eq!(
-            metrics.get_peer_tip(),
+            metrics.max_advertised_peer_tip_untrusted(),
             65,
-            "IntersectFound.tip_slot must seed max_peer_tip_slot (#904)"
+            "IntersectFound.tip_slot must seed max_peer_tip_slot"
         );
 
         // IntersectNotFound also carries the peer's tip — record it too, and
@@ -7641,7 +7649,7 @@ mod chainsync_task_tests {
             Ok(None)
         ));
         assert_eq!(
-            metrics.get_peer_tip(),
+            metrics.max_advertised_peer_tip_untrusted(),
             90,
             "IntersectNotFound must seed it too"
         );
@@ -7655,32 +7663,53 @@ mod chainsync_task_tests {
         });
         let mut ch = preload_chainsync_channel(vec![older]);
         let _ = read_intersect_reply(&mut ch, test_addr(), 16, &metrics).await;
-        assert_eq!(metrics.get_peer_tip(), 90, "peer tip must stay monotonic");
+        assert_eq!(
+            metrics.max_advertised_peer_tip_untrusted(),
+            90,
+            "peer tip must stay monotonic"
+        );
     }
 
-    /// Issue #904 — the wedge itself, at the pure-gate level.
+    /// Issue #904 — a block producer restarted onto a stalled chain, at the
+    /// pure-gate level, now judged as Haskell judges it: by its OWN tip
+    /// against the wall clock, with no peer tip.
     ///
-    /// Restarted BP: our tip is slot 65, the peer's tip is ALSO 65 (the chain
-    /// is stalled and we are exactly at it), but the wall clock has run on to
-    /// 817 because ~12 minutes of real time passed while we were down.
+    /// Our tip is slot 65 and nothing else forges. Inside the forecast range
+    /// (`wall < 65 + 1 + 3k/f`) the node must check leadership: it is what
+    /// would produce the next block. Past it, Haskell's forge loop leaves at
+    /// `TraceNoLedgerView` (`NodeKernel/Forge.hs:343-351`), and so does ours;
+    /// #904's own numbers (wall clock 817, 752 slots on) are past it, where
+    /// `try_forge_block_at`'s `TraceNoLedgerView` step refused them before this
+    /// gate changed too.
     #[test]
     fn forge_gate_does_not_wedge_when_at_a_stalled_chain_tip() {
         use crate::node::should_skip_forge_for_catch_up;
         let stability_window = 240; // ceil(3k/f) for devnet k=40 f=0.5
-        let tip_slot = 65;
-        let wall_clock = 817;
+        let tip_slot = Some(65);
 
-        // Pre-fix: peer_tip never populated -> wall-clock fallback -> wedge.
-        assert!(
-            should_skip_forge_for_catch_up(tip_slot, 0, wall_clock, stability_window),
-            "documents the pre-fix behaviour: with no peer tip the gate skips"
-        );
-
-        // Post-fix: the intersection told us the peer is at 65, same as us.
-        assert!(
-            !should_skip_forge_for_catch_up(tip_slot, 65, wall_clock, stability_window),
-            "with the peer tip known and equal to ours we are AT the tip and must forge (#904)"
-        );
+        // The devnet round's 90 s stop: well inside the range.
+        assert!(!should_skip_forge_for_catch_up(
+            tip_slot,
+            65 + 150,
+            stability_window
+        ));
+        // Last forecastable slot: 65 + 240 (maxFor = 65 + 1 + 240, exclusive).
+        assert!(!should_skip_forge_for_catch_up(
+            tip_slot,
+            65 + 240,
+            stability_window
+        ));
+        // First slot without a ledger view.
+        assert!(should_skip_forge_for_catch_up(
+            tip_slot,
+            65 + 241,
+            stability_window
+        ));
+        assert!(should_skip_forge_for_catch_up(
+            tip_slot,
+            817,
+            stability_window
+        ));
     }
 
     /// A clean connection (only the intersect reply) is byte-identical behavior.
