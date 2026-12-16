@@ -10720,7 +10720,6 @@ impl Node {
             )
         };
         if !self.mempool.is_empty() {
-            let consumed_inputs = forge_snapshot::block_consumed_inputs(&block.transactions);
             let tip_slot = block_slot;
             let ls = self.ledger_state.read().await;
             // #996: this is dugite-bp's OWN-FORGE path — the one that minted
@@ -10784,7 +10783,7 @@ impl Node {
                 &self.mempool,
                 &ls,
                 tip_slot.0,
-                &consumed_inputs,
+                &block.transactions,
                 &slot_config,
                 &ctx,
                 rerun_phase2,
