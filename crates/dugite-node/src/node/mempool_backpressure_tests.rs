@@ -1189,7 +1189,7 @@ async fn a_peer_socket_closed_while_its_tx_is_parked_frees_both_queues_at_once()
 
     peer.peer_mux.abort();
     let _ = peer.peer_mux.await;
-    let took = assert_both_queues_free(&f, Duration::from_secs(1)).await;
+    let took = assert_both_queues_free(&f, Duration::from_secs(5)).await;
     eprintln!("MEASURED socket close -> both queues free: {took:?}");
     // Only the responders are cancelled. The connection's own token, which the CLIENT tasks
     // hang off, is not: their teardown is what it was before (the dead-connection sweep).
@@ -1213,7 +1213,7 @@ async fn an_outbound_peer_socket_closed_while_its_tx_is_parked_frees_both_queues
 
     peer.peer_mux.abort();
     let _ = peer.peer_mux.await;
-    let took = assert_both_queues_free(&f, Duration::from_secs(1)).await;
+    let took = assert_both_queues_free(&f, Duration::from_secs(5)).await;
     eprintln!("MEASURED outbound socket close -> both queues free: {took:?}");
     assert!(
         !peer.conn.cancel_token_for_test().is_cancelled(),

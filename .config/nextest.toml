@@ -27,8 +27,8 @@ slow-timeout = { period = "180s", terminate-after = 2, grace-period = "10s" }
 [profile.ci.junit]
 path = "junit.xml"
 
-# The mempool admission-linearity test prints its LINEARITY_RATIO line on every run; show it for
-# a passing run too, so the CI log carries the measured margin. Scoped to that one test.
+# The mempool linearity tests print a LINEARITY_RATIO / CASCADE_RATIO line on every run; show it for
+# a passing run too, so the CI log carries the measured margin. Scoped to those two tests.
 [[profile.ci.overrides]]
-filter = 'test(a_chain_filling_the_pool_stays_linear_on_every_path)'
+filter = 'test(a_chain_filling_the_pool_stays_linear_on_every_path) | test(a_dag_filling_the_pool_cascades_in_linear_time)'
 success-output = "immediate"

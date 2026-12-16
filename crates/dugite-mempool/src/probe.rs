@@ -26,6 +26,37 @@ mod plain {
 #[cfg(not(test))]
 pub(crate) use plain::*;
 
+/// How many submissions have found an admission lock held and are about to wait for it. A
+/// zero-sized no-op outside this crate's unit tests; in them an atomic count that a test waits on
+/// to know every submitter has reached the lock, without a clock.
+#[cfg(not(test))]
+pub(crate) struct LockWaits;
+
+#[cfg(not(test))]
+impl LockWaits {
+    pub(crate) const fn new() -> Self {
+        Self
+    }
+    #[inline(always)]
+    pub(crate) fn about_to_block(&self) {}
+}
+
+#[cfg(test)]
+pub(crate) struct LockWaits(std::sync::atomic::AtomicUsize);
+
+#[cfg(test)]
+impl LockWaits {
+    pub(crate) const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+    pub(crate) fn about_to_block(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub(crate) fn count(&self) -> usize {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 #[cfg(test)]
 pub(crate) use counted::*;
 
