@@ -1534,6 +1534,27 @@ impl VolatileDB {
         self.selected_chain.iter().any(|h| h == hash)
     }
 
+    /// The newest `max` blocks of the selected chain, newest first, as
+    /// `(hash, slot, prev_hash)`, plus whether the walk reached the oldest
+    /// selected block (`true`) rather than stopping at `max`.
+    ///
+    /// Reads only the in-memory metadata (no block bytes are copied). The walk
+    /// stops early at a selected hash whose block is missing, and reports that
+    /// as reaching the end: the fragment is anchored below that point.
+    pub fn selected_chain_newest_first(&self, max: usize) -> (Vec<(Hash32, u64, Hash32)>, bool) {
+        let mut out = Vec::with_capacity(max.min(self.selected_chain.len()));
+        for hash in self.selected_chain.iter().rev() {
+            if out.len() >= max {
+                return (out, false);
+            }
+            match self.blocks.get(hash) {
+                Some(blk) => out.push((*hash, blk.slot, blk.prev_hash)),
+                None => return (out, true),
+            }
+        }
+        (out, true)
+    }
+
     /// Walk backwards via `prev_hash` from `start_hash` looking for the first
     /// block whose hash appears on `selected_chain`.  Returns
     /// `Some((slot, hash, block_no))` for the first hit, or `None` if no
