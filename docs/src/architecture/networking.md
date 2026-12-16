@@ -111,6 +111,11 @@ The TxSubmission2 mini-protocol propagates transactions between peers:
 - Flow-controlled transaction exchange with ack/req counts
 - Inflight tracking per peer
 - Mempool integration for serving transaction IDs and bodies
+- Backpressure: a transaction a peer delivers while the mempool is full is held, not dropped.
+  The inbound side asks that peer for nothing more, and acknowledges none of the batch, until the
+  transaction has been admitted (or rejected by the ledger, judged again against the ledger as it
+  is once there is room). This is what `cardano-node` does while `mempoolAddTxs` blocks; the peer
+  is idle meanwhile, a state with no protocol timeout.
 
 ### KeepAlive
 
@@ -207,6 +212,11 @@ Submits transactions from local clients to the node's mempool:
 | `MsgRejectTx` | Transaction rejected with reason |
 
 Submitted transactions undergo both Phase-1 (structural) and Phase-2 (Plutus script) validation before mempool admission.
+
+When the mempool has no room the client simply waits, as with `cardano-node`: nothing is sent
+until the transaction is admitted (`MsgAcceptTx`) or the ledger rejects it (`MsgRejectTx`). Waiting
+submitters queue in arrival order, and a local client is served ahead of the peers queued behind
+another peer's transaction. The UTxO-RPC `SubmitTx` waits the same way.
 
 ### LocalTxMonitor
 

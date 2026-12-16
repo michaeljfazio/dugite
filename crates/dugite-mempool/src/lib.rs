@@ -5,7 +5,7 @@ use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionO
 use dugite_primitives::value::Lovelace;
 use parking_lot::{Mutex, RwLock};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, trace, warn};
@@ -227,13 +227,94 @@ struct MempoolEntry {
 /// efficient block production. The index uses cross-multiplication
 /// comparison to avoid precision loss from integer division.
 ///
+/// A submitter's place in the queue [`Mempool::enter_admission_queue`] hands out; it is held
+/// for as long as this lives.
+#[must_use = "the place in the queue is given up when this drops"]
+pub struct AdmissionTurn {
+    // Struct fields drop in declaration order: the global turn is released first, then the
+    // remote one, as Haskell's nested `withMVar`s release (`Mempool/Update.hs` L98-110, the
+    // inner `AllFifo` before the outer `RemoteFifo`).
+    _all: tokio::sync::OwnedMutexGuard<()>,
+    _remote: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// The exclusion between an admission and a ledger sync: Haskell's mempool state (the
+/// `TMVar` of `Impl/Common.hs`, `withTMVar`'d by `doAddTx` at `Update.hs` L207 and L431 and by
+/// `implSyncWithLedger` at L651-683). See [`Mempool::lock_state`] and [`Mempool::begin_sync`].
+#[must_use = "the exclusion is given up when this drops"]
+pub struct StateGuard {
+    _state: tokio::sync::OwnedMutexGuard<()>,
+}
+
+/// A ledger sync in progress on the pool: the removal of what a block included, the revalidation
+/// of the rest, the rollback's revalidation. Haskell's `implSyncWithLedger` commits all of it in
+/// one step under the state lock (`Update.hs` L651-683), so no submitter ever judges a tx
+/// against the pool half-way through it, and no parked adder is woken before the commit.
+/// While this lives
+///
+/// * no admission holds [`StateGuard`], nor can take it, so a submitter's judgement (its
+///   snapshot of the ledger and of the pool) and its insert are wholly before the sync or
+///   wholly after it;
+/// * the room signal is held back, and sent once, when this drops, if the pool's (count,
+///   bytes) is not what it was when the sync began.
+#[must_use = "the sync ends, and the waiters are woken, when this drops"]
+pub struct SyncWindow {
+    mempool: Arc<Mempool>,
+    began_with: (usize, usize),
+    began_at: std::time::Instant,
+    _state: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for SyncWindow {
+    fn drop(&mut self) {
+        // The flag goes first and the pair is read after it: a removal that saw the flag set
+        // changed the pair before this read; one that saw it clear signals for itself.
+        self.mempool.sync_open.store(false, Ordering::SeqCst);
+        let held = self.began_at.elapsed();
+        let changed = self.mempool.room_size() != self.began_with;
+        if held > std::time::Duration::from_secs(1) {
+            info!(
+                held_ms = held.as_millis() as u64,
+                "Mempool: a ledger sync held the pool for over a second; a submission that \
+                 arrived meanwhile waited for it"
+            );
+        } else if changed {
+            debug!(
+                held_ms = held.as_millis() as u64,
+                "Mempool: ledger sync finished"
+            );
+        } else {
+            // One per applied block, empty pool or not: not worth a line at debug.
+            trace!(
+                held_ms = held.as_millis() as u64,
+                "Mempool: ledger sync finished, pool unchanged"
+            );
+        }
+        if changed {
+            self.mempool.signal_room();
+        }
+        // `_state` drops after this body: the woken submitters find the exclusion free.
+    }
+}
+
+/// What one removal gives back to the pool's accounts.
+struct Released {
+    count: usize,
+    bytes: usize,
+    measure_bytes: usize,
+    ex_mem: u64,
+    ex_steps: u64,
+    ref_scripts_bytes: usize,
+}
+
 /// Capacity is enforced across multiple dimensions: transaction count,
 /// total bytes, execution units (mem + steps), and reference script bytes.
 /// A transaction that does not fit is refused and nothing is evicted: as in
 /// Haskell (`pureTryAddTx`, ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
 /// L423-425), the pool's content changes only when a block is applied, a tx expires
-/// or revalidation drops it. (Haskell blocks the submitter until there is room; that
-/// is not implemented here, so the submitter is refused.)
+/// or revalidation drops it. Haskell blocks the submitter until there is room: the node's
+/// submission paths do the same, through [`Mempool::enter_admission_queue`] and
+/// [`Mempool::room_changed`]; [`MempoolError::Full`] is what the insert itself says.
 ///
 /// Input-conflict checking is enforced at admission: a new transaction whose
 /// inputs overlap with any existing mempool transaction is rejected immediately
@@ -309,6 +390,45 @@ pub struct Mempool {
     remote_fifo: Mutex<()>,
     /// Fairness mutex for all submissions — local acquires only this, remote acquires both
     all_fifo: Mutex<()>,
+    /// The submitters' turn queue, remote half: one submitter at a time may wait for room, and
+    /// the rest queue behind it in arrival order (a fair `tokio` mutex is a FIFO). Haskell's
+    /// `mpEnvAddTxsRemoteFifo` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+    /// L98-104): a remote peer's submitter waits on it and then on `all_turn`.
+    ///
+    /// These are NOT `remote_fifo` / `all_fifo`, which serialise only the instant of an insert
+    /// and the revalidation pass. A submitter holds its turn across the validation and across
+    /// the wait for room, and the validation reads the ledger; holding an insert lock there
+    /// would take the ledger read behind a queued block-apply writer while the rollback pass
+    /// holds that read and waits for the insert lock.
+    remote_turn: Arc<tokio::sync::Mutex<()>>,
+    /// The submitters' turn queue, global half: every submitter waits on it (`mpEnvAddTxsAllFifo`,
+    /// L101, L106); a local client takes this one only, so it is served before the remote
+    /// submitters queued on `remote_turn`.
+    all_turn: Arc<tokio::sync::Mutex<()>>,
+    /// The pool's STATE exclusion (Haskell's mempool state `TMVar`, `Impl/Common.hs`): held by a
+    /// submitter from the moment it reads the ledger and the pool to judge a tx until the tx is
+    /// inserted or found not to fit, and RELEASED while it waits for room, and held by a
+    /// ledger sync (the post-block sweep, the rollback's revalidation) for the whole of it.
+    /// Haskell's `retry` in `implAddTx` gives up the state lock while the adder waits, which is
+    /// what lets the sync that frees the room run.
+    ///
+    /// It is NOT one of the turns: a submitter holds those WHILE it waits, so a sync that took
+    /// them would wait for the very room it is about to free.
+    ///
+    /// Lock order, everywhere: turns, then this, then the ledger / era-history / basis locks,
+    /// then `remote_fifo`, `all_fifo`. A sync takes this before the ledger lock it reads, and
+    /// nothing that holds the ledger lock (the writer of a block) takes this, so no cycle.
+    state: Arc<tokio::sync::Mutex<()>>,
+    /// Whether a [`SyncWindow`] is open: the room signal is held back until it closes.
+    sync_open: AtomicBool,
+    /// Advanced whenever the pool's (tx count, total bytes) can have changed by a removal: a tx
+    /// leaves it (a block, an expiry, a revalidation, a rollback drain). A submitter waiting
+    /// for room parks until it moves (Haskell's `check $ isMempoolSize is /= prevSize`,
+    /// ouroboros-consensus 5.4.0.1 `Mempool/Update.hs` L202-205, where `isMempoolSize` is the
+    /// (count, bytes) pair). A capacity change alone does NOT advance it: Haskell's sync
+    /// recomputes `isCapacity` but a parked adder only re-checks when the size changes, so a tx
+    /// parked on an empty pool stays parked even once the capacity would admit it.
+    room: tokio::sync::watch::Sender<u64>,
     /// Notifies waiting TxSubmission2 clients when new transactions arrive.
     /// Uses `notify_waiters()` so all blocked peers wake simultaneously.
     tx_notify: Arc<tokio::sync::Notify>,
@@ -420,6 +540,11 @@ impl Mempool {
             capacity_override: RwLock::new(None),
             remote_fifo: Mutex::new(()),
             all_fifo: Mutex::new(()),
+            remote_turn: Arc::new(tokio::sync::Mutex::new(())),
+            all_turn: Arc::new(tokio::sync::Mutex::new(())),
+            state: Arc::new(tokio::sync::Mutex::new(())),
+            sync_open: AtomicBool::new(false),
+            room: tokio::sync::watch::channel(0).0,
             tx_notify: Arc::new(tokio::sync::Notify::new()),
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
             phase2_generation: AtomicU64::new(0),
@@ -456,6 +581,177 @@ impl Mempool {
             TxOrigin::Local,
             validated_at,
         )
+    }
+
+    /// Take a place in the submitters' queue, and keep it until the returned [`AdmissionTurn`]
+    /// drops. A remote peer's submitter waits for the remote turn and then the global one, a
+    /// local client's for the global one only: Haskell's `implAddTx` (ouroboros-consensus
+    /// release-5.4.0.1 `Mempool/Update.hs` L82-110). The holder is the one submitter that may
+    /// wait for room (see [`Self::room_changed`]); the others wait their turn, in order, so a
+    /// small tx cannot repeatedly overtake a large one that is waiting for room.
+    ///
+    /// Dropping the future before it completes, or the turn after it, gives the place up.
+    pub async fn enter_admission_queue(&self, origin: TxOrigin) -> AdmissionTurn {
+        let remote = match origin {
+            TxOrigin::Remote => Some(self.remote_turn.clone().lock_owned().await),
+            TxOrigin::Local => None,
+        };
+        let all = self.all_turn.clone().lock_owned().await;
+        AdmissionTurn {
+            _all: all,
+            _remote: remote,
+        }
+    }
+
+    /// Take the pool's state exclusion for one judgement-and-insert of a submitter (the caller
+    /// holds its [`AdmissionTurn`]). Hold it from before the ledger and the pool are read for
+    /// the judgement until the tx is inserted or does not fit, and drop it BEFORE waiting for
+    /// room: Haskell holds the state across `doAddTx` and gives it up in `retry`
+    /// (`Update.hs` L207, L431; L202-205). While it is held no ledger sync runs.
+    pub async fn lock_state(&self) -> StateGuard {
+        StateGuard {
+            _state: self.state.clone().lock_owned().await,
+        }
+    }
+
+    /// Open a ledger sync on the pool: wait for the submitter that is judging or inserting, and
+    /// keep every other out until the returned [`SyncWindow`] drops. Take it BEFORE the first
+    /// removal of the sync and before the ledger lock the sync reads, and keep it to the last
+    /// (see the lock order on the `state` field); Haskell's `implSyncWithLedger` is the same one
+    /// step (`Mempool/Update.hs` L651-683).
+    ///
+    /// Not re-entrant: a sync that opens another deadlocks.
+    pub async fn begin_sync(self: &Arc<Self>) -> SyncWindow {
+        let state = self.state.clone().lock_owned().await;
+        self.sync_open.store(true, Ordering::SeqCst);
+        SyncWindow {
+            mempool: self.clone(),
+            began_with: self.room_size(),
+            began_at: std::time::Instant::now(),
+            _state: state,
+        }
+    }
+
+    /// A counter that moves whenever the pool's (count, bytes) can have changed by a removal.
+    /// Read it BEFORE trying to admit a tx, and hand it to [`Self::room_changed`] if the tx
+    /// did not fit. A capacity change does not move it.
+    pub fn room_version(&self) -> u64 {
+        *self.room.borrow()
+    }
+
+    /// Resolves once the counter has moved since `seen` was read (immediately if it already
+    /// has). The caller then compares [`Self::room_size`] with the pair it parked on, and
+    /// judges the tx again only if that differs.
+    pub async fn room_changed(&self, seen: u64) {
+        let mut rx = self.room.subscribe();
+        // The sender lives in `self`, so the channel cannot close while this runs.
+        let _ = rx.wait_for(|version| *version != seen).await;
+    }
+
+    /// The pool's (tx count, total bytes): Haskell's `isMempoolSize` (`msNumTxs`, `msNumBytes`),
+    /// the pair a parked adder compares against the one it parked on (`Update.hs` L202-205).
+    pub fn room_size(&self) -> (usize, usize) {
+        (
+            self.tx_count.load(Ordering::Relaxed),
+            self.total_measure_bytes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Notify the waiters without the pool's size having changed, to prove a stray wake
+    /// does not re-judge a parked tx.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn signal_room_for_test(&self) {
+        self.signal_room();
+    }
+
+    fn signal_room(&self) {
+        // Inside a ledger sync the waiters are woken once, at its end ([`SyncWindow`]).
+        if self.sync_open.load(Ordering::SeqCst) {
+            return;
+        }
+        self.room.send_modify(|version| *version += 1);
+    }
+
+    // The mutation chokepoints. Everything that changes what the pool holds going down is done
+    // in exactly one of `release_totals` / `reset_totals`, and each signals the waiters itself
+    // (Haskell wakes a parked adder only when (count, bytes) changes, `Update.hs` L202-205), so
+    // no removal path (block inclusion, expiry, revalidation, a cascade, a drain) can free room
+    // without waking them, and a future one cannot forget to. `set_limits` does not signal:
+    // a capacity change is not a size change. `the_totals_change_only_in_the_
+    // chokepoints` (tests) reads this file to keep it so.
+
+    /// What a removal gives back to the pool.
+    fn release_totals(&self, released: Released) {
+        self.tx_count.fetch_sub(released.count, Ordering::Relaxed);
+        *self.total_bytes.write() -= released.bytes;
+        self.total_measure_bytes
+            .fetch_sub(released.measure_bytes, Ordering::Relaxed);
+        self.total_ex_mem
+            .fetch_sub(released.ex_mem, Ordering::Relaxed);
+        self.total_ex_steps
+            .fetch_sub(released.ex_steps, Ordering::Relaxed);
+        self.total_ref_scripts_bytes
+            .fetch_sub(released.ref_scripts_bytes, Ordering::Relaxed);
+        // Haskell wakes a parked adder when (count, bytes) changes, in either component.
+        if released.count != 0 || released.measure_bytes != 0 {
+            self.signal_room();
+        }
+    }
+
+    /// Empty the pool's accounts; returns how many txs it held and whether the (count, bytes)
+    /// pair changed. The CALLER signals ([`Self::signal_emptied`]) once it has emptied the
+    /// pool's contents too, so a woken submitter never sees the accounts at zero over a pool
+    /// that still holds txs and claimed inputs.
+    fn reset_totals(&self) -> (usize, bool) {
+        let count = self.tx_count.swap(0, Ordering::Relaxed);
+        *self.total_bytes.write() = 0;
+        let measure_bytes = self.total_measure_bytes.swap(0, Ordering::Relaxed);
+        self.total_ex_mem.store(0, Ordering::Relaxed);
+        self.total_ex_steps.store(0, Ordering::Relaxed);
+        self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
+        (count, count > 0 || measure_bytes > 0)
+    }
+
+    /// Wake the waiters after [`Self::reset_totals`] and the emptying of the contents, if the
+    /// (count, bytes) pair changed: Haskell wakes only on such a change, so emptying an empty
+    /// pool is none.
+    fn signal_emptied(&self, changed: bool) {
+        if changed {
+            self.signal_room();
+        }
+    }
+
+    /// Set what the pool may hold; returns whether any limit changed.
+    ///
+    /// This is the SHARED copy of the capacity, written only by the node task (startup, every
+    /// block applied, every rollback, the forge prefix) and by the rollback's revalidation
+    /// pass, and used for the pool's metrics and its bounds. No admission decision reads it: a
+    /// submitter is judged against the capacity of the parameters it was judged under, which
+    /// travels with it to the insert (see [`Self::add_tx_measured_judged`]).
+    ///
+    /// No signal to the waiters: Haskell's parked adder re-checks only when the pool's (count,
+    /// bytes) changes (`Mempool/Update.hs` L202-205), and a sync that recomputes `isCapacity`
+    /// (`Impl/Common.hs` L512) but removes nothing does not wake it.
+    fn set_limits(
+        &self,
+        bytes: usize,
+        ex_mem: u64,
+        ex_steps: u64,
+        ref_scripts_bytes: usize,
+    ) -> bool {
+        let mut cfg = self.config.write();
+        let changed = cfg.max_bytes != bytes
+            || cfg.max_ex_mem != ex_mem
+            || cfg.max_ex_steps != ex_steps
+            || cfg.max_ref_scripts_bytes != ref_scripts_bytes;
+        if changed {
+            cfg.max_bytes = bytes;
+            cfg.max_ex_mem = ex_mem;
+            cfg.max_ex_steps = ex_steps;
+            cfg.max_ref_scripts_bytes = ref_scripts_bytes;
+        }
+        changed
     }
 
     /// Hold one of the admission locks, so a test can observe which an admission path takes:
@@ -530,6 +826,7 @@ impl Mempool {
             0,
             TxOrigin::Local,
             None,
+            None,
         )
     }
 
@@ -559,6 +856,7 @@ impl Mempool {
             usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
             origin,
             None,
+            None,
         )
     }
 
@@ -566,19 +864,58 @@ impl Mempool {
     /// (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L227-236 and L423-425): does
     /// `measure` fit what the mempool holds now?
     ///
-    /// Haskell blocks the submitter while it does not; dugite refuses with
-    /// [`MempoolError::Full`]. Nothing is evicted, whatever the tx's fee. The insert
-    /// re-checks under its lock.
+    /// Haskell blocks the submitter while it does not; this reports the refusal
+    /// ([`MempoolError::Full`]) and the caller waits ([`Self::room_changed`]). Nothing is
+    /// evicted, whatever the tx's fee. The insert re-checks under its lock.
+    ///
+    /// Against the SHARED copy of the capacity, so no admission decision uses it: the node's
+    /// validator checks with [`Self::check_capacity_within`] against the capacity of the
+    /// parameters it judges under. Kept for the pool's own tests.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn check_capacity(&self, measure: &TxMeasure) -> Result<(), MempoolError> {
+        self.check_capacity_in(measure, None)
+    }
+
+    /// [`Self::check_capacity`] against `capacity`, the capacity of the parameters the tx is
+    /// being judged under ([`Self::capacity_for`]).
+    pub fn check_capacity_within(
+        &self,
+        measure: &TxMeasure,
+        capacity: &TxMeasure,
+    ) -> Result<(), MempoolError> {
+        self.check_capacity_in(measure, Some(capacity))
+    }
+
+    fn check_capacity_in(
+        &self,
+        measure: &TxMeasure,
+        capacity: Option<&TxMeasure>,
+    ) -> Result<(), MempoolError> {
         match self.exceeds_capacity(
             usize::try_from(measure.bytes).unwrap_or(usize::MAX),
             measure.ex_mem,
             measure.ex_steps,
             usize::try_from(measure.ref_scripts_bytes).unwrap_or(usize::MAX),
+            capacity,
         ) {
             Some((dimension, max)) => Err(MempoolError::Full { dimension, max }),
             None => Ok(()),
         }
+    }
+
+    /// `computeMempoolCapacity` for the ledger parameters `pp` in `era`, with this pool's bytes
+    /// override: a pure function of its arguments and of the override, so a judgement made
+    /// under one snapshot of the parameters computes the capacity of that snapshot, whatever
+    /// the shared copy holds.
+    pub fn capacity_for(
+        &self,
+        pp: &dugite_primitives::protocol_params::ProtocolParameters,
+        era: dugite_primitives::era::Era,
+    ) -> TxMeasure {
+        capacity::compute_mempool_capacity(
+            capacity::block_capacity(pp, era),
+            *self.capacity_override.read(),
+        )
     }
 
     /// Add a transaction with full multi-dimensional capacity tracking and fairness.
@@ -613,6 +950,7 @@ impl Mempool {
             ref_scripts_bytes,
             origin,
             None,
+            None,
         )
     }
 
@@ -642,6 +980,58 @@ impl Mempool {
             ref_scripts_bytes,
             origin,
             Some(validated_at),
+            None,
+        )
+    }
+
+    /// [`Self::add_tx_measured_at_generation`] for a tx judged against `judged`, the capacity
+    /// of the parameters it was judged under ([`Self::capacity_for`]): the insert checks the
+    /// pool's totals against THAT capacity, not the shared copy.
+    ///
+    /// While a submitter holds the turn, no other insert runs, so the pool between its
+    /// judgement and its insert only shrinks. A tx that fit capacity C(pp) at judgement fits it
+    /// at insert. Admitting it is Haskell's `tryAddTx` against the snapshot (pp, C(pp))
+    /// followed by a sync (`Mempool/Update.hs` L209, L423-425; `Impl/Common.hs` L512): the
+    /// node task's refresh to the newer parameters, if one ran in between, is that sync. The
+    /// outcome is one Haskell can produce, never a refusal by a capacity the tx was not
+    /// measured against.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_tx_measured_judged(
+        &self,
+        tx_hash: TransactionHash,
+        tx: Transaction,
+        size_bytes: usize,
+        ref_scripts_bytes: u64,
+        origin: TxOrigin,
+        validated_at: Option<u64>,
+        judged: Option<TxMeasure>,
+    ) -> Result<MempoolAddResult, MempoolError> {
+        let fee = tx.body.fee;
+        let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
+        let measure_bytes = capacity::tx_in_block_size(&tx, size_bytes as u64);
+        self.add_tx_admit(
+            tx_hash,
+            tx,
+            size_bytes,
+            usize::try_from(measure_bytes).unwrap_or(usize::MAX),
+            fee,
+            ex_mem,
+            ex_steps,
+            usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
+            origin,
+            validated_at,
+            judged,
+        )
+    }
+
+    /// Whether the remote and the global admission turns are held, as `(remote, all)`: a probe
+    /// of each queue on its own, for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn turns_held_for_test(&self) -> (bool, bool) {
+        (
+            self.remote_turn.try_lock().is_err(),
+            self.all_turn.try_lock().is_err(),
         )
     }
 
@@ -671,6 +1061,7 @@ impl Mempool {
             usize::try_from(ref_scripts_bytes).unwrap_or(usize::MAX),
             origin,
             Some(validated_at),
+            None,
         )
     }
 
@@ -692,6 +1083,7 @@ impl Mempool {
         ref_scripts_bytes: usize,
         origin: TxOrigin,
         validated_at: Option<u64>,
+        judged: Option<TxMeasure>,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Dual-FIFO fairness: remote acquires remote_fifo then all_fifo,
         // local acquires only all_fifo. This gives local clients equal weight
@@ -719,6 +1111,7 @@ impl Mempool {
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
+            judged,
         )
     }
 
@@ -765,6 +1158,11 @@ impl Mempool {
     /// waits through `block_in_place` (see `lock_admission`), so the runtime keeps serving its
     /// other tasks for the whole pass.
     ///
+    /// Run it inside a [`SyncWindow`] ([`Mempool::begin_sync`]): the window keeps the submitters
+    /// out of the whole pass (a judgement is of the pool before it or after it) and holds the
+    /// waiters' wake to its end. The insert locks are still taken here, so a caller without a
+    /// window is excluded from the inserts only.
+    ///
     /// The check must be cheap per tx, as the ledger's reapply is: cardano-ledger rev
     /// 95b369053f `reapplyValidatedTx` (`Shelley/API/Mempool.hs` L420-439) reapplies with
     /// `ValidateSuchThat (notElem lblStatic)` (L313-318) and falls back to `ValidateAll` only
@@ -784,10 +1182,11 @@ impl Mempool {
         // The order every remote admission takes them in (`add_tx_admit`), so no deadlock.
         let _remote_guard = lock_admission(&self.remote_fifo);
         let _all_guard = lock_admission(&self.all_fifo);
-        // A revalidation is a basis event (it runs after a rollback): a submitter that
-        // validated before it and is parked on the locks we hold must not insert once they
-        // are released, because this pass never saw its tx. Advancing under the locks makes
-        // its stamp stale (`StaleBasis`), so it validates again against the new ledger.
+        // A revalidation is a basis event (it runs after a rollback). The caller holds the
+        // sync window, which keeps every submitter out of its judgement-and-insert, so none
+        // can hold a stamp from before this pass; the advance stays as defence in depth (a
+        // path that revalidates without a window would otherwise let a tx this pass never saw
+        // be inserted on the old stamp).
         self.phase2_generation.fetch_add(1, Ordering::SeqCst);
         if let Some((pp, era)) = capacity_from {
             self.update_capacity_from_params(pp, era);
@@ -833,6 +1232,7 @@ impl Mempool {
         ex_units_mem: u64,
         ex_units_steps: u64,
         ref_scripts_bytes: usize,
+        judged: Option<TxMeasure>,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Check if already exists (idempotent re-submission is silently accepted)
         if self.txs.contains_key(&tx_hash) {
@@ -868,6 +1268,7 @@ impl Mempool {
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
+            judged.as_ref(),
         ) {
             debug!(
                 hash = %tx_hash.to_hex(),
@@ -877,7 +1278,7 @@ impl Mempool {
                 ex_mem = ex_units_mem,
                 ex_steps = ex_units_steps,
                 ref_scripts = ref_scripts_bytes,
-                "Mempool: full, refusing tx"
+                "Mempool: no room for the tx now (the submitter waits for room)"
             );
             return Err(MempoolError::Full { dimension, max });
         }
@@ -886,12 +1287,19 @@ impl Mempool {
         // This eliminates the TOCTOU race between checking txs.len() and inserting.
         let (cfg_max_txs, cfg_max_bytes) = {
             let cfg = self.config.read();
-            (cfg.max_transactions, cfg.max_bytes)
+            let bytes = match judged.as_ref() {
+                Some(c) => usize::try_from(c.bytes).unwrap_or(usize::MAX),
+                None => cfg.max_bytes,
+            };
+            (cfg.max_transactions, bytes)
         };
         let count = self.tx_count.fetch_add(1, Ordering::Relaxed);
         if count >= cfg_max_txs {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
-            warn!(max = cfg_max_txs, "Mempool: full, rejecting tx");
+            debug!(
+                max = cfg_max_txs,
+                "Mempool: no room for the tx now (the submitter waits for room)"
+            );
             return Err(MempoolError::Full {
                 dimension: CapacityDimension::Transactions,
                 max: cfg_max_txs as u64,
@@ -903,11 +1311,11 @@ impl Mempool {
         let total = self.total_measure_bytes.load(Ordering::Relaxed);
         if total.saturating_add(measure_bytes) > cfg_max_bytes {
             self.tx_count.fetch_sub(1, Ordering::Relaxed);
-            warn!(
+            debug!(
                 measure_bytes,
                 total,
                 max = cfg_max_bytes,
-                "Mempool: full (bytes), rejecting tx"
+                "Mempool: no room for the tx now, by bytes (the submitter waits for room)"
             );
             return Err(MempoolError::Full {
                 dimension: CapacityDimension::Bytes,
@@ -1073,16 +1481,28 @@ impl Mempool {
         new_ex_mem: u64,
         new_ex_steps: u64,
         new_ref_scripts: usize,
+        judged: Option<&TxMeasure>,
     ) -> Option<(CapacityDimension, u64)> {
+        let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
         let (cfg_max_txs, cfg_max_bytes, cfg_max_ex_mem, cfg_max_ex_steps, cfg_max_ref) = {
             let cfg = self.config.read();
-            (
-                cfg.max_transactions,
-                cfg.max_bytes,
-                cfg.max_ex_mem,
-                cfg.max_ex_steps,
-                cfg.max_ref_scripts_bytes,
-            )
+            match judged {
+                // The capacity of the parameters the tx was judged under, not the shared copy.
+                Some(c) => (
+                    cfg.max_transactions,
+                    to_usize(c.bytes),
+                    c.ex_mem,
+                    c.ex_steps,
+                    to_usize(c.ref_scripts_bytes),
+                ),
+                None => (
+                    cfg.max_transactions,
+                    cfg.max_bytes,
+                    cfg.max_ex_mem,
+                    cfg.max_ex_steps,
+                    cfg.max_ref_scripts_bytes,
+                ),
+            }
         };
 
         let count = self.tx_count.load(Ordering::Relaxed);
@@ -1164,7 +1584,6 @@ impl Mempool {
             }
         };
 
-        self.tx_count.fetch_sub(1, Ordering::Relaxed);
         // O(1) tombstone instead of O(n) retain — compacted lazily
         self.order_tombstones.write().insert(*tx_hash);
 
@@ -1198,15 +1617,14 @@ impl Mempool {
         let key = FeeDensityKey::new(entry.fee.0, entry.size_bytes, *tx_hash);
         self.fee_index.write().remove(&key);
 
-        *self.total_bytes.write() -= entry.size_bytes;
-        self.total_measure_bytes
-            .fetch_sub(entry.measure_bytes, Ordering::Relaxed);
-        self.total_ex_mem
-            .fetch_sub(entry.ex_units_mem, Ordering::Relaxed);
-        self.total_ex_steps
-            .fetch_sub(entry.ex_units_steps, Ordering::Relaxed);
-        self.total_ref_scripts_bytes
-            .fetch_sub(entry.ref_scripts_bytes, Ordering::Relaxed);
+        self.release_totals(Released {
+            count: 1,
+            bytes: entry.size_bytes,
+            measure_bytes: entry.measure_bytes,
+            ex_mem: entry.ex_units_mem,
+            ex_steps: entry.ex_units_steps,
+            ref_scripts_bytes: entry.ref_scripts_bytes,
+        });
 
         debug!(
             hash = %tx_hash.to_hex(),
@@ -1275,6 +1693,7 @@ impl Mempool {
             if !all_children.is_empty() {
                 // Batch: collect all keys before acquiring fee_index write lock once.
                 let mut child_keys: Vec<FeeDensityKey> = Vec::with_capacity(all_children.len());
+                let mut child_count: usize = 0;
                 let mut child_byte_total: usize = 0;
                 let mut child_measure_total: usize = 0;
                 let mut child_ex_mem_total: u64 = 0;
@@ -1284,7 +1703,7 @@ impl Mempool {
 
                 for child_hash in &all_children {
                     if let Some((_, child_entry)) = self.txs.remove(child_hash) {
-                        self.tx_count.fetch_sub(1, Ordering::Relaxed);
+                        child_count += 1;
                         self.order_tombstones.write().insert(*child_hash);
 
                         for input in &child_entry.tx.body.inputs {
@@ -1347,15 +1766,14 @@ impl Mempool {
                         fi.remove(&key);
                     }
                 }
-                *self.total_bytes.write() -= child_byte_total;
-                self.total_measure_bytes
-                    .fetch_sub(child_measure_total, Ordering::Relaxed);
-                self.total_ex_mem
-                    .fetch_sub(child_ex_mem_total, Ordering::Relaxed);
-                self.total_ex_steps
-                    .fetch_sub(child_ex_steps_total, Ordering::Relaxed);
-                self.total_ref_scripts_bytes
-                    .fetch_sub(child_ref_total, Ordering::Relaxed);
+                self.release_totals(Released {
+                    count: child_count,
+                    bytes: child_byte_total,
+                    measure_bytes: child_measure_total,
+                    ex_mem: child_ex_mem_total,
+                    ex_steps: child_ex_steps_total,
+                    ref_scripts_bytes: child_ref_total,
+                });
             }
         }
 
@@ -1704,22 +2122,19 @@ impl Mempool {
         let cap =
             capacity::compute_mempool_capacity(capacity::block_capacity(pp, era), override_bytes);
         let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
-        let mut cfg = self.config.write();
-        let changed = cfg.max_bytes != to_usize(cap.bytes)
-            || cfg.max_ex_mem != cap.ex_mem
-            || cfg.max_ex_steps != cap.ex_steps
-            || cfg.max_ref_scripts_bytes != to_usize(cap.ref_scripts_bytes);
+        let changed = self.set_limits(
+            to_usize(cap.bytes),
+            cap.ex_mem,
+            cap.ex_steps,
+            to_usize(cap.ref_scripts_bytes),
+        );
         if changed {
-            cfg.max_bytes = to_usize(cap.bytes);
-            cfg.max_ex_mem = cap.ex_mem;
-            cfg.max_ex_steps = cap.ex_steps;
-            cfg.max_ref_scripts_bytes = to_usize(cap.ref_scripts_bytes);
             info!(
                 %era,
-                max_bytes = cfg.max_bytes,
-                max_ex_mem = cfg.max_ex_mem,
-                max_ex_steps = cfg.max_ex_steps,
-                max_ref_scripts_bytes = cfg.max_ref_scripts_bytes,
+                max_bytes = to_usize(cap.bytes),
+                max_ex_mem = cap.ex_mem,
+                max_ex_steps = cap.ex_steps,
+                max_ref_scripts_bytes = to_usize(cap.ref_scripts_bytes),
                 ?override_bytes,
                 "Mempool capacity set from the protocol parameters",
             );
@@ -1933,7 +2348,7 @@ impl Mempool {
     /// This is used during chain rollback to save pending transactions before
     /// the UTxO set changes, allowing them to be re-validated and re-added.
     pub fn drain_all(&self) -> Vec<Transaction> {
-        let count = self.tx_count.swap(0, Ordering::Relaxed);
+        let (count, changed) = self.reset_totals();
         let mut txs = Vec::with_capacity(count);
         // Collect transactions in FIFO order (skip tombstoned entries)
         let order: Vec<TransactionHash> = self.order.write().drain(..).collect();
@@ -1956,11 +2371,7 @@ impl Mempool {
         // entries that could corrupt the next round of re-admission after rollback.
         self.virtual_utxo.clear();
         self.dependents.write().clear();
-        *self.total_bytes.write() = 0;
-        self.total_measure_bytes.store(0, Ordering::Relaxed);
-        self.total_ex_mem.store(0, Ordering::Relaxed);
-        self.total_ex_steps.store(0, Ordering::Relaxed);
-        self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
+        self.signal_emptied(changed);
         if !txs.is_empty() {
             info!(drained = txs.len(), "Mempool: drained all transactions");
         }
@@ -1969,7 +2380,7 @@ impl Mempool {
 
     /// Clear all transactions
     pub fn clear(&self) {
-        let count = self.tx_count.swap(0, Ordering::Relaxed);
+        let (count, changed) = self.reset_totals();
         self.txs.clear();
         self.order.write().clear();
         self.order_tombstones.write().clear();
@@ -1978,11 +2389,7 @@ impl Mempool {
         // Clear virtual UTxO and dependency graph so no stale entries remain.
         self.virtual_utxo.clear();
         self.dependents.write().clear();
-        *self.total_bytes.write() = 0;
-        self.total_measure_bytes.store(0, Ordering::Relaxed);
-        self.total_ex_mem.store(0, Ordering::Relaxed);
-        self.total_ex_steps.store(0, Ordering::Relaxed);
-        self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
+        self.signal_emptied(changed);
         if count > 0 {
             info!(removed = count, "Mempool: cleared all transactions");
         }
@@ -2142,6 +2549,145 @@ fn lock_admission(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every place `source` changes what the pool holds or may hold (a count, a total, a limit)
+    /// outside the chokepoints, as `(function, statement)`. Reads the text, so a statement is
+    /// matched however rustfmt wrapped it, and the enclosing function is found whatever its
+    /// qualifiers (`pub`, `pub(super)`, `async`, ...).
+    fn room_changes_outside_the_chokepoints(source: &str) -> Vec<(String, String)> {
+        // `add_tx_inner` takes room (a reservation it may undo); the rest give it back or move it.
+        let allowed = [
+            "release_totals",
+            "reset_totals",
+            "set_limits",
+            "add_tx_inner",
+        ];
+        let production = &source[..source
+            .find("#[cfg(test)]\nmod tests {")
+            .unwrap_or(source.len())];
+        let bytes = production.as_bytes();
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        let skip_ws = |mut i: usize| {
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            i
+        };
+        let ident_at = |i: usize| {
+            let mut j = i;
+            while j < bytes.len() && is_ident(bytes[j]) {
+                j += 1;
+            }
+            (&production[i..j], j)
+        };
+        // The function a position is in: the last `fn name` before it, whatever its qualifiers.
+        let enclosing = |pos: usize| {
+            let before = &production[..pos];
+            let mut at = before.len();
+            while let Some(i) = before[..at].rfind("fn ") {
+                let word_start = i == 0 || !is_ident(before.as_bytes()[i - 1]);
+                if word_start {
+                    return ident_at(skip_ws(i + 3)).0.to_string();
+                }
+                at = i;
+            }
+            String::new()
+        };
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let starts_word =
+                !is_ident(bytes[i]) && (i + 1 < bytes.len() && is_ident(bytes[i + 1]));
+            if !starts_word {
+                i += 1;
+                continue;
+            }
+            let (name, end) = ident_at(i + 1);
+            let is_account = name.starts_with("total_") || name == "tx_count" || name == "config";
+            if is_account {
+                let dot = skip_ws(end);
+                if bytes.get(dot) == Some(&b'.') {
+                    let (method, _) = ident_at(skip_ws(dot + 1));
+                    let mutates = method.starts_with("fetch_")
+                        || method.starts_with("compare_exchange")
+                        || matches!(method, "store" | "swap" | "write");
+                    let line_start = production[..i].rfind('\n').map_or(0, |l| l + 1);
+                    let in_comment = production[line_start..i].trim_start().starts_with("//");
+                    let func = enclosing(i);
+                    if mutates && !in_comment && !allowed.contains(&func.as_str()) {
+                        found.push((func, format!("{name}.{method}")));
+                    }
+                }
+            }
+            i = end.max(i + 1);
+        }
+        found
+    }
+
+    /// Room is signalled by the chokepoints and nowhere else: no function but those allowed
+    /// changes a count, a total or a limit, so a removal path added later cannot free room
+    /// without waking the submitters parked for it. (`add_tx_inner` only takes room, or undoes
+    /// the count slot it reserved a few lines earlier.)
+    #[test]
+    fn the_totals_change_only_in_the_chokepoints() {
+        let outside = room_changes_outside_the_chokepoints(include_str!("lib.rs"));
+        assert!(
+            outside.is_empty(),
+            "these change the pool's room outside a chokepoint: {outside:?}"
+        );
+    }
+
+    /// The guard sees what it is meant to: stray stores, fetches, swaps and writes on the
+    /// accounts, wherever they sit and however the function is qualified or the statement wrapped.
+    #[test]
+    fn the_chokepoint_guard_catches_a_stray_change() {
+        let stray = |body: &str, header: &str| {
+            let source = format!("impl X {{\n    {header} {{\n        {body}\n    }}\n}}\n");
+            room_changes_outside_the_chokepoints(&source)
+        };
+        for (header, body) in [
+            (
+                "fn sneaky(&self)",
+                "self.total_x.store(0, Ordering::Relaxed);",
+            ),
+            (
+                "pub(super) async fn sneaky(&self)",
+                "self.total_ex_mem\n.store(1, Ordering::Relaxed);",
+            ),
+            (
+                "pub fn sneaky(&self)",
+                "self.total_bytes.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some(v));",
+            ),
+            (
+                "pub(crate) fn sneaky(&self)",
+                "self.total_ref_scripts_bytes.fetch_sub(1, Ordering::Relaxed);",
+            ),
+            (
+                "async fn sneaky(&self)",
+                "self.tx_count.fetch_add(1, Ordering::Relaxed);",
+            ),
+            ("fn sneaky(&self)", "*self.total_bytes.write() -= 1;"),
+            ("fn sneaky(&self)", "self.config.write().max_bytes = 1;"),
+        ] {
+            assert_eq!(
+                stray(body, header).len(),
+                1,
+                "`{body}` in `{header}` goes unnoticed"
+            );
+        }
+        // Inside a chokepoint it is allowed, and a comment is not code.
+        assert!(stray(
+            "self.total_x.store(0, Ordering::Relaxed);",
+            "fn release_totals(&self)"
+        )
+        .is_empty());
+        assert!(stray(
+            "// self.total_x.store(0, Ordering::Relaxed);",
+            "fn sneaky(&self)"
+        )
+        .is_empty());
+    }
+
     use dugite_primitives::address::{Address, ByronAddress};
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::transaction::*;
@@ -3377,6 +3923,34 @@ mod tests {
         let txs = mempool.get_txs_for_block(10, 100_000);
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].body.fee.0, 200);
+    }
+
+    /// The admission turns are served in arrival order, as Haskell's `MVar`s are (FIFO): a
+    /// submitter that arrived later is never granted its turn before one that arrived earlier,
+    /// however long the earlier one has waited.
+    #[tokio::test]
+    async fn the_admission_turns_are_granted_in_arrival_order() {
+        let mempool = Arc::new(Mempool::new(default_config()));
+        let first = mempool.enter_admission_queue(TxOrigin::Remote).await;
+        let granted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for n in 0..8u8 {
+            let (mempool, granted) = (mempool.clone(), granted.clone());
+            tasks.push(tokio::spawn(async move {
+                let turn = mempool.enter_admission_queue(TxOrigin::Remote).await;
+                granted.lock().unwrap().push(n);
+                // Hold it across a yield: the next in line must still wait its turn.
+                tokio::task::yield_now().await;
+                drop(turn);
+            }));
+            // Submitter n is queued before n + 1 arrives.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        drop(first);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(*granted.lock().unwrap(), (0..8u8).collect::<Vec<_>>());
     }
 
     // ========================== Multi-dimensional capacity tests ==========================
@@ -6340,6 +6914,433 @@ mod tests {
         mempool.add_tx(hash, tx, 200).expect("admit");
         mempool.remove_tx_with_reason(&hash, MempoolRemoveReason::Manual);
         assert!(!mempool.contains(&hash));
+    }
+
+    // ─── Submitters' queue and the room signal ───────────────────────────────
+
+    fn pooled(mempool: &Mempool, n: usize) -> Vec<TransactionHash> {
+        (0..n)
+            .map(|_| {
+                let tx = make_dummy_tx();
+                let hash = tx.hash;
+                mempool.add_tx(hash, tx, 200).expect("admit");
+                hash
+            })
+            .collect()
+    }
+
+    /// A ledger sync wakes the parked submitters ONCE, when it ends, however many txs it
+    /// removed: Haskell commits the whole sync at once (`Update.hs` L651-683), so a parked adder
+    /// can see the pool before or after it, never the middle.
+    #[tokio::test]
+    async fn a_sync_window_wakes_the_waiters_once_at_its_end() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let hashes = pooled(&mempool, 3);
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        let window = mempool.begin_sync().await;
+        for hash in &hashes {
+            mempool.remove_tx(hash);
+        }
+        assert_eq!(mempool.room_size(), (0, 0), "the sync emptied the pool");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "no wake while the sync runs");
+        assert_eq!(
+            mempool.room_version(),
+            seen,
+            "no signal while the sync runs"
+        );
+        drop(window);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("woken when the sync ends")
+            .unwrap();
+        assert_eq!(mempool.room_version(), seen + 1, "exactly one signal");
+    }
+
+    /// A sync that leaves the pool's (count, bytes) as it found it sends nothing.
+    #[tokio::test]
+    async fn a_sync_window_that_changes_nothing_sends_no_signal() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        pooled(&mempool, 2);
+        let seen = mempool.room_version();
+        let window = mempool.begin_sync().await;
+        drop(window);
+        assert_eq!(mempool.room_version(), seen);
+        let window = mempool.begin_sync().await;
+        mempool.signal_room_for_test();
+        drop(window);
+        assert_eq!(
+            mempool.room_version(),
+            seen,
+            "a stray signal inside the window is held back too"
+        );
+    }
+
+    /// The window and a judging submitter exclude one another, and neither is held by a
+    /// submitter that waits (it gives the state up), so the sync that frees the room runs.
+    #[tokio::test]
+    async fn the_sync_window_and_a_judging_submitter_exclude_one_another() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let judging = mempool.lock_state().await;
+        let began = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.begin_sync().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !began.is_finished(),
+            "a sync waits for the submitter judging"
+        );
+        drop(judging);
+        let window = tokio::time::timeout(std::time::Duration::from_secs(5), began)
+            .await
+            .expect("the sync starts once the submitter is done")
+            .unwrap();
+        let arriving = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.lock_state().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!arriving.is_finished(), "a submitter waits for the sync");
+        drop(window);
+        let _judging = tokio::time::timeout(std::time::Duration::from_secs(5), arriving)
+            .await
+            .expect("the submitter judges once the sync is done")
+            .unwrap();
+    }
+
+    /// `room_changed(seen)` resolves at once when the room has already changed since `seen`,
+    /// and parks until a tx leaves the pool when it has not (a capacity change alone does not
+    /// wake it).
+    #[tokio::test]
+    async fn room_changed_parks_until_a_tx_leaves() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let hash = Hash32::from_bytes([77u8; 32]);
+        let mut tx = make_dummy_tx();
+        tx.hash = hash;
+        mempool.add_tx(hash, tx, 200).expect("admit");
+
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "an insert does not make room");
+        mempool.remove_tx(&hash);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("woken by the removal")
+            .unwrap();
+        // The version was read before the removal: a later wait on it does not park.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            mempool.room_changed(seen),
+        )
+        .await
+        .expect("already changed since `seen`");
+    }
+
+    /// A pool of two txs, a waiter parked on its room, and `free` run on the pool: the waiter
+    /// must be woken, whichever path freed the room.
+    async fn free_wakes_the_waiter(free: impl FnOnce(&Arc<Mempool>, &[Hash32])) {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let mut hashes = Vec::new();
+        for i in 0..2u8 {
+            let mut tx = make_dummy_tx_with_ttl(100);
+            tx.hash = Hash32::from_bytes([0xB0 + i; 32]);
+            hashes.push(tx.hash);
+            mempool.add_tx(tx.hash, tx, 200).expect("admit");
+        }
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "nothing has made room yet");
+        free(&mempool, &hashes);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the path that freed room woke the waiter")
+            .unwrap();
+    }
+
+    /// Block inclusion is how room normally appears; its removal skips the cascade and used to
+    /// skip the wake with it.
+    #[tokio::test]
+    async fn a_mined_removal_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| {
+            m.remove_tx_with_reason(&h[0], MempoolRemoveReason::Mined);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_mined_removals_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| m.remove_txs_with_reason(h, MempoolRemoveReason::Mined)).await;
+    }
+
+    #[tokio::test]
+    async fn an_explicit_removal_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| {
+            m.remove_tx(&h[0]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cascade_wakes_the_waiters() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let (parent, parent_hash) = make_tx_with_outputs(&[5_000_000]);
+        mempool.add_tx(parent_hash, parent, 200).expect("parent");
+        let child = make_tx_spending_virtual(parent_hash, 0);
+        mempool.add_tx(child.hash, child, 200).expect("child");
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        mempool.remove_tx_with_reason(&parent_hash, MempoolRemoveReason::Evicted);
+        assert_eq!(mempool.len(), 0, "the child went with its parent");
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("woken")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_expiry_sweep_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(m.evict_expired(SlotNo(100)), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_revalidation_drop_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(m.revalidate_all(|_| false).len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_input_conflict_drop_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, h| {
+            let inputs: std::collections::HashSet<_> = h
+                .iter()
+                .flat_map(|x| m.get_tx(x).unwrap().body.inputs)
+                .collect();
+            assert_eq!(m.revalidate_against_inputs(&inputs).len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_rollback_revalidation_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(
+                m.revalidate_atomically(None, |_: &Transaction| false).len(),
+                2
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_drain_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| {
+            assert_eq!(m.drain_all().len(), 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_clear_wakes_the_waiters() {
+        free_wakes_the_waiter(|m, _| m.clear()).await;
+    }
+
+    /// A larger capacity alone is NOT a wake: Haskell's parked adder re-checks only when the
+    /// pool's (count, bytes) changes (`Update.hs` L202-205), and a sync that recomputes the
+    /// capacity but removes nothing leaves it parked. The next removal wakes it.
+    #[tokio::test]
+    async fn a_capacity_increase_alone_does_not_wake_the_waiters() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let mut hashes = Vec::new();
+        for i in 0..2u8 {
+            let mut tx = make_dummy_tx_with_ttl(100);
+            tx.hash = Hash32::from_bytes([0xB0 + i; 32]);
+            hashes.push(tx.hash);
+            mempool.add_tx(tx.hash, tx, 200).expect("admit");
+        }
+        let pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+        let seen = mempool.room_version();
+        let waiter = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move { mempool.room_changed(seen).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        mempool.set_capacity_override(Some(u32::MAX / 2));
+        mempool.update_capacity_from_params(&pp, dugite_primitives::era::Era::Conway);
+        assert_eq!(
+            mempool.room_version(),
+            seen,
+            "a capacity change is no signal"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished(), "the larger capacity left it parked");
+        assert_eq!(mempool.len(), 2);
+        mempool.remove_tx_with_reason(&hashes[0], MempoolRemoveReason::Mined);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the next removal woke it")
+            .unwrap();
+    }
+
+    /// Emptying an empty pool changes neither the count nor the bytes: no wake.
+    #[tokio::test]
+    async fn emptying_an_empty_pool_does_not_signal() {
+        let mempool = Mempool::new(MempoolConfig::default());
+        let seen = mempool.room_version();
+        mempool.clear();
+        assert_eq!(mempool.room_version(), seen);
+        assert_eq!(mempool.room_size(), (0, 0));
+    }
+
+    /// A submitter parked for room holds its place in both queues. Dropping it there (its
+    /// connection closed, its task aborted) gives the place up, and the submitter queued behind
+    /// it proceeds: a cancelled waiter cannot wedge the queue.
+    #[tokio::test]
+    async fn dropping_the_submitter_parked_for_room_lets_the_next_one_proceed() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let seen = mempool.room_version();
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+        let first = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move {
+                let _turn = mempool.enter_admission_queue(TxOrigin::Remote).await;
+                let _ = parked_tx.send(());
+                // Nothing makes room: parked here for good, holding both turns.
+                mempool.room_changed(seen).await;
+            })
+        };
+        parked_rx.await.expect("the first submitter holds its turn");
+
+        let second = {
+            let mempool = mempool.clone();
+            tokio::spawn(async move {
+                let _turn = mempool.enter_admission_queue(TxOrigin::Remote).await;
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !second.is_finished(),
+            "the second submitter queues behind the first"
+        );
+
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("the dropped submitter gave its place up")
+            .unwrap();
+        // A local client is not held up either.
+        let _turn = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            mempool.enter_admission_queue(TxOrigin::Local),
+        )
+        .await
+        .expect("both queues are free");
+    }
+
+    /// The queue of submitters is FIFO and a local client skips the peers' half: the place is
+    /// held until the turn drops, and a dropped (cancelled) wait gives its place up.
+    #[tokio::test]
+    async fn the_submitters_queue_is_fifo_and_local_clients_skip_the_peers_half() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let order = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let first = mempool.enter_admission_queue(TxOrigin::Remote).await;
+
+        let spawn = |name: &'static str, origin: TxOrigin| {
+            let (mempool, order) = (mempool.clone(), order.clone());
+            tokio::spawn(async move {
+                let _turn = mempool.enter_admission_queue(origin).await;
+                order.lock().push(name);
+            })
+        };
+        let peer_b = spawn("peer B", TxOrigin::Remote);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let peer_c = spawn("peer C", TxOrigin::Remote);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let local = spawn("local", TxOrigin::Local);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            order.lock().is_empty(),
+            "the first submitter holds its turn"
+        );
+
+        // A cancelled wait (a closed connection) gives its place up.
+        let cancelled = spawn("cancelled", TxOrigin::Remote);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        cancelled.abort();
+
+        drop(first);
+        for task in [peer_b, peer_c, local] {
+            tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .expect("served in turn")
+                .unwrap();
+        }
+        let order = order.lock().clone();
+        assert!(
+            !order.contains(&"cancelled"),
+            "a cancelled wait is not served: {order:?}"
+        );
+        // The first submitter let go of the peers' half and then the global one. The local
+        // client was already queued on the global half; B had only just been woken for the
+        // peers' half and queues on the global one behind it; C is behind B on the peers'.
+        assert_eq!(order, vec!["local", "peer B", "peer C"]);
+    }
+
+    /// A submitter parked for room holds no lock the revalidation pass needs: only its place in
+    /// the queue. A pass over the pool runs while it waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_submitter_waiting_for_room_does_not_block_the_revalidation_pass() {
+        let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+        let hash = Hash32::from_bytes([78u8; 32]);
+        let mut tx = make_dummy_tx();
+        tx.hash = hash;
+        mempool.add_tx(hash, tx, 200).expect("admit");
+
+        let (m, seen) = (mempool.clone(), mempool.room_version());
+        let waiter = tokio::spawn(async move {
+            let _turn = m.enter_admission_queue(TxOrigin::Remote).await;
+            m.room_changed(seen).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished());
+
+        let m = mempool.clone();
+        let removed = tokio::task::spawn_blocking(move || {
+            m.revalidate_atomically(None, |_tx: &Transaction| false)
+        });
+        let removed = tokio::time::timeout(std::time::Duration::from_secs(10), removed)
+            .await
+            .expect("the pass runs while a submitter waits for room")
+            .unwrap();
+        assert_eq!(removed, vec![hash]);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the removal made room")
+            .unwrap();
     }
 
     // ─── Certificate-bearing tx: mempool admit → forge include ───────────────

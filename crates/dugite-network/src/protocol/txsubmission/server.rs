@@ -50,14 +50,23 @@ impl TxSubmissionServer {
     ///
     /// `known` says whether the mempool already holds a txid. An announced txid it knows is
     /// acknowledged and its tx is not requested (see the comment where it is read).
-    pub async fn run<K, F>(
+    ///
+    /// `on_tx` may wait (a mempool with no room makes the submitter wait for it). The server
+    /// does nothing else for that peer meanwhile, exactly as the Haskell inbound does while
+    /// `mempoolAddTxs` blocks (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs` L314,
+    /// V2 `Inbound/V2.hs` L233): it sends no further request, and the txs and tx ids of the
+    /// batch stay unacknowledged until every tx of the reply has been handled, so the peer
+    /// stays in the idle state, which has no time limit (`timeLimitsTxSubmission2`,
+    /// `TxSubmission2/Codec.hs` L83-87), and offers nothing again.
+    pub async fn run<K, F, Fut>(
         channel: &mut MuxChannel,
         known: K,
         mut on_tx: F,
     ) -> Result<TxSubmissionStats, ProtocolError>
     where
         K: Fn(&[u8; 32]) -> bool + Send,
-        F: FnMut(u8, [u8; 32], Vec<u8>) -> TxAdmission + Send,
+        F: FnMut(u8, [u8; 32], Vec<u8>) -> Fut + Send,
+        Fut: std::future::Future<Output = TxAdmission> + Send,
     {
         let mut stats = TxSubmissionStats::default();
 
@@ -267,7 +276,7 @@ impl TxSubmissionServer {
                                 // callback along with the txid the PEER ATTESTED.
                                 // The callback recomputes blake2b_256(body) and
                                 // convicts the peer on mismatch (#864).
-                                match on_tx(era_id, tx_id, tx_bytes) {
+                                match on_tx(era_id, tx_id, tx_bytes).await {
                                     TxAdmission::Accepted => stats.txs_accepted += 1,
                                     TxAdmission::Rejected => stats.txs_rejected += 1,
                                     TxAdmission::ConvictUndecodable => {
@@ -368,7 +377,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 |_| false,
-                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Accepted },
             )
             .await
         });
@@ -432,7 +441,7 @@ mod tests {
                 |_| false,
                 move |era, tx_id, tx_bytes| {
                     accepted_clone.lock().unwrap().push((tx_id, tx_bytes, era));
-                    TxAdmission::Accepted // accept all
+                    async { TxAdmission::Accepted } // accept all
                 },
             )
             .await
@@ -523,7 +532,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 |_| false,
-                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Accepted },
             )
             .await
         });
@@ -565,7 +574,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 |_| false,
-                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Accepted },
             )
             .await
         });
@@ -631,7 +640,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 |_| false,
-                |_era, _tx_id, _tx_bytes| TxAdmission::Convict,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Convict },
             )
             .await
         });
@@ -687,7 +696,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 |_| false,
-                |_era, _tx_id, _tx_bytes| TxAdmission::ConvictUndecodable,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::ConvictUndecodable },
             )
             .await
         });
@@ -742,7 +751,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 |_| false,
-                |_era, _tx_id, _tx_bytes| TxAdmission::Accepted,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Accepted },
             )
             .await
         });
@@ -825,7 +834,7 @@ mod tests {
                 |_| false,
                 move |_era, _id, _bytes| {
                     admitted_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    TxAdmission::Accepted
+                    async { TxAdmission::Accepted }
                 },
             )
             .await
@@ -920,7 +929,7 @@ mod tests {
                 |id| id == &[0xAA; 32],
                 move |_era, _id, _bytes| {
                     admitted_cb.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    TxAdmission::Accepted
+                    async { TxAdmission::Accepted }
                 },
             )
             .await
@@ -961,7 +970,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 |id| id == &[0xAA; 32],
-                |_, _, _| TxAdmission::Accepted,
+                |_, _, _| async { TxAdmission::Accepted },
             )
             .await
         });
@@ -1022,7 +1031,7 @@ mod tests {
             TxSubmissionServer::run(
                 &mut channel,
                 move |_| in_pool_k.load(std::sync::atomic::Ordering::SeqCst),
-                |_, _, _| TxAdmission::Accepted,
+                |_, _, _| async { TxAdmission::Accepted },
             )
             .await
         });

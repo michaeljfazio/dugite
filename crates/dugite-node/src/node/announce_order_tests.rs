@@ -1,0 +1,319 @@
+//! A block is announced when it is ADOPTED, and not before; the mempool's sync follows it and
+//! never stands in front of it.
+//!
+//! Haskell (ouroboros-consensus 5.4.0.1): chain selection adopts a block by `writeTVar cdbChain`
+//! (`ChainSel.hs`, after the block is in the VolatileDB and its ledger state is validated), and
+//! the followers ChainSync serves read that chain; the mempool syncs in a thread of its own,
+//! `forkSyncStateOnTipPointChange` (`Mempool/Init.hs`), a `Watcher` on the ledger's tip point. So
+//! block diffusion never waits on the mempool, and a block the ledger refused is never diffused.
+//!
+//! These tests drive the node's real paths, `apply_fetched_block` (a peer's block) and
+//! `try_forge_block_at` (our own), with a subscriber on the announcement channel (what every
+//! ChainSync server task and the tip broadcaster hang off):
+//!
+//! * a block the ledger refuses is not announced, on either path (a re-tagged peer block the
+//!   ledger rejects after storage; a forged block whose script fails at apply);
+//! * a block that applies is announced only once the ledger has applied it: the apply is held
+//!   (a read guard on the ledger) and nothing is announced until it is released;
+//! * the announcement does not wait for a submitter that holds the mempool's state mid-judgement,
+//!   and the sweep runs strictly after it (the pooled tx the block includes is still pooled when
+//!   the announcement arrives, and gone after the state is released);
+//! * the forged-invalid eviction runs inside a sync window AFTER the ledger's write guard is
+//!   released (state before ledger: the order a submitter takes them in).
+
+use std::time::Duration;
+
+use dugite_network::BlockAnnouncement;
+use dugite_primitives::block::Point;
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+use dugite_primitives::transaction::{CostModels, TransactionInput};
+use tokio::sync::broadcast::{self, error::TryRecvError};
+
+use super::era_tag_tests::{retag, Harness, EPOCH_LENGTH};
+use super::forge_era_tests::signed_failing_mint;
+use super::startup_replay_tests::{lsm_storage, output_to, signed_spend, spender};
+
+const PV: u64 = 10;
+
+fn subscribe(h: &mut Harness) -> broadcast::Receiver<BlockAnnouncement> {
+    let (tx, rx) = broadcast::channel(16);
+    h.node.block_announcement_tx = Some(tx);
+    rx
+}
+
+fn input(tag: u8) -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([tag; 32]),
+        index: 0,
+    }
+}
+
+async fn fund(h: &Harness, tags: &[u8]) {
+    let sk = spender();
+    let mut ls = h.node.ledger_state.write().await;
+    for tag in tags {
+        ls.utxo
+            .utxo_set
+            .insert(input(*tag), output_to(&sk, 10_000_000));
+    }
+}
+
+fn nothing_announced(rx: &mut broadcast::Receiver<BlockAnnouncement>, what: &str) {
+    assert!(
+        matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+        "{what}: nothing is announced"
+    );
+}
+
+/// `try_forge_block_at(slot)` as a future that outlives the loop that looks for a leader slot.
+///
+/// A borrow of `h.node` kept across loop iterations is refused by the borrow checker, though
+/// only one future is ever alive. The caller must not touch `h.node` while the returned future
+/// lives (the tests use clones of the node's `Arc`s for everything they read meanwhile).
+fn forge_at(
+    node: &mut super::Node,
+    slot: u64,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    let node: *mut super::Node = node;
+    // SAFETY: the pointer is to the harness's node, which outlives the test body, and the
+    // callers touch it through no other path while this future is alive.
+    Box::pin(async move { unsafe { &mut *node }.try_forge_block_at(SlotNo(slot)).await })
+}
+
+/// Poll `forge` for up to `ms`; true if it is still pending (stalled on something).
+macro_rules! stalls {
+    ($fut:expr, $ms:expr) => {
+        tokio::time::timeout(Duration::from_millis($ms), &mut $fut)
+            .await
+            .is_err()
+    };
+}
+
+/// A peer block the ledger refuses AFTER it was stored (the era tag is wrong and the node's
+/// own era checks are off, so it goes through storage and into the ledger) is not announced;
+/// the honest block at its slot then is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_block_the_ledger_refuses_is_not_announced() {
+    let mut h = Harness::new(PV).await;
+    let parent = h.bootstrap(Era::Conway, PV).await;
+    let mut rx = subscribe(&mut h);
+    let (slot, honest) = h
+        .honest_leader_block(Era::Conway, PV, parent.0 + 1, parent.0 + 100, 2, parent.1)
+        .await;
+
+    h.node.skip_era_checks_for_test = true;
+    let bad = h.deliver(&retag(&honest, 6)).await;
+    h.node.skip_era_checks_for_test = false;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(parent.0), parent.1),
+        "the ledger refused the block {:?}",
+        bad.hash()
+    );
+    nothing_announced(&mut rx, "a block the ledger refused");
+
+    let ok = h.deliver(&honest).await;
+    let ann = rx.try_recv().expect("the honest block is announced");
+    assert_eq!(ann.hash, *ok.hash().as_bytes());
+    assert_eq!(ann.slot, slot);
+}
+
+/// A peer block that applies is announced once the ledger has applied it (held: the announcement
+/// does not come while the apply cannot run), and the announcement does not wait for a submitter
+/// that holds the pool's state mid-judgement; the mempool's sweep runs after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_peer_block_is_announced_after_it_applies_and_before_the_mempool_sync() {
+    let mut h = Harness::new_with(PV, 40, lsm_storage()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    fund(&h, &[0x51]).await;
+    let sk = spender();
+    let tx = signed_spend(&sk, input(0x51), 10_000_000);
+    let pool = h.node.mempool.clone();
+    pool.add_tx(tx.hash, tx.clone(), 600).expect("pooled");
+    let mut rx = subscribe(&mut h);
+    let (ledger, chain_db) = (h.node.ledger_state.clone(), h.node.chain_db.clone());
+
+    let (slot, cbor) =
+        super::rollback_window_tests::block_on(&mut h, tip.0 + 1, 2, tip.1, vec![tx.clone()]).await;
+
+    // A submitter mid-judgement holds the pool's state; the ledger's apply is held too.
+    let state = pool.lock_state().await;
+    let read = ledger.read().await;
+    let mut deliver = Box::pin(h.deliver(&cbor));
+    assert!(stalls!(deliver, 300), "the apply waits for the ledger");
+    nothing_announced(&mut rx, "before the ledger has applied the block");
+    drop(read);
+
+    // The apply runs; the announcement comes while the sync is still waiting for the state.
+    let ann = tokio::select! {
+        _ = &mut deliver => panic!("the delivery finished while a submitter held the state"),
+        a = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => {
+            a.expect("announced without waiting for the mempool's state").expect("open")
+        }
+    };
+    assert_eq!(ann.slot, slot);
+    let applied = ledger.read().await.tip.point.clone();
+    assert_eq!(
+        applied,
+        Point::Specific(
+            SlotNo(slot),
+            dugite_primitives::hash::Hash32::from_bytes(ann.hash)
+        ),
+        "the ledger tip is the announced block"
+    );
+    assert_eq!(
+        chain_db.read().await.get_tip().point,
+        applied,
+        "and the block is in the chain store"
+    );
+    assert!(
+        pool.contains(&tx.hash),
+        "the mempool's sync has not run: the sweep is strictly after the announcement"
+    );
+    drop(state);
+    deliver.await;
+    assert!(
+        !pool.contains(&tx.hash),
+        "the sync ran once the state was free"
+    );
+}
+
+/// A forged block the ledger refuses is not announced, and its eviction of the block's txs runs
+/// inside a sync window AFTER the ledger's write guard is released: with the pool's state held,
+/// the forge waits for the state with the ledger free to read (a submitter holding the state
+/// waits for exactly that read, so a window under the guard would deadlock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_the_ledger_guard() {
+    let mut h = Harness::new(9).await;
+    let parent = h.bootstrap(Era::Conway, 9).await;
+    h.enable_forging().await;
+    let sk = spender();
+    let cost_models = CostModels {
+        plutus_v1: Some(vec![100; 166]),
+        ..Default::default()
+    };
+    fund(&h, &[0x6a, 0x6b, 0x6c]).await;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.epochs.protocol_params.cost_models = cost_models.clone();
+        // The pool's Phase-2 verdicts stand on the tip's basis: the forge keeps the failing tx,
+        // and the node's own ValidateAll apply refuses the block it makes.
+        *h.node.mempool_phase2_basis.lock().unwrap() = Some(
+            dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params),
+        );
+    }
+    let failing = signed_failing_mint(&sk, input(0x6a), input(0x6b), &cost_models);
+    let other = signed_spend(&sk, input(0x6c), 10_000_000);
+    let (failing_h, other_h) = (failing.hash, other.hash);
+    let pool = h.node.mempool.clone();
+    for tx in [failing, other] {
+        pool.add_tx(tx.hash, tx, 600).expect("pooled");
+    }
+    let mut rx = subscribe(&mut h);
+    let ledger = h.node.ledger_state.clone();
+    let h_chain_db = h.node.chain_db.clone();
+    let stored_before = h_chain_db.read().await.volatile_block_count();
+
+    // Hold the state: the forge that reaches the eviction waits at the window.
+    let state = pool.lock_state().await;
+    let mut stalled = None;
+    for slot in parent.0 + 1..EPOCH_LENGTH - 1 {
+        let mut f = forge_at(&mut h.node, slot);
+        if stalls!(f, 1000) {
+            stalled = Some(f);
+            break;
+        }
+    }
+    let mut forge = stalled.expect("a slot the pool leads: the refused block reaches the eviction");
+    assert!(
+        ledger.try_read().is_ok(),
+        "the eviction waits for the pool's state with the ledger's write guard RELEASED"
+    );
+    assert!(
+        pool.contains(&failing_h) && pool.contains(&other_h),
+        "the eviction waits for the state"
+    );
+    // The refused block is no longer stored, though the eviction still waits: the ledger reads at
+    // the parent, and the store holds no block the ledger refused. (The store's TIP still names
+    // the refused block until #1785, `remove_block` not recomputing it, is fixed, so the check
+    // is on what is stored: the block count is what it was before the forge, and the hash is not
+    // read from the tip.)
+    assert_eq!(
+        h_chain_db.read().await.volatile_block_count(),
+        stored_before,
+        "the refused block is no longer stored while the eviction waits"
+    );
+    drop(state);
+    forge.as_mut().await;
+    assert!(
+        !pool.contains(&failing_h) && !pool.contains(&other_h),
+        "every tx of the refused block was evicted"
+    );
+    nothing_announced(&mut rx, "a forged block the ledger refused");
+    assert_eq!(
+        ledger.read().await.tip.point,
+        Point::Specific(SlotNo(parent.0), parent.1),
+        "the ledger is where it was"
+    );
+}
+
+/// A forged block that applies is announced only after the ledger applied it, before the
+/// mempool's sync, which waits for a submitter's state without holding the announcement back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_block_is_announced_after_it_applies_and_before_the_mempool_sync() {
+    let mut h = Harness::new(9).await;
+    let parent = h.bootstrap(Era::Conway, 9).await;
+    h.enable_forging().await;
+    fund(&h, &[0x71]).await;
+    let sk = spender();
+    let tx = signed_spend(&sk, input(0x71), 10_000_000);
+    let pool = h.node.mempool.clone();
+    pool.add_tx(tx.hash, tx.clone(), 600).expect("pooled");
+    let mut rx = subscribe(&mut h);
+    let (ledger, chain_db) = (h.node.ledger_state.clone(), h.node.chain_db.clone());
+
+    let state = pool.lock_state().await;
+    let read = ledger.read().await;
+    let mut stalled = None;
+    for slot in parent.0 + 1..EPOCH_LENGTH - 1 {
+        let mut f = forge_at(&mut h.node, slot);
+        if stalls!(f, 1000) {
+            stalled = Some((slot, f));
+            break;
+        }
+    }
+    let (slot, mut forge) = stalled.expect("a slot the pool leads");
+    nothing_announced(&mut rx, "before the ledger has applied the forged block");
+    drop(read);
+
+    let ann = tokio::select! {
+        _ = &mut forge => panic!("the forge finished while a submitter held the state"),
+        a = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => {
+            a.expect("announced without waiting for the mempool's state").expect("open")
+        }
+    };
+    assert_eq!(ann.slot, slot);
+    let applied = ledger.read().await.tip.point.clone();
+    assert_eq!(
+        applied,
+        Point::Specific(SlotNo(slot), Hash32::from_bytes(ann.hash)),
+        "the ledger tip is the announced block"
+    );
+    assert_eq!(
+        chain_db.read().await.get_tip().point,
+        applied,
+        "and the block is in the chain store"
+    );
+    assert!(
+        pool.contains(&tx.hash),
+        "the mempool's sync has not run: the sweep is strictly after the announcement"
+    );
+    drop(state);
+    forge.as_mut().await;
+    assert!(
+        !pool.contains(&tx.hash),
+        "the sync ran once the state was free"
+    );
+}
