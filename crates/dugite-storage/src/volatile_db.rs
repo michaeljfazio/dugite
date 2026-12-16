@@ -36,6 +36,8 @@
 //! that position, we treat the file as legacy. A one-time warning is logged
 //! and `prev_hash` is set to `Hash32::ZERO` for all legacy entries.
 
+use dugite_consensus::chain_selection::{ChainPreference, ChainSelection};
+use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -640,6 +642,21 @@ pub struct VolatileDB {
     /// authorise a full-volatile rollback for a fork that does not root at genesis.
     /// Empty on any database written by this version.
     unknown_prev: HashSet<Hash32>,
+    /// Parent hashes, besides `Hash32::ZERO`, that mean "this block follows
+    /// genesis": a Byron chain's first block (the epoch-0 EBB) carries the BYRON
+    /// GENESIS HASH as its `prev_hash`. Haskell maps that to `GenesisHash`
+    /// (`byronHeaderPrevHash`: `fromByronPrevHash`, `Byron/Ledger/Block.hs`
+    /// L241-246, where the abstract header has no previous block); a Shelley-only
+    /// chain's null prev hash reads as `ZERO`. Set once at open from the node's
+    /// configuration; see [`Self::is_genesis_parent`].
+    genesis_parents: Vec<Hash32>,
+    /// The ImmutableDB is empty, so Haskell's anchor is genesis and only blocks
+    /// that descend from the genesis point are chain-selection candidates
+    /// (`initialChainSelection`: `Paths.maximalCandidates succsOf .. (anchorToPoint
+    /// i)` with `i = ImmutableDB.getTipAnchor`, `ChainSel.hs` L158-166, L206).
+    /// Nothing is deleted: a block that does not descend from genesis stays
+    /// stored, as Haskell's VolatileDB keeps it until garbage collection by slot.
+    genesis_anchored: bool,
     /// Tip of the selected chain: (slot, hash, block_no).
     tip: Option<(u64, Hash32, u64)>,
     wal: Option<WalWriter>,
@@ -679,6 +696,8 @@ impl VolatileDB {
             successors: HashMap::new(),
             leaves: HashSet::new(),
             unknown_prev: HashSet::new(),
+            genesis_parents: Vec::new(),
+            genesis_anchored: false,
             tip: None,
             wal: None,
             wal_size_floor: 0,
@@ -712,6 +731,8 @@ impl VolatileDB {
             successors: HashMap::new(),
             leaves: HashSet::new(),
             unknown_prev: HashSet::new(),
+            genesis_parents: Vec::new(),
+            genesis_anchored: false,
             tip: None,
             wal: None,
             wal_size_floor: 0,
@@ -1274,10 +1295,15 @@ impl VolatileDB {
         anchor: &Hash32,
         anchor_slot: u64,
     ) -> UnreachablePrune {
+        let reachable = self.descendants_of(&[*anchor]);
+        self.prune_all_but(&reachable, anchor_slot)
+    }
+
+    /// Every block that descends from one of `seeds` (the seeds excluded).
+    fn descendants_of(&self, seeds: &[Hash32]) -> HashSet<Hash32> {
         use std::collections::VecDeque;
         let mut reachable: HashSet<Hash32> = HashSet::new();
-        let mut queue: VecDeque<Hash32> = VecDeque::new();
-        queue.push_back(*anchor);
+        let mut queue: VecDeque<Hash32> = seeds.iter().copied().collect();
         while let Some(h) = queue.pop_front() {
             if let Some(succs) = self.successors.get(&h) {
                 for s in succs {
@@ -1287,6 +1313,11 @@ impl VolatileDB {
                 }
             }
         }
+        reachable
+    }
+
+    /// Remove every stored block outside `reachable`, counting by `anchor_slot`.
+    fn prune_all_but(&mut self, reachable: &HashSet<Hash32>, anchor_slot: u64) -> UnreachablePrune {
         let mut outcome = UnreachablePrune::default();
         let unreachable: Vec<Hash32> = self
             .blocks
@@ -2149,8 +2180,8 @@ impl VolatileDB {
                 // authorising a full-volatile rollback for a fork that does not.
                 let root_prev_is_known_genesis = new_chain
                     .first()
-                    .is_some_and(|h| !self.unknown_prev.contains(h))
-                    && new_root_prev == Some(Hash32::ZERO);
+                    .zip(new_root_prev)
+                    .is_some_and(|(root, prev)| self.is_genesis_parent(root, &prev));
                 if allow_genesis_anchor && root_prev_is_known_genesis {
                     let rollback: Vec<Hash32> = self.selected_chain.iter().rev().copied().collect();
                     let apply: Vec<Hash32> = new_chain.clone();
@@ -2219,7 +2250,7 @@ impl VolatileDB {
                                 // genesis" from "the root IS genesis but the ledger
                                 // could not roll back to it", and three live runs
                                 // were spent guessing between exactly those.
-                                root_is_genesis = new_root_prev == Some(Hash32::ZERO),
+                                root_is_genesis = root_prev_is_known_genesis,
                                 allow_genesis_anchor,
                                 "VolatileDB: fork unreachable — no common anchor (Haskell: isReachable = Nothing)"
                             );
@@ -2287,41 +2318,187 @@ impl VolatileDB {
         })
     }
 
-    /// Rebuild selected chain by finding the longest chain from all tips.
+    /// How Haskell's chain order ranks two equal-length tips, or `None` when it
+    /// cannot say: a Byron tip (no VRF), or a header neither cached nor decodable.
+    ///
+    /// ouroboros-consensus 5.4.0.1 orders equal-length chains by `comparePraos`
+    /// (`Protocol/Praos/Common.hs`): the opcert issue number when both tips come
+    /// from one pool in one slot, otherwise the lower VRF output. There is no
+    /// hash tiebreak. Recovery has no incumbent, so it uses the unrestricted
+    /// order, as `compareAnchoredFragments` does for the candidates of a
+    /// selection (`Util/AnchoredFragment.hs`).
+    fn praos_compare(&self, best: &Hash32, cand: &Hash32) -> Option<ChainPreference> {
+        let header_of = |h: &Hash32| -> Option<dugite_primitives::block::BlockHeader> {
+            if let Some(hdr) = self.headers.get(h) {
+                return Some(hdr.clone());
+            }
+            let block = self.blocks.get(h)?;
+            dugite_serialization::decode_block_minimal(&block.cbor)
+                .ok()
+                .map(|b| b.header)
+        };
+        let (best_h, cand_h) = (header_of(best)?, header_of(cand)?);
+        let era = best_h.protocol_version.era();
+        // Neither side may be Byron: a Byron header has no VRF output.
+        if era == dugite_primitives::era::Era::Byron
+            || cand_h.protocol_version.era() == dugite_primitives::era::Era::Byron
+        {
+            return None;
+        }
+        let mut sel = ChainSelection::new();
+        sel.set_tip(Tip {
+            point: Point::Specific(best_h.slot, best_h.header_hash),
+            block_number: best_h.block_number,
+        });
+        let cand_tip = Tip {
+            point: Point::Specific(cand_h.slot, cand_h.header_hash),
+            block_number: cand_h.block_number,
+        };
+        Some(sel.prefer_chain_with_headers(&cand_tip, &best_h, &cand_h, era, u64::MAX))
+    }
+
+    /// Whether a block whose recorded parent is `prev` follows GENESIS: the one
+    /// place that decides it, for restart selection and for `switch_chain`'s
+    /// genesis anchor.
+    ///
+    /// True for a KNOWN parent that is `Hash32::ZERO` (a Shelley-only chain: the
+    /// null previous hash) or one of the configured genesis parents (a Byron
+    /// chain: the Byron genesis hash on the epoch-0 EBB). A legacy WAL entry
+    /// carries `ZERO` only as a stand-in for a parent it never stored
+    /// (`unknown_prev`), and is never a genesis root.
+    pub fn is_genesis_parent(&self, block: &Hash32, prev: &Hash32) -> bool {
+        !self.unknown_prev.contains(block)
+            && (*prev == Hash32::ZERO || self.genesis_parents.contains(prev))
+    }
+
+    /// Declare the genesis parents of this chain (see [`Self::is_genesis_parent`])
+    /// and whether the ImmutableDB is empty, which anchors selection at genesis.
+    /// Re-selects, so the declaration takes effect on what is already stored.
+    pub fn set_genesis_anchor(&mut self, genesis_parents: Vec<Hash32>, immutable_is_empty: bool) {
+        self.genesis_parents = genesis_parents;
+        self.genesis_anchored = immutable_is_empty;
+        if !self.blocks.is_empty() {
+            self.rebuild_selected_chain();
+        }
+    }
+
+    /// The configured genesis parents (see [`Self::is_genesis_parent`]), besides
+    /// the Shelley null prev hash.
+    pub fn genesis_parents(&self) -> &[Hash32] {
+        &self.genesis_parents
+    }
+
+    /// The ImmutableDB now holds blocks: the anchor is no longer genesis.
+    pub fn clear_genesis_anchor(&mut self) {
+        self.genesis_anchored = false;
+    }
+
+    /// Whether stored blocks exist but none is a candidate root under the
+    /// genesis anchor (a configuration that names no genesis parent for a chain
+    /// that starts with one).
+    pub fn genesis_anchor_has_no_root(&self) -> bool {
+        self.genesis_anchored
+            && !self.blocks.is_empty()
+            && !self
+                .blocks
+                .iter()
+                .any(|(h, b)| self.is_genesis_parent(h, &b.prev_hash))
+    }
+
+    /// Re-derive the selected chain from the blocks now stored.
+    ///
+    /// `VolatileDB::open` selects before `ChainDB::open` prunes the blocks that
+    /// do not descend from the immutable tip, and that prune only drops them from
+    /// the selection. Haskell's initial chain selection builds its candidates
+    /// ONLY from blocks reachable from the immutable tip (`ChainSel.hs`
+    /// `initialChainSelection`), so the open must select again once the
+    /// unreachable ones are gone.
+    pub fn reselect_selected_chain(&mut self) {
+        self.rebuild_selected_chain();
+    }
+
+    /// Re-select the chain exactly as Haskell's initial chain selection does
+    /// (ouroboros-consensus 5.4.0.1, `Storage/ChainDB/Impl/ChainSel.hs`
+    /// `initialChainSelection`, L158-206, and `Paths.maximalCandidates`,
+    /// `Paths.hs` L85-98).
+    ///
+    /// Candidates are the maximal paths from the roots of the stored blocks (a
+    /// root is a block whose parent is not stored: once the blocks that do not
+    /// descend from the immutable tip are pruned, the children of the immutable
+    /// tip), enumerated depth-first with each block's successors in `Set.toList`
+    /// order, which is ascending hash. The candidates are then ordered by the
+    /// unrestricted chain order (`compareAnchoredFragments`: block number, then
+    /// [`Self::praos_compare`]) with a STABLE sort, best first, and the head
+    /// wins. On a full tie the first enumerated candidate therefore wins. There
+    /// is no arrival-order, depth or hash tiebreak beyond that enumeration.
+    ///
+    /// Scanning in enumeration order and replacing only for a strictly better
+    /// candidate is the head of that stable sort.
     fn rebuild_selected_chain(&mut self) {
-        let tips = self.get_leaf_tips();
+        // Roots: the successors of the anchor. With an empty ImmutableDB the
+        // anchor is genesis, so only genesis-parented blocks start a candidate;
+        // otherwise a root is a block whose parent is not stored (after the
+        // open-time prune, the children of the immutable tip).
+        let mut roots: Vec<Hash32> = self
+            .blocks
+            .iter()
+            .filter(|(h, b)| {
+                if self.genesis_anchored {
+                    self.is_genesis_parent(h, &b.prev_hash)
+                } else {
+                    !self.blocks.contains_key(&b.prev_hash)
+                }
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        roots.sort();
         let mut best_chain: Vec<Hash32> = Vec::new();
         let mut best_block_no: u64 = 0;
         let mut best_tip_hash: Option<Hash32> = None;
-        for (tip_hash, _, tip_block_no) in &tips {
-            // Primary key: highest block_no tip wins (Ouroboros chain selection:
-            // the preferred chain is the one with the most blocks).
-            //
-            // Do NOT compare chain walk lengths as the primary comparator.
-            // A dead fork whose full ancestry is stored in the WAL can appear
-            // "longer" (more ancestry entries) than a canonical chain whose
-            // WAL root block is missing — e.g. when the BP forged a block that
-            // raced with the canonical block_no N, got stored, then the canonical
-            // chain continued at block_no N+1 but its ancestor at N was never
-            // written to the WAL.  Using block_no as the primary key means the
-            // canonical tip at block_no 4_211_461 always beats a stale fork tip
-            // at block_no 4_211_059 regardless of walk depth.
-            //
-            // Tiebreaker (same block_no): prefer deeper walk (more WAL ancestry),
-            // then tip hash for determinism.
-            if *tip_block_no > best_block_no {
-                best_chain = self.walk_chain_back(tip_hash);
-                best_block_no = *tip_block_no;
-                best_tip_hash = Some(*tip_hash);
-            } else if *tip_block_no == best_block_no {
-                let chain = self.walk_chain_back(tip_hash);
-                if chain.len() > best_chain.len()
-                    || (chain.len() == best_chain.len() && Some(tip_hash) > best_tip_hash.as_ref())
-                {
-                    best_chain = chain;
-                    best_tip_hash = Some(*tip_hash);
-                }
+        // Depth-first, children in ascending hash order. A hash is expanded once
+        // per path (cycle guard); a block with no stored child ends a candidate.
+        let mut stack: Vec<std::vec::IntoIter<Hash32>> = vec![roots.into_iter()];
+        let mut path: Vec<Hash32> = Vec::new();
+        while let Some(top) = stack.last_mut() {
+            let Some(next) = top.next() else {
+                stack.pop();
+                path.pop();
+                continue;
+            };
+            if path.contains(&next) {
+                continue;
             }
+            let mut children: Vec<Hash32> = self
+                .successors
+                .get(&next)
+                .map(|s| {
+                    s.iter()
+                        .filter(|c| self.blocks.contains_key(*c))
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default();
+            if children.is_empty() {
+                // A leaf: `path` + `next` is a maximal candidate.
+                let tip_block_no = self.blocks.get(&next).map_or(0, |b| b.block_no);
+                let better = match best_tip_hash {
+                    None => true,
+                    Some(_) if tip_block_no > best_block_no => true,
+                    Some(best) if tip_block_no == best_block_no => {
+                        self.praos_compare(&best, &next) == Some(ChainPreference::PreferCandidate)
+                    }
+                    Some(_) => false,
+                };
+                if better {
+                    best_chain = self.walk_chain_back(&next);
+                    best_block_no = tip_block_no;
+                    best_tip_hash = Some(next);
+                }
+                continue;
+            }
+            children.sort();
+            path.push(next);
+            stack.push(children.into_iter());
         }
         self.selected_chain = best_chain;
         self.block_no_index.clear();
@@ -3837,6 +4014,63 @@ mod tests {
         assert_eq!(db.get_tip(), Some((350, h(12), 22)));
     }
 
+    /// A Byron chain starts with the epoch-0 EBB, whose parent is the BYRON
+    /// GENESIS HASH (Haskell `GenesisHash`), and the first main block's parent is
+    /// the EBB. With that hash configured as a genesis parent the fork anchors at
+    /// genesis exactly as a Shelley null-prev fork does.
+    #[test]
+    fn switch_chain_genesis_anchor_accepts_a_byron_ebb_first_chain() {
+        let byron_genesis = h(0xB0);
+        let build = |configured: bool| {
+            let mut db = VolatileDB::new(Durability::NoImmutableStore);
+            if configured {
+                db.set_genesis_anchor(vec![byron_genesis], false);
+            }
+            // Ours: EBB then one main block.
+            db.add_block(h(1), 100, 0, byron_genesis, b"ebb".to_vec());
+            db.add_block(h(2), 120, 1, h(1), b"main1".to_vec());
+            // A competing chain from its own EBB, longer.
+            db.add_block(h(10), 100, 0, byron_genesis, b"ebb2".to_vec());
+            db.add_block(h(11), 130, 1, h(10), b"t1".to_vec());
+            db.add_block(h(12), 150, 2, h(11), b"t2".to_vec());
+            db
+        };
+        let mut db = build(true);
+        let plan = db
+            .switch_chain(&h(12), None, u64::MAX, true)
+            .expect("a Byron chain rooted at the configured genesis hash anchors at genesis");
+        assert_eq!(plan.intersection, Hash32::ZERO);
+        assert_eq!(plan.apply, vec![h(10), h(11), h(12)]);
+
+        // Not configured: the Byron genesis hash is an unknown parent, as before.
+        let mut db = build(false);
+        assert!(db.switch_chain(&h(12), None, u64::MAX, true).is_none());
+    }
+
+    /// The one genesis-parent rule: a KNOWN `ZERO` or a configured genesis hash;
+    /// never a legacy placeholder `ZERO`, never any other hash.
+    #[test]
+    fn is_genesis_parent_truth_table() {
+        let byron_genesis = h(0xB0);
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.set_genesis_anchor(vec![byron_genesis], false);
+        db.unknown_prev.insert(h(7));
+        assert!(
+            db.is_genesis_parent(&h(1), &Hash32::ZERO),
+            "Shelley null prev"
+        );
+        assert!(
+            db.is_genesis_parent(&h(1), &byron_genesis),
+            "Byron genesis hash"
+        );
+        assert!(!db.is_genesis_parent(&h(1), &h(0xB1)), "any other hash");
+        assert!(
+            !db.is_genesis_parent(&h(7), &Hash32::ZERO),
+            "a legacy WAL placeholder ZERO is not genesis"
+        );
+        assert!(!db.is_genesis_parent(&h(7), &byron_genesis));
+    }
+
     /// The genesis clause must not become a general escape hatch: a fork whose
     /// root's `prev_hash` is an unknown NON-genesis hash stays unreachable even
     /// with `allow_genesis_anchor = true`.
@@ -4706,5 +4940,265 @@ mod tests {
         db.keep_out_of_gc(&removed);
         assert_eq!(db.gc_pending_count(), 0);
         assert!(db.get_block(&h2).is_some(), "and the block stays stored");
+    }
+
+    // ── Restart recovery: the tip among equal-length chains ───────────────────
+
+    /// A Byron header has no VRF output, so the order cannot rank it against a
+    /// Praos one whichever side it is on: the first enumerated candidate stays.
+    /// The Byron side here is the LATER candidate with the lower "VRF" bytes,
+    /// which a check of the incumbent alone would have let win.
+    #[test]
+    fn a_byron_candidate_is_not_ranked_by_vrf() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
+        db.add_block_with_header(
+            h(0x20),
+            20,
+            2,
+            h(0x01),
+            vec![2],
+            praos_hdr(0x20, 0x01, 20, 2, 7, 0, 0x90),
+        );
+        let mut byron = praos_hdr(0x30, 0x01, 21, 2, 8, 0, 0x10);
+        byron.protocol_version = dugite_primitives::block::ProtocolVersion { major: 1, minor: 0 };
+        db.add_block_with_header(h(0x30), 21, 2, h(0x01), vec![3], byron);
+        db.reselect_selected_chain();
+        assert_eq!(db.get_tip(), Some((20, h(0x20), 2)));
+    }
+
+    /// A Praos header for the recovery tiebreak. Only the fields `comparePraos`
+    /// reads are meaningful.
+    fn praos_hdr(
+        hash: u8,
+        parent: u8,
+        slot: u64,
+        block_no: u64,
+        pool: u8,
+        opcert: u64,
+        vrf: u8,
+    ) -> dugite_primitives::block::BlockHeader {
+        use dugite_primitives::block::{
+            BlockHeader, HeaderProtocol, OperationalCert, ProtocolVersion, VrfOutput,
+        };
+        BlockHeader {
+            header_hash: h(hash),
+            prev_hash: h(parent),
+            issuer_vkey: vec![pool; 32],
+            vrf_vkey: vec![],
+            vrf_result: VrfOutput {
+                output: vec![vrf; 32],
+                proof: vec![],
+            },
+            block_number: BlockNo(block_no),
+            slot: SlotNo(slot),
+            epoch_nonce: Hash32::ZERO,
+            body_size: 0,
+            body_hash: Hash32::ZERO,
+            operational_cert: OperationalCert {
+                hot_vkey: vec![],
+                sequence_number: opcert,
+                kes_period: 0,
+                sigma: vec![],
+            },
+            protocol_version: ProtocolVersion { major: 9, minor: 0 },
+            kes_signature: vec![],
+            nonce_vrf_output: vec![],
+            nonce_vrf_proof: vec![],
+            header_protocol: HeaderProtocol::Praos,
+            prev_nonce: None,
+        }
+    }
+
+    /// A full tie (same pool, slot, opcert counter and VRF output) is decided by
+    /// Haskell's enumeration order alone: `maximalCandidates` walks each block's
+    /// successors in ascending hash order and the stable sort keeps the first, so
+    /// the smaller hash wins WHICHEVER arrived first. Neither arrival order nor a
+    /// larger hash decides.
+    #[test]
+    fn a_full_tie_takes_the_first_enumerated_candidate_whatever_arrived_first() {
+        for first in [0x10u8, 0x20] {
+            let dir = tempfile::tempdir().unwrap();
+            let wal_dir = dir.path().join("volatile");
+            {
+                let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+                db.add_block(h(0x01), 10, 1, Hash32::ZERO, b"parent".to_vec());
+                let second = if first == 0x10 { 0x20 } else { 0x10 };
+                db.add_block(h(first), 20, 2, h(0x01), vec![first]);
+                db.add_block(h(second), 20, 2, h(0x01), vec![second]);
+            }
+            let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+            assert_eq!(
+                db.get_tip(),
+                Some((20, h(0x10), 2)),
+                "the first enumerated (smallest hash) wins; {first:#x} arrived first"
+            );
+        }
+    }
+
+    /// The same after WAL rewrites: the choice is a function of the stored set,
+    /// not of how the WAL was written.
+    #[test]
+    fn a_full_tie_survives_a_wal_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("volatile");
+        {
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+            db.add_block(h(0x01), 10, 1, Hash32::ZERO, b"parent".to_vec());
+            for n in (0..40u8).rev() {
+                db.add_block(h(0x10 + n), 20, 2, h(0x01), vec![n]);
+            }
+            db.compact_wal();
+        }
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+        assert_eq!(db.get_tip(), Some((20, h(0x10), 2)));
+    }
+
+    /// Equal-length tips from different pools are ordered by the lower VRF output
+    /// (`comparePraos`), whatever their hashes and arrival order.
+    #[test]
+    fn recovery_orders_equal_length_tips_by_lower_vrf_not_by_hash() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
+        // First to arrive and larger hash, but the higher VRF output.
+        db.add_block_with_header(
+            h(0xF0),
+            20,
+            2,
+            h(0x01),
+            vec![2],
+            praos_hdr(0xF0, 0x01, 20, 2, 7, 0, 0x90),
+        );
+        // Later, smaller hash, lower VRF output: preferred.
+        db.add_block_with_header(
+            h(0x20),
+            21,
+            2,
+            h(0x01),
+            vec![3],
+            praos_hdr(0x20, 0x01, 21, 2, 8, 0, 0x10),
+        );
+        db.rebuild_selected_chain();
+        assert_eq!(db.get_tip(), Some((21, h(0x20), 2)));
+    }
+
+    /// One pool, one slot: the higher opcert issue number wins, not the hash and
+    /// not the arrival order.
+    #[test]
+    fn recovery_prefers_the_higher_opcert_counter_for_one_pool_and_slot() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
+        db.add_block_with_header(
+            h(0xF0),
+            20,
+            2,
+            h(0x01),
+            vec![2],
+            praos_hdr(0xF0, 0x01, 20, 2, 7, 3, 0x50),
+        );
+        db.add_block_with_header(
+            h(0x20),
+            20,
+            2,
+            h(0x01),
+            vec![3],
+            praos_hdr(0x20, 0x01, 20, 2, 7, 4, 0x50),
+        );
+        db.rebuild_selected_chain();
+        assert_eq!(db.get_tip(), Some((20, h(0x20), 2)));
+    }
+
+    // ── Restart over a real WAL of real, decodable blocks ────────────────────
+
+    /// The restart path itself. The blocks are real Conway blocks that differ only
+    /// in the fields `comparePraos` reads, written to a WAL and read back through
+    /// `VolatileDB::open`: the header cache is empty after a restart, so the order
+    /// comes from decoding the stored CBOR. Two pools, one parent, one height;
+    /// the lower VRF block has the LARGER hash and arrives second, so neither
+    /// the enumeration order of a full tie nor arrival order yields it: only
+    /// decoding the stored CBOR does.
+    #[test]
+    fn restart_decodes_the_stored_blocks_and_picks_the_lower_vrf() {
+        use crate::praos_fixtures::lower_vrf_with_larger_hash;
+        let parent = h(0x01);
+        let (low, high) = lower_vrf_with_larger_hash(parent);
+        assert!(low.hash > high.hash && low.vrf < high.vrf);
+        assert_eq!(low.block_no, high.block_no);
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("volatile");
+        {
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+            assert!(db.add_block(
+                high.hash,
+                high.slot,
+                high.block_no,
+                parent,
+                high.cbor.clone()
+            ));
+            assert!(!db.add_block(low.hash, low.slot, low.block_no, parent, low.cbor.clone()));
+            assert_eq!(
+                db.get_tip().map(|t| t.1),
+                Some(high.hash),
+                "high is incumbent"
+            );
+        }
+        let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+        assert!(
+            db.get_header(&low.hash).is_none(),
+            "no cached header after a restart"
+        );
+        assert_eq!(
+            db.get_tip().map(|t| t.1),
+            Some(low.hash),
+            "the lower VRF output wins, decoded from the stored CBOR"
+        );
+    }
+
+    /// Open selects among everything stored; the open-time prune then drops the
+    /// blocks that do not descend from the immutable tip, and the selection must
+    /// be made again over what is left. A tip that is not reachable from the
+    /// anchor must never be the selected one, even when its VRF is lower.
+    #[test]
+    fn an_unreachable_equal_height_lower_vrf_tip_is_not_selected_after_the_prune() {
+        use crate::praos_fixtures::lower_vrf_with_larger_hash;
+        let anchor = h(0x01);
+        let (low, high) = lower_vrf_with_larger_hash(anchor);
+        // `low` roots at a parent the database does not hold: unreachable.
+        let stray_parent = h(0x77);
+        let unreachable = crate::praos_fixtures::variant(stray_parent, 2, 0x05, 9);
+        assert!(unreachable.vrf < high.vrf);
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_dir = dir.path().join("volatile");
+        {
+            let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+            db.add_block(
+                high.hash,
+                high.slot,
+                high.block_no,
+                anchor,
+                high.cbor.clone(),
+            );
+            db.add_block(
+                unreachable.hash,
+                unreachable.slot,
+                unreachable.block_no,
+                stray_parent,
+                unreachable.cbor.clone(),
+            );
+        }
+        let mut db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
+        assert_eq!(
+            db.get_tip().map(|t| t.1),
+            Some(unreachable.hash),
+            "before the prune, selection ranges over everything stored"
+        );
+        let pruned = db.prune_unreachable_from(&anchor, 0);
+        assert_eq!(pruned.at_or_below_anchor + pruned.above_anchor, 1);
+        db.reselect_selected_chain();
+        assert_eq!(db.get_tip().map(|t| t.1), Some(high.hash));
+        assert!(db.is_on_selected_chain(&high.hash));
+        let _ = low;
     }
 }
