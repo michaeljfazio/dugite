@@ -1720,19 +1720,21 @@ mod frozen_total_stake {
 /// it would add a large, consensus-adjacent structure to the snapshot and to
 /// rollback for no change in any computed value.
 ///
-/// The one thing it WOULD buy is `nesRu` cursor fidelity across a restart, and
-/// that only becomes observable once the `Pulsing` wire arm exists. Recorded
-/// here so the trade-off is revisited then, rather than rediscovered.
+/// The one thing it would buy, `nesRu`'s cursor across a restart or a
+/// rollback, is kept instead as a count, `EpochSubState::rupd_pulses`, which
+/// IS persisted and restored per block: the fold is rebuilt from the frozen
+/// inputs and advanced by that many pulses
+/// (`crate::state::rewards::restored_rupd_fold`).
 #[derive(Debug, Clone, Default)]
 pub struct InFlightFold {
-    /// Whether this process froze the pulser itself, at the mark, and has
-    /// pulsed it ever since.
+    /// Whether the fold is (or, when not yet built, will be) at the position
+    /// `rupd_pulses` records: set where the pulser is frozen at the mark, and
+    /// where a restored fold is rebuilt at its recorded position.
     ///
-    /// The fold is not persisted, so a restart or a rollback inside the
-    /// pulsing window rebuilds it at its first credential while the persisted
-    /// `rupd_snapshot` still says `Pulsing`. From then on the fold's position
-    /// is not the one cardano-node holds, and the `Pulsing` arm of `nesRu`
-    /// must not be reported from it. Never persisted, so `false` after either.
+    /// `false` (with no fold) marks a restored state whose fold was dropped:
+    /// a rollback, a failed-apply undo, a snapshot load. The next pulse, and
+    /// the `Pulsing` arm of `nesRu` meanwhile, rebuild it first. With no fold
+    /// and `true`, the fold is the creation tick's to build, unpulsed.
     pub exact_from_mark: bool,
     /// `fvPoolRewardInfo` — built once at the mark from frozen inputs.
     pub table: HashMap<Hash28, PoolRewardInfo>,

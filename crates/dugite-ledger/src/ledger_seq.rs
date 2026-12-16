@@ -333,6 +333,13 @@ pub struct LedgerDelta {
     /// exactly the #979 "confidently wrong" class this field exists to avoid.
     pub rupd_snapshot_delta: Option<Option<super::state::reward_pulser::PulsingRewUpdate>>,
 
+    /// Post-block `epochs.rupd_pulses`, the pulser's position. `None` =
+    /// unchanged by this block. It moves on every block inside the pulsing
+    /// window, so without it a rollback into the window would restore the
+    /// anchor's (or a checkpoint's) count and rebuild the fold at a position
+    /// cardano-node is not at.
+    pub rupd_pulses_snapshot: Option<u64>,
+
     /// Post-block snapshot of the TOP-LEVEL `LedgerState.byron` substate
     /// (issue #1084). Lives directly on `LedgerState`, not inside any
     /// sub-state `rollback_via_seq` wholesale-copies from the reconstructed
@@ -390,6 +397,7 @@ impl LedgerDelta {
             rupd_pulser_started_snapshot: None,
             rupd_monetary_snapshot: None,
             rupd_snapshot_delta: None,
+            rupd_pulses_snapshot: None,
             byron_snapshot: None,
         }
     }
@@ -531,12 +539,12 @@ pub enum GovernanceChange {
 /// `epochs.rupd_fold` is transient (see `InFlightFold`): no delta records
 /// it, so a reconstruction would otherwise carry the copy in its base state,
 /// the anchor or a checkpoint. That copy may be from before an epoch
-/// boundary the target is past, and the next pulse would then resume the
-/// previous epoch's fold (`just_built_table` is false) against the rotated
-/// snapshots. Dropped, the next block rebuilds it from the target's frozen
-/// inputs, and the boundary completes whatever is left. Both yield the same
-/// reward update (`fold_incremental == fold_batch`), exactly as after a
-/// restart mid-epoch.
+/// boundary the target is past, or at a different pulse, and the next pulse
+/// would then resume the wrong fold against the target's snapshots. Dropped,
+/// it is rebuilt from the target's frozen inputs at the target's own
+/// position, `epochs.rupd_pulses`, which a delta does record: by the next
+/// block's pulse, and by the `Pulsing` arm of `nesRu` before then
+/// (`crate::state::rewards::restored_rupd_fold`).
 fn without_reward_fold(mut state: LedgerState) -> LedgerState {
     state.epochs.rupd_fold = Default::default();
     state
@@ -1387,6 +1395,9 @@ pub fn apply_delta_to_state(state: &mut LedgerState, delta: &LedgerDelta) {
     if let Some(snap) = &delta.rupd_snapshot_delta {
         state.epochs.rupd_snapshot = snap.clone();
     }
+    if let Some(pulses) = delta.rupd_pulses_snapshot {
+        state.epochs.rupd_pulses = pulses;
+    }
 
     // Update tip to reflect this block.
     state.tip = dugite_primitives::block::Tip {
@@ -1862,6 +1873,8 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
                 rupd_monetary: _,
                 rupd_snapshot: _,
                 rupd_fold: _,
+                // Captured per block as `LedgerDelta::rupd_pulses_snapshot`.
+                rupd_pulses: _,
                 pending_avvm_return: _,
             },
         tip: _,
