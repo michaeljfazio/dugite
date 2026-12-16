@@ -223,7 +223,7 @@ async fn slow_path_rollback_over(corrupt: impl FnOnce(&[u8]) -> Vec<u8>) -> (Har
         // Selected chain back on the snapshot's tip, so the corrupted copy
         // extends it and is the stored successor the replay reads.
         db.rollback_to_point(&point(a)).unwrap();
-        db.remove_volatile_blocks_durable(&[x1.1]);
+        db.remove_volatile_blocks_durable(&[x1.1]).unwrap();
         db.add_block(
             x1.1,
             block.slot(),

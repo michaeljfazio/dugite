@@ -158,7 +158,8 @@ async fn startup_replay_refuses_a_stored_block_with_an_inflated_number() {
     assert_eq!(bad.block_number().0, stored.block_number().0 + 5);
     {
         let mut db = h.node.chain_db.write().await;
-        db.remove_volatile_blocks_durable(&[*stored.hash()]);
+        db.remove_volatile_blocks_durable(&[*stored.hash()])
+            .unwrap();
         db.add_block(
             *bad.hash(),
             bad.slot(),
