@@ -1053,6 +1053,7 @@ dependencies = [
  "dugite-primitives",
  "dugite-serialization",
  "fs2",
+ "libc",
  "memmap2",
  "rand 0.9.4",
  "serde",
