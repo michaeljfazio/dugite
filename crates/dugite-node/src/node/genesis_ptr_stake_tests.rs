@@ -51,18 +51,16 @@ fn boot_with_triggers(pv: u64, triggers: &std::collections::BTreeMap<Era, u64>) 
     let genesis = genesis_with_pointer_fund();
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = pv;
-    super::Node::init_fresh_ledger(
-        &params,
-        &params,
+    let config = super::Node::build_genesis_config(
         Some(&genesis),
-        None,
-        &[],
         None,
         42,
         0,
         1000,
-        triggers,
-    )
+        None,
+        triggers.clone(),
+    );
+    super::Node::init_fresh_ledger(&params, &params, Some(&genesis), &config, &[], None)
 }
 
 /// The ledger the node boots from for a chain at protocol version `pv`.
