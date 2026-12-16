@@ -514,6 +514,19 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
          {reval_keep:?}; revalidate (root spent, cascade) {reval_evict:?}; cascade on \
          root removal {cascade:?}"
     );
+    // Printed on every run, passing or failing, so CI logs show the margin. Written to stderr
+    // directly: libtest's output capture intercepts only `print!`/`eprint!`, so this line
+    // appears even for a passing test under `cargo test` and `cargo llvm-cov`. Under nextest
+    // the per-test `success-output` override in `.config/nextest.toml` shows it.
+    {
+        use std::io::Write;
+        let ratio = last_min.as_secs_f64() / first_min.as_secs_f64().max(1e-9);
+        let line = format!(
+            "LINEARITY_RATIO first_min={first_min:?} last_min={last_min:?} ratio={ratio:.3} \
+             bound=4x+20ms fills={FILLS} work_first={first_work} work_later={later_work}\n"
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
     assert!(first_work > 0, "the work counter counted nothing");
     let mut failures = Vec::new();
     if later_work > first_work {
