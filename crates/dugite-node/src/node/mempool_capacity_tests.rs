@@ -745,32 +745,6 @@ async fn startup_sets_the_capacity_from_the_ledger_before_admitting() {
     assert_eq!(h.node.mempool.capacity_measure(), expected);
 }
 
-/// Records the thread each event is emitted on.
-struct ThreadOfEvents(Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, String)>>>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ThreadOfEvents {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        struct Message(String);
-        impl tracing::field::Visit for Message {
-            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-                if field.name() == "message" {
-                    self.0 = format!("{value:?}");
-                }
-            }
-        }
-        let mut message = Message(String::new());
-        event.record(&mut message);
-        self.0
-            .lock()
-            .unwrap()
-            .push((std::thread::current().id(), message.0));
-    }
-}
-
 /// The node's slow-path rollback (`handle_ledger_rollback`, the `pending_count > 0` branch) with a
 /// NON-empty pool, through the real path: a tx the rolled-back ledger does not support leaves
 /// the pool, the eviction is counted from the pass's own result, the mempool gauges are
@@ -784,15 +758,11 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ThreadOfEvents {
 /// it would be the same thread.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
-    // Process-wide: the pass runs on another thread. (Each test runs in its own process under
-    // nextest.)
-    tracing::subscriber::set_global_default(
-        tracing_subscriber::registry().with(ThreadOfEvents(events.clone())),
-    )
-    .expect("no other subscriber in this test's process");
+    // The pass logs from a thread of the blocking pool, which a thread-scoped subscriber would
+    // not see, so the capture is the process-wide one the harness installs (idempotently, so
+    // this holds under plain `cargo test` where every test shares one process). Events are
+    // keyed on this test's tx hash.
+    super::era_tag_tests::install_test_subscriber();
 
     let mut h =
         super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
@@ -831,7 +801,6 @@ async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() 
         .metrics
         .set_mempool_count(h.node.mempool.len() as u64);
     assert_eq!(h.node.mempool.len(), 1);
-    events.lock().unwrap().clear();
     // The thread this future runs on, which the awaits below do not leave.
     let caller = std::thread::current().id();
 
@@ -859,11 +828,9 @@ async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() 
             None,
         )
     );
-    let seen = events.lock().unwrap();
-    let dropped: Vec<_> = seen
-        .iter()
-        .filter(|(_, m)| m.contains("mempool tx dropped"))
-        .collect();
+    let seen = super::era_tag_tests::DROPPED_TX_EVENTS.lock().unwrap();
+    let hex = hash.to_hex();
+    let dropped: Vec<_> = seen.iter().filter(|(_, h)| *h == hex).collect();
     assert_eq!(dropped.len(), 1, "the pass judged and dropped it: {seen:?}");
     assert_ne!(
         dropped[0].0, caller,

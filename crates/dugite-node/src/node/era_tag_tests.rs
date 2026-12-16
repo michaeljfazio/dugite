@@ -110,6 +110,65 @@ pub(super) fn wire_block_no(position: u64) -> BlockNo {
     BlockNo(position - 1)
 }
 
+/// Every "mempool tx dropped" event of the process: (emitting thread, tx hash). Filled by the
+/// capture layer of [`install_test_subscriber`].
+pub(super) static DROPPED_TX_EVENTS: std::sync::Mutex<Vec<(std::thread::ThreadId, String)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Records which thread emitted each rollback-revalidation drop, and for which tx.
+struct DroppedTxCapture;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DroppedTxCapture {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        #[derive(Default)]
+        struct Fields {
+            message: String,
+            tx_hash: String,
+        }
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                match field.name() {
+                    "message" => self.message = format!("{value:?}"),
+                    "tx_hash" => self.tx_hash = format!("{value:?}"),
+                    _ => {}
+                }
+            }
+        }
+        let mut f = Fields::default();
+        event.record(&mut f);
+        if f.message.contains("mempool tx dropped") {
+            DROPPED_TX_EVENTS
+                .lock()
+                .unwrap()
+                .push((std::thread::current().id(), f.tx_hash));
+        }
+    }
+}
+
+/// Installs the process-wide test subscriber once; later calls are no-ops. It is global because
+/// the code under test logs from threads of the blocking pool, which a thread-scoped default
+/// would not see. Every test of the process shares it, so a test that reads its events must key
+/// them on something of its own (the tx hash), never on a count of the whole process.
+pub(super) fn install_test_subscriber() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+    use tracing_subscriber::Layer;
+    let fmt = tracing_subscriber::fmt::layer()
+        .with_test_writer()
+        .with_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+        );
+    let _ = tracing_subscriber::registry()
+        .with(fmt)
+        .with(DroppedTxCapture)
+        .try_init();
+}
+
 pub(super) struct Harness {
     pub(super) node: Node,
     pub(super) creds: BlockProducerCredentials,
@@ -246,13 +305,7 @@ impl Harness {
         edit: impl FnOnce(String) -> String,
         magic: u64,
     ) -> Self {
-        let _ = tracing_subscriber::fmt()
-            .with_test_writer()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-            )
-            .try_init();
+        install_test_subscriber();
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
             dir.path().join("shelley-genesis.json"),
