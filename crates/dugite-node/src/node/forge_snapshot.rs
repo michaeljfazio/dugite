@@ -933,11 +933,8 @@ mod tests {
             raw_cbor: None,
             byron: None,
         };
-        ls.apply_block(
-            &block,
-            dugite_ledger::state::BlockValidationMode::ApplyOnly,
-        )
-        .expect("the real ledger applies a block with a Phase-2-failed tx");
+        ls.apply_block(&block, dugite_ledger::state::BlockValidationMode::ApplyOnly)
+            .expect("the real ledger applies a block with a Phase-2-failed tx");
         ls
     }
 
@@ -1173,15 +1170,8 @@ mod tests {
             assert_eq!(after_rollback.tx_hashes_ordered(), expected_pool);
 
             let after_block = pool(vec![voter.clone(), plain.clone()]);
-            let swept = sweep_pool_after_block(
-                &after_block,
-                &ls,
-                slot,
-                &[],
-                &slot_config(),
-                &ctx,
-                false,
-            );
+            let swept =
+                sweep_pool_after_block(&after_block, &ls, slot, &[], &slot_config(), &ctx, false);
             assert_eq!(swept, expected_removed, "block sweep, elected={elected}");
             assert_eq!(after_block.tx_hashes_ordered(), expected_pool);
 
