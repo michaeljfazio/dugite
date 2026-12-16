@@ -143,13 +143,28 @@ pub(crate) fn revalidate_pool_after_rollback(
     )
 }
 
-/// The inputs a block's transactions spent, for the per-block sweep's cheap first pass.
+/// The inputs a block's transactions spent, for the per-block sweep's cheap first pass: exactly
+/// what the ledger's UTXO rule removed.
+///
+/// A Phase-2-valid tx spends its `inputs`. A tx whose verdict is `is_valid = false` spends ONLY
+/// its collateral inputs (`Babbage.updateUTxOState`, `Phase2Invalid`:
+/// `utxoKeep = collateralInputs ⋪ utxo`; Alonzo likewise): its regular inputs stay unspent, so a
+/// pooled tx that spends them is still valid after the block. Reference inputs are never spent.
+/// The mempool sync reapplies every pooled tx against the post-block ledger with no consumed-input
+/// shortcut (`implSyncWithLedger` -> `revalidateTxsFor'`), so this set must not be wider than the
+/// ledger's own removal.
 pub(crate) fn block_consumed_inputs(
     txs: &[Transaction],
 ) -> std::collections::HashSet<TransactionInput> {
-    txs.iter()
-        .flat_map(|tx| tx.body.inputs.iter().cloned())
-        .collect()
+    let mut consumed = std::collections::HashSet::new();
+    for tx in txs {
+        if tx.is_valid {
+            consumed.extend(tx.body.inputs.iter().cloned());
+        } else {
+            consumed.extend(tx.body.collateral.iter().cloned());
+        }
+    }
+    consumed
 }
 
 /// The per-block sweep (`post_block_apply_updates`): after a block is applied, every pooled tx
