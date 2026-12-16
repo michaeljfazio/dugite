@@ -1,9 +1,9 @@
-use dashmap::DashMap;
 use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 use dugite_primitives::value::Lovelace;
 use parking_lot::{Mutex, RwLock};
+use probe::{tick, PoolMap};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -11,7 +11,10 @@ use tokio::sync::broadcast;
 use tracing::{debug, info, trace, warn};
 
 pub mod capacity;
+mod probe;
 pub use capacity::TxMeasure;
+#[cfg(any(test, feature = "test-support"))]
+pub use probe::{reset_work, work_done};
 
 /// Every input a tx needs to exist in the UTxO: its spending, collateral and
 /// reference inputs. From Babbage on the ledger requires all three to resolve
@@ -326,7 +329,7 @@ struct Released {
 /// to all remote peers combined.
 pub struct Mempool {
     /// Transactions indexed by hash
-    txs: DashMap<TransactionHash, MempoolEntry>,
+    txs: PoolMap<TransactionHash, MempoolEntry>,
     /// FIFO order for fair processing.
     /// Tombstoned entries (in `order_tombstones`) are skipped during iteration
     /// and compacted when the tombstone ratio exceeds 50%.
@@ -339,7 +342,7 @@ pub struct Mempool {
     /// Input-conflict index: maps each claimed TransactionInput to the hash of
     /// the mempool tx that spends it.  Allows O(1) conflict detection at
     /// admission without scanning every existing tx's input set.
-    claimed_inputs: DashMap<TransactionInput, TransactionHash>,
+    claimed_inputs: PoolMap<TransactionInput, TransactionHash>,
     /// Virtual UTxO set: tracks unspent outputs of pending (unconfirmed) mempool
     /// transactions so that chained/dependent transactions can be validated
     /// against them.
@@ -349,7 +352,7 @@ pub struct Mempool {
     ///
     /// Entries are added when a tx is admitted and removed when it is evicted,
     /// confirmed, or cascaded away.
-    virtual_utxo: DashMap<TransactionInput, TransactionOutput>,
+    virtual_utxo: PoolMap<TransactionInput, TransactionOutput>,
     /// Dependency graph: maps parent tx hash → the set of its child tx hashes.
     ///
     /// When tx B needs an output of tx A (which is still unconfirmed) as a
@@ -523,12 +526,12 @@ fn tx_ex_units(tx: &Transaction) -> (u64, u64) {
 impl Mempool {
     pub fn new(config: MempoolConfig) -> Self {
         Mempool {
-            txs: DashMap::new(),
+            txs: PoolMap::new(),
             order: RwLock::new(VecDeque::new()),
             order_tombstones: RwLock::new(HashSet::new()),
             fee_index: RwLock::new(BTreeSet::new()),
-            claimed_inputs: DashMap::new(),
-            virtual_utxo: DashMap::new(),
+            claimed_inputs: PoolMap::new(),
+            virtual_utxo: PoolMap::new(),
             dependents: RwLock::new(HashMap::new()),
             total_bytes: RwLock::new(0),
             total_measure_bytes: AtomicUsize::new(0),
@@ -1372,6 +1375,7 @@ impl Mempool {
                     if parent_hash != tx_hash {
                         // A set: one edge per (parent, child), however many
                         // of the parent's outputs the child needs.
+                        tick(1);
                         dep_map.entry(parent_hash).or_default().insert(tx_hash);
                     }
                 }
@@ -1402,6 +1406,7 @@ impl Mempool {
 
         // Insert into fee-density sorted index
         let key = FeeDensityKey::new(fee.0, size_bytes, tx_hash);
+        tick(1);
         self.fee_index.write().insert(key);
 
         self.txs.insert(tx_hash, entry);
@@ -1423,12 +1428,14 @@ impl Mempool {
             let mut order = self.order.write();
             let mut tombstones = self.order_tombstones.write();
             if tombstones.remove(&tx_hash) {
+                tick(order.len());
                 order.retain(|h| h != &tx_hash);
             }
             if order.len() >= ORDER_DEQUE_MAX {
                 // Hard cap hit: drop every tombstoned entry now. A live entry is never
                 // popped (that would hide a pooled tx from the forge and the monitor); the
                 // live count is bounded by the count limit, so this is a safety net.
+                tick(order.len());
                 order.retain(|h| !tombstones.contains(h));
                 tombstones.clear();
                 warn!(
@@ -1437,6 +1444,7 @@ impl Mempool {
                     "Mempool: order VecDeque cap reached, compacted tombstoned slots"
                 );
             }
+            tick(1);
             order.push_back(tx_hash);
         }
         *self.total_bytes.write() += size_bytes;
@@ -2187,6 +2195,7 @@ impl Mempool {
         if tombstone_count > 100 && tombstone_count * 2 > order_len {
             let mut order = self.order.write();
             let mut tombstones = self.order_tombstones.write();
+            tick(order.len());
             order.retain(|h| !tombstones.contains(h));
             tombstones.clear();
             trace!(new_len = order.len(), "Mempool: compacted order VecDeque");

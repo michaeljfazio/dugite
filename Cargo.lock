@@ -1686,6 +1686,7 @@ dependencies = [
  "dashmap",
  "dugite-crypto",
  "dugite-ledger",
+ "dugite-mempool",
  "dugite-primitives",
  "dugite-serialization",
  "num-bigint",

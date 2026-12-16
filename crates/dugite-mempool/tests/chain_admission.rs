@@ -369,24 +369,35 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
     let n = cap as u32;
 
     // Admission, up to the pool's own limit. One add on top of a chain of
-    // depth D must not cost more as D grows: the last `WINDOW` adds (depth
-    // ~16 000) are timed against the first `WINDOW` (depth < 1 024).
+    // depth D must not cost more as D grows. The work each add does is
+    // counted (`dugite_mempool::work_done`: every pool-map probe, dependency
+    // edge, fee-index insert and order-list operation), so the check does not
+    // depend on how loaded the host is: the most work any of the last `WINDOW`
+    // adds (depth ~16 000) did must not exceed the most any of the first
+    // `WINDOW` (depth < 1 024) did. Wall-clock time is reported, not asserted.
     const WINDOW: u32 = 1024;
     let mempool = Mempool::new(config.clone());
     let mut ids = Vec::with_capacity(cap);
     let mut input = out0(hash(0xff, 8));
     let (mut first, mut last) = (Duration::ZERO, Duration::ZERO);
+    let (mut first_work, mut last_work) = (0u64, 0u64);
     let start = Instant::now();
     for k in 1..=n {
         let id = hash(8, k);
+        let tx = tx_spending(id, input);
+        dugite_mempool::reset_work();
         let t = Instant::now();
         mempool
-            .add_tx(id, tx_spending(id, input), 300)
+            .add_tx(id, tx, 300)
             .unwrap_or_else(|e| panic!("chained tx {k} of {n} was refused: {e}"));
+        let spent = t.elapsed();
+        let work = dugite_mempool::work_done();
         if k <= WINDOW {
-            first += t.elapsed();
+            first += spent;
+            first_work = first_work.max(work);
         } else if k > n - WINDOW {
-            last += t.elapsed();
+            last += spent;
+            last_work = last_work.max(work);
         }
         ids.push(id);
         input = out0(id);
@@ -443,16 +454,17 @@ fn a_chain_filling_the_pool_stays_linear_on_every_path() {
 
     eprintln!(
         "chain of {n}: admit {admit:?} (first {WINDOW} adds {first:?}, last {WINDOW} \
-         {last:?}); virtual-UTxO snapshot {snapshot:?}; revalidate (root mined) \
+         {last:?}; most work in one add: first {first_work}, last {last_work}); virtual-UTxO snapshot {snapshot:?}; revalidate (root mined) \
          {reval_keep:?}; revalidate (root spent, cascade) {reval_evict:?}; cascade on \
          root removal {cascade:?}"
     );
-    assert!(admit < Duration::from_secs(10), "admission took {admit:?}");
+    assert!(first_work > 0, "the work counter counted nothing");
     assert!(
-        last <= first * 8 + Duration::from_millis(50),
-        "the last {WINDOW} adds took {last:?}, the first {WINDOW} {first:?}: \
-         an add costs more on a deeper chain"
+        last_work <= first_work,
+        "an add did {last_work} units of work in the last {WINDOW} adds and at most \
+         {first_work} in the first {WINDOW}: an add costs more on a deeper chain"
     );
+    assert!(admit < Duration::from_secs(10), "admission took {admit:?}");
     assert!(
         reval_keep < Duration::from_secs(2),
         "revalidation took {reval_keep:?}"
