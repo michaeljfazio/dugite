@@ -915,6 +915,59 @@ async fn a_never_fitting_tx_on_an_empty_pool_stays_parked_after_capacity_grows()
 // and the `withMVar` turns release on that exception. The submitter parked on a full pool must
 // release its places the same way, at once, not when something else eventually sweeps.
 
+/// The node's validator, plus a signal for the moment a submitter parks for room. The submitter
+/// raises the parked gauge and then asks the validator `room_changed`, so that call is the park
+/// event itself: a test that waits on it synchronises with the park instead of sampling for it.
+struct ParkSignalling {
+    inner: super::serve::LedgerTxValidator,
+    parked: Arc<tokio::sync::Notify>,
+}
+
+impl TxValidator for ParkSignalling {
+    fn validate_tx(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<(), dugite_network::TxValidationError> {
+        self.inner.validate_tx(era_id, tx_bytes)
+    }
+    fn ledger_era_id(&self) -> Option<u16> {
+        self.inner.ledger_era_id()
+    }
+    fn max_tx_size(&self) -> Option<u64> {
+        self.inner.max_tx_size()
+    }
+    fn validate_tx_for_admission(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+    ) -> Result<dugite_network::MempoolCharge, dugite_network::AdmissionBlock> {
+        self.inner.validate_tx_for_admission(era_id, tx_bytes)
+    }
+    fn admission_turn(
+        &self,
+        remote: bool,
+    ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+        self.inner.admission_turn(remote)
+    }
+    fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+        self.inner.admission_state()
+    }
+    fn room_version(&self) -> u64 {
+        self.inner.room_version()
+    }
+    fn room_size(&self) -> (usize, usize) {
+        self.inner.room_size()
+    }
+    fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+        self.parked.notify_one();
+        self.inner.room_changed(seen)
+    }
+    fn admission_stamp(&self) -> Option<u64> {
+        self.inner.admission_stamp()
+    }
+}
+
 /// What a test needs of an accepted N2N connection with one tx parked on a full pool.
 struct ParkedPeer {
     conn: super::peer_connection::PeerConnection,
@@ -1000,15 +1053,18 @@ async fn parked_peer(f: &Arc<Fixture>, tx: &[u8], outbound: bool) -> ParkedPeer 
             .unwrap()
             .expect("the accepted connection completed its handshake");
     }
-    let validator: Arc<dyn dugite_network::TxValidator> =
-        Arc::new(super::serve::LedgerTxValidator {
+    let parked = Arc::new(tokio::sync::Notify::new());
+    let validator: Arc<dyn dugite_network::TxValidator> = Arc::new(ParkSignalling {
+        inner: super::serve::LedgerTxValidator {
             ledger: f.validator.ledger.clone(),
             slot_config: f.validator.slot_config,
             metrics: f.metrics.clone(),
             mempool: Some(f.mempool.clone()),
             network: f.validator.network,
             era_history: f.validator.era_history.clone(),
-        });
+        },
+        parked: parked.clone(),
+    });
     conn.start_server_protocols(
         echo_responder(),
         echo_responder(),
@@ -1052,6 +1108,11 @@ async fn parked_peer(f: &Arc<Fixture>, tx: &[u8], outbound: bool) -> ParkedPeer 
         )])))
         .await
         .unwrap();
+    // Return only once the submitter has parked: its tx crosses the mux and the validation
+    // before it reaches the wait, and a caller that looks at the parked state sooner races it.
+    tokio::time::timeout(Duration::from_secs(60), parked.notified())
+        .await
+        .expect("the peer's tx was never parked on the full pool");
     ParkedPeer {
         conn,
         peer_mux,
@@ -1181,7 +1242,8 @@ async fn the_submitter_gauges_count_a_parked_tx_and_are_documented() {
     let a = tx_bytes(4, dear(), &p);
     let peer = peer_with_a_parked_tx(&f, &a).await;
     // The statics are process-wide (other tests in this process may add to them): at least the
-    // one parked here.
+    // one parked here. `peer_with_a_parked_tx` returned only once the submitter had parked, so
+    // one read is enough.
     let text = crate::metrics::NodeMetrics::new().to_prometheus();
     assert!(gauge(&text, "dugite_mempool_submitters_parked") >= 1);
     assert!(gauge(&text, "dugite_mempool_submitters_queued") >= 1);
@@ -1863,6 +1925,169 @@ mod sync_stress {
     use std::sync::atomic::Ordering::SeqCst;
 
     const SYNCS: usize = 1200;
+    use std::collections::BTreeMap;
+
+    tokio::task_local! {
+        /// The label of the task, for the stage registry.
+        static LABEL: String;
+    }
+
+    /// Where each task of the test is, by name: the last step it entered and since when. Written
+    /// by the syncer (around every lock it takes) and by [`Traced`] (around every call the
+    /// admission makes of its validator, which is where it takes the turns and the state, and
+    /// where it parks). Read when the budget runs out and every 10 s while the test runs.
+    #[derive(Default)]
+    struct Stages(std::sync::Mutex<BTreeMap<String, (String, std::time::Instant)>>);
+
+    impl Stages {
+        fn set(&self, label: &str, stage: &str) {
+            self.0.lock().unwrap().insert(
+                label.to_string(),
+                (stage.to_string(), std::time::Instant::now()),
+            );
+        }
+        fn set_here(&self, stage: &str) {
+            let label = LABEL.try_with(|l| l.clone()).unwrap_or_else(|_| "?".into());
+            self.set(&label, stage);
+        }
+        fn render(&self) -> String {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(l, (s, at))| format!("  {l}: {s} (for {:?})", at.elapsed()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    }
+
+    /// The node's validator that records, for the calling task, each step the admission takes.
+    struct Traced {
+        inner: super::super::serve::LedgerTxValidator,
+        stages: Arc<Stages>,
+    }
+
+    impl TxValidator for Traced {
+        fn validate_tx(
+            &self,
+            era_id: u16,
+            tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            self.inner.validate_tx(era_id, tx_bytes)
+        }
+        fn ledger_era_id(&self) -> Option<u16> {
+            self.inner.ledger_era_id()
+        }
+        fn max_tx_size(&self) -> Option<u64> {
+            self.inner.max_tx_size()
+        }
+        fn validate_tx_for_admission(
+            &self,
+            era_id: u16,
+            tx_bytes: &[u8],
+        ) -> Result<dugite_network::MempoolCharge, dugite_network::AdmissionBlock> {
+            self.stages
+                .set_here("judging (state held; may wait on the ledger / era-history lock)");
+            let r = self.inner.validate_tx_for_admission(era_id, tx_bytes);
+            self.stages
+                .set_here("judged (state held), inserting or giving the state up");
+            r
+        }
+        fn admission_turn(
+            &self,
+            remote: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(async move {
+                self.stages.set_here("waiting for its turn(s)");
+                let turn = self.inner.admission_turn(remote).await;
+                self.stages.set_here("holds its turn(s); next the state");
+                turn
+            })
+        }
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(async move {
+                self.stages
+                    .set_here("waiting for the state lock (turn held)");
+                let state = self.inner.admission_state().await;
+                self.stages.set_here("holds the state lock");
+                state
+            })
+        }
+        fn room_version(&self) -> u64 {
+            self.inner.room_version()
+        }
+        fn room_size(&self) -> (usize, usize) {
+            self.inner.room_size()
+        }
+        fn room_changed(&self, seen: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.stages
+                    .set_here("PARKED: waiting for the room signal (turn held, state given up)");
+                self.inner.room_changed(seen).await;
+                self.stages
+                    .set_here("woken by the room signal; next the state");
+            })
+        }
+        fn admission_stamp(&self) -> Option<u64> {
+            self.inner.admission_stamp()
+        }
+    }
+
+    /// The runtime's own counts: tasks alive, the queues, the blocking pool.
+    fn runtime_counts() -> String {
+        let m = tokio::runtime::Handle::current().metrics();
+        format!(
+            "runtime: workers {}, alive tasks {}, global queue {}",
+            m.num_workers(),
+            m.num_alive_tasks(),
+            m.global_queue_depth(),
+        )
+    }
+
+    /// What holds what at the moment of a stall: the stages of every task, the runtime's counts,
+    /// and each lock probed with a bounded wait, so the report names the one that cannot be
+    /// taken.
+    async fn deadlock_report(f: &Arc<Fixture>, stages: &Stages, syncs_done: usize) -> String {
+        let probe = Duration::from_millis(500);
+        let state = tokio::time::timeout(probe, f.mempool.lock_state())
+            .await
+            .is_ok();
+        let ledger_read = tokio::time::timeout(probe, f.validator.ledger.read())
+            .await
+            .is_ok();
+        let ledger_write = tokio::time::timeout(probe, f.validator.ledger.write())
+            .await
+            .is_ok();
+        let era_write = tokio::time::timeout(probe, f.validator.era_history.write())
+            .await
+            .is_ok();
+        let remote_turn = tokio::time::timeout(
+            probe,
+            f.mempool
+                .enter_admission_queue(dugite_mempool::TxOrigin::Remote),
+        )
+        .await
+        .is_ok();
+        let global_turn = tokio::time::timeout(
+            probe,
+            f.mempool
+                .enter_admission_queue(dugite_mempool::TxOrigin::Local),
+        )
+        .await
+        .is_ok();
+        format!(
+            "syncs done {syncs_done}/{SYNCS}; pool {:?} (count, bytes); turns held (remote, global) {:?}; \
+             submitters queued {} parked {}; takeable within {probe:?}: state {state}, ledger read \
+             {ledger_read}, ledger write {ledger_write}, era-history write {era_write}, remote turn \
+             {remote_turn}, global turn {global_turn}\n{}\ntasks:\n{}",
+            f.mempool.room_size(),
+            f.mempool.turns_held_for_test(),
+            dugite_network::submitters_queued(),
+            dugite_network::submitters_parked(),
+            runtime_counts(),
+            stages.render(),
+        )
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_thousand_syncs_run_with_parked_and_arriving_submitters_and_nothing_deadlocks() {
@@ -1872,19 +2097,36 @@ mod sync_stress {
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let admitted = Arc::new(AtomicUsize::new(0));
         let refused = Arc::new(AtomicUsize::new(0));
+        // Syncs finished so far: the test judges liveness by THIS moving, not by wall clock.
+        let done = Arc::new(AtomicUsize::new(0));
+        let stages = Arc::new(Stages::default());
+        // The node's validator, tracing the steps each admission takes (the same code paths).
+        let traced = Arc::new(Traced {
+            inner: super::super::serve::LedgerTxValidator {
+                ledger: f.validator.ledger.clone(),
+                slot_config: f.validator.slot_config,
+                metrics: f.metrics.clone(),
+                mempool: Some(f.mempool.clone()),
+                network: f.validator.network,
+                era_history: f.validator.era_history.clone(),
+            },
+            stages: stages.clone(),
+        });
 
         // Peers' submitters (both turns) and local clients' (the global turn), looping over the
         // funded txs: with four in the pool the next one waits for a sync to free room.
         let mut submitters = Vec::new();
         for k in 0..6usize {
-            let (f, txs, stop, admitted, refused) = (
+            let (f, txs, stop, admitted, refused, traced) = (
                 f.clone(),
                 txs.clone(),
                 stop.clone(),
                 admitted.clone(),
                 refused.clone(),
+                traced.clone(),
             );
-            submitters.push(tokio::spawn(async move {
+            let label = format!("submitter-{k}-{}", if k % 3 == 0 { "local" } else { "n2n" });
+            submitters.push(tokio::spawn(LABEL.scope(label, async move {
                 let mut n = k;
                 while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                     let bytes = &txs[n % txs.len()];
@@ -1893,7 +2135,7 @@ mod sync_stress {
                         let tx = dugite_serialization::decode_transaction(CONWAY, bytes).unwrap();
                         let size = bytes.len();
                         match crate::node::serve::validate_then_admit(
-                            &f.validator,
+                            &*traced,
                             &f.mempool,
                             CONWAY,
                             bytes,
@@ -1907,42 +2149,68 @@ mod sync_stress {
                             _ => TxAdmission::Rejected,
                         }
                     } else {
-                        f.submit_n2n(bytes).await
+                        let id = dugite_serialization::decode_transaction(CONWAY, bytes)
+                            .unwrap()
+                            .hash;
+                        super::super::connection_lifecycle::admit_n2n_tx(
+                            "127.0.0.1:3001".parse().unwrap(),
+                            CONWAY as u8,
+                            *id.as_bytes(),
+                            bytes,
+                            &f.mempool,
+                            &f.metrics,
+                            &*traced,
+                        )
+                        .await
                     };
                     match verdict {
                         TxAdmission::Accepted => admitted.fetch_add(1, SeqCst),
                         _ => refused.fetch_add(1, SeqCst),
                     };
                 }
-            }));
+            })));
         }
 
         let syncer = {
             let f = f.clone();
+            let done = done.clone();
+            let stages = stages.clone();
             tokio::spawn(async move {
+                let st = |stage: &str| stages.set("syncer", stage);
+                let mut walks = Vec::with_capacity(SYNCS);
                 for i in 0..SYNCS {
+                    walks.push(f.mempool.tx_hashes_ordered().len());
                     if i % 2 == 0 {
                         // The post-block shape: the window, the mined tx's removal, the ledger
                         // and era-history reads with awaits between, the revalidation.
+                        st("post-block shape: waiting for the state (begin_sync)");
                         let window = f.mempool.begin_sync().await;
+                        st("post-block shape: holds the window; removing the mined tx");
                         if let Some(first) = f.mempool.tx_hashes_ordered().first().copied() {
                             f.mempool
                                 .remove_txs_with_reason(&[first], MempoolRemoveReason::Mined);
                         }
                         {
+                            st("post-block shape: holds the window; waiting for ledger read");
                             let _ledger = f.validator.ledger.read().await;
                             tokio::task::yield_now().await;
+                            st("post-block shape: window + ledger read; waiting for era-history read");
                             let _era = f.validator.era_history.read().await;
                             tokio::task::yield_now().await;
+                            st("post-block shape: window + both reads; revalidating");
                             f.mempool.revalidate_all(|_| true);
                         }
                         drop(window);
                     } else {
                         // The rollback shape: the window, then the owned ledger read, the pass
                         // on the blocking pool with the window moved into it.
+                        st("rollback shape: waiting for the state (begin_sync)");
                         let window = f.mempool.begin_sync().await;
+                        st("rollback shape: holds the window; waiting for ledger read_owned");
                         let ledger = f.validator.ledger.clone().read_owned().await;
+                        st("rollback shape: window + ledger read; waiting for era-history read");
                         let era = f.validator.era_history.read().await.current_era();
+                        st("rollback shape: spawn_blocking pass (window moved into it)");
                         let pool = f.mempool.clone();
                         let slot_config = f.validator.slot_config;
                         tokio::task::spawn_blocking(move || {
@@ -1962,21 +2230,71 @@ mod sync_stress {
                     }
                     if i % 5 == 0 {
                         // A block's apply: the ledger write, the era-history write under it.
+                        st("block apply: waiting for ledger write");
                         let _ledger = f.validator.ledger.write().await;
                         tokio::task::yield_now().await;
+                        st("block apply: holds ledger write; waiting for era-history write");
                         let _era = f.validator.era_history.write().await;
                     }
+                    st("between syncs");
+
                     if i % 3 == 0 {
                         tokio::task::yield_now().await;
                     }
+                    done.fetch_add(1, SeqCst);
                 }
+                walks
             })
         };
 
-        tokio::time::timeout(Duration::from_secs(240), syncer)
-            .await
-            .expect("DEADLOCK: the syncs did not finish")
-            .unwrap();
+        // The budget is the original one. The progress counter and the lock probes are
+        // diagnostics only: they fire when the budget runs out and say whether anything is
+        // blocked on a lock (a deadlock) or the work was merely not done yet.
+        let started = std::time::Instant::now();
+        let monitor = {
+            let (done, stages) = (done.clone(), stages.clone());
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    eprintln!(
+                        "STRESS PROGRESS: {}/{SYNCS} syncs done; {}\n{}",
+                        done.load(SeqCst),
+                        runtime_counts(),
+                        stages.render()
+                    );
+                }
+            })
+        };
+        let mut syncer = syncer;
+        let outcome = tokio::time::timeout(Duration::from_secs(240), &mut syncer).await;
+        monitor.abort();
+        match outcome {
+            Ok(joined) => {
+                let walks = joined.unwrap();
+                // The work of a sync is flat: the pool holds four txs of eight throughout, so
+                // the order the revalidation walks never lists more than eight hashes. It
+                // grew by one entry per admission (a re-added tx kept its old slot), so the
+                // pass cost more the longer the test ran. Counted, not timed: a count does not
+                // depend on the machine.
+                let widest = *walks.iter().max().unwrap();
+                eprintln!(
+                    "STRESS WALK: the order listed at most {widest} hashes over {SYNCS} syncs"
+                );
+                assert!(
+                    widest <= 8,
+                    "the order a sync walks grew with the number of syncs: {widest} hashes"
+                );
+            }
+            Err(_) => {
+                let report = deadlock_report(&f, &stages, done.load(SeqCst)).await;
+                panic!("DEADLOCK: the syncs did not finish: Elapsed(())\n{report}");
+            }
+        }
+        eprintln!(
+            "STRESS TIMING: {SYNCS} syncs in {:?} ({:?} per sync)",
+            started.elapsed(),
+            started.elapsed() / SYNCS as u32
+        );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         // Syncs that empty the pool keep going until every submitter has seen `stop`: each is
         // woken by one, finishes its last submission and exits.

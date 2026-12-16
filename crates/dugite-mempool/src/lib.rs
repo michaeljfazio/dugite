@@ -1388,25 +1388,37 @@ impl Mempool {
         self.fee_index.write().insert(key);
 
         self.txs.insert(tx_hash, entry);
-        // If this hash was previously removed (tombstoned), clear the tombstone.
-        // The old order entry becomes a harmless duplicate — deduplication in
-        // get_txs_for_block handles it.
-        self.order_tombstones.write().remove(&tx_hash);
-        // G5: cap the order VecDeque to prevent unbounded growth under
-        // adversarial add/evict cycling.  Compact first (cheap when below
-        // threshold), then enforce the hard cap.
+        // A hash removed earlier still has its old entry in `order`, marked by a tombstone.
+        // Re-admission takes the old entry out and appends a fresh one, so a live hash is
+        // listed exactly once and at the END, as Haskell's TxSeq gives a re-added tx a new
+        // ticket. (Keeping the stale entry would put a re-admitted tx before the parent it
+        // now depends on.) Removing from a VecDeque is O(n); the order holds at most about
+        // 2 x max_transactions entries (compaction at 50% tombstones), and this runs only
+        // on re-admission of a removed hash.
+        //
+        // G5: cap the order VecDeque to prevent unbounded growth under adversarial
+        // add/evict cycling. Compact first (cheap when below threshold), then do the
+        // tombstone removal, the stale-entry removal and the push under ONE order guard, so
+        // no reader sees the re-admitted tx live at its old place. Lock order is order, then
+        // tombstones, as in `maybe_compact_order`.
         self.maybe_compact_order();
         {
             let mut order = self.order.write();
+            let mut tombstones = self.order_tombstones.write();
+            if tombstones.remove(&tx_hash) {
+                order.retain(|h| h != &tx_hash);
+            }
             if order.len() >= ORDER_DEQUE_MAX {
-                // Hard cap hit — this should be unreachable in practice because
-                // the count bound refuses before we get here, but treat it as a
-                // safety net against tombstone accumulation races.
+                // Hard cap hit: drop every tombstoned entry now. A live entry is never
+                // popped (that would hide a pooled tx from the forge and the monitor); the
+                // live count is bounded by the count limit, so this is a safety net.
+                order.retain(|h| !tombstones.contains(h));
+                tombstones.clear();
                 warn!(
                     cap = ORDER_DEQUE_MAX,
-                    "Mempool: order VecDeque cap reached, discarding oldest tombstoned slot"
+                    live = order.len(),
+                    "Mempool: order VecDeque cap reached, compacted tombstoned slots"
                 );
-                order.pop_front();
             }
             order.push_back(tx_hash);
         }
@@ -3900,6 +3912,100 @@ mod tests {
         let txs = mempool.get_txs_for_block(10, 100_000);
         assert_eq!(txs.len(), 1);
         assert_eq!(txs[0].body.fee.0, 200);
+    }
+
+    /// A pool [C, P] where C reads P's output (reference input); C is removed and re-admitted,
+    /// so the order becomes [P, C]. A pass that rejects P must then reject C as well: P's
+    /// verdict is in before C is judged and P's outputs have left the pool's view. If the stale
+    /// entry stayed ([C, P, C], first occurrence kept) C would be judged before P and kept.
+    #[test]
+    fn a_readmitted_reader_is_judged_after_the_parent_it_reads() {
+        let mempool = Mempool::new(default_config());
+        let (p, p_h) = make_tx_with_outputs(&[1_000_000]);
+        let p_out = TransactionInput {
+            transaction_id: p_h,
+            index: 0,
+        };
+        let mut c = make_tx_spending_virtual(Hash32::from_bytes([0xEE; 32]), 0);
+        c.body.reference_inputs = vec![p_out.clone()];
+        let c_h = c.hash;
+
+        mempool.add_tx(c_h, c.clone(), 100).unwrap();
+        mempool.add_tx(p_h, p, 100).unwrap();
+        mempool.remove_tx(&c_h).expect("removed");
+        mempool.add_tx(c_h, c, 100).unwrap();
+        assert_eq!(mempool.tx_hashes_ordered(), vec![p_h, c_h]);
+
+        let removed = mempool.revalidate_atomically(None, |_| {
+            let pool = &mempool;
+            move |tx: &Transaction| {
+                if tx.hash == p_h {
+                    return false;
+                }
+                tx.body
+                    .reference_inputs
+                    .iter()
+                    .all(|input| pool.lookup_virtual_utxo(input).is_some())
+            }
+        });
+        // The reader goes with its parent: removing P takes C out in the same step. On this
+        // base the pass reports only the txs it judged itself, so `removed` is `[p]`; the
+        // version of this test on the mempool-capacity branch asserts `[p, c]` (its pass also
+        // reports the cascade) and supersedes this copy when both are in one tree.
+        assert_eq!(removed, vec![p_h], "the parent is judged and removed once");
+        assert!(mempool.is_empty());
+    }
+
+    /// The forge selection lists a re-admitted tx at its new place: after the parent it now
+    /// reads, not at the stale earlier place (which would put it before the parent in the block).
+    #[test]
+    fn the_forge_selection_lists_a_readmitted_tx_after_its_parent() {
+        let mempool = Mempool::new(default_config());
+        let (p, p_h) = make_tx_with_outputs(&[1_000_000]);
+        let mut c = make_tx_spending_virtual(Hash32::from_bytes([0xEE; 32]), 0);
+        c.body.reference_inputs = vec![TransactionInput {
+            transaction_id: p_h,
+            index: 0,
+        }];
+        let c_h = c.hash;
+
+        mempool.add_tx(c_h, c.clone(), 100).unwrap();
+        mempool.add_tx(p_h, p, 100).unwrap();
+        mempool.remove_tx(&c_h).expect("removed");
+        mempool.add_tx(c_h, c, 100).unwrap();
+
+        let picked =
+            mempool.get_txs_for_block_filtered(10, 1_000_000, u64::MAX, u64::MAX, |_| true);
+        let hashes: Vec<_> = picked.iter().map(|tx| tx.hash).collect();
+        assert_eq!(hashes, vec![p_h, c_h]);
+    }
+
+    /// The admission turns are served in arrival order, as Haskell's `MVar`s are (FIFO): a
+    /// submitter that arrived later is never granted its turn before one that arrived earlier,
+    /// however long the earlier one has waited.
+    #[tokio::test]
+    async fn the_admission_turns_are_granted_in_arrival_order() {
+        let mempool = Arc::new(Mempool::new(default_config()));
+        let first = mempool.enter_admission_queue(TxOrigin::Remote).await;
+        let granted = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut tasks = Vec::new();
+        for n in 0..8u8 {
+            let (mempool, granted) = (mempool.clone(), granted.clone());
+            tasks.push(tokio::spawn(async move {
+                let turn = mempool.enter_admission_queue(TxOrigin::Remote).await;
+                granted.lock().unwrap().push(n);
+                // Hold it across a yield: the next in line must still wait its turn.
+                tokio::task::yield_now().await;
+                drop(turn);
+            }));
+            // Submitter n is queued before n + 1 arrives.
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+        drop(first);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        assert_eq!(*granted.lock().unwrap(), (0..8u8).collect::<Vec<_>>());
     }
 
     // ========================== Multi-dimensional capacity tests ==========================
