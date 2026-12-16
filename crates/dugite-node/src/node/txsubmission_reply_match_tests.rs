@@ -331,7 +331,10 @@ async fn a_body_whose_computed_id_was_not_requested_ends_the_connection_and_admi
     // The first body is a requested one, the second is a valid tx nobody asked for.
     peer.reply(&[&a, &x]).await;
 
-    let _err = peer.server_ends_with_error().await;
+    match peer.server_ends_with_error().await {
+        ProtocolError::TxNotRequested { tx_id, .. } => assert_eq!(tx_id, x.0),
+        other => panic!("expected TxNotRequested, got {other:?}"),
+    }
     assert_eq!(f.mempool.len(), 0, "nothing of the message is admitted");
     assert_eq!(received(&f), 0);
 }
@@ -347,7 +350,10 @@ async fn an_extra_unrequested_body_after_all_requested_ones_ends_the_connection(
     peer.expect_request_txs().await;
     peer.reply(&[&a, &b, &x]).await;
 
-    let _err = peer.server_ends_with_error().await;
+    match peer.server_ends_with_error().await {
+        ProtocolError::TxNotRequested { tx_id, .. } => assert_eq!(tx_id, x.0),
+        other => panic!("expected TxNotRequested, got {other:?}"),
+    }
     assert_eq!(f.mempool.len(), 0, "nothing of the message is admitted");
 }
 
@@ -465,7 +471,10 @@ async fn an_empty_reply_to_a_blocking_request_ends_the_connection() {
     let f = funded();
     let peer = Peer::start(&f).await;
     peer.send(TxSubmissionMessage::MsgReplyTxIds(vec![])).await;
-    let _err = peer.server_ends_with_error().await;
+    assert!(matches!(
+        peer.server_ends_with_error().await,
+        ProtocolError::CborDecode { .. }
+    ));
 }
 
 /// An omitted id does not stay in flight for the life of the connection: the peer omits the

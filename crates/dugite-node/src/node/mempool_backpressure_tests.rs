@@ -201,6 +201,11 @@ async fn the_n2n_exchange_stays_legal_while_a_tx_waits_for_room() {
         TxSubmissionServer::run(
             &mut ch,
             |_| false,
+            |era, body| {
+                dugite_serialization::decode_transaction(u16::from(era), body)
+                    .map(|tx| *tx.hash.as_bytes())
+                    .map_err(|e| e.to_string())
+            },
             move |era, hash, body| {
                 let f = f2.clone();
                 async move {

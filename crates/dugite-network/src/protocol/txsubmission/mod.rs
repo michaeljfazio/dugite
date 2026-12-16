@@ -125,9 +125,10 @@ pub enum TxAdmission {
     /// Tx failed validation / mempool admission — NOT a protocol violation; the
     /// connection stays up.
     Rejected,
-    /// The peer committed a protocol integrity violation (e.g. the delivered
-    /// body's canonical id does not match the txid it attested). Convict the
-    /// peer: the server returns a fatal error and the connection is dropped.
+    /// The peer committed a protocol integrity violation. Convict the peer: the server
+    /// returns a fatal error and the connection is dropped. (The server matches a reply to
+    /// the requested ids by the id computed from each body, so a body can no longer be
+    /// delivered under another id; this verdict is for the admission callback's own checks.)
     Convict,
     /// The delivered `GenTx` does not decode in the era its envelope names (or names no era):
     /// a codec failure, which ends the connection in cardano-node. Convict the peer; the
