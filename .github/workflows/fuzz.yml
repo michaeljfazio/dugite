@@ -177,7 +177,11 @@ jobs:
         # matrix failed to compile until this step existed. ci.yml and
         # release.yml install it in every job that builds; this workflow was
         # simply missed.
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        run: |
+          # None of our jobs install from the runner image's Microsoft package source, and its InRelease
+          # has been served 403 / unsigned, failing apt-get update. Drop it before updating.
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Cache cargo registry and build
         uses: actions/cache@v6
