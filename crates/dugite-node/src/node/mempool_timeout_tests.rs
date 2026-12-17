@@ -531,12 +531,12 @@ async fn read_within_window(clock: &HandClock) -> bool {
 }
 
 /// `before <- getMonotonicTime` is read once the state and the tx's table values are in hand
-/// (`Mempool/Update.hs` L238-240), so a wait for them is not `dur`. Here a validation is parked
-/// first behind the ledger's write lock and then behind the era history's, both of which it
-/// takes BEFORE the ledger-derived context, the pool snapshot, the UTxO reads and the phase-1
-/// measure are built; the clock moves ten seconds during each wait. The validation is then
-/// timed, and took no time at all: neither wait, and nothing the validation did before the timed
-/// span, is charged to the tx.
+/// (`Mempool/Update.hs` L238-240), so a wait for them is not `dur`. The validation takes, in
+/// order: the era history (the ledger's era), the ledger, then the era history again (the slot
+/// config, after the pool snapshot, the validation context and the UTxO reads are built) and a
+/// third time (the era for the capacity). Here it is parked at each of the first three in turn,
+/// and the clock moves ten seconds during each wait. The validation is then timed, and took no
+/// time at all: no wait, and nothing the validation did before the timed span, is charged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_waits_and_the_work_before_the_timed_span_are_not_charged() {
     let p = params();
@@ -553,15 +553,27 @@ async fn the_waits_and_the_work_before_the_timed_span_are_not_charged() {
         tokio::spawn(async move { f.validator.judge_for_admission(CONWAY, &t) })
     };
 
+    // Parked on the era history, before the ledger.
+    assert!(
+        !read_within_window(&clock).await,
+        "the timed span began before the validation had the era history"
+    );
+    clock.advance(Duration::from_secs(10));
+    // The queued validation takes the history's read lock first (the lock is fair), and the
+    // test's next write waits behind it: held again once the validation moves on to the ledger.
+    drop(history);
+    let history = f.validator.era_history.clone().write_owned().await;
+    // Parked on the ledger.
     assert!(
         !read_within_window(&clock).await,
         "the timed span began before the validation had the ledger"
     );
     clock.advance(Duration::from_secs(10));
     drop(ledger);
+    // Parked on the era history again, AFTER the ledger is held and the context is built.
     assert!(
         !read_within_window(&clock).await,
-        "the timed span began before the validation had the era history"
+        "the timed span began before the validation's ledger-derived work was done"
     );
     clock.advance(Duration::from_secs(10));
     drop(history);
