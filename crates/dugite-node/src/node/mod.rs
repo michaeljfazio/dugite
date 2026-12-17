@@ -3220,6 +3220,9 @@ impl Node {
         // `--mempool-max-bytes` is cardano-node's `MempoolCapacityBytesOverride`; the capacity
         // itself is set from the ledger's protocol parameters (`refresh_mempool_capacity`).
         mempool.set_capacity_override(args.mempool_max_bytes);
+        // `rnMempoolTimeoutConfig = Just ..` (cardano-node 11.2.4 `Run.hs` L411-415): the
+        // validation timeouts are always on in the node, 1 / 1.5 / 5 seconds unless configured.
+        mempool.set_timeout_config(Some(args.config.mempool_timeouts()?));
 
         let socket_path = args.socket_path.clone();
         let listen_addr: std::net::SocketAddr =
@@ -13803,6 +13806,8 @@ mod mempool_backpressure_tests;
 mod mempool_capacity_tests;
 #[cfg(test)]
 mod mempool_chain_tests;
+#[cfg(test)]
+mod mempool_timeout_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]

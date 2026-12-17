@@ -134,6 +134,13 @@ pub enum TxAdmission {
     /// a codec failure, which ends the connection in cardano-node. Convict the peer; the
     /// reason reported is the decode failure, not an id mismatch.
     ConvictUndecodable,
+    /// Validating the tx took longer than the mempool's hard timeout (`ExnMempoolTimeout`): the
+    /// tx is not admitted, the txs after it in the reply are not looked at, and the connection
+    /// ends.
+    TimedOut {
+        /// The measured validation time.
+        elapsed: std::time::Duration,
+    },
 }
 
 /// TxSubmission2 protocol messages.

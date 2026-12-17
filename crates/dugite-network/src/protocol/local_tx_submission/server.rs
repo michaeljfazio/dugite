@@ -150,6 +150,14 @@ impl LocalTxSubmissionServer {
                     )
                     .await;
                     match verdict {
+                        // `ExnMempoolTimeout` out of `addLocalTxs`: the server's thread dies, and
+                        // with it this connection. No reply is sent.
+                        Ok(Err(crate::AdmitError::TimedOut { elapsed })) => {
+                            return Err(ProtocolError::MempoolTimeout {
+                                protocol: "LocalTxSubmission",
+                                elapsed,
+                            });
+                        }
                         Ok(admitted) => {
                             // C12 fix: the `on_accepted` closure must return Ok(()) if the
                             // transaction was successfully added to the mempool, or Err(reason)
@@ -192,6 +200,13 @@ impl LocalTxSubmissionServer {
                                         crate::AdmitError::Other(refusal) => {
                                             tracing::warn!(era_id, reason = ?refusal, "N2C tx rejected: mempool add failed after validator Ok");
                                             *refusal
+                                        }
+                                        // Handled above, before the reply is built.
+                                        crate::AdmitError::TimedOut { elapsed } => {
+                                            return Err(ProtocolError::MempoolTimeout {
+                                                protocol: "LocalTxSubmission",
+                                                elapsed,
+                                            });
                                         }
                                     };
                                     let apply_tx_err =

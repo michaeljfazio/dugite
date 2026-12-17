@@ -10,6 +10,41 @@ use crate::hash::TransactionHash;
 use crate::transaction::Transaction;
 use crate::value::Lovelace;
 
+/// The mempool's validation timeouts: Haskell's `MempoolTimeoutConfig`
+/// (ouroboros-consensus release-5.4.0.1 `Mempool/API.hs` L272-303).
+///
+/// - `soft`: "If the mempool takes longer than this to validate a tx, then it discards the tx
+///   instead of adding it."
+/// - `hard`: "If the mempool takes longer than this to validate a tx, then it disconnects from
+///   the peer."
+/// - `capacity`: "If the txs in the mempool took longer than this cumulatively to validate when
+///   each entered the mempool, then the mempool is at capacity, ie it's full, ie no tx can be
+///   added."
+///
+/// cardano-node 11.2.4 `Configuration/POM.hs` L943-946 defaults all three, when none is set, to
+/// 1 s, 1.5 s and 5 s ([`MempoolTimeoutConfig::default`]); L402-404 reads them from the keys
+/// `MempoolTimeoutSoft`, `MempoolTimeoutHard`, `MempoolTimeoutCapacity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MempoolTimeoutConfig {
+    /// `mempoolTimeoutSoft`.
+    pub soft: std::time::Duration,
+    /// `mempoolTimeoutHard`.
+    pub hard: std::time::Duration,
+    /// `mempoolTimeoutCapacity`.
+    pub capacity: std::time::Duration,
+}
+
+impl Default for MempoolTimeoutConfig {
+    /// `(Nothing, Nothing, Nothing) -> pure (1, 1.5, 5)` (cardano-node 11.2.4 `POM.hs` L946).
+    fn default() -> Self {
+        MempoolTimeoutConfig {
+            soft: std::time::Duration::from_millis(1_000),
+            hard: std::time::Duration::from_millis(1_500),
+            capacity: std::time::Duration::from_millis(5_000),
+        }
+    }
+}
+
 /// Result of adding a transaction to the mempool.
 #[derive(Debug)]
 pub enum MempoolAddResult {

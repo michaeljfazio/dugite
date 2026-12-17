@@ -675,6 +675,20 @@ pub struct NodeConfig {
     /// environment variable overrides this field when set.
     #[serde(default, rename = "BlockFetchMaxRange")]
     pub blockfetch_max_range: Option<usize>,
+
+    /// `MempoolTimeoutSoft`, in seconds: a tx whose validation takes longer is discarded
+    /// instead of admitted (cardano-node 11.2.4 `POM.hs` L402-404, L939-946). All three
+    /// timeouts are set or none is; none means 1 / 1.5 / 5 seconds.
+    #[serde(default, rename = "MempoolTimeoutSoft")]
+    pub mempool_timeout_soft: Option<f64>,
+    /// `MempoolTimeoutHard`, in seconds: a validation that takes longer ends the submitter's
+    /// connection.
+    #[serde(default, rename = "MempoolTimeoutHard")]
+    pub mempool_timeout_hard: Option<f64>,
+    /// `MempoolTimeoutCapacity`, in seconds: the mempool is full when its txs took longer than
+    /// this between them to validate.
+    #[serde(default, rename = "MempoolTimeoutCapacity")]
+    pub mempool_timeout_capacity: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -1173,10 +1187,40 @@ impl NodeConfig {
         self.peer_sharing.unwrap_or(!is_block_producer)
     }
 
+    /// The mempool's validation timeouts, as cardano-node 11.2.4 resolves them
+    /// (`POM.hs` L939-946): all three set is those; none set is 1 s / 1.5 s / 5 s; anything in
+    /// between is refused with Haskell's message. A value that is not a finite, non-negative
+    /// number of seconds is refused too (a `DiffTime` the mempool could not compare).
+    pub fn mempool_timeouts(&self) -> Result<dugite_primitives::mempool::MempoolTimeoutConfig> {
+        use dugite_primitives::mempool::MempoolTimeoutConfig;
+        let secs = |name: &str, v: f64| -> Result<std::time::Duration> {
+            if !v.is_finite() || v < 0.0 {
+                anyhow::bail!("{name} must be a non-negative number of seconds, got {v}");
+            }
+            std::time::Duration::try_from_secs_f64(v)
+                .map_err(|e| anyhow::anyhow!("{name} ({v}) is out of range: {e}"))
+        };
+        match (
+            self.mempool_timeout_soft,
+            self.mempool_timeout_hard,
+            self.mempool_timeout_capacity,
+        ) {
+            (Some(s), Some(h), Some(c)) => Ok(MempoolTimeoutConfig {
+                soft: secs("MempoolTimeoutSoft", s)?,
+                hard: secs("MempoolTimeoutHard", h)?,
+                capacity: secs("MempoolTimeoutCapacity", c)?,
+            }),
+            (None, None, None) => Ok(MempoolTimeoutConfig::default()),
+            _ => anyhow::bail!("Mempool timeouts must be either all set or all unset"),
+        }
+    }
+
     /// Validate configuration at startup: check genesis file existence and hash formats.
     /// `config_dir` is the directory containing the config file, used to resolve
     /// relative genesis file paths.
     pub fn validate(&self, config_dir: &Path) -> Result<()> {
+        // The mempool timeouts are all-or-none (`POM.hs` L939-946): refused here, at startup.
+        self.mempool_timeouts()?;
         // ── Peer target sanity checks (Haskell: sanePeerSelectionTargets) ─────
         //
         // Haskell cardano-node calls `sanePeerSelectionTargets` at startup for
@@ -1423,6 +1467,9 @@ impl Default for NodeConfig {
             per_ip_rate_limit_n2n: default_per_ip_rate_limit_n2n(),
             max_n2c_connections: default_max_n2c_connections(),
             blockfetch_max_range: None,
+            mempool_timeout_soft: None,
+            mempool_timeout_hard: None,
+            mempool_timeout_capacity: None,
         }
     }
 }
@@ -2626,5 +2673,93 @@ ConwayGenesisHash = "dd"
 
         let err = load_error("config.toml", "TargetNumberOfActivePeers = 7\n");
         assert!(err.contains("ByronGenesisFile"), "{err}");
+    }
+
+    // ── The mempool's validation timeouts ───────────────────────────────────────────────────
+    //
+    // cardano-node 11.2.4 `POM.hs` L939-946: all three set, or none (then 1 / 1.5 / 5 seconds).
+
+    fn timeouts_of(soft: Option<f64>, hard: Option<f64>, capacity: Option<f64>) -> String {
+        let config = NodeConfig {
+            mempool_timeout_soft: soft,
+            mempool_timeout_hard: hard,
+            mempool_timeout_capacity: capacity,
+            ..NodeConfig::default()
+        };
+        match config.mempool_timeouts() {
+            Ok(t) => format!("{:?}/{:?}/{:?}", t.soft, t.hard, t.capacity),
+            Err(e) => format!("error: {e}"),
+        }
+    }
+
+    #[test]
+    fn unset_mempool_timeouts_are_haskells_defaults() {
+        assert_eq!(timeouts_of(None, None, None), "1s/1.5s/5s");
+    }
+
+    #[test]
+    fn set_mempool_timeouts_are_used() {
+        assert_eq!(
+            timeouts_of(Some(0.5), Some(2.0), Some(10.0)),
+            "500ms/2s/10s"
+        );
+    }
+
+    #[test]
+    fn some_but_not_all_mempool_timeouts_are_refused_as_cardano_node_refuses_them() {
+        for (s, h, c) in [
+            (Some(1.0), None, None),
+            (None, Some(1.5), None),
+            (None, None, Some(5.0)),
+            (Some(1.0), Some(1.5), None),
+            (Some(1.0), None, Some(5.0)),
+            (None, Some(1.5), Some(5.0)),
+        ] {
+            assert_eq!(
+                timeouts_of(s, h, c),
+                "error: Mempool timeouts must be either all set or all unset",
+                "{s:?} {h:?} {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mempool_timeout_that_is_not_a_duration_is_refused() {
+        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+            let got = timeouts_of(Some(bad), Some(1.5), Some(5.0));
+            assert!(
+                got.starts_with("error: MempoolTimeoutSoft must be"),
+                "{bad}: {got}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_refuses_a_partial_set_of_mempool_timeouts() {
+        let config = NodeConfig {
+            mempool_timeout_hard: Some(1.5),
+            ..NodeConfig::default()
+        };
+        let err = config.validate(Path::new(".")).unwrap_err().to_string();
+        assert_eq!(err, "Mempool timeouts must be either all set or all unset");
+    }
+
+    #[test]
+    fn the_flat_keys_deserialise_into_the_timeouts() {
+        let mut v = serde_json::to_value(NodeConfig::default()).unwrap();
+        let obj = v.as_object_mut().unwrap();
+        obj.insert("MempoolTimeoutSoft".into(), serde_json::json!(2));
+        obj.insert("MempoolTimeoutHard".into(), serde_json::json!(3.5));
+        obj.insert("MempoolTimeoutCapacity".into(), serde_json::json!(9.0));
+        let config: NodeConfig = serde_json::from_value(v).unwrap();
+        let t = config.mempool_timeouts().unwrap();
+        assert_eq!(
+            (
+                t.soft.as_millis(),
+                t.hard.as_millis(),
+                t.capacity.as_millis()
+            ),
+            (2000, 3500, 9000)
+        );
     }
 }

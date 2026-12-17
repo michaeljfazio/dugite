@@ -724,6 +724,10 @@ pub(crate) fn admit_n2c_tx(
                 text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
             },
             dugite_network::AdmitError::Other(refusal) => *refusal,
+            dugite_network::AdmitError::TimedOut { elapsed } => TxValidationError::Other(format!(
+                "validating the transaction took {}",
+                dugite_network::haskell_diff_time(elapsed)
+            )),
         })
     })
 }
@@ -906,7 +910,16 @@ pub(crate) fn admit_validated(
         origin,
         stamp,
         judged,
+        charge.validation_time,
     )
+}
+
+/// Where the timed span of one validation began (see
+/// [`TxValidator::judge_for_admission`]): unset when the validation never reached the ledger.
+#[derive(Default)]
+struct ValidationStart {
+    start: Option<std::time::Duration>,
+    tx_id: Option<[u8; 32]>,
 }
 
 impl TxValidator for LedgerTxValidator {
@@ -933,6 +946,28 @@ impl TxValidator for LedgerTxValidator {
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // A refusal was counted where it was given; a tx that waits for room is not refused.
         self.validate(era_id, tx_bytes, true)
+    }
+
+    fn mempool_timeouts(&self) -> Option<dugite_network::MempoolTimeoutConfig> {
+        self.mempool.as_ref().and_then(|m| m.timeout_config())
+    }
+
+    /// The judgement, timed as `doAddTx` times it (ouroboros-consensus release-5.4.0.1
+    /// `Mempool/Update.hs` L241-266): `before <- getMonotonicTime` is read AFTER the wait for
+    /// the queue, the pool's state and the ledger (here: after the ledger read lock is held,
+    /// as `roforkerReadTables` precedes it there), `after` once the verdict is in. A tx that
+    /// does not decode never reaches `doAddTx` (the codec rejects it first), so it is not timed.
+    fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
+        let mut started = ValidationStart::default();
+        let verdict = self.validate_inner(era_id, tx_bytes, true, &mut started);
+        let timing = match (started.start, started.tx_id, self.mempool.as_ref()) {
+            (Some(start), Some(tx_id), Some(mempool)) => Some(dugite_network::JudgementTiming {
+                elapsed: mempool.now().saturating_sub(start),
+                tx_id,
+            }),
+            _ => None,
+        };
+        dugite_network::TimedJudgement { verdict, timing }
     }
 
     fn admission_turn(
@@ -1039,6 +1074,23 @@ impl LedgerTxValidator {
         tx_bytes: &[u8],
         for_mempool: bool,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
+        self.validate_inner(
+            era_id,
+            tx_bytes,
+            for_mempool,
+            &mut ValidationStart::default(),
+        )
+    }
+
+    /// [`Self::validate`], recording in `started` where Haskell's timed span begins.
+    #[allow(clippy::result_large_err)]
+    fn validate_inner(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+        for_mempool: bool,
+        started: &mut ValidationStart,
+    ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
         // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
         // its `[era, tag24(tx)]` envelope names (`dispatchDecoder`; a failure there, an unknown
@@ -1108,6 +1160,12 @@ impl LedgerTxValidator {
         // by the writer(s) ahead, which is exactly how long a real verdict
         // would take to compute against the post-apply state anyway.
         let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
+        // `before <- getMonotonicTime` (`Mempool/Update.hs` L243): the validation proper starts
+        // here, with the ledger in hand. The time spent waiting for it is not charged to the tx.
+        if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
+            started.start = Some(mempool.now());
+            started.tx_id = Some(*tx.hash.as_bytes());
+        }
         let tx_size = tx_bytes.len() as u64;
         let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
 
@@ -1214,6 +1272,9 @@ impl LedgerTxValidator {
             mempool
                 .check_capacity_within(&full, &capacity)
                 .map_err(no_room)?;
+            // `pureTryAddTx`'s last guard (`Update.hs` L426-428): the txs already pooled took
+            // longer than `mempoolTimeoutCapacity` to validate between them.
+            mempool.check_validation_time_capacity().map_err(no_room)?;
             charge.ref_scripts_bytes = ref_scripts_bytes;
             charge.capacity = Some(dugite_network::JudgedCapacity {
                 bytes: capacity.bytes,

@@ -319,6 +319,18 @@ pub enum ProtocolError {
         /// Human-readable description of the integrity violation.
         reason: String,
     },
+    /// Validating a submitted transaction took longer than the mempool's HARD timeout, so the
+    /// submitter's mini-protocol ends and with it the connection: Haskell's `ExnMempoolTimeout`
+    /// thrown out of `addTx` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+    /// L286-293, `Mempool/API.hs` L566-577), which the mux turns into the death of the whole
+    /// connection (ouroboros-network-2.1.1.0 `Network/Mux.hs` L608-621). Not a protocol
+    /// violation of the peer's: it is not convicted beyond the disconnect.
+    MempoolTimeout {
+        /// Name of the mini-protocol.
+        protocol: &'static str,
+        /// How long the validation took.
+        elapsed: std::time::Duration,
+    },
     /// A TxSubmission2 peer replied with a transaction whose id was not among those requested
     /// (`ProtocolErrorTxNotRequested` in ouroboros-network, "The peer replied with a
     /// transaction we did not ask for."). The connection is dropped before any tx of the
@@ -368,6 +380,13 @@ impl fmt::Display for ProtocolError {
             }
             Self::IntegrityViolation { protocol, reason } => {
                 write!(f, "{protocol}: integrity violation: {reason}")
+            }
+            Self::MempoolTimeout { protocol, elapsed } => {
+                write!(
+                    f,
+                    "{protocol}: validating a transaction took {} (the mempool's hard timeout)",
+                    crate::haskell_diff_time(*elapsed)
+                )
             }
             Self::TxNotRequested { protocol, tx_id } => {
                 write!(

@@ -636,6 +636,42 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         reloadability: Reloadability::Restart,
     },
     ParamDef {
+        key: "MempoolTimeoutSoft",
+        section: "Advanced",
+        param_type: ParamType::F64 {
+            min: 0.0,
+            max: 3600.0,
+        },
+        default: "1.0",
+        description: "Seconds a single transaction may take to validate before the mempool discards it instead of admitting it (Conway only; earlier eras have no such rejection). All three mempool timeouts must be set together or all left unset (cardano-node refuses a partial set); unset they are 1.0 / 1.5 / 5.0 seconds.",
+        tuning_hint: "Leave at the default to match cardano-node.",
+        reloadability: Reloadability::Restart,
+    },
+    ParamDef {
+        key: "MempoolTimeoutHard",
+        section: "Advanced",
+        param_type: ParamType::F64 {
+            min: 0.0,
+            max: 3600.0,
+        },
+        default: "1.5",
+        description: "Seconds a single transaction may take to validate before the mempool gives up on it: a peer that submitted it is disconnected, a local client on Conway is rejected. All three mempool timeouts must be set together or all left unset (cardano-node refuses a partial set); unset they are 1.0 / 1.5 / 5.0 seconds.",
+        tuning_hint: "Leave at the default to match cardano-node.",
+        reloadability: Reloadability::Restart,
+    },
+    ParamDef {
+        key: "MempoolTimeoutCapacity",
+        section: "Advanced",
+        param_type: ParamType::F64 {
+            min: 0.0,
+            max: 3600.0,
+        },
+        default: "5.0",
+        description: "The mempool counts as full once the transactions in it took longer than this, summed, to validate; one more transaction is admitted past the limit. All three mempool timeouts must be set together or all left unset (cardano-node refuses a partial set); unset they are 1.0 / 1.5 / 5.0 seconds.",
+        tuning_hint: "Leave at the default to match cardano-node.",
+        reloadability: Reloadability::Restart,
+    },
+    ParamDef {
         key: "BlockFetchMaxRange",
         section: "Network",
         param_type: ParamType::U64 { min: 64, max: 2000 },
