@@ -1353,6 +1353,10 @@ const fn builtin_cost_table() -> [CostPair; 101] {
             cpu: LinearInX(lin1(617887431, 67302824)),
             mem: Constant(36),
         },
+        // 94..100: the Value builtins' defaults follow `builtinCostModelE.json`
+        // at plutus 1.71.0.0 (cardano-node 11.2.4), which re-costed insertCoin,
+        // unionValue, unValueData and scaleValue. Only the defaults moved: the
+        // shapes are unchanged, and on-chain values come from the cost model.
         // 94 InsertCoin — linear_in_u where u = ValueMaxDepth(4th arg).
         //   dugite's `cost_for` only carries x/y/z slots (no dedicated
         //   `u`), so the `InsertCoin` arm above maps u → z directly
@@ -1361,8 +1365,8 @@ const fn builtin_cost_table() -> [CostPair; 101] {
         //   input — not an approximation, an exact remap of which slot
         //   carries the cost-relevant size.
         CostPair {
-            cpu: LinearInZ(lin1(356924, 18413)),
-            mem: LinearInZ(lin1(45, 21)),
+            cpu: LinearInZ(lin1(390841, 30257)),
+            mem: LinearInZ(lin1(47, 27)),
         },
         // 95 LookupCoin — linear_in_z / constant_cost
         CostPair {
@@ -1373,11 +1377,11 @@ const fn builtin_cost_table() -> [CostPair; 101] {
         CostPair {
             cpu: WithInteractionXY(InteractionXYP {
                 c00: 1000,
-                c01: 183150,
-                c10: 172116,
-                c11: 6,
+                c01: 143815,
+                c10: 284948,
+                c11: 4,
             }),
-            mem: AddedSizes(lin1(24, 21)),
+            mem: AddedSizes(lin1(26, 29)),
         },
         // 97 ValueContains — const_above_diagonal{linear_in_x_and_y} / constant_cost
         CostPair {
@@ -1398,15 +1402,15 @@ const fn builtin_cost_table() -> [CostPair; 101] {
         CostPair {
             cpu: QuadraticInX(Quadratic1 {
                 c0: 1000,
-                c1: 95933,
+                c1: 128595,
                 c2: 1,
             }),
-            mem: LinearInX(lin1(1, 11)),
+            mem: LinearInX(lin1(14, 18)),
         },
         // 100 ScaleValue — linear_in_y / linear_in_y
         CostPair {
-            cpu: LinearInY(lin1(1000, 277577)),
-            mem: LinearInY(lin1(12, 21)),
+            cpu: LinearInY(lin1(1000, 383231)),
+            mem: LinearInY(lin1(14, 29)),
         },
     ]
 }
