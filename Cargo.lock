@@ -1727,6 +1727,7 @@ dependencies = [
  "criterion",
  "dugite-consensus",
  "dugite-crypto",
+ "dugite-mempool",
  "dugite-primitives",
  "dugite-serialization",
  "futures",

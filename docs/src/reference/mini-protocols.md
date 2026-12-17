@@ -1359,6 +1359,16 @@ MsgReplyGetMeasures = [12, txCount:word32, {* tstr => [integer, integer]}]
 **Tag 4 is intentionally unused.** Tags jump from 3 (`MsgRelease`) to 5
 (`MsgNextTx`).
 
+**`MsgReplyGetSizes` fields** are all read from the snapshot taken at `MsgAcquire` (the
+byte capacity is read with it), so they describe one moment and do not change while the
+snapshot is held:
+
+- `capacityInBytes`: the mempool's byte capacity, `2 * (maxBlockBodySize - 1024)` under the
+  ledger's current protocol parameters (no override configured).
+- `sizeInBytes`: the sum of each transaction's charge, `sizeTxF + 4` (the ledger's size
+  computation plus 4 bytes of per-transaction overhead), not the sum of wire lengths.
+- `numberOfTxs`: the number of transactions in the snapshot.
+
 **`MsgReplyNextTx`:** Uses the same tag (6) for both the no-tx and has-tx
 cases, distinguished by array length: `[6]` (len=1) means no more txs;
 `[6, tx]` (len=2) means a tx follows.

@@ -29,10 +29,13 @@ struct MonitorSnapshot {
     tx_hashes: Vec<[u8; 32]>,
     /// Set for O(1) membership checks.
     tx_set: HashSet<[u8; 32]>,
-    /// Total bytes of all transactions.
-    total_bytes: usize,
-    /// Mempool capacity in transactions.
-    capacity: usize,
+    /// Haskell's `msNumBytes`: the sum of every transaction's charge (`sizeTxF` + 4), the
+    /// `sizeInBytes` of `MsgReplyGetSizes`.
+    charged_bytes: usize,
+    /// Haskell's `txMeasureByteSize capacity`: the byte capacity read WITH the snapshot, the
+    /// `capacityInBytes` of `MsgReplyGetSizes`. Not re-read later: `recvMsgGetSizes` reads
+    /// nothing from the mempool (ouroboros-consensus `LocalTxMonitor/Server.hs` L37-43, L66-74).
+    capacity_bytes: usize,
     /// Index of next tx to yield for MsgNextTx.
     next_tx_index: usize,
     /// Slot number when snapshot was taken.
@@ -108,8 +111,8 @@ impl LocalTxMonitorServer {
                     snapshot = Some(MonitorSnapshot {
                         tx_hashes,
                         tx_set,
-                        total_bytes: snap.total_bytes,
-                        capacity: mempool.capacity(),
+                        charged_bytes: snap.charged_bytes,
+                        capacity_bytes: snap.capacity_bytes,
                         next_tx_index: 0,
                         slot,
                     });
@@ -275,15 +278,18 @@ impl LocalTxMonitorServer {
                         actual: "StIdle (no snapshot)".to_string(),
                     })?;
 
-                    // MsgReplyGetSizes = [10, [capacity, size, count]]
+                    // MsgReplyGetSizes = [10, [capacityInBytes, sizeInBytes, numberOfTxs]], each a
+                    // Word32 (ouroboros-network `LocalTxMonitor/Codec.hs` L95-101). All three come
+                    // from the snapshot taken at MsgAcquire. Haskell's byte sums are Word32 with
+                    // overflow ignored, i.e. they wrap; `as u32` does the same.
                     let mut buf = Vec::new();
                     let mut enc = Encoder::new(&mut buf);
                     enc.array(2).expect("infallible");
                     enc.u64(TAG_REPLY_GET_SIZES).expect("infallible");
                     enc.array(3).expect("infallible");
-                    enc.u64(snap.capacity as u64).expect("infallible");
-                    enc.u64(snap.total_bytes as u64).expect("infallible");
-                    enc.u64(snap.tx_hashes.len() as u64).expect("infallible");
+                    enc.u32(snap.capacity_bytes as u32).expect("infallible");
+                    enc.u32(snap.charged_bytes as u32).expect("infallible");
+                    enc.u32(snap.tx_hashes.len() as u32).expect("infallible");
                     channel.send(buf).await.map_err(ProtocolError::from)?;
                 }
                 _ => {
@@ -314,6 +320,13 @@ mod tests {
     use tokio::sync::mpsc;
 
     // ─── Test infrastructure ─────────────────────────────────────────────────
+
+    /// The mock charges each tx its length plus this (Conway: `sizeTxF + 4` is the wire length
+    /// plus 3), and holds `cap * MOCK_BYTES_PER_CAP_UNIT + MOCK_CAP_BYTES_EXTRA` bytes, so the
+    /// charged sum, the wire sum, the tx count and the byte capacity can never coincide.
+    const MOCK_TX_CHARGE_EXTRA: usize = 3;
+    const MOCK_BYTES_PER_CAP_UNIT: usize = 1000;
+    const MOCK_CAP_BYTES_EXTRA: usize = 7;
 
     /// Mock mempool for testing. Stores tx hashes, CBOR bytes, and sizes.
     struct MockMempool {
@@ -390,10 +403,21 @@ mod tests {
         fn capacity(&self) -> usize {
             self.cap
         }
+        fn charged_bytes(&self) -> usize {
+            self.txs
+                .values()
+                .map(|(_, s)| s + MOCK_TX_CHARGE_EXTRA)
+                .sum()
+        }
+        fn capacity_bytes(&self) -> usize {
+            self.cap * MOCK_BYTES_PER_CAP_UNIT + MOCK_CAP_BYTES_EXTRA
+        }
         fn snapshot(&self) -> MempoolSnapshot {
             MempoolSnapshot {
                 tx_count: self.txs.len(),
                 total_bytes: self.total_bytes(),
+                charged_bytes: self.charged_bytes(),
+                capacity_bytes: self.capacity_bytes(),
                 tx_hashes: self.txs.keys().map(|k| Hash::from_bytes(*k)).collect(),
             }
         }
@@ -828,8 +852,10 @@ mod tests {
         let total_bytes = dec.u64().unwrap();
         let tx_count = dec.u64().unwrap();
 
-        assert_eq!(capacity, 500);
-        assert_eq!(total_bytes, 300); // 100 + 200
+        // capacityInBytes is the byte capacity (not the 500-tx count), sizeInBytes the charged
+        // sum (100+3 and 200+3, not the 300 wire bytes), numberOfTxs the count.
+        assert_eq!(capacity, 500 * 1000 + 7);
+        assert_eq!(total_bytes, (100 + 3) + (200 + 3));
         assert_eq!(tx_count, 2);
 
         send_raw(&ingress_tx, encode_tag_only(TAG_DONE)).await;

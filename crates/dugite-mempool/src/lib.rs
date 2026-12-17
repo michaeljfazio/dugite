@@ -2178,12 +2178,31 @@ impl Mempool {
             .collect()
     }
 
-    /// Snapshot of current mempool state
+    /// Snapshot of current mempool state.
+    ///
+    /// The count, both byte totals and the hash list are taken in ONE pass over the ordered
+    /// hashes, so they describe the same set of transactions even while others are admitted
+    /// or removed: a hash whose entry is gone by the time it is read is left out of every
+    /// field. The capacity is Haskell's `getCapacity`, read with the snapshot
+    /// (`recvMsgAcquire` reads both in one STM transaction).
     pub fn snapshot(&self) -> MempoolSnapshot {
+        let ordered = self.tx_hashes_ordered();
+        let mut tx_hashes = Vec::with_capacity(ordered.len());
+        let mut total_bytes = 0usize;
+        let mut charged_bytes = 0usize;
+        for hash in ordered {
+            if let Some(entry) = self.txs.get(&hash) {
+                total_bytes = total_bytes.saturating_add(entry.size_bytes);
+                charged_bytes = charged_bytes.saturating_add(entry.measure_bytes);
+                tx_hashes.push(hash);
+            }
+        }
         MempoolSnapshot {
-            tx_count: self.txs.len(),
-            total_bytes: *self.total_bytes.read(),
-            tx_hashes: self.tx_hashes_ordered(),
+            tx_count: tx_hashes.len(),
+            total_bytes,
+            charged_bytes,
+            capacity_bytes: usize::try_from(self.capacity_measure().bytes).unwrap_or(usize::MAX),
+            tx_hashes,
         }
     }
 
@@ -2451,7 +2470,12 @@ impl Mempool {
 #[derive(Debug, Clone)]
 pub struct MempoolSnapshot {
     pub tx_count: usize,
+    /// Sum of the transactions' wire lengths.
     pub total_bytes: usize,
+    /// Haskell's `msNumBytes`: the sum of every transaction's charge (`sizeTxF` + 4).
+    pub charged_bytes: usize,
+    /// Haskell's `txMeasureByteSize capacity`: the byte capacity when the snapshot was taken.
+    pub capacity_bytes: usize,
     pub tx_hashes: Vec<TransactionHash>,
 }
 
@@ -2529,11 +2553,21 @@ impl dugite_primitives::mempool::MempoolProvider for Mempool {
         Mempool::capacity(self)
     }
 
+    fn charged_bytes(&self) -> usize {
+        Mempool::measured_bytes(self)
+    }
+
+    fn capacity_bytes(&self) -> usize {
+        usize::try_from(Mempool::capacity_measure(self).bytes).unwrap_or(usize::MAX)
+    }
+
     fn snapshot(&self) -> dugite_primitives::mempool::MempoolSnapshot {
         let snap = Mempool::snapshot(self);
         dugite_primitives::mempool::MempoolSnapshot {
             tx_count: snap.tx_count,
             total_bytes: snap.total_bytes,
+            charged_bytes: snap.charged_bytes,
+            capacity_bytes: snap.capacity_bytes,
             tx_hashes: snap.tx_hashes,
         }
     }
@@ -3015,6 +3049,65 @@ mod tests {
         assert_eq!(snap.tx_hashes.len(), 2);
     }
 
+    /// The snapshot carries Haskell's `msNumBytes` (each tx charged `sizeTxF + 4`) and the
+    /// byte capacity of the parameters the pool was configured from, both frozen: a later
+    /// admission or a later parameter change does not alter a snapshot already taken.
+    #[test]
+    fn snapshot_carries_the_charged_bytes_and_the_byte_capacity_frozen() {
+        let mempool = Mempool::new(default_config());
+        let pp = |body: u64| {
+            let mut pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+            pp.max_block_body_size = body;
+            pp
+        };
+        mempool.update_capacity_from_params(&pp(65_536), dugite_primitives::era::Era::Conway);
+
+        // Two txs whose ledger size (`sizeTxF` = 1 + body + wits + 1 for no aux data) is 42 and
+        // 62 bytes, on wire lengths of 200 and 300: charges of 46 and 66.
+        let with_raw = |body: usize, wits: usize| {
+            let mut tx = make_dummy_tx();
+            tx.raw_body_cbor = Some(vec![0; body]);
+            tx.raw_witness_cbor = Some(vec![0; wits]);
+            tx
+        };
+        let h1 = Hash32::from_bytes([1u8; 32]);
+        let h2 = Hash32::from_bytes([2u8; 32]);
+        mempool
+            .add_tx_measured(h1, with_raw(30, 10), 200, 0, TxOrigin::Local)
+            .unwrap();
+        mempool
+            .add_tx_measured(h2, with_raw(50, 10), 300, 0, TxOrigin::Local)
+            .unwrap();
+
+        let snap = mempool.snapshot();
+        assert_eq!(snap.tx_count, 2);
+        assert_eq!(snap.tx_hashes.len(), 2);
+        assert_eq!(snap.total_bytes, 500, "wire lengths");
+        assert_eq!(snap.charged_bytes, 46 + 66, "sizeTxF + 4 per tx");
+        assert_eq!(snap.capacity_bytes, 2 * (65_536 - 1024));
+
+        // Later changes do not reach the snapshot already taken.
+        mempool
+            .add_tx_measured(
+                Hash32::from_bytes([3u8; 32]),
+                with_raw(30, 10),
+                200,
+                0,
+                TxOrigin::Local,
+            )
+            .unwrap();
+        mempool.update_capacity_from_params(&pp(90_112), dugite_primitives::era::Era::Conway);
+        assert_eq!(snap.tx_count, 2);
+        assert_eq!(snap.charged_bytes, 46 + 66);
+        assert_eq!(snap.capacity_bytes, 2 * (65_536 - 1024));
+
+        // A fresh snapshot sees both.
+        let fresh = mempool.snapshot();
+        assert_eq!(fresh.tx_count, 3);
+        assert_eq!(fresh.charged_bytes, 46 + 66 + 46);
+        assert_eq!(fresh.capacity_bytes, 2 * (90_112 - 1024));
+    }
+
     #[test]
     fn test_clear() {
         let mempool = Mempool::new(default_config());
@@ -3388,9 +3481,15 @@ mod tests {
         assert_eq!(hashes.len(), 1);
         assert_eq!(hashes[0], hash);
 
+        // Defaults: 2 x (90 112 - 1024) bytes; a 500-byte tx added by `add_tx` is charged 504.
+        assert_eq!(provider.capacity_bytes(), 2 * (90_112 - 1024));
+        assert_eq!(provider.charged_bytes(), 504);
+
         let snap = provider.snapshot();
         assert_eq!(snap.tx_count, 1);
         assert_eq!(snap.total_bytes, 500);
+        assert_eq!(snap.charged_bytes, 504);
+        assert_eq!(snap.capacity_bytes, 2 * (90_112 - 1024));
         assert_eq!(snap.tx_hashes.len(), 1);
     }
 
