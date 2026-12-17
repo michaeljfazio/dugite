@@ -24,13 +24,11 @@ chart.
 `crates/dugite-node/tests/shipped_network_files.rs` (plain `cargo test`) fails
 when one drifts. `config.json` is cardano-node's `cardano-config` envelope.
 
-`topology.json` and `peer-snapshot.json` are the release's, byte for byte. Each
+`topology.json`, `peer-snapshot.json` and (mainnet, preview) `checkpoints.json` are the release's, byte for byte. Each
 `config.json` is too, except for:
 
 | File | Difference from the release | Why |
 |------|-----------------------------|-----|
-| `mainnet/config.json` | `Protocol.CheckpointsFile` and `CheckpointsFileHash` removed | dugite does not ship the release's `checkpoints.json`, and a config naming a missing file is refused at startup |
-| `preview/config.json` | same | same |
 | `mainnet/config.json` | `Configuration.MetricsPort: 12800` added | dugite reads it (`resolve_metrics_port`); cardano-node ignores it. A port per network, so nodes on two networks do not collide on the built-in 12796 |
 | `preprod/config.json` | `Configuration.MetricsPort: 12799` added | same |
 

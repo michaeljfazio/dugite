@@ -35,20 +35,22 @@ network:
   port: 3001
   # -- Host address to bind for N2N
   hostAddr: "0.0.0.0"
-  # -- Diffusion mode: "InitiatorAndResponder" (relay, default) or
+  # -- Diffusion mode: null (the node's default, InitiatorAndResponder) or
   # "InitiatorOnly" (block producer behind NAT — outbound only).
-  diffusionMode: InitiatorAndResponder
+  diffusionMode: null
   # -- Peer sharing — set to `true` (relay default), `false` (BP default),
   # or null (auto: enabled for relays, disabled when producer keys present).
   peerSharing: null
-  # -- Peer target counts (mirror cardano-node defaults)
-  targetRootPeers: 60
-  targetActivePeers: 20
-  targetEstablishedPeers: 30
-  targetKnownPeers: 150
-  targetActiveBigLedgerPeers: 5
-  targetEstablishedBigLedgerPeers: 10
-  targetKnownBigLedgerPeers: 15
+  # -- Peer target counts. null = not written to the config, so the node's cardano-node
+  # 11.2.4 defaults apply (defaultDeadlineTargets for the node's role: a producer's root and
+  # known targets are 100/100, a relay's 60/150). A value set here overrides them.
+  targetRootPeers: null
+  targetActivePeers: null
+  targetEstablishedPeers: null
+  targetKnownPeers: null
+  targetActiveBigLedgerPeers: null
+  targetEstablishedBigLedgerPeers: null
+  targetKnownBigLedgerPeers: null
 
 # -- Prometheus metrics server
 metrics:
@@ -119,24 +121,20 @@ mithril:
 # -- Logging configuration
 logging:
   # -- Minimum log severity: Debug, Info, Notice, Warning, Error, Critical
-  minSeverity: Info
-  # -- RUST_LOG filter string for fine-grained control
-  rustLog: "info"
+  # null = not written to the config (the node's default, Info).
+  minSeverity: null
+  # -- RUST_LOG filter string for fine-grained control (the pod's RUST_LOG defaults to "info"
+  # when null; set, it is also written to the config as LogDirective)
+  rustLog: null
   # -- Log format: text (human-readable) or json (structured for log shippers)
   format: text
   # -- Disable ANSI colors (recommended in container stdout)
   noColor: true
 
-# -- Peer governor tuning (advanced — match cardano-node defaults)
-peerGovernor:
-  # -- Churn interval during normal operation (seconds, default 3300 = 55 min)
-  churnIntervalNormalSecs: 3300
-  # -- Churn interval during syncing (seconds, default 900 = 15 min)
-  churnIntervalSyncSecs: 900
-  # -- Stalled peer detection cycles (each ~30s, default 6 = 3 min)
-  stallDemotionCycles: 6
-  # -- Failure count before hot peer demotion (default 5)
-  errorDemotionThreshold: 5
+# -- Peer governor tuning (advanced). Empty = not written to the config, so the node's
+# defaults apply. Keys: churnIntervalNormalSecs (3300), churnIntervalSyncSecs (900),
+# stallDemotionCycles (6), errorDemotionThreshold (5).
+peerGovernor: {}
 
 # -- Ledger / sync configuration
 ledger:

@@ -45,6 +45,8 @@ FILES = [
     ("alonzo-genesis.json", "alonzo-genesis.json"),
     ("conway-genesis.json", "conway-genesis.json"),
 ]
+# Shipped when the release has one (mainnet and preview).
+OPTIONAL_FILES = [("checkpoints.json", "checkpoints.json")]
 # Side configs for running cardano-node itself (cross-validation). They are the
 # release's own files, one network at a time.
 CN_FILES = {
@@ -60,13 +62,8 @@ CN_FILES = {
 # (network, shipped file name).
 DELTAS = {
     ("mainnet", "config.json"): (
-        "Protocol.CheckpointsFile and Protocol.CheckpointsFileHash removed (dugite does not ship "
-        "the release's checkpoints.json); Configuration.MetricsPort 12800 added (dugite reads it, "
-        "cardano-node ignores it: a port per network so nodes on two networks do not collide)"
-    ),
-    ("preview", "config.json"): (
-        "Protocol.CheckpointsFile and Protocol.CheckpointsFileHash removed (dugite does not ship "
-        "the release's checkpoints.json)"
+        "Configuration.MetricsPort 12800 added (dugite reads it, cardano-node ignores it: a port "
+        "per network so nodes on two networks do not collide)"
     ),
     ("preprod", "config.json"): (
         "Configuration.MetricsPort 12799 added (dugite reads it, cardano-node ignores it: a port "
@@ -94,6 +91,7 @@ def main():
     rows = []
     for net in NETWORKS:
         entries = list(FILES) + CN_FILES.get(net, [])
+        entries += [e for e in OPTIONAL_FILES if os.path.exists(os.path.join(bundle, net, e[1]))]
         for shipped, upstream in entries:
             sp = os.path.join(cfg, net, shipped)
             up = os.path.join(bundle, net, upstream)

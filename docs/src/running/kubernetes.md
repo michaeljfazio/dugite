@@ -58,7 +58,7 @@ network:
   name: preview              # mainnet, preview, or preprod
   port: 3001                 # N2N port
   hostAddr: "0.0.0.0"
-  diffusionMode: InitiatorAndResponder  # use InitiatorOnly for BPs behind NAT
+  diffusionMode: null        # null = node default (InitiatorAndResponder); InitiatorOnly for BPs behind NAT
   peerSharing: null          # null = auto (on for relay, off for BP); set true/false to override
 ```
 
@@ -151,8 +151,8 @@ Currently the JSON config field `ConsensusMode` is not wired through to the runt
 
 ```yaml
 logging:
-  minSeverity: Info          # Debug | Info | Notice | Warning | Error | Critical
-  rustLog: "info"            # tracing_subscriber EnvFilter directive
+  minSeverity: null          # null = node default (Info); Debug | Info | Notice | Warning | Error | Critical
+  rustLog: null              # tracing_subscriber EnvFilter directive (pod RUST_LOG defaults to "info")
   format: text               # text (human-readable) or json (structured for log shippers)
   noColor: true              # disable ANSI colors in container stdout
 ```
@@ -183,25 +183,28 @@ topology:
 
 ### Peer targets and governor tuning
 
-These mirror cardano-node's defaults. Leave them alone unless you have a
-measured reason to change them.
+Unset (the default), these are not written to the config and the node applies cardano-node
+11.2.4's defaults for its role (a producer's root and known targets are 100/100, a relay's
+60/150; established 30, active 20, big-ledger 15/10/5). Set one only when you have a measured
+reason to change it; a value set here is written to `Configuration.Network` and wins.
 
 ```yaml
 network:
-  targetRootPeers: 60
-  targetActivePeers: 20
-  targetEstablishedPeers: 30
-  targetKnownPeers: 150
-  targetActiveBigLedgerPeers: 5
-  targetEstablishedBigLedgerPeers: 10
-  targetKnownBigLedgerPeers: 15
+  targetRootPeers: null
+  targetActivePeers: null
+  targetEstablishedPeers: null
+  targetKnownPeers: null
+  targetActiveBigLedgerPeers: null
+  targetEstablishedBigLedgerPeers: null
+  targetKnownBigLedgerPeers: null
 
-peerGovernor:
-  churnIntervalNormalSecs: 3300   # 55 min
-  churnIntervalSyncSecs: 900      # 15 min
-  stallDemotionCycles: 6          # each ~30s
-  errorDemotionThreshold: 5
+peerGovernor: {}                    # node defaults: churn 3300 s normal / 900 s sync,
+                                    # stallDemotionCycles 6, errorDemotionThreshold 5
 ```
+
+The network ConfigMap is cardano-node 11.2.4's own config for the network (shipped in the
+chart as `files/<network>-config.json`, Genesis mode included); only the values above, when
+set, change it.
 
 ### Probes
 
@@ -458,9 +461,9 @@ grpcurl -plaintext localhost:50051 list
 | `network.name` | `preview` | Network: `mainnet`, `preview`, `preprod` |
 | `network.magic` | `null` | Auto-derived from `network.name`; override only for private networks |
 | `network.port` | `3001` | N2N port |
-| `network.diffusionMode` | `InitiatorAndResponder` | `InitiatorOnly` for BPs behind NAT |
+| `network.diffusionMode` | `null` | Node default `InitiatorAndResponder`; `InitiatorOnly` for BPs behind NAT |
 | `network.peerSharing` | `null` | `true`/`false` to override the relay/BP default |
-| `network.targetActivePeers` | `20` | Peer governor targets (mirror cardano-node defaults) |
+| `network.targetActivePeers` | `null` | Peer governor targets (null = cardano-node 11.2.4's defaults for the role) |
 | `mithril.enabled` | `true` | Run Mithril import on first start |
 | `mithril.includeAncillary` | `true` | Download Haskell ledger state (~15 min bootstrap) |
 | `ledger.replayLimit` | `null` | Max blocks to replay (`null` = unlimited) |
@@ -482,13 +485,13 @@ grpcurl -plaintext localhost:50051 list
 | `rpc.port` | `50051` | RPC port |
 | `rpc.service` | `false` | Expose RPC on the cluster Service |
 | `logging.format` | `text` | `text` or `json` |
-| `logging.minSeverity` | `Info` | `Debug` … `Critical` |
-| `logging.rustLog` | `info` | `EnvFilter` directive |
+| `logging.minSeverity` | `null` | `Debug` … `Critical` (null = node default, Info) |
+| `logging.rustLog` | `null` | `EnvFilter` directive (pod RUST_LOG defaults to `info`) |
 | `producer.existingSecret` | `""` | Secret with `kes.skey` / `vrf.skey` / `node.cert` |
 | `producer.kesKey` / `vrfKey` / `operationalCertificate` | `""` | Inline key material (chart creates the Secret). Prefer `existingSecret`. |
 | `networkPolicy.enabled` | `true` | Create the producer NetworkPolicy (`role=producer` only) |
-| `peerGovernor.churnIntervalNormalSecs` | `3300` | Churn interval in steady state |
-| `peerGovernor.churnIntervalSyncSecs` | `900` | Churn interval while syncing |
+| `peerGovernor.churnIntervalNormalSecs` | unset (3300) | Churn interval in steady state |
+| `peerGovernor.churnIntervalSyncSecs` | unset (900) | Churn interval while syncing |
 | `service.type` | `ClusterIP` | |
 | `serviceAccount.create` | `true` | |
 | `resources.requests.cpu` | `1` | CPU request |

@@ -138,6 +138,59 @@ fn the_manifest_covers_topology_peer_snapshot_config_and_genesis_of_every_networ
     }
 }
 
+/// Mainnet and preview ship cardano-node's checkpoints file, byte for byte, and their configs
+/// name it with the hash of that file. Preprod has none.
+#[test]
+fn mainnet_and_preview_ship_the_release_checkpoints_and_preprod_none() {
+    let (_, rows) = manifest();
+    for net in ["mainnet", "preview"] {
+        let p = format!("{net}/checkpoints.json");
+        let r = rows
+            .iter()
+            .find(|r| r.shipped_path == p)
+            .unwrap_or_else(|| panic!("{p} is not in the manifest"));
+        assert!(r.difference.is_empty(), "{p} differs: {}", r.difference);
+        assert_eq!(r.shipped_sha, r.release_sha, "{p}");
+        let cfg: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(config_dir().join(net).join("config.json")).unwrap(),
+        )
+        .unwrap();
+        let protocol = &cfg["Configuration"]["Protocol"];
+        assert_eq!(protocol["CheckpointsFile"], "checkpoints.json", "{net}");
+        let bytes = std::fs::read(config_dir().join(&p)).unwrap();
+        assert_eq!(
+            protocol["CheckpointsFileHash"].as_str().unwrap(),
+            dugite_primitives::hash::blake2b_256(&bytes).to_hex(),
+            "{net}: the config's CheckpointsFileHash is the hash of the shipped file"
+        );
+    }
+    assert!(
+        !rows
+            .iter()
+            .any(|r| r.shipped_path == "preprod/checkpoints.json"),
+        "preprod ships no checkpoints"
+    );
+}
+
+/// The Helm chart carries cardano-node's configs as files, and renders them. Its copies are
+/// the shipped configs, byte for byte, so the chart is pinned to the release through them.
+#[test]
+fn the_helm_chart_files_are_the_shipped_configs_byte_for_byte() {
+    for net in NETWORKS {
+        let chart = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../charts/dugite-node/files")
+            .join(format!("{net}-config.json"));
+        let shipped = config_dir().join(net).join("config.json");
+        assert_eq!(
+            sha256_hex(
+                &std::fs::read(&chart).unwrap_or_else(|e| panic!("{}: {e}", chart.display()))
+            ),
+            sha256_hex(&std::fs::read(&shipped).unwrap()),
+            "charts/dugite-node/files/{net}-config.json differs from config/{net}/config.json"
+        );
+    }
+}
+
 /// The topology and peer snapshot carry no stated difference: they are the
 /// release's, byte for byte.
 #[test]

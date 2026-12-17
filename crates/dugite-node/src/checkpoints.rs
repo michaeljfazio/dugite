@@ -6,15 +6,25 @@
 //! hash of the raw file bytes (`CheckpointsFileHash`). Duplicate block
 //! numbers are a parse error (cardano-node `Cardano.Node.Protocol.Checkpoints`).
 //!
-//! The resulting map is installed on `OuroborosPraos` and enforced in
-//! `validate_header` for every header in BOTH consensus modes — exactly
-//! cardano-node's `validateIfCheckpoint` semantics (after the block-number
-//! and slot envelope checks, before additional checks).
+//! The resulting map is installed on `OuroborosPraos` with `set_checkpoints`.
+//!
+//! cardano-node REJECTS a header whose block number is checkpointed and whose hash differs
+//! (`validateIfCheckpoint`, called from `validateEnvelope`, ouroboros-consensus 5.4.0.1
+//! `Ouroboros.Consensus.HeaderValidation`). dugite does NOT do that on the sync path:
+//! `Praos::validate_header`, the one function that reads the map, has no production caller,
+//! and the `validate_header_full*` family the sync path runs never consults it. The file is
+//! loaded, its hash pinned, and the map installed, but nothing is enforced; startup says so
+//! ([`NOT_ENFORCED_WARNING`]).
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use dugite_primitives::hash::Hash32;
+
+/// What the node logs at startup when a checkpoints file is configured.
+pub const NOT_ENFORCED_WARNING: &str =
+    "checkpoints file loaded but checkpoints are not enforced: a chain whose block at a \
+     checkpointed height has a different hash is not rejected";
 
 /// Load and validate a checkpoints file.
 ///
@@ -69,6 +79,11 @@ pub fn load_checkpoints(
             return Err(format!("duplicate checkpoint for block number {block_no}"));
         }
     }
+    tracing::warn!(
+        path = %path.display(),
+        checkpoints = map.len(),
+        "{NOT_ENFORCED_WARNING}"
+    );
     Ok(map)
 }
 
@@ -80,6 +95,49 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
         p
+    }
+
+    /// A configured checkpoints file is loaded but not enforced; the node says so at startup.
+    #[test]
+    fn loading_a_checkpoints_file_warns_that_they_are_not_enforced() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
+            type Writer = Buf;
+            fn make_writer(&'a self) -> Buf {
+                self.clone()
+            }
+        }
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_writer(buf.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "00".repeat(32);
+        let p = write(
+            dir.path(),
+            "cp.json",
+            &format!(r#"{{"checkpoints":[{{"blockNo":1000,"hash":"{hash}"}}]}}"#),
+        );
+        let map = tracing::subscriber::with_default(sub, || load_checkpoints(&p, None).unwrap());
+        assert_eq!(map.len(), 1);
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("WARN"), "{out}");
+        assert!(out.contains(NOT_ENFORCED_WARNING), "{out}");
+        assert!(out.contains("checkpoints=1"), "{out}");
+        assert!(!out.contains('#'), "no issue number in the log text: {out}");
     }
 
     #[test]
