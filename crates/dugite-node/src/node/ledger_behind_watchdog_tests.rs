@@ -20,6 +20,10 @@ use super::{ledger_behind_ticks_needed, LedgerBehindTicks};
 const PV: u64 = 10;
 const TICK: Duration = Duration::from_millis(20);
 const TIMEOUT: Duration = Duration::from_millis(200);
+/// How long a multi-thread test waits for a cut or a halt it expects: a hang
+/// guard, far above the 200 ms the watchdog needs, so CPU load on the host
+/// cannot fail it; a cut or halt that never comes still fails the test.
+const HANG_GUARD: Duration = Duration::from_secs(30);
 
 fn ahead_hash() -> Hash32 {
     Hash32::from_bytes([0xAA; 32])
@@ -44,7 +48,7 @@ async fn put_chain_db_ahead_as(h: &Harness, tip: (u64, Hash32), hash: Hash32) ->
 
 /// Wait until the ChainDB selection ends at `point` (the cut happened).
 async fn wait_for_selection_at(h: &Harness, point: &Point) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     while h.chain_db_tip_point().await != *point {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -148,8 +152,10 @@ async fn a_stuck_ledger_has_the_selection_cut_back_before_any_halt() {
     put_chain_db_ahead(&h, tip).await;
     let _tx = start(&h);
 
-    // Long enough for the cut (10 ticks) and several more periods.
-    tokio::time::sleep(TIMEOUT * 4).await;
+    // The cut (10 ticks), waited for under the hang guard, then several more
+    // periods in which a halt would show.
+    wait_for_selection_at(&h, &Point::Specific(SlotNo(tip.0), tip.1)).await;
+    tokio::time::sleep(TIMEOUT * 2).await;
 
     assert!(
         h.node.ledger_halted().is_none(),
@@ -186,7 +192,7 @@ async fn a_ledger_still_stuck_after_the_cut_halts_the_node() {
     put_chain_db_ahead_as(&h, tip, Hash32::from_bytes([0xBB; 32])).await;
 
     assert!(
-        halted_within(&h, Duration::from_secs(5)).await,
+        halted_within(&h, HANG_GUARD).await,
         "the node must halt"
     );
     let reason = h.node.ledger_halted().unwrap();
@@ -204,7 +210,7 @@ async fn a_ledger_off_the_chain_is_told_to_reimport_not_restart() {
         Point::Specific(SlotNo(tip.0), Hash32::from_bytes([0xEE; 32]));
     let _tx = start(&h);
 
-    assert!(halted_within(&h, Duration::from_secs(5)).await);
+    assert!(halted_within(&h, HANG_GUARD).await);
     let reason = h.node.ledger_halted().unwrap();
     assert!(reason.contains("mithril-import"), "{reason}");
     assert!(!reason.contains("Restart the node"), "{reason}");
@@ -249,13 +255,15 @@ async fn a_ledger_held_back_by_the_loe_is_not_halted() {
     assert_selection_ahead(&h, slot).await;
 }
 
-/// An LoE that lifts after a hold longer than the timeout does not halt the node
-/// on the first tick: the count starts again from the lift. (A ledger that then
-/// really stays stuck is still halted.)
-#[tokio::test(flavor = "multi_thread")]
+/// An LoE that lifts after a hold longer than the timeout does not act on the
+/// ledger on the first tick: the count starts again from the lift. (A ledger that
+/// then really stays stuck is still acted on.) The watchdog's first action is to
+/// cut the selection back, so "not acted on" is "the selection is still ahead".
+#[tokio::test(start_paused = true)]
 async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
-    let (mut h, tip) = watched_harness().await;
-    put_chain_db_ahead(&h, tip).await;
+    let (mut h, tip) = paused_harness().await;
+    let slot = put_chain_db_ahead(&h, tip).await;
+    assert_selection_ahead(&h, slot).await;
     let (gsm_tx, gsm_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
         state: crate::gsm::GenesisSyncState::Syncing,
         loe_slot: Some(5),
@@ -272,6 +280,7 @@ async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
         !halted_within(&h, TIMEOUT / 2).await,
         "no halt before a full timeout has passed since the lift"
     );
+    assert_selection_ahead(&h, slot).await;
     // A ledger that stays stuck after the lift is acted on after a full timeout:
     // the selection is cut back to the ledger tip.
     wait_for_selection_at(&h, &Point::Specific(SlotNo(tip.0), tip.1)).await;
@@ -560,7 +569,7 @@ async fn a_ledger_below_the_immutable_tip_halts_without_a_cut() {
     let _tx = start(&h);
 
     assert!(
-        halted_within(&h, Duration::from_secs(5)).await,
+        halted_within(&h, HANG_GUARD).await,
         "the node must halt"
     );
     assert_eq!(
