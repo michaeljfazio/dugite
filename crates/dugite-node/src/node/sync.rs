@@ -7000,8 +7000,10 @@ mod forecast_park_tests {
     }
 
     /// Issue #654: a header past the horizon parks until the tip advances
-    /// enough to bring it into range, then returns Ok.
-    #[tokio::test]
+    /// enough to bring it into range, then returns Ok. On a paused clock the
+    /// only timers are the writer's 100 ms and the park's 60 s timeout, so the
+    /// park returns at exactly 100 ms if, and only if, the tip advance woke it.
+    #[tokio::test(start_paused = true)]
     async fn forecast_parks_then_wakes_on_tip_advance() {
         // tip=1000, sw=100 → max_for=1101 → slot 1500 is outside.
         let view = make_view_swap(1_000, 100);
@@ -7024,14 +7026,18 @@ mod forecast_park_tests {
             let _ = tx.send(1_500);
         });
 
-        let start = std::time::Instant::now();
-        forecast_park_or_disconnect(&peer, 1_500, &view, &mut rx, &cancel, None, 0)
-            .await
-            .expect("park should wake and succeed after tip advance");
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
-            "expected ~100ms park, got {elapsed:?}"
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            PARK_HANG_GUARD,
+            forecast_park_or_disconnect(&peer, 1_500, &view, &mut rx, &cancel, None, 0),
+        )
+        .await
+        .expect("the park ended within the hang guard")
+        .expect("park should wake and succeed after tip advance");
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(100),
+            "the park returned when the tip advanced"
         );
     }
 
@@ -10508,8 +10514,10 @@ mod fix1_replay_publish_tests {
     /// parks a header at slot 73_000_000 (typical first CSJ dynamo slot), then
     /// simulates what `publish_ledger_view` does: advance the watch to 73_000_000
     /// (now within horizon) and update the ArcSwap view. The function must wake
-    /// and return Ok within 500ms.
-    #[tokio::test]
+    /// and return Ok when the watch advances. On a paused clock the only timers
+    /// are the writer's 80 ms and the park's 5 s re-check, so the park returns at
+    /// exactly 80 ms if, and only if, the tip advance woke it.
+    #[tokio::test(start_paused = true)]
     async fn genesis_bulk_sync_park_wakes_when_tip_watch_advances() {
         // tip=0 (stale post-replay state), sw=129600 (3k/f mainnet)
         // max_for = 0 + 1 + 129600 = 129601 — slot 73M is outside.
@@ -10542,27 +10550,31 @@ mod fix1_replay_publish_tests {
             let _ = tx.send(73_000_000u64);
         });
 
-        let start = std::time::Instant::now();
-        let result = forecast_park_or_disconnect(
-            &peer,
-            73_000_000,
-            &view,
-            &mut rx,
-            &cancel,
-            Some(&gsm_rx),
-            73_000_000,
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            forecast_park_or_disconnect(
+                &peer,
+                73_000_000,
+                &view,
+                &mut rx,
+                &cancel,
+                Some(&gsm_rx),
+                73_000_000,
+            ),
         )
-        .await;
+        .await
+        .expect("the park ended within the hang guard (10 s of paused time)");
 
         assert!(
             result.is_ok(),
             "genesis bulk sync: park must wake on tip advance, got {:?}",
             result
         );
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(50) && elapsed < Duration::from_secs(2),
-            "expected ~80ms park, got {elapsed:?}"
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(80),
+            "the park returned when the tip watch advanced"
         );
     }
 
