@@ -28,13 +28,18 @@
 //!   a divergence.
 //! * A panic is a harness error, never a verdict.
 //! * A transaction dugite's WIRE decoder refuses (a LEDGER signal that does not
-//!   decode) is, where `st_out` is absent (Haskell rejected the signal),
-//!   [`Verdict::DecodeReject`]: dugite rejects at decode as the Haskell node's wire
-//!   decoder does, which the ImpSpec dump cannot show because ImpSpec builds the
-//!   transaction in memory and never decodes it. The gate accepts that only for a
-//!   vector named in `expected::DECODE_REJECT_VECTORS` AND recorded with the decode
-//!   error. Where `st_out` is present (Haskell accepted) a decode failure is a dugite
-//!   false reject, so it is a harness error.
+//!   decode) is [`Verdict::DecodeReject`]. ImpSpec builds transactions in memory and
+//!   never decodes them, so Haskell's STS verdict in the dump is NOT the Haskell
+//!   node's: the node's wire decoder can refuse bytes the rule accepted (a metadata
+//!   leaf over 64 bytes, `Metadata.hs` `decodeMetadatum`) or rejected (a
+//!   `HardForkInitiation` to protocol version 13). The observed result says which
+//!   (`DECODE_REJECT` where `st_out` is absent, `DECODE_REJECT_RULE_ACCEPTED` where it
+//!   is present) and carries the SHA-256 of the signal bytes. The gate accepts it
+//!   only for a vector named in `expected::DECODE_REJECT_VECTORS` with that exact
+//!   rule verdict, signal digest, corpus and decode error, AND recorded in the file:
+//!   the review is of exact bytes the Haskell wire decoder refuses, which no dugite
+//!   change can move. Anything else, in particular a decode failure on an unlisted
+//!   vector Haskell accepted (a dugite false reject), is a harness error.
 //! * NEWEPOCH has no validator; `apply_block` returning an error is the verdict.
 
 use sha2::{Digest, Sha256};
@@ -63,10 +68,11 @@ pub enum Verdict {
     /// rejected-by-Haskell signal, a panic and the like). Never recordable: the
     /// gate fails on it.
     HarnessError(String),
-    /// Haskell rejected the signal and dugite's wire decoder refuses it too, so
-    /// no validator ran. Carries the observed-result string (`DECODE_REJECT
-    /// tx-decode=<error> #<digest of the error>`). Recordable only for a vector in
-    /// `expected::DECODE_REJECT_VECTORS`; see the gate.
+    /// dugite's wire decoder refuses the signal, so no validator ran. Carries the
+    /// observed-result string ([`decode_reject_observed`]), which records whether
+    /// Haskell's rule accepted the vector and the signal's SHA-256. Recordable only
+    /// for a vector in `expected::DECODE_REJECT_VECTORS` reviewed with exactly that
+    /// result; see the gate.
     DecodeReject(String),
 }
 
@@ -151,11 +157,29 @@ fn digest_of(parts: &[String]) -> String {
     h.iter().take(6).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The observed result for a transaction dugite's wire decoder refuses: the decode
-/// error's text, flattened to one line (it is a TSV column) with `#` replaced so it
-/// cannot be read as the digest separator, then a digest of the UNflattened text. A
-/// changed decode error changes both.
-pub fn decode_reject_observed(msg: &str) -> String {
+/// What Haskell's STS rule did with a vector, as the dump shows it (`st_out`
+/// present = accepted). Not the Haskell node's verdict: see the module doc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HaskellRule {
+    Accepted,
+    Rejected,
+}
+
+/// Lower-case hex SHA-256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The observed result for a signal dugite's wire decoder refuses: the class
+/// (`DECODE_REJECT` where Haskell's rule rejected, `DECODE_REJECT_RULE_ACCEPTED`
+/// where it accepted), the decode error's text flattened to one line (it is a TSV
+/// column) with `#` replaced so it cannot be read as the digest separator, the
+/// signal's SHA-256, then a digest of the UNflattened text and the signal digest.
+/// A changed decode error, signal or rule verdict changes the result.
+pub fn decode_reject_observed(msg: &str, sig_sha256: &str, rule: HaskellRule) -> String {
     let text: String = msg
         .chars()
         .map(|c| match c {
@@ -164,10 +188,14 @@ pub fn decode_reject_observed(msg: &str) -> String {
             c => c,
         })
         .collect();
+    let class = match rule {
+        HaskellRule::Rejected => "DECODE_REJECT",
+        HaskellRule::Accepted => "DECODE_REJECT_RULE_ACCEPTED",
+    };
     format!(
-        "DECODE_REJECT tx-decode={} #{}",
+        "{class} tx-decode={} sig={sig_sha256} #{}",
         text.trim(),
-        digest_of(&[msg.to_string()])
+        digest_of(&[msg.to_string(), sig_sha256.to_string()])
     )
 }
 
@@ -222,17 +250,21 @@ fn replay_inner(vec: &ImpVector, kind: RuleKind, hook: Option<PostHook<'_>>) -> 
         return harness_error(kind, msg.clone());
     }
     if let Applied::TxDecodeRejected(msg) = &applied {
-        // Haskell accepted (`st_out` present): dugite refusing to decode the
-        // transaction is a false reject, never an agreement.
-        if vec.st_out_cbor.is_some() {
-            return harness_error(
-                kind,
-                format!("TxDecodeFailed on a vector Haskell accepted: {msg}"),
-            );
-        }
+        // Judged by the gate against the reviewed list; see the module doc. A decode
+        // failure on a vector Haskell's rule accepted is recordable only as an exact,
+        // listed `DECODE_REJECT_RULE_ACCEPTED`.
+        let rule = if vec.st_out_cbor.is_some() {
+            HaskellRule::Accepted
+        } else {
+            HaskellRule::Rejected
+        };
         return Replay {
             kind,
-            verdict: Verdict::DecodeReject(decode_reject_observed(msg)),
+            verdict: Verdict::DecodeReject(decode_reject_observed(
+                msg,
+                &sha256_hex(&vec.sig_cbor),
+                rule,
+            )),
             post: None,
             pre,
             validator: None,

@@ -9,10 +9,11 @@
 //! * an **agreed rejection** (`AGREED_REJECT ...`): Haskell rejected the signal
 //!   and dugite's validator rejects it too. The dump does not carry Haskell's
 //!   predicate, so the entry pins dugite's reason; its issue column is `-`; and
-//! * a **decode rejection** (`DECODE_REJECT ...`): Haskell rejected the signal and
+//! * a **decode rejection** (`DECODE_REJECT ...` / `DECODE_REJECT_RULE_ACCEPTED ...`):
 //!   dugite's WIRE decoder refuses the transaction before any rule runs, as the Haskell
-//!   node's wire decoder does. See [`DECODE_REJECT_VECTORS`]. The entry pins dugite's
-//!   decode error text (and a digest of it); its issue column is `-`.
+//!   node's wire decoder refuses those exact bytes. See [`DECODE_REJECT_VECTORS`]. The
+//!   entry pins dugite's decode error text, the signal's SHA-256 and whether Haskell's
+//!   (in-memory) rule accepted the vector; its issue column is `-`.
 //!
 //! The gate fails on:
 //!
@@ -28,11 +29,11 @@
 //! * an entry **without an issue** (or an `AGREED_REJECT` with one).
 //!
 //! A decode failure is a harness error, never a verdict, with ONE exception: a vector
-//! named in [`DECODE_REJECT_VECTORS`] whose Haskell verdict is a rejection (no `st_out`)
-//! and which is recorded here with the decode error it produces. Any other decode
-//! failure, a decode failure on a vector Haskell ACCEPTED (a dugite false reject) and a
-//! listed vector that is not recorded all fail the gate; a recorded entry whose vector
-//! now decodes fails it too (the verdict then differs).
+//! named in [`DECODE_REJECT_VECTORS`] — reviewed as exact signal bytes the Haskell wire
+//! decoder refuses — that produces exactly the reviewed result and is recorded here.
+//! Any other decode failure (in particular one on an unlisted vector Haskell's rule
+//! accepted, a dugite false reject) and a listed vector that is not recorded fail the
+//! gate; a recorded entry whose vector now decodes fails it too (the verdict differs).
 //!
 //! This is NOT the `conformance_skip.txt` contract, which only notices a path
 //! that stopped existing. Nothing here skips a vector: every entry is a vector
@@ -54,7 +55,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::upstream::fixtures::workspace_root;
-use crate::upstream::ledger_rules_replay::replay::Verdict;
+use crate::upstream::ledger_rules_replay::replay::{decode_reject_observed, HaskellRule, Verdict};
 
 /// Environment variable that makes the report test rewrite the file from what it
 /// observed instead of failing. Never set in CI.
@@ -88,41 +89,62 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[(
 )];
 
 /// The vectors whose signal the Haskell WIRE decoder refuses, and why. The only vectors
-/// that may be recorded as `DECODE_REJECT`; regeneration refuses any other decode
+/// that may be recorded as a decode rejection; regeneration refuses any other decode
 /// failure, and the gate reports it as a harness error.
 ///
-/// `LEDGER/test_6004`, `LEDGER/test_6008`: Conway transactions proposing a
-/// `HardForkInitiation` to protocol version 13. Upstream ImpSpec builds the transaction
-/// in memory and never decodes it, so Haskell's LEDGER rule rejects it with
-/// `ProposalCantFollow`. A node receiving those bytes refuses them at decode:
-/// cardano-ledger rev 95b369053fd32422695a81fb7d5289d6dd35eee2,
-/// `libs/cardano-ledger-core/src/Cardano/Ledger/BaseTypes.hs` L247-264, `decodeProtVer`
-/// fails with "Protocol version N exceeds the maximum expected version of M" where
-/// M = succ (ProtVerHigh era) (12 in Conway), and
-/// `eras/conway/impl/src/Cardano/Ledger/Conway/Governance/Procedures.hs` L946-965,
-/// the `HardForkInitiation` decoder, uses it. dugite rejects at decode too.
+/// ImpSpec builds transactions in memory and never decodes them, so the dump's rule
+/// verdict is not the Haskell node's. A node decodes a Conway transaction with
+/// `eraDecoder` at `eraProtVerLow @ConwayEra` = 9 (cardano-ledger rev
+/// 8af7a3a915a28ddfb091948dadc90b5609376a07, `Core/Era.hs` L259-260,
+/// `Internal/Definition/Era.hs` L132-133), on tx submission (ouroboros-consensus rev
+/// 88ae3dbc203891130b77247d9efd0f5606da1533, `Shelley/Ledger/Mempool.hs` L286-290) and
+/// in blocks (`Shelley/Ledger/Block.hs` L325-327).
 ///
-/// Each entry is bound to what it was reviewed against: the vector id is positional, so a
-/// corpus bump can renumber vectors, and a regression can make the same vector fail to
-/// decode earlier on another field. An entry therefore also pins the corpus tag it was
-/// reviewed on and the EXACT decode error text. The gate and regeneration treat a decode
-/// rejection as a harness error unless the id, the file's `# corpus:` tag and the error
-/// text all match the entry ([`decode_reject_check`]).
+/// * `HardForkInitiation` to protocol version 13 (Haskell's rule rejected it with
+///   `ProposalCantFollow`): `decodeProtVer` (`BaseTypes.hs` L254-262) fails with
+///   "Protocol version N exceeds the maximum expected version of M", M = succ
+///   (ProtVerHigh era) = 12 in Conway; the `HardForkInitiation` decoder uses it
+///   (`Conway/Governance/Procedures.hs` L946-965).
+/// * A metadata `bytes` leaf over 64 bytes (Haskell's rule ACCEPTED it: upstream's
+///   `UtxowSpec` "A malformed metadatum does nothing", `genInvalidMetadata`):
+///   `decodeMetadatum` (`Metadata.hs` L156-169) fails with "bytes .size (0..64):
+///   bytestring exceeds 64 bytes" whenever the decoder version is above 2. Since
+///   Alonzo no rule checks metadata size (`validateAlonzoTxAuxData` checks scripts
+///   only), so the wire decoder is the node's only guard.
+///
+/// Ids are positional and the ImpSpec is randomised (no seed), so a corpus bump can put
+/// another vector under an id. Each entry is therefore bound to what was reviewed: the
+/// corpus tag, the SHA-256 of the signal bytes, Haskell's rule verdict and the EXACT
+/// decode error text. [`decode_reject_check`] requires all of them.
 pub const DECODE_REJECT_VECTORS: &[DecodeRejectVector] = &[
     DecodeRejectVector {
-        id: "LEDGER/test_6004",
-        corpus_tag: "conformance-corpus-v20261128-084556",
+        id: "LEDGER/test_6188",
+        corpus_tag: "conformance-corpus-v20261217-123246",
+        sig_sha256: "a87194839f3315048282fb7ee73cc14ed4efb3f1cc4ca296bdbedcca60dd7e1a",
+        rule: HaskellRule::Rejected,
         error: DECODE_REJECT_PV13_ERROR,
     },
     DecodeRejectVector {
-        id: "LEDGER/test_6008",
-        corpus_tag: "conformance-corpus-v20261128-084556",
+        id: "LEDGER/test_6192",
+        corpus_tag: "conformance-corpus-v20261217-123246",
+        sig_sha256: "a4f8969519a6f000bc30b1031877938e0891d12b0c45448ea44974de787b10db",
+        rule: HaskellRule::Rejected,
         error: DECODE_REJECT_PV13_ERROR,
+    },
+    DecodeRejectVector {
+        id: "LEDGER/test_8026",
+        corpus_tag: "conformance-corpus-v20261217-123246",
+        sig_sha256: "37ada95b3a20cde51b03ac369720cf702921a00c6a98d1d395545068fc621904",
+        rule: HaskellRule::Accepted,
+        error: DECODE_REJECT_METADATUM_BYTES_ERROR,
     },
 ];
 
 const DECODE_REJECT_PV13_ERROR: &str =
     "CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12";
+
+const DECODE_REJECT_METADATUM_BYTES_ERROR: &str =
+    "CBOR decoding error: bytes .size (0..64): bytestring exceeds 64 bytes";
 
 /// One reviewed decode rejection; see [`DECODE_REJECT_VECTORS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,13 +152,25 @@ pub struct DecodeRejectVector {
     pub id: &'static str,
     /// The corpus release tag the id was reviewed against.
     pub corpus_tag: &'static str,
+    /// SHA-256 (lower-case hex) of the reviewed signal bytes (`conformance_dump_sig.cbor`).
+    pub sig_sha256: &'static str,
+    /// Haskell's (in-memory) rule verdict on the vector.
+    pub rule: HaskellRule,
     /// dugite's decode error, exactly (`Display` of the decode error).
     pub error: &'static str,
 }
 
-/// Whether `observed` (a `DECODE_REJECT` result for `id`) is exactly the reviewed one for
-/// the corpus `tag`: the id is listed, its pinned corpus is `tag`, and the observed result
-/// is the one the pinned error text produces. `Err` names what differs.
+impl DecodeRejectVector {
+    /// The observed result this reviewed vector produces.
+    pub fn observed(&self) -> String {
+        decode_reject_observed(self.error, self.sig_sha256, self.rule)
+    }
+}
+
+/// Whether `observed` (a decode-rejection result for `id`) is exactly the reviewed one
+/// for the corpus `tag`: the id is listed, its pinned corpus is `tag`, and the observed
+/// result is the one the pinned rule verdict, signal digest and error text produce.
+/// `Err` names what differs.
 pub fn decode_reject_check(id: &str, tag: &str, observed: &str) -> Result<(), String> {
     let Some(v) = DECODE_REJECT_VECTORS.iter().find(|v| v.id == id) else {
         return Err(format!(
@@ -151,17 +185,17 @@ pub fn decode_reject_check(id: &str, tag: &str, observed: &str) -> Result<(), St
             v.corpus_tag
         ));
     }
-    let want = crate::upstream::ledger_rules_replay::replay::decode_reject_observed(v.error);
-    if observed != want {
+    if observed != v.observed() {
         return Err(format!(
-            "{id}: the decode error is not the reviewed one `{}`: {observed}",
-            v.error
+            "{id}: the decode rejection is not the reviewed one ({:?} rule verdict, signal \
+             {}, error `{}`): {observed}",
+            v.rule, v.sig_sha256, v.error
         ));
     }
     Ok(())
 }
 
-/// Whether `observed` is a decode-rejection result.
+/// Whether `observed` is a decode-rejection result (either class).
 pub fn is_decode_reject(observed: &str) -> bool {
     observed.starts_with("DECODE_REJECT")
 }
@@ -286,10 +320,9 @@ impl Expected {
             "# Vectors on which dugite does not simply match Haskell, among the replayed ImpSpec rules.\n\
              # One `<vector id><TAB><observed result><TAB><issue>` per line. The gate fails on an unknown id,\n\
              # on an entry that now matches (delete it), on a changed observed result, on a stale id and on\n\
-             # an entry without an issue. A DECODE_REJECT is the Haskell wire decoder's refusal, which dugite\n\
-             # shares; only the vectors named in expected.rs may carry one (cardano-ledger rev\n\
-             # 95b369053fd32422695a81fb7d5289d6dd35eee2: Cardano/Ledger/BaseTypes.hs L247-264 decodeProtVer,\n\
-             # used by the HardForkInitiation decoder, Conway/Governance/Procedures.hs L946-965).\n\
+             # an entry without an issue. A DECODE_REJECT[_RULE_ACCEPTED] is the Haskell wire decoder's\n\
+             # refusal of those exact signal bytes, which dugite shares; only the vectors named in\n\
+             # expected.rs DECODE_REJECT_VECTORS may carry one, with the cardano-ledger source cited there.\n\
              # Regenerate only to RECORD a reviewed change (see expected.rs).\n",
         );
         s.push_str(&format!("# corpus: {}\n", self.corpus_tag));
