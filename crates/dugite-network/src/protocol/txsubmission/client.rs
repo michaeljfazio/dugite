@@ -132,19 +132,29 @@ impl TxSubmissionClient {
                         // cert-bearing txs in #521: the tx sat in the upstream
                         // mempool for ~60 s waiting for an unrelated wakeup.
                         //
-                        // Creating the `Notified` before the re-check guarantees
-                        // any `notify_waiters` that fires after this point wakes
-                        // us (Notified captures wakes targeted at it regardless
-                        // of whether `.await` has been polled yet). And the
+                        // Creating and `enable()`-ing the `Notified` before the
+                        // re-check guarantees any `notify_waiters` that fires
+                        // after this point wakes us, as Haskell's STM retry
+                        // over the mempool snapshot cannot miss a tx added
+                        // between its check and its block (see #1814). And the
                         // re-check immediately afterwards picks up txs that were
                         // already in the mempool when we entered the loop, so
                         // we never block indefinitely on a tx that's already there.
                         tracing::debug!("txsubmission2 client: blocking — waiting for mempool txs");
                         loop {
                             // Step 1: arm the wakeup BEFORE checking state.
-                            let notified = source
-                                .tx_notify()
-                                .map(|n| Box::pin(async move { n.notified().await }));
+                            // `notified_owned()` takes its snapshot of the
+                            // `notify_waiters` generation when it is CREATED,
+                            // and `enable()` registers the waiter now, so a
+                            // `notify_waiters` fired during the re-query below
+                            // wakes the later await. (An `async { n.notified()
+                            // .await }` block would not create the `Notified`
+                            // until first polled, after the re-query.)
+                            let notified = source.tx_notify().map(|n| {
+                                let mut fut = Box::pin(n.notified_owned());
+                                fut.as_mut().enable();
+                                fut
+                            });
 
                             // Step 2: re-query the mempool. ack_count=0: the
                             // first call already acknowledged; req_count stays
@@ -499,10 +509,8 @@ mod tests {
     /// This test simulates the race: it adds a tx and fires `notify_waiters`
     /// BEFORE the client enters its inner wait loop. The fixed client must
     /// re-query the mempool before awaiting (so it picks up the tx without
-    /// needing a second notify) AND it must arm the `Notified` before the
-    /// re-query (so a notify fired immediately after the re-query is not
-    /// lost). With the previous code (await-then-requery), this test hangs
-    /// for ~500 ms (or forever if no fallback poll exists).
+    /// needing a second notify). That the `Notified` is armed before the
+    /// re-query is pinned by `client_notify_fired_inside_the_requery_is_not_lost`.
     #[tokio::test(start_paused = true)]
     async fn client_does_not_miss_notify_fired_before_blocking_wait() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
@@ -582,7 +590,7 @@ mod tests {
             tokio::time::timeout(REPLY_WITHOUT_THE_FALLBACK_POLL, egress_rx.recv()).await;
         assert!(
             reply_result.is_ok(),
-            "client should respond promptly using already-armed wakeup"
+            "client should respond promptly: the tx is found by the re-query"
         );
         let (_, _, reply_bytes) = reply_result.unwrap().unwrap();
         if let TxSubmissionMessage::MsgReplyTxIds(ids) = decode_message(&reply_bytes).unwrap() {
@@ -641,9 +649,10 @@ mod tests {
         // empty get_tx_ids, and enter the inner wait loop.
         tokio::task::yield_now().await;
 
-        // Now race: add a tx and fire notify_waiters. The fixed client
-        // arms Notified BEFORE re-querying, so this wake is guaranteed
-        // to be observed even if it lands between iterations.
+        // Now add a tx and fire notify_waiters after the client has parked on
+        // its armed `Notified`, so the wake is observed. (The window between
+        // the re-query and the park is staged by
+        // `client_notify_fired_inside_the_requery_is_not_lost`.)
         tx_ids_handle.lock().unwrap().push(TxIdAndSize {
             era_id: 6,
             tx_id: [0xCC; 32],
@@ -666,6 +675,101 @@ mod tests {
             assert_eq!(ids[0].tx_id, [0xCC; 32]);
         } else {
             panic!("expected MsgReplyTxIds");
+        }
+
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// A `TxSource` whose mempool snapshot is empty when the client re-queries it, and whose
+    /// tx is admitted (with `notify_waiters`) while that re-query is still running. This is
+    /// the window Haskell's STM retry cannot miss: a tx added between the check and the block.
+    struct AdmitDuringRequerySource {
+        notify: Arc<tokio::sync::Notify>,
+        calls: std::sync::atomic::AtomicUsize,
+        admitted: std::sync::Mutex<Vec<TxIdAndSize>>,
+    }
+
+    impl TxSource for AdmitDuringRequerySource {
+        fn get_tx_ids(&self, _ack_count: u16, max_count: u16) -> Vec<TxIdAndSize> {
+            use std::sync::atomic::Ordering;
+            match self.calls.fetch_add(1, Ordering::SeqCst) {
+                // The request handler's own query: empty, so the client blocks.
+                0 => Vec::new(),
+                // The re-query inside the wait loop: it reads the empty snapshot, then the
+                // tx is admitted and the mempool notifies before the query returns.
+                1 => {
+                    self.admitted.lock().unwrap().push(TxIdAndSize {
+                        era_id: 6,
+                        tx_id: [0xAB; 32],
+                        size_in_bytes: 100,
+                    });
+                    self.notify.notify_waiters();
+                    Vec::new()
+                }
+                _ => self
+                    .admitted
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .take(max_count as usize)
+                    .cloned()
+                    .collect(),
+            }
+        }
+
+        fn get_txs(&self, _tx_ids: &[(u8, [u8; 32])]) -> Vec<(u8, Vec<u8>)> {
+            Vec::new()
+        }
+
+        fn has_pending(&self) -> bool {
+            !self.admitted.lock().unwrap().is_empty()
+        }
+
+        fn tx_notify(&self) -> Option<Arc<tokio::sync::Notify>> {
+            Some(self.notify.clone())
+        }
+    }
+
+    /// For #1814: a `notify_waiters` fired from inside the re-query must wake the client. The
+    /// wake-up has to be armed before the re-query, because `notify_waiters` stores no permit.
+    /// On the paused clock the reply arrives at virtual time zero if the notify woke the
+    /// client, and at 500 ms if only the fallback poll found the tx.
+    #[tokio::test(start_paused = true)]
+    async fn client_notify_fired_inside_the_requery_is_not_lost() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let source = AdmitDuringRequerySource {
+            notify: Arc::new(tokio::sync::Notify::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            admitted: std::sync::Mutex::new(Vec::new()),
+        };
+        let handle = tokio::spawn(async move {
+            let cancel = CancellationToken::new();
+            TxSubmissionClient::run(&mut channel, &source, &cancel).await
+        });
+
+        let _ = egress_rx.recv().await.unwrap();
+        let req = encode_message(&TxSubmissionMessage::MsgRequestTxIds {
+            blocking: true,
+            ack_count: 0,
+            req_count: 10,
+        });
+        ingress_tx.send(Bytes::from(req)).await.unwrap();
+
+        let started = tokio::time::Instant::now();
+        let (_, _, reply_bytes) = egress_rx.recv().await.unwrap();
+        let waited = started.elapsed();
+        assert!(
+            waited < std::time::Duration::from_millis(500),
+            "the notify fired inside the re-query was lost: the reply came from the fallback \
+             poll after {waited:?}"
+        );
+        match decode_message(&reply_bytes).unwrap() {
+            TxSubmissionMessage::MsgReplyTxIds(ids) => {
+                assert_eq!(ids.len(), 1);
+                assert_eq!(ids[0].tx_id, [0xAB; 32]);
+            }
+            other => panic!("expected MsgReplyTxIds, got {other:?}"),
         }
 
         handle.abort();
