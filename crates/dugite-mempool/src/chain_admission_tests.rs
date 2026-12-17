@@ -341,8 +341,15 @@ fn dag_cascade(tag: u8, layers: u32, width: u32) -> (Duration, u64) {
 ///     of the largest DAG, 8x apart, is each timed `RUNS` times in fresh pools and the MINIMUM
 ///     of each is compared, so a scheduler spike cannot inflate it. Linear is ~8x, quadratic
 ///     ~64x.
+///
+/// Check (a) deliberately forbids ANY non-affine counted work, not only a quadratic walk: an
+/// honest future change that adds a batch or threshold step to the cascade (work like
+/// `ceil(n / k)`, or a compaction that fires at one size and not another) makes the three
+/// counts non-collinear and fails here with "not affine". That is the intent: such a change
+/// must update this test knowingly, not slip past it. The largest DAG here is 8 192 txs, half
+/// the pool's 16 384 limit; the chain test covers the full limit.
 #[test]
-fn a_dag_filling_the_pool_cascades_in_linear_time() {
+fn a_layered_dag_cascades_in_linear_time() {
     const WIDTH: u32 = 64;
     const RUNS: usize = 5;
     const SMALL: u32 = 16;
@@ -399,10 +406,10 @@ fn a_dag_filling_the_pool_cascades_in_linear_time() {
 
 /// The most the largest DAG's cascade may cost over the smallest's (8x the layers), as a
 /// wall-clock ratio of minima over `RUNS` runs. Linear is 8x: six measured samples at a load
-/// average of 6 to 8 (after 20+ earlier) were 9.0 to 9.6x, and the same test at 4x apart rose
-/// from 3.9x idle to 5.7x at load 30 to 55 (1.45x), so the loaded worst case is ~14x. A
-/// quadratic cascade is 64x. 24x is 2.5x over the idle worst and 1.7x over the loaded estimate;
-/// the exact work check (a) is the precise guard.
+/// average of 6 to 8 were 9.0 to 9.6x. A quadratic cascade is 64x (an injected O(n^2) re-walk
+/// measured 48x). 24x leaves room above the healthy samples; the exact work check (a) is the
+/// precise guard, and (b) only backstops work the counter does not wrap. A scan of an unwrapped
+/// side structure per node measured 11.4x, which (b) does NOT catch at this bound.
 const CASCADE_BOUND: f64 = 24.0;
 
 /// One fill of a fresh pool with a single chain of `n` txs, timing the first
