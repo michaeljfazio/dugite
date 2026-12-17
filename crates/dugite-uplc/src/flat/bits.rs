@@ -62,6 +62,7 @@ impl<'b> BitReader<'b> {
     /// Read one bit as a `bool`.
     pub fn read_bit(&mut self) -> FlatResult<bool> {
         self.ensure_bits(1)?;
+        super::work::step();
         let byte = self.bytes[self.bit_pos / 8];
         let mask = 1u8 << (7 - (self.bit_pos % 8));
         self.bit_pos += 1;
@@ -82,6 +83,7 @@ impl<'b> BitReader<'b> {
         self.ensure_bits(n as usize)?;
         let mut out = 0u8;
         for _ in 0..n {
+            super::work::step();
             let byte = self.bytes[self.bit_pos / 8];
             let mask = 1u8 << (7 - (self.bit_pos % 8));
             self.bit_pos += 1;

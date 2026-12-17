@@ -51,6 +51,10 @@ pub mod bits;
 pub mod decode;
 pub mod encode;
 pub mod term;
+pub(crate) mod work;
+
+#[cfg(test)]
+mod depth_work_tests;
 
 /// Maximum recursion depth for the flat decoder.
 ///

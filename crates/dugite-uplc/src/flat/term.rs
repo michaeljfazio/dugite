@@ -796,6 +796,7 @@ pub fn uni_size(tag: &TypeTag) -> usize {
     let mut size = 0usize;
     let mut pending: Vec<&TypeTag> = vec![tag];
     while let Some(t) = pending.pop() {
+        super::work::step();
         match t {
             // Apply(ProtoList, a) / Apply(ProtoArray, a)
             TypeTag::List(a) | TypeTag::Array(a) => {
@@ -1081,6 +1082,7 @@ fn apply_uni_nodes(it: &mut TypeInterner, func: UniNode, arg: UniNode) -> FlatRe
 fn parse_uni_from_atoms(it: &mut TypeInterner, atoms: &[u8]) -> FlatResult<UniNode> {
     let mut stack: Vec<UniNode> = Vec::new();
     for &atom in atoms.iter().rev() {
+        super::work::step();
         let node = match atom {
             0 => UniNode::Complete(it.leaf(0, TypeTag::Integer)),
             1 => UniNode::Complete(it.leaf(1, TypeTag::ByteString)),
@@ -1172,6 +1174,7 @@ fn encode_type_tag(w: &mut BitWriter, t: &TypeTag) -> FlatResult<()> {
 pub(crate) fn collect_type_atoms(t: &TypeTag, atoms: &mut Vec<u8>) -> FlatResult<()> {
     let mut pending: Vec<&TypeTag> = vec![t];
     while let Some(t) = pending.pop() {
+        super::work::step();
         match t {
             TypeTag::Integer => atoms.push(0),
             TypeTag::ByteString => atoms.push(1),
@@ -1276,6 +1279,7 @@ fn decode_elements(r: &mut BitReader<'_>, elem_type: &Rc<TypeTag>) -> FlatResult
     if is_all_unit(elem_type) {
         let mut shared: Option<ConstBox> = None;
         while r.read_bit()? {
+            super::work::step();
             if shared.is_none() {
                 shared = Some(shared_unit_value(r, elem_type)?);
             }
@@ -1285,6 +1289,7 @@ fn decode_elements(r: &mut BitReader<'_>, elem_type: &Rc<TypeTag>) -> FlatResult
         }
     } else {
         while r.read_bit()? {
+            super::work::step();
             elements.push(decode_constant_value(r, elem_type)?);
         }
     }
@@ -1292,6 +1297,7 @@ fn decode_elements(r: &mut BitReader<'_>, elem_type: &Rc<TypeTag>) -> FlatResult
 }
 
 fn decode_constant_value_inner(r: &mut BitReader<'_>, tag: &TypeTag) -> FlatResult<Constant> {
+    super::work::step();
     match tag {
         TypeTag::Integer => {
             // Haskell `Flat Integer` is zig-zag of a Natural with
