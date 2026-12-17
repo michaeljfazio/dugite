@@ -26,10 +26,12 @@ report dirs for the node-restart helpers. `catch.py` also needs `LV_NODE_SH` (pa
 - `node.sh <start|stop|restart> <node> [reason]` + `lib4.sh` - SIGTERM-only single-node restart for dugite-bp / relay /
   relay2 / cardano-bp / cardano-arbiter, appends logs, logs the running binary's sha256. Harness-specific (build
   installation and expected hashes live in `lib4.sh`); adapt before reuse.
-  - A stop signals only the PID in that node's pidfile, and only after checking the process's argument list
+  - A stop signals only the PID in that node's pidfile (and that PID's direct children), and only after checking the process's argument list
     token by token: a `dugite-node run` or `cardano-node run` process (not a wrapper) whose `--database-path`
     is exactly this devnet's database for that node. A stale, reused or malformed PID is refused, never signalled.
-  - `restart` does not start a node when the stop was refused or timed out. `stop_all` leaves the sockets in place
+  - `start` and `restart` refuse to launch a node while any live process is already that node on its database,
+    whatever the pidfile says (lost, stale, overwritten or corrupt). `restart` also does not start a node when the
+    stop was refused or timed out. `stop_all` leaves the sockets in place
     if any node did not stop.
   - `dugite-relay2` needs `config/dugite-relay2.topology.json`, which no script in this repo generates; write it first.
 - `restart-dugite-bp.sh` - drop-in for the operator-local restart helper that `two-forger-round.sh` step 8 calls.

@@ -73,6 +73,16 @@ stop_node() {
   if kill -0 $pid 2>/dev/null; then echo "STILL ALIVE after 120s: $name $pid (NOT killed)"; return 1; fi
   echo "$name pid $pid dead after ${i}s"; rm -f $pf
 }
+# live_devnet_nodes NAME: print the PID of every live process that is this devnet's NAME node, whatever its
+# pidfile says. Used before a start, so a lost, stale, overwritten or corrupt pidfile can never lead to a second
+# node on the same database.
+live_devnet_nodes() {
+  local name="$1" p
+  for p in $(pgrep -f -- "--database-path $DEV/state/$name.db"); do
+    is_devnet_node "$p" "$name" && echo "$p"
+  done
+  return 0
+}
 # write_devnet_pidfile NAME: wait up to 10 s for this devnet's NAME node and record its PID (the node process
 # itself). Works for dugite-node and cardano-node alike.
 write_devnet_pidfile() {

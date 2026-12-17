@@ -12,6 +12,13 @@ if [ "$ACT" = stop ] || [ "$ACT" = restart ]; then
   [ "$rc" -eq 0 ] || { echo "stop of $NAME failed (rc=$rc); not starting a second node" >&2; exit 1; }
   [ "$ACT" = stop ] && exit 0
 fi
+# Never start a second node on a database that a live node already holds, whatever its pidfile says.
+live=$(live_devnet_nodes "$NAME" | tr '\n' ' ')
+if [ -n "$live" ]; then
+  echo "$NAME is already running on its database (pid ${live% }); not starting another" >&2
+  mile "RESTART-LOG $NAME START refused: already running (pid ${live% }) ($REASON)"
+  exit 1
+fi
 . $DEV/lib/common.sh; set +e +u +o pipefail
 export DUGITE_POST_APPLY_TIMING=1
 cd $DEV
