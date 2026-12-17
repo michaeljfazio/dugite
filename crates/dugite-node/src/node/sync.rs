@@ -6937,28 +6937,41 @@ mod forecast_park_tests {
         Arc::new(arc_swap::ArcSwap::from_pointee(view))
     }
 
+    /// A hang guard on the paused clock: a park waits on a timer, which the
+    /// paused clock jumps to at once, so a header that parks fails at once.
+    const PARK_HANG_GUARD: Duration = Duration::from_secs(10);
+
     /// Issue #654: a header well within the forecast horizon returns Ok
-    /// without parking.
-    #[tokio::test]
+    /// without parking. On a paused clock every park waits on a timer, which
+    /// moves the clock: "did not park" is "the clock did not move", whatever
+    /// the CPU load.
+    #[tokio::test(start_paused = true)]
     async fn forecast_within_horizon_returns_ok_immediately() {
         let view = make_view_swap(1_000, 100); // max_for = 1001 + 100 = 1101
         let (_tx, mut rx) = watch::channel(1_000u64);
         let cancel = CancellationToken::new();
         let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
 
-        let start = std::time::Instant::now();
-        forecast_park_or_disconnect(&peer, 1_050, &view, &mut rx, &cancel, None, 0)
-            .await
-            .expect("slot 1050 is within [1000, 1101)");
-        // Should be near-instant, certainly <500ms.
-        assert!(start.elapsed() < Duration::from_millis(500));
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            PARK_HANG_GUARD,
+            forecast_park_or_disconnect(&peer, 1_050, &view, &mut rx, &cancel, None, 0),
+        )
+        .await
+        .expect("slot 1050 is within [1000, 1101) and must not park")
+        .expect("slot 1050 is within [1000, 1101)");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "returned without parking"
+        );
     }
 
     /// Byron's forecast from a ledger at Origin is `0 + 1 + 2k`, not `2k`:
     /// Haskell's `at` is `NotOrigin lastSlot` (0 at genesis), so its `Origin`
     /// arm is dead (`Byron/Ledger/Ledger.hs:316-323`). A header at slot `2k`
     /// is therefore in range; the exclusive bound is `2k + 1`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn byron_forecast_at_origin_reaches_two_k_inclusive() {
         let k = 100u64;
         let view = make_view_swap(0, 129_600);
@@ -6966,13 +6979,19 @@ mod forecast_park_tests {
         let cancel = CancellationToken::new();
         let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
 
+        let start = tokio::time::Instant::now();
         tokio::time::timeout(
-            Duration::from_millis(500),
+            PARK_HANG_GUARD,
             forecast_park_with_window(&peer, 2 * k, &view, &mut rx, &cancel, None, 0, Some(k)),
         )
         .await
         .expect("slot 2k is within [0, 2k + 1) and must not park")
         .expect("in range");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "slot 2k returned without parking"
+        );
         // One past the bound parks (and is cancelled here).
         cancel.cancel();
         forecast_park_with_window(&peer, 2 * k + 1, &view, &mut rx, &cancel, None, 0, Some(k))
