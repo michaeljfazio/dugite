@@ -6988,13 +6988,13 @@ mod tests {
         let cancel_clone = cancel.clone();
         let handle = tokio::spawn(task_fn(channel, cancel_clone));
 
-        // Read and discard the MsgRequestRange the task sends once it claims
-        // the active_fetcher slot.  This confirms the task is inside recv_batch.
-        let msg_timeout = tokio::time::timeout(Duration::from_secs(2), egress_rx.recv()).await;
-        // The task may or may not have claimed the fetcher slot yet; if no
-        // request arrived in 2s the task is still in the poll loop — that's
-        // fine, cancellation will still be fast.
-        let _ = msg_timeout;
+        // The MsgRequestRange the task sends once it claims the active_fetcher
+        // slot: without it the task never reaches recv_batch and the test would
+        // measure nothing. A hang guard on the paused clock.
+        tokio::time::timeout(Duration::from_secs(2), egress_rx.recv())
+            .await
+            .expect("the task sends MsgRequestRange (it claimed the fetcher)")
+            .expect("egress open");
 
         // If we did receive a MsgRequestRange, send MsgStartBatch but then
         // deliberately stall (never send MsgBlock or MsgBatchDone) so the
@@ -7074,14 +7074,12 @@ mod tests {
         let task_fn = lc.make_blockfetch_task(addr);
         let handle = tokio::spawn(task_fn(channel, cancel_clone));
 
-        // Wait for the MsgRequestRange — the task has claimed the fetcher.
-        let req = tokio::time::timeout(Duration::from_secs(2), egress_rx.recv()).await;
-        if req.is_err() {
-            // Task never claimed the fetcher in time — just cancel.
-            cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
-            return;
-        }
+        // Wait for the MsgRequestRange — the task has claimed the fetcher. Without
+        // it the task never reaches recv_batch. A hang guard on the paused clock.
+        tokio::time::timeout(Duration::from_secs(2), egress_rx.recv())
+            .await
+            .expect("the task sends MsgRequestRange (it claimed the fetcher)")
+            .expect("egress open");
 
         // Send MsgStartBatch to push the task into recv_batch's inner loop.
         let _ = ingress_tx
