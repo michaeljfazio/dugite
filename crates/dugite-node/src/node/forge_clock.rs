@@ -173,6 +173,9 @@ fn time_left(at: &SlotAtTime) -> chrono::Duration {
 /// `None` is Origin. Read without any lock the block-apply path holds.
 pub(crate) type LedgerTip = Box<dyn Fn() -> Option<SlotNo> + Send + Sync>;
 
+/// The exact wall clock the slot clock reads.
+pub(crate) type WallClock = Box<dyn Fn() -> DateTime<Utc> + Send + Sync>;
+
 /// Haskell's `CurrentSlot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CurrentSlot {
