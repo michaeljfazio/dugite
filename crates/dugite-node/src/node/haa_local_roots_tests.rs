@@ -682,6 +682,188 @@ fn node_run_without_ledger_peers_ignores_the_peer_snapshot() {
     });
 }
 
+/// cardano-node 11.2.4's mainnet `useLedgerAfterSlot`
+/// (`configuration/cardano/mainnet-topology.json` at tag 11.2.4).
+const MAINNET_USE_LEDGER_AFTER_SLOT: u64 = 200_620_811;
+
+/// The slot of cardano-node 11.2.4's mainnet peer snapshot
+/// (`mainnet-peer-snapshot.json`, `Point.blockPointSlot`).
+const MAINNET_SNAPSHOT_SLOT: u64 = 200_803_835;
+
+/// The pools registered in the ledger for the discovery-pass tests: one
+/// relay each at 198.18.1.x, equal stake, so 55 of them are big-ledger
+/// pools (`accumulateBigLedgerStake`).
+const LEDGER_POOLS: usize = 60;
+
+/// A peer snapshot shaped like 11.2.4's mainnet one (its `Point` and network
+/// magic), with [`KNOWN_BLPS`] synthetic pools at the [`snapshot_relays`].
+fn mainnet_shaped_peer_snapshot() -> String {
+    let pools: Vec<String> = (0..KNOWN_BLPS)
+        .map(|i| {
+            format!(
+                r#"{{ "accumulatedStake": {acc}, "relativeStake": 0.0225, "relays": [ {{ "address": "198.18.0.{}", "port": 3001 }} ] }}"#,
+                10 + i,
+                acc = 0.0225 * (i + 1) as f64
+            )
+        })
+        .collect();
+    format!(
+        r#"{{ "NetworkMagic": 764824073, "NodeToClientVersion": 23, "Point": {{ "blockPointHash": "7021b0be095d2f652a3cc45c655059bf1b9ef5d5e6717dbb168d1f42d7dd3f9b", "blockPointSlot": {MAINNET_SNAPSHOT_SLOT} }}, "bigLedgerPools": [ {} ] }}"#,
+        pools.join(", ")
+    )
+}
+
+/// The ledger pools' relays, in pool order.
+fn ledger_relays() -> Vec<SocketAddr> {
+    (0..LEDGER_POOLS)
+        .map(|i| format!("198.18.1.{}:3001", 10 + i).parse().unwrap())
+        .collect()
+}
+
+/// A Genesis relay with 11.2.4's mainnet ledger-peer settings and a snapshot,
+/// [`LEDGER_POOLS`] pools registered in its ledger, its ledger tip at
+/// `ledger_slot`, and five snapshot big-ledger peers hot: the Genesis
+/// big-ledger HAA arm holds. Returns the harness.
+async fn mainnet_relay_with_five_hot_snapshot_blps(ledger_slot: u64) -> Harness {
+    use dugite_ledger::state::PoolRegistration;
+    use dugite_primitives::hash::Hash28;
+    use dugite_primitives::transaction::Relay;
+    use dugite_primitives::value::Lovelace;
+
+    let topology = bp_topology(closed_loopback_addr(), "null").replace(
+        r#""useLedgerAfterSlot": -1"#,
+        &format!(
+            r#""useLedgerAfterSlot": {MAINNET_USE_LEDGER_AFTER_SLOT}, "peerSnapshotFile": "peer-snapshot.json""#
+        ),
+    );
+    let h = run_until_registered(Setup {
+        topology,
+        producer: false,
+        peer_sharing: None,
+        genesis: true,
+        peer_snapshot: Some(mainnet_shaped_peer_snapshot()),
+    })
+    .await;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let mut set = ls
+            .epochs
+            .snapshots
+            .set
+            .clone()
+            .unwrap_or_else(|| dugite_ledger::state::StakeSnapshot::empty(ls.epoch));
+        let pool_params = Arc::make_mut(&mut ls.certs.pool_params);
+        for (i, relay) in ledger_relays().into_iter().enumerate() {
+            let pool_id = Hash28::from_bytes([0x40 + i as u8; 28]);
+            let SocketAddr::V4(v4) = relay else {
+                unreachable!()
+            };
+            pool_params.insert(
+                pool_id,
+                PoolRegistration {
+                    pool_id,
+                    vrf_keyhash: Hash32::from_bytes([0x40 + i as u8; 32]),
+                    pledge: Lovelace(0),
+                    cost: Lovelace(340_000_000),
+                    margin_numerator: 0,
+                    margin_denominator: 1,
+                    reward_account: vec![0xe0; 29],
+                    owners: vec![],
+                    relays: vec![Relay::SingleHostAddr {
+                        port: Some(v4.port()),
+                        ipv4: Some(v4.ip().octets()),
+                        ipv6: None,
+                    }],
+                    metadata_url: None,
+                    metadata_hash: None,
+                },
+            );
+            set.pool_stake.insert(pool_id, Lovelace(1_000_000_000_000));
+        }
+        ls.epochs.snapshots.set = Some(set);
+        ls.tip = dugite_primitives::block::Tip {
+            point: Point::Specific(SlotNo(ledger_slot), Hash32::from_bytes([0x77; 32])),
+            block_number: dugite_primitives::time::BlockNo(1),
+        };
+    }
+    let mut pm = h.node.peer_manager.write().await;
+    assert_eq!(pm.association_mode(), AssociationMode::Unrestricted);
+    for addr in &snapshot_relays()[..MIN_BLP] {
+        pm.peer_connected(addr, ConnectionDirection::Outbound);
+        pm.inner.promote_to_hot(addr);
+    }
+    assert!(
+        pm.haa_satisfied(MIN_BLP),
+        "control: five hot snapshot big-ledger peers"
+    );
+    drop(pm);
+    h
+}
+
+/// A relay whose ledger is past `useLedgerAfterSlot` but still at or behind
+/// the snapshot's slot: cardano-node keeps taking every big-ledger pool from
+/// the snapshot (ouroboros-network `stakeMapWithSlotOverSource`:
+/// `snapshotSlotNo >= ledgerSlotNo'`, `snapshotSlotNo >= useLedgerAfter'`),
+/// and the governor's known big-ledger peers are never cleared, so peers that
+/// are hot stay hot big-ledger peers. A discovery pass must not drop the HAA.
+#[test]
+fn discovery_pass_before_the_snapshot_slot_keeps_the_snapshot_big_ledger_peers() {
+    with_hang_guard("discovery_pass_snapshot_source", || async {
+        let h =
+            mainnet_relay_with_five_hot_snapshot_blps(MAINNET_USE_LEDGER_AFTER_SLOT + 1000).await;
+        super::ledger_peer_discovery_pass(
+            &h.node.ledger_state,
+            &h.node.topology,
+            &h.node.peer_manager,
+        )
+        .await;
+        let pm = h.node.peer_manager.read().await;
+        assert!(
+            pm.haa_satisfied(MIN_BLP),
+            "the five hot snapshot big-ledger peers still count (active: {})",
+            pm.active_big_ledger_peer_count()
+        );
+        let missing: Vec<_> = snapshot_relays()
+            .into_iter()
+            .filter(|a| !pm.big_ledger_peers().contains(a))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "every snapshot big-ledger pool stays a big-ledger peer; missing {}",
+            missing.len()
+        );
+    });
+}
+
+/// Past the snapshot's slot cardano-node takes every big-ledger pool from the
+/// ledger (`accBigPoolStakeMap`), not a sample, and big-ledger peers already
+/// hot stay big-ledger peers. A discovery pass must not drop the HAA.
+#[test]
+fn discovery_pass_after_the_snapshot_slot_takes_every_ledger_big_pool() {
+    with_hang_guard("discovery_pass_ledger_source", || async {
+        let h = mainnet_relay_with_five_hot_snapshot_blps(MAINNET_SNAPSHOT_SLOT + 1000).await;
+        super::ledger_peer_discovery_pass(
+            &h.node.ledger_state,
+            &h.node.topology,
+            &h.node.peer_manager,
+        )
+        .await;
+        let pm = h.node.peer_manager.read().await;
+        assert!(
+            pm.haa_satisfied(MIN_BLP),
+            "the five hot big-ledger peers still count (active: {})",
+            pm.active_big_ledger_peer_count()
+        );
+        let ledger_big = ledger_relays()
+            .into_iter()
+            .filter(|a| pm.big_ledger_peers().contains(a))
+            .count();
+        // Equal stakes: `takeWhilePrev (acc <= 0.9)` keeps a pool while the
+        // stake accumulated before it is at most 90%, so 55 of 60.
+        assert_eq!(ledger_big, 55, "every big ledger pool is a big-ledger peer");
+    });
+}
+
 /// A Genesis relay with a trustable local root (its block producer), peer
 /// sharing on, ledger peers on and no usable bootstrap peers, driven tick by
 /// tick through the real clamp (`compute_sync_trusted_restriction`), the real

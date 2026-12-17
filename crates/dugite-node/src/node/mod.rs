@@ -5961,183 +5961,7 @@ impl Node {
                         _ = shutdown.changed() => { break; }
                     }
 
-                    let current_slot = {
-                        let ls = ledger.read().await;
-                        ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
-                    };
-
-                    if !topology.ledger_peers_enabled(current_slot) {
-                        continue;
-                    }
-
-                    // Extract relay addresses from registered pools and
-                    // identify Big Ledger Peers (top 90% of active stake).
-                    //
-                    // Each entry carries the BLP classification of the pool
-                    // it came from, so DNS-resolved addresses inherit it
-                    // unambiguously. The previous port-only match between
-                    // resolved addresses and BLP relays mis-tagged peers
-                    // whenever any BLP and any non-BLP shared a port.
-                    #[derive(Clone)]
-                    struct LedgerRelay {
-                        host: String,
-                        port: u16,
-                        is_blp: bool,
-                    }
-                    let relays: Vec<LedgerRelay> = {
-                        let ls = ledger.read().await;
-
-                        // Build pool_id -> stake map for BLP classification
-                        let pool_stakes: Vec<_> = ls
-                            .certs
-                            .pool_params
-                            .keys()
-                            .map(|pool_id| {
-                                let stake = ls
-                                    .epochs
-                                    .snapshots
-                                    .set
-                                    .as_ref()
-                                    .and_then(|s| s.pool_stake.get(pool_id))
-                                    .map(|s| s.0)
-                                    .unwrap_or(0);
-                                (pool_id.as_bytes().to_vec(), stake)
-                            })
-                            .collect();
-                        let (big_pool_ids, _) = crate::gsm::identify_big_ledger_peers(&pool_stakes);
-                        let big_pool_set: std::collections::HashSet<Vec<u8>> =
-                            big_pool_ids.into_iter().collect();
-
-                        let mut relays = Vec::new();
-                        for (pool_id, pool_reg) in ls.certs.pool_params.iter() {
-                            let is_blp = big_pool_set.contains(pool_id.as_bytes().as_slice());
-                            for relay in &pool_reg.relays {
-                                match relay {
-                                    dugite_primitives::transaction::Relay::SingleHostAddr {
-                                        port,
-                                        ipv4,
-                                        ipv6,
-                                    } => {
-                                        // A relay may declare v4, v6 or both.
-                                        // Taking only v4 made an IPv6-ONLY pool
-                                        // contribute no ledger peer at all —
-                                        // invisible, not deprioritised (#1078).
-                                        if let Some(port) = port {
-                                            if let Some(ipv4) = ipv4 {
-                                                relays.push(LedgerRelay {
-                                                    host: format!(
-                                                        "{}.{}.{}.{}",
-                                                        ipv4[0], ipv4[1], ipv4[2], ipv4[3]
-                                                    ),
-                                                    port: *port,
-                                                    is_blp,
-                                                });
-                                            }
-                                            if let Some(ipv6) = ipv6 {
-                                                // MUST go through the shared
-                                                // converter: the stored bytes are
-                                                // four LITTLE-ENDIAN words, so
-                                                // reinterpreting them directly
-                                                // would dial a different address
-                                                // than the operator registered.
-                                                let addr =
-                                                    dugite_primitives::transaction::ipv6_from_ledger_bytes(
-                                                        ipv6,
-                                                    );
-                                                // Bracketed, because a bare v6
-                                                // literal with a port is
-                                                // ambiguous to every parser.
-                                                relays.push(LedgerRelay {
-                                                    host: format!("[{addr}]"),
-                                                    port: *port,
-                                                    is_blp,
-                                                });
-                                            }
-                                        }
-                                    }
-                                    dugite_primitives::transaction::Relay::SingleHostName {
-                                        port,
-                                        dns_name,
-                                    } => {
-                                        if let Some(port) = port {
-                                            relays.push(LedgerRelay {
-                                                host: dns_name.clone(),
-                                                port: *port,
-                                                is_blp,
-                                            });
-                                        }
-                                    }
-                                    dugite_primitives::transaction::Relay::MultiHostName {
-                                        dns_name,
-                                    } => {
-                                        relays.push(LedgerRelay {
-                                            host: dns_name.clone(),
-                                            port: 3001,
-                                            is_blp,
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        relays
-                    };
-
-                    if relays.is_empty() {
-                        continue;
-                    }
-
-                    // Sample a subset of ledger peers
-                    // (don't try to resolve all thousands of pool relays)
-                    let sample_size = 20.min(relays.len());
-                    let step = relays.len() / sample_size;
-                    let offset = (current_slot as usize) % step.max(1);
-                    let sample: Vec<LedgerRelay> = relays
-                        .iter()
-                        .skip(offset)
-                        .step_by(step.max(1))
-                        .take(sample_size)
-                        .cloned()
-                        .collect();
-
-                    // Resolve each sampled relay's DNS / IP, preserving its
-                    // BLP classification per resolved socket address.
-                    let mut resolved: Vec<(SocketAddr, bool)> = Vec::new();
-                    for r in &sample {
-                        if let Ok(addrs) =
-                            tokio::net::lookup_host(format!("{}:{}", r.host, r.port)).await
-                        {
-                            // #879: keep ALL resolved addresses, not just the
-                            // first — a BLP relay commonly has multiple A/AAAA
-                            // records; taking `.next()` biased toward whatever
-                            // the resolver happened to order first and dropped
-                            // the rest of the relay set.
-                            for socket_addr in addrs {
-                                resolved.push((socket_addr, r.is_blp));
-                            }
-                        }
-                    }
-
-                    if !resolved.is_empty() {
-                        let mut pm_w = pm.write().await;
-                        // #879: rebuild the BLP set from scratch each pass so it
-                        // stays a faithful snapshot of the current top-stake
-                        // relays instead of accumulating stale/duplicate entries.
-                        pm_w.clear_big_ledger_peers();
-                        let mut blp_count = 0usize;
-                        for (socket_addr, is_blp) in &resolved {
-                            pm_w.add_ledger_peer(*socket_addr);
-                            if *is_blp {
-                                pm_w.add_big_ledger_peer(*socket_addr);
-                                blp_count += 1;
-                            }
-                        }
-                        let added = resolved.len();
-                        debug!(
-                            "Ledger peer discovery: +{added} peers ({blp_count} BLPs) from {} relays, {}",
-                            relays.len(),
-                            pm_w.stats()
-                        );
-                    }
+                    ledger_peer_discovery_pass(&ledger, &topology, &pm).await;
                 }
             });
         }
@@ -13747,17 +13571,6 @@ impl Node {
     }
 }
 
-/// The peer manager's configuration, from the node config, the topology and
-/// whether block-producer credentials were given.
-///
-/// It carries the three inputs of Haskell `readAssociationMode` (cardano-diffusion
-/// 1.4.1.0 `Cardano/Network/PeerSelection/Governor/Types.hs` L184-203), which make
-/// a node with no ledger peers, peer sharing off and no bootstrap peers
-/// `LocalRootsOnly` for the HAA: the topology's `useLedgerAfterSlot` and
-/// `bootstrapPeers`, and the node's PeerSharing setting — the `PeerSharing` key,
-/// else off for a block producer and on for a relay (cardano-node 11.2.4
-/// `POM.hs` L949-955: `if hasProtocolFile protocolFiles then PeerSharingDisabled
-/// else PeerSharingEnabled`).
 /// Whether `Node::run` registers a resolved topology peer as a BOOTSTRAP peer
 /// (the set the HAA bootstrap branch's `viewActiveBootstrapPeers` reads).
 /// Only `bootstrapPeers` entries are: a trustable local root reaches the
@@ -13794,6 +13607,191 @@ pub(crate) fn local_root_group_info(
     }
 }
 
+/// One pass of the ledger-peer discovery loop `Node::run` runs every 5
+/// minutes: when ledger peers are enabled at the ledger tip's slot, sample
+/// registered pools' relays, resolve them, and register them as ledger peers,
+/// the big-pool ones as big-ledger peers.
+pub(crate) async fn ledger_peer_discovery_pass(
+    ledger: &RwLock<LedgerState>,
+    topology: &crate::topology::Topology,
+    pm: &RwLock<NodePeerManager>,
+) {
+    let current_slot = {
+        let ls = ledger.read().await;
+        ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
+    };
+
+    if !topology.ledger_peers_enabled(current_slot) {
+        return;
+    }
+
+    // Extract relay addresses from registered pools and
+    // identify Big Ledger Peers (top 90% of active stake).
+    //
+    // Each entry carries the BLP classification of the pool
+    // it came from, so DNS-resolved addresses inherit it
+    // unambiguously. The previous port-only match between
+    // resolved addresses and BLP relays mis-tagged peers
+    // whenever any BLP and any non-BLP shared a port.
+    #[derive(Clone)]
+    struct LedgerRelay {
+        host: String,
+        port: u16,
+        is_blp: bool,
+    }
+    let relays: Vec<LedgerRelay> = {
+        let ls = ledger.read().await;
+
+        // Build pool_id -> stake map for BLP classification
+        let pool_stakes: Vec<_> = ls
+            .certs
+            .pool_params
+            .keys()
+            .map(|pool_id| {
+                let stake = ls
+                    .epochs
+                    .snapshots
+                    .set
+                    .as_ref()
+                    .and_then(|s| s.pool_stake.get(pool_id))
+                    .map(|s| s.0)
+                    .unwrap_or(0);
+                (pool_id.as_bytes().to_vec(), stake)
+            })
+            .collect();
+        let (big_pool_ids, _) = crate::gsm::identify_big_ledger_peers(&pool_stakes);
+        let big_pool_set: std::collections::HashSet<Vec<u8>> = big_pool_ids.into_iter().collect();
+
+        let mut relays = Vec::new();
+        for (pool_id, pool_reg) in ls.certs.pool_params.iter() {
+            let is_blp = big_pool_set.contains(pool_id.as_bytes().as_slice());
+            for relay in &pool_reg.relays {
+                match relay {
+                    dugite_primitives::transaction::Relay::SingleHostAddr { port, ipv4, ipv6 } => {
+                        // A relay may declare v4, v6 or both.
+                        // Taking only v4 made an IPv6-ONLY pool
+                        // contribute no ledger peer at all —
+                        // invisible, not deprioritised (#1078).
+                        if let Some(port) = port {
+                            if let Some(ipv4) = ipv4 {
+                                relays.push(LedgerRelay {
+                                    host: format!(
+                                        "{}.{}.{}.{}",
+                                        ipv4[0], ipv4[1], ipv4[2], ipv4[3]
+                                    ),
+                                    port: *port,
+                                    is_blp,
+                                });
+                            }
+                            if let Some(ipv6) = ipv6 {
+                                // MUST go through the shared
+                                // converter: the stored bytes are
+                                // four LITTLE-ENDIAN words, so
+                                // reinterpreting them directly
+                                // would dial a different address
+                                // than the operator registered.
+                                let addr =
+                                    dugite_primitives::transaction::ipv6_from_ledger_bytes(ipv6);
+                                // Bracketed, because a bare v6
+                                // literal with a port is
+                                // ambiguous to every parser.
+                                relays.push(LedgerRelay {
+                                    host: format!("[{addr}]"),
+                                    port: *port,
+                                    is_blp,
+                                });
+                            }
+                        }
+                    }
+                    dugite_primitives::transaction::Relay::SingleHostName { port, dns_name } => {
+                        if let Some(port) = port {
+                            relays.push(LedgerRelay {
+                                host: dns_name.clone(),
+                                port: *port,
+                                is_blp,
+                            });
+                        }
+                    }
+                    dugite_primitives::transaction::Relay::MultiHostName { dns_name } => {
+                        relays.push(LedgerRelay {
+                            host: dns_name.clone(),
+                            port: 3001,
+                            is_blp,
+                        });
+                    }
+                }
+            }
+        }
+        relays
+    };
+
+    if relays.is_empty() {
+        return;
+    }
+
+    // Sample a subset of ledger peers
+    // (don't try to resolve all thousands of pool relays)
+    let sample_size = 20.min(relays.len());
+    let step = relays.len() / sample_size;
+    let offset = (current_slot as usize) % step.max(1);
+    let sample: Vec<LedgerRelay> = relays
+        .iter()
+        .skip(offset)
+        .step_by(step.max(1))
+        .take(sample_size)
+        .cloned()
+        .collect();
+
+    // Resolve each sampled relay's DNS / IP, preserving its
+    // BLP classification per resolved socket address.
+    let mut resolved: Vec<(SocketAddr, bool)> = Vec::new();
+    for r in &sample {
+        if let Ok(addrs) = tokio::net::lookup_host(format!("{}:{}", r.host, r.port)).await {
+            // #879: keep ALL resolved addresses, not just the
+            // first — a BLP relay commonly has multiple A/AAAA
+            // records; taking `.next()` biased toward whatever
+            // the resolver happened to order first and dropped
+            // the rest of the relay set.
+            for socket_addr in addrs {
+                resolved.push((socket_addr, r.is_blp));
+            }
+        }
+    }
+
+    if !resolved.is_empty() {
+        let mut pm_w = pm.write().await;
+        // #879: rebuild the BLP set from scratch each pass so it
+        // stays a faithful snapshot of the current top-stake
+        // relays instead of accumulating stale/duplicate entries.
+        pm_w.clear_big_ledger_peers();
+        let mut blp_count = 0usize;
+        for (socket_addr, is_blp) in &resolved {
+            pm_w.add_ledger_peer(*socket_addr);
+            if *is_blp {
+                pm_w.add_big_ledger_peer(*socket_addr);
+                blp_count += 1;
+            }
+        }
+        let added = resolved.len();
+        debug!(
+            "Ledger peer discovery: +{added} peers ({blp_count} BLPs) from {} relays, {}",
+            relays.len(),
+            pm_w.stats()
+        );
+    }
+}
+
+/// The peer manager's configuration, from the node config, the topology and
+/// whether block-producer credentials were given.
+///
+/// It carries the three inputs of Haskell `readAssociationMode` (cardano-diffusion
+/// 1.4.1.0 `Cardano/Network/PeerSelection/Governor/Types.hs` L184-203), which make
+/// a node with no ledger peers, peer sharing off and no bootstrap peers
+/// `LocalRootsOnly` for the HAA: the topology's `useLedgerAfterSlot` and
+/// `bootstrapPeers`, and the node's PeerSharing setting — the `PeerSharing` key,
+/// else off for a block producer and on for a relay (cardano-node 11.2.4
+/// `POM.hs` L949-955: `if hasProtocolFile protocolFiles then PeerSharingDisabled
+/// else PeerSharingEnabled`).
 pub(crate) fn peer_manager_config(
     config: &crate::config::NodeConfig,
     topology: &crate::topology::Topology,
