@@ -3447,15 +3447,23 @@ mod tests {
     fn test_record_block_received_updates_timestamp() {
         let metrics = NodeMetrics::new();
         assert_eq!(metrics.last_block_received_at.load(Ordering::Relaxed), 0);
+        let now_ms = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+        };
+        // The timestamp is the clock read during the call: bracketed by a read
+        // before and after it, however long the call takes.
+        let before = now_ms();
         metrics.record_block_received();
+        let after = now_ms();
         let ts = metrics.last_block_received_at.load(Ordering::Relaxed);
         assert!(ts > 0);
-        // Should be within the last second
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        assert!(now_ms - ts < 1000);
+        assert!(
+            (before..=after).contains(&ts),
+            "the timestamp {ts} is not the time of the call ({before}..={after})"
+        );
     }
 
     #[test]
