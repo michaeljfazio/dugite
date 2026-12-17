@@ -1679,6 +1679,12 @@ mod tests {
     }
 
     // ── Actor integration (governor: LoE publication + GDD kills) ───────
+    //
+    // These run on a paused clock: the actor's 20 ms governor tick, the
+    // tests' settle sleeps and their 2 s waits are all tokio time, which only
+    // moves when nothing can run. A settle sleep therefore always covers the
+    // same number of governor ticks, and a 2 s wait fails only if the actor
+    // never gets there, whatever the CPU load.
 
     struct ActorHarness {
         event_tx: mpsc::Sender<GsmEvent>,
@@ -1768,7 +1774,7 @@ mod tests {
         .expect("reached Syncing");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_actor_praos_mode_publishes_disabled_loe() {
         let h = spawn_actor(false, 1, 10);
         // Give the actor a couple of ticks.
@@ -1776,7 +1782,7 @@ mod tests {
         assert!(h.loe.load().is_disabled(), "praos: LoE must stay Disabled");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_actor_presyncing_publishes_empty_fragment() {
         let h = spawn_actor(true, 5, 10);
         // Nudge an event so a (dirty) tick fires.
@@ -1797,7 +1803,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_actor_syncing_zero_peers_publishes_selection_tip() {
         let h = spawn_actor(true, 1, 10);
         drive_to_syncing(&h).await;
@@ -1815,7 +1821,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_actor_syncing_publishes_shared_prefix_and_kills_sparse_peer() {
         let h = spawn_actor(true, 1, 3);
         drive_to_syncing(&h).await;
@@ -1874,7 +1880,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_actor_caught_up_disables_loe() {
         let h = spawn_actor(true, 1, 10);
         drive_to_syncing(&h).await;
@@ -1903,7 +1909,7 @@ mod tests {
         assert!(h.loe.load().is_disabled(), "CaughtUp: LoE disabled");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_csj_events_via_actor_channel() {
         let h = spawn_actor(true, 1, 10);
         drive_to_syncing(&h).await;

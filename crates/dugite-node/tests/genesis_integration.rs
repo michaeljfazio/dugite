@@ -20,6 +20,12 @@ use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_storage::{AddBlockResult, ChainDB, ChainSelHandle};
 use tokio::sync::{mpsc, watch};
 
+/// How long a test waits for the actor to reach a state it must reach. These
+/// tests run chain selection, which needs a multi-thread runtime, so they stay
+/// on the real clock; the wait is a hang guard, far above the few governor
+/// ticks the actor needs, so CPU load on the host cannot fail it.
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
 fn h(b: u8) -> Hash32 {
     Hash32::from_bytes([b; 32])
 }
@@ -94,7 +100,7 @@ async fn drive_to_syncing(event_tx: &mpsc::Sender<GsmEvent>, snap: &watch::Recei
         .await
         .unwrap();
     let mut rx = snap.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             if rx.borrow().state == GenesisSyncState::Syncing {
                 break;
@@ -140,7 +146,7 @@ async fn governor_publishes_loe_that_chain_selection_enforces() {
         .unwrap();
 
     // Wait until the governor publishes a Fragment LoE with tip at slot 1.
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    tokio::time::timeout(HANG_GUARD, async {
         loop {
             if let LoeState::Fragment { entries, .. } = &**loe.load() {
                 if entries.iter().any(|e| e.slot == 1) {
@@ -287,9 +293,9 @@ async fn gdd_actor_disconnects_sparse_fork_peer() {
         .await
         .unwrap();
 
-    let action = tokio::time::timeout(std::time::Duration::from_secs(2), action_rx.recv())
+    let action = tokio::time::timeout(HANG_GUARD, action_rx.recv())
         .await
-        .expect("GDD verdict within 2s")
+        .expect("a GDD verdict")
         .expect("channel open");
     match action {
         GddAction::DisconnectPeer(a) => {
