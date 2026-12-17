@@ -2616,6 +2616,13 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     );
 
     // Load configuration
+    // The role comes before the read: the deadline targets a configuration leaves out depend
+    // on it, and the SIGHUP reload reads the same file under the same role.
+    config::set_node_role(config::NodeRole::from_protocol_files(
+        args.shelley_kes_key.as_deref(),
+        args.shelley_vrf_key.as_deref(),
+        args.shelley_operational_certificate.as_deref(),
+    ));
     let mut node_config = config::NodeConfig::load(&args.config)?;
     let config_dir = args
         .config
