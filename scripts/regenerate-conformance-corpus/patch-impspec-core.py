@@ -279,7 +279,7 @@ def patch_imp_core(path: str) -> None:
         # (Era, EraRule, eraProtVerLow)`, and cardano-ledger builds with
         # `-Werror=unused-imports`, so adding it there too fails the build with
         # "The import of 'Cardano.Ledger.Core' is redundant". Add it here only.
-        "import Cardano.Ledger.Core (eraProtVerLow)\n"
+        "import Cardano.Ledger.Core (eraName, eraProtVerLow)\n"
         "import Control.Monad.IO.Class (liftIO)\n"
         "import Data.IORef (IORef, atomicModifyIORef', newIORef)\n"
         "import System.FilePath ((<.>), (</>))\n"
@@ -341,6 +341,10 @@ def patch_imp_core(path: str) -> None:
         "      n <- liftIO $ atomicModifyIORef' hookDumpCounter (\\i -> (i + 1, i + 1))\n"
         "      let testDir = basePath </> ruleName </> (\"test_\" ++ show n)\n"
         "      createDirectoryIfMissing True testDir\n"
+        "      -- The era the vector was produced in: the ImpSpec runs every era's\n"
+        "      -- specs (Conway and Dijkstra at cardano-ledger-conway 1.24), and\n"
+        "      -- capture-ledger-rules.sh keeps only the eras it is told to.\n"
+        "      liftIO $ writeFile (testDir </> \"conformance_dump_era\" <.> \"txt\") (eraName @era)\n"
         "      writeCBOR (eraProtVerLow @era) (testDir </> \"conformance_dump_ctx\" <.> \"cbor\") ctx\n"
         "      writeCBOR (eraProtVerLow @era) (testDir </> \"conformance_dump_env\" <.> \"cbor\") env\n"
         "      writeCBOR (eraProtVerLow @era) (testDir </> \"conformance_dump_st\" <.> \"cbor\") state\n"

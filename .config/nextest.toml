@@ -17,6 +17,12 @@ slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 filter = 'test(=ndc_report_uplc_turbo)'
 slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
 
+# The ledger-rules replay report (ignored, local only) replays every LEDGER and NEWEPOCH vector in
+# one test: ~18,000 at cardano-ledger-conway 1.24.0.2, past the 240s backstop. 20 minutes.
+[[profile.default.overrides]]
+filter = 'test(=ledger_rules_replay_report)'
+slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
+
 [profile.ci]
 # CI runs all tests even if some fail
 fail-fast = false

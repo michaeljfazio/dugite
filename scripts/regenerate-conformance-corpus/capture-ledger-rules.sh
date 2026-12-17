@@ -205,7 +205,20 @@ REQUIRED_FILES=(
 
 OPTIONAL_FILES=(
     "conformance_dump_st_out.cbor"
+    "conformance_dump_era.txt"
 )
+
+# Eras whose vectors go into the corpus. The ImpSpec runs every era's specs, and
+# the dump hook records each vector's era in conformance_dump_era.txt. dugite
+# follows cardano-node 11.2.x, which runs Conway; its Dijkstra (PV12) vectors
+# do not decode as Conway and would only be noise. Every excluded vector is
+# counted per era in EXCLUDED_ERAS.txt in the tarball, so none is dropped
+# silently. Vector ids keep the dump's numbering (gaps where an era was
+# excluded), so they do not move when this list changes. A vector without an
+# era file (the ExecSpecRule dump path) is kept.
+KEEP_ERAS=(${LEDGER_RULES_KEEP_ERAS:-Conway})
+EXCLUDED_TALLY="${WORK_DIR}/excluded-eras.tally"
+: > "${EXCLUDED_TALLY}"
 
 TEST_CASE_COUNT=0
 RULE_COUNT=0
@@ -230,6 +243,17 @@ for rule_dir in "${DUMP_DIR}"/*/; do
         done
         [[ $all_present -eq 0 ]] && continue
 
+        era_file="${test_case_dir}/conformance_dump_era.txt"
+        if [[ -f "${era_file}" ]]; then
+            era="$(cat "${era_file}")"
+            keep=0
+            for k in "${KEEP_ERAS[@]}"; do [[ "${era}" == "${k}" ]] && keep=1; done
+            if [[ $keep -eq 0 ]]; then
+                echo "${rule} ${era}" >> "${EXCLUDED_TALLY}"
+                continue
+            fi
+        fi
+
         # Copy required files into the content tree.
         dest="${CONTENT_DIR}/${rule}/${test_name}"
         mkdir -p "${dest}"
@@ -252,6 +276,14 @@ for rule_dir in "${DUMP_DIR}"/*/; do
 done
 
 log "Captured ${TEST_CASE_COUNT} test cases across ${RULE_COUNT} rule(s)"
+
+# Account for every vector left out by era (see KEEP_ERAS).
+{
+    echo "# Vectors the ImpSpec dumped that are NOT in this corpus, by rule and era."
+    echo "# Kept eras: ${KEEP_ERAS[*]}. Ids keep the dump's numbering, so these are the gaps."
+    sort "${EXCLUDED_TALLY}" | uniq -c | awk '{print $2, $3, $1}'
+} > "${CONTENT_DIR}/EXCLUDED_ERAS.txt"
+log "Excluded by era: $(wc -l < "${EXCLUDED_TALLY}" | tr -d ' ') vector(s); see EXCLUDED_ERAS.txt"
 
 if [[ $TEST_CASE_COUNT -eq 0 ]]; then
     log "ERROR: Dump directory had files but no complete 4-file test-case directories."
