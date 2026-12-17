@@ -201,9 +201,10 @@ fn list_of_all_unit_pairs_is_built_once_and_shared_below_pv11() {
     assert!(m.allocs < ALL_UNIT_MAX_ALLOCS, "{} allocations", m.allocs);
 }
 
-/// The all-unit list's allocation calls are a few thousand, for the script, the
-/// interned type and the one shared value (measured: MEASURED_ALL_UNIT).
-const ALL_UNIT_MAX_ALLOCS: usize = 1_000_000_000;
+/// The all-unit list's allocation calls: the script, the interned type and the
+/// one shared value. Measured at 665; building the list per element instead
+/// makes about 8 million.
+const ALL_UNIT_MAX_ALLOCS: usize = 5_000;
 
 /// The same bytes from PV11 are refused on the TYPE (size 803 > 32), before a
 /// single element is read: no value work at all.
@@ -245,8 +246,8 @@ fn list_of_pairs_with_a_non_unit_leaf_costs_per_node_and_per_element() {
     );
     assert!(m.ok);
     assert!(m.peak / nodes < 256, "{} bytes per node", m.peak / nodes);
-    // The work per constructed node, as allocation calls (measured:
-    // MEASURED_BOOL_LEAF): an extra allocation per node or per element shows.
+    // The work per constructed node, as allocation calls: an extra allocation
+    // per node or per element shows.
     assert!(
         m.allocs <= nodes * BOOL_LEAF_MAX_ALLOCS_PER_NODE_PERCENT / 100,
         "{} allocations for {nodes} nodes",
@@ -255,7 +256,9 @@ fn list_of_pairs_with_a_non_unit_leaf_costs_per_node_and_per_element() {
 }
 
 /// Allocation calls per constructed node of the bool-leaf list, in percent.
-const BOOL_LEAF_MAX_ALLOCS_PER_NODE_PERCENT: usize = 100_000;
+/// Measured at 100% (100,143 for 100,000 nodes); one more allocation per
+/// node makes 200%.
+const BOOL_LEAF_MAX_ALLOCS_PER_NODE_PERCENT: usize = 150;
 
 /// Measurement probe, not a regression test: `PROBE_D` and `PROBE_N` set the
 /// shape (`list (pair^d bool)` with `n` elements), `PROBE_PV` the protocol
