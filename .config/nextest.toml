@@ -26,3 +26,20 @@ slow-timeout = { period = "180s", terminate-after = 2, grace-period = "10s" }
 # Produce JUnit XML for Codecov Test Analytics
 [profile.ci.junit]
 path = "junit.xml"
+
+# The mempool linearity tests print a LINEARITY_RATIO / CASCADE_RATIO line on every run; show it for
+# a passing run too, so the CI log carries the measured margin. Scoped to those two tests.
+[[profile.ci.overrides]]
+filter = 'test(a_chain_filling_the_pool_stays_linear_on_every_path) | test(a_layered_dag_cascades_in_linear_time)'
+success-output = "immediate"
+
+# The DAG cascade test runs ~25 s healthy and ~90 s to over 200 s under a quadratic regression
+# (5 runs of a cascade over 8 192 txs); a real regression must fail on its ratio assertion, not be
+# killed by the backstop above. Allow 6 periods in both profiles.
+[[profile.default.overrides]]
+filter = 'test(a_layered_dag_cascades_in_linear_time)'
+slow-timeout = { period = "120s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.ci.overrides]]
+filter = 'test(a_layered_dag_cascades_in_linear_time)'
+slow-timeout = { period = "180s", terminate-after = 6, grace-period = "10s" }

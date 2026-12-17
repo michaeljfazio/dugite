@@ -1560,7 +1560,15 @@ async fn every_admission_entry_point_waits_when_full_and_evicts_nothing() {
         let worker = std::thread::spawn(move || {
             let _ = tx.send(admit(&e, &b));
         });
-        let early = rx.recv_timeout(Duration::from_millis(1500));
+        // A row that must refuse answers at once: its bound is generous, it only has to be
+        // finite (an entry point that waits instead never answers and fails it). A row that must
+        // wait is a NEGATIVE check, "nothing arrives within 1.5 s": a slow host makes it weaker,
+        // never red.
+        let early = rx.recv_timeout(if row.waits {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_secs(10)
+        });
         if !row.waits {
             assert_eq!(early, Ok(false), "{}: refused, not waiting", row.name);
             assert_eq!(pool_snapshot(&env.f.mempool), before, "{}", row.name);
@@ -1626,7 +1634,13 @@ async fn lock_row(row: &'static Row, p: ProtocolParameters, shape: Shape) {
             let worker = std::thread::spawn(move || {
                 let _ = tx.send(admit(&e, &b));
             });
-            let early = rx.recv_timeout(Duration::from_millis(1500));
+            // A path that takes no such lock answers at once (positive, generous bound); one that
+            // must wait for it is a negative check, "nothing within 1.5 s".
+            let early = rx.recv_timeout(if must_wait {
+                Duration::from_millis(1500)
+            } else {
+                Duration::from_secs(10)
+            });
             let what = format!(
                 "{}: holding the {} lock",
                 row.name,

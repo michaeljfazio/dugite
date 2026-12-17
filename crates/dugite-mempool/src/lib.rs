@@ -1,16 +1,19 @@
-use dashmap::DashMap;
 use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 use dugite_primitives::value::Lovelace;
 use parking_lot::{Mutex, RwLock};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use probe::{LockWaits, PoolBTree, PoolDeque, PoolHashMap, PoolMap, PoolSet, PoolVec};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, info, trace, warn};
 
 pub mod capacity;
+#[cfg(test)]
+mod chain_admission_tests;
+mod probe;
 pub use capacity::TxMeasure;
 
 /// Every input a tx needs to exist in the UTxO: its spending, collateral and
@@ -28,7 +31,7 @@ fn all_inputs(tx: &Transaction) -> impl Iterator<Item = &TransactionInput> {
         .chain(&tx.body.reference_inputs)
 }
 
-type DependentsMap = HashMap<TransactionHash, HashSet<TransactionHash>>;
+type DependentsMap = PoolHashMap<TransactionHash, PoolSet<TransactionHash>>;
 
 /// Drop the edge `parent -> child`, and `parent`'s entry once it has no child.
 fn unlink_edge(dep_map: &mut DependentsMap, parent: &TransactionHash, child: &TransactionHash) {
@@ -325,21 +328,23 @@ struct Released {
 /// Dual-FIFO fairness ensures local clients get equal admission weight
 /// to all remote peers combined.
 pub struct Mempool {
+    /// Submissions that found an admission lock held (a no-op outside this crate's unit tests).
+    lock_waits: LockWaits,
     /// Transactions indexed by hash
-    txs: DashMap<TransactionHash, MempoolEntry>,
+    txs: PoolMap<TransactionHash, MempoolEntry>,
     /// FIFO order for fair processing.
     /// Tombstoned entries (in `order_tombstones`) are skipped during iteration
     /// and compacted when the tombstone ratio exceeds 50%.
-    order: RwLock<VecDeque<TransactionHash>>,
+    order: RwLock<PoolDeque<TransactionHash>>,
     /// O(1) tombstone set: hashes removed from the mempool but not yet
     /// compacted out of the `order` VecDeque. Avoids O(n) retain per removal.
-    order_tombstones: RwLock<HashSet<TransactionHash>>,
+    order_tombstones: RwLock<PoolSet<TransactionHash>>,
     /// Fee-density sorted index: iterates highest fee density first
-    fee_index: RwLock<BTreeSet<FeeDensityKey>>,
+    fee_index: RwLock<PoolBTree<FeeDensityKey>>,
     /// Input-conflict index: maps each claimed TransactionInput to the hash of
     /// the mempool tx that spends it.  Allows O(1) conflict detection at
     /// admission without scanning every existing tx's input set.
-    claimed_inputs: DashMap<TransactionInput, TransactionHash>,
+    claimed_inputs: PoolMap<TransactionInput, TransactionHash>,
     /// Virtual UTxO set: tracks unspent outputs of pending (unconfirmed) mempool
     /// transactions so that chained/dependent transactions can be validated
     /// against them.
@@ -349,7 +354,7 @@ pub struct Mempool {
     ///
     /// Entries are added when a tx is admitted and removed when it is evicted,
     /// confirmed, or cascaded away.
-    virtual_utxo: DashMap<TransactionInput, TransactionOutput>,
+    virtual_utxo: PoolMap<TransactionInput, TransactionOutput>,
     /// Dependency graph: maps parent tx hash → the set of its child tx hashes.
     ///
     /// When tx B needs an output of tx A (which is still unconfirmed) as a
@@ -523,13 +528,14 @@ fn tx_ex_units(tx: &Transaction) -> (u64, u64) {
 impl Mempool {
     pub fn new(config: MempoolConfig) -> Self {
         Mempool {
-            txs: DashMap::new(),
-            order: RwLock::new(VecDeque::new()),
-            order_tombstones: RwLock::new(HashSet::new()),
-            fee_index: RwLock::new(BTreeSet::new()),
-            claimed_inputs: DashMap::new(),
-            virtual_utxo: DashMap::new(),
-            dependents: RwLock::new(HashMap::new()),
+            lock_waits: LockWaits::new(),
+            txs: PoolMap::new(),
+            order: RwLock::new(PoolDeque::new()),
+            order_tombstones: RwLock::new(PoolSet::new()),
+            fee_index: RwLock::new(PoolBTree::new()),
+            claimed_inputs: PoolMap::new(),
+            virtual_utxo: PoolMap::new(),
+            dependents: RwLock::new(PoolHashMap::new()),
             total_bytes: RwLock::new(0),
             total_measure_bytes: AtomicUsize::new(0),
             total_ex_mem: AtomicU64::new(0),
@@ -560,7 +566,7 @@ impl Mempool {
     /// same lock `add_tx_full*` holds), so every admission either completed before this call
     /// (its tx is in the pool for the revalidation that follows) or sees the new generation.
     pub fn advance_phase2_generation(&self) -> u64 {
-        let _all_guard = lock_admission(&self.all_fifo);
+        let _all_guard = lock_admission(&self.all_fifo, &self.lock_waits);
         self.phase2_generation.fetch_add(1, Ordering::SeqCst) + 1
     }
 
@@ -764,11 +770,14 @@ impl Mempool {
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub fn hold_admission_lock_for_test(&self, remote: bool) -> parking_lot::MutexGuard<'_, ()> {
-        lock_admission(if remote {
-            &self.remote_fifo
-        } else {
-            &self.all_fifo
-        })
+        lock_admission(
+            if remote {
+                &self.remote_fifo
+            } else {
+                &self.all_fifo
+            },
+            &self.lock_waits,
+        )
     }
 
     /// Returns a handle to the tx arrival notification.
@@ -1089,11 +1098,11 @@ impl Mempool {
         // local acquires only all_fifo. This gives local clients equal weight
         // to ALL remote peers combined.
         let _remote_guard = if origin == TxOrigin::Remote {
-            Some(lock_admission(&self.remote_fifo))
+            Some(lock_admission(&self.remote_fifo, &self.lock_waits))
         } else {
             None
         };
-        let _all_guard = lock_admission(&self.all_fifo);
+        let _all_guard = lock_admission(&self.all_fifo, &self.lock_waits);
 
         if let Some(validated) = validated_at {
             let current = self.phase2_generation.load(Ordering::SeqCst);
@@ -1180,8 +1189,8 @@ impl Mempool {
         F: FnMut(&Transaction) -> bool,
     {
         // The order every remote admission takes them in (`add_tx_admit`), so no deadlock.
-        let _remote_guard = lock_admission(&self.remote_fifo);
-        let _all_guard = lock_admission(&self.all_fifo);
+        let _remote_guard = lock_admission(&self.remote_fifo, &self.lock_waits);
+        let _all_guard = lock_admission(&self.all_fifo, &self.lock_waits);
         // A revalidation is a basis event (it runs after a rollback). The caller holds the
         // sync window, which keeps every submitter out of its judgement-and-insert, so none
         // can hold a stamp from before this pass; the advance stays as defence in depth (a
@@ -1352,7 +1361,7 @@ impl Mempool {
         // more for the same events: `removeTxsEvenIfValid` and every sync
         // reapply the WHOLE pool (`revalidateTxsFor`). A chain filling the
         // pool is timed on every one of these paths in
-        // `tests/chain_admission.rs`.
+        // `chain_admission_tests.rs`.
         //
         // Note: `claimed_inputs` was populated just above for this tx's own
         // inputs.  We use `virtual_utxo` as the authoritative lookup because
@@ -1670,15 +1679,15 @@ impl Mempool {
             // the cascade (a DAG, not a chain) is reached along every edge,
             // and the visited set keeps it from being collected again. The
             // walk is O(descendants + their edges).
-            let mut all_children: Vec<TransactionHash> = Vec::new();
+            let mut all_children: PoolVec<TransactionHash> = PoolVec::new();
             {
                 let mut dep_map = self.dependents.write();
-                let mut visited: HashSet<TransactionHash> = HashSet::new();
+                let mut visited: PoolSet<TransactionHash> = PoolSet::new();
                 visited.insert(*tx_hash);
-                let mut bfs: VecDeque<TransactionHash> = dep_map
-                    .remove(tx_hash)
-                    .map(|children| children.into_iter().collect())
-                    .unwrap_or_default();
+                let mut bfs: PoolDeque<TransactionHash> = PoolDeque::new();
+                if let Some(children) = dep_map.remove(tx_hash) {
+                    bfs.extend(children);
+                }
                 while let Some(child_hash) = bfs.pop_front() {
                     if !visited.insert(child_hash) {
                         continue;
@@ -1692,14 +1701,15 @@ impl Mempool {
 
             if !all_children.is_empty() {
                 // Batch: collect all keys before acquiring fee_index write lock once.
-                let mut child_keys: Vec<FeeDensityKey> = Vec::with_capacity(all_children.len());
+                let mut child_keys: PoolVec<FeeDensityKey> =
+                    PoolVec::with_capacity(all_children.len());
                 let mut child_count: usize = 0;
                 let mut child_byte_total: usize = 0;
                 let mut child_measure_total: usize = 0;
                 let mut child_ex_mem_total: u64 = 0;
                 let mut child_ex_steps_total: u64 = 0;
                 let mut child_ref_total: usize = 0;
-                let mut child_links: Vec<(TransactionHash, TransactionHash)> = Vec::new();
+                let mut child_links: PoolVec<(TransactionHash, TransactionHash)> = PoolVec::new();
 
                 for child_hash in &all_children {
                     if let Some((_, child_entry)) = self.txs.remove(child_hash) {
@@ -2534,10 +2544,11 @@ impl dugite_primitives::mempool::MempoolProvider for Mempool {
 /// hands this worker's other tasks to another thread instead of parking them behind the lock.
 /// Off a runtime (or on a current-thread one, where `block_in_place` is not allowed) it is a
 /// plain blocking lock.
-fn lock_admission(lock: &Mutex<()>) -> parking_lot::MutexGuard<'_, ()> {
+fn lock_admission<'a>(lock: &'a Mutex<()>, waits: &LockWaits) -> parking_lot::MutexGuard<'a, ()> {
     if let Some(guard) = lock.try_lock() {
         return guard;
     }
+    waits.about_to_block();
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             tokio::task::block_in_place(|| lock.lock())
@@ -4356,13 +4367,22 @@ mod tests {
 
     /// A long revalidation does not starve the runtime: it runs on the blocking pool, and
     /// submitters that meet its locks on runtime workers wait without parking those workers.
-    /// On a 2-worker runtime, 4 submitter tasks hit the locks during a 0.6 s pass while a
-    /// 10 ms ticker on the same runtime must keep firing. (The pool is at its count bound, so
-    /// every submission is refused whatever the locks do: exclusion is proved by the racing test.)
+    /// No clock decides it. On a 2-worker runtime the pass is held mid-flight (blocked on a
+    /// channel), 4 submitter tasks (more than workers) hit its locks, and then a runtime task
+    /// that `yield_now()`s `PROBE_YIELDS` times must complete while the pass is still held. If the
+    /// submitters parked the workers behind the lock, the probe could never run: the wait for it
+    /// is a hang guard (std channel, so it does not depend on the runtime's timer), long enough
+    /// that only a starved runtime exceeds it. (The pool is at its count bound, so every
+    /// submission is refused whatever the locks do: exclusion is proved by the racing test.)
     #[test]
     fn a_long_revalidation_does_not_starve_the_runtime() {
-        use std::sync::atomic::AtomicBool;
-        use std::time::{Duration, Instant};
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        /// Yields the probe task makes; each needs a worker to poll it.
+        const PROBE_YIELDS: u32 = 1_000;
+        /// How long the probe may take, as a hang guard: it needs microseconds on a free worker.
+        const HANG_GUARD: Duration = Duration::from_secs(30);
 
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -4381,38 +4401,27 @@ mod tests {
                     .add_tx(Hash32::from_bytes(id), make_dummy_tx(), 100)
                     .expect("fits");
             }
-            // A ticker on the runtime's workers, like every protocol task, running before the
-            // pass starts.
-            let ticks = Arc::new(AtomicU64::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let ticker = {
-                let (ticks, stop) = (ticks.clone(), stop.clone());
-                tokio::spawn(async move {
-                    let mut interval = tokio::time::interval(Duration::from_millis(10));
-                    while !stop.load(Ordering::SeqCst) {
-                        interval.tick().await;
-                        ticks.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-            };
-            while ticks.load(Ordering::SeqCst) < 3 {
-                tokio::task::yield_now().await;
-            }
-            let in_pass = Arc::new(AtomicBool::new(false));
+            // The pass blocks inside its first validity check until released.
+            let (in_pass_tx, in_pass_rx) = mpsc::channel::<()>();
+            let (release_tx, release_rx) = mpsc::channel::<()>();
             let pass = {
-                let in_pass = in_pass.clone();
                 let mempool = mempool.clone();
                 tokio::task::spawn_blocking(move || {
+                    let mut first = true;
                     mempool.revalidate_atomically(None, move |_tx: &Transaction| {
-                        in_pass.store(true, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(10));
+                        if std::mem::take(&mut first) {
+                            let _ = in_pass_tx.send(());
+                            // Err (sender dropped) also releases, so a failed test cannot hang.
+                            let _ = release_rx.recv();
+                        }
                         true
                     })
                 })
             };
-            while !in_pass.load(Ordering::SeqCst) {
-                tokio::task::yield_now().await;
-            }
+            in_pass_rx
+                .recv_timeout(HANG_GUARD)
+                .expect("the pass never started");
+
             // More submitters than workers: parked on the lock, they would take every worker.
             let submitters: Vec<_> = (0..4u8)
                 .map(|n| {
@@ -4428,13 +4437,35 @@ mod tests {
                     })
                 })
                 .collect();
-            let started = Instant::now();
-            let ticks_at_start = ticks.load(Ordering::SeqCst);
+            // Wait until every submitter has found the lock held and is about to wait for it (a
+            // count, `LockWaits`; the deadline is only a hang guard). If the first two park both
+            // workers the others never start and the count stalls short of 4: that is the
+            // starvation, reported here.
+            let deadline = std::time::Instant::now() + HANG_GUARD;
+            while mempool.lock_waits.count() < 4 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the runtime starved: only {} of 4 submitters reached the held lock",
+                    mempool.lock_waits.count()
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+
+            // The probe: needs a worker for every one of its polls, while the pass is held.
+            let (done_tx, done_rx) = mpsc::channel::<()>();
+            tokio::spawn(async move {
+                for _ in 0..PROBE_YIELDS {
+                    tokio::task::yield_now().await;
+                }
+                let _ = done_tx.send(());
+            });
+            done_rx.recv_timeout(HANG_GUARD).expect(
+                "the runtime starved: submitters waiting for the revalidation pass kept every \
+                 worker from polling a task",
+            );
+
+            release_tx.send(()).unwrap();
             assert!(pass.await.unwrap().is_empty());
-            let elapsed = started.elapsed();
-            let ticks_during = ticks.load(Ordering::SeqCst) - ticks_at_start;
-            stop.store(true, Ordering::SeqCst);
-            ticker.await.unwrap();
             for s in submitters {
                 let result = s.await.unwrap();
                 assert!(
@@ -4443,16 +4474,6 @@ mod tests {
                 );
             }
             assert_eq!(mempool.len(), 60);
-            assert!(
-                elapsed >= Duration::from_millis(300),
-                "the pass ran for {elapsed:?}"
-            );
-            // 10 ms ticks: at least a third of them must have fired while the pass ran.
-            let expected = elapsed.as_millis() as u64 / 10;
-            assert!(
-                ticks_during * 3 >= expected,
-                "the runtime starved: {ticks_during} ticks in {elapsed:?} (expected ~{expected})"
-            );
         });
     }
 
@@ -6731,7 +6752,7 @@ mod tests {
         (tx, hash)
     }
 
-    // ── G7: chained txs, no depth cap (see tests/chain_admission.rs) ───────
+    // ── G7: chained txs, no depth cap (see chain_admission_tests.rs) ───────
 
     /// Removing the root of a chain cascade-removes every descendant in a
     /// single remove_tx call, however deep the chain.
