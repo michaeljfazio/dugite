@@ -11,8 +11,8 @@
 //! allocator counts allocation calls on the calling thread. The decoder calls [`step`] for
 //! every bit it reads, every constant value node it builds, every list element, every
 //! universe-tag atom it parses and every type node a type walk ([`super::term::uni_size`],
-//! [`super::term::collect_type_atoms`]) visits. A test reads both tallies with [`counts`]
-//! and asserts how they grow with the input, which does not vary with host load as a
+//! [`super::term::collect_type_atoms`]) visits. A test reads both tallies with `counts`
+//! (defined only in a test build) and asserts how they grow with the input, which does not vary with host load as a
 //! wall-clock ratio does.
 
 /// One unit of decoder work. A no-op outside this crate's unit tests.
