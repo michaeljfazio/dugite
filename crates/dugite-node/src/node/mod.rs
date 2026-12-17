@@ -1402,6 +1402,10 @@ pub struct Node {
     /// and the block-apply "at tip" judgement), instead of the real clock.
     #[cfg(test)]
     pub(crate) wall_clock_slot_for_test: Option<u64>,
+    /// Test hook: the wall clock the slot clock reads in `run`, instead of
+    /// `Utc::now` (taken once, when `run` starts the slot clock).
+    #[cfg(test)]
+    pub(crate) slot_clock_now_for_test: Option<forge_clock::WallClock>,
     /// Receiver for KeepAlive RTT measurements from connected peers.
     /// The main run loop uses these to update PeerManager EWMA and RTT gauges.
     keepalive_rtt_rx: Option<mpsc::Receiver<(SocketAddr, f64)>>,
@@ -3740,6 +3744,8 @@ impl Node {
             skip_block_no_check_for_test: false,
             #[cfg(test)]
             wall_clock_slot_for_test: None,
+            #[cfg(test)]
+            slot_clock_now_for_test: None,
             keepalive_rtt_rx: None,
             query_handler,
             peer_manager: Arc::new(RwLock::new({
@@ -5034,11 +5040,24 @@ impl Node {
             shutdown_rx.clone(),
         );
 
-        // Register topology peers in the peer manager with full metadata
+        // Register topology peers in the peer manager with full metadata.
+        //
+        // An empty topology is a valid configuration and the node runs on: it
+        // serves N2N/N2C, accepts inbound peers, uses ledger peers when
+        // `useLedgerAfterSlot` says so, and a block producer forges in its leader
+        // slots. cardano-node 11.2.4 reads the topology (`readTopologyFile`), turns
+        // it into root-peer maps (`producerAddresses`, empty in, empty out) and
+        // starts diffusion with no length check; its forging thread
+        // (`NodeKernel.forkBlockForging`, ouroboros-consensus 5.5.0.0) reads the
+        // blockchain time, the ChainDB, the mempool and the credentials, and no
+        // peer. The only empty-topology rejection is `bootstrapPeers: []` with no
+        // trustable local root (`isValidTrustedPeerConfiguration`), which
+        // `Topology::load` enforces. This used to return here, before the slot
+        // clock, so a producer with no configured peers never forged and a relay
+        // exited (#1830).
         let detailed_peers = self.topology.detailed_peers();
         if detailed_peers.is_empty() {
-            warn!("No peers configured in topology");
-            return Ok(());
+            info!("No peers configured in topology: running without topology peers");
         }
         if self.topology.has_bootstrap_peers() {
             info!(
@@ -6555,7 +6574,7 @@ impl Node {
                     })
             }),
             forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
-            Box::new(chrono::Utc::now),
+            self.slot_clock_now(),
             // The ledger tip the era summary is built from: the watch the apply
             // path publishes after every block (Origin as slot 0), so the clock
             // never waits for the ledger lock a block apply holds.
@@ -7547,6 +7566,15 @@ impl Node {
             }
         }
         clock_stop_exit(clock_fatal)
+    }
+
+    /// The wall clock the slot clock reads: `Utc::now`, or a test's own clock.
+    fn slot_clock_now(&mut self) -> forge_clock::WallClock {
+        #[cfg(test)]
+        if let Some(clock) = self.slot_clock_now_for_test.take() {
+            return clock;
+        }
+        Box::new(chrono::Utc::now)
     }
 
     /// The run loop's slot arm: the slot clock published a change, or its task is
@@ -13758,6 +13786,8 @@ mod clock_and_genesis_wiring_tests;
 mod config_envelope_startup_tests;
 #[cfg(test)]
 mod deferred_phase2_tests;
+#[cfg(test)]
+mod empty_topology_tests;
 #[cfg(test)]
 mod era_history_startup_tests;
 #[cfg(test)]

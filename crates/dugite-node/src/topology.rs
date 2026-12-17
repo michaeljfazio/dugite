@@ -177,10 +177,45 @@ impl Topology {
         if path.exists() {
             let content = std::fs::read_to_string(path)
                 .with_context(|| format!("Failed to read topology: {}", path.display()))?;
-            serde_json::from_str(&content)
-                .with_context(|| format!("Failed to parse topology: {}", path.display()))
+            let topology: Self = serde_json::from_str(&content)
+                .with_context(|| format!("Failed to parse topology: {}", path.display()))?;
+            topology
+                .validate_trusted_peer_configuration()
+                .with_context(|| format!("Invalid topology: {}", path.display()))?;
+            Ok(topology)
         } else {
             Ok(Self::default())
+        }
+    }
+
+    /// cardano-node's `isValidTrustedPeerConfiguration` (cardano-diffusion
+    /// 1.4.1.0, `Cardano.Network.Diffusion.Topology`), which `readTopologyFile`
+    /// (cardano-node 11.2.4, `TopologyP2P.hs`) applies to every topology it reads:
+    /// at startup a failure is fatal, on SIGHUP the reload does not take effect.
+    ///
+    /// `bootstrapPeers` absent or `null` is `DontUseBootstrapPeers` and valid; a
+    /// non-empty list is valid; an EMPTY list (`UseBootstrapPeers []`) is valid
+    /// only if some local-root group is `trustable` and has at least one access
+    /// point. No other topology is rejected for being empty: empty `localRoots`
+    /// and `publicRoots` with no bootstrap peers is a node that runs (and forges)
+    /// on its own.
+    pub fn validate_trusted_peer_configuration(&self) -> Result<()> {
+        let valid = match &self.bootstrap_peers {
+            None => true,
+            Some(bps) if !bps.is_empty() => true,
+            Some(_) => self
+                .local_roots
+                .iter()
+                .any(|g| g.trustable && !g.access_points.is_empty()),
+        };
+        if valid {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "You seem to have not configured any trustable peers. This is important \
+                 in order for the node to make progress in bootstrap mode. Make sure you \
+                 provide at least one bootstrap peer source."
+            )
         }
     }
 
@@ -660,5 +695,76 @@ mod tests {
         assert_eq!(local.effective_hot_valency(), 2);
         assert_eq!(local.effective_warm_valency(), 3);
         assert!(!local.is_behind_firewall());
+    }
+
+    /// `Topology::load` of `json` from a file, as the node loads it at startup
+    /// and on SIGHUP.
+    fn load_json(json: &str) -> Result<Topology> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("topology.json");
+        std::fs::write(&path, json).expect("write");
+        Topology::load(&path)
+    }
+
+    /// An empty topology is valid (cardano-node 11.2.4 parses it and starts):
+    /// `bootstrapPeers` absent or `null` is `DontUseBootstrapPeers`, and
+    /// `useLedgerAfterSlot` makes no difference.
+    #[test]
+    fn an_empty_topology_loads_with_no_peers() {
+        for json in [
+            r#"{ "localRoots": [], "publicRoots": [] }"#,
+            r#"{ "bootstrapPeers": null, "localRoots": [], "publicRoots": [] }"#,
+            r#"{ "localRoots": [], "publicRoots": [], "useLedgerAfterSlot": -1 }"#,
+            r#"{ "bootstrapPeers": null, "localRoots": [], "publicRoots": [],
+                 "useLedgerAfterSlot": 0 }"#,
+        ] {
+            let topo = load_json(json).unwrap_or_else(|e| panic!("{json}: {e:#}"));
+            assert!(topo.detailed_peers().is_empty(), "{json}");
+            assert!(topo.bootstrap_peers.is_none(), "{json}");
+        }
+    }
+
+    /// `bootstrapPeers: []` (`UseBootstrapPeers []`) with no trustable local-root
+    /// group that has an access point: cardano-node refuses the topology
+    /// (`isValidTrustedPeerConfiguration`).
+    #[test]
+    fn empty_bootstrap_peers_without_a_trustable_local_root_is_rejected() {
+        for json in [
+            r#"{ "bootstrapPeers": [], "localRoots": [], "publicRoots": [] }"#,
+            r#"{ "bootstrapPeers": [], "publicRoots": [],
+                 "localRoots": [{ "accessPoints": [{ "address": "10.0.0.1", "port": 3001 }],
+                                  "valency": 1 }] }"#,
+            r#"{ "bootstrapPeers": [], "publicRoots": [],
+                 "localRoots": [{ "accessPoints": [{ "address": "10.0.0.1", "port": 3001 }],
+                                  "valency": 1, "trustable": false }] }"#,
+            r#"{ "bootstrapPeers": [], "publicRoots": [],
+                 "localRoots": [{ "accessPoints": [], "valency": 1, "trustable": true }] }"#,
+            r#"{ "bootstrapPeers": [],
+                 "publicRoots": [{ "accessPoints": [{ "address": "10.0.0.9", "port": 3001 }] }],
+                 "localRoots": [] }"#,
+        ] {
+            let err = load_json(json).expect_err(json);
+            assert!(
+                format!("{err:#}").contains("You seem to have not configured any trustable peers"),
+                "{json}: {err:#}"
+            );
+        }
+    }
+
+    /// `bootstrapPeers: []` with a trustable local root that has an access point,
+    /// or a non-empty `bootstrapPeers`, is valid.
+    #[test]
+    fn empty_bootstrap_peers_with_a_trustable_local_root_is_accepted() {
+        for json in [
+            r#"{ "bootstrapPeers": [], "publicRoots": [],
+                 "localRoots": [
+                    { "accessPoints": [], "valency": 1, "trustable": true },
+                    { "accessPoints": [{ "address": "10.0.0.1", "port": 3001 }],
+                      "valency": 1, "trustable": true }] }"#,
+            r#"{ "bootstrapPeers": [{ "address": "10.0.0.2", "port": 3001 }],
+                 "localRoots": [], "publicRoots": [] }"#,
+        ] {
+            load_json(json).unwrap_or_else(|e| panic!("{json}: {e:#}"));
+        }
     }
 }
