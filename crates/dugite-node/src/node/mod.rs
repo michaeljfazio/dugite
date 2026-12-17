@@ -13310,7 +13310,12 @@ impl Node {
                 // ── Phase 2: Submit forged block via ChainSelQueue ────────────
                 //
                 // Per the Haskell architecture, all blocks — including locally
-                // forged ones — enter the node via the same `addBlock` path.
+                // forged ones — enter the node via the same `addBlock` path
+                // (`addBlockToChainDB` -> `ChainDB.addBlockAsync`, NodeKernel/
+                // Forge.hs, ouroboros-consensus 5.5.0.0), with no exemption
+                // from the Limit on Eagerness: in Genesis mode a forged block
+                // the LoE does not reach is stored and not selected, and this
+                // forge reports TraceDidntAdoptBlock.
                 // The ChainSelQueue receives the forged block, writes it to
                 // VolatileDB, and runs chain selection. The queue returns one
                 // of: AddedAsTip { tip_hash, tip_slot, tip_block_no } /
@@ -13329,7 +13334,7 @@ impl Node {
                 // fall back to the direct ChainDB write path for correctness.
                 let chain_sel_verdict = if let Some(ref handle) = self.chain_sel_handle {
                     handle
-                        .submit_self_forged_block_with_header(
+                        .submit_block_with_header(
                             *block.hash(),
                             block.slot(),
                             block.block_number(),
@@ -13402,13 +13407,15 @@ impl Node {
                     }
                     Some(dugite_storage::AddBlockResult::StoredAsFork)
                     | Some(dugite_storage::AddBlockResult::AlreadyKnown) => {
-                        // Haskell: TraceDidntAdoptBlock (Error).
+                        // Haskell: TraceDidntAdoptBlock (Error). Stored and not
+                        // selected: another block got there first, or (Genesis
+                        // mode) the Limit on Eagerness does not reach this one.
                         error!(
                             target: "forge",
                             slot = next_slot.0,
                             block_no = block_number.0,
                             block_hash = %block.hash().to_hex(),
-                            "TraceDidntAdoptBlock: forged block stored as fork — race lost",
+                            "TraceDidntAdoptBlock: forged block stored as fork, not selected",
                         );
                         self.metrics
                             .forge_race_lost
@@ -14287,6 +14294,8 @@ mod forge_era_tests;
 mod forge_fork_replay_tests;
 #[cfg(test)]
 mod forge_gate_tests;
+#[cfg(test)]
+mod forge_loe_tests;
 #[cfg(test)]
 mod forge_once_per_slot_tests;
 #[cfg(test)]
