@@ -54,7 +54,9 @@ fn node_stack() -> usize {
         .map_or(NODE_STACK, |kb| kb * 1024)
 }
 /// A generous bound for linear work in a debug build (the measured time is
-/// under a second; quadratic work at these depths takes tens of seconds).
+/// under a second). It catches a runaway, not a quadratic term: a decode that
+/// re-walks the type at every level took 3.6 s at the maximum depth. Linearity
+/// is checked by counting the decoder's work (`src/flat/depth_work_tests.rs`).
 const GENEROUS: Duration = Duration::from_secs(10);
 
 fn run_on_stack<R: Send + 'static>(stack: usize, f: impl FnOnce() -> R + Send + 'static) -> R {
