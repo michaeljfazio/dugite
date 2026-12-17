@@ -2304,12 +2304,18 @@ mod tests {
                     .collect::<Vec<u8>>(),
             );
             let (accepted, reference) = bignum_rational_work(&(&g * &f92), &(&g * &f93));
-            assert!(accepted, "{bytes} B: g * F92 / g * F93 reduces to F92 / F93");
+            assert!(
+                accepted,
+                "{bytes} B: g * F92 / g * F93 reduces to F92 / F93"
+            );
             let (a, b) = fib_pair(u64::from(bytes) * 8 * 1_000 / 694);
             assert!(b.to_bytes_be().len() as u64 >= u64::from(bytes) - 8);
             let (fib_accepted, work) = bignum_rational_work(&b, &a);
             eprintln!("{bytes} B: Fibonacci pair {work} bit-steps, g * F92 / g * F93 {reference}");
-            assert!(!fib_accepted, "{bytes} B: a Fibonacci pair does not reduce into Word64");
+            assert!(
+                !fib_accepted,
+                "{bytes} B: a Fibonacci pair does not reduce into Word64"
+            );
             assert!(
                 work <= reference * MAX_RATIO,
                 "{bytes} B: the Fibonacci pair cost {work} bit-steps of big remainders, more \

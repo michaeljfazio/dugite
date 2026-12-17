@@ -191,10 +191,7 @@ async fn a_ledger_still_stuck_after_the_cut_halts_the_node() {
     // The state recurs at the same ledger tip (another block above it).
     put_chain_db_ahead_as(&h, tip, Hash32::from_bytes([0xBB; 32])).await;
 
-    assert!(
-        halted_within(&h, HANG_GUARD).await,
-        "the node must halt"
-    );
+    assert!(halted_within(&h, HANG_GUARD).await, "the node must halt");
     let reason = h.node.ledger_halted().unwrap();
     assert!(reason.contains("behind the ChainDB tip"), "{reason}");
     assert!(reason.contains("Restart the node"), "{reason}");
@@ -568,10 +565,7 @@ async fn a_ledger_below_the_immutable_tip_halts_without_a_cut() {
     assert!(h.node.chain_db.read().await.volatile_block_count() > 0);
     let _tx = start(&h);
 
-    assert!(
-        halted_within(&h, HANG_GUARD).await,
-        "the node must halt"
-    );
+    assert!(halted_within(&h, HANG_GUARD).await, "the node must halt");
     assert_eq!(
         h.chain_db_tip_point().await,
         before,
