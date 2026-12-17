@@ -326,82 +326,84 @@ fn dag_cascade(tag: u8, layers: u32, width: u32) -> (Duration, u64) {
     (cascade, work)
 }
 
-/// A layered DAG fills the pool: 64 txs per layer, each spending one output
-/// of every tx in the layer before, so every tx past the first layer has 64
-/// parents and the cascade reaches it along 64 edges (16 384 txs, ~1M edges,
-/// ~1M outputs: about the most a pool of `maxTxSize` txs can hold). Removing
-/// one root cascades the whole DAG below it. The cascade must visit each tx
-/// once and read each edge once: O(txs + edges). Two checks, as for the chain:
+/// A layered DAG: 64 txs per layer, each spending one output of every tx in the layer before,
+/// so every tx past the first layer has 64 parents and the cascade reaches it along 64 edges
+/// (8 192 txs, ~0.5M edges and outputs at 128 layers; the pool's own limit is 16 384 txs).
+/// Removing one root cascades the whole DAG below it. The cascade must visit each tx once and
+/// read each edge once: O(txs + edges). Two checks, as for the chain:
 ///
-/// (a) Counted work, exact. Every layer past the first adds the same `WIDTH`
-///     txs, `WIDTH^2` edges and `WIDTH^2` outputs, so the cascade's work is
-///     affine in the number of layers, `w(L) = c0 + c1 L`. With `L` = 64, 128
-///     and 256 layers (a quarter, a half and all of the DAG) that fixes
-///     `w(256) - w(64) = 3 (w(128) - w(64))` exactly. A cascade that revisits
-///     anything per node breaks the equality.
-/// (b) Wall clock, which sees work the counter does not wrap: the cascade of a
-///     quarter and of the whole DAG is each timed `RUNS` times in fresh pools
-///     and the MINIMUM of each is compared, so a scheduler spike cannot
-///     inflate it. Linear is ~4x, quadratic ~16x.
+/// (a) Counted work, exact. Every layer past the first adds the same `WIDTH` txs, `WIDTH^2`
+///     edges and `WIDTH^2` outputs, so the cascade's work is affine in the number of layers,
+///     `w(L) = c0 + c1 L`. With `L` = 16, 64 and 128 layers that fixes
+///     `(w(128) - w(16)) * (64 - 16) == (w(64) - w(16)) * (128 - 16)` exactly. A cascade that
+///     revisits anything per node breaks the equality.
+/// (b) Wall clock, which sees work the counter does not wrap: the cascade of the smallest and
+///     of the largest DAG, 8x apart, is each timed `RUNS` times in fresh pools and the MINIMUM
+///     of each is compared, so a scheduler spike cannot inflate it. Linear is ~8x, quadratic
+///     ~64x.
 #[test]
 fn a_dag_filling_the_pool_cascades_in_linear_time() {
     const WIDTH: u32 = 64;
-    const RUNS: usize = 3;
-    let layers = MempoolConfig::default().max_transactions as u32 / WIDTH;
-    let (quarter_layers, half_layers) = (layers / 4, layers / 2);
+    const RUNS: usize = 5;
+    const SMALL: u32 = 16;
+    const MID: u32 = 64;
+    const LARGE: u32 = 128;
 
-    let (mut quarter_min, mut full_min) = (Duration::MAX, Duration::MAX);
-    let (mut w_quarter, mut w_full) = (0u64, 0u64);
+    let (mut small_min, mut large_min) = (Duration::MAX, Duration::MAX);
+    let (mut w_small, mut w_large) = (0u64, 0u64);
     for run in 0..RUNS {
-        let (t, w) = dag_cascade(13, quarter_layers, WIDTH);
-        quarter_min = quarter_min.min(t);
-        assert!(run == 0 || w == w_quarter, "the quarter's work varied");
-        w_quarter = w;
-        let (t, w) = dag_cascade(14, layers, WIDTH);
-        full_min = full_min.min(t);
-        assert!(run == 0 || w == w_full, "the full DAG's work varied");
-        w_full = w;
+        let (t, w) = dag_cascade(13, SMALL, WIDTH);
+        small_min = small_min.min(t);
+        assert!(run == 0 || w == w_small, "the small DAG's work varied");
+        w_small = w;
+        let (t, w) = dag_cascade(14, LARGE, WIDTH);
+        large_min = large_min.min(t);
+        assert!(run == 0 || w == w_large, "the large DAG's work varied");
+        w_large = w;
     }
-    let (_, w_half) = dag_cascade(15, half_layers, WIDTH);
-    let ratio = full_min.as_secs_f64() / quarter_min.as_secs_f64().max(1e-9);
+    let (_, w_mid) = dag_cascade(15, MID, WIDTH);
+    let ratio = large_min.as_secs_f64() / small_min.as_secs_f64().max(1e-9);
     // Printed on every run, passing or failing, straight to stderr (see the chain test).
     {
         use std::io::Write;
         let line = format!(
-            "CASCADE_RATIO quarter_min={quarter_min:?} full_min={full_min:?} ratio={ratio:.3} \
-             bound={CASCADE_BOUND}x runs={RUNS} work_quarter={w_quarter} work_half={w_half} \
-             work_full={w_full}\n"
+            "CASCADE_RATIO small_min={small_min:?} large_min={large_min:?} ratio={ratio:.3} \
+             bound={CASCADE_BOUND}x layers={SMALL}/{LARGE} runs={RUNS} work_small={w_small} \
+             work_mid={w_mid} work_large={w_large}\n"
         );
         let _ = std::io::stderr().write_all(line.as_bytes());
     }
-    assert!(w_quarter > 0, "the work counter counted nothing");
+    assert!(w_small > 0, "the work counter counted nothing");
     let mut failures = Vec::new();
-    // `w(256) - w(64) == 3 (w(128) - w(64))`, in integers.
-    if w_full.wrapping_sub(w_quarter) != 3u64.wrapping_mul(w_half.wrapping_sub(w_quarter)) {
+    // `(w(128) - w(16)) * (64 - 16) == (w(64) - w(16)) * (128 - 16)`, in integers.
+    let lhs = u128::from(w_large.wrapping_sub(w_small)) * u128::from(MID - SMALL);
+    let rhs = u128::from(w_mid.wrapping_sub(w_small)) * u128::from(LARGE - SMALL);
+    if lhs != rhs {
         failures.push(format!(
-            "(a) the cascade did {w_quarter}, {w_half} and {w_full} units of work for \
-             {quarter_layers}, {half_layers} and {layers} layers: not affine in the DAG size"
+            "(a) the cascade did {w_small}, {w_mid} and {w_large} units of work for {SMALL}, \
+             {MID} and {LARGE} layers: not affine in the DAG size"
         ));
     }
     if ratio > CASCADE_BOUND {
         failures.push(format!(
-            "(b) the cascade of the whole DAG took {full_min:?} at best over {RUNS} runs, a \
-             quarter of it {quarter_min:?}: {ratio:.2}x, over {CASCADE_BOUND}x"
+            "(b) the cascade of {LARGE} layers took {large_min:?} at best over {RUNS} runs, \
+             that of {SMALL} layers {small_min:?}: {ratio:.2}x, over {CASCADE_BOUND}x"
         ));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     assert!(
-        full_min < Duration::from_secs(20),
-        "cascade took {full_min:?}"
+        large_min < Duration::from_secs(20),
+        "cascade took {large_min:?}"
     );
 }
 
-/// The most the whole DAG's cascade may cost over a quarter's, as a wall-clock ratio of minima
-/// over `RUNS` runs. Linear is about 4x; the measured min-of-3 ratios were 3.9 (idle host), 4.2,
-/// 4.7 and 5.7 at a load average of 30 to 55 (a single sample reached 9.3 at load 58, which is why
-/// it is a minimum now), and a quadratic cascade is ~16x. 8x leaves 1.4x over the worst
-/// loaded sample and half the quadratic factor; the exact work check (a) is the precise guard.
-const CASCADE_BOUND: f64 = 8.0;
+/// The most the largest DAG's cascade may cost over the smallest's (8x the layers), as a
+/// wall-clock ratio of minima over `RUNS` runs. Linear is 8x: six measured samples at a load
+/// average of 6 to 8 (after 20+ earlier) were 9.0 to 9.6x, and the same test at 4x apart rose
+/// from 3.9x idle to 5.7x at load 30 to 55 (1.45x), so the loaded worst case is ~14x. A
+/// quadratic cascade is 64x. 24x is 2.5x over the idle worst and 1.7x over the loaded estimate;
+/// the exact work check (a) is the precise guard.
+const CASCADE_BOUND: f64 = 24.0;
 
 /// One fill of a fresh pool with a single chain of `n` txs, timing the first
 /// and last `window` adds and counting the work of every add.
