@@ -110,6 +110,7 @@ jobs:
             pkg-config \
             libsodium-dev \
             libsecp256k1-dev \
+            zstd \
             build-essential
 
           # Build and install libblst from source (not in Ubuntu 24.04 apt repos).
@@ -188,9 +189,10 @@ jobs:
 
           ASSETS="$(gh release view "${LATEST_TAG}" --repo "${GH_REPO}" --json assets --jq '[.assets[].name]')"
 
-          for area in ouroboros-consensus cardano-ledger cardano-node plutus ledger-rules cardano-base mithril; do
-            echo "${ASSETS}" | python3 -c "import sys,json; a=json.load(sys.stdin); assert '${area}.tar.gz' in a, 'Missing asset: ${area}.tar.gz'"
-            echo "  [ok] ${area}.tar.gz"
+          # ledger-rules ships as .tar.zst (see area_asset in regenerate.sh).
+          for asset in ouroboros-consensus.tar.gz cardano-ledger.tar.gz cardano-node.tar.gz plutus.tar.gz ledger-rules.tar.zst cardano-base.tar.gz mithril.tar.gz; do
+            echo "${ASSETS}" | python3 -c "import sys,json; a=json.load(sys.stdin); assert '${asset}' in a, 'Missing asset: ${asset}'"
+            echo "  [ok] ${asset}"
           done
 
           echo "${ASSETS}" | python3 -c "import sys,json; a=json.load(sys.stdin); assert 'corpus-manifest.json' in a, 'Missing corpus-manifest.json'"

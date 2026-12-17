@@ -46,6 +46,13 @@ done
 
 log() { echo "[capture-ledger-rules] $*"; }
 
+# The release asset is ledger-rules.tar.zst: ~10 GB of near-identical states
+# is past GitHub's 2 GiB asset limit as gzip, and tens of MB as long-window
+# zstd. The downloaders raise the zstd window limit to match.
+pack_tarball() {
+    tar -cf - -C "$1" . | zstd -T0 -19 --long=27 -q -f -o "${TARBALL}"
+}
+
 # ── Write a stub tarball when no toolchain is available ───────────────────────
 write_stub() {
     local content_dir="$1"
@@ -66,7 +73,7 @@ The Phase 4 test module (ledger_rules_replay) skips gracefully until real
 fixture directories are present.
 EOF
     echo '{"__stub__": true}' > "${WORK_DIR}/hashes.json"
-    tar -czf "${TARBALL}" -C "${content_dir}" .
+    pack_tarball "${content_dir}"
     log "Placeholder tarball written: ${TARBALL}"
 }
 
@@ -265,5 +272,5 @@ fi
     echo "}"
 } > "${WORK_DIR}/hashes.json"
 
-tar -czf "${TARBALL}" -C "${CONTENT_DIR}" .
+pack_tarball "${CONTENT_DIR}"
 log "Tarball written: ${TARBALL} (${TEST_CASE_COUNT} test cases, ${RULE_COUNT} rules)"

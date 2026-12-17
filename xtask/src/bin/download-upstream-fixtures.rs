@@ -145,13 +145,24 @@ fn download_and_extract(url: &str, target_dir: &Path, token: Option<&str>) -> Re
         .with_context(|| format!("Cannot create {}", target_dir.display()))?;
 
     // Stream to a temp file (not an in-memory Vec) with HTTP-Range resume —
-    // some assets are hundreds of MB (ledger-rules ~875MB) and a whole-body
+    // some assets are hundreds of MB and a whole-body
     // `.bytes()` read aborts on any mid-stream blip with "error decoding
     // response body". 5 attempts, resuming from the last byte written.
     let tmp = download_to_temp_with_resume(url, token, 5)?;
     let file = fs::File::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
-    let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
-    let mut archive = tar::Archive::new(gz);
+    let reader = std::io::BufReader::new(file);
+    // `.tar.zst` assets are written with `zstd --long`, so the decoder must
+    // accept a window larger than its 128 MiB default (ledger-rules: 9.7 GB of
+    // near-identical states, 1.6 GB as gzip, ~35 MB as long-window zstd).
+    let decoded: Box<dyn std::io::Read> = if url.ends_with(".tar.zst") {
+        let mut dec = zstd::stream::read::Decoder::with_buffer(reader)
+            .context("Cannot start zstd decoder")?;
+        dec.window_log_max(31).context("Cannot raise zstd window limit")?;
+        Box::new(dec)
+    } else {
+        Box::new(flate2::read::GzDecoder::new(reader))
+    };
+    let mut archive = tar::Archive::new(decoded);
     archive.set_overwrite(true);
     let unpack = archive
         .unpack(target_dir)
