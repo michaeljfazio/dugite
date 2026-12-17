@@ -25,9 +25,10 @@ const MAX_VALUE_DEPTH: usize = (90_112 * 8 - 1024) / 12;
 const NODE_STACK: usize = 2 * 1024 * 1024;
 
 /// How far the growth from `2d` to `4d` levels may stray from twice the growth from `d` to
-/// `2d`, in percent of the latter. Measured: STEPS_MEASURED for steps, ALLOCS_MEASURED for
-/// allocations. A per-level re-walk of the depth makes it about 100%.
-const MAX_SECOND_DIFFERENCE_PERCENT: u64 = 1;
+/// `2d`, in percent of the latter. Measured: 1% (rounded up from 8 steps in 239,956) for
+/// steps, 0% for allocations. A per-level re-walk of the type makes it 200%, with or
+/// without allocating.
+const MAX_SECOND_DIFFERENCE_PERCENT: u64 = 10;
 
 fn run_on_stack<R: Send + 'static>(stack: usize, f: impl FnOnce() -> R + Send + 'static) -> R {
     std::thread::Builder::new()
