@@ -941,7 +941,8 @@ impl BuiltinCosts {
         self.cost_for(id, x, y, z)
     }
 
-    /// Plutus 1.65.0.0 default builtin cost model (`builtinCostModelE.json`).
+    /// Plutus default builtin cost model (`builtinCostModelE.json`): 1.65.0.0, with
+    /// the Value builtins at 1.71.0.0 (see the table entries 94..=100).
     pub const DEFAULT: Self = Self {
         table: builtin_cost_table(),
     };
@@ -1421,6 +1422,195 @@ const fn builtin_cost_table() -> [CostPair; 101] {
 mod tests {
     use super::*;
     use num_bigint::BigInt;
+
+    /// The seven Value builtins (ids 94..=100), verbatim from upstream's
+    /// `plutus-core/cost-model/data/builtinCostModelE.json` at tag 1.71.0.0 (the
+    /// plutus cardano-node 11.2.4 runs). Checked against the JSON text, not a
+    /// second copy of the table: a default that drifts from upstream goes red.
+    const VALUE_BUILTINS_COST_MODEL_E_1_71: &str = r#"{
+  "insertCoin": {
+    "cpu": {
+      "arguments": {
+        "intercept": 390841,
+        "slope": 30257
+      },
+      "type": "linear_in_u"
+    },
+    "memory": {
+      "arguments": {
+        "intercept": 47,
+        "slope": 27
+      },
+      "type": "linear_in_u"
+    }
+  },
+  "lookupCoin": {
+    "cpu": {
+      "arguments": {
+        "intercept": 219951,
+        "slope": 9444
+      },
+      "type": "linear_in_z"
+    },
+    "memory": {
+      "arguments": 1,
+      "type": "constant_cost"
+    }
+  },
+  "unionValue": {
+    "cpu": {
+      "arguments": {
+        "c00": 1000,
+        "c01": 143815,
+        "c10": 284948,
+        "c11": 4
+      },
+      "type": "with_interaction_in_x_and_y"
+    },
+    "memory": {
+      "arguments": {
+        "intercept": 26,
+        "slope": 29
+      },
+      "type": "added_sizes"
+    }
+  },
+  "valueContains": {
+    "cpu": {
+      "arguments": {
+        "constant": 213283,
+        "model": {
+          "arguments": {
+            "intercept": 618401,
+            "slope1": 1998,
+            "slope2": 28258
+          },
+          "type": "linear_in_x_and_y"
+        }
+      },
+      "type": "const_above_diagonal"
+    },
+    "memory": {
+      "arguments": 1,
+      "type": "constant_cost"
+    }
+  },
+  "valueData": {
+    "cpu": {
+      "arguments": {
+        "intercept": 1000,
+        "slope": 38159
+      },
+      "type": "linear_in_x"
+    },
+    "memory": {
+      "arguments": {
+        "intercept": 2,
+        "slope": 22
+      },
+      "type": "linear_in_x"
+    }
+  },
+  "unValueData": {
+    "cpu": {
+      "arguments": {
+        "c0": 1000,
+        "c1": 128595,
+        "c2": 1
+      },
+      "type": "quadratic_in_x"
+    },
+    "memory": {
+      "arguments": {
+        "intercept": 14,
+        "slope": 18
+      },
+      "type": "linear_in_x"
+    }
+  },
+  "scaleValue": {
+    "cpu": {
+      "arguments": {
+        "intercept": 1000,
+        "slope": 383231
+      },
+      "type": "linear_in_y"
+    },
+    "memory": {
+      "arguments": {
+        "intercept": 14,
+        "slope": 29
+      },
+      "type": "linear_in_y"
+    }
+  }
+}"#;
+
+    /// dugite's `CostingFun` for one upstream JSON model. `linear_in_u` is
+    /// `LinearInZ`: dugite carries InsertCoin's `u` size in the `z` slot (see
+    /// the table entry for id 94).
+    fn costing_fun_from_json(m: &serde_json::Value) -> CostingFun {
+        let a = &m["arguments"];
+        let i = |k: &str| a[k].as_i64().unwrap_or_else(|| panic!("{k} in {m}"));
+        let lin = || Linear1 {
+            intercept: i("intercept"),
+            slope: i("slope"),
+        };
+        match m["type"].as_str().unwrap() {
+            "constant_cost" => CostingFun::Constant(a.as_i64().unwrap()),
+            "linear_in_x" => CostingFun::LinearInX(lin()),
+            "linear_in_y" => CostingFun::LinearInY(lin()),
+            "linear_in_z" | "linear_in_u" => CostingFun::LinearInZ(lin()),
+            "added_sizes" => CostingFun::AddedSizes(lin()),
+            "quadratic_in_x" => CostingFun::QuadraticInX(Quadratic1 {
+                c0: i("c0"),
+                c1: i("c1"),
+                c2: i("c2"),
+            }),
+            "with_interaction_in_x_and_y" => CostingFun::WithInteractionXY(InteractionXYP {
+                c00: i("c00"),
+                c01: i("c01"),
+                c10: i("c10"),
+                c11: i("c11"),
+            }),
+            "const_above_diagonal" => {
+                let inner = &a["model"];
+                assert_eq!(inner["type"], "linear_in_x_and_y", "{m}");
+                let ia = &inner["arguments"];
+                CostingFun::ConstAboveDiagonalLinearXY(ConstAboveDiagLinXYP {
+                    constant: i("constant"),
+                    intercept: ia["intercept"].as_i64().unwrap(),
+                    slope1: ia["slope1"].as_i64().unwrap(),
+                    slope2: ia["slope2"].as_i64().unwrap(),
+                })
+            }
+            t => panic!("costing type {t} not mapped in this test"),
+        }
+    }
+
+    #[test]
+    fn value_builtin_defaults_are_plutus_1_71_cost_model_e() {
+        let json: serde_json::Value =
+            serde_json::from_str(VALUE_BUILTINS_COST_MODEL_E_1_71).unwrap();
+        let ids = [
+            ("insertCoin", BuiltinId::InsertCoin),
+            ("lookupCoin", BuiltinId::LookupCoin),
+            ("unionValue", BuiltinId::UnionValue),
+            ("valueContains", BuiltinId::ValueContains),
+            ("valueData", BuiltinId::ValueData),
+            ("unValueData", BuiltinId::UnValueData),
+            ("scaleValue", BuiltinId::ScaleValue),
+        ];
+        assert_eq!(json.as_object().unwrap().len(), ids.len());
+        for (name, id) in ids {
+            let got = BuiltinCosts::DEFAULT.cost_pair(id);
+            let cpu = costing_fun_from_json(&json[name]["cpu"]);
+            let mem = costing_fun_from_json(&json[name]["memory"]);
+            // `CostingFun` has no `PartialEq`; its `Debug` form is field-exact.
+            assert_eq!(format!("{:?}", got.cpu), format!("{cpu:?}"), "{name} cpu");
+            assert_eq!(format!("{:?}", got.mem), format!("{mem:?}"), "{name} mem");
+        }
+    }
 
     #[test]
     fn size_of_integer_zero_is_one() {
