@@ -2,19 +2,32 @@
 # Bumping a pin here and triggering the regenerate-conformance-corpus
 # workflow produces a new dugite release that manifest.toml then points at.
 #
+# PIN POLICY: every area pins what the cardano-node release we match actually
+# builds against, NOT the newest upstream release or master. The node 11.2.4
+# set below was resolved from its cabal bounds plus its CHaP index-state
+# (cardano-haskell-packages 2026-12-08T17:20:28Z), reading each package
+# version's source commit from CHaP `_sources/<pkg>/<ver>/meta.toml`:
+#   ouroboros-consensus 5.5.0.0, cardano-ledger-conway 1.24.0.2
+#   (cardano-ledger-core 1.23.0.0), cardano-crypto-class 2.6.0.1,
+#   plutus-core 1.71.0.0 (cardano-api 11.12 bounds it to ^>=1.71).
+# To move to a newer node, redo that resolution; do not bump one pin alone.
+#
 # See also: manifest.toml (which release consumers pull from)
 
 [ouroboros-consensus]
+# ouroboros-consensus 5.5.0.0 (CHaP rev)
 repo = "IntersectMBO/ouroboros-consensus"
-sha  = "f205a7103deb732cc07cabd51fa76ce22f84f0d0"
+sha  = "88ae3dbc203891130b77247d9efd0f5606da1533"
 
 [cardano-ledger]
+# cardano-ledger-conway 1.24.0.2 (branch release/cardano-ledger-conway-1.24.0.2)
 repo = "IntersectMBO/cardano-ledger"
-sha  = "a88b60bdcf3248dfe5a2f9372c188c399233f479"
+sha  = "8af7a3a915a28ddfb091948dadc90b5609376a07"
 
 [cardano-node]
+# tag 11.2.4
 repo = "IntersectMBO/cardano-node"
-sha  = "0a21a7437fb9d38060b297c5997275d316e60d5c"
+sha  = "206291115de9cc2c6661827e60748468062f421b"
 
 [plutus]
 # Conformance vectors live inside the source tarball at:
@@ -35,21 +48,23 @@ sha  = "0a21a7437fb9d38060b297c5997275d316e60d5c"
 # are mutually exclusive, so this pin and the `manifest.toml` release tag must be
 # advanced together (regenerate the corpus, then bump `[release].tag`).
 repo = "IntersectMBO/plutus"
-tag  = "1.66.0.0"
+tag  = "1.71.0.0"
 
 [ledger-rules]
 # This area builds cardano-ledger + runs ImpSpec with CONFORMANCE_CBOR_DUMP_PATH.
 # The SHA below is the cardano-ledger version we build/run against.
 # Wired up in Phase 4; stub tarball produced until then.
 repo = "IntersectMBO/cardano-ledger"
-sha  = "a88b60bdcf3248dfe5a2f9372c188c399233f479"
+sha  = "8af7a3a915a28ddfb091948dadc90b5609376a07"
 
 [cardano-base]
+# cardano-crypto-class 2.6.0.1 (CHaP rev)
 # Wired up in Phase 5; stub tarball produced until then.
 repo = "IntersectMBO/cardano-base"
-sha  = "12168e4b32b44d30dd401010ccd969accaf2add7"
+sha  = "c42ce806b7be04108982de6b9cedbbd70caab6c2"
 
 [mithril]
+# tag 2650.0
 # Wired up in Phase 6; stub tarball produced until then.
 repo = "input-output-hk/mithril"
-sha  = "2eedbd254e6bb656f6c10ec83930327dd0768a4a"
+sha  = "bf2724d8e4f000b01814c84dbceb0ab25dca714c"
