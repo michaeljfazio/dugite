@@ -23,6 +23,8 @@ report dirs for the node-restart helpers. All Python is run as `python3 -I`.
 - `loadsamp2.sh OUT` - every ~5 s: loadavg, host CPU, cargo/rustc count, test-process count, top-3 CPU users. Run it
   through a whole measurement window, so a late slot can be matched to what the host was doing.
 - `node.sh <start|stop|restart> <node> [reason]` + `lib4.sh` - SIGTERM-only single-node restart for dugite-bp / relay /
-  relay2 / cardano-bp / cardano-arbiter, appends logs, logs the running binary's sha256. Harness-specific (build
+  relay2 / cardano-bp / cardano-arbiter, appends logs, logs the running binary's sha256. A stop signals only the PID in that node's
+  pidfile, and only if that PID is still a dugite-node or cardano-node whose command line names this devnet's database
+  path for that node; a stale or reused PID is refused, never signalled. Harness-specific (build
   installation and expected hashes live in `lib4.sh`); adapt before reuse.
 - `restart-dugite-bp.sh` - drop-in for the operator-local restart helper that `two-forger-round.sh` step 8 calls.

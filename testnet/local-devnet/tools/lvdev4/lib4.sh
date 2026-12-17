@@ -32,16 +32,23 @@ hashrows() {
     echo "| $(ts) | $label | $name | $pid | $exe | ${h:0:16}.. | $v |"
   done
 }
-# SIGTERM one node by pidfile name, wait for death (no SIGKILL). prints rc 0 when dead
+# SIGTERM one node by pidfile name, wait for death (no SIGKILL). prints rc 0 when dead.
+# Signals only the node this devnet started: the pidfile's PID must still be a node process whose command line
+# names this node's own database path. A stale pidfile (the node died and the PID was reused) is refused.
 stop_node() {
   local name="$1" pf="$DEV/state/$1.pid"; [ -f "$pf" ] || { echo "no pidfile $name"; return 0; }
   local pid=$(cat $pf)
+  case "$pid" in ''|*[!0-9]*) echo "bad pidfile $name: '$pid' (NOT signalled)"; return 1;; esac
   kill -0 $pid 2>/dev/null || { echo "$name pid $pid already dead"; return 0; }
+  local cmd=$(ps -o command= -p $pid 2>/dev/null)
+  case "$cmd" in
+    *dugite-node*" --database-path $DEV/state/$name.db"*|*cardano-node*" --database-path $DEV/state/$name.db"*) ;;
+    *) echo "pid $pid is not $name of this devnet (command: ${cmd:0:120}); NOT signalled"; return 1;;
+  esac
   local tree="$pid $(pgrep -P $pid | tr '\n' ' ')"
   for p in $tree; do kill -TERM $p 2>/dev/null; done
   for i in $(seq 1 120); do kill -0 $pid 2>/dev/null || break; sleep 1; done
   if kill -0 $pid 2>/dev/null; then echo "STILL ALIVE after 120s: $name $pid (NOT killed)"; return 1; fi
   echo "$name pid $pid dead after ${i}s"; rm -f $pf
 }
-stop_all() { for n in dugite-bp dugite-relay dugite-relay2 cardano-bp cardano-arbiter; do stop_node $n; done; rm -f /tmp/ld2-501/*.sock; }
-freeG() { df -g /private/tmp | awk 'NR==2{print $4}'; }
+stop_all() { for n in dugite-bp dugite-relay dugite-relay2 cardano-bp cardano-arbiter; do stop_node $n; done; rm -f "${LV_SOCKDIR:?set LV_SOCKDIR}"/*.sock; }

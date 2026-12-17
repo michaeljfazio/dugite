@@ -2,7 +2,7 @@
 # node.sh <start|stop|restart> <dugite-bp|dugite-relay|cardano-bp|cardano-arbiter|dugite-relay2> [reason...]
 # Planned single-node restart: SIGTERM only; logs APPENDED; every start hash-checked + logged to lvdev4.md.
 S=${LV_SCRATCH:?set LV_SCRATCH}
-. $S/lvdev4/lib4.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib4.sh"
 ACT=$1; NAME=$2; shift 2; REASON="$*"
 if [ "$ACT" = stop ] || [ "$ACT" = restart ]; then
   T0=$(ts); out=$(stop_node $NAME); echo "$out"

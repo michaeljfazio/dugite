@@ -2,7 +2,7 @@
 """catch.py : wait for a live same-slot battle (dugite-bp and cardano-bp both forge slot s), then IMMEDIATELY record tips and SIGTERM-restart dugite-bp via node.sh. Writes catch-N.json pre-state. Usage: catch.py N"""
 import os,re,sys,time,json,subprocess
 L=os.path.dirname(os.path.abspath(__file__)); N=sys.argv[1]
-DEV=os.environ["LV_LOGS"]; SOCKS=os.environ.get("LV_SOCKDIR","/tmp/ld2-501"); NODE_SH=os.environ["LV_NODE_SH"]
+DEV=os.environ["LV_LOGS"]; SOCKS=os.environ["LV_SOCKDIR"]; NODE_SH=os.environ["LV_NODE_SH"]
 fb=open(DEV+"/dugite-bp.log","r",errors="replace"); fc=open(DEV+"/cardano-bp.log","r",errors="replace")
 fb.seek(0,2); fc.seek(0,2)
 d={};c={}; t0=time.time()
