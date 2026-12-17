@@ -119,9 +119,8 @@ fn run(id: &str) -> (std::process::Output, Vec<Vec<u8>>) {
     let _ = cli_exited.send(());
     let queries = rt
         .block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await })
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+        .expect("the mock node finished within the hang guard")
+        .expect("server task");
     (output, queries)
 }
 

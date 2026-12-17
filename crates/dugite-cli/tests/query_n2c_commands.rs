@@ -143,10 +143,10 @@ fn run(args: &[&str], script: Script) -> (std::process::Output, Vec<String>) {
         .arg(MAGIC.to_string())
         .output()
         .expect("run dugite-cli");
-    let asked = match rt.block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await }) {
-        Ok(joined) => joined.expect("server task"),
-        Err(_) => vec!["SERVER TIMED OUT".to_string()],
-    };
+    let asked = rt
+        .block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await })
+        .expect("the mock node finished within the hang guard")
+        .expect("server task");
     (output, asked)
 }
 

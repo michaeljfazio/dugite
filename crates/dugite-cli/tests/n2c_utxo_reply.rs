@@ -127,7 +127,7 @@ fn run_cli_in_era(reply: Vec<u8>, era: u8, args: &[&str]) -> String {
         .expect("run dugite-cli");
     let answered = rt
         .block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await })
-        .expect("server finished")
+        .expect("the mock node finished within the hang guard")
         .expect("server task");
     assert_eq!(answered, 1, "the CLI sent exactly one UTxO query");
     assert!(

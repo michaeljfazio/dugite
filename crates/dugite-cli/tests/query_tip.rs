@@ -42,9 +42,32 @@ const QUERIES: [(&str, &[u8]); 5] = [
     ("system_start", &[0x82, 0x03, 0x81, 0x01]),
 ];
 
-async fn serve(listener: tokio::net::UnixListener, scenario: &'static str) -> Vec<String> {
+/// A node replaying `scenario`; returns the queries it was asked. `cli_exited` fires once the
+/// CLI process has exited: a CLI that never connected (a bad clock value) leaves nothing to
+/// serve, so the node returns at once instead of waiting out the hang guard.
+async fn serve(
+    listener: tokio::net::UnixListener,
+    scenario: &'static str,
+    cli_exited: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<String> {
     use dugite_network::protocol;
-    let (stream, _) = listener.accept().await.unwrap();
+    let accepted = tokio::select! {
+        biased;
+        accepted = listener.accept() => Some(accepted.unwrap().0),
+        _ = cli_exited => None,
+    };
+    let stream = match accepted {
+        Some(stream) => stream,
+        // The CLI has exited, so a connection it made is already queued.
+        None => match listener.into_std().unwrap().accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true).unwrap();
+                tokio::net::UnixStream::from_std(stream).unwrap()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Vec::new(),
+            Err(e) => panic!("accept: {e}"),
+        },
+    };
     let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(stream), false);
     let mut hs = mux.subscribe(
         protocol::PROTOCOL_HANDSHAKE,
@@ -108,7 +131,8 @@ fn run_tip(scenario: &'static str, now: &str) -> (std::process::Output, Vec<Stri
         .build()
         .unwrap();
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
-    let server = rt.spawn(serve(listener, scenario));
+    let (cli_exited, exited) = tokio::sync::oneshot::channel();
+    let server = rt.spawn(serve(listener, scenario, exited));
     let output = Command::new(BIN)
         .env("DUGITE_CLI_NOW_UNIX_SECS", now)
         .args(["query", "tip", "--socket-path"])
@@ -117,11 +141,11 @@ fn run_tip(scenario: &'static str, now: &str) -> (std::process::Output, Vec<Stri
         .arg(MAGIC.to_string())
         .output()
         .expect("run dugite-cli");
-    // The CLI may fail before it ever connects (a bad clock value); the server then waits.
-    let asked = match rt.block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await }) {
-        Ok(joined) => joined.expect("server task"),
-        Err(_) => Vec::new(),
-    };
+    let _ = cli_exited.send(());
+    let asked = rt
+        .block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await })
+        .expect("the mock node finished within the hang guard")
+        .expect("server task");
     (output, asked)
 }
 
