@@ -12,10 +12,15 @@
 //!  4. Readback `Value → Term` — to compare against the golden.
 //!  5. `name.uplc.expected` — same parse path; compared as
 //!     De-Bruijn-normalised programs.
-//!  6. `name.uplc.budget.expected` — formatted as Haskell pretty-prints
+//!  6. `name.budget.expected` — formatted as Haskell pretty-prints
 //!     `ExBudget` and string-compared.
 //!
-//! `parse error` and `evaluation failure` sentinels follow the
+//! Each vector that ships a `name.flat` input is also run in flat mode
+//! (`flat_*` tests): the flat bytes are decoded instead of parsed, and the
+//! result is compared against `name.flat.expected`, which holds the flat
+//! bytes of the expected program. The budget golden is shared.
+//!
+//! `parse/decode error` and `evaluation failure` sentinels follow the
 //! conventions established by `PlutusConformance.Common`
 //! (`shownParseError` / `shownEvaluationFailure`).
 //!
@@ -37,66 +42,123 @@ use dugite_uplc::machine::env::Env;
 use dugite_uplc::machine::step::evaluate_with_budget;
 use dugite_uplc::machine::value::rc_into_term;
 use dugite_uplc::machine::Value;
-use dugite_uplc::syn::{parse_program, ParseError};
+use dugite_uplc::syn::parse_program;
 use dugite_uplc::term::Term;
 use dugite_uplc::Program;
 use std::rc::Rc;
 
 /// Sentinel strings used by the Haskell conformance harness for
 /// negative tests (`PlutusConformance.Common.shownParseError` /
-/// `shownEvaluationFailure`).
-const SHOWN_PARSE_ERROR: &str = "parse error";
+/// `shownEvaluationFailure`). plutus 1.67 renamed the parse sentinel from
+/// `parse error` to `parse/decode error`: it now also covers `.flat` inputs
+/// that fail to decode, and textual programs with a free variable.
+const SHOWN_PARSE_ERROR: &str = "parse/decode error";
 const SHOWN_EVAL_FAILURE: &str = "evaluation failure";
 
-/// Per-test entry point invoked by the build-script-generated test
-/// functions. `corpus_rel` is the test directory relative to
-/// `tests/conformance/`, used purely for diagnostics.
+/// What a golden `.expected` file says the program does.
+#[derive(Debug, PartialEq, Eq)]
+enum Expected {
+    ParseError,
+    EvalFailure,
+    Program(Program),
+}
+
+/// Textual vector: `<name>.uplc` against `<name>.uplc.expected` and
+/// `<name>.budget.expected`. Mirrors `getInputProg Textual`: an input that
+/// does not look like a program is a parse error without being parsed; one
+/// that parses but has a free variable is a decode error, because the
+/// Haskell evaluator de-Bruijnifies before it runs.
 fn run_conformance_test(
     corpus_rel: &str,
     input_src: &str,
     expected_src: &str,
     expected_budget: &str,
 ) {
-    // The expected outputs are golden files. Trim trailing newlines so
-    // sentinels match regardless of file-end conventions, but leave the
-    // body alone — the textual programs may legitimately contain
-    // whitespace.
-    let expected_src_trim = expected_src.trim_end_matches('\n').trim_end();
-    let expected_budget_trim = expected_budget.trim_end_matches('\n').trim_end();
-    let expected_kind = classify(expected_src_trim);
+    let input = if looks_like_uplc_program(input_src) {
+        parse_program(input_src).ok().filter(|p| is_closed(&p.term, 0))
+    } else {
+        None
+    };
+    let expected_trim = expected_src.trim_end();
+    let expected = if looks_like_uplc_program(expected_trim) {
+        Expected::Program(parse_program(expected_src).unwrap_or_else(|e| {
+            panic!(
+                "[{corpus_rel}] could not parse expected golden: {} (at {})",
+                e.message, e.offset,
+            )
+        }))
+    } else {
+        expected_marker(corpus_rel, expected_trim)
+    };
+    check(corpus_rel, input, expected, expected_budget);
+}
 
-    // Step 1: parse the input. A parse error here is what the corpus
-    // calls a "parse error".
-    let parsed: Result<Program, ParseError> = parse_program(input_src);
-    let input_prog = match parsed {
-        Ok(p) => p,
-        Err(_e) => {
-            assert_eq!(
-                expected_kind,
-                ExpectKind::ParseError,
-                "[{corpus_rel}] input did not parse, but expected {expected_src_trim:?}",
-            );
-            assert_eq!(
-                expected_budget_trim, SHOWN_PARSE_ERROR,
-                "[{corpus_rel}] budget golden disagrees with eval golden \
-                 (parse error path)",
-            );
-            return;
-        }
+/// Flat vector: `<name>.flat` against `<name>.flat.expected` (flat bytes of
+/// the result, or the UTF-8 failure marker) and the shared
+/// `<name>.budget.expected`. Mirrors `getInputProg Flat` /
+/// `decodeFlatExpected`: an empty input is a parse error, and decoding is
+/// unrestricted (`UnrestrictedProgram`: no protocol-version gating of
+/// builtins) followed by a full free-variable check. The `Program` decoder's
+/// own rule that `constr`/`case` need program version >= 1.1.0 still applies.
+fn run_flat_conformance_test(
+    corpus_rel: &str,
+    input: &[u8],
+    expected: &[u8],
+    expected_budget: &str,
+) {
+    let input = if input.is_empty() {
+        None
+    } else {
+        Program::from_flat(input)
+            .ok()
+            .filter(|p| constr_case_allowed(p) && is_closed(&p.term, 0))
+    };
+    let expected = match std::str::from_utf8(expected) {
+        Ok(t) if t == SHOWN_PARSE_ERROR => Expected::ParseError,
+        Ok(t) if t == SHOWN_EVAL_FAILURE => Expected::EvalFailure,
+        _ => Expected::Program(Program::from_flat(expected).unwrap_or_else(|e| {
+            panic!("[{corpus_rel}] could not decode expected flat golden: {e}")
+        })),
+    };
+    check(corpus_rel, input, expected, expected_budget);
+}
+
+fn expected_marker(corpus_rel: &str, marker: &str) -> Expected {
+    match marker {
+        SHOWN_PARSE_ERROR => Expected::ParseError,
+        SHOWN_EVAL_FAILURE => Expected::EvalFailure,
+        other => panic!("[{corpus_rel}] unrecognised golden marker {other:?}"),
+    }
+}
+
+/// Evaluate `input` (`None` = parse/decode failure) and compare the outcome
+/// and its budget against the goldens.
+fn check(corpus_rel: &str, input: Option<Program>, expected: Expected, expected_budget: &str) {
+    let expected_budget_trim = expected_budget.trim_end();
+
+    let Some(input_prog) = input else {
+        assert_eq!(
+            expected,
+            Expected::ParseError,
+            "[{corpus_rel}] input did not parse/decode, but the golden expected otherwise",
+        );
+        assert_eq!(
+            expected_budget_trim, SHOWN_PARSE_ERROR,
+            "[{corpus_rel}] budget golden disagrees with eval golden (parse/decode error path)",
+        );
+        return;
     };
 
-    // Step 2: evaluate in Haskell "counting" mode (unbounded budget).
-    // The corpus's "evaluation failure" tests fail by other means
-    // (type mismatch, builtin failure, etc.) — never by budget exhaustion.
-    // Counting mode mirrors `evaluateCekNoEmit` in counting mode: costs
-    // accumulate with saturation but never block evaluation.
-    let mut tracker = BudgetTracker::new_counting();
-    // Conformance tests don't exercise trace output — pass `None` to
-    // discard any `trace` builtin emissions (mirrors `evaluateCekNoEmit`).
+    // Evaluate in Haskell "counting" mode (unbounded budget). The corpus's
+    // "evaluation failure" tests fail by other means (type mismatch, builtin
+    // failure, etc.) — never by budget exhaustion. Counting mode mirrors
+    // `evaluateCekNoEmit` in counting mode: costs accumulate with saturation
+    // but never block evaluation. Trace output is discarded (`None`).
     //
-    // The corpus is generated against the latest (PlutusV3 / van Rossem)
-    // semantics, so use the STRICT / latest `SemanticsVariant` — its
-    // `consByteString` vectors expect the V3 range-checking behaviour.
+    // The corpus is generated against the latest semantics, so use the
+    // LATEST `SemanticsVariant` — e.g. its `consByteString` vectors expect
+    // the V3 range-checking behaviour.
+    let mut tracker = BudgetTracker::new_counting();
     let eval = evaluate_with_budget(
         input_prog.term.clone(),
         &mut tracker,
@@ -106,68 +168,43 @@ fn run_conformance_test(
 
     let value = match eval {
         Ok(v) => v,
-        Err(_) => {
+        Err(e) => {
             assert_eq!(
-                expected_kind,
-                ExpectKind::EvalFailure,
-                "[{corpus_rel}] evaluation failed but expected {expected_src_trim:?}",
+                expected,
+                Expected::EvalFailure,
+                "[{corpus_rel}] evaluation failed ({e:?}) but the golden expected otherwise",
             );
             assert_eq!(
                 expected_budget_trim, SHOWN_EVAL_FAILURE,
-                "[{corpus_rel}] budget golden disagrees with eval golden \
-                 (eval failure path)",
+                "[{corpus_rel}] budget golden disagrees with eval golden (eval failure path)",
             );
             return;
         }
     };
 
-    // Successful evaluation — verify the golden expected an actual
-    // program (not a parse/eval failure sentinel).
-    match expected_kind {
-        ExpectKind::ParseError => panic!(
-            "[{corpus_rel}] expected `parse error` but dugite-uplc \
-             accepted + evaluated the program"
-        ),
-        ExpectKind::EvalFailure => panic!(
-            "[{corpus_rel}] expected `evaluation failure` but dugite-uplc \
-             evaluated to {value:?}"
-        ),
-        ExpectKind::Program => {}
-    }
+    let expected_prog = match expected {
+        Expected::Program(p) => p,
+        other => panic!("[{corpus_rel}] expected {other:?} but dugite-uplc evaluated to {value:?}"),
+    };
 
-    // Step 4: readback Value → Term.
+    // Readback Value → Term. Both sides are in De Bruijn form, so equality
+    // is alpha-equivalence.
     let result_term =
         readback(value).unwrap_or_else(|why| panic!("[{corpus_rel}] readback unsupported: {why}"));
-
-    // Step 5: parse the expected golden and compare against the
-    // result. Both sides are in De Bruijn form (the parser converts
-    // names away during parsing), so equality is alpha-equivalence.
-    let expected_prog = parse_program(expected_src).unwrap_or_else(|e| {
-        panic!(
-            "[{corpus_rel}] could not parse expected golden: {} (at {})",
-            e.message, e.offset,
-        )
-    });
-
     let actual_prog = Program {
         version: input_prog.version,
         term: result_term,
     };
-
     assert_eq!(
         actual_prog, expected_prog,
         "[{corpus_rel}] result program disagrees with golden\n  \
          actual:   {actual_prog:?}\n  expected: {expected_prog:?}",
     );
 
-    // Step 6: compare budget. Haskell pretty-prints `ExBudget` as
-    //   ({cpu: <n>
-    //   | mem: <n>})
-    // (newline + pipe between the two fields). The corpus golden
-    // files use this exact format.
+    // Haskell pretty-prints `ExBudget` as `({cpu: <n>\n| mem: <n>})`; the
+    // golden files use this exact format.
     let consumed = tracker.consumed();
     let actual_budget = format!("({{cpu: {}\n| mem: {}}})", consumed.cpu, consumed.mem);
-
     assert_eq!(
         actual_budget.trim_end(),
         expected_budget_trim,
@@ -175,18 +212,81 @@ fn run_conformance_test(
     );
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ExpectKind {
-    ParseError,
-    EvalFailure,
-    Program,
+/// `PlutusConformance.Common.looksLikeUplcProgram`: after leading whitespace,
+/// `--` line comments and (nested) `{- -}` block comments, the text starts
+/// with `(` followed — after the same skipping — by `program`.
+fn looks_like_uplc_program(t: &str) -> bool {
+    let rest = skip_comments_and_space(t);
+    match rest.strip_prefix('(') {
+        Some(after) => skip_comments_and_space(after).starts_with("program"),
+        None => false,
+    }
 }
 
-fn classify(expected_trim: &str) -> ExpectKind {
-    match expected_trim {
-        SHOWN_PARSE_ERROR => ExpectKind::ParseError,
-        SHOWN_EVAL_FAILURE => ExpectKind::EvalFailure,
-        _ => ExpectKind::Program,
+fn skip_comments_and_space(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if s.starts_with("--") {
+            s = s.find('\n').map_or("", |i| &s[i..]);
+        } else if let Some(mut rest) = s.strip_prefix("{-") {
+            // Skip a nested block comment; an unterminated one consumes
+            // everything (Haskell gives up and returns the empty text).
+            let mut depth = 1u32;
+            while depth > 0 {
+                if let Some(r) = rest.strip_prefix("{-") {
+                    depth += 1;
+                    rest = r;
+                } else if let Some(r) = rest.strip_prefix("-}") {
+                    depth -= 1;
+                    rest = r;
+                } else if let Some(c) = rest.chars().next() {
+                    rest = &rest[c.len_utf8()..];
+                } else {
+                    break;
+                }
+            }
+            s = rest;
+        } else {
+            return s;
+        }
+    }
+}
+
+/// The flat `Program` decoder rejects `constr` and `case` anywhere in a
+/// program that declares a version below 1.1.0 (the rule dugite applies on
+/// chain in `flat::term::validate_program_decoder_rules`, together with the
+/// protocol-version rules that `UnrestrictedProgram` turns off).
+fn constr_case_allowed(p: &Program) -> bool {
+    fn has_constr_or_case(t: &Term) -> bool {
+        match t {
+            Term::Constr { .. } | Term::Case { .. } => true,
+            Term::Lam(b) | Term::Force(b) | Term::Delay(b) => has_constr_or_case(b),
+            Term::App(f, a) => has_constr_or_case(f) || has_constr_or_case(a),
+            Term::Var(_) | Term::Const(_) | Term::Builtin(_) | Term::Error => false,
+        }
+    }
+    let (major, minor, _) = &p.version;
+    let at_least_1_1 = *major > 1u32.into() || (*major == 1u32.into() && *minor >= 1u32.into());
+    at_least_1_1 || !has_constr_or_case(&p.term)
+}
+
+/// Every `Var` refers to an enclosing binder, through EVERY constructor.
+/// This is the conformance harness's `deBruijnTerm`/`unDeBruijnTerm`
+/// check, which traverses `Constr` and `Case` too. It is deliberately not
+/// `dugite_uplc::scope_check::check_scope`, which mirrors the on-chain
+/// `checkScope` and does not look inside `Constr`/`Case`.
+fn is_closed(term: &Term, lvl: u64) -> bool {
+    match term {
+        Term::Var(i) => *i >= 1 && *i <= lvl,
+        Term::Lam(body) => is_closed(body, lvl + 1),
+        Term::App(f, a) => is_closed(f, lvl) && is_closed(a, lvl),
+        Term::Force(b) | Term::Delay(b) => is_closed(b, lvl),
+        Term::Constr { args, .. } => args.iter().all(|a| is_closed(a, lvl)),
+        Term::Case {
+            scrutinee,
+            branches,
+        } => is_closed(scrutinee, lvl) && branches.iter().all(|b| is_closed(b, lvl)),
+        Term::Const(_) | Term::Builtin(_) | Term::Error => true,
     }
 }
 
