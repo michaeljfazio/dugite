@@ -2513,7 +2513,11 @@ mod tests {
     #[test]
     fn load_refuses_a_flat_config_without_any_one_genesis_file() {
         let shipped: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(repo_root().join("config/preprod/config.json")).unwrap(),
+            &std::fs::read_to_string(
+                repo_root()
+                    .join("crates/dugite-node/tests/fixtures/flat-config/preprod.config.json"),
+            )
+            .unwrap(),
         )
         .unwrap();
         for key in [
@@ -2590,11 +2594,13 @@ mod tests {
             if !path.exists() {
                 continue;
             }
-            // The setting lives under `Protocol` (or at the top level).
+            // The setting lives under `Configuration.Protocol` in an envelope,
+            // under `Protocol` or at the top level in the flat form.
             let json: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            let configured = json["Protocol"]["RequiresNetworkMagic"]
+            let configured = json["Configuration"]["Protocol"]["RequiresNetworkMagic"]
                 .as_str()
+                .or_else(|| json["Protocol"]["RequiresNetworkMagic"].as_str())
                 .or_else(|| json["RequiresNetworkMagic"].as_str())
                 // absent: the node's default (`default_requires_network_magic`)
                 .or(Some("RequiresMagic"));

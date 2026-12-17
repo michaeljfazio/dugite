@@ -14,10 +14,12 @@ Dugite can connect to any Cardano network. Each network is identified by a uniqu
 
 The repository ships complete, self-contained config and topology files for all
 three networks under `config/<network>/`, alongside the genesis files they
-reference:
+reference. They are the files cardano-node 11.2.4 ships (the `cardano-config`
+envelope format, the topology and the peer snapshot), byte for byte, except for
+the differences listed in `config/README.md`:
 
 ```
-config/mainnet/{config,topology,byron-genesis,shelley-genesis,alonzo-genesis,conway-genesis}.json
+config/mainnet/{config,topology,peer-snapshot,byron-genesis,shelley-genesis,alonzo-genesis,conway-genesis}.json
 config/preview/{...}
 config/preprod/{...}
 ```
@@ -64,20 +66,16 @@ Create a `topology-mainnet.json`:
 {
   "bootstrapPeers": [
     { "address": "backbone.cardano.iog.io", "port": 3001 },
-    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 },
-    { "address": "backbone.mainnet.emurgornd.com", "port": 3001 }
+    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 }
   ],
-  "localRoots": [],
+  "localRoots": [
+    { "accessPoints": [], "advertise": false, "trustable": false, "valency": 1 }
+  ],
+  "peerSnapshotFile": "peer-snapshot.json",
   "publicRoots": [
-    {
-      "accessPoints": [
-        { "address": "backbone.cardano.iog.io", "port": 3001 },
-        { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 }
-      ],
-      "advertise": false
-    }
+    { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 0
+  "useLedgerAfterSlot": 200620811
 }
 ```
 
@@ -105,10 +103,11 @@ dugite-node run \
 > cardano-node 10.x will reject the connection with a version mismatch. Use
 > cardano-node 11.0.1+ for any preview peer or soak rig.
 
-Create a `config-preview.json`. The shipped `config/preview/config.json` sets
-`ExperimentalHardForksEnabled: true`, which makes the node signal `ProtVer 12 0`
-and accept on-chain protocol versions up to 12, rather than the default
-`ProtVer 11 0` / max 11:
+Create a `config-preview.json`. The shipped `config/preview/config.json` is
+cardano-node 11.2.4's, which leaves `ExperimentalHardForksEnabled` off: the node
+signals `ProtVer 11 0` and accepts on-chain protocol versions up to 11. Setting
+`ExperimentalHardForksEnabled: true` makes it signal `ProtVer 12 0` and accept
+versions up to 12:
 
 ```json
 {
@@ -130,15 +129,11 @@ Create a `topology-preview.json`:
   "localRoots": [
     { "accessPoints": [], "advertise": false, "trustable": false, "valency": 1 }
   ],
+  "peerSnapshotFile": "peer-snapshot.json",
   "publicRoots": [
-    {
-      "accessPoints": [
-        { "address": "preview-node.play.dev.cardano.org", "port": 3001 }
-      ],
-      "advertise": false
-    }
+    { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 102729600
+  "useLedgerAfterSlot": 125712163
 }
 ```
 
@@ -177,15 +172,11 @@ Create a `topology-preprod.json`:
   "localRoots": [
     { "accessPoints": [], "advertise": false, "trustable": false, "valency": 1 }
   ],
+  "peerSnapshotFile": "peer-snapshot.json",
   "publicRoots": [
-    {
-      "accessPoints": [
-        { "address": "preprod-node.play.dev.cardano.org", "port": 3001 }
-      ],
-      "advertise": false
-    }
+    { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 76723200
+  "useLedgerAfterSlot": 136598413
 }
 ```
 
@@ -246,8 +237,8 @@ The metrics port is the one that is easy to miss, because it does not appear on
 the command line unless you put it there. Dugite's default is **12796**
 (deliberately offset from cardano-node's 12798 so the two can coexist), so two
 Dugite nodes started without `--metrics-port` or a `MetricsPort` config field
-will collide on it. The shipped configs pre-assign distinct ports: mainnet 12800,
-preview 12796, preprod 12799.
+will collide on it. The shipped configs pre-assign distinct ports: mainnet 12800
+and preprod 12799 through a `MetricsPort` key, preview 12796 by default.
 
 By default a metrics bind failure is logged and the node keeps running. Pass
 `--require-metrics` to make it a fatal startup error instead, which is what you

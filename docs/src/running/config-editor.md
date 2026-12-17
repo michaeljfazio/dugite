@@ -26,6 +26,12 @@ cp target/release/dugite-config /usr/local/bin/
 > **Argument shape:** `get` and `set` take the key (and value) as **positional**
 > arguments and the file as a `--config` flag — not the other way round.
 
+> **Shipped configs.** The files under `config/<network>/` are cardano-node's
+> `cardano-config` envelope (`{"Version": 2, "Configuration": {...}}`), which
+> the editor does not read: it works on the flat form, whose keys sit at the top
+> level. Use it on a flat config, or on an envelope's flat equivalent; do not
+> save over a shipped file, which `config/cardano-node-release.manifest` pins.
+
 ### edit
 
 ```bash

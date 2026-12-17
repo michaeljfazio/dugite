@@ -8,7 +8,7 @@ configs in (see [cardano-node 11.2 enveloped configs](#cardano-node-112-envelope
 
 ## Configuration File Format
 
-The configuration file uses PascalCase keys (matching the cardano-node convention). This is `config/preview/config.json` as shipped in the repository:
+The configuration file uses PascalCase keys (matching the cardano-node convention). The files shipped under `config/<network>/` are cardano-node 11.2.4's own, in the `cardano-config` envelope (see [cardano-node 11.2 enveloped configs](#cardano-node-112-enveloped-configs)); `config/cardano-node-release.manifest` pins them. This is the same kind of file in the flat form, the one dugite shipped before:
 
 ```json
 {

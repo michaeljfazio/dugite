@@ -103,8 +103,8 @@ topology:
           port: 3001
       advertise: false
   # -- Slot after which to use ledger-based peer discovery.
-  # mainnet=0, preview=102729600, preprod=76723200.
-  useLedgerAfterSlot: 102729600
+  # cardano-node 11.2.4's: mainnet=200620811, preview=125712163, preprod=136598413.
+  useLedgerAfterSlot: 125712163
 
 # -- Mithril snapshot import for fast initial sync
 mithril:

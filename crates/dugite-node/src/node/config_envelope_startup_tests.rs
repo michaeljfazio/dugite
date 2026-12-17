@@ -25,6 +25,16 @@ fn repo_root() -> PathBuf {
         .expect("repo root")
 }
 
+/// dugite's pre-envelope flat network config for `network`: the files
+/// `config/<network>/config.json` held before they became cardano-node 11.2.4's
+/// enveloped ones. The flat dialect is still read (cardano-node 11.2.x reads it
+/// too), so these keep it covered.
+fn flat_fixture(network: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/flat-config")
+        .join(format!("{network}.config.json"))
+}
+
 fn fixture_dir(network: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/cardano-config-v2")
@@ -162,16 +172,26 @@ async fn the_11_2_preview_envelope_starts_a_preview_node() {
     );
 }
 
-/// dugite's own flat configs still start a node on the same network as the
+/// dugite's flat configs still start a node on the same network as the
 /// published envelopes do.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_shipped_flat_configs_start_the_same_networks() {
+async fn the_flat_configs_start_the_same_networks() {
     for network in ["mainnet", "preprod", "preview"] {
-        let flat = start(
+        let flat = start(network, &flat_fixture(network));
+        assert_identity(network, &flat);
+    }
+}
+
+/// The configs dugite ships (`config/<network>/config.json`, cardano-node
+/// 11.2.4's enveloped ones) start a node on the network they are named for.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shipped_configs_start_the_same_networks() {
+    for network in ["mainnet", "preprod", "preview"] {
+        let shipped = start(
             network,
             &repo_root().join("config").join(network).join("config.json"),
         );
-        assert_identity(network, &flat);
+        assert_identity(network, &shipped);
     }
 }
 
@@ -188,8 +208,7 @@ fn envelope_and_flat_configs_pin_the_same_geneses() {
         ("preview", fixture_dir("preview").join("config.json")),
     ] {
         let e = NodeConfig::load(&envelope).expect("envelope loads");
-        let f = NodeConfig::load(&repo_root().join("config").join(network).join("config.json"))
-            .expect("flat config loads");
+        let f = NodeConfig::load(&flat_fixture(network)).expect("flat config loads");
         let hashes = |c: &NodeConfig| {
             [
                 c.byron_genesis_hash.clone(),
@@ -261,10 +280,10 @@ async fn startup_refuses_a_dijkstra_genesis_it_cannot_load() {
 
 // ── The Dijkstra genesis, on the shipped preview config ───────────────────────
 //
-// `config/preview/config.json` sets `ExperimentalHardForksEnabled: true` and
-// names no Dijkstra genesis. It must keep starting (covered by
-// `the_shipped_flat_configs_start_the_same_networks`); the tests below add a
-// `DijkstraGenesisFile` to it.
+// The flat preview config (`tests/fixtures/flat-config/preview.config.json`)
+// sets `ExperimentalHardForksEnabled: true` and names no Dijkstra genesis. It
+// must keep starting (covered by `the_flat_configs_start_the_same_networks`);
+// the tests below add a `DijkstraGenesisFile` to it.
 
 const DIJKSTRA_GENESIS: &str = r#"{
     "maxRefScriptSizePerBlock": 1048576,
@@ -273,14 +292,13 @@ const DIJKSTRA_GENESIS: &str = r#"{
     "refScriptCostMultiplier": 1.2
 }"#;
 
-/// Start a node on the shipped preview flat config with a `DijkstraGenesisFile`
+/// Start a node on the preview flat config with a `DijkstraGenesisFile`
 /// holding `dijkstra`, and `ExperimentalHardForksEnabled` set to `experimental`.
 fn start_preview_with_dijkstra(dijkstra: &str, experimental: bool) -> anyhow::Result<Node> {
-    let (dir, config_path, mut config) =
-        stage("preview", &repo_root().join("config/preview/config.json"));
+    let (dir, config_path, mut config) = stage("preview", &flat_fixture("preview"));
     assert!(
         config.experimental_hard_forks_enabled,
-        "the shipped preview config sets ExperimentalHardForksEnabled"
+        "the flat preview config sets ExperimentalHardForksEnabled"
     );
     std::fs::write(dir.path().join("dijkstra-genesis.json"), dijkstra).expect("write");
     config.dijkstra_genesis_file = Some("dijkstra-genesis.json".into());
@@ -439,7 +457,7 @@ fn forges(network: &str, config_file: &Path, section: Option<&str>, non_producin
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_flat_config_with_start_as_non_producing_node_does_not_forge() {
-    let flat = repo_root().join("config/preview/config.json");
+    let flat = flat_fixture("preview");
     assert!(
         forges("preview", &flat, None, false),
         "control: the credentials load and the node forges without the setting"

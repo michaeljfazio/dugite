@@ -2331,7 +2331,13 @@ mod real_genesis_files_tests {
         let cfg: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(path(net, "config.json")).unwrap())
                 .unwrap();
-        cfg[key].as_str().unwrap().to_string()
+        // The shipped configs are cardano-node's `cardano-config` envelope, which
+        // keeps the pairs under `Configuration.Protocol`.
+        cfg["Configuration"]["Protocol"][key]
+            .as_str()
+            .or_else(|| cfg[key].as_str())
+            .unwrap_or_else(|| panic!("{net}: config.json pins no {key}"))
+            .to_string()
     }
 
     #[test]

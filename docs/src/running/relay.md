@@ -59,7 +59,8 @@ A relay topology combines public peer discovery with a local root pointing to yo
   "publicRoots": [
     { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 102729600
+  "peerSnapshotFile": "peer-snapshot.json",
+  "useLedgerAfterSlot": 125712163
 }
 ```
 
@@ -69,8 +70,7 @@ A relay topology combines public peer discovery with a local root pointing to yo
 {
   "bootstrapPeers": [
     { "address": "backbone.cardano.iog.io", "port": 3001 },
-    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 },
-    { "address": "backbone.mainnet.emurgornd.com", "port": 3001 }
+    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 }
   ],
   "localRoots": [
     {
@@ -84,10 +84,11 @@ A relay topology combines public peer discovery with a local root pointing to yo
       "behindFirewall": true
     }
   ],
+  "peerSnapshotFile": "peer-snapshot.json",
   "publicRoots": [
     { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 177724800
+  "useLedgerAfterSlot": 200620811
 }
 ```
 
@@ -163,7 +164,7 @@ sudo ufw enable
 
 ## Monitoring
 
-Dugite exposes Prometheus metrics on the port pinned by your config's `MetricsPort` field — 12796 for preview, 12799 for preprod, 12800 for mainnet in the shipped configs. The built-in fallback when the field is absent is 12796. Key metrics to watch on a relay:
+Dugite exposes Prometheus metrics on the port pinned by your config's `MetricsPort` field — 12796 for preview (the built-in default), 12799 for preprod, 12800 for mainnet in the shipped configs. The built-in fallback when the field is absent is 12796. Key metrics to watch on a relay:
 
 | Metric | What it tells you |
 |--------|-------------------|

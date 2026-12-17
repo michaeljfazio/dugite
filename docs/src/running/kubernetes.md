@@ -178,7 +178,7 @@ topology:
         - address: preview-node.play.dev.cardano.org
           port: 3001
       advertise: false
-  useLedgerAfterSlot: 102729600   # mainnet=0, preview=102729600, preprod=76723200
+  useLedgerAfterSlot: 125712163   # mainnet=200620811, preview=125712163, preprod=136598413
 ```
 
 ### Peer targets and governor tuning

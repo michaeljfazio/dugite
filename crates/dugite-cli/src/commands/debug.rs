@@ -180,12 +180,22 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
     let mut any_checked = false;
     let mut any_failed = false;
 
+    // cardano-node 11.2 publishes its configs as a `cardano-config` envelope
+    // (`{"Version": 2, "Configuration": {"Protocol": {...}}}`), which keeps the
+    // genesis pairs under `Configuration.Protocol`. The flat form keeps them at
+    // the top level. A file with a `Configuration` key is an envelope, as
+    // cardano-node's `classifyConfigurationFile` decides.
+    let genesis_keys = match config.get("Configuration") {
+        Some(c) => c.get("Protocol").unwrap_or(c),
+        None => &config,
+    };
+
     for (era_name, file_key) in ERAS {
         let hash_key = format!("{era_name}GenesisHash");
-        let Some(file_rel) = config.get(file_key).and_then(|v| v.as_str()) else {
+        let Some(file_rel) = genesis_keys.get(file_key).and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(expected_hash) = config.get(&hash_key).and_then(|v| v.as_str()) else {
+        let Some(expected_hash) = genesis_keys.get(&hash_key).and_then(|v| v.as_str()) else {
             println!("{era_name}: {file_key} present but {hash_key} missing — SKIPPED");
             continue;
         };
@@ -478,14 +488,65 @@ mod tests {
             .parent()
             .and_then(|p| p.parent())
             .expect("crate is two levels below the repo root");
-        let config_path = repo_root.join("config/preprod/config.json");
-        if !config_path.exists() {
-            // Not every checkout carries the config/ tree (e.g. a crates-only
-            // publish) — skip rather than fail on an environment difference.
-            return;
+        for network in ["mainnet", "preview", "preprod"] {
+            let config_path = repo_root.join(format!("config/{network}/config.json"));
+            if !config_path.exists() {
+                // Not every checkout carries the config/ tree (e.g. a crates-only
+                // publish) — skip rather than fail on an environment difference.
+                return;
+            }
+            // The shipped configs are cardano-node's enveloped ones: the
+            // genesis pairs sit under `Configuration.Protocol`.
+            cmd_check_node_configuration(&config_path).unwrap_or_else(|e| {
+                panic!(
+                    "{network}'s real config.json must pass its own declared genesis hashes: {e}"
+                )
+            });
         }
-        cmd_check_node_configuration(&config_path)
-            .expect("preprod's real config.json must pass its own declared genesis hashes");
+    }
+
+    /// The flat form keeps the genesis pairs at the top level; the envelope
+    /// keeps them under `Configuration.Protocol`. Both are checked, and a hash
+    /// that does not match is refused in each.
+    #[test]
+    fn check_node_configuration_reads_both_config_dialects() {
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = br#"{"a":1}"#;
+        std::fs::write(dir.path().join("g.json"), genesis).unwrap();
+        let hash = blake2b_256(genesis).to_hex();
+        let bad = "0".repeat(64);
+        let cases = [
+            // (config body, passes)
+            (
+                format!(r#"{{"ConwayGenesisFile":"g.json","ConwayGenesisHash":"{hash}"}}"#),
+                true,
+            ),
+            (
+                format!(r#"{{"ConwayGenesisFile":"g.json","ConwayGenesisHash":"{bad}"}}"#),
+                false,
+            ),
+            (
+                format!(
+                    r#"{{"Version":2,"Configuration":{{"Protocol":{{"ConwayGenesisFile":"g.json","ConwayGenesisHash":"{hash}"}}}}}}"#
+                ),
+                true,
+            ),
+            (
+                format!(
+                    r#"{{"Version":2,"Configuration":{{"Protocol":{{"ConwayGenesisFile":"g.json","ConwayGenesisHash":"{bad}"}}}}}}"#
+                ),
+                false,
+            ),
+        ];
+        for (i, (body, passes)) in cases.iter().enumerate() {
+            let path = dir.path().join(format!("c{i}.json"));
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(
+                cmd_check_node_configuration(&path).is_ok(),
+                *passes,
+                "case {i}: {body}"
+            );
+        }
     }
 
     #[test]
