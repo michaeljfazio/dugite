@@ -1701,7 +1701,8 @@ impl Mempool {
 
             if !all_children.is_empty() {
                 // Batch: collect all keys before acquiring fee_index write lock once.
-                let mut child_keys: PoolVec<FeeDensityKey> = PoolVec::with_capacity(all_children.len());
+                let mut child_keys: PoolVec<FeeDensityKey> =
+                    PoolVec::with_capacity(all_children.len());
                 let mut child_count: usize = 0;
                 let mut child_byte_total: usize = 0;
                 let mut child_measure_total: usize = 0;
