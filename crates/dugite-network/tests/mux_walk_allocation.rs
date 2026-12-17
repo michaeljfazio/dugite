@@ -45,18 +45,14 @@ fn walking_48_mib_of_nesting_headers_allocates_a_bounded_amount() {
         let buf = vec![byte; LEN];
         let base = LIVE.load(Ordering::SeqCst);
         PEAK.store(base, Ordering::SeqCst);
-        let start = std::time::Instant::now();
         let boundary = try_decode_cbor_boundary(&buf);
-        let elapsed = start.elapsed();
         let peak = PEAK.load(Ordering::SeqCst).saturating_sub(base);
         assert_eq!(boundary, None, "byte {byte:#04x}");
         assert!(
             peak <= 64 * 1024,
             "byte {byte:#04x}: the walk allocated {peak} bytes for a {LEN}-byte buffer"
         );
-        assert!(
-            elapsed < std::time::Duration::from_secs(2),
-            "byte {byte:#04x}: the walk took {elapsed:?}"
-        );
+        // The work bound (bytes read before the refusal) is asserted, as a count,
+        // in `codec.rs`'s `cbor_boundary_walk_of_48_mib_of_headers_fails_fast`.
     }
 }

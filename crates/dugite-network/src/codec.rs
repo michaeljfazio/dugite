@@ -416,18 +416,25 @@ mod tests {
 
     /// A buffer at the BlockFetch ingress limit (48 MiB) of nested-array headers must
     /// be refused after a bounded amount of work and memory, not walked into a work
-    /// stack as large as the buffer. Measured with a counting allocator in
-    /// `tests/mux_walk_allocation.rs`; here the time bound is asserted.
+    /// stack as large as the buffer. Memory is measured with a counting allocator in
+    /// `tests/mux_walk_allocation.rs`; here the work: the walk reads one header per
+    /// level, so it must stop within the first few headers past the depth bound
+    /// instead of reading the buffer (a count, not a clock, so CPU load cannot fail it).
     #[test]
     fn cbor_boundary_walk_of_48_mib_of_headers_fails_fast() {
-        for byte in [0x81u8, 0xC0] {
-            let buf = vec![byte; 48 * 1024 * 1024];
-            let start = std::time::Instant::now();
+        const LEN: usize = 48 * 1024 * 1024;
+        // At most two bytes a level (a map header and its key), for the levels up
+        // to one past the bound.
+        const BOUND: usize = 2 * (MAX_CBOR_DEPTH + 2);
+        for byte in [0x81u8, 0xC0, 0x9f, 0xa1] {
+            let buf = vec![byte; LEN];
             assert_eq!(try_decode_cbor_boundary(&buf), None);
+            let mut dec = Decoder::new(&buf);
+            assert!(skip_cbor_value(&mut dec).is_err(), "byte {byte:#04x}");
+            let consumed = dec.position();
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(2),
-                "walk took {:?}",
-                start.elapsed()
+                consumed <= BOUND,
+                "byte {byte:#04x}: the walk read {consumed} of {LEN} bytes before refusing"
             );
         }
     }
