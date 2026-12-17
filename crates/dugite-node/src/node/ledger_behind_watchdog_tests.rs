@@ -44,19 +44,21 @@ async fn put_chain_db_ahead_as(h: &Harness, tip: (u64, Hash32), hash: Hash32) ->
 
 /// Wait until the ChainDB selection ends at `point` (the cut happened).
 async fn wait_for_selection_at(h: &Harness, point: &Point) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while h.chain_db_tip_point().await != *point {
         assert!(
-            std::time::Instant::now() < deadline,
+            tokio::time::Instant::now() < deadline,
             "the cut never happened"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
+/// Polls on the tokio clock, so on a paused clock `wait` is watchdog time, not
+/// wall time.
 async fn halted_within(h: &Harness, wait: Duration) -> bool {
-    let deadline = std::time::Instant::now() + wait;
-    while std::time::Instant::now() < deadline {
+    let deadline = tokio::time::Instant::now() + wait;
+    while tokio::time::Instant::now() < deadline {
         if h.node.ledger_halted().is_some() {
             return true;
         }
@@ -69,6 +71,40 @@ async fn watched_harness() -> (Harness, (u64, Hash32)) {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let tip = h.bootstrap(Era::Conway, PV).await;
     (h, tip)
+}
+
+/// The tests whose claim is about watchdog TIME (a tick cadence against a tick
+/// count) run on a paused clock, where CPU load cannot stretch the gap between
+/// two of the test's steps into extra watchdog ticks. A paused clock needs a
+/// current-thread runtime, on which block apply (`block_in_place`) cannot run,
+/// so the ledger tip is set by hand to a block stored as the ChainDB tip,
+/// which is the state the bootstrap apply leaves behind.
+async fn paused_harness() -> (Harness, (u64, Hash32)) {
+    let h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let hash = Hash32::from_bytes([0x11; 32]);
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(hash, SlotNo(1), BlockNo(1), Hash32::ZERO, vec![0xff])
+        .expect("store");
+    let tip = Point::Specific(SlotNo(1), hash);
+    h.node.ledger_state.write().await.tip.point = tip.clone();
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        tip,
+        "the ledger is at the tip"
+    );
+    (h, (1, hash))
+}
+
+/// The ChainDB selection ends at the block `put_chain_db_ahead` stored.
+async fn assert_selection_ahead(h: &Harness, slot: u64) {
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(slot), ahead_hash()),
+        "the ChainDB selection is at the stored block"
+    );
 }
 
 fn start(h: &Harness) -> tokio::sync::watch::Sender<bool> {
@@ -176,10 +212,11 @@ async fn a_ledger_off_the_chain_is_told_to_reimport_not_restart() {
 
 /// A ledger that keeps moving, however slowly, is never halted: every changed tip
 /// resets the count.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_slowly_progressing_ledger_is_not_halted() {
-    let (h, tip) = watched_harness().await;
-    put_chain_db_ahead(&h, tip).await;
+    let (h, tip) = paused_harness().await;
+    let slot = put_chain_db_ahead(&h, tip).await;
+    assert_selection_ahead(&h, slot).await;
     let _tx = start(&h);
     for i in 1..=15u64 {
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -193,10 +230,11 @@ async fn a_slowly_progressing_ledger_is_not_halted() {
 }
 
 /// Under a Genesis limit on eagerness the ledger is held back on purpose.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_ledger_held_back_by_the_loe_is_not_halted() {
-    let (mut h, tip) = watched_harness().await;
-    put_chain_db_ahead(&h, tip).await;
+    let (mut h, tip) = paused_harness().await;
+    let slot = put_chain_db_ahead(&h, tip).await;
+    assert_selection_ahead(&h, slot).await;
     let (_gsm_tx, gsm_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
         state: crate::gsm::GenesisSyncState::Syncing,
         loe_slot: Some(5),
@@ -207,6 +245,8 @@ async fn a_ledger_held_back_by_the_loe_is_not_halted() {
         !halted_within(&h, Duration::from_millis(800)).await,
         "the LoE holds the ledger back by design"
     );
+    // Nor is the selection cut back (the watchdog's step before a halt).
+    assert_selection_ahead(&h, slot).await;
 }
 
 /// An LoE that lifts after a hold longer than the timeout does not halt the node
@@ -239,13 +279,14 @@ async fn a_lifted_loe_gives_the_ledger_a_full_timeout() {
 
 /// A node idle at tip for longer than the timeout, then a block that is the
 /// ChainDB tip for a moment before the apply takes it: not a halt.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_block_arriving_after_a_long_idle_is_not_a_halt() {
-    let (h, tip) = watched_harness().await;
+    let (h, tip) = paused_harness().await;
     let _tx = start(&h);
     tokio::time::sleep(TIMEOUT * 2).await;
 
     let slot = put_chain_db_ahead(&h, tip).await;
+    assert_selection_ahead(&h, slot).await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     h.node.ledger_state.write().await.tip.point = Point::Specific(SlotNo(slot), ahead_hash());
 
@@ -253,18 +294,21 @@ async fn a_block_arriving_after_a_long_idle_is_not_a_halt() {
         !halted_within(&h, Duration::from_millis(800)).await,
         "a block applied within a few ticks of arriving must not halt the node"
     );
+    // Nor was the selection cut back under it (the watchdog's step before a halt).
+    assert_selection_ahead(&h, slot).await;
 }
 
 /// A tick that runs late (the process was frozen, or the ledger lock was held
 /// across a long apply) after a long idle sees the ChainDB ahead once: one
 /// observation is not a stall.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(start_paused = true)]
 async fn a_late_tick_after_a_freeze_is_not_a_halt() {
-    let (h, tip) = watched_harness().await;
+    let (h, tip) = paused_harness().await;
     let _tx = start(&h);
     tokio::time::sleep(TIMEOUT * 2).await;
 
     let slot = put_chain_db_ahead(&h, tip).await;
+    assert_selection_ahead(&h, slot).await;
     // Hold the ledger lock for far longer than the timeout: the tick is stuck on
     // it, then resumes the moment the lock is released.
     let guard = h.node.ledger_state.write().await;
@@ -277,6 +321,8 @@ async fn a_late_tick_after_a_freeze_is_not_a_halt() {
         !halted_within(&h, Duration::from_millis(800)).await,
         "one late tick must not halt the node"
     );
+    // Nor cut the selection back (the watchdog's step before a halt).
+    assert_selection_ahead(&h, slot).await;
 }
 
 /// A ledger at the ChainDB tip (an idle node at tip) is never halted.
