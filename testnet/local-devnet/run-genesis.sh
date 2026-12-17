@@ -1,12 +1,57 @@
 #!/usr/bin/env bash
-# Launch dugite-relay, dugite-bp, cardano-bp.
+# Launch dugite-relay, dugite-bp and cardano-bp (all Genesis mode; cardano-bp is
+# the pinned cardano-node 11.2.4), then fail unless
+# every relay reaches GSM CaughtUp within the window (see the GSM check below).
 # Logs to logs/<node>.log; PIDs to state/<node>.pid.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-. "$SCRIPT_DIR/lib/common.sh"
 
-log_info "=== Local devnet run ==="
+# ---- Pinned oracle: cardano-node 11.2.4 ----
+#
+# This round compares dugite's Genesis-mode relay with cardano-node 11.2.4's,
+# so it runs the durable 11.2.4 release copy in LD_GENESIS_ORACLE_DIR
+# (default $HOME/.cache/dugite-oracle/cardano-node-11.2.4): cardano-node and
+# cardano-cli from its bin/, which also holds the dylibs they load.
+# lib/common.sh selects oracle binaries from CARDANO_NODE_BIN /
+# CARDANO_CLI_BIN when it is sourced, so they are set here, before it. Setting
+# either one to a binary outside that directory is refused: the checksum
+# manifest below would not cover it. The devnet must have been set up with the
+# same pair (require_oracle_matches_setup checks this), i.e.
+#   CARDANO_NODE_BIN=<dir>/bin/cardano-node CARDANO_CLI_BIN=<dir>/bin/cardano-cli ./setup.sh
+LD_GENESIS_ORACLE_DIR="${LD_GENESIS_ORACLE_DIR:-$HOME/.cache/dugite-oracle/cardano-node-11.2.4}"
+LD_GENESIS_ORACLE_VERSION="11.2.4"
+_pinned_node="$LD_GENESIS_ORACLE_DIR/bin/cardano-node"
+_pinned_cli="$LD_GENESIS_ORACLE_DIR/bin/cardano-cli"
+if [ -n "${CARDANO_NODE_BIN:-}" ] && [ "$CARDANO_NODE_BIN" != "$_pinned_node" ]; then
+    printf 'run-genesis.sh: CARDANO_NODE_BIN=%s is not the pinned %s; this round runs only the binaries in LD_GENESIS_ORACLE_DIR\n' "$CARDANO_NODE_BIN" "$_pinned_node" >&2
+    exit 1
+fi
+if [ -n "${CARDANO_CLI_BIN:-}" ] && [ "$CARDANO_CLI_BIN" != "$_pinned_cli" ]; then
+    printf 'run-genesis.sh: CARDANO_CLI_BIN=%s is not the pinned %s; this round runs only the binaries in LD_GENESIS_ORACLE_DIR\n' "$CARDANO_CLI_BIN" "$_pinned_cli" >&2
+    exit 1
+fi
+CARDANO_NODE_BIN="$_pinned_node"
+CARDANO_CLI_BIN="$_pinned_cli"
+export CARDANO_NODE_BIN CARDANO_CLI_BIN LD_GENESIS_ORACLE_DIR
+
+. "$SCRIPT_DIR/lib/common.sh"
+. "$SCRIPT_DIR/lib/gsm-check.sh"
+. "$SCRIPT_DIR/lib/oracle-pin.sh"
+
+log_info "=== Local devnet run (Genesis round) ==="
+
+# Refuse to start on any checksum mismatch, missing file or wrong version,
+# before require_oracle runs either binary. Hashing the whole release takes a
+# few seconds; it runs once per round.
+log_info "Verifying the pinned cardano-node $LD_GENESIS_ORACLE_VERSION in $LD_GENESIS_ORACLE_DIR (shasum -a 256 -c SHA256-ALL.txt)"
+verify_pinned_oracle "$LD_GENESIS_ORACLE_DIR" "$LD_GENESIS_ORACLE_VERSION" \
+    || die "the pinned cardano-node $LD_GENESIS_ORACLE_VERSION in $LD_GENESIS_ORACLE_DIR failed verification; refusing to start"
+log_info "Pinned oracle verified: checksums OK, cardano-node $LD_GENESIS_ORACLE_VERSION"
+
+_setup_node="$(sed -n 's/^CARDANO_NODE_BIN=//p' "$LD_ORACLE_STATE_FILE" 2>/dev/null || true)"
+[ "$_setup_node" = "$CARDANO_NODE_BIN" ] \
+    || die "the devnet was set up with cardano-node '${_setup_node:-unknown}', not the pinned $CARDANO_NODE_BIN — run: CARDANO_NODE_BIN=$CARDANO_NODE_BIN CARDANO_CLI_BIN=$CARDANO_CLI_BIN ./setup.sh"
 require_oracle_matches_setup
 
 # Genesis-time freshness check — refuse to start if >5 min has passed since setup
@@ -26,6 +71,55 @@ log_info "Genesis start ${SKEW}s from now — OK"
 assert_ports_free
 mkdir -p "$LD_STATE" "$LD_LOGS"
 rm -f "$LD_STATE"/*.pid "$LD_STATE"/*.sock
+
+# ---- Genesis-round relay configs: PeerSharing off ----
+#
+# cardano-node 11.2.4 (cardano-diffusion `readAssociationMode`) puts a node
+# with no ledger peers, no bootstrap peers and peer sharing OFF in the
+# LocalRootsOnly association mode, where the Honest Availability Assumption
+# holds when every established outbound peer is a trustable local root. With
+# peer sharing ON (the relay default, in cardano-node and in dugite) the node
+# is Unrestricted and, in Genesis mode, needs the minimum number of active
+# big-ledger peers before it leaves PreSyncing. This devnet has no big-ledger
+# peers, so a relay with peer sharing on would never sync here, in either
+# implementation.
+#
+# So this round runs EVERY relay with "PeerSharing": false: the dugite relay
+# and cardano-bp (a non-forging cardano-node relay here; its template already
+# says false, and the patch pins it so the two can never drift). Both implementations
+# read the same top-level config key with the same JSON boolean (dugite:
+# NodeConfig.peer_sharing, PascalCase "PeerSharing"; unset means off for a
+# producer and on for a relay, as in cardano-node).
+#
+# cardano-bp also runs "ConsensusMode": "GenesisMode", so it is a Genesis-mode
+# relay like dugite-relay (which gets --consensus-mode genesis below). In
+# cardano-node 11.2.4 that is the only key needed: POM.hs parses
+# `ConsensusMode` (cardano-diffusion 1.4.1.0's ConsensusMode, generic FromJSON,
+# so the JSON value is the constructor name "GenesisMode"); the Genesis knobs
+# it then needs have defaults in POM.hs's defaultPartialNodeConfiguration
+# (LowLevelGenesisOptions = defaultGenesisConfigFlags,
+# MinBigLedgerPeersForTrustedState = defaultNumberOfBigLedgerPeers, the
+# SyncTargetNumberOf* group = defaultSyncTargets). No checkpoints file and no
+# peer snapshot are required. TopologyP2P.hs only WARNS that a Genesis-mode
+# relay without ledger peers should use them and a peer snapshot file; expect
+# that one NetworkConfigUpdateWarning in logs/cardano-bp.log.
+#
+# The patch is applied to copies under $LD_STATE, not to the shared templates
+# or the rendered configs: the Praos rounds and protocols/06-peersharing.sh
+# need peer sharing on and Praos mode, and keep using the unpatched files.
+GENESIS_ROUND_CFG="$LD_STATE/genesis-round"
+mkdir -p "$GENESIS_ROUND_CFG"
+RELAY_CONFIG="$GENESIS_ROUND_CFG/dugite-relay.config.json"
+CARDANO_BP_CONFIG="$GENESIS_ROUND_CFG/cardano-bp.config.json"
+jq '.PeerSharing = false' "$LD_CONFIG/dugite-relay.config.json" > "$RELAY_CONFIG" \
+    || die "could not write $RELAY_CONFIG"
+jq '.PeerSharing = false | .ConsensusMode = "GenesisMode"' "$LD_CONFIG/cardano-bp.config.json" > "$CARDANO_BP_CONFIG" \
+    || die "could not write $CARDANO_BP_CONFIG"
+[ "$(jq -r '.PeerSharing' "$RELAY_CONFIG")" = "false" ] || die "$RELAY_CONFIG does not set PeerSharing to false"
+[ "$(jq -r '.PeerSharing' "$CARDANO_BP_CONFIG")" = "false" ] || die "$CARDANO_BP_CONFIG does not set PeerSharing to false"
+[ "$(jq -r '.ConsensusMode' "$CARDANO_BP_CONFIG")" = "GenesisMode" ] || die "$CARDANO_BP_CONFIG does not set ConsensusMode to GenesisMode"
+log_info "Genesis round: dugite-relay runs with PeerSharing=false ($RELAY_CONFIG)"
+log_info "Genesis round: cardano-bp runs with PeerSharing=false, ConsensusMode=GenesisMode ($CARDANO_BP_CONFIG)"
 
 # ---- Staggered launch ----
 #
@@ -51,7 +145,7 @@ rm -f "$LD_STATE"/*.pid "$LD_STATE"/*.sock
 # relay gets 12799 to avoid the listener collision.
 log_info "Starting dugite-relay on port $LD_RELAY_PORT (metrics $LD_DUGITE_RELAY_METRICS_PORT)"
 caffeinate_if_macos "$DUGITE_BIN" run \
-    --config        "$LD_CONFIG/dugite-relay.config.json" \
+    --config        "$RELAY_CONFIG" \
     --topology      "$LD_CONFIG/dugite-relay.topology.json" \
     --database-path "$LD_STATE/dugite-relay.db" \
     --socket-path   "$LD_RELAY_SOCK" \
@@ -75,7 +169,7 @@ log_info "dugite-relay PID $(cat "$LD_STATE/dugite-relay.pid")"
 # pool1 so pool2 has no active stake (its absence here is fine).
 log_info "Starting cardano-bp on port $LD_CARDANO_BP_PORT (relay / validator only)"
 cardano-node run \
-    --config        "$LD_CONFIG/cardano-bp.config.json" \
+    --config        "$CARDANO_BP_CONFIG" \
     --topology      "$LD_CONFIG/cardano-bp.topology.json" \
     --database-path "$LD_STATE/cardano-bp.db" \
     --socket-path   "$LD_CARDANO_BP_SOCK" \
@@ -123,5 +217,87 @@ for sock in "$LD_RELAY_SOCK" "$LD_DUGITE_BP_SOCK" "$LD_CARDANO_BP_SOCK"; do
     tip_line="$(query_tip_oneline "$sock")"
     printf '  %-16s %s\n' "$name" "$tip_line"
 done
+
+# ---- GSM check: every relay must reach CaughtUp ----
+#
+# A relay stuck before CaughtUp must fail this round, never pass it quietly.
+#
+# Observation (readers and the decision: lib/gsm-check.sh, self-test
+# lib/test-gsm-check.sh):
+#   dugite-relay  `dugite_gsm_state` on its metrics port, together with
+#                 `dugite_consensus_mode`, which must be 1 (Genesis).
+#   cardano-bp    the trace dispatcher's `GSM.state` metric on the Prometheus
+#                 port its config names (hasPrometheus); if that metric is not
+#                 exported, the last GSM trace event in its log. Both come from
+#                 ouroboros-consensus 5.5.0.0's tracing library (the version
+#                 11.2.4 pins), Ouroboros/Consensus/Tracing/Consensus.hs: the
+#                 TraceGsmEvent instance emits IntM "GSM.state" 0/1/2 and a
+#                 "kind" field per event, at Notice (LeaveCaughtUp: Warning),
+#                 above this config's Info floor. In GenesisMode the GSM starts
+#                 InitializedInPreSyncing (no marker), moves to Syncing once
+#                 the HAA holds, and to CaughtUp once every peer idles. The
+#                 exported Prometheus name has not been observed on a live
+#                 11.2.4 node yet; if neither reader returns a state, the
+#                 check FAILS as unmeasured rather than skipping, and such a
+#                 FAIL is a harness defect to fix here, not a node verdict.
+#
+# Window: LD_GENESIS_GSM_WINDOW seconds (default 120), counted from when all
+# three sockets are up or from the genesis systemStart, whichever is later
+# (before slot 0 there is no chain to catch up to). 120 s is the startup budget
+# this round already gives each node (wait_for_socket ... 120). dugite
+# re-evaluates its GSM every 10 s, so the window is 12 evaluations; CaughtUp
+# needs only that every peer idles at the producer's tip with no better
+# candidate, which on this devnet holds between consecutive blocks. The poll
+# returns as soon as every relay is CaughtUp, so a healthy run waits only for
+# the slowest relay.
+GSM_WINDOW="${LD_GENESIS_GSM_WINDOW:-120}"
+GSM_START=$(date -u '+%s')
+if [ "$GENESIS_EPOCH" -gt "$GSM_START" ]; then GSM_START="$GENESIS_EPOCH"; fi
+GSM_DEADLINE=$((GSM_START + GSM_WINDOW))
+CARDANO_BP_PROM_PORT="$(jq -r '.hasPrometheus[1] // empty' "$CARDANO_BP_CONFIG")"
+
+read_relay_gsm() { # read_relay_gsm <relay> — prints a lib/gsm-check.sh state word
+    local st=""
+    case "$1" in
+        dugite-relay)
+            st="$(curl -s --max-time 3 "http://127.0.0.1:$LD_DUGITE_RELAY_METRICS_PORT/metrics" 2>/dev/null \
+                | gsm_read_dugite_metrics || true)" ;;
+        cardano-bp)
+            if [ -n "$CARDANO_BP_PROM_PORT" ]; then
+                st="$(curl -s --max-time 3 "http://127.0.0.1:$CARDANO_BP_PROM_PORT/metrics" 2>/dev/null \
+                    | gsm_read_cardano_metrics || true)"
+            fi
+            if [ -z "$st" ] && [ -f "$LD_LOGS/cardano-bp.log" ]; then
+                st="$(gsm_read_cardano_log < "$LD_LOGS/cardano-bp.log" || true)"
+            fi ;;
+    esac
+    echo "$st"
+}
+
+GSM_RELAYS="dugite-relay cardano-bp"
+log_info "GSM check: up to $((GSM_DEADLINE - $(date -u '+%s')))s for every relay ($GSM_RELAYS) to reach CaughtUp"
+while :; do
+    all_caught_up=1
+    for relay in $GSM_RELAYS; do
+        [ "$(read_relay_gsm "$relay")" = "CaughtUp" ] || all_caught_up=0
+    done
+    [ "$all_caught_up" = 1 ] && break
+    [ "$(date -u '+%s')" -ge "$GSM_DEADLINE" ] && break
+    sleep 5
+done
+
+gsm_failed=0
+for relay in $GSM_RELAYS; do
+    if verdict="$(gsm_verdict "$relay" "$(read_relay_gsm "$relay")")"; then
+        log_info "$verdict"
+    else
+        log_error "$verdict"
+        gsm_failed=1
+    fi
+done
+if [ "$gsm_failed" = 1 ]; then
+    log_error "GSM check FAILED. The nodes are left running for inspection; stop them with ./stop.sh."
+    exit 1
+fi
 
 log_info "Devnet running. Logs: $LD_LOGS/. Stop with ./stop.sh."
