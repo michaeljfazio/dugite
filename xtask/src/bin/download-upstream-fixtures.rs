@@ -157,7 +157,8 @@ fn download_and_extract(url: &str, target_dir: &Path, token: Option<&str>) -> Re
     let decoded: Box<dyn std::io::Read> = if url.ends_with(".tar.zst") {
         let mut dec = zstd::stream::read::Decoder::with_buffer(reader)
             .context("Cannot start zstd decoder")?;
-        dec.window_log_max(31).context("Cannot raise zstd window limit")?;
+        dec.window_log_max(31)
+            .context("Cannot raise zstd window limit")?;
         Box::new(dec)
     } else {
         Box::new(flate2::read::GzDecoder::new(reader))

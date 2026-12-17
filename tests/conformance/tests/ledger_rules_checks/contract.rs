@@ -294,7 +294,7 @@ fn a_corpus_count_is_pinned_for_the_manifest_tag() {
 
 // ── DECODE_REJECT: the Haskell wire decoder's refusal, an explicit per-vector exception ──
 
-const LISTED: &str = "LEDGER/test_6188";
+const LISTED: &str = "LEDGER/test_6164";
 
 fn listed() -> DecodeRejectVector {
     *DECODE_REJECT_VECTORS

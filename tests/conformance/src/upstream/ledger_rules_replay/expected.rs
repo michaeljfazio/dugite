@@ -105,10 +105,11 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[(
 ///   "Protocol version N exceeds the maximum expected version of M", M = succ
 ///   (ProtVerHigh era) = 12 in Conway; the `HardForkInitiation` decoder uses it
 ///   (`Conway/Governance/Procedures.hs` L946-965).
-/// * A metadata `bytes` leaf over 64 bytes (Haskell's rule ACCEPTED it: upstream's
-///   `UtxowSpec` "A malformed metadatum does nothing", `genInvalidMetadata`):
-///   `decodeMetadatum` (`Metadata.hs` L156-169) fails with "bytes .size (0..64):
-///   bytestring exceeds 64 bytes" whenever the decoder version is above 2. Since
+/// * A metadata `bytes` or `text` leaf over 64 bytes (Haskell's rule ACCEPTED it:
+///   upstream's `UtxowSpec` "A malformed metadatum does nothing",
+///   `genInvalidMetadata`): `decodeMetadatum` (`Metadata.hs` L156-180) fails with
+///   "bytes .size (0..64): bytestring exceeds 64 bytes" / "text .size (0..64): text
+///   exceeds 64 bytes" (UTF-8 byte length) whenever the decoder version is above 2. Since
 ///   Alonzo no rule checks metadata size (`validateAlonzoTxAuxData` checks scripts
 ///   only), so the wire decoder is the node's only guard.
 ///
@@ -118,33 +119,35 @@ pub const ISSUE_TITLES: &[(u64, &str)] = &[(
 /// decode error text. [`decode_reject_check`] requires all of them.
 pub const DECODE_REJECT_VECTORS: &[DecodeRejectVector] = &[
     DecodeRejectVector {
-        id: "LEDGER/test_6188",
-        corpus_tag: "conformance-corpus-v20261217-123246",
-        sig_sha256: "a87194839f3315048282fb7ee73cc14ed4efb3f1cc4ca296bdbedcca60dd7e1a",
+        id: "LEDGER/test_6164",
+        corpus_tag: "conformance-corpus-v20261217-144327",
+        sig_sha256: "6f652f1b31bb10fc8643782c1004253bfc3dad548635f7f8c658d84c642b59bd",
         rule: HaskellRule::Rejected,
         error: DECODE_REJECT_PV13_ERROR,
     },
     DecodeRejectVector {
-        id: "LEDGER/test_6192",
-        corpus_tag: "conformance-corpus-v20261217-123246",
-        sig_sha256: "a4f8969519a6f000bc30b1031877938e0891d12b0c45448ea44974de787b10db",
+        id: "LEDGER/test_6168",
+        corpus_tag: "conformance-corpus-v20261217-144327",
+        sig_sha256: "cdd2e247947fea109efdbe156395534b2599df7a94f47ab0774af4767d8e494e",
         rule: HaskellRule::Rejected,
         error: DECODE_REJECT_PV13_ERROR,
     },
+    // Metadata label 1 is a 495-byte text string.
     DecodeRejectVector {
-        id: "LEDGER/test_8026",
-        corpus_tag: "conformance-corpus-v20261217-123246",
-        sig_sha256: "37ada95b3a20cde51b03ac369720cf702921a00c6a98d1d395545068fc621904",
+        id: "LEDGER/test_7998",
+        corpus_tag: "conformance-corpus-v20261217-144327",
+        sig_sha256: "64432baa5918a71ace08f9a899a863fe1b3582531272484247715c6e391751ef",
         rule: HaskellRule::Accepted,
-        error: DECODE_REJECT_METADATUM_BYTES_ERROR,
+        error: DECODE_REJECT_METADATUM_TEXT_ERROR,
     },
 ];
 
 const DECODE_REJECT_PV13_ERROR: &str =
     "CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12";
 
-const DECODE_REJECT_METADATUM_BYTES_ERROR: &str =
-    "CBOR decoding error: bytes .size (0..64): bytestring exceeds 64 bytes";
+/// `genInvalidMetadata` draws a bytes or a text leaf; the corpus pinned has the text one.
+const DECODE_REJECT_METADATUM_TEXT_ERROR: &str =
+    "CBOR decoding error: text .size (0..64): text exceeds 64 bytes";
 
 /// One reviewed decode rejection; see [`DECODE_REJECT_VECTORS`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,8 +206,11 @@ pub fn is_decode_reject(observed: &str) -> bool {
 /// The number of LEDGER and NEWEPOCH vectors each pinned corpus holds. A corpus
 /// with fewer (a truncated download) fails instead of passing on what is left; a
 /// new corpus tag must be added here with its counts.
-pub const CORPUS_COUNTS: &[(&str, usize, usize)] =
-    &[("conformance-corpus-v20261128-084556", 7478, 530)];
+pub const CORPUS_COUNTS: &[(&str, usize, usize)] = &[
+    ("conformance-corpus-v20261128-084556", 7478, 530),
+    // Conway vectors only (Dijkstra excluded at capture: 8880 LEDGER, 591 NEWEPOCH).
+    ("conformance-corpus-v20261217-144327", 7992, 559),
+];
 
 /// `(LEDGER, NEWEPOCH)` vector counts pinned for `tag`.
 pub fn pinned_counts(tag: &str) -> Option<(usize, usize)> {

@@ -75,7 +75,9 @@ fn run_conformance_test(
     expected_budget: &str,
 ) {
     let input = if looks_like_uplc_program(input_src) {
-        parse_program(input_src).ok().filter(|p| is_closed(&p.term, 0))
+        parse_program(input_src)
+            .ok()
+            .filter(|p| is_closed(&p.term, 0))
     } else {
         None
     };
