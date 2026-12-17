@@ -11,13 +11,38 @@ use dugite_network::protocol::local_state_query::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_dugite-cli");
 const MAGIC: u64 = 1;
+/// How long the test waits for the mock node to finish after the CLI exits. A
+/// hang guard, far above what the exchange needs, so CPU load on the host cannot
+/// fail it; a mock that never finishes still fails the test.
+const SERVER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 const GET_CURRENT_ERA: [u8; 8] = [0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x01];
 
 /// A node that answers `GetCurrentEra` (Conway) and every other query with an empty
-/// `GetStakePoolParams` map, and returns the queries it was sent.
-async fn serve(listener: tokio::net::UnixListener) -> Vec<Vec<u8>> {
+/// `GetStakePoolParams` map, and returns the queries it was sent. `cli_exited` fires
+/// once the CLI process has exited: a CLI that never connected leaves nothing to
+/// serve, so the node returns at once instead of waiting out the hang guard.
+async fn serve(
+    listener: tokio::net::UnixListener,
+    cli_exited: tokio::sync::oneshot::Receiver<()>,
+) -> Vec<Vec<u8>> {
     use dugite_network::protocol;
-    let (stream, _) = listener.accept().await.unwrap();
+    let accepted = tokio::select! {
+        biased;
+        accepted = listener.accept() => Some(accepted.unwrap().0),
+        _ = cli_exited => None,
+    };
+    let stream = match accepted {
+        Some(stream) => stream,
+        // The CLI has exited, so a connection it made is already queued.
+        None => match listener.into_std().unwrap().accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(true).unwrap();
+                tokio::net::UnixStream::from_std(stream).unwrap()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Vec::new(),
+            Err(e) => panic!("accept: {e}"),
+        },
+    };
     let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(stream), false);
     let mut hs = mux.subscribe(
         protocol::PROTOCOL_HANDSHAKE,
@@ -76,7 +101,8 @@ fn run(id: &str) -> (std::process::Output, Vec<Vec<u8>>) {
         .build()
         .unwrap();
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
-    let server = rt.spawn(serve(listener));
+    let (cli_exited, exited) = tokio::sync::oneshot::channel();
+    let server = rt.spawn(serve(listener, exited));
     let output = Command::new(BIN)
         .args([
             "query",
@@ -90,11 +116,11 @@ fn run(id: &str) -> (std::process::Output, Vec<Vec<u8>>) {
         .arg(MAGIC.to_string())
         .output()
         .expect("run dugite-cli");
+    let _ = cli_exited.send(());
     let queries = rt
-        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), server).await })
-        .ok()
-        .and_then(|r| r.ok())
-        .unwrap_or_default();
+        .block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await })
+        .expect("the mock node finished within the hang guard")
+        .expect("server task");
     (output, queries)
 }
 

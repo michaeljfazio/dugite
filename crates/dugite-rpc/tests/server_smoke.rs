@@ -15,6 +15,11 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Waits on the local test server (connect, shutdown, a stream message) are hang
+/// guards: far above what a stub server needs, so CPU load on the host cannot
+/// fail them, while a server that never answers still fails the test.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 use async_trait::async_trait;
 use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_primitives::address::Address;
@@ -168,7 +173,7 @@ impl TestServer {
         let url = format!("http://{}", self.addr);
         Channel::from_shared(url)
             .unwrap()
-            .connect_timeout(Duration::from_secs(2))
+            .connect_timeout(HANG_GUARD)
             .connect()
             .await
             .expect("connect to RPC server")
@@ -178,11 +183,11 @@ impl TestServer {
         let _ = self.shutdown_tx.send(true);
         // Give the server a moment to drain. If it doesn't exit cleanly
         // we surface the join error to the test.
-        match tokio::time::timeout(Duration::from_secs(3), self.join).await {
+        match tokio::time::timeout(HANG_GUARD, self.join).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => panic!("server task errored: {e}"),
             Ok(Err(e)) => panic!("server task panicked: {e}"),
-            Err(_) => panic!("server task did not exit within 3s of shutdown signal"),
+            Err(_) => panic!("server task did not exit after the shutdown signal"),
         }
     }
 }
@@ -390,7 +395,7 @@ async fn server_handles_concurrent_clients() {
         handles.push(tokio::spawn(async move {
             let channel = Channel::from_shared(url)
                 .unwrap()
-                .connect_timeout(Duration::from_secs(2))
+                .connect_timeout(HANG_GUARD)
                 .connect()
                 .await
                 .expect("client connect");
@@ -415,16 +420,13 @@ async fn server_handles_concurrent_clients() {
 
 // ── Shutdown drain ───────────────────────────────────────────────────────
 
+/// The shutdown signal ends the server task cleanly. `stop()` fails the test if
+/// the task has not exited by the hang guard after the signal; how fast it exits
+/// is not asserted, so CPU load on the host cannot fail it.
 #[tokio::test]
-async fn shutdown_signal_terminates_server_within_3s() {
+async fn shutdown_signal_terminates_server() {
     let server = TestServer::start(true).await;
-    let start = std::time::Instant::now();
     server.stop().await;
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "shutdown took {} ms — should be near-instant for a stub server",
-        start.elapsed().as_millis()
-    );
 }
 
 // ── Tip feed: events flow from publisher to a future Streaming subscriber. ──

@@ -20,6 +20,11 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Waits on the local test server (connect, shutdown, a stream message) are hang
+/// guards: far above what a stub server needs, so CPU load on the host cannot
+/// fail them, while a server that never answers still fails the test.
+const HANG_GUARD: Duration = Duration::from_secs(30);
+
 use async_trait::async_trait;
 use dugite_primitives::address::{Address, EnterpriseAddress};
 use dugite_primitives::block::Point;
@@ -382,7 +387,7 @@ impl TestServer {
         let url = format!("http://{}", self.addr);
         Channel::from_shared(url)
             .unwrap()
-            .connect_timeout(Duration::from_secs(2))
+            .connect_timeout(HANG_GUARD)
             .connect()
             .await
             .expect("connect")
@@ -390,10 +395,10 @@ impl TestServer {
 
     async fn stop(self) {
         let _ = self.shutdown_tx.send(true);
-        match tokio::time::timeout(Duration::from_secs(3), self.join).await {
+        match tokio::time::timeout(HANG_GUARD, self.join).await {
             Ok(Ok(_)) => {}
             Ok(Err(e)) => panic!("server task panicked: {e}"),
-            Err(_) => panic!("server didn't shut down within 3s"),
+            Err(_) => panic!("server didn't shut down after the shutdown signal"),
         }
     }
 }

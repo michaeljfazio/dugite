@@ -414,7 +414,13 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    /// The reply after a notify must not depend on the 500 ms fallback poll. On a paused
+    /// clock a 1 ms timeout fires as soon as the runtime has nothing left to run, so only a
+    /// wakeup by the notify itself can deliver the reply in time; CPU load cannot change that.
+    const REPLY_WITHOUT_THE_FALLBACK_POLL: std::time::Duration =
+        std::time::Duration::from_millis(1);
+
+    #[tokio::test(start_paused = true)]
     async fn client_wakes_on_notify_instead_of_polling() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -461,10 +467,10 @@ mod tests {
         });
         notify.notify_waiters();
 
-        // The client should wake promptly and send MsgReplyTxIds within 100ms
-        // (proving it used Notify, not 500ms polling).
+        // The client must wake on the notify and reply before the paused clock moves
+        // (proving it used Notify, not the 500 ms polling).
         let reply_result =
-            tokio::time::timeout(std::time::Duration::from_millis(100), egress_rx.recv()).await;
+            tokio::time::timeout(REPLY_WITHOUT_THE_FALLBACK_POLL, egress_rx.recv()).await;
         assert!(
             reply_result.is_ok(),
             "client should wake from notify and reply promptly"
@@ -497,7 +503,7 @@ mod tests {
     /// re-query (so a notify fired immediately after the re-query is not
     /// lost). With the previous code (await-then-requery), this test hangs
     /// for ~500 ms (or forever if no fallback poll exists).
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn client_does_not_miss_notify_fired_before_blocking_wait() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -571,9 +577,9 @@ mod tests {
         });
         ingress_tx.send(Bytes::from(req)).await.unwrap();
 
-        // Expect MsgReplyTxIds promptly (well under the 500ms fallback).
+        // Expect MsgReplyTxIds before the paused clock moves (no 500 ms fallback).
         let reply_result =
-            tokio::time::timeout(std::time::Duration::from_millis(200), egress_rx.recv()).await;
+            tokio::time::timeout(REPLY_WITHOUT_THE_FALLBACK_POLL, egress_rx.recv()).await;
         assert!(
             reply_result.is_ok(),
             "client should respond promptly using already-armed wakeup"
@@ -600,7 +606,7 @@ mod tests {
     /// without requiring a second wake-up. With the buggy code, the loop
     /// would block on Notified until either (a) the 500 ms fallback fires
     /// (current code) or (b) a subsequent admission, whichever came first.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn client_inner_loop_picks_up_tx_added_just_before_wait() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let notify = Arc::new(tokio::sync::Notify::new());
@@ -645,11 +651,11 @@ mod tests {
         });
         notify.notify_waiters();
 
-        // The client must respond well before the 500 ms fallback would
-        // have fired — proving it observed the wake-up (not just the
-        // polling fallback).
+        // The client must respond before the paused clock moves, so before
+        // the 500 ms fallback could fire — proving it observed the wake-up
+        // (not just the polling fallback).
         let reply_result =
-            tokio::time::timeout(std::time::Duration::from_millis(200), egress_rx.recv()).await;
+            tokio::time::timeout(REPLY_WITHOUT_THE_FALLBACK_POLL, egress_rx.recv()).await;
         assert!(
             reply_result.is_ok(),
             "fixed client must observe notify_waiters fired right before await"

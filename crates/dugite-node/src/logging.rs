@@ -773,24 +773,43 @@ mod tests {
         // worker means the producer hits a full channel after 5 writes.
         // With `lossy(true)` it must keep going; with `lossy(false)` it would
         // park indefinitely until `release` is set.
-        let (mut non_blocking, guard) =
-            tracing_appender::non_blocking::NonBlockingBuilder::default()
-                .lossy(true)
-                .buffered_lines_limit(4)
-                .thread_name("dugite-test-drop")
-                .finish(writer);
+        let (non_blocking, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .lossy(true)
+            .buffered_lines_limit(4)
+            .thread_name("dugite-test-drop")
+            .finish(writer);
 
+        // The producer runs on its own thread. "Does not block" is: it finishes
+        // all N writes while the consumer is still wedged, i.e. with no line
+        // delivered yet. A producer that waits for the consumer never finishes
+        // until `release`; the 30 s guard only bounds that failure.
         use std::io::Write;
-        let start = std::time::Instant::now();
         const N: usize = 10_000;
-        for i in 0..N {
-            // writeln! returns Ok even when lossy drops the line.
-            writeln!(non_blocking, "L{i:06}").unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let producer = std::thread::spawn(move || {
+            let mut non_blocking = non_blocking;
+            for i in 0..N {
+                // writeln! returns Ok even when lossy drops the line.
+                writeln!(non_blocking, "L{i:06}").unwrap();
+            }
+            let _ = done_tx.send(());
+            non_blocking
+        });
+        let finished = done_rx.recv_timeout(std::time::Duration::from_secs(30));
+        let delivered_when_done = count.load(Ordering::Acquire);
+        if finished.is_err() {
+            // Unwedge the consumer so the producer thread can end.
+            release_clone.store(true, Ordering::Release);
         }
-        let producer_elapsed = start.elapsed();
+        let non_blocking = producer.join().expect("producer thread");
         assert!(
-            producer_elapsed < std::time::Duration::from_secs(1),
-            "Drop policy producer must not block when consumer is wedged; took {producer_elapsed:?}"
+            finished.is_ok(),
+            "Drop policy producer must not block when consumer is wedged: it did not finish \
+             {N} writes while the consumer was wedged"
+        );
+        assert_eq!(
+            delivered_when_done, 0,
+            "the consumer was wedged for the whole run, so the producer finished without it"
         );
 
         // Sanity: the underlying NonBlocking reports drops.

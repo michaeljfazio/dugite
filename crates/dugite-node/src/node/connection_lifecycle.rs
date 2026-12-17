@@ -6882,6 +6882,38 @@ mod tests {
     //  (a) cancel fires while recv_batch is waiting for MsgBlock → task exits fast
     //  (b) cancel fires while fetched_blocks_tx.send is blocked (channel full) → task exits fast
 
+    /// Cancel `cancel` and require the task behind `handle` to finish before the
+    /// paused test clock moves at all.
+    ///
+    /// The cancel-promptly tests run on a paused clock. An await guarded by the
+    /// token resolves on the cancel alone, without the clock moving; an
+    /// unguarded one waits for one of its timers (the 2 s startup delay, the
+    /// 500 ms poll, the 60 s range timeout), which the paused clock jumps to
+    /// as soon as nothing else can run, or for a peer that never answers, which
+    /// the 10 s hang guard (also paused time) ends. So "joined with the clock
+    /// unmoved" is "every await on this path honoured the token", independent
+    /// of CPU load.
+    async fn assert_exits_on_cancel_before_the_clock_moves<T>(
+        cancel: &tokio_util::sync::CancellationToken,
+        handle: tokio::task::JoinHandle<T>,
+        what: &str,
+    ) {
+        let cancelled_at = tokio::time::Instant::now();
+        cancel.cancel();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), handle).await;
+        let waited = tokio::time::Instant::now() - cancelled_at;
+        assert!(
+            result.is_ok(),
+            "{what}: the task did not exit after cancellation (hang guard, {waited:?} of paused time)"
+        );
+        assert_eq!(
+            waited,
+            std::time::Duration::ZERO,
+            "{what}: the task exited only after the clock moved, so an await on its path \
+             ignored the cancel token"
+        );
+    }
+
     /// Helper: build a MuxChannel pair (no real TCP involved).
     ///
     /// Returns `(channel, ingress_tx, egress_rx)`.
@@ -6921,7 +6953,7 @@ mod tests {
     /// Without the fix, `recv_batch` spun inside `channel.recv().await`
     /// with no cancel awareness — the task could not be stopped for up to
     /// FETCH_RANGE_TIMEOUT (60 s), always tripping spsDeactivateTimeout.
-    #[tokio::test(start_paused = false)]
+    #[tokio::test(start_paused = true)]
     async fn blockfetch_task_cancels_promptly_during_recv_batch() {
         use dugite_network::protocol::blockfetch::{encode_message, BlockFetchMessage};
         use std::time::Duration;
@@ -6956,13 +6988,13 @@ mod tests {
         let cancel_clone = cancel.clone();
         let handle = tokio::spawn(task_fn(channel, cancel_clone));
 
-        // Read and discard the MsgRequestRange the task sends once it claims
-        // the active_fetcher slot.  This confirms the task is inside recv_batch.
-        let msg_timeout = tokio::time::timeout(Duration::from_secs(2), egress_rx.recv()).await;
-        // The task may or may not have claimed the fetcher slot yet; if no
-        // request arrived in 2s the task is still in the poll loop — that's
-        // fine, cancellation will still be fast.
-        let _ = msg_timeout;
+        // The MsgRequestRange the task sends once it claims the active_fetcher
+        // slot: without it the task never reaches recv_batch and the test would
+        // measure nothing. A hang guard on the paused clock.
+        tokio::time::timeout(Duration::from_secs(2), egress_rx.recv())
+            .await
+            .expect("the task sends MsgRequestRange (it claimed the fetcher)")
+            .expect("egress open");
 
         // If we did receive a MsgRequestRange, send MsgStartBatch but then
         // deliberately stall (never send MsgBlock or MsgBatchDone) so the
@@ -6978,19 +7010,14 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Now fire cancellation.
-        let cancel_start = std::time::Instant::now();
-        cancel.cancel();
-
-        // The task must finish within 1 second (well under spsDeactivateTimeout=5s).
-        let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        let elapsed = cancel_start.elapsed();
-
-        assert!(
-            result.is_ok(),
-            "blockfetch task must exit within 1s of cancellation during recv_batch; \
-             elapsed={elapsed:?} (spsDeactivateTimeout=5s)"
-        );
+        // Now fire cancellation: the task must finish on the token alone (well
+        // under spsDeactivateTimeout=5s).
+        assert_exits_on_cancel_before_the_clock_moves(
+            &cancel,
+            handle,
+            "blockfetch task cancelled during recv_batch",
+        )
+        .await;
     }
 
     /// (b) BlockFetch task must exit within 1 second when cancelled while
@@ -7004,7 +7031,7 @@ mod tests {
     /// We exercise the same cancellation path as (a) but from a different state:
     /// the task has already received MsgStartBatch and is awaiting the next channel
     /// message.  Cancel fires → task must return promptly.
-    #[tokio::test(start_paused = false)]
+    #[tokio::test(start_paused = true)]
     async fn blockfetch_task_cancels_promptly_when_send_blocked() {
         use dugite_network::protocol::blockfetch::{encode_message, BlockFetchMessage};
         use std::time::Duration;
@@ -7047,14 +7074,12 @@ mod tests {
         let task_fn = lc.make_blockfetch_task(addr);
         let handle = tokio::spawn(task_fn(channel, cancel_clone));
 
-        // Wait for the MsgRequestRange — the task has claimed the fetcher.
-        let req = tokio::time::timeout(Duration::from_secs(2), egress_rx.recv()).await;
-        if req.is_err() {
-            // Task never claimed the fetcher in time — just cancel.
-            cancel.cancel();
-            let _ = tokio::time::timeout(Duration::from_secs(1), handle).await;
-            return;
-        }
+        // Wait for the MsgRequestRange — the task has claimed the fetcher. Without
+        // it the task never reaches recv_batch. A hang guard on the paused clock.
+        tokio::time::timeout(Duration::from_secs(2), egress_rx.recv())
+            .await
+            .expect("the task sends MsgRequestRange (it claimed the fetcher)")
+            .expect("egress open");
 
         // Send MsgStartBatch to push the task into recv_batch's inner loop.
         let _ = ingress_tx
@@ -7067,18 +7092,13 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        // Fire cancellation — task must exit within 1s.
-        let cancel_start = std::time::Instant::now();
-        cancel.cancel();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        let elapsed = cancel_start.elapsed();
-
-        assert!(
-            result.is_ok(),
-            "blockfetch task must exit within 1s of cancellation during recv_batch inner loop; \
-             elapsed={elapsed:?}"
-        );
+        // Fire cancellation — the task must exit on the token alone.
+        assert_exits_on_cancel_before_the_clock_moves(
+            &cancel,
+            handle,
+            "blockfetch task cancelled during the recv_batch inner loop",
+        )
+        .await;
     }
 
     // ── KeepAlive task prompt-cancellation tests ──────────────────────────────
@@ -7099,7 +7119,7 @@ mod tests {
     /// block for the remainder of that window, always tripping the
     /// `stop_warm_protocols` timeout and forcing a TCP close instead of
     /// a graceful warm channel recovery.
-    #[tokio::test(start_paused = false)]
+    #[tokio::test(start_paused = true)]
     async fn keepalive_task_cancels_promptly_during_startup_delay() {
         use std::time::Duration;
         use tokio_util::sync::CancellationToken;
@@ -7121,18 +7141,14 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Fire cancellation — must exit well under the 2s sleep duration.
-        let cancel_start = std::time::Instant::now();
-        cancel.cancel();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        let elapsed = cancel_start.elapsed();
-
-        assert!(
-            result.is_ok(),
-            "keepalive task must exit within 1s of cancellation during startup delay; \
-             elapsed={elapsed:?} (2s sleep was un-guarded before fix)"
-        );
+        // Fire cancellation — must exit without waiting out the 2s sleep (it
+        // was un-guarded before the fix).
+        assert_exits_on_cancel_before_the_clock_moves(
+            &cancel,
+            handle,
+            "keepalive task cancelled during its startup delay",
+        )
+        .await;
     }
 
     // ── ChainSync task prompt-cancellation tests ──────────────────────────────
@@ -7159,7 +7175,7 @@ mod tests {
     /// already causes a quick exit. This test verifies that cancel also provides
     /// prompt exit independent of channel closure, by using a half-open channel
     /// (egress open, ingress sender held but sends no data).
-    #[tokio::test(start_paused = false)]
+    #[tokio::test(start_paused = true)]
     async fn chainsync_task_cancels_promptly_during_intersection() {
         use dugite_network::mux::channel::MuxChannel;
         use dugite_network::mux::Direction;
@@ -7200,21 +7216,17 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
 
-        // Fire cancellation — outer select in make_chainsync_task must unblock recv.
-        let cancel_start = std::time::Instant::now();
-        cancel.cancel();
-
+        // Fire cancellation — outer select in make_chainsync_task must unblock
+        // recv (the pre-loop awaits were un-guarded before the fix).
         // Keep ingress_tx alive past the cancel so the channel isn't already
         // closed (we want to test cancel, not channel-close early exit).
-        let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        let elapsed = cancel_start.elapsed();
+        assert_exits_on_cancel_before_the_clock_moves(
+            &cancel,
+            handle,
+            "chainsync task cancelled during the intersection recv",
+        )
+        .await;
         drop(ingress_tx);
-
-        assert!(
-            result.is_ok(),
-            "chainsync task must exit within 1s of cancellation during intersection recv; \
-             elapsed={elapsed:?} (pre-loop awaits were un-guarded before fix)"
-        );
     }
 
     /// A real, structurally valid Babbage header from the repository's fixture block, with its
@@ -7841,7 +7853,7 @@ mod tests {
     ///
     /// The channel sends `MsgInit` (fast) then waits for the server to request
     /// tx IDs. The ingress sender is held but sends no messages — task blocks.
-    #[tokio::test(start_paused = false)]
+    #[tokio::test(start_paused = true)]
     async fn txsubmission_task_cancels_promptly_during_recv() {
         use dugite_network::mux::channel::MuxChannel;
         use dugite_network::mux::Direction;
@@ -7877,18 +7889,13 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         // Fire cancellation.
-        let cancel_start = std::time::Instant::now();
-        cancel.cancel();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        let elapsed = cancel_start.elapsed();
+        assert_exits_on_cancel_before_the_clock_moves(
+            &cancel,
+            handle,
+            "txsubmission2 task cancelled during channel.recv()",
+        )
+        .await;
         drop(ingress_tx);
-
-        assert!(
-            result.is_ok(),
-            "txsubmission2 task must exit within 1s of cancellation during channel.recv(); \
-             elapsed={elapsed:?}"
-        );
     }
 
     /// TxSubmission2 task must exit within 1 second when cancelled while
@@ -7897,7 +7904,7 @@ mod tests {
     ///
     /// This exercises the inner `tokio::time::sleep(500ms)` in the blocking
     /// mempool wait that previously had no cancel arm.
-    #[tokio::test(start_paused = false)]
+    #[tokio::test(start_paused = true)]
     async fn txsubmission_task_cancels_promptly_during_blocking_poll() {
         use dugite_network::mux::channel::MuxChannel;
         use dugite_network::mux::Direction;
@@ -7949,18 +7956,14 @@ mod tests {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
 
-        // Fire cancellation — must exit promptly (no 500ms sleep wait).
-        let cancel_start = std::time::Instant::now();
-        cancel.cancel();
-
-        let result = tokio::time::timeout(Duration::from_secs(1), handle).await;
-        let elapsed = cancel_start.elapsed();
-
-        assert!(
-            result.is_ok(),
-            "txsubmission2 task must exit within 1s of cancellation during blocking mempool poll; \
-             elapsed={elapsed:?} (500ms sleep was un-guarded before fix)"
-        );
+        // Fire cancellation — must exit without waiting out the 500ms sleep
+        // (it was un-guarded before the fix).
+        assert_exits_on_cancel_before_the_clock_moves(
+            &cancel,
+            handle,
+            "txsubmission2 task cancelled during the blocking mempool poll",
+        )
+        .await;
     }
 }
 

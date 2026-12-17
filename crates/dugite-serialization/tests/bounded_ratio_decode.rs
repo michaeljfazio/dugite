@@ -411,9 +411,54 @@ fn scaled_worst_word64_pair(g_bytes: usize) -> Vec<u8> {
     ratio(&bignum_of(&(&g * f92)), &bignum_of(&(&g * f93)))
 }
 
+/// How long each decode in `multi_kilobyte_bignum_terms_reduce_or_fail_quickly` may take: a
+/// hang guard (a single cap, not a ratio), so CPU load on the host cannot fail it.
+///
+/// The runaway it exists to catch: reducing a Fibonacci pair without the Euclid step cap
+/// (`MAX_WORD64_EUCLID_STEPS`), one big remainder per bit of the terms. Uncapped, the 40 KB
+/// pair does not finish within this guard; the 7 KB pair takes 4.5 s, which it does not
+/// catch. That the capped work is close to the accepted worst case's is checked by counting,
+/// in `src/decode/reader.rs`. Measured, debug build: every decode here under 0.15 s idle and
+/// at most 1.8 s under 36 CPU burners (load 46-58).
+const HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs `f` on its own thread; fails the test if it does not finish within [`HANG_GUARD`].
+fn within_hang_guard<R: Send + 'static>(what: &str, f: impl FnOnce() -> R + Send + 'static) -> R {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let r = f();
+        let _ = done.send((r, started.elapsed()));
+    });
+    match finished.recv_timeout(HANG_GUARD) {
+        Ok((r, took)) => {
+            eprintln!("{what}: decoded in {took:?}");
+            r
+        }
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("{what}: did not finish within the {HANG_GUARD:?} hang guard")
+        }
+        Err(RecvTimeoutError::Disconnected) => panic!("{what}: the decode thread panicked"),
+    }
+}
+
+/// Decodes `term` as a pool registration's margin, in a whole transaction or a whole block.
+fn decode_ratio(term: &[u8], via_block: bool) -> Result<(), String> {
+    let body = body_with_margin(term);
+    if via_block {
+        decode_block(&block("conway", &body))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    } else {
+        decode_transaction(6, &standalone(6, &body))
+            .map(drop)
+            .map_err(|e| e.to_string())
+    }
+}
+
 #[test]
 fn multi_kilobyte_bignum_terms_reduce_or_fail_quickly() {
-    use std::time::{Duration, Instant};
     // 3K / 5K reduces to 3/5; 2^8000 / 2^8000 to 1; g*F92 / g*F93 to F92 / F93: all fit Word64.
     let k: Vec<u8> = (0..7000u32)
         .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1)
@@ -431,29 +476,28 @@ fn multi_kilobyte_bignum_terms_reduce_or_fail_quickly() {
         ("7KB g * F92/F93", scaled_worst_word64_pair(7000)),
         ("40KB g * F92/F93", scaled_worst_word64_pair(40_000)),
     ];
-    for (label, term) in &accepted {
-        let started = Instant::now();
-        let got = decode_transaction(6, &standalone(6, &body_with_margin(term)));
-        let r = got.unwrap_or_else(|e| panic!("{label}: {e}"));
-        let _ = r;
-        assert!(started.elapsed() < Duration::from_secs(10), "{label}");
+    for (label, term) in accepted {
+        within_hang_guard(label, move || decode_ratio(&term, false))
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
     }
-    // Fibonacci terms: ~7 KB each at transaction scale, ~40 KB each through a block.
+    // Fibonacci terms: ~7 KB each at transaction scale, ~40 KB each through a block. Each
+    // is refused with a short error, and the same-size accepted worst case, g * F92/F93,
+    // still decodes. That the refusal is cheap (the Euclid step cap) is checked by counting
+    // the big-remainder work against that accepted pair, in `src/decode/reader.rs`
+    // (`multi_kilobyte_fibonacci_ratio_work_is_capped_near_the_accepted_worst_case`): the
+    // counter is compiled into the crate's own unit tests only.
     for (label, bytes, via_block) in [("7KB", 7000u64, false), ("40KB", 40_000, true)] {
-        let term = fibonacci_ratio(bytes);
-        let body = body_with_margin(&term);
-        let started = Instant::now();
-        let got = if via_block {
-            decode_block(&block("conway", &body)).map(drop)
-        } else {
-            decode_transaction(6, &standalone(6, &body)).map(drop)
-        };
-        let took = started.elapsed();
-        eprintln!("fibonacci {label}: {took:?}");
-        let err = got.expect_err("a Fibonacci pair does not reduce into Word64");
-        let msg = err.to_string();
+        let worst = scaled_worst_word64_pair(bytes as usize);
+        within_hang_guard(&format!("{label} g * F92/F93"), move || {
+            decode_ratio(&worst, via_block)
+        })
+        .unwrap_or_else(|e| panic!("{label} g * F92/F93: {e}"));
+        let fibonacci = fibonacci_ratio(bytes);
+        let msg = within_hang_guard(&format!("{label} Fibonacci"), move || {
+            decode_ratio(&fibonacci, via_block)
+        })
+        .expect_err("a Fibonacci pair does not reduce into Word64");
         assert!(msg.len() < 300, "{label}: error is {} bytes", msg.len());
-        assert!(took < Duration::from_secs(2), "{label}: took {took:?}");
     }
 }
 

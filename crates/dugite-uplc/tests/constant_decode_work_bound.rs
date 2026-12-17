@@ -37,6 +37,14 @@ struct Counting;
 thread_local! {
     static CURRENT: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
+    // Allocation calls (alloc and realloc) on this thread: the measure of WORK.
+    // Every constructed node, element or box allocates, so a per-node or
+    // per-element cost shows as a count, which CPU load cannot change.
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count_alloc() {
+    ALLOCS.set(ALLOCS.get() + 1);
 }
 
 fn grow(by: usize) {
@@ -56,6 +64,7 @@ unsafe impl GlobalAlloc for Counting {
         let p = System.alloc(l);
         if !p.is_null() {
             grow(l.size());
+            count_alloc();
         }
         p
     }
@@ -66,6 +75,7 @@ unsafe impl GlobalAlloc for Counting {
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
         let q = System.realloc(p, l, new);
         if !q.is_null() {
+            count_alloc();
             if new >= l.size() {
                 grow(new - l.size());
             } else {
@@ -138,11 +148,13 @@ struct Measured {
     ok: bool,
     time: Duration,
     peak: usize,
+    allocs: usize,
 }
 
 /// Phase-1 well-formedness of `bytes` at `major_pv` on a node-sized stack:
 /// the work the node does on a script in a transaction. Returns the verdict,
-/// the time, and the peak heap above what was live before.
+/// the time (printed only), the peak heap above what was live before and the
+/// number of allocation calls.
 fn phase_1(bytes: Vec<u8>, major_pv: u32) -> Measured {
     std::thread::Builder::new()
         .stack_size(NODE_STACK)
@@ -150,6 +162,7 @@ fn phase_1(bytes: Vec<u8>, major_pv: u32) -> Measured {
             // A fresh thread starts at zero; the peak is this thread's alone.
             CURRENT.set(0);
             PEAK.set(0);
+            ALLOCS.set(0);
             let start = Instant::now();
             let ok =
                 validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, major_pv).is_ok();
@@ -157,6 +170,7 @@ fn phase_1(bytes: Vec<u8>, major_pv: u32) -> Measured {
                 ok,
                 time: start.elapsed(),
                 peak: PEAK.get().max(0) as usize,
+                allocs: ALLOCS.get(),
             }
         })
         .expect("spawn")
@@ -175,14 +189,22 @@ fn list_of_all_unit_pairs_is_built_once_and_shared_below_pv11() {
     assert!(bytes.len() < 16_384, "{} bytes", bytes.len());
     let m = phase_1(bytes, 10);
     eprintln!(
-        "all-unit d=200 n=20000 PV10: {:?}, peak {} KiB",
+        "all-unit d=200 n=20000 PV10: {:?}, peak {} KiB, {} allocations",
         m.time,
-        m.peak / 1024
+        m.peak / 1024,
+        m.allocs
     );
     assert!(m.ok, "Haskell accepts this at PV10");
     assert!(m.peak < 16 * MIB, "peak {} MiB", m.peak / MIB);
-    assert!(m.time < Duration::from_secs(2), "{:?}", m.time);
+    // Built once and shared: the work does not scale with n * d (4 million
+    // nodes), not even with n.
+    assert!(m.allocs < ALL_UNIT_MAX_ALLOCS, "{} allocations", m.allocs);
 }
+
+/// The all-unit list's allocation calls: the script, the interned type and the
+/// one shared value. Measured at 665; building the list per element instead
+/// makes about 8 million.
+const ALL_UNIT_MAX_ALLOCS: usize = 5_000;
 
 /// The same bytes from PV11 are refused on the TYPE (size 803 > 32), before a
 /// single element is read: no value work at all.
@@ -216,15 +238,27 @@ fn list_of_pairs_with_a_non_unit_leaf_costs_per_node_and_per_element() {
     let m = phase_1(list_of_bool_pairs(d, n), 10);
     let nodes = d * n;
     eprintln!(
-        "bool-leaf d={d} n={n} PV10: {:?}, peak {} KiB, {} B per node",
+        "bool-leaf d={d} n={n} PV10: {:?}, peak {} KiB, {} B per node, {} allocations",
         m.time,
         m.peak / 1024,
-        m.peak / nodes
+        m.peak / nodes,
+        m.allocs
     );
     assert!(m.ok);
     assert!(m.peak / nodes < 256, "{} bytes per node", m.peak / nodes);
-    assert!(m.time < Duration::from_secs(5), "{:?}", m.time);
+    // The work per constructed node, as allocation calls: an extra allocation
+    // per node or per element shows.
+    assert!(
+        m.allocs <= nodes * BOOL_LEAF_MAX_ALLOCS_PER_NODE_PERCENT / 100,
+        "{} allocations for {nodes} nodes",
+        m.allocs
+    );
 }
+
+/// Allocation calls per constructed node of the bool-leaf list, in percent.
+/// Measured at 100% (100,143 for 100,000 nodes); one more allocation per
+/// node makes 200%.
+const BOOL_LEAF_MAX_ALLOCS_PER_NODE_PERCENT: usize = 150;
 
 /// Measurement probe, not a regression test: `PROBE_D` and `PROBE_N` set the
 /// shape (`list (pair^d bool)` with `n` elements), `PROBE_PV` the protocol

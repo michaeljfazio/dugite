@@ -6937,28 +6937,41 @@ mod forecast_park_tests {
         Arc::new(arc_swap::ArcSwap::from_pointee(view))
     }
 
+    /// A hang guard on the paused clock: a park waits on a timer, which the
+    /// paused clock jumps to at once, so a header that parks fails at once.
+    const PARK_HANG_GUARD: Duration = Duration::from_secs(10);
+
     /// Issue #654: a header well within the forecast horizon returns Ok
-    /// without parking.
-    #[tokio::test]
+    /// without parking. On a paused clock every park waits on a timer, which
+    /// moves the clock: "did not park" is "the clock did not move", whatever
+    /// the CPU load.
+    #[tokio::test(start_paused = true)]
     async fn forecast_within_horizon_returns_ok_immediately() {
         let view = make_view_swap(1_000, 100); // max_for = 1001 + 100 = 1101
         let (_tx, mut rx) = watch::channel(1_000u64);
         let cancel = CancellationToken::new();
         let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
 
-        let start = std::time::Instant::now();
-        forecast_park_or_disconnect(&peer, 1_050, &view, &mut rx, &cancel, None, 0)
-            .await
-            .expect("slot 1050 is within [1000, 1101)");
-        // Should be near-instant, certainly <500ms.
-        assert!(start.elapsed() < Duration::from_millis(500));
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            PARK_HANG_GUARD,
+            forecast_park_or_disconnect(&peer, 1_050, &view, &mut rx, &cancel, None, 0),
+        )
+        .await
+        .expect("slot 1050 is within [1000, 1101) and must not park")
+        .expect("slot 1050 is within [1000, 1101)");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "returned without parking"
+        );
     }
 
     /// Byron's forecast from a ledger at Origin is `0 + 1 + 2k`, not `2k`:
     /// Haskell's `at` is `NotOrigin lastSlot` (0 at genesis), so its `Origin`
     /// arm is dead (`Byron/Ledger/Ledger.hs:316-323`). A header at slot `2k`
     /// is therefore in range; the exclusive bound is `2k + 1`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn byron_forecast_at_origin_reaches_two_k_inclusive() {
         let k = 100u64;
         let view = make_view_swap(0, 129_600);
@@ -6966,13 +6979,19 @@ mod forecast_park_tests {
         let cancel = CancellationToken::new();
         let peer: SocketAddr = "127.0.0.1:3001".parse().unwrap();
 
+        let start = tokio::time::Instant::now();
         tokio::time::timeout(
-            Duration::from_millis(500),
+            PARK_HANG_GUARD,
             forecast_park_with_window(&peer, 2 * k, &view, &mut rx, &cancel, None, 0, Some(k)),
         )
         .await
         .expect("slot 2k is within [0, 2k + 1) and must not park")
         .expect("in range");
+        assert_eq!(
+            tokio::time::Instant::now(),
+            start,
+            "slot 2k returned without parking"
+        );
         // One past the bound parks (and is cancelled here).
         cancel.cancel();
         forecast_park_with_window(&peer, 2 * k + 1, &view, &mut rx, &cancel, None, 0, Some(k))
@@ -6981,8 +7000,10 @@ mod forecast_park_tests {
     }
 
     /// Issue #654: a header past the horizon parks until the tip advances
-    /// enough to bring it into range, then returns Ok.
-    #[tokio::test]
+    /// enough to bring it into range, then returns Ok. On a paused clock the
+    /// only timers are the writer's 100 ms and the park's 60 s timeout, so the
+    /// park returns at exactly 100 ms if, and only if, the tip advance woke it.
+    #[tokio::test(start_paused = true)]
     async fn forecast_parks_then_wakes_on_tip_advance() {
         // tip=1000, sw=100 → max_for=1101 → slot 1500 is outside.
         let view = make_view_swap(1_000, 100);
@@ -7005,14 +7026,18 @@ mod forecast_park_tests {
             let _ = tx.send(1_500);
         });
 
-        let start = std::time::Instant::now();
-        forecast_park_or_disconnect(&peer, 1_500, &view, &mut rx, &cancel, None, 0)
-            .await
-            .expect("park should wake and succeed after tip advance");
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
-            "expected ~100ms park, got {elapsed:?}"
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            PARK_HANG_GUARD,
+            forecast_park_or_disconnect(&peer, 1_500, &view, &mut rx, &cancel, None, 0),
+        )
+        .await
+        .expect("the park ended within the hang guard")
+        .expect("park should wake and succeed after tip advance");
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(100),
+            "the park returned when the tip advanced"
         );
     }
 
@@ -10489,8 +10514,10 @@ mod fix1_replay_publish_tests {
     /// parks a header at slot 73_000_000 (typical first CSJ dynamo slot), then
     /// simulates what `publish_ledger_view` does: advance the watch to 73_000_000
     /// (now within horizon) and update the ArcSwap view. The function must wake
-    /// and return Ok within 500ms.
-    #[tokio::test]
+    /// and return Ok when the watch advances. On a paused clock the only timers
+    /// are the writer's 80 ms and the park's 5 s re-check, so the park returns at
+    /// exactly 80 ms if, and only if, the tip advance woke it.
+    #[tokio::test(start_paused = true)]
     async fn genesis_bulk_sync_park_wakes_when_tip_watch_advances() {
         // tip=0 (stale post-replay state), sw=129600 (3k/f mainnet)
         // max_for = 0 + 1 + 129600 = 129601 — slot 73M is outside.
@@ -10523,27 +10550,31 @@ mod fix1_replay_publish_tests {
             let _ = tx.send(73_000_000u64);
         });
 
-        let start = std::time::Instant::now();
-        let result = forecast_park_or_disconnect(
-            &peer,
-            73_000_000,
-            &view,
-            &mut rx,
-            &cancel,
-            Some(&gsm_rx),
-            73_000_000,
+        let start = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            forecast_park_or_disconnect(
+                &peer,
+                73_000_000,
+                &view,
+                &mut rx,
+                &cancel,
+                Some(&gsm_rx),
+                73_000_000,
+            ),
         )
-        .await;
+        .await
+        .expect("the park ended within the hang guard (10 s of paused time)");
 
         assert!(
             result.is_ok(),
             "genesis bulk sync: park must wake on tip advance, got {:?}",
             result
         );
-        let elapsed = start.elapsed();
-        assert!(
-            elapsed >= Duration::from_millis(50) && elapsed < Duration::from_secs(2),
-            "expected ~80ms park, got {elapsed:?}"
+        assert_eq!(
+            tokio::time::Instant::now() - start,
+            Duration::from_millis(80),
+            "the park returned when the tip watch advanced"
         );
     }
 
