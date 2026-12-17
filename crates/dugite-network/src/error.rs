@@ -319,6 +319,16 @@ pub enum ProtocolError {
         /// Human-readable description of the integrity violation.
         reason: String,
     },
+    /// A TxSubmission2 peer replied with a transaction whose id was not among those requested
+    /// (`ProtocolErrorTxNotRequested` in ouroboros-network, "The peer replied with a
+    /// transaction we did not ask for."). The connection is dropped before any tx of the
+    /// reply is admitted.
+    TxNotRequested {
+        /// Name of the mini-protocol.
+        protocol: &'static str,
+        /// The id computed from the unrequested body.
+        tx_id: [u8; 32],
+    },
     /// Multiplexer error propagated through the protocol layer.
     Mux(MuxError),
 }
@@ -358,6 +368,13 @@ impl fmt::Display for ProtocolError {
             }
             Self::IntegrityViolation { protocol, reason } => {
                 write!(f, "{protocol}: integrity violation: {reason}")
+            }
+            Self::TxNotRequested { protocol, tx_id } => {
+                write!(
+                    f,
+                    "{protocol}: the peer replied with a transaction we did not ask for ({})",
+                    tx_id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                )
             }
             Self::KeepAliveTimeout {
                 consecutive_failures,

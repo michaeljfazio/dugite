@@ -337,20 +337,7 @@ pub(crate) async fn admit_n2n_tx(
     // verdict.
     // The era the first attempt is applied in is the ledger's as it stands now when the bytes
     // read there (`matchTx`), else the tagged era's; a wrong-era verdict is not given here.
-    let decoded = match validator.ledger_era_id() {
-        Some(ledger_era) => match super::serve::match_tx(era_id, ledger_era, tx_bytes) {
-            Err(super::serve::MatchTxError::WrongEra) => {
-                dugite_serialization::decode_transaction(era_id, tx_bytes)
-                    .map(|tx| (era_id, tx))
-                    .map_err(|e| e.to_string())
-            }
-            Ok(m) => Ok(m),
-            Err(super::serve::MatchTxError::Codec(reason)) => Err(reason),
-        },
-        None => dugite_serialization::decode_transaction(era_id, tx_bytes)
-            .map(|tx| (era_id, tx))
-            .map_err(|e| e.to_string()),
-    };
+    let decoded = decode_n2n_gentx(era_id, tx_bytes, validator);
     let (tagged_era, tx) = match decoded {
         Ok(m) => m,
         Err(reason) => {
@@ -367,6 +354,8 @@ pub(crate) async fn admit_n2n_tx(
         }
     };
     {
+        // The TxSubmission2 server matches a reply to the requested ids by the id computed from
+        // each body, so on that path this never differs; it stays as a guard for any other caller.
         // #864: reconcile the CANONICAL txid — the decoder
         // computes `tx.hash = blake2b_256(raw_body_cbor)`
         // over the body span — against the txid the peer
@@ -450,6 +439,37 @@ pub(crate) async fn admit_n2n_tx(
     }
 }
 
+/// Decode the `GenTx` a TxSubmission2 peer delivered, the way [`admit_n2n_tx`] reads it: by the
+/// era its envelope names (`dispatchDecoder`), or by the ledger's era when `matchTx` finds the
+/// bytes read there. The error is the decode failure. Haskell's codec decodes every tx of a
+/// `MsgReplyTxs` before the inbound logic sees the message, so the server runs this on each body
+/// to learn its id ahead of any admission.
+pub(crate) fn decode_n2n_gentx(
+    era_id: u16,
+    tx_bytes: &[u8],
+    validator: &dyn TxValidator,
+) -> Result<(u16, dugite_primitives::transaction::Transaction), String> {
+    if era_id == 0 {
+        // A Byron `GenTx` over N2N has no CBOR-in-CBOR (`Byron/Node/Serialisation.hs`
+        // L144-146): the tag-24 envelope is a codec failure.
+        return Err("a Byron GenTx in a tag-24 envelope".to_string());
+    }
+    match validator.ledger_era_id() {
+        Some(ledger_era) => match super::serve::match_tx(era_id, ledger_era, tx_bytes) {
+            Err(super::serve::MatchTxError::WrongEra) => {
+                dugite_serialization::decode_transaction(era_id, tx_bytes)
+                    .map(|tx| (era_id, tx))
+                    .map_err(|e| e.to_string())
+            }
+            Ok(m) => Ok(m),
+            Err(super::serve::MatchTxError::Codec(reason)) => Err(reason),
+        },
+        None => dugite_serialization::decode_transaction(era_id, tx_bytes)
+            .map(|tx| (era_id, tx))
+            .map_err(|e| e.to_string()),
+    }
+}
+
 /// Run the N2N TxSubmission2 server on `channel`: the txids a peer announces that the mempool
 /// already holds are acknowledged and not requested, and every tx delivered goes through
 /// [`admit_n2n_tx`].
@@ -463,6 +483,7 @@ pub(crate) async fn run_n2n_txsubmission_server(
     dugite_network::protocol::txsubmission::server::TxSubmissionStats,
     dugite_network::ProtocolError,
 > {
+    let validator_for_ids = validator.clone();
     let known = {
         let mempool = mempool.clone();
         move |txid: &[u8; 32]| mempool.contains(&dugite_primitives::hash::Hash32::from_bytes(*txid))
@@ -483,7 +504,16 @@ pub(crate) async fn run_n2n_txsubmission_server(
             .await
         }
     };
-    dugite_network::TxSubmissionServer::run(channel, known, on_tx).await
+    // The id of a delivered body is the hash of its body span, read by the node's own decoder:
+    // a body that does not decode in its tagged era fails the whole `MsgReplyTxs`.
+    let txid_of = {
+        let validator = validator_for_ids;
+        move |era_id: u8, body: &[u8]| {
+            decode_n2n_gentx(u16::from(era_id), body, validator.as_ref())
+                .map(|(_, tx)| *tx.hash.as_bytes())
+        }
+    };
+    dugite_network::TxSubmissionServer::run(channel, known, txid_of, on_tx).await
 }
 
 /// Decode one BlockFetch `MsgBlock` payload: the bytes inside its `#6.24` wrapper.
