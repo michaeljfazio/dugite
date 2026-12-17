@@ -40,6 +40,24 @@ const TAG_RATIONAL: u64 = 30;
 /// Fibonacci-like pair (quadratic).
 const MAX_WORD64_EUCLID_STEPS: usize = 128;
 
+/// The work of [`bounded_gcd`]'s big remainders, counted in this crate's own unit tests only
+/// (`cfg(test)`): the bit length of each dividend, on the calling thread. A normal build sees an
+/// empty `#[inline(always)]` function. It is not behind a cargo feature on purpose: feature
+/// unification would let a counting build reach the node binary.
+#[cfg(not(test))]
+#[inline(always)]
+fn count_remainder_work(_dividend_bits: u64) {}
+
+#[cfg(test)]
+thread_local! {
+    static REMAINDER_WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_remainder_work(dividend_bits: u64) {
+    REMAINDER_WORK.with(|w| w.set(w.get() + dividend_bits));
+}
+
 /// Euclid on the MAGNITUDES of `a` and `b`, at most `limit` remainder steps. Returns the gcd and
 /// the step count, or `None` when more than `limit` steps are needed. `b != 0`.
 fn bounded_gcd(a: &BigInt, b: &BigInt, limit: usize) -> Option<(BigInt, usize)> {
@@ -62,6 +80,7 @@ fn bounded_gcd(a: &BigInt, b: &BigInt, limit: usize) -> Option<(BigInt, usize)> 
         if steps == limit {
             return None;
         }
+        count_remainder_work(a.bits());
         let t = &a % &b;
         a = b;
         b = t;
@@ -2228,6 +2247,74 @@ mod tests {
         assert_eq!(steps, steps0);
         assert!(steps < MAX_WORD64_EUCLID_STEPS);
         assert!(bounded_gcd(&(&g * &f93), &(&g * &f92), steps0 - 1).is_none());
+    }
+
+    /// `tag(30) [n, d]` of two positive bignums, read below decoder version 12 (`Integer`
+    /// terms): whether it is accepted, and the big-remainder work (see
+    /// [`count_remainder_work`]) it cost on this thread.
+    fn bignum_rational_work(n: &num_bigint::BigUint, d: &num_bigint::BigUint) -> (bool, u64) {
+        let mut data = cbor_tag(30);
+        data.extend(cbor_array_hdr(2));
+        for v in [n, d] {
+            let b = v.to_bytes_be();
+            data.extend(cbor_tag(2));
+            data.push(0x59);
+            data.extend(u16::try_from(b.len()).unwrap().to_be_bytes());
+            data.extend(b);
+        }
+        let before = REMAINDER_WORK.with(std::cell::Cell::get);
+        let accepted = Reader::new(&data).read_rational().is_ok();
+        (accepted, REMAINDER_WORK.with(std::cell::Cell::get) - before)
+    }
+
+    /// `(F(n), F(n+1))` by fast doubling.
+    fn fib_pair(n: u64) -> (num_bigint::BigUint, num_bigint::BigUint) {
+        use num_bigint::BigUint;
+        if n == 0 {
+            return (BigUint::from(0u8), BigUint::from(1u8));
+        }
+        let (a, b) = fib_pair(n / 2);
+        let c = &a * (&b * 2u8 - &a);
+        let d = &a * &a + &b * &b;
+        if n.is_multiple_of(2) {
+            (c, d)
+        } else {
+            (d.clone(), c + d)
+        }
+    }
+
+    /// Consecutive Fibonacci terms are Euclid's worst case (every quotient is 1), and their
+    /// reduced form is nowhere near `Word64`. At transaction (7 KB) and block (40 KB) scale
+    /// their big-remainder work is judged against the same-size accepted worst case,
+    /// `g * F92 / g * F93` (92 big remainders as large as the Fibonacci ones): the step cap
+    /// holds the Fibonacci pair to 128, a small multiple; an uncapped Euclid does one per bit
+    /// of the terms. The work is counted, not timed, so host load cannot change it. Measured:
+    /// FIB_MEASURED.
+    #[test]
+    fn multi_kilobyte_fibonacci_ratio_work_is_capped_near_the_accepted_worst_case() {
+        use num_bigint::BigUint;
+        const MAX_RATIO: u64 = 2;
+        let f93 = BigUint::from(12_200_160_415_121_876_738u64);
+        let f92 = BigUint::from(7_540_113_804_746_346_429u64);
+        for bytes in [7_000u32, 40_000] {
+            let g = BigUint::from_bytes_be(
+                &(0..bytes)
+                    .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8 | 1)
+                    .collect::<Vec<u8>>(),
+            );
+            let (accepted, reference) = bignum_rational_work(&(&g * &f92), &(&g * &f93));
+            assert!(accepted, "{bytes} B: g * F92 / g * F93 reduces to F92 / F93");
+            let (a, b) = fib_pair(u64::from(bytes) * 8 * 1_000 / 694);
+            assert!(b.to_bytes_be().len() as u64 >= u64::from(bytes) - 8);
+            let (fib_accepted, work) = bignum_rational_work(&b, &a);
+            eprintln!("{bytes} B: Fibonacci pair {work} bit-steps, g * F92 / g * F93 {reference}");
+            assert!(!fib_accepted, "{bytes} B: a Fibonacci pair does not reduce into Word64");
+            assert!(
+                work <= reference * MAX_RATIO,
+                "{bytes} B: the Fibonacci pair cost {work} bit-steps of big remainders, more \
+                 than {MAX_RATIO}x the {reference} of the accepted same-size pair"
+            );
+        }
     }
 
     #[test]

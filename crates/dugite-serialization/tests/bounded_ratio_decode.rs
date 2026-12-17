@@ -438,49 +438,27 @@ fn multi_kilobyte_bignum_terms_reduce_or_fail_quickly() {
         let _ = r;
         assert!(started.elapsed() < Duration::from_secs(10), "{label}");
     }
-    // Fibonacci terms: ~7 KB each at transaction scale, ~40 KB each through a block.
-    // Their cost is judged against the same-size accepted worst case, g * F92/F93
-    // (92 big remainders, each as large as the Fibonacci ones), decoded by the same
-    // path on the same machine: the step cap holds the Fibonacci pair to 128 big
-    // remainders, a small multiple of the accepted pair; an uncapped Euclid does one
-    // per bit of the terms. A ratio of best-of-5 timings, so CPU load on the host
-    // cannot fail it. Measured at 1.3 for both sizes; without the cap, 430 at 7 KB.
-    const RUNS: usize = 5;
-    const MAX_RATIO: u32 = 8;
+    // Fibonacci terms: ~7 KB each at transaction scale, ~40 KB each through a block. Each
+    // is refused with a short error, and the same-size accepted worst case, g * F92/F93,
+    // still decodes. That the refusal is cheap (the Euclid step cap) is checked by counting
+    // the big-remainder work against that accepted pair, in `src/decode/reader.rs`
+    // (`multi_kilobyte_fibonacci_ratio_work_is_capped_near_the_accepted_worst_case`): the
+    // counter is compiled into the crate's own unit tests only.
     for (label, bytes, via_block) in [("7KB", 7000u64, false), ("40KB", 40_000, true)] {
         let decode = |term: &[u8]| {
             let body = body_with_margin(term);
-            let encoded = if via_block {
-                block("conway", &body)
+            if via_block {
+                decode_block(&block("conway", &body)).map(drop)
             } else {
-                standalone(6, &body)
-            };
-            let mut best = Duration::MAX;
-            let mut verdict = None;
-            for _ in 0..RUNS {
-                let started = Instant::now();
-                let got = if via_block {
-                    decode_block(&encoded).map(drop)
-                } else {
-                    decode_transaction(6, &encoded).map(drop)
-                };
-                best = best.min(started.elapsed());
-                verdict = Some(got);
+                decode_transaction(6, &standalone(6, &body)).map(drop)
             }
-            (verdict.expect("ran"), best)
         };
-        let (accepted, reference) = decode(&scaled_worst_word64_pair(bytes as usize));
-        accepted.unwrap_or_else(|e| panic!("{label} g * F92/F93: {e}"));
-        let (got, took) = decode(&fibonacci_ratio(bytes));
-        eprintln!("fibonacci {label}: {took:?} (best of {RUNS}), g * F92/F93: {reference:?}");
-        let err = got.expect_err("a Fibonacci pair does not reduce into Word64");
+        decode(&scaled_worst_word64_pair(bytes as usize))
+            .unwrap_or_else(|e| panic!("{label} g * F92/F93: {e}"));
+        let err = decode(&fibonacci_ratio(bytes))
+            .expect_err("a Fibonacci pair does not reduce into Word64");
         let msg = err.to_string();
         assert!(msg.len() < 300, "{label}: error is {} bytes", msg.len());
-        assert!(
-            took <= reference * MAX_RATIO,
-            "{label}: the Fibonacci pair took {took:?}, more than {MAX_RATIO}x the {reference:?} \
-             of the accepted same-size pair"
-        );
     }
 }
 
