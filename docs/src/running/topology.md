@@ -49,14 +49,33 @@ Trusted peers from founding organizations, used during initial sync. These are t
 
 Bootstrap peers are unconditionally `trustable` — there is no per-entry flag.
 They are what satisfies the Honest-Availability-Assumption closure while the
-node is syncing, so a topology with none configured has to fall back on
-`trustable` local roots instead.
+node is syncing. A node with no bootstrap peers, no ledger peers
+(`useLedgerAfterSlot` negative) and peer sharing off — a block producer's
+usual setup — satisfies it through its `trustable` local roots instead: every
+outbound peer it has established must be one (see
+[Genesis support](../architecture/genesis-support.md)).
 
-Set to `null` or an empty array to disable bootstrap peers:
+Set to `null` (or leave the field out) to disable bootstrap peers:
 
 ```json
 "bootstrapPeers": null
 ```
+
+An empty array is not the same as `null`: as in cardano-node, it is only
+accepted with at least one `trustable` local root, and in Praos mode it still
+counts as "using bootstrap peers" when the node uses ledger peers or peer
+sharing, and then no peer can satisfy the bootstrap requirement of having a
+bootstrap peer active.
+
+**In Genesis mode `bootstrapPeers` is ignored**, as cardano-node ignores it:
+any list, empty or not, is treated as `null` (after the check above), and the
+node logs cardano-node's "not compatible with Genesis syncing mode" warning.
+The bootstrap peers are not dialed and not trusted. A Genesis-mode relay
+therefore syncs from big-ledger peers and needs the minimum number of them
+active before it leaves `PreSyncing`: give it ledger peers
+(`useLedgerAfterSlot` ≥ 0) and a recent `peerSnapshotFile`. A Genesis-mode
+block producer with no ledger peers and peer sharing off needs neither; its
+`trustable` local roots satisfy it.
 
 ### Local Roots
 
@@ -88,7 +107,7 @@ Peers the node should always maintain connections with. Typically used for:
 | `valency` | integer | 1 | *Deprecated.* Target number of active connections. Use `hotValency` instead |
 | `hotValency` | integer | `valency` | Target number of hot (actively syncing) peers. Takes precedence over `valency` when both are set |
 | `warmValency` | integer | `hotValency + 1` | Target number of warm (connected, not syncing) peers |
-| `trustable` | boolean | `false` | Whether these peers are trusted for sync. Trusted peers are preferred during initial sync, and the node disconnects from non-trusted peers when syncing from outdated state. Also accepted as `trust_able` |
+| `trustable` | boolean | `false` | Whether these peers are trusted for sync. With bootstrap peers in use, a syncing node keeps only bootstrap peers and trustable local roots (cardano-node's sensitive state; see [Genesis support](../architecture/genesis-support.md) for when dugite applies it). Only `trustable` local roots count towards the Genesis Honest-Availability-Assumption; a local root without it does not. Also accepted as `trust_able` |
 | `behindFirewall` | boolean | `false` | If `true`, the node waits for inbound connections from these peers instead of connecting outbound |
 | `diffusionMode` | string | `"InitiatorAndResponder"` | Per-group diffusion mode. `"InitiatorOnly"` for unidirectional connections |
 
@@ -137,6 +156,13 @@ cardano-node), not the config file's. Two shapes are accepted: the IOG
 cardano-node 10.x format with a `bigLedgerPools` array of `{relays: [{address,
 port}]}`, and a legacy flat array of `{addr, port}` objects. Entries from either
 shape are treated as big ledger peers. Hostnames are resolved once, at startup.
+
+The snapshot is read only when ledger peers are enabled (`useLedgerAfterSlot`
+≥ 0), as in cardano-node. With ledger peers off (negative, `null` or absent)
+the file is ignored and the node has no big ledger peers at all; a relay in
+Praos mode logs cardano-node's "Peer snapshot file specified but topology
+disables ledger peers - ignoring file" warning, and a block producer logs that
+both are disabled in line with recommended BP operation.
 
 ### Legacy Producers Format
 

@@ -55,22 +55,64 @@ need, and could stall for k blocks in the interim.
 
 ### The Historical Availability Assumption (HAA) in detail
 
-`PreSyncing → Syncing` is gated by `haa_satisfied()`, which is a three-way case split (not a
-single "enough BLPs" check), mirroring Haskell's `outboundConnectionsState`:
+`PreSyncing → Syncing` is gated by `haa_satisfied()`, which is a four-way case split (not a
+single "enough BLPs" check), mirroring Haskell's `outboundConnectionsState` (cardano-diffusion
+1.4.1.0, the version cardano-node 11.2.4 uses) over the association mode, the bootstrap-peers
+setting and the consensus mode.
 
-1. **Bootstrap peers configured** (topology has a non-empty `bootstrapPeers` set) — satisfied when
-   every established *outbound* peer is in `bootstrap ∪ trustable local roots` (a closure
-   condition) **and** at least one of those peers is both hot and specifically a bootstrap peer
-   (not just any trusted hot peer). Inbound connections are excluded from this assessment
-   entirely.
-2. **No bootstrap peers, Praos mode** — always `false`. Haskell treats this as ordinary
-   `UntrustedState`, so this is silent (no warning), not an error condition.
-3. **No bootstrap peers, Genesis mode** — satisfied purely by the count of active
+The **association mode** is derived from the configuration, as Haskell's `readAssociationMode`
+derives it. A node is `LocalRootsOnly` when all three of these hold, and `Unrestricted`
+otherwise:
+
+- ledger peers are off: the topology's `useLedgerAfterSlot` is negative, `null` or absent;
+- peer sharing is off: the `PeerSharing` config key, which defaults to off for a block producer
+  and on for a relay (see [Configuration](../running/configuration.md));
+- no bootstrap peers: the topology's `bootstrapPeers` is `null` or absent, or an empty list.
+
+A block producer with the usual topology (its relays as `trustable` local roots, no ledger peers,
+no bootstrap peers) is therefore `LocalRootsOnly`.
+
+The "established" peers below are the *outbound* warm and hot peers, big-ledger peers aside (as
+Haskell's `viewEstablishedPeers`). Inbound connections are not part of the assessment. A
+"trustable local root" is a member of a local-root group with `"trustable": true`.
+
+1. **`LocalRootsOnly`, either consensus mode** — satisfied when every established peer is a
+   trustable local root. With no established peer at all this holds trivially.
+2. **`Unrestricted`, bootstrap peers configured** (any `bootstrapPeers` list) — satisfied when
+   every established peer is in `bootstrap ∪ trustable local roots` (a closure condition) **and**
+   at least one bootstrap peer is hot (a hot local root does not count).
+3. **`Unrestricted`, no bootstrap peers, Praos mode** — always `false`. Haskell treats this as
+   ordinary `UntrustedState`, so this is silent (no warning), not an error condition.
+4. **`Unrestricted`, no bootstrap peers, Genesis mode** — satisfied purely by the count of active
    (hot) big-ledger peers meeting the configured minimum — untrusted peers don't factor in at all.
 
-Only case 3 is the direct "enough BLPs" gate for a from-scratch Genesis bootstrap; case 1 is what
-governs a bootstrap-peer-configured topology, and case 2 means Praos-mode nodes without bootstrap
-peers never satisfy HAA (irrelevant to them, since the GSM only enforces HAA in Genesis mode).
+Case 4 is the direct "enough BLPs" gate for a from-scratch Genesis bootstrap; case 1 is what lets a
+block producer or hidden relay leave `PreSyncing`; case 2 governs a bootstrap-peer-configured
+topology; and case 3 means Praos-mode nodes without bootstrap peers never satisfy HAA (irrelevant
+to them, since the GSM only enforces HAA in Genesis mode).
+
+**Bootstrap peers are not used in Genesis mode.** As cardano-node does (`readTopologyFile` in
+`TopologyP2P.hs`), dugite discards the topology's `bootstrapPeers` when it runs in Genesis mode,
+any list including the empty one, and logs cardano-node's warning ("Bootstrap peers (field
+'bootstrapPeers') are not compatible with Genesis syncing mode, reverting to
+'DontUseBootstrapPeers'..."). The list is still validated first (an empty list without a
+trustable local root is rejected). After that the node behaves exactly as if the topology had
+`"bootstrapPeers": null`: the bootstrap peers are not dialed, not trusted, and the association
+mode and HAA case above treat the node as having no bootstrap peers. So in Genesis mode only
+cases 1 and 4 occur, and a relay (`Unrestricted`) needs the minimum number of active big-ledger
+peers: give it ledger peers (`useLedgerAfterSlot` ≥ 0) and a recent `peerSnapshotFile`.
+
+**The sync-time trusted-only clamp.** While the node is below `CaughtUp`, dugite only establishes
+outbound connections to trusted peers (bootstrap peers ∪ trustable local roots) exactly when
+cardano-node's `requiresBootstrapPeers` holds: bootstrap peers are configured and the ledger is
+too old. A node without bootstrap peers is never clamped, whatever its local roots, so a Genesis
+relay with local roots still reaches big-ledger peers. Because Genesis mode discards bootstrap
+peers, the clamp never engages in Genesis mode; dugite evaluates it only there (it has no Praos
+ledger judgement), so the Praos bootstrap-mode clamp cardano-node has is not implemented.
+
+One more difference from cardano-node: it re-reads `useLedgerAfterSlot` and `bootstrapPeers` when
+the topology is reloaded (SIGHUP); dugite derives the association mode once, at startup (a
+reload applies the same Genesis-mode discarding to the peers it adds).
 
 ### Features
 

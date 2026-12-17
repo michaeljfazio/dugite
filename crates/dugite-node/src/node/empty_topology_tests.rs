@@ -50,7 +50,7 @@ const POLL: Duration = Duration::from_millis(5);
 
 /// Run `body` on its own multi-threaded runtime and thread, and fail if it has not
 /// finished within [`HANG_GUARD`] of real time.
-fn with_hang_guard<F, Fut>(name: &'static str, body: F)
+pub(super) fn with_hang_guard<F, Fut>(name: &'static str, body: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
@@ -92,7 +92,7 @@ fn empty_topology(h: &Harness) -> Topology {
 /// A wall clock whose n-th reading (n = 0, 1, ...) is 1 ms before the end of slot
 /// `first + n`, for `slots` readings; after that every reading is the last one.
 /// Returns the clock and the count of readings taken.
-async fn counted_clock(
+pub(super) async fn counted_clock(
     h: &Harness,
     first: u64,
     slots: u64,

@@ -735,6 +735,28 @@ impl GenesisStateMachine {
 /// verdicts (`densityDisconnect`), publishes the LoE to chain selection via
 /// `loe_out`, and emits `GddAction::DisconnectPeer` for density losers.
 ///
+/// The LoE the GSM actor publishes in a state whose LoE reads no peer data
+/// (Haskell `setGetLoEFragment`): CaughtUp → disabled; PreSyncing → an empty
+/// fragment anchored at the immutable tip `imm_tip` (`None` = Origin), so
+/// selection may extend at most `k` past it (NOT a total freeze). `None` for
+/// Syncing, whose LoE is the peers' shared candidate prefix.
+pub(crate) fn loe_without_peers(
+    state: GenesisSyncState,
+    imm_tip: Option<(u64, [u8; 32])>,
+    k: u64,
+) -> Option<dugite_consensus::loe::LoeState> {
+    use dugite_consensus::loe::{LoePoint, LoeState};
+    match state {
+        GenesisSyncState::CaughtUp => Some(LoeState::Disabled),
+        GenesisSyncState::PreSyncing => Some(LoeState::Fragment {
+            anchor: imm_tip.map(|(s, h)| LoePoint { slot: s, hash: h }),
+            entries: Vec::new(),
+            k,
+        }),
+        GenesisSyncState::Syncing => None,
+    }
+}
+
 /// State → LoE mapping (Haskell `setGetLoEFragment`):
 /// - disabled (praos) → `LoeState::Disabled`
 /// - PreSyncing → empty fragment anchored at the immutable tip
@@ -884,18 +906,10 @@ pub async fn run_gsm_actor(
                 };
 
                 match gsm.state() {
-                    GenesisSyncState::CaughtUp => {
-                        loe_out.store(std::sync::Arc::new(LoeState::Disabled));
-                    }
-                    GenesisSyncState::PreSyncing => {
-                        // Empty fragment anchored at the immutable tip —
-                        // selection may extend at most k past it (NOT a
-                        // total freeze).
-                        loe_out.store(std::sync::Arc::new(LoeState::Fragment {
-                            anchor: imm_tip.map(|(s, h)| LoePoint { slot: s, hash: h }),
-                            entries: Vec::new(),
-                            k,
-                        }));
+                    state @ (GenesisSyncState::CaughtUp | GenesisSyncState::PreSyncing) => {
+                        if let Some(loe) = loe_without_peers(state, imm_tip, k) {
+                            loe_out.store(std::sync::Arc::new(loe));
+                        }
                     }
                     GenesisSyncState::Syncing => {
                         // Re-anchor peer fragments to the selection tip (the
