@@ -47,9 +47,12 @@ gsm_read_dugite_metrics() {
 # `GSM.state` ("The state of the Genesis State Machine. 0 = PreSyncing,
 # 1 = Syncing, 2 = CaughtUp."), with the config's TraceOptionMetricsPrefix
 # `cardano.node.metrics.` and the integer suffix `_int`, as the devnet's other
-# cardano-node metrics are named (cardano_node_metrics_blockNum_int). The name
-# was read from the 11.0.1 binary; it has not been observed on a live 11.2.x
-# node, so the bare name without `_int` is accepted too.
+# cardano-node metrics are named (cardano_node_metrics_blockNum_int). The
+# metric and its 0/1/2 values are in ouroboros-consensus 5.5.0.0's tracing
+# library (Ouroboros/Consensus/Tracing/Consensus.hs, the TraceGsmEvent
+# instance), the version cardano-node 11.2.4 pins. The exported Prometheus name
+# has not been observed on a live 11.2.4 node, so the bare name without `_int`
+# is accepted too.
 gsm_read_cardano_metrics() {
     local code
     code="$(awk '$1 == "cardano_node_metrics_GSM_state_int" || $1 == "cardano_node_metrics_GSM_state" { v = $2 } END { print v }')"
@@ -59,8 +62,9 @@ gsm_read_cardano_metrics() {
 
 # gsm_read_cardano_log — a cardano-node log on stdin. Fallback for when the
 # metric is not exported: the LAST GSM trace event decides. The event names are
-# ouroboros-consensus' TraceGsmEvent constructors. In the Haskell GSM, leaving
-# CaughtUp goes back to PreSyncing.
+# ouroboros-consensus' TraceGsmEvent constructors, which the same instance
+# writes as the event's "kind" field. The mapping is that instance's own
+# metric mapping; in particular LeaveCaughtUp sets GSM.state to 0 (PreSyncing).
 gsm_read_cardano_log() {
     local last
     last="$(grep -oE 'GsmEvent(InitializedInCaughtUp|InitializedInPreSyncing|EnterCaughtUp|LeaveCaughtUp|PreSyncingToSyncing|SyncingToPreSyncing)' \
