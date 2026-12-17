@@ -318,17 +318,20 @@ async fn a_local_client_on_conway_is_rejected_when_validation_is_too_slow() {
         .unwrap();
     let r = reply(&mut egress).await;
     assert_eq!(reply_tag(&r), TAG_REJECT_TX);
-    assert!(contains(
-        &r,
-        "MempoolTxTooSlow (1.2s) S (S (S (S (S (S (Z (WrapGenTxId {"
-    ));
-    assert!(contains(
-        &r,
-        &format!(
-            "txid: TxId {{unTxId = SafeHash \"{}\"}}",
-            hex::encode(id_of(&a).as_bytes())
-        )
-    ));
+    // The whole text, written out by hand from the Haskell `Show` instances (`HardForkGenTxId`
+    // and `NS`, `WrapGenTxId`, `GenTxId`, `TxId`, `SafeHash`); only the duration and the hash
+    // are put in.
+    let expected = "MempoolTxTooSlow (<DUR>) HardForkGenTxId {getHardForkGenTxId = S (S (S (S (S (S (Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash \"<HEX>\"}})))))))}"
+        .replace("<DUR>", "1.2s")
+        .replace("<HEX>", &hex::encode(id_of(&a).as_bytes()));
+    assert!(contains(&r, &expected), "{}", String::from_utf8_lossy(&r));
+    // `[2, [[era, [failure]]]]`: wrapped in the ledger's era, Conway.
+    let mut d = minicbor::Decoder::new(&r);
+    d.array().unwrap();
+    d.u64().unwrap();
+    d.array().unwrap();
+    d.array().unwrap();
+    assert_eq!(d.u16().unwrap(), CONWAY);
 
     ingress
         .send(Bytes::from(submit_msg(CONWAY, &b)))
@@ -458,9 +461,9 @@ async fn a_local_client_before_conway_gets_the_exception_beyond_the_hard_timeout
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_pool_whose_txs_took_too_long_between_them_holds_the_next_tx_until_room_returns() {
     let timeouts = MempoolTimeoutConfig {
-        soft: ms(1000),
-        hard: ms(2000),
-        capacity: ms(2500),
+        soft: ms(1000).into(),
+        hard: ms(2000).into(),
+        capacity: ms(2500).into(),
     };
     // Each validation takes exactly 1 s, the soft timeout.
     let f = timed(&[ms(1000); 12], timeouts);
@@ -488,4 +491,93 @@ async fn a_pool_whose_txs_took_too_long_between_them_holds_the_next_tx_until_roo
     assert_eq!(verdict, TxAdmission::Accepted);
     assert!(f.mempool.contains(&id_of(&txs[3])));
     assert_eq!(f.mempool.total_validation_time(), ms(3000));
+}
+
+// ── Where the timed span starts ─────────────────────────────────────────────────────────────
+
+/// A clock that only moves when the test moves it, and counts its reads.
+#[derive(Default)]
+struct HandClock {
+    now_ms: std::sync::atomic::AtomicU64,
+    reads: AtomicUsize,
+}
+
+impl HandClock {
+    fn advance(&self, by: Duration) {
+        self.now_ms
+            .fetch_add(by.as_millis() as u64, Ordering::SeqCst);
+    }
+}
+
+impl MempoolClock for HandClock {
+    fn now(&self) -> Duration {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Duration::from_millis(self.now_ms.load(Ordering::SeqCst))
+    }
+}
+
+/// Whether the clock was read within a generous real-time window. Only the SEQUENCING of the
+/// test depends on it: correct code leaves the clock unread for the whole window (the wait it is
+/// parked in comes before the timed span), and the verdict below is judged on counted time, not
+/// on how long the window was.
+async fn read_within_window(clock: &HandClock) -> bool {
+    for _ in 0..250 {
+        if clock.reads.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(4)).await;
+    }
+    false
+}
+
+/// `before <- getMonotonicTime` is read once the state and the tx's table values are in hand
+/// (`Mempool/Update.hs` L238-240), so a wait for them is not `dur`. Here a validation is parked
+/// first behind the ledger's write lock and then behind the era history's, both of which it
+/// takes BEFORE the ledger-derived context, the pool snapshot, the UTxO reads and the phase-1
+/// measure are built; the clock moves ten seconds during each wait. The validation is then
+/// timed, and took no time at all: neither wait, and nothing the validation did before the timed
+/// span, is charged to the tx.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_waits_and_the_work_before_the_timed_span_are_not_charged() {
+    let p = params();
+    let f = Arc::new(fixture(ledger_with_funds(8, 0, 0, &p)));
+    f.mempool
+        .set_timeout_config(Some(MempoolTimeoutConfig::default()));
+    let clock = Arc::new(HandClock::default());
+    f.mempool.set_clock(clock.clone());
+
+    let ledger = f.validator.ledger.clone().write_owned().await;
+    let history = f.validator.era_history.clone().write_owned().await;
+    let job = {
+        let (f, t) = (f.clone(), tx(0));
+        tokio::spawn(async move { f.validator.judge_for_admission(CONWAY, &t) })
+    };
+
+    assert!(
+        !read_within_window(&clock).await,
+        "the timed span began before the validation had the ledger"
+    );
+    clock.advance(Duration::from_secs(10));
+    drop(ledger);
+    assert!(
+        !read_within_window(&clock).await,
+        "the timed span began before the validation had the era history"
+    );
+    clock.advance(Duration::from_secs(10));
+    drop(history);
+
+    let judged = tokio::time::timeout(Duration::from_secs(30), job)
+        .await
+        .expect("the validation finishes once it has both")
+        .unwrap();
+    assert!(judged.verdict.is_ok(), "a valid tx");
+    let timing = judged
+        .timing
+        .expect("a validation that reached the ledger is timed");
+    assert_eq!(
+        timing.elapsed,
+        Duration::ZERO,
+        "the waits were charged to the tx"
+    );
+    assert_eq!(clock.reads.load(Ordering::SeqCst), 2, "one start, one end");
 }

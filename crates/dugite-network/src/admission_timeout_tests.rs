@@ -98,8 +98,13 @@ enum Outcome {
 }
 
 async fn submit(stub: &Stub, remote: bool) -> Outcome {
+    submit_tagged(stub, remote, CONWAY).await
+}
+
+/// A tx tagged for `tx_era` (the era of its envelope), whatever the ledger's era.
+async fn submit_tagged(stub: &Stub, remote: bool, tx_era: u16) -> Outcome {
     let charged = RefCell::new(None);
-    let verdict = admit_when_room("test", stub, remote, CONWAY, b"tx", |charge, _| {
+    let verdict = admit_when_room("test", stub, remote, tx_era, b"tx", |charge, _| {
         *charged.borrow_mut() = Some(charge.validation_time);
         Ok(())
     })
@@ -113,12 +118,12 @@ async fn submit(stub: &Stub, remote: bool) -> Outcome {
     }
 }
 
+/// The rejection's text for a Conway tx, written out by hand from the Haskell `Show` instances
+/// (`HardForkGenTxId` and `NS`, `WrapGenTxId`, `GenTxId`, `TxId`, `SafeHash`), with the
+/// duration's `show` put in place of `<DUR>`. Deliberately NOT built the way the code builds it.
 fn too_slow(elapsed: &str) -> Outcome {
-    Outcome::Rejected(format!(
-        "MempoolTxTooSlow ({elapsed}) S (S (S (S (S (S (Z (WrapGenTxId {{unwrapGenTxId = txid: \
-         TxId {{unTxId = SafeHash \"{}\"}}}})))))))",
-        "ab".repeat(32)
-    ))
+    const TEXT: &str = "MempoolTxTooSlow (<DUR>) HardForkGenTxId {getHardForkGenTxId = S (S (S (S (S (S (Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash \"abababababababababababababababababababababababababababababababab\"}})))))))}";
+    Outcome::Rejected(TEXT.replace("<DUR>", elapsed))
 }
 
 fn stub(era: u16, elapsed: Duration, verdict: Verdict) -> Stub {
@@ -254,9 +259,9 @@ async fn an_unknown_ledger_era_has_no_soft_rejection() {
 async fn the_configured_timeouts_are_the_ones_applied() {
     let mut s = stub(CONWAY, ms(300), Verdict::Valid);
     s.timeouts = Some(MempoolTimeoutConfig {
-        soft: ms(100),
-        hard: ms(200),
-        capacity: ms(5000),
+        soft: ms(100).into(),
+        hard: ms(200).into(),
+        capacity: ms(5000).into(),
     });
     assert_eq!(submit(&s, true).await, Outcome::Timeout(ms(300)));
     s.elapsed = Some(ms(150));
@@ -279,4 +284,102 @@ fn a_duration_is_shown_as_a_haskell_difftime() {
     ] {
         assert_eq!(crate::haskell_diff_time(d), shown);
     }
+}
+
+/// The text, whole, for the txs of three different eras: the number of `S` is the tx's own era
+/// index, the record wrapper and the closing brace are always there. Hand-written literals.
+#[tokio::test]
+async fn the_rejection_text_is_haskells_show_of_the_hard_fork_tx_id() {
+    let s = stub(CONWAY, ms(1200), Verdict::Valid);
+    assert_eq!(
+        submit_tagged(&s, false, 6).await,
+        Outcome::Rejected(
+            "MempoolTxTooSlow (1.2s) HardForkGenTxId {getHardForkGenTxId = S (S (S (S (S (S (Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash \"abababababababababababababababababababababababababababababababab\"}})))))))}"
+                .to_string()
+        )
+    );
+    // A Babbage-tagged tx in a Conway ledger: five `S`.
+    assert_eq!(
+        submit_tagged(&s, false, 5).await,
+        Outcome::Rejected(
+            "MempoolTxTooSlow (1.2s) HardForkGenTxId {getHardForkGenTxId = S (S (S (S (S (Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash \"abababababababababababababababababababababababababababababababab\"}}))))))}"
+                .to_string()
+        )
+    );
+    // The first era: no `S`.
+    assert_eq!(
+        submit_tagged(&s, false, 0).await,
+        Outcome::Rejected(
+            "MempoolTxTooSlow (1.2s) HardForkGenTxId {getHardForkGenTxId = Z (WrapGenTxId {unwrapGenTxId = txid: TxId {unTxId = SafeHash \"abababababababababababababababababababababababababababababababab\"}})}"
+                .to_string()
+        )
+    );
+}
+
+fn with_timeouts(soft: i128, hard: i128) -> Stub {
+    let mut s = stub(CONWAY, Duration::ZERO, Verdict::Valid);
+    s.timeouts = Some(MempoolTimeoutConfig {
+        soft: dugite_primitives::mempool::DiffTime::from_nanos(soft),
+        hard: dugite_primitives::mempool::DiffTime::from_nanos(hard),
+        capacity: ms(5000).into(),
+    });
+    s
+}
+
+/// cardano-node accepts any `DiffTime` (`POM.hs` L939-947 checks only all-or-none), and the
+/// mempool then does what `dur > soft` and `timeout hard` do with it. A NEGATIVE hard timeout is
+/// no timeout (`System.Timeout.timeout` runs the action): the soft check alone decides.
+#[tokio::test]
+async fn a_negative_hard_timeout_never_fires() {
+    let mut s = with_timeouts(1_000_000_000, -1);
+    s.elapsed = Some(Duration::from_secs(3600));
+    // Remote, Conway: the soft rejection, never the exception.
+    assert_eq!(submit(&s, true).await, too_slow("3600s"));
+    assert_eq!(submit(&s, false).await, too_slow("3600s"));
+    // Before Conway nothing can phrase it: admitted.
+    s.era = Some(BABBAGE);
+    assert_eq!(
+        submit(&s, true).await,
+        Outcome::Admitted(Duration::from_secs(3600))
+    );
+}
+
+/// A ZERO hard timeout is `timeout 0`, which returns `Nothing` without running the action: every
+/// tx takes the hard path, whatever it took. A hard timeout below one microsecond is zero
+/// (`diffTimeToMicrosecondsAsInt` rounds down); one microsecond is a real timeout.
+#[tokio::test]
+async fn a_zero_hard_timeout_always_fires() {
+    for hard in [0, 999] {
+        let mut s = with_timeouts(1_000_000_000, hard);
+        s.elapsed = Some(Duration::ZERO);
+        assert_eq!(submit(&s, true).await, Outcome::Timeout(Duration::ZERO));
+        assert_eq!(submit(&s, false).await, too_slow("0s"));
+        s.era = Some(BABBAGE);
+        assert_eq!(submit(&s, false).await, Outcome::Timeout(Duration::ZERO));
+    }
+    let mut s = with_timeouts(1_000_000_000, 1_000);
+    s.elapsed = Some(Duration::from_nanos(1_000));
+    assert_eq!(
+        submit(&s, true).await,
+        Outcome::Admitted(Duration::from_nanos(1_000))
+    );
+    s.elapsed = Some(Duration::from_nanos(1_001));
+    assert_eq!(
+        submit(&s, true).await,
+        Outcome::Timeout(Duration::from_nanos(1_001))
+    );
+}
+
+/// `dur > soft` with a NEGATIVE soft timeout is true of every duration, zero included; with a
+/// ZERO one it is true of every duration but zero.
+#[tokio::test]
+async fn a_negative_or_zero_soft_timeout_compares_as_haskell_compares() {
+    let mut s = with_timeouts(-1, 1_500_000_000);
+    s.elapsed = Some(Duration::ZERO);
+    assert_eq!(submit(&s, true).await, too_slow("0s"));
+    let mut s = with_timeouts(0, 1_500_000_000);
+    s.elapsed = Some(Duration::ZERO);
+    assert_eq!(submit(&s, true).await, Outcome::Admitted(Duration::ZERO));
+    s.elapsed = Some(Duration::from_nanos(1));
+    assert_eq!(submit(&s, true).await, too_slow("0.000000001s"));
 }

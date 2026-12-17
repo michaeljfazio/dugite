@@ -263,15 +263,28 @@ pub fn haskell_diff_time(d: std::time::Duration) -> String {
 /// T.pack $ "MempoolTxTooSlow (" <> show dur <> ") " <> show (txId tx)
 /// ```
 ///
-/// `show (txId tx)` of a Conway tx in the Cardano HFC `GenTxId`: the `NS` of era 6 (six `S`
-/// and a `Z`), the `WrapGenTxId` record, the Shelley `GenTxId`'s `"txid: " <> show i` and the
-/// ledger's `TxId`/`SafeHash`. UNVERIFIED against a running cardano-node: the `NS` and `Hash`
-/// `Show` instances were not read, so the part after the duration is a best effort.
-pub fn tx_too_slow_text(elapsed: std::time::Duration, tx_id: &[u8; 32]) -> String {
+/// `show (txId tx)` is the `Show` of the Cardano block's `GenTxId`, a stock-derived record
+/// newtype (`HardFork/Combinator/Mempool.hs` L559-562, ouroboros-consensus 5.5.0.0):
+///
+/// ```text
+/// HardForkGenTxId {getHardForkGenTxId = <NS>}
+/// ```
+///
+/// where `<NS>` is sop-core's stock-derived `NS` over the tx's OWN era (`txId` maps over the
+/// `GenTx`'s own `NS`, L567-573): `S` applied to the rest once per era before it, then `Z`
+/// around the `WrapGenTxId` record (`TypeFamilyWrappers.hs` L318), whose payload is the Shelley
+/// `GenTxId`'s `"txid: " <> show i` (`Shelley/Ledger/Mempool.hs` L299-306) of the ledger's
+/// `TxId {unTxId = SafeHash "<hex>"}`. `era_index` is the tx's HFC era index (a Babbage-tagged
+/// tx shows five `S`, a Conway one six).
+pub fn tx_too_slow_text(elapsed: std::time::Duration, tx_id: &[u8; 32], era_index: u16) -> String {
     let hex: String = tx_id.iter().map(|b| format!("{b:02x}")).collect();
+    let mut ns =
+        format!("Z (WrapGenTxId {{unwrapGenTxId = txid: TxId {{unTxId = SafeHash \"{hex}\"}}}})");
+    for _ in 0..era_index {
+        ns = format!("S ({ns})");
+    }
     format!(
-        "MempoolTxTooSlow ({}) S (S (S (S (S (S (Z (WrapGenTxId {{unwrapGenTxId = txid: TxId \
-         {{unTxId = SafeHash \"{hex}\"}}}})))))))",
+        "MempoolTxTooSlow ({}) HardForkGenTxId {{getHardForkGenTxId = {ns}}}",
         haskell_diff_time(elapsed)
     )
 }
@@ -419,14 +432,31 @@ enum TimeoutOutcome {
 /// `mbTimeoutSoftTxErr` is `Just` in Conway only. Haskell interrupts the validation when the
 /// hard timeout passes; a validation here cannot be interrupted, so one that returned after
 /// `hard` is the one `timeout` would have interrupted.
+///
+/// One disclosed difference: for a local Conway client beyond `hard`, Haskell's `dur` is the
+/// time up to the interrupt (just over `hard`), so its `MempoolTxTooSlow (dur)` shows about
+/// `hard`; here `dur` is however long the validation ran to completion. Which tx is refused,
+/// and what happens to the connection, are the same. (A `hard` under one microsecond makes
+/// `timeout` return at once without running the validation; there `dur` is about zero in
+/// Haskell and the measured time here, for the same reason.)
 fn timeout_outcome<V: TxValidator + ?Sized>(
     validator: &V,
     cfg: &MempoolTimeoutConfig,
     timing: &JudgementTiming,
     remote: bool,
+    tx_era: u16,
 ) -> TimeoutOutcome {
-    let hard_exceeded = timing.elapsed > cfg.hard;
-    let soft_exceeded = timing.elapsed > cfg.soft;
+    // `timeout hard` is `System.Timeout.timeout` over whole microseconds
+    // (`diffTimeToMicrosecondsAsInt`, rounded down): a negative number means no timeout at all
+    // (the action just runs, `Just`), zero returns `Nothing` without running it, and a positive
+    // one interrupts the action once that many microseconds have passed.
+    let hard_micros = cfg.hard.timeout_micros();
+    let hard_exceeded = match hard_micros {
+        m if m < 0 => false,
+        0 => true,
+        m => (timing.elapsed.as_nanos() as i128) > m * 1_000,
+    };
+    let soft_exceeded = cfg.soft.exceeded_by(timing.elapsed);
     if !hard_exceeded && !soft_exceeded {
         return TimeoutOutcome::InTime;
     }
@@ -434,7 +464,7 @@ fn timeout_outcome<V: TxValidator + ?Sized>(
     let soft_error = || {
         (validator.ledger_era_id() == Some(CONWAY_ERA_INDEX)).then(|| {
             TxValidationError::ConwayMempoolFailure {
-                text: tx_too_slow_text(timing.elapsed, &timing.tx_id),
+                text: tx_too_slow_text(timing.elapsed, &timing.tx_id, tx_era),
             }
         })
     };
@@ -507,7 +537,7 @@ where
         // by what it concluded.
         let mut verdict = verdict;
         if let (Some(cfg), Some(timing)) = (validator.mempool_timeouts(), timing) {
-            match timeout_outcome(validator, &cfg, &timing, remote) {
+            match timeout_outcome(validator, &cfg, &timing, remote, era_id) {
                 TimeoutOutcome::InTime => {
                     // `mkResult (FiniteDiffTimeMeasure dur)` (L304): the pool keeps how long
                     // the tx took.

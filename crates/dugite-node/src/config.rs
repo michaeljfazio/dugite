@@ -1189,16 +1189,17 @@ impl NodeConfig {
 
     /// The mempool's validation timeouts, as cardano-node 11.2.4 resolves them
     /// (`POM.hs` L939-946): all three set is those; none set is 1 s / 1.5 s / 5 s; anything in
-    /// between is refused with Haskell's message. A value that is not a finite, non-negative
-    /// number of seconds is refused too (a `DiffTime` the mempool could not compare).
+    /// between is refused with Haskell's message. A value is any number of seconds, negative
+    /// and zero included, as `DiffTime`'s `FromJSON` accepts it (what the node then does with
+    /// one is [`DiffTime`'s](dugite_primitives::mempool::DiffTime) and the admission loop's).
     pub fn mempool_timeouts(&self) -> Result<dugite_primitives::mempool::MempoolTimeoutConfig> {
-        use dugite_primitives::mempool::MempoolTimeoutConfig;
-        let secs = |name: &str, v: f64| -> Result<std::time::Duration> {
-            if !v.is_finite() || v < 0.0 {
-                anyhow::bail!("{name} must be a non-negative number of seconds, got {v}");
-            }
-            std::time::Duration::try_from_secs_f64(v)
-                .map_err(|e| anyhow::anyhow!("{name} ({v}) is out of range: {e}"))
+        use dugite_primitives::mempool::{DiffTime, MempoolTimeoutConfig};
+        // aeson's `FromJSON DiffTime` takes any JSON number, negative and zero included, and
+        // `POM.hs` checks nothing but all-or-none, so so does this. A JSON number is always
+        // finite; a value the config format could still deliver as NaN or infinite is refused.
+        let diff_time = |name: &str, v: f64| -> Result<DiffTime> {
+            DiffTime::from_secs_f64(v)
+                .ok_or_else(|| anyhow::anyhow!("{name} must be a number of seconds, got {v}"))
         };
         match (
             self.mempool_timeout_soft,
@@ -1206,9 +1207,9 @@ impl NodeConfig {
             self.mempool_timeout_capacity,
         ) {
             (Some(s), Some(h), Some(c)) => Ok(MempoolTimeoutConfig {
-                soft: secs("MempoolTimeoutSoft", s)?,
-                hard: secs("MempoolTimeoutHard", h)?,
-                capacity: secs("MempoolTimeoutCapacity", c)?,
+                soft: diff_time("MempoolTimeoutSoft", s)?,
+                hard: diff_time("MempoolTimeoutHard", h)?,
+                capacity: diff_time("MempoolTimeoutCapacity", c)?,
             }),
             (None, None, None) => Ok(MempoolTimeoutConfig::default()),
             _ => anyhow::bail!("Mempool timeouts must be either all set or all unset"),
@@ -2687,7 +2688,7 @@ ConwayGenesisHash = "dd"
             ..NodeConfig::default()
         };
         match config.mempool_timeouts() {
-            Ok(t) => format!("{:?}/{:?}/{:?}", t.soft, t.hard, t.capacity),
+            Ok(t) => format!("{}/{}/{}", t.soft, t.hard, t.capacity),
             Err(e) => format!("error: {e}"),
         }
     }
@@ -2699,10 +2700,7 @@ ConwayGenesisHash = "dd"
 
     #[test]
     fn set_mempool_timeouts_are_used() {
-        assert_eq!(
-            timeouts_of(Some(0.5), Some(2.0), Some(10.0)),
-            "500ms/2s/10s"
-        );
+        assert_eq!(timeouts_of(Some(0.5), Some(2.0), Some(10.0)), "0.5s/2s/10s");
     }
 
     #[test]
@@ -2723,15 +2721,43 @@ ConwayGenesisHash = "dd"
         }
     }
 
+    /// `POM.hs` L939-947 checks nothing but all-or-none, and aeson's `FromJSON DiffTime` takes any
+    /// JSON number: negative and zero values start the node, and are what the mempool compares.
     #[test]
-    fn a_mempool_timeout_that_is_not_a_duration_is_refused() {
-        for bad in [-1.0, f64::NAN, f64::INFINITY] {
+    fn negative_and_zero_mempool_timeouts_are_accepted_as_cardano_node_accepts_them() {
+        assert_eq!(
+            timeouts_of(Some(-1.0), Some(0.0), Some(-0.5)),
+            "-1s/0s/-0.5s"
+        );
+        let config = NodeConfig {
+            mempool_timeout_soft: Some(-1.0),
+            mempool_timeout_hard: Some(-1.5),
+            mempool_timeout_capacity: Some(-5.0),
+            ..NodeConfig::default()
+        };
+        assert!(config.mempool_timeouts().is_ok());
+    }
+
+    /// A number the format could deliver that is not a number of seconds at all.
+    #[test]
+    fn a_mempool_timeout_that_is_not_finite_is_refused() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let got = timeouts_of(Some(bad), Some(1.5), Some(5.0));
             assert!(
-                got.starts_with("error: MempoolTimeoutSoft must be"),
+                got.starts_with("error: MempoolTimeoutSoft must be a number of seconds"),
                 "{bad}: {got}"
             );
         }
+    }
+
+    /// Only a JSON number is a `DiffTime` (`withBoundedScientific`): a string is refused.
+    #[test]
+    fn a_mempool_timeout_given_as_a_string_is_refused() {
+        let mut v = serde_json::to_value(NodeConfig::default()).unwrap();
+        v.as_object_mut()
+            .unwrap()
+            .insert("MempoolTimeoutSoft".into(), serde_json::json!("1"));
+        assert!(serde_json::from_value::<NodeConfig>(v).is_err());
     }
 
     #[test]
@@ -2754,12 +2780,8 @@ ConwayGenesisHash = "dd"
         let config: NodeConfig = serde_json::from_value(v).unwrap();
         let t = config.mempool_timeouts().unwrap();
         assert_eq!(
-            (
-                t.soft.as_millis(),
-                t.hard.as_millis(),
-                t.capacity.as_millis()
-            ),
-            (2000, 3500, 9000)
+            (t.soft.as_nanos(), t.hard.as_nanos(), t.capacity.as_nanos()),
+            (2_000_000_000, 3_500_000_000, 9_000_000_000)
         );
     }
 }

@@ -27,21 +27,101 @@ use crate::value::Lovelace;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MempoolTimeoutConfig {
     /// `mempoolTimeoutSoft`.
-    pub soft: std::time::Duration,
+    pub soft: DiffTime,
     /// `mempoolTimeoutHard`.
-    pub hard: std::time::Duration,
+    pub hard: DiffTime,
     /// `mempoolTimeoutCapacity`.
-    pub capacity: std::time::Duration,
+    pub capacity: DiffTime,
 }
 
 impl Default for MempoolTimeoutConfig {
     /// `(Nothing, Nothing, Nothing) -> pure (1, 1.5, 5)` (cardano-node 11.2.4 `POM.hs` L946).
     fn default() -> Self {
         MempoolTimeoutConfig {
-            soft: std::time::Duration::from_millis(1_000),
-            hard: std::time::Duration::from_millis(1_500),
-            capacity: std::time::Duration::from_millis(5_000),
+            soft: std::time::Duration::from_millis(1_000).into(),
+            hard: std::time::Duration::from_millis(1_500).into(),
+            capacity: std::time::Duration::from_millis(5_000).into(),
         }
+    }
+}
+
+/// Haskell's `DiffTime`: a SIGNED number of seconds, which is what the three timeout keys are
+/// parsed into (`POM.hs` L270-272; aeson's `FromJSON DiffTime` is `realToFrac` of a bounded
+/// `Scientific`, so a negative or zero value parses and nothing in `POM.hs` L939-947 checks
+/// it). Here nanoseconds, the clock's resolution.
+///
+/// The comparisons the mempool makes with a configured value are methods, so a negative one
+/// behaves as it does in Haskell: [`Self::exceeded_by`] is `dur > soft`, [`Self::covers`] is
+/// `mmDiffTime <= capacity`, and [`Self::timeout_micros`] is what `timeout` is given.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DiffTime {
+    nanos: i128,
+}
+
+impl DiffTime {
+    /// From signed nanoseconds.
+    pub const fn from_nanos(nanos: i128) -> Self {
+        DiffTime { nanos }
+    }
+
+    /// From a number of seconds, as a JSON/YAML number gives it (floor to the nanosecond, as
+    /// `realToFrac` into a fixed-point `DiffTime` floors to its resolution). `None` when the
+    /// number is not finite, which a JSON number never is.
+    pub fn from_secs_f64(secs: f64) -> Option<Self> {
+        secs.is_finite().then(|| DiffTime {
+            nanos: (secs * 1e9).floor() as i128,
+        })
+    }
+
+    /// The value in nanoseconds (negative for a negative `DiffTime`).
+    pub const fn as_nanos(self) -> i128 {
+        self.nanos
+    }
+
+    /// `dur > self`: a duration beyond this one (`Update.hs` L296, `dur > mempoolTimeoutSoft`).
+    pub fn exceeded_by(self, dur: std::time::Duration) -> bool {
+        (dur.as_nanos() as i128) > self.nanos
+    }
+
+    /// `total <= self` (`Update.hs` L426-428, `mmDiffTime <= mempoolTimeoutCapacity`): the
+    /// durations summed so far fit within this one.
+    pub fn covers(self, total: std::time::Duration) -> bool {
+        (total.as_nanos() as i128) <= self.nanos
+    }
+
+    /// `diffTimeToMicrosecondsAsInt`, the number `timeout` is called with: whole microseconds,
+    /// rounded down (si-timers 1.5.0.0 `MonadTimer/SI.hs` L49-55 and L268).
+    pub fn timeout_micros(self) -> i128 {
+        self.nanos.div_euclid(1_000)
+    }
+}
+
+impl From<std::time::Duration> for DiffTime {
+    fn from(d: std::time::Duration) -> Self {
+        DiffTime {
+            nanos: d.as_nanos() as i128,
+        }
+    }
+}
+
+impl fmt::Display for DiffTime {
+    /// The `time` package's `show` of a `DiffTime`: seconds with trailing zeros chopped, `s`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.nanos < 0 { "-" } else { "" };
+        let abs = self.nanos.unsigned_abs();
+        let (secs, nanos) = (abs / 1_000_000_000, (abs % 1_000_000_000) as u32);
+        if nanos == 0 {
+            write!(f, "{sign}{secs}s")
+        } else {
+            let frac = format!("{nanos:09}");
+            write!(f, "{sign}{secs}.{}s", frac.trim_end_matches('0'))
+        }
+    }
+}
+
+impl fmt::Debug for DiffTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 

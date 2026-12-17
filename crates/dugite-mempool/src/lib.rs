@@ -663,9 +663,12 @@ impl Mempool {
 
     fn exceeds_validation_time_capacity(&self) -> Option<(CapacityDimension, u64)> {
         let cfg = (*self.timeouts.read())?;
-        let max = u64::try_from(cfg.capacity.as_nanos()).unwrap_or(u64::MAX);
-        (self.total_validation_nanos.load(Ordering::Relaxed) > max)
-            .then_some((CapacityDimension::ValidationTime, max))
+        // `not $ mmDiffTime <= capacity` (`Update.hs` L426-428), on a configured value of either
+        // sign: a negative capacity is never covered, not even by an empty pool.
+        let total =
+            std::time::Duration::from_nanos(self.total_validation_nanos.load(Ordering::Relaxed));
+        let max = u64::try_from(cfg.capacity.as_nanos().max(0)).unwrap_or(u64::MAX);
+        (!cfg.capacity.covers(total)).then_some((CapacityDimension::ValidationTime, max))
     }
 
     /// The current Phase-2 basis generation; read it BEFORE validating a transaction.
@@ -8034,9 +8037,9 @@ mod tests {
     fn timed(capacity_s: u64) -> Mempool {
         let m = Mempool::new(default_config());
         m.set_timeout_config(Some(MempoolTimeoutConfig {
-            soft: secs(1),
-            hard: secs(2),
-            capacity: secs(capacity_s),
+            soft: secs(1).into(),
+            hard: secs(2).into(),
+            capacity: secs(capacity_s).into(),
         }));
         m
     }
@@ -8142,6 +8145,43 @@ mod tests {
         add_timed(&m, distinct_tx(1), secs(1_000)).unwrap();
         add_timed(&m, distinct_tx(2), secs(1_000)).unwrap();
         assert!(m.check_validation_time_capacity().is_ok());
+    }
+
+    /// `mmDiffTime <= capacity` with a configured capacity of either sign: a NEGATIVE capacity
+    /// is never covered, not even by an empty pool (0 <= -1 is false), so every tx waits; a ZERO
+    /// capacity is covered by a pool whose sum is zero and by nothing above it.
+    #[test]
+    fn a_negative_or_zero_capacity_is_compared_as_haskell_compares_it() {
+        use dugite_primitives::mempool::DiffTime;
+        let with_capacity = |nanos: i128| {
+            let m = Mempool::new(default_config());
+            m.set_timeout_config(Some(MempoolTimeoutConfig {
+                soft: secs(1).into(),
+                hard: secs(2).into(),
+                capacity: DiffTime::from_nanos(nanos),
+            }));
+            m
+        };
+        let negative = with_capacity(-1);
+        assert!(
+            negative.check_validation_time_capacity().is_err(),
+            "empty pool, still full"
+        );
+        assert!(matches!(
+            add_timed(&negative, distinct_tx(1), Duration::ZERO),
+            Err(MempoolError::Full {
+                dimension: CapacityDimension::ValidationTime,
+                ..
+            })
+        ));
+        let zero = with_capacity(0);
+        assert!(zero.check_validation_time_capacity().is_ok());
+        add_timed(&zero, distinct_tx(1), Duration::ZERO).expect("0 <= 0");
+        add_timed(&zero, distinct_tx(2), Duration::from_nanos(1)).expect("0 <= 0 still");
+        assert!(
+            zero.check_validation_time_capacity().is_err(),
+            "1 <= 0 is false"
+        );
     }
 
     /// The injected clock is what `now` reads: the node times a validation with it.

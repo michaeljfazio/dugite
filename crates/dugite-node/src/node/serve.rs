@@ -914,8 +914,57 @@ pub(crate) fn admit_validated(
     )
 }
 
+/// The UTxO values a tx's keys name, read before the validation is timed: the node's
+/// counterpart of the `tbs` that `doAddTx` reads with `roforkerReadTables` ahead of
+/// `before <- getMonotonicTime` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+/// L238-240). The keys are the tx's `getTransactionKeySets`: its inputs, collateral and
+/// reference inputs. Anything else is read through to the view underneath.
+struct PrefetchedUtxoView<'a> {
+    inner: &'a dyn dugite_ledger::utxo::UtxoLookup,
+    read: std::collections::HashMap<
+        dugite_primitives::transaction::TransactionInput,
+        Option<dugite_primitives::transaction::TransactionOutput>,
+    >,
+}
+
+impl<'a> PrefetchedUtxoView<'a> {
+    fn read(
+        inner: &'a dyn dugite_ledger::utxo::UtxoLookup,
+        tx: &dugite_primitives::transaction::Transaction,
+    ) -> Self {
+        let read = tx
+            .body
+            .inputs
+            .iter()
+            .chain(&tx.body.collateral)
+            .chain(&tx.body.reference_inputs)
+            .map(|input| (input.clone(), inner.lookup(input)))
+            .collect();
+        PrefetchedUtxoView { inner, read }
+    }
+}
+
+impl dugite_ledger::utxo::UtxoLookup for PrefetchedUtxoView<'_> {
+    fn lookup(
+        &self,
+        input: &dugite_primitives::transaction::TransactionInput,
+    ) -> Option<dugite_primitives::transaction::TransactionOutput> {
+        match self.read.get(input) {
+            Some(value) => value.clone(),
+            None => self.inner.lookup(input),
+        }
+    }
+
+    fn contains(&self, input: &dugite_primitives::transaction::TransactionInput) -> bool {
+        match self.read.get(input) {
+            Some(value) => value.is_some(),
+            None => self.inner.contains(input),
+        }
+    }
+}
+
 /// Where the timed span of one validation began (see
-/// [`TxValidator::judge_for_admission`]): unset when the validation never reached the ledger.
+/// [`TxValidator::judge_for_admission`]): unset when the validation ended before the timed span.
 #[derive(Default)]
 struct ValidationStart {
     start: Option<std::time::Duration>,
@@ -953,10 +1002,12 @@ impl TxValidator for LedgerTxValidator {
     }
 
     /// The judgement, timed as `doAddTx` times it (ouroboros-consensus release-5.4.0.1
-    /// `Mempool/Update.hs` L241-266): `before <- getMonotonicTime` is read AFTER the wait for
-    /// the queue, the pool's state and the ledger (here: after the ledger read lock is held,
-    /// as `roforkerReadTables` precedes it there), `after` once the verdict is in. A tx that
-    /// does not decode never reaches `doAddTx` (the codec rejects it first), so it is not timed.
+    /// `Mempool/Update.hs` L238-266): `before <- getMonotonicTime` is read once everything that
+    /// precedes `pureTryAddTx` is done (the waits for the queue, the pool's state and the
+    /// ledger, the mempool snapshot, the validation context, the era history, the phase-1
+    /// measure and the reads of the tx's UTxO values), `after` once the verdict is in. A tx that
+    /// does not decode never reaches `doAddTx` (the codec rejects it first), and one refused
+    /// before the timed span (phase-1 measure, the capacity for it) is not timed either.
     fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
         let mut started = ValidationStart::default();
         let verdict = self.validate_inner(era_id, tx_bytes, true, &mut started);
@@ -1160,12 +1211,6 @@ impl LedgerTxValidator {
         // by the writer(s) ahead, which is exactly how long a real verdict
         // would take to compute against the post-apply state anyway.
         let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
-        // `before <- getMonotonicTime` (`Mempool/Update.hs` L243): the validation proper starts
-        // here, with the ledger in hand. The time spent waiting for it is not charged to the tx.
-        if let (true, Some(mempool)) = (for_mempool, self.mempool.as_ref()) {
-            started.start = Some(mempool.now());
-            started.tx_id = Some(*tx.hash.as_bytes());
-        }
         let tx_size = tx_bytes.len() as u64;
         let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
 
@@ -1176,8 +1221,12 @@ impl LedgerTxValidator {
             .as_ref()
             .map(|mp| mp.virtual_utxo_snapshot())
             .unwrap_or_default();
-        let utxo_view =
+        let base_view =
             dugite_ledger::utxo::CompositeUtxoView::new(&ledger.utxo.utxo_set, virtual_utxos);
+        // `roforkerReadTables frkr (getTransactionKeySets tx)` (`Mempool/Update.hs` L238-239):
+        // the values of the tx's inputs are read BEFORE `before <- getMonotonicTime`, so the
+        // store reads are not part of the timed span.
+        let utxo_view = PrefetchedUtxoView::read(&base_view, &tx);
 
         // The ledger-derived context — pool/DRep/VRF registries, the Conway
         // governance state (so `DisallowedVoters`, `VotersDoNotExist`,
@@ -1262,6 +1311,15 @@ impl LedgerTxValidator {
             mempool
                 .check_capacity_within(&phase1, &capacity)
                 .map_err(no_room)?;
+            // `before <- getMonotonicTime` (`Mempool/Update.hs` L240): everything above is what
+            // Haskell does BEFORE it, outside `dur` (`doAddTx` L209-236 `txMeasurePhase1` and the
+            // capacity for it, then L238-239 `roforkerReadTables`); here that is the ledger lock
+            // wait, the mempool snapshot, `mempool_validation_context`, the era history reads, the
+            // phase-1 measure and the UTxO reads. The timed span is `pureTryAddTx` (L246): from
+            // `txMeasurePhase2` (L348) through the capacity checks (L383-428) and
+            // `validateNewTransaction` (L431), which is what follows.
+            started.start = Some(mempool.now());
+            started.tx_id = Some(*tx.hash.as_bytes());
             let ref_scripts_bytes =
                 dugite_mempool::capacity::measure_ref_scripts(&tx, &utxo_view, pp, snapshot_era)
                     .map_err(|e| reject_measure(vec![*e]))?;
