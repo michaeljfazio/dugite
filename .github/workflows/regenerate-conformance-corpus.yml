@@ -130,15 +130,15 @@ jobs:
           cd -
 
       # ── Haskell toolchain (required for ledger-rules corpus generation) ──────
-      # GHC 9.6.5 + cabal 3.10.x matches IntersectMBO/cardano-ledger's CI matrix
+      # GHC 9.6.7 + cabal 3.16 match IntersectMBO/cardano-ledger's CI matrix
       # at the pinned SHA. The first cold run takes ~45 minutes to build the
       # ledger deps; subsequent runs restore from cache in ~10 minutes.
-      - name: Set up Haskell (GHC 9.6.5 + cabal 3.10.x)
+      - name: Set up Haskell (GHC 9.6.7 + cabal 3.16)
         uses: haskell-actions/setup@v2
         id: setup-haskell
         with:
-          ghc-version: "9.6.5"
-          cabal-version: "3.10.3.0"
+          ghc-version: "9.6.7"
+          cabal-version: "3.16"
 
       - name: Cache cabal store
         uses: actions/cache@v6
@@ -147,9 +147,9 @@ jobs:
           # Key on: GHC version + OS + the ledger-rules SHA from sources.toml.
           # The SHA uniquely identifies which cardano-ledger revision we build,
           # so a pin bump automatically invalidates the cache.
-          key: ${{ runner.os }}-ghc-9.6.5-cabal-${{ hashFiles('tests/conformance/upstream/sources.toml') }}
+          key: ${{ runner.os }}-ghc-9.6.7-cabal-${{ hashFiles('tests/conformance/upstream/sources.toml') }}
           restore-keys: |
-            ${{ runner.os }}-ghc-9.6.5-cabal-
+            ${{ runner.os }}-ghc-9.6.7-cabal-
 
       - name: Cache ~/.cabal (downloaded packages)
         uses: actions/cache@v6

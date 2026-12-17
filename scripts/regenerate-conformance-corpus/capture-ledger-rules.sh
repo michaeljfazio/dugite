@@ -52,7 +52,7 @@ write_stub() {
     cat > "${content_dir}/README.txt" <<'EOF'
 ledger-rules — stub placeholder (no Haskell toolchain found)
 
-This area requires GHC 9.6.x + cabal 3.10.x to populate.
+This area requires GHC 9.6.x + cabal 3.16+ to populate.
 See: scripts/regenerate-conformance-corpus/capture-ledger-rules.sh
 
 Vector format: 5 files per test-case directory (st_out is optional)
@@ -86,7 +86,7 @@ CONTENT_DIR="${WORK_DIR}/content"
 mkdir -p "${CONTENT_DIR}"
 
 if [[ $HAS_CABAL -eq 0 ]]; then
-    log "STUB — cabal not found (GHC 9.6.x + cabal 3.10.x required)."
+    log "STUB — cabal not found (GHC 9.6.x + cabal 3.16+ required)."
     write_stub "${CONTENT_DIR}"
     exit 0
 fi
