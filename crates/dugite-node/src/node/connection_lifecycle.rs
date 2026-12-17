@@ -1582,11 +1582,6 @@ pub struct ConnectionLifecycleManager {
     /// matching Haskell ouroboros-network's `configureOutboundSocket`.
     local_listen_addr: Option<SocketAddr>,
 
-    /// Shared flag set by the first ChainSync task that finds a non-Origin
-    /// intersection.  Passed to `chainsync_client_task` so it can signal
-    /// the forge loop that peer connectivity is established.
-    peer_intersection_established: Arc<std::sync::atomic::AtomicBool>,
-
     /// Per-peer PeerSharing client request channels.
     ///
     /// Inserted when the PeerSharing client task starts (at warm promotion).
@@ -1707,7 +1702,6 @@ impl ConnectionLifecycleManager {
         block_provider: Arc<ChainDBBlockProvider>,
         rollback_announcement_tx: broadcast::Sender<RollbackAnnouncement>,
         peer_manager_for_servers: Arc<RwLock<NodePeerManager>>,
-        peer_intersection_established: Arc<std::sync::atomic::AtomicBool>,
         tx_validator: Arc<dyn TxValidator>,
         blockfetch_max_range: usize,
         block_fetch_grace_period: std::time::Duration,
@@ -1755,7 +1749,6 @@ impl ConnectionLifecycleManager {
             rollback_announcement_tx,
             peer_manager_for_servers,
             local_listen_addr: None,
-            peer_intersection_established,
             tx_validator,
             peersharing_request_txs: HashMap::new(),
             peersharing_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2948,7 +2941,6 @@ impl ConnectionLifecycleManager {
         let lop_params = self.lop_params;
         let historicity_cutoff_secs = self.historicity_cutoff_secs;
         let csj = self.csj.clone();
-        let peer_intersection_established = self.peer_intersection_established.clone();
         let peer_failure_tx = self.peer_failure_tx.clone();
         let peer_manager = self.peer_manager_for_servers.clone();
 
@@ -2985,7 +2977,6 @@ impl ConnectionLifecycleManager {
                         metrics,
                         cancel.clone(),
                         gsm_event_tx,
-                        peer_intersection_established,
                         peer_manager,
                         peer_registry,
                         gsm_snapshot_rx,
@@ -5016,7 +5007,6 @@ impl ConnectionLifecycleManager {
             block_provider,
             rollback_announcement_tx,
             peer_manager_for_servers,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(NoOpTxValidator),
             BLOCKFETCH_MAX_RANGE,
             std::time::Duration::from_secs(10),
@@ -5097,7 +5087,6 @@ impl ConnectionLifecycleManager {
             block_provider,
             rollback_announcement_tx,
             peer_manager_for_servers,
-            Arc::new(std::sync::atomic::AtomicBool::new(false)),
             Arc::new(NoOpTxValidator),
             BLOCKFETCH_MAX_RANGE,
             std::time::Duration::from_secs(10),

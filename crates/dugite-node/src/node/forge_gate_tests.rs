@@ -275,3 +275,58 @@ async fn an_empty_db_past_the_first_stability_window_does_not_forge() {
         "slot 3k/f - 1 from Origin is forecastable"
     );
 }
+
+/// A producer with no peers at all forges in a leader slot inside the forecast
+/// range of its own tip, as cardano-node does: `forkBlockForging` /
+/// `NodeKernel.Forge.forge` (ouroboros-consensus 5.5.0.0) read the BlockchainTime,
+/// the ChainDB, the mempool and the credentials, and nothing about peers.
+///
+/// This was the devnet partition: the producer's only relay was stopped and the
+/// producer stopped forging, so it could not build its own fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_producer_with_no_peers_forges_in_a_leader_slot_within_the_horizon() {
+    let (mut h, tip) = forging_node().await;
+    {
+        let pm = h.node.peer_manager.read().await;
+        assert_eq!(pm.hot_peer_count(), 0, "the test node has no hot peer");
+    }
+
+    let forged = h.forge_first_block_in(tip + 1, tip + 100).await;
+
+    assert!(
+        leader_checks(&h) > 0,
+        "a producer with no peers still checks leadership"
+    );
+    let (slot, _) = forged.expect("a producer with no peers forges when it leads a slot");
+    assert!(slot > tip);
+}
+
+/// A peer that WAS hot and is gone (the partition) does not stop the producer
+/// either: it forges on its own selected chain, block after block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_producer_whose_only_peer_went_away_keeps_forging_on_its_own_chain() {
+    let (mut h, tip) = forging_node().await;
+    let addr: std::net::SocketAddr = "127.0.0.1:3001".parse().unwrap();
+    {
+        let mut pm = h.node.peer_manager.write().await;
+        pm.inner
+            .add_peer(addr, dugite_network::PeerSource::Topology);
+        assert!(pm.inner.promote_to_warm(&addr));
+        assert!(pm.inner.promote_to_hot(&addr));
+        assert_eq!(pm.hot_peer_count(), 1);
+        // The partition: the relay is gone.
+        assert!(pm.inner.demote_to_cold(&addr));
+        assert_eq!(pm.hot_peer_count(), 0);
+    }
+
+    let first = h
+        .forge_first_block_in(tip + 1, tip + 100)
+        .await
+        .expect("the partitioned producer forges");
+    let second = h
+        .forge_first_block_in(first.0 + 1, first.0 + 100)
+        .await
+        .expect("and forges again on top of its own block");
+    assert!(second.0 > first.0);
+    assert_ne!(second.1, first.1);
+}
