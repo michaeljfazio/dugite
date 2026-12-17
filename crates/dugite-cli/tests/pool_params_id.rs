@@ -11,6 +11,10 @@ use dugite_network::protocol::local_state_query::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_dugite-cli");
 const MAGIC: u64 = 1;
+/// How long the test waits for the mock node to finish after the CLI exits. A
+/// hang guard, far above what the exchange needs, so CPU load on the host cannot
+/// fail it; a mock that never finishes still fails the test.
+const SERVER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 const GET_CURRENT_ERA: [u8; 8] = [0x82, 0x03, 0x82, 0x00, 0x82, 0x02, 0x81, 0x01];
 
 /// A node that answers `GetCurrentEra` (Conway) and every other query with an empty
@@ -91,7 +95,7 @@ fn run(id: &str) -> (std::process::Output, Vec<Vec<u8>>) {
         .output()
         .expect("run dugite-cli");
     let queries = rt
-        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), server).await })
+        .block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await })
         .ok()
         .and_then(|r| r.ok())
         .unwrap_or_default();

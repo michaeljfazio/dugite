@@ -18,6 +18,10 @@ use dugite_network::protocol::local_state_query::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_dugite-cli");
 const MAGIC: u64 = 1;
+/// How long the test waits for the mock node to finish after the CLI exits. A
+/// hang guard, far above what the exchange needs, so CPU load on the host cannot
+/// fail it; a mock that never finishes still fails the test.
+const SERVER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn fixture(dir: &str, scenario: &str, name: &str) -> Vec<u8> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -139,9 +143,7 @@ fn run(args: &[&str], script: Script) -> (std::process::Output, Vec<String>) {
         .arg(MAGIC.to_string())
         .output()
         .expect("run dugite-cli");
-    let asked = match rt
-        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), server).await })
-    {
+    let asked = match rt.block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await }) {
         Ok(joined) => joined.expect("server task"),
         Err(_) => vec!["SERVER TIMED OUT".to_string()],
     };

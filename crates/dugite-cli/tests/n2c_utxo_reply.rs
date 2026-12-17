@@ -23,6 +23,10 @@ use dugite_network::protocol::local_state_query::{
 
 const BIN: &str = env!("CARGO_BIN_EXE_dugite-cli");
 const MAGIC: u64 = 1;
+/// How long the test waits for the mock node to finish after the CLI exits. A
+/// hang guard, far above what the exchange needs, so CPU load on the host cannot
+/// fail it; a mock that never finishes still fails the test.
+const SERVER_HANG_GUARD: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn fixture(name: &str) -> Vec<u8> {
     fixture_in("n2c_utxo_replies", name)
@@ -122,7 +126,7 @@ fn run_cli_in_era(reply: Vec<u8>, era: u8, args: &[&str]) -> String {
         .output()
         .expect("run dugite-cli");
     let answered = rt
-        .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(10), server).await })
+        .block_on(async { tokio::time::timeout(SERVER_HANG_GUARD, server).await })
         .expect("server finished")
         .expect("server task");
     assert_eq!(answered, 1, "the CLI sent exactly one UTxO query");
