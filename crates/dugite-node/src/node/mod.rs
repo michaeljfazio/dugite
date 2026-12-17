@@ -6553,6 +6553,16 @@ impl Node {
             }),
             forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
             Box::new(chrono::Utc::now),
+            // The ledger tip the era summary is built from: the watch the apply
+            // path publishes after every block (Origin as slot 0), so the clock
+            // never waits for the ledger lock a block apply holds.
+            {
+                let tip = self.ledger_tip_slot_tx.subscribe();
+                Box::new(move || match *tip.borrow() {
+                    0 => None,
+                    slot => Some(dugite_primitives::time::SlotNo(slot)),
+                })
+            },
         ));
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
@@ -8255,7 +8265,7 @@ impl Node {
         // too; looked up before the ledger lock is taken (never ChainDB under it).
         let tip_is_byron_ebb = self.tip_is_byron_ebb_for(block).await;
         // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
-        let wall_clock_slot = self.current_wall_clock_slot().await;
+        let wall_clock_slot = self.wall_clock_slot_for_header_arrival().await;
         let ls = self.ledger_state.read().await;
         let Some(inputs) = self.header_check_inputs(&ls, block, tip_is_byron_ebb)? else {
             return Ok(());
@@ -12332,13 +12342,33 @@ pub(crate) fn should_skip_forge_for_catch_up(
     .is_err()
 }
 
+/// The wall-clock slot `now` has in the era summary a ledger at `ledger_tip`
+/// gives: Haskell's `getCurrentSlot'` (`BlockchainTime/WallClock/HardFork.hs`
+/// L157-176) without the backoff. `PastHorizon` covers both "past the horizon
+/// of the tip's safe zone" and "before the system start", which Haskell's single
+/// `Left PastHorizon` also does.
+pub(crate) fn wall_clock_slot_at(
+    era_history: &dugite_consensus::EraHistory,
+    system_start: &dugite_primitives::time::SystemStart,
+    now: chrono::DateTime<chrono::Utc>,
+    ledger_tip: Option<dugite_primitives::time::SlotNo>,
+) -> WallClockSlot {
+    match era_history
+        .summary_at_tip(ledger_tip)
+        .wallclock_to_slot(now, system_start)
+    {
+        Ok(at) => WallClockSlot::At(at.slot.0),
+        Err(_) => WallClockSlot::PastHorizon,
+    }
+}
+
 /// The wall-clock slot as the node's "at tip" judgement sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WallClockSlot {
     /// The wall clock is at this slot.
     At(u64),
-    /// The wall clock is past the era history's horizon, or before system
-    /// start: there is no slot for it.
+    /// The wall clock is past the horizon of the ledger tip's era summary, or
+    /// before system start: there is no slot for it (`CurrentSlotUnknown`).
     PastHorizon,
     /// No Shelley genesis (system start) is configured.
     NoSystemStart,

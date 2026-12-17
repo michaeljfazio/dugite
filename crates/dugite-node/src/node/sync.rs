@@ -261,11 +261,10 @@ impl Node {
         )
     }
 
-    /// Compute the current absolute slot number from wall-clock time.
-    ///
-    /// Uses the HFC era history state machine to correctly account for all
-    /// era transitions (Byron→Shelley→...→Conway) with their respective
-    /// slot durations.
+    /// The wall-clock slot as Haskell's `getCurrentSlot` sees it: `None` when the
+    /// wall clock is past the horizon of the ledger tip's summary
+    /// (`CurrentSlotUnknown`), before the system start, or no system start is
+    /// configured. See [`Self::wall_clock_slot_for_tip_judgement`].
     pub async fn current_wall_clock_slot(&self) -> Option<dugite_primitives::time::SlotNo> {
         match self.wall_clock_slot_for_tip_judgement().await {
             super::WallClockSlot::At(slot) => Some(dugite_primitives::time::SlotNo(slot)),
@@ -273,31 +272,66 @@ impl Node {
         }
     }
 
+    /// The system start from the Shelley genesis, when one is configured.
+    fn system_start_from_genesis(&self) -> Option<dugite_primitives::time::SystemStart> {
+        let genesis = self.shelley_genesis.as_ref()?;
+        let start = chrono::DateTime::parse_from_rfc3339(&genesis.system_start).ok()?;
+        Some(dugite_primitives::time::SystemStart {
+            utc_time: start.with_timezone(&chrono::Utc),
+        })
+    }
+
+    /// The slot of the ledger tip, `None` at Origin. Read from the watch the
+    /// block-apply path publishes after every block, in both its at-tip and
+    /// catch-up branches: no lock, so nothing the apply path holds can delay it.
+    /// The watch carries Origin as slot 0.
+    fn ledger_tip_slot(&self) -> Option<dugite_primitives::time::SlotNo> {
+        match *self.ledger_tip_slot_tx.borrow() {
+            0 => None,
+            slot => Some(dugite_primitives::time::SlotNo(slot)),
+        }
+    }
+
     /// The wall-clock slot, saying WHY there is none: no system start is
-    /// configured, or the wall clock is past the era history's horizon (or
-    /// before system start). The "at tip" judgement treats the two
-    /// differently: past the horizon the tip is too old (Haskell
-    /// `realDurationUntilTooOld` returns `Already` on `PastHorizon`), while
-    /// with no system start there is nothing to judge by.
+    /// configured, or the wall clock is past the horizon of the ledger tip's era
+    /// summary (or before system start).
+    ///
+    /// This is Haskell's `getCurrentSlot'` on `hardForkSummary` of the current
+    /// ledger: the open era ends at the safe-zone horizon from the ledger tip,
+    /// so a node whose tip is far behind has no current slot at all. The "at tip"
+    /// judgement treats the two reasons differently: past the horizon the tip is
+    /// too old (Haskell `realDurationUntilTooOld` returns `Already` on
+    /// `PastHorizon`), while with no system start there is nothing to judge by.
     pub(crate) async fn wall_clock_slot_for_tip_judgement(&self) -> super::WallClockSlot {
         #[cfg(test)]
         if let Some(slot) = self.wall_clock_slot_for_test {
             return super::WallClockSlot::At(slot);
         }
-        let Some(genesis) = self.shelley_genesis.as_ref() else {
+        let Some(system_start) = self.system_start_from_genesis() else {
             return super::WallClockSlot::NoSystemStart;
         };
-        let Ok(start) = chrono::DateTime::parse_from_rfc3339(&genesis.system_start) else {
-            return super::WallClockSlot::NoSystemStart;
-        };
-        let system_start = dugite_primitives::time::SystemStart {
-            utc_time: start.with_timezone(&chrono::Utc),
-        };
+        let tip = self.ledger_tip_slot();
         let eh = self.era_history.read().await;
-        match eh.wallclock_to_slot(chrono::Utc::now(), &system_start) {
-            Ok(slot) => super::WallClockSlot::At(slot.0),
-            Err(_) => super::WallClockSlot::PastHorizon,
+        super::wall_clock_slot_at(&eh, &system_start, chrono::Utc::now(), tip)
+    }
+
+    /// The wall-clock slot a header that has just ARRIVED is compared with, for
+    /// the future-block guard. Not Haskell's `getCurrentSlot`: Haskell's
+    /// `InFutureCheck` converts the HEADER's slot to a time (its own era, inside
+    /// the forecast range) and compares that with the arrival time. Here the
+    /// comparison is by slot, so the arrival time must have a slot even when the
+    /// node is far behind and the clock has none: this extrapolates the open era
+    /// to `now`, as `EraHistory::wallclock_to_slot` does.
+    pub(crate) async fn wall_clock_slot_for_header_arrival(
+        &self,
+    ) -> Option<dugite_primitives::time::SlotNo> {
+        #[cfg(test)]
+        if let Some(slot) = self.wall_clock_slot_for_test {
+            return Some(dugite_primitives::time::SlotNo(slot));
         }
+        let system_start = self.system_start_from_genesis()?;
+        let eh = self.era_history.read().await;
+        eh.wallclock_to_slot(chrono::Utc::now(), &system_start).ok()
     }
 
     /// Compute the POSIX wall-clock time (in ms) of an absolute slot.

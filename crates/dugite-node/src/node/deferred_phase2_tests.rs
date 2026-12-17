@@ -620,6 +620,7 @@ async fn a_panicking_clock_task_stops_the_node_with_a_non_zero_exit() {
         }),
         std::time::Duration::from_secs(1),
         Box::new(|| panic!("the wall clock panicked")),
+        Box::new(|| None),
     );
     let mut slot_clock = super::forge_clock::spawn_slot_clock(clock);
 
