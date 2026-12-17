@@ -3,8 +3,8 @@ use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::{Transaction, TransactionInput, TransactionOutput};
 use dugite_primitives::value::Lovelace;
 use parking_lot::{Mutex, RwLock};
-use probe::{LockWaits, PoolBTree, PoolDeque, PoolHashMap, PoolMap, PoolSet};
-use std::collections::{HashMap, HashSet, VecDeque};
+use probe::{LockWaits, PoolBTree, PoolDeque, PoolHashMap, PoolMap, PoolSet, PoolVec};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -1679,15 +1679,15 @@ impl Mempool {
             // the cascade (a DAG, not a chain) is reached along every edge,
             // and the visited set keeps it from being collected again. The
             // walk is O(descendants + their edges).
-            let mut all_children: Vec<TransactionHash> = Vec::new();
+            let mut all_children: PoolVec<TransactionHash> = PoolVec::new();
             {
                 let mut dep_map = self.dependents.write();
-                let mut visited: HashSet<TransactionHash> = HashSet::new();
+                let mut visited: PoolSet<TransactionHash> = PoolSet::new();
                 visited.insert(*tx_hash);
-                let mut bfs: VecDeque<TransactionHash> = dep_map
-                    .remove(tx_hash)
-                    .map(|children| children.into_iter().collect())
-                    .unwrap_or_default();
+                let mut bfs: PoolDeque<TransactionHash> = PoolDeque::new();
+                if let Some(children) = dep_map.remove(tx_hash) {
+                    bfs.extend(children);
+                }
                 while let Some(child_hash) = bfs.pop_front() {
                     if !visited.insert(child_hash) {
                         continue;
@@ -1701,14 +1701,14 @@ impl Mempool {
 
             if !all_children.is_empty() {
                 // Batch: collect all keys before acquiring fee_index write lock once.
-                let mut child_keys: Vec<FeeDensityKey> = Vec::with_capacity(all_children.len());
+                let mut child_keys: PoolVec<FeeDensityKey> = PoolVec::with_capacity(all_children.len());
                 let mut child_count: usize = 0;
                 let mut child_byte_total: usize = 0;
                 let mut child_measure_total: usize = 0;
                 let mut child_ex_mem_total: u64 = 0;
                 let mut child_ex_steps_total: u64 = 0;
                 let mut child_ref_total: usize = 0;
-                let mut child_links: Vec<(TransactionHash, TransactionHash)> = Vec::new();
+                let mut child_links: PoolVec<(TransactionHash, TransactionHash)> = PoolVec::new();
 
                 for child_hash in &all_children {
                     if let Some((_, child_entry)) = self.txs.remove(child_hash) {

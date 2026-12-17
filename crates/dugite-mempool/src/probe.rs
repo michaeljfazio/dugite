@@ -19,6 +19,7 @@
 mod plain {
     pub(crate) type PoolMap<K, V> = dashmap::DashMap<K, V>;
     pub(crate) type PoolDeque<T> = std::collections::VecDeque<T>;
+    pub(crate) type PoolVec<T> = Vec<T>;
     pub(crate) type PoolSet<T> = std::collections::HashSet<T>;
     pub(crate) type PoolBTree<T> = std::collections::BTreeSet<T>;
     pub(crate) type PoolHashMap<K, V> = std::collections::HashMap<K, V>;
@@ -167,6 +168,13 @@ mod counted {
             tick(1);
             self.0.push_back(v);
         }
+        pub(crate) fn pop_front(&mut self) -> Option<T> {
+            tick(1);
+            self.0.pop_front()
+        }
+        pub(crate) fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+            self.0.extend(Counting(items.into_iter()));
+        }
         pub(crate) fn iter(&self) -> Counting<std::collections::vec_deque::Iter<'_, T>> {
             Counting(self.0.iter())
         }
@@ -190,6 +198,55 @@ mod counted {
         pub(crate) fn contains(&self, v: &T) -> bool {
             tick(self.0.len());
             self.0.contains(v)
+        }
+    }
+
+    /// `Vec` with the calls the pool makes; a scan counts its length, a push or an extended
+    /// item counts one.
+    pub(crate) struct PoolVec<T>(Vec<T>);
+
+    impl<T> PoolVec<T> {
+        pub(crate) fn new() -> Self {
+            Self(Vec::new())
+        }
+        pub(crate) fn with_capacity(n: usize) -> Self {
+            Self(Vec::with_capacity(n))
+        }
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+        pub(crate) fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+        pub(crate) fn push(&mut self, v: T) {
+            tick(1);
+            self.0.push(v);
+        }
+        pub(crate) fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+            self.0.extend(Counting(items.into_iter()));
+        }
+        pub(crate) fn iter(&self) -> Counting<std::slice::Iter<'_, T>> {
+            Counting(self.0.iter())
+        }
+    }
+    impl<T: PartialEq> PoolVec<T> {
+        pub(crate) fn contains(&self, v: &T) -> bool {
+            tick(self.0.len());
+            self.0.contains(v)
+        }
+    }
+    impl<T> IntoIterator for PoolVec<T> {
+        type Item = T;
+        type IntoIter = Counting<std::vec::IntoIter<T>>;
+        fn into_iter(self) -> Self::IntoIter {
+            Counting(self.0.into_iter())
+        }
+    }
+    impl<'a, T> IntoIterator for &'a PoolVec<T> {
+        type Item = &'a T;
+        type IntoIter = Counting<std::slice::Iter<'a, T>>;
+        fn into_iter(self) -> Self::IntoIter {
+            Counting(self.0.iter())
         }
     }
 

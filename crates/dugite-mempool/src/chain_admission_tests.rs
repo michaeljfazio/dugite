@@ -408,8 +408,14 @@ fn a_layered_dag_cascades_in_linear_time() {
 /// wall-clock ratio of minima over `RUNS` runs. Linear is 8x: six measured samples at a load
 /// average of 6 to 8 were 9.0 to 9.6x. A quadratic cascade is 64x (an injected O(n^2) re-walk
 /// measured 48x). 24x leaves room above the healthy samples; the exact work check (a) is the
-/// precise guard, and (b) only backstops work the counter does not wrap. A scan of an unwrapped
-/// side structure per node measured 11.4x, which (b) does NOT catch at this bound.
+/// precise guard, and (b) only backstops work the counter does not wrap.
+///
+/// Known blind spot: the counter wraps every pool structure AND the cascade's own temporaries
+/// (`visited`, `bfs`, `all_children`, `child_links`, `child_keys`), so an extra walk over any of
+/// them fails (a). A NEW, uncounted structure scanned per node is seen only by (b), and only when
+/// its cost dominates at these sizes: an unwrapped `Vec` scanned per node measured 11.4x here,
+/// which (b) does not catch at this bound. That is accepted rather than tightening (b) to a bound
+/// a loaded host would trip.
 const CASCADE_BOUND: f64 = 24.0;
 
 /// One fill of a fresh pool with a single chain of `n` txs, timing the first
