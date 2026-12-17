@@ -17,6 +17,7 @@
 //! value (a continuation bit and a terminator bit).
 
 use std::rc::Rc;
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use dugite_uplc::cost_models::CostModels;
@@ -53,11 +54,25 @@ fn node_stack() -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .map_or(NODE_STACK, |kb| kb * 1024)
 }
-/// A generous bound for linear work in a debug build (the measured time is
-/// under a second). It catches a runaway, not a quadratic term: a decode that
-/// re-walks the type at every level took 3.6 s at the maximum depth. Linearity
-/// is checked by counting the decoder's work (`src/flat/depth_work_tests.rs`).
-const GENEROUS: Duration = Duration::from_secs(10);
+/// A hang guard on the node-path work of each test below (a single cap, not a
+/// ratio), so CPU load on the host cannot fail it.
+///
+/// The runaway it exists to catch: work that re-walks a deep type or value at
+/// every level through a path the decoder's step and allocation tallies do not
+/// count (`TypeTag` or `Constant` equality or drop, see
+/// `src/flat/depth_work_tests.rs`). Comparing each value level's element type
+/// with its parent's takes about 20 s per decode at the deepest value, and this
+/// test decodes it three times; comparing each type level with its child does
+/// the same to the deepest type. Both fail this guard. Measured, debug build:
+/// the deepest value 0.9 s idle and at most 7.4 s under 36 CPU burners (load
+/// 46-58), the deepest type 0.4 s and 4.4 s.
+///
+/// What it does not catch: a per-level re-walk that is quadratic but cheap (one
+/// that re-walked the type at every level took 3.6 s at the maximum depth); the
+/// decoder's counted work is what bounds that. Unbounded recursion overflows the
+/// 2 MiB stack and aborts the test process instead of being slow, so the stack
+/// these tests run on, not this guard, is what catches it.
+const HANG_GUARD: Duration = Duration::from_secs(30);
 
 fn run_on_stack<R: Send + 'static>(stack: usize, f: impl FnOnce() -> R + Send + 'static) -> R {
     std::thread::Builder::new()
@@ -66,6 +81,30 @@ fn run_on_stack<R: Send + 'static>(stack: usize, f: impl FnOnce() -> R + Send + 
         .expect("spawn")
         .join()
         .expect("the thread must not overflow its stack or panic")
+}
+
+/// [`run_on_stack`] under [`HANG_GUARD`]: fails the test if `f` does not finish in time.
+fn run_on_stack_within<R: Send + 'static>(
+    stack: usize,
+    what: &str,
+    f: impl FnOnce() -> R + Send + 'static,
+) -> R {
+    let (done, finished) = mpsc::channel();
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            let _ = done.send(f());
+        })
+        .expect("spawn");
+    match finished.recv_timeout(HANG_GUARD) {
+        Ok(r) => r,
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("{what}: did not finish within the {HANG_GUARD:?} hang guard")
+        }
+        Err(RecvTimeoutError::Disconnected) => {
+            panic!("{what}: the thread must not overflow its stack or panic")
+        }
+    }
 }
 
 /// `list^depth integer`, with every level shared.
@@ -137,9 +176,9 @@ fn big_budget() -> ExBudget {
 /// Everything the node does with a decoded script, in the order it does it:
 /// phase-1 well-formedness at PV10 (accepted) and PV11 (refused: far over the
 /// size bound), a plain decode, clone, compare, bounded print, phase-2
-/// evaluation at PV10, and drops. Returns the time spent.
+/// evaluation at PV10, and drops, all within [`HANG_GUARD`].
 fn exercise_script(bytes: Vec<u8>, what: &'static str) {
-    let elapsed = run_on_stack(node_stack(), move || {
+    let elapsed = run_on_stack_within(node_stack(), what, move || {
         let start = Instant::now();
         validate_script_well_formed(&bytes, ScriptLanguage::PlutusV2, 10)
             .unwrap_or_else(|e| panic!("{what}: phase 1 at PV10 must accept: {e:?}"));
@@ -182,7 +221,6 @@ fn exercise_script(bytes: Vec<u8>, what: &'static str) {
         start.elapsed()
     });
     eprintln!("{what}: decode+validate+clone+eq+print+evaluate+drop in {elapsed:?}");
-    assert!(elapsed < GENEROUS, "{what}: took {elapsed:?}");
 }
 
 #[test]
@@ -256,8 +294,13 @@ fn mkcons_on_deep_types_is_safe_and_not_charged_per_depth() {
             Term::Const(list_of()),
         )
     });
+    // Under the hang guard. A per-call walk of the type is NOT what it catches:
+    // 300 walks of this depth cost well under a second (59 ms in all, measured),
+    // and whether a call walks the type is not checked here. A call that stalls
+    // is: 200 ms per call fails it. Measured: 34 ms idle, at most 0.35 s under 36
+    // CPU burners.
     let started = Instant::now();
-    run_on_stack(node_stack(), move || {
+    run_on_stack_within(node_stack(), "300 matching mkCons", move || {
         let out = eval_script_bytes_gated(
             &matching,
             ScriptLanguage::PlutusV2,
@@ -271,7 +314,6 @@ fn mkcons_on_deep_types_is_safe_and_not_charged_per_depth() {
         "300 matching mkCons at depth {depth}: {:?}",
         started.elapsed()
     );
-    assert!(started.elapsed() < GENEROUS);
 
     // Mismatch: the head's type differs from the list's element type only at
     // the very bottom (Bool instead of Integer).
