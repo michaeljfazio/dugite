@@ -1599,24 +1599,6 @@ pub struct Node {
     /// one key.
     last_leadership_slot: Option<u64>,
 
-    /// Forge gate: true once any peer has returned a non-Origin MsgIntersectFound.
-    ///
-    /// Prevents the block producer from forging before ChainSync has established
-    /// a real intersection with at least one peer.  Without this gate the BP can
-    /// forge block 0 at startup (before any peer connects), creating a self-forged
-    /// fork that the Bug-A Origin-intersection guard then refuses to roll back from,
-    /// permanently stalling the node.
-    ///
-    /// Set to `true` by `chainsync_client_task` on the first non-Origin
-    /// `MsgIntersectFound`.  Once true it is never reset — the gate is only
-    /// relevant during the brief window between process start and first sync.
-    ///
-    /// Checked in `try_forge_block_at` alongside the hot-peer count, so both
-    /// conditions must hold before a forge attempt is made.
-    ///
-    /// `AtomicBool` avoids any lock acquisition in the hot forge path.
-    pub(crate) peer_intersection_established: Arc<std::sync::atomic::AtomicBool>,
-
     /// Block ingestion back-pressure flag set by the disk monitor.
     ///
     /// Set to `true` when free space drops below `PAUSE_THRESHOLD_BYTES` (1 GB).
@@ -3838,7 +3820,6 @@ impl Node {
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
-            peer_intersection_established: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             // Snapshot worker (issue #695): channel + handle are set
@@ -6253,7 +6234,6 @@ impl Node {
                 .expect("rollback_announcement_tx was just set")
                 .clone(),
             peer_manager.clone(),
-            self.peer_intersection_established.clone(),
             n2n_tx_validator,
             crate::node::connection_lifecycle::resolve_blockfetch_max_range(
                 self.config.blockfetch_max_range,
@@ -6573,6 +6553,16 @@ impl Node {
             }),
             forge_tick_period(self.shelley_genesis.as_ref().map(|g| g.slot_length)),
             Box::new(chrono::Utc::now),
+            // The ledger tip the era summary is built from: the watch the apply
+            // path publishes after every block (Origin as slot 0), so the clock
+            // never waits for the ledger lock a block apply holds.
+            {
+                let tip = self.ledger_tip_slot_tx.subscribe();
+                Box::new(move || match *tip.borrow() {
+                    0 => None,
+                    slot => Some(dugite_primitives::time::SlotNo(slot)),
+                })
+            },
         ));
 
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
@@ -8275,7 +8265,7 @@ impl Node {
         // too; looked up before the ledger lock is taken (never ChainDB under it).
         let tip_is_byron_ebb = self.tip_is_byron_ebb_for(block).await;
         // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
-        let wall_clock_slot = self.current_wall_clock_slot().await;
+        let wall_clock_slot = self.wall_clock_slot_for_header_arrival().await;
         let ls = self.ledger_state.read().await;
         let Some(inputs) = self.header_check_inputs(&ls, block, tip_is_byron_ebb)? else {
             return Ok(());
@@ -12352,13 +12342,33 @@ pub(crate) fn should_skip_forge_for_catch_up(
     .is_err()
 }
 
+/// The wall-clock slot `now` has in the era summary a ledger at `ledger_tip`
+/// gives: Haskell's `getCurrentSlot'` (`BlockchainTime/WallClock/HardFork.hs`
+/// L157-176) without the backoff. `PastHorizon` covers both "past the horizon
+/// of the tip's safe zone" and "before the system start", which Haskell's single
+/// `Left PastHorizon` also does.
+pub(crate) fn wall_clock_slot_at(
+    era_history: &dugite_consensus::EraHistory,
+    system_start: &dugite_primitives::time::SystemStart,
+    now: chrono::DateTime<chrono::Utc>,
+    ledger_tip: Option<dugite_primitives::time::SlotNo>,
+) -> WallClockSlot {
+    match era_history
+        .summary_at_tip(ledger_tip)
+        .wallclock_to_slot(now, system_start)
+    {
+        Ok(at) => WallClockSlot::At(at.slot.0),
+        Err(_) => WallClockSlot::PastHorizon,
+    }
+}
+
 /// The wall-clock slot as the node's "at tip" judgement sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WallClockSlot {
     /// The wall clock is at this slot.
     At(u64),
-    /// The wall clock is past the era history's horizon, or before system
-    /// start: there is no slot for it.
+    /// The wall clock is past the horizon of the ledger tip's era summary, or
+    /// before system start: there is no slot for it (`CurrentSlotUnknown`).
     PastHorizon,
     /// No Shelley genesis (system start) is configured.
     NoSystemStart,
@@ -12737,45 +12747,6 @@ impl Node {
             return;
         }
 
-        // ── Peer-connectivity forge gate ──────────────────────────────────────
-        // Do not forge until BOTH:
-        //   (a) at least one peer is in Hot state (has a live ChainSync + BlockFetch), AND
-        //   (b) a non-Origin MsgIntersectFound has been received from at least one peer.
-        //
-        // Without this gate the BP can forge block 0 before any peer connects.
-        // Its local tip then diverges from the relay's chain; Bug A's Origin-
-        // intersection guard disconnects every reconnect attempt, permanently
-        // stalling the node on its self-forged fork.
-        //
-        // On mainnet/preview the gate is transparent: peers are established and
-        // intersections are found within ~2s of startup, well before the first
-        // slot leadership opportunity.
-        //
-        // The check is two fast atomics (no lock acquisition).
-        if self.block_producer.is_some() {
-            let has_hot_peer = {
-                let pm = self.peer_manager.read().await;
-                pm.hot_peer_count() > 0
-            };
-            let has_intersection = self
-                .peer_intersection_established
-                .load(std::sync::atomic::Ordering::Relaxed);
-            if !has_hot_peer || !has_intersection {
-                drop(ls);
-                // Log only once per ~60s to avoid flooding at startup.
-                if current_slot.is_multiple_of(60) {
-                    info!(
-                        target: "forge",
-                        current_slot,
-                        has_hot_peer,
-                        has_intersection,
-                        "Deferring forge: waiting for peer connectivity and ChainSync intersection",
-                    );
-                }
-                return;
-            }
-        }
-
         // ── Once per slot ────────────────────────────────────────────────────
         // Every forge entry passes here. Haskell runs the forge once per slot
         // CHANGE of a slot variable that never goes backwards; this is that
@@ -12783,9 +12754,10 @@ impl Node {
         // timer after a stall, two ticks inside one slot) or with an older one
         // (a wall clock stepped back). The slot is recorded before the leadership
         // check runs, so a slot that exits at one of the steps below is spent, as
-        // in Haskell (`exitEarly` ends that slot's forge). The silent gates ABOVE
-        // (catch-up, peer connectivity) do not spend it, deliberately: no check
-        // ran, and they are dugite preconditions with no Haskell counterpart.
+        // in Haskell (`exitEarly` ends that slot's forge). The silent catch-up gate
+        // ABOVE does not spend it, deliberately: no check ran, and it only spares
+        // the log the `TraceStartLeadershipCheck` + `TraceNoLedgerView` pair that
+        // Haskell emits for every slot of a stale tip.
         if !is_new_leadership_slot(self.last_leadership_slot, current_slot) {
             drop(ls);
             // A slot at or before the last checked one: the strict-increase rule that
@@ -15804,105 +15776,6 @@ mod tests {
             metrics.reserves_lovelace.load(Relaxed),
             222,
             "reserves gauge must reflect live ledger pots at tip"
-        );
-    }
-
-    // ─── Forge peer-connectivity gate tests (Bug C) ──────────────────────────
-    //
-    // The forge loop has a connectivity gate: forge is deferred until BOTH
-    //   (a) at least one peer is in Hot state, AND
-    //   (b) a non-Origin MsgIntersectFound has been received.
-    //
-    // These unit tests exercise the gate predicate logic directly, without
-    // spinning up a full Node.  The predicate is:
-    //
-    //   should_defer = !has_hot_peer || !has_intersection
-    //
-    // When `should_defer` is true, the forge attempt is skipped and an INFO
-    // log is emitted.  When false, forge proceeds normally.
-    //
-    // See: crates/dugite-node/src/node/mod.rs `try_forge_block_at` connectivity gate.
-
-    /// With no peers and no intersection, the gate must deny.
-    #[test]
-    fn forge_connectivity_gate_denies_with_no_peers_no_intersection() {
-        let has_hot_peer = false;
-        let has_intersection = false;
-        let should_defer = !has_hot_peer || !has_intersection;
-        assert!(
-            should_defer,
-            "forge must be deferred when no peers are hot AND no intersection is established"
-        );
-    }
-
-    /// With hot peers but no intersection yet, the gate must deny.
-    #[test]
-    fn forge_connectivity_gate_denies_with_hot_peer_but_no_intersection() {
-        let has_hot_peer = true;
-        let has_intersection = false; // peer promoted to hot but intersection not yet complete
-        let should_defer = !has_hot_peer || !has_intersection;
-        assert!(
-            should_defer,
-            "forge must be deferred when intersection is not yet established, \
-             even if a peer is hot — prevents forging before ChainSync negotiation"
-        );
-    }
-
-    /// With intersection established but no hot peers, the gate must deny.
-    #[test]
-    fn forge_connectivity_gate_denies_with_intersection_but_no_hot_peer() {
-        let has_hot_peer = false; // all peers dropped back to warm/cold
-        let has_intersection = true;
-        let should_defer = !has_hot_peer || !has_intersection;
-        assert!(
-            should_defer,
-            "forge must be deferred when no peer is hot, \
-             even if a prior intersection was established"
-        );
-    }
-
-    /// With at least one hot peer AND a successful intersection, the gate must allow.
-    #[test]
-    fn forge_connectivity_gate_allows_with_hot_peer_and_intersection() {
-        let has_hot_peer = true;
-        let has_intersection = true;
-        let should_defer = !has_hot_peer || !has_intersection;
-        assert!(
-            !should_defer,
-            "forge must proceed when at least one peer is hot AND intersection is established"
-        );
-    }
-
-    /// The `peer_intersection_established` flag is set by chainsync on any
-    /// valid intersection (Specific OR Origin-with-Origin-ledger) and must not
-    /// be reset between forge ticks.  This test verifies the AtomicBool
-    /// semantics that underpin the gate.
-    #[test]
-    fn peer_intersection_established_flag_is_sticky() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let flag = Arc::new(AtomicBool::new(false));
-
-        // Initially false — no intersection has been seen.
-        assert!(
-            !flag.load(Ordering::Relaxed),
-            "flag must start false before any ChainSync intersection"
-        );
-
-        // Simulate chainsync receiving any valid intersection (Specific or
-        // Origin-with-Origin-local-ledger — see chainsync_client_task).
-        flag.store(true, Ordering::Relaxed);
-        assert!(
-            flag.load(Ordering::Relaxed),
-            "flag must be true after a valid intersection is established"
-        );
-
-        // Additional chainsync tasks (e.g. reconnect, second peer) must not
-        // reset the flag to false — once true, always true.
-        // (No code path resets it; this test is a guard against accidental regression.)
-        flag.store(true, Ordering::Relaxed); // second intersection — still true
-        assert!(
-            flag.load(Ordering::Relaxed),
-            "flag must remain true after subsequent intersections"
         );
     }
 

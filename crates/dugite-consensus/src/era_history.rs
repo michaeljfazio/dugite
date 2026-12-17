@@ -36,6 +36,85 @@ impl fmt::Display for PastHorizonError {
 
 impl std::error::Error for PastHorizonError {}
 
+/// A slot found for a wall-clock time: Haskell's `wallclockToSlot` result
+/// `(slot, timeSpentInSlot, timeLeftInSlot)` (`History/Qry.hs` L606-617).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotAtTime {
+    pub slot: SlotNo,
+    /// Picoseconds since the slot began.
+    pub time_in_slot_pico: u128,
+    /// Picoseconds until the next slot begins: the slot length minus
+    /// `time_in_slot_pico`. NOT derived by converting `slot + 1` back, which
+    /// has no answer for the last slot before the horizon.
+    pub time_left_pico: u128,
+}
+
+/// The era summary a ledger tip gives: eras with their ends, the last one ended
+/// at the safe-zone horizon (Haskell `HardFork.History.Summary`, as
+/// `hardForkSummary` builds it from a ledger state). Built by
+/// [`EraHistory::summary_at_tip`]; the clock queries it, and a time at or past
+/// its last era's end has no slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    entries: Vec<EraSummaryEntry>,
+}
+
+impl Summary {
+    /// The summary's eras.
+    pub fn entries(&self) -> &[EraSummaryEntry] {
+        &self.entries
+    }
+
+    /// The end of the last era: the horizon. `None` when that era is unbounded.
+    pub fn horizon(&self) -> Option<&Bound> {
+        self.entries.last().and_then(|e| e.end.as_ref())
+    }
+
+    /// Haskell `wallclockToSlot` (`History/Qry.hs` L606-617, L768-774): the slot
+    /// `time` falls in. A slot is known iff its start is strictly before the
+    /// containing era's end (`ERelToAbsSlot` / `ESlotLength` guards, L330-336,
+    /// L425-429), so `time == horizon` is already past it.
+    ///
+    /// `Err` when `time` is before the system start or past the horizon.
+    pub fn wallclock_to_slot(
+        &self,
+        time: chrono::DateTime<chrono::Utc>,
+        system_start: &SystemStart,
+    ) -> Result<SlotAtTime, PastHorizonError> {
+        let elapsed = time.signed_duration_since(system_start.utc_time);
+        if elapsed < chrono::Duration::zero() {
+            return Err(PastHorizonError {
+                msg: "time is before system start".into(),
+            });
+        }
+        // Exact picoseconds since the system start (see `EraHistory::wallclock_to_slot`).
+        let elapsed_pico = elapsed.num_seconds() as u128 * 1_000_000_000_000
+            + elapsed.subsec_nanos() as u128 * 1_000;
+        let Some(entry) = self
+            .entries
+            .iter()
+            .find(|e| e.contains_time_pico(elapsed_pico))
+        else {
+            return Err(PastHorizonError {
+                msg: format!("time {elapsed_pico} pico is past the horizon"),
+            });
+        };
+        let pico_per_slot = entry.params.slot_length_ms as u128 * 1_000_000_000;
+        if pico_per_slot == 0 {
+            return Err(PastHorizonError {
+                msg: "slot_length_ms is zero".into(),
+            });
+        }
+        let into_era = elapsed_pico - entry.start.time_pico;
+        let time_in_slot_pico = into_era % pico_per_slot;
+        Ok(SlotAtTime {
+            slot: SlotNo(entry.start.slot + (into_era / pico_per_slot) as u64),
+            time_in_slot_pico,
+            time_left_pico: pico_per_slot - time_in_slot_pico,
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core types
 // ---------------------------------------------------------------------------
@@ -137,6 +216,29 @@ impl EraSummaryEntry {
             Some(end) => time_pico < end.time_pico,
             None => true,
         }
+    }
+
+    /// The exclusive end of an era with a standard safe zone, counting the safe
+    /// zone from `from_slot`: the first epoch boundary at or after
+    /// `from_slot + safe_zone` (Haskell `applySafeZone`, `HardFork/Combinator/
+    /// State/Infra.hs` L291-300: `mkUpperBound params start . slotToEpochBound
+    /// params start . addSlots safeFromTip`; `slotToEpochBound`, `History/
+    /// Summary.hs` L164-171, rounds a partial epoch UP).
+    ///
+    /// `None` for `safe_zone == 0`, which dugite treats as an unbounded era
+    /// (`UnsafeIndefiniteSafeZone`), and for a bound that does not fit in `u64`.
+    fn safe_zone_end(&self, from_slot: u64) -> Option<Bound> {
+        let safe_zone = self.params.safe_zone;
+        let epoch_size = self.params.epoch_size;
+        if safe_zone == 0 || epoch_size == 0 {
+            return None;
+        }
+        let slots = from_slot
+            .saturating_add(safe_zone)
+            .saturating_sub(self.start.slot);
+        let epochs = slots / epoch_size + u64::from(!slots.is_multiple_of(epoch_size));
+        self.compute_end_bound(self.start.epoch.checked_add(epochs)?)
+            .ok()
     }
 
     /// Compute the end bound for this era at the given transition epoch.
@@ -487,26 +589,8 @@ impl EraHistory {
             Ok(e) => e,
             Err(_) => self.entries.last()?,
         };
-        let safe_zone = entry.params.safe_zone;
-        if safe_zone == 0 {
-            return None;
-        }
-        let era_start_slot = entry.start.slot;
-        let era_start_epoch = entry.start.epoch;
-        let epoch_size = entry.params.epoch_size;
-        if epoch_size == 0 {
-            return None;
-        }
-        let anchor = std::cmp::max(ledger_tip.0.saturating_add(1), era_start_slot);
-        let raw_hi = anchor.saturating_add(safe_zone);
-        let slots_from_era_start = raw_hi.saturating_sub(era_start_slot);
-        let q = slots_from_era_start / epoch_size;
-        let r = slots_from_era_start % epoch_size;
-        let hi_epoch_offset = if r == 0 { q } else { q + 1 };
-        let hi_epoch = era_start_epoch.saturating_add(hi_epoch_offset);
-        let horizon = era_start_slot.saturating_add(hi_epoch_offset * epoch_size);
-        debug_assert_eq!(hi_epoch, era_start_epoch + hi_epoch_offset);
-        Some(horizon)
+        let anchor = std::cmp::max(ledger_tip.0.saturating_add(1), entry.start.slot);
+        entry.safe_zone_end(anchor).map(|end| end.slot)
     }
 
     /// Conservative **apply-time** phase-2 horizon (#733 correction 1).
@@ -563,6 +647,41 @@ impl EraHistory {
     pub fn genesis_window_for_slot(&self, slot: SlotNo) -> Result<u64, PastHorizonError> {
         self.find_era_for_slot(slot.0)
             .map(|entry| entry.params.genesis_window)
+    }
+
+    /// The era summary a ledger at `ledger_tip` gives (Haskell `hardForkSummary cfg
+    /// ledgerState`, `Combinator/State.hs` L146-155 `reconstructSummaryLedger`,
+    /// `Combinator/State/Infra.hs` L194-304 `reconstructSummary`): the open era
+    /// ENDS at the safe-zone horizon, counted from the ledger tip, so a time past
+    /// it has no slot (`PastHorizon`).
+    ///
+    /// - The tip is in the open (last) era: it ends at [`EraSummaryEntry::
+    ///   safe_zone_end`] of `max(next tip, era start)`, `next Origin = 0`,
+    ///   `next (NotOrigin s) = s + 1` (`TransitionUnknown`, L258-270).
+    /// - The tip is in an earlier era, whose successor this history already
+    ///   holds: the tip's era keeps its end, the successor is the last era and
+    ///   its safe zone counts from ITS start (`TransitionKnown`, L211-235), and
+    ///   later eras are not part of the summary.
+    ///
+    /// The open era is bounded exactly as `EraSummaryExport`'s consumers in the
+    /// N2C `GetInterpreter` answer do (`with_final_era_horizon`).
+    pub fn summary_at_tip(&self, ledger_tip: Option<SlotNo>) -> Summary {
+        let probe = ledger_tip.map_or(0, |s| s.0);
+        let tip_idx = self
+            .entries
+            .iter()
+            .position(|e| e.contains_slot(probe))
+            .unwrap_or(self.entries.len() - 1);
+        let mut entries: Vec<EraSummaryEntry> = self.entries[..=tip_idx].to_vec();
+        if let Some(next) = self.entries.get(tip_idx + 1) {
+            let mut next = next.clone();
+            next.end = next.safe_zone_end(next.start.slot);
+            entries.push(next);
+        } else if let Some(last) = entries.last_mut() {
+            let from = ledger_tip.map_or(0, |s| s.0.saturating_add(1));
+            last.end = last.safe_zone_end(from.max(last.start.slot));
+        }
+        Summary { entries }
     }
 
     // -----------------------------------------------------------------------
@@ -1448,5 +1567,162 @@ mod tests {
         let eh = EraHistory::from_genesis(p.clone(), p, 0);
         // anchor=1, +129600 = 129601. r=129601, q=0, q+1=1. horizon = 432000.
         assert_eq!(eh.safe_zone_horizon_slot(SlotNo(0)), Some(432000));
+    }
+}
+
+/// The era summary a ledger tip gives (`EraHistory::summary_at_tip`): the open era
+/// ends at the safe-zone horizon, and a time at or past it has no slot.
+///
+/// Haskell: `reconstructSummary` / `applySafeZone` (`HardFork/Combinator/State/
+/// Infra.hs` L194-304), `slotToEpochBound` (`History/Summary.hs` L164-171), and the
+/// query's exclusive era end (`History/Qry.hs` L330-336, L425-429, L606-617).
+#[cfg(test)]
+mod horizon_tests {
+    use super::*;
+    use chrono::{DateTime, Utc};
+
+    /// k = 40, f = 1/2: the safe zone is `ceil(3k/f)` = 240 slots; epochs of 100
+    /// one-second slots; Shelley from the system start.
+    fn params() -> EraParams {
+        EraParams {
+            epoch_size: 100,
+            slot_length_ms: 1000,
+            safe_zone: 240,
+            genesis_window: 240,
+        }
+    }
+
+    fn start() -> SystemStart {
+        SystemStart {
+            utc_time: DateTime::parse_from_rfc3339("2026-01-01T00:00:00.348Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        }
+    }
+
+    fn at_ms(ms: i64) -> DateTime<Utc> {
+        start().utc_time + chrono::Duration::milliseconds(ms)
+    }
+
+    fn eh() -> EraHistory {
+        EraHistory::from_genesis(params(), params(), 0)
+    }
+
+    /// The horizon, in slots, of the summary a ledger at `tip` gives.
+    fn horizon(eh: &EraHistory, tip: Option<u64>) -> u64 {
+        eh.summary_at_tip(tip.map(SlotNo))
+            .horizon()
+            .expect("the open era is bounded")
+            .slot
+    }
+
+    /// The tip is 1000: the safe zone counts from `next tip` = 1001, so the end
+    /// is the first epoch boundary at or after 1241, which is slot 1300.
+    #[test]
+    fn the_open_era_ends_at_the_epoch_rounded_safe_zone_from_the_tip() {
+        assert_eq!(horizon(&eh(), Some(1000)), 1300);
+    }
+
+    /// 1001 + 240 = 1241 is not a boundary and rounds up; a tip whose
+    /// `next tip + safe zone` IS a boundary does not round further.
+    /// Tip 959: 960 + 240 = 1200 -> 1200. Tip 960: 961 + 240 = 1201 -> 1300.
+    #[test]
+    fn the_horizon_is_off_by_one_exact_at_an_epoch_boundary() {
+        assert_eq!(horizon(&eh(), Some(959)), 1200);
+        assert_eq!(horizon(&eh(), Some(960)), 1300);
+    }
+
+    /// `next Origin = 0`: from Origin the safe zone counts from slot 0 (the era
+    /// start), 240 slots, rounded up to 300.
+    #[test]
+    fn from_origin_the_safe_zone_counts_from_the_era_start() {
+        assert_eq!(horizon(&eh(), None), 300);
+    }
+
+    /// The end is EXCLUSIVE: the last known slot is `horizon - 1`, and at the
+    /// horizon itself (and after) there is no slot.
+    #[test]
+    fn the_last_known_instant_is_just_before_the_horizon() {
+        let eh = eh();
+        let summary = eh.summary_at_tip(Some(SlotNo(1000)));
+        let last = summary
+            .wallclock_to_slot(at_ms(1_299_999), &start())
+            .unwrap();
+        assert_eq!(last.slot, SlotNo(1299));
+        let at_end = summary.wallclock_to_slot(at_ms(1_300_000), &start());
+        assert!(at_end.is_err(), "the horizon itself is past it: {at_end:?}");
+        assert!(summary
+            .wallclock_to_slot(at_ms(9_999_000), &start())
+            .is_err());
+    }
+
+    /// Within the safe zone the slot is computed, with the time spent in it and
+    /// the time left in it (the third `wallclockToSlot` component), the latter
+    /// from the slot length and NOT from the next slot's start, which does not
+    /// exist for the last slot before the horizon.
+    #[test]
+    fn within_the_safe_zone_the_slot_and_the_time_left_are_computed() {
+        let summary = eh().summary_at_tip(Some(SlotNo(1000)));
+        let a = summary
+            .wallclock_to_slot(at_ms(1_250_250), &start())
+            .unwrap();
+        assert_eq!(a.slot, SlotNo(1250));
+        assert_eq!(a.time_in_slot_pico, 250 * 1_000_000_000);
+        assert_eq!(a.time_left_pico, 750 * 1_000_000_000);
+        let last = summary
+            .wallclock_to_slot(at_ms(1_299_500), &start())
+            .unwrap();
+        assert_eq!(last.slot, SlotNo(1299));
+        assert_eq!(last.time_left_pico, 500 * 1_000_000_000);
+    }
+
+    /// A time before the system start has no slot.
+    #[test]
+    fn a_time_before_the_system_start_has_no_slot() {
+        let summary = eh().summary_at_tip(Some(SlotNo(10)));
+        assert!(summary.wallclock_to_slot(at_ms(-1), &start()).is_err());
+    }
+
+    /// The horizon follows the tip: a later tip moves it later.
+    #[test]
+    fn the_horizon_follows_the_ledger_tip() {
+        let eh = eh();
+        assert!(horizon(&eh, Some(2000)) > horizon(&eh, Some(1000)));
+        let s = eh.summary_at_tip(Some(SlotNo(2000)));
+        assert!(s.wallclock_to_slot(at_ms(1_300_000), &start()).is_ok());
+    }
+
+    /// An era with no safe zone (`safe_zone == 0`) stays unbounded.
+    #[test]
+    fn a_zero_safe_zone_is_unbounded() {
+        let p = EraParams {
+            safe_zone: 0,
+            ..params()
+        };
+        let eh = EraHistory::from_genesis(p.clone(), p, 0);
+        let s = eh.summary_at_tip(Some(SlotNo(1000)));
+        assert!(s.horizon().is_none());
+        assert!(s.wallclock_to_slot(at_ms(99_999_000), &start()).is_ok());
+    }
+
+    /// A tip in an earlier era whose successor the history holds: the tip's era
+    /// keeps its end, the successor is bounded from ITS OWN start, and nothing
+    /// after the successor is in the summary (`TransitionKnown`,
+    /// `State/Infra.hs` L211-235).
+    #[test]
+    fn a_known_transition_bounds_the_next_era_from_its_own_start() {
+        let mut eh = eh();
+        eh.record_era_transition(Era::Alonzo, 10).unwrap(); // slot 1000
+        eh.record_era_transition(Era::Babbage, 20).unwrap(); // slot 2000
+        let s = eh.summary_at_tip(Some(SlotNo(500)));
+        assert_eq!(
+            s.entries().len(),
+            3,
+            "Byron, Shelley, and the successor of Shelley only"
+        );
+        // Alonzo: start 1000, + 240 = 1240 -> 1300 (counts from ITS start, not the tip).
+        assert_eq!(s.horizon().unwrap().slot, 1300);
+        assert!(s.wallclock_to_slot(at_ms(1_299_000), &start()).is_ok());
+        assert!(s.wallclock_to_slot(at_ms(1_300_000), &start()).is_err());
     }
 }

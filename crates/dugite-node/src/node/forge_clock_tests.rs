@@ -59,6 +59,7 @@ fn clock_for(eh: EraHistory, origin: DateTime<Utc>) -> (ForgeClock, EraHistory) 
         Some(system_start()),
         Duration::from_secs(1),
         mock_clock(origin),
+        Box::new(|| None),
     );
     (sc, eh)
 }
@@ -198,13 +199,14 @@ async fn no_check_runs_before_its_slot_starts() {
 fn the_slot_and_the_wake_target_use_one_exact_instant() {
     let eh = shelley_only();
     let sys = system_start();
+    let summary = eh.summary_at_tip(None);
     for n in [0u64, 1, 57, 86_400] {
         let boundary = eh.slot_to_wallclock(SlotNo(n + 1), &sys).unwrap();
         let before = boundary - chrono::Duration::nanoseconds(1);
-        let (slot, next) = slot_and_next_start(&eh, &sys, before).unwrap();
+        let (slot, next) = slot_and_next_start(&summary, &sys, before).unwrap();
         assert_eq!(slot, SlotNo(n));
         assert_eq!(next, boundary, "the wake target is the boundary itself");
-        let (slot, next) = slot_and_next_start(&eh, &sys, boundary).unwrap();
+        let (slot, next) = slot_and_next_start(&summary, &sys, boundary).unwrap();
         assert_eq!(slot, SlotNo(n + 1));
         assert!(next > boundary);
     }
@@ -344,6 +346,7 @@ fn steppable_forge_clock(origin: DateTime<Utc>) -> (ForgeClock, StepClock) {
             Some(system_start()),
             Duration::from_secs(1),
             clock,
+            Box::new(|| None),
         ),
         step,
     )
@@ -579,6 +582,7 @@ async fn a_rewind_beyond_the_tolerance_during_a_burst_is_fatal_promptly() {
         Some(system_start()),
         Duration::from_secs(1),
         clock,
+        Box::new(|| None),
     );
     let started = tokio::time::Instant::now();
     let stepped_at = std::cell::Cell::new(None::<tokio::time::Instant>);
@@ -614,4 +618,175 @@ async fn the_slot_arm_after_a_never_empty_block_arm_is_starved() {
     let (sc, _eh) = clock_for(shelley_only(), origin);
     let burst = burst_beside_the_slot_clock(false, 8, mock_clock(origin), sc, |_| {}).await;
     assert!(burst.checks.is_empty(), "starved: {:?}", burst.checks);
+}
+
+// ── The clock's slot is the ledger summary's: a horizon from the ledger tip ────
+//
+// cardano-node's `getCurrentSlot'` (`BlockchainTime/WallClock/HardFork.hs`
+// L157-176) answers from `hardForkSummary` of the CURRENT ledger, whose open era
+// ends at the safe-zone horizon counted from the ledger tip. A wall clock at or
+// past it has no slot: `TraceCurrentSlotUnknown` (Warning), a 60 s backoff, and
+// the forge watcher is parked (`knownSlotWatcher`, `BlockchainTime/API.hs`
+// L52-77).
+
+const TOO_FAR: &str = "Too far from the chain tip to determine the current slot number";
+
+/// k = 40, f = 1/2: a safe zone of `ceil(3k/f)` = 240 slots, 100-slot epochs of
+/// one second, Shelley from the system start.
+fn bounded() -> EraHistory {
+    let p = EraParams {
+        epoch_size: 100,
+        slot_length_ms: 1000,
+        safe_zone: 240,
+        genesis_window: 240,
+    };
+    EraHistory::from_genesis(p.clone(), p, 0)
+}
+
+type TipVar = Arc<std::sync::atomic::AtomicU64>;
+
+/// A clock over `bounded()` whose ledger tip is the returned variable (0 = Origin).
+fn clock_with_tip(origin: DateTime<Utc>, tip: u64) -> (ForgeClock, TipVar) {
+    let var: TipVar = Arc::new(std::sync::atomic::AtomicU64::new(tip));
+    let v = var.clone();
+    let sc = ForgeClock::new(
+        Arc::new(RwLock::new(bounded())),
+        Some(system_start()),
+        Duration::from_secs(1),
+        mock_clock(origin),
+        Box::new(move || match v.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => None,
+            s => Some(SlotNo(s)),
+        }),
+    );
+    (sc, var)
+}
+
+/// A tip more than the safe zone behind now gives slot unknown: no slot is handed
+/// to the forge, the reading is repeated every 60 s (the backoff), and each one
+/// traces the Warning. Once the ledger tip catches up the slot is known at the
+/// next reading, which is a backoff after the last.
+#[tokio::test(start_paused = true)]
+async fn a_tip_beyond_the_safe_zone_gives_unknown_a_sixty_second_backoff_and_the_trace() {
+    let _serial = one_log_test_at_a_time().await;
+    let (logs, _guard) = capture_logs();
+    let started = tokio::time::Instant::now();
+    // Tip at slot 10: the horizon is 300 s; now is 1000.5 s.
+    let (mut sc, tip) = clock_with_tip(at(&system_start(), 1000.5), 10);
+
+    let waited = tokio::time::timeout(Duration::from_secs(130), sc.next_wake()).await;
+    assert!(waited.is_err(), "no slot is handed out while it is unknown");
+    let warned = logs.lines_with(TOO_FAR);
+    assert_eq!(
+        warned.len(),
+        3,
+        "one trace per reading, at 0 s, 60 s and 120 s: {warned:?}"
+    );
+    assert!(warned.iter().all(|l| l.contains("WARN")), "{warned:?}");
+    assert!(
+        warned[0].contains("2026") || warned[0].contains("20"),
+        "the trace carries the time: {}",
+        warned[0]
+    );
+
+    // The tip catches up; the next reading (180 s) finds the slot.
+    tip.store(1000, std::sync::atomic::Ordering::SeqCst);
+    let slot = sc.next_wake().await.unwrap().expect("a slot");
+    assert_eq!(slot, SlotNo(1180), "1000.5 s + 180 s");
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(180),
+        "the first reading after the tip moved is one backoff after the last"
+    );
+}
+
+/// Within the safe zone the slot is computed, at once, with no trace.
+#[tokio::test(start_paused = true)]
+async fn within_the_safe_zone_the_slot_is_computed_without_a_trace() {
+    let _serial = one_log_test_at_a_time().await;
+    let (logs, _guard) = capture_logs();
+    let started = tokio::time::Instant::now();
+    // Tip 1000: the horizon is 1300 s; now is 1200.5 s.
+    let (mut sc, _tip) = clock_with_tip(at(&system_start(), 1200.5), 1000);
+    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1200))));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1201))));
+    assert_eq!(started.elapsed(), Duration::from_millis(500));
+    assert!(logs.lines_with(TOO_FAR).is_empty());
+}
+
+/// The last slot before the horizon is known, and the clock then waits only the
+/// time left in it (`timeLeft`, the third `wallclockToSlot` component), not a
+/// conversion of the next slot, which lies past the horizon. At the horizon the
+/// slot is unknown.
+#[tokio::test(start_paused = true)]
+async fn the_last_slot_before_the_horizon_is_known_and_the_horizon_is_not() {
+    let _serial = one_log_test_at_a_time().await;
+    let (logs, _guard) = capture_logs();
+    let started = tokio::time::Instant::now();
+    // Tip 1000: the horizon is exactly 1300 s.
+    let (mut sc, _tip) = clock_with_tip(at(&system_start(), 1299.5), 1000);
+    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1299))));
+    assert!(logs.lines_with(TOO_FAR).is_empty());
+
+    let past = tokio::time::timeout(Duration::from_secs(30), sc.next_wake()).await;
+    assert!(past.is_err(), "slot 1300 is past the horizon: unknown");
+    assert_eq!(logs.lines_with(TOO_FAR).len(), 1);
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_secs(30),
+        "the timeout, not a slot"
+    );
+}
+
+/// `runWithCachedSummary` (`History/Caching.hs` L22-58): the summary is cached and
+/// recomputed only when a query fails with `PastHorizon`. A rollback does not
+/// shorten the horizon the clock already holds; it takes effect when the cached
+/// summary stops answering.
+#[tokio::test(start_paused = true)]
+async fn the_cached_summary_answers_until_it_fails_and_then_follows_the_tip() {
+    let _serial = one_log_test_at_a_time().await;
+    let (logs, _guard) = capture_logs();
+    // Tip 1000: horizon 1300 s.
+    let (mut sc, tip) = clock_with_tip(at(&system_start(), 1297.5), 1000);
+    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1297))));
+
+    // A rollback to slot 500 (horizon 800 s) does not touch the cached summary.
+    // (Bounded waits: a clock that lost the cache would park in "unknown" forever.)
+    tip.store(500, std::sync::atomic::Ordering::SeqCst);
+    let w = tokio::time::timeout(Duration::from_secs(5), sc.next_wake()).await;
+    assert_eq!(w.expect("a slot"), Ok(Some(SlotNo(1298))));
+    let w = tokio::time::timeout(Duration::from_secs(5), sc.next_wake()).await;
+    assert_eq!(w.expect("a slot"), Ok(Some(SlotNo(1299))));
+    assert!(logs.lines_with(TOO_FAR).is_empty());
+
+    // At 1300 s the cached summary fails, is recomputed from the rolled-back tip,
+    // and fails again: unknown.
+    let past = tokio::time::timeout(Duration::from_secs(5), sc.next_wake()).await;
+    assert!(past.is_err());
+    assert_eq!(logs.lines_with(TOO_FAR).len(), 1);
+}
+
+/// The "at tip" judgement reads the same bounded summary: within the safe zone of
+/// the ledger tip the wall clock has a slot; at or past the horizon it has none
+/// (Haskell `realDurationUntilTooOld` answers `Already` on `PastHorizon`).
+#[test]
+fn the_at_tip_judgement_uses_the_bounded_summary() {
+    use super::{wall_clock_slot_at, WallClockSlot};
+    let eh = bounded();
+    let sys = system_start();
+    let tip = Some(SlotNo(1000)); // horizon: 1300 s
+    assert_eq!(
+        wall_clock_slot_at(&eh, &sys, at(&sys, 1299.5), tip),
+        WallClockSlot::At(1299)
+    );
+    assert_eq!(
+        wall_clock_slot_at(&eh, &sys, at(&sys, 1300.0), tip),
+        WallClockSlot::PastHorizon
+    );
+    // The same wall clock is known against a tip that has caught up.
+    assert_eq!(
+        wall_clock_slot_at(&eh, &sys, at(&sys, 1300.0), Some(SlotNo(1100))),
+        WallClockSlot::At(1300)
+    );
 }

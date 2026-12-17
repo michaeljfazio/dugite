@@ -22,23 +22,12 @@ use dugite_primitives::time::SlotNo;
 use super::era_tag_tests::{pool_credentials, Harness, EPOCH_LENGTH};
 
 impl Harness {
-    /// Make the node a block producer that is allowed to forge: credentials,
-    /// one hot peer, a recorded ChainSync intersection, and the pool in the
-    /// `mark` snapshot too (a slot in the NEXT epoch reads `mark`, the
-    /// forecast of the next `set`).
+    /// Make the node a block producer that is allowed to forge: credentials, and
+    /// the pool in the `mark` snapshot too (a slot in the NEXT epoch reads
+    /// `mark`, the forecast of the next `set`). No peer is added: Haskell's
+    /// forging loop reads no peer state, so a producer forges alone.
     pub(super) async fn enable_forging(&mut self) {
         self.node.block_producer = Some(pool_credentials().0);
-        {
-            let mut pm = self.node.peer_manager.write().await;
-            let addr: std::net::SocketAddr = "127.0.0.1:3001".parse().unwrap();
-            pm.inner
-                .add_peer(addr, dugite_network::PeerSource::Topology);
-            assert!(pm.inner.promote_to_warm(&addr));
-            assert!(pm.inner.promote_to_hot(&addr));
-        }
-        self.node
-            .peer_intersection_established
-            .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut ls = self.node.ledger_state.write().await;
         let set = ls.epochs.snapshots.set.clone().expect("set snapshot");
         ls.epochs.snapshots.mark = Some(set);

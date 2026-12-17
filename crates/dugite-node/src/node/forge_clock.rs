@@ -4,10 +4,19 @@
 //! Source: ouroboros-consensus 5.4.0.1, `BlockchainTime/WallClock/HardFork.hs`
 //! (HF) unless stated.
 //!
-//! - `getCurrentSlot'` (HF L157-175): `now <- systemTimeCurrent`, then
-//!   `HF.wallclockToSlot now` yields `(slot, _inSlot, timeLeft)`, the slot of the
-//!   era the time falls in and the time left in it; `PastHorizon` yields
-//!   `CurrentSlotUnknown` with the backoff delay and a `TraceCurrentSlotUnknown`.
+//! - `getCurrentSlot'` (HF L157-176): `now <- systemTimeCurrent`, then
+//!   `HF.cachedRunQuery run $ HF.wallclockToSlot now` yields `(slot, _inSlot,
+//!   timeLeft)`, the slot of the era the time falls in and the time left in it;
+//!   `PastHorizon` yields `CurrentSlotUnknown` with the backoff delay and a
+//!   `TraceCurrentSlotUnknown`.
+//! - The summary that query runs against is `hardForkSummary cfg ledgerState`
+//!   (HF L76-77, L101-102) of the ChainDB's CURRENT ledger (`Node.hs` L553-554),
+//!   in which the open era ends at the safe-zone horizon counted from the ledger
+//!   tip (`State/Infra.hs` L194-304): a wall clock at or past it has no slot.
+//!   [`EraHistory::summary_at_tip`] builds it. `runWithCachedSummary`
+//!   (`History/Caching.hs` L22-58) keeps the summary it has and recomputes it
+//!   from the ledger only when a query fails with `PastHorizon`, then retries
+//!   once; [`ForgeClock`] does the same.
 //! - `loop`/`go` (HF L111-119): `threadDelay (nominalDelay delay)` for exactly
 //!   that `timeLeft`, `getCurrentSlot'` again, `checkValidClockChange`, write the
 //!   slot variable, continue with the NEW time and delay.
@@ -41,6 +50,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use dugite_consensus::era_history::{SlotAtTime, Summary};
 use dugite_consensus::EraHistory;
 use dugite_primitives::time::{SlotNo, SystemStart};
 use tokio::sync::RwLock;
@@ -138,20 +148,30 @@ impl SlotSignal {
     }
 }
 
-/// The slot the era history places `now` in and the instant it ends (the next
-/// slot's start), from the era the slot is in. `None` when the era history cannot
-/// answer: `now` is before the system start or past the horizon.
+/// (Test helper.) The slot the summary places `now` in and the instant it ends (the next slot's
+/// start), from the era the slot is in. `None` when the summary cannot answer:
+/// `now` is before the system start or at or past the horizon.
+#[cfg(test)]
 pub(crate) fn slot_and_next_start(
-    eh: &EraHistory,
+    summary: &Summary,
     system_start: &SystemStart,
     now: DateTime<Utc>,
 ) -> Option<(SlotNo, DateTime<Utc>)> {
-    let slot = eh.wallclock_to_slot(now, system_start).ok()?;
-    let next_start = eh
-        .slot_to_wallclock(SlotNo(slot.0 + 1), system_start)
-        .ok()?;
-    Some((slot, next_start))
+    let at = summary.wallclock_to_slot(now, system_start).ok()?;
+    Some((at.slot, now + time_left(&at)))
 }
+
+/// The time to the next slot: Haskell's third `wallclockToSlot` component. The
+/// slot length is a whole number of milliseconds, so this is an exact number of
+/// nanoseconds.
+fn time_left(at: &SlotAtTime) -> chrono::Duration {
+    chrono::Duration::nanoseconds((at.time_left_pico / 1_000) as i64)
+}
+
+/// The ledger tip the summary is built from: Haskell's `hfbtGetLedgerState`,
+/// `ledgerState <$> ChainDB.getCurrentLedger chainDB` (`Node.hs` L553-554).
+/// `None` is Origin. Read without any lock the block-apply path holds.
+pub(crate) type LedgerTip = Box<dyn Fn() -> Option<SlotNo> + Send + Sync>;
 
 /// Haskell's `CurrentSlot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -190,6 +210,10 @@ pub(crate) struct ForgeClock {
     system_start: Option<SystemStart>,
     /// The exact wall clock. `Utc::now` in the node; a test substitutes its own.
     clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+    /// The slot of the ledger tip the summary is built from.
+    ledger_tip: LedgerTip,
+    /// `runWithCachedSummary`'s cached summary: kept until a query fails.
+    summary: Option<Summary>,
     max_clock_rewind: Duration,
     /// `hfbtBackoffDelay`.
     backoff: Duration,
@@ -208,11 +232,14 @@ impl ForgeClock {
         system_start: Option<SystemStart>,
         no_start_period: Duration,
         clock: Box<dyn Fn() -> DateTime<Utc> + Send + Sync>,
+        ledger_tip: LedgerTip,
     ) -> Self {
         Self {
             era_history,
             system_start,
             clock,
+            ledger_tip,
+            summary: None,
             max_clock_rewind: MAX_CLOCK_REWIND,
             backoff: BACKOFF_DELAY,
             no_start_period,
@@ -222,18 +249,41 @@ impl ForgeClock {
         }
     }
 
+    /// `HF.cachedRunQuery run $ HF.wallclockToSlot now` (`History/Caching.hs`
+    /// L45-58): the cached summary answers if it can; if not, the summary is
+    /// recomputed from the ledger tip as it is now, stored, and asked once more.
+    async fn query_summary(
+        &mut self,
+        now: DateTime<Utc>,
+        start: &SystemStart,
+    ) -> Result<SlotAtTime, dugite_consensus::PastHorizonError> {
+        if let Some(cached) = &self.summary {
+            if let Ok(at) = cached.wallclock_to_slot(now, start) {
+                return Ok(at);
+            }
+        }
+        let tip = (self.ledger_tip)();
+        let fresh = self.era_history.read().await.summary_at_tip(tip);
+        let answer = fresh.wallclock_to_slot(now, start);
+        self.summary = Some(fresh);
+        answer
+    }
+
     /// `getCurrentSlot'`: the slot now, the time of the reading, and the time to
     /// wait for the next one.
-    async fn current_slot(&self, start: &SystemStart) -> (CurrentSlot, DateTime<Utc>, Duration) {
+    async fn current_slot(
+        &mut self,
+        start: &SystemStart,
+    ) -> (CurrentSlot, DateTime<Utc>, Duration) {
         let now = (self.clock)();
-        let eh = self.era_history.read().await;
-        match slot_and_next_start(&eh, start, now) {
-            Some((slot, next_start)) => (
-                CurrentSlot::Slot(slot.0),
+        match self.query_summary(now, start).await {
+            Ok(at) => (
+                CurrentSlot::Slot(at.slot.0),
                 now,
-                (next_start - now).to_std().unwrap_or(Duration::ZERO),
+                time_left(&at).to_std().unwrap_or(Duration::ZERO),
             ),
-            None => {
+            Err(_) => {
+                // `TraceCurrentSlotUnknown` (Warning), then the backoff delay.
                 warn!(
                     time = %now,
                     "Too far from the chain tip to determine the current slot number \
