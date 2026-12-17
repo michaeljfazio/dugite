@@ -421,6 +421,13 @@ pub(crate) async fn admit_n2n_tx(
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 TxAdmission::Accepted
             }
+            // `ExnMempoolTimeout`: the tx is not admitted and the peer's connection ends.
+            Ok(Err(dugite_network::AdmitError::TimedOut { elapsed })) => {
+                tx_metrics
+                    .transactions_rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                TxAdmission::TimedOut { elapsed }
+            }
             Ok(Err(e)) => {
                 if matches!(e, dugite_network::AdmitError::StaleBasis) {
                     debug!(

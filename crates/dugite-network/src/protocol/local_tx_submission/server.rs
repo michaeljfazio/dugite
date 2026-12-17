@@ -29,6 +29,24 @@ pub struct LocalTxSubmissionStats {
 /// LocalTxSubmission server that validates transactions from N2C clients.
 pub struct LocalTxSubmissionServer;
 
+/// The era a rejection is wrapped in. Haskell injects a mempool-made `ConwayMempoolFailure`
+/// into the era of the LEDGER state the tx was applied to (`injectApplyTxErr idx`,
+/// ouroboros-consensus 5.5.0.0 `HardFork/Combinator/Mempool.hs` L296-305, over `hardForkState`),
+/// not into the era the client tagged its tx with. A tx of another era is refused earlier with
+/// the wrong-era error, so for every other failure the two coincide and the tagged era is kept.
+fn rejection_era<V: TxValidator + ?Sized>(
+    validator: &V,
+    error: &crate::TxValidationError,
+    tagged_era: u16,
+) -> u16 {
+    match error {
+        crate::TxValidationError::ConwayMempoolFailure { .. } => {
+            validator.ledger_era_id().unwrap_or(tagged_era)
+        }
+        _ => tagged_era,
+    }
+}
+
 impl LocalTxSubmissionServer {
     /// Run the LocalTxSubmission server loop.
     ///
@@ -150,6 +168,14 @@ impl LocalTxSubmissionServer {
                     )
                     .await;
                     match verdict {
+                        // `ExnMempoolTimeout` out of `addLocalTxs`: the server's thread dies, and
+                        // with it this connection. No reply is sent.
+                        Ok(Err(crate::AdmitError::TimedOut { elapsed })) => {
+                            return Err(ProtocolError::MempoolTimeout {
+                                protocol: "LocalTxSubmission",
+                                elapsed,
+                            });
+                        }
                         Ok(admitted) => {
                             // C12 fix: the `on_accepted` closure must return Ok(()) if the
                             // transaction was successfully added to the mempool, or Err(reason)
@@ -193,9 +219,18 @@ impl LocalTxSubmissionServer {
                                             tracing::warn!(era_id, reason = ?refusal, "N2C tx rejected: mempool add failed after validator Ok");
                                             *refusal
                                         }
+                                        // Handled above, before the reply is built.
+                                        crate::AdmitError::TimedOut { elapsed } => {
+                                            return Err(ProtocolError::MempoolTimeout {
+                                                protocol: "LocalTxSubmission",
+                                                elapsed,
+                                            });
+                                        }
                                     };
-                                    let apply_tx_err =
-                                        super::encode::encode_apply_tx_err(&refusal, era_id);
+                                    let apply_tx_err = super::encode::encode_apply_tx_err(
+                                        &refusal,
+                                        rejection_era(validator, &refusal, era_id),
+                                    );
                                     let mut buf = Vec::new();
                                     let mut enc = Encoder::new(&mut buf);
                                     enc.array(2).expect("infallible");
@@ -222,7 +257,10 @@ impl LocalTxSubmissionServer {
                             // Send MsgRejectTx = [2, ApplyTxErr]
                             // where ApplyTxErr = [[era_id, [failure_0, ...]]]
                             // encoded as structured CBOR matching Haskell cardano-node.
-                            let apply_tx_err = super::encode::encode_apply_tx_err(&e, era_id);
+                            let apply_tx_err = super::encode::encode_apply_tx_err(
+                                &e,
+                                rejection_era(validator, &e, era_id),
+                            );
                             let mut buf = Vec::new();
                             let mut enc = Encoder::new(&mut buf);
                             enc.array(2).expect("infallible");
@@ -435,6 +473,60 @@ mod tests {
         assert_eq!(stats.submitted, 1);
         assert_eq!(stats.accepted, 0);
         assert_eq!(stats.rejected, 1);
+    }
+
+    /// A `ConwayMempoolFailure` is wrapped in the era of the LEDGER, as Haskell's
+    /// `injectApplyTxErr idx` does (`HardFork/Combinator/Mempool.hs` L296-305), not in the era
+    /// the client tagged its tx with; with a ledger that does not know its era the tagged one is
+    /// kept.
+    #[tokio::test]
+    async fn a_mempool_failure_is_wrapped_in_the_ledgers_era() {
+        struct TooSlow(Option<u16>);
+        impl TxValidator for TooSlow {
+            fn admission_state(&self) -> crate::BoxFuture<'_, crate::AdmissionState> {
+                Box::pin(std::future::ready(crate::AdmissionState::default()))
+            }
+            fn admission_turn(&self, _remote: bool) -> crate::BoxFuture<'_, crate::AdmissionTurn> {
+                Box::pin(std::future::ready(crate::AdmissionTurn::default()))
+            }
+            fn room_version(&self) -> u64 {
+                0
+            }
+            fn room_size(&self) -> (usize, usize) {
+                (0, 0)
+            }
+            fn room_changed(&self, _seen: u64) -> crate::BoxFuture<'_, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn ledger_era_id(&self) -> Option<u16> {
+                self.0
+            }
+            fn validate_tx(&self, _: u16, _: &[u8]) -> Result<(), TxValidationError> {
+                Err(TxValidationError::ConwayMempoolFailure {
+                    text: "MempoolTxTooSlow".to_string(),
+                })
+            }
+        }
+        for (ledger_era, expected) in [(Some(6), 6), (None, 5)] {
+            let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+            let validator = TooSlow(ledger_era);
+            let handle = tokio::spawn(async move {
+                LocalTxSubmissionServer::run(&mut channel, &validator, |_, _, _, _| Ok(())).await
+            });
+            ingress_tx
+                .send(Bytes::from(encode_submit_tx(5, &[0xBA, 0xAD])))
+                .await
+                .unwrap();
+            let (_, _, resp) = egress_rx.recv().await.unwrap();
+            let mut dec = Decoder::new(&resp);
+            dec.array().unwrap();
+            assert_eq!(dec.u64().unwrap(), TAG_REJECT_TX);
+            dec.array().unwrap();
+            dec.array().unwrap();
+            assert_eq!(dec.u16().unwrap(), expected, "ledger era {ledger_era:?}");
+            ingress_tx.send(Bytes::from(encode_done())).await.unwrap();
+            handle.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

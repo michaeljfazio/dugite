@@ -10,6 +10,9 @@ pub mod cbor_limits;
 pub mod codec;
 pub mod error;
 
+#[cfg(test)]
+mod admission_timeout_tests;
+
 pub mod bearer;
 
 pub mod mux;
@@ -28,7 +31,7 @@ pub mod n2c_client;
 pub use error::*;
 
 // Re-export MempoolProvider from primitives (used by TxSubmission2, LocalTxSubmission, LocalTxMonitor).
-pub use dugite_primitives::mempool::MempoolProvider;
+pub use dugite_primitives::mempool::{MempoolProvider, MempoolTimeoutConfig};
 
 // ─── Public Traits ───
 // These are the integration boundary with dugite-node.
@@ -204,11 +207,27 @@ pub enum AdmitError {
     /// Any other refusal (duplicate, input conflict, ...), as the error the submitter
     /// is told (boxed: `TxValidationError` is large).
     Other(Box<TxValidationError>),
+    /// Validating the tx took longer than the mempool's HARD timeout and the submitter gets no
+    /// rejection to be told: Haskell's `ExnMempoolTimeout`, thrown out of `addTx` (a remote
+    /// peer's submitter, or a local client's before Conway; ouroboros-consensus
+    /// release-5.4.0.1 `Mempool/Update.hs` L286-293). The tx is not admitted. It ends the
+    /// submitter's mini-protocol, and with it the connection (`Network/Mux.hs`
+    /// `EventJobResult (MiniProtocolException ..)`), so the caller must tear it down rather than
+    /// answer.
+    TimedOut {
+        /// The measured validation time (`MkExnMempoolTimeout dur tx`).
+        elapsed: std::time::Duration,
+    },
 }
 
 impl std::fmt::Display for AdmitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            AdmitError::TimedOut { elapsed } => write!(
+                f,
+                "validating the transaction took {} (mempool hard timeout)",
+                haskell_diff_time(*elapsed)
+            ),
             AdmitError::StaleBasis => {
                 f.write_str("validated under a Phase-2 basis that changed before the insert")
             }
@@ -223,6 +242,75 @@ impl std::fmt::Display for AdmitError {
 /// told. Haskell never refuses a valid tx for this: `doAddTx` and the sync commit serialise
 /// on one TMVar, so the tx is validated against the state it is added to.
 pub const MAX_STALE_BASIS_RETRIES: usize = 2;
+
+/// Haskell's `show` of a `DiffTime`: seconds as a fixed-point number with trailing zeros (and a
+/// then-bare point) chopped, and an `s` (the `time` package's `showFixed True` over `Pico`).
+/// Nanoseconds are the clock's resolution, so nine fractional digits at most.
+pub fn haskell_diff_time(d: std::time::Duration) -> String {
+    let (secs, nanos) = (d.as_secs(), d.subsec_nanos());
+    if nanos == 0 {
+        return format!("{secs}s");
+    }
+    let frac = format!("{nanos:09}");
+    format!("{secs}.{}s", frac.trim_end_matches('0'))
+}
+
+/// The text of the rejection Haskell gives a tx whose validation took longer than the soft
+/// timeout, `mbTimeoutSoftTxErr` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+/// L278-284):
+///
+/// ```text
+/// T.pack $ "MempoolTxTooSlow (" <> show dur <> ") " <> show (txId tx)
+/// ```
+///
+/// `show (txId tx)` is the `Show` of the Cardano block's `GenTxId`, a stock-derived record
+/// newtype (`HardFork/Combinator/Mempool.hs` L559-562, ouroboros-consensus 5.5.0.0):
+///
+/// ```text
+/// HardForkGenTxId {getHardForkGenTxId = <NS>}
+/// ```
+///
+/// where `<NS>` is sop-core's stock-derived `NS` over the tx's OWN era (`txId` maps over the
+/// `GenTx`'s own `NS`, L567-573): `S` applied to the rest once per era before it, then `Z`
+/// around the `WrapGenTxId` record (`TypeFamilyWrappers.hs` L318), whose payload is the Shelley
+/// `GenTxId`'s `"txid: " <> show i` (`Shelley/Ledger/Mempool.hs` L299-306) of the ledger's
+/// `TxId {unTxId = SafeHash "<hex>"}`. `era_index` is the tx's HFC era index (a Babbage-tagged
+/// tx shows five `S`, a Conway one six).
+pub fn tx_too_slow_text(elapsed: std::time::Duration, tx_id: &[u8; 32], era_index: u16) -> String {
+    let hex: String = tx_id.iter().map(|b| format!("{b:02x}")).collect();
+    let mut ns =
+        format!("Z (WrapGenTxId {{unwrapGenTxId = txid: TxId {{unTxId = SafeHash \"{hex}\"}}}})");
+    for _ in 0..era_index {
+        ns = format!("S ({ns})");
+    }
+    format!(
+        "MempoolTxTooSlow ({}) HardForkGenTxId {{getHardForkGenTxId = {ns}}}",
+        haskell_diff_time(elapsed)
+    )
+}
+
+/// The HFC era index of Conway: the one era whose ledger can carry a rejection of the mempool's
+/// own (`mkEraMkMempoolApplyTxError`, `Shelley/Eras.hs` L219-220; `Nothing` for every earlier
+/// era, L184-212, and for Dijkstra, L230).
+pub const CONWAY_ERA_INDEX: u16 = 6;
+
+/// What one timed judgement of a tx took, and whose tx it was.
+#[derive(Debug, Clone, Copy)]
+pub struct JudgementTiming {
+    /// How long the validation took, by the mempool's clock: Haskell's `dur`, the monotonic
+    /// time from before `pureTryAddTx` to after it (`Mempool/Update.hs` L243, L264-266). The
+    /// wait for the queue, the pool's state and the ledger is not part of it.
+    pub elapsed: std::time::Duration,
+    /// The tx's id (`txId tx`), for the soft rejection's text.
+    pub tx_id: [u8; 32],
+}
+
+/// The verdict of [`TxValidator::judge_for_admission`] with its timing.
+pub struct TimedJudgement {
+    pub verdict: Result<MempoolCharge, AdmissionBlock>,
+    /// `None`: the validator does not time its validations, so no timeout applies.
+    pub timing: Option<JudgementTiming>,
+}
 
 /// Why a tx judged for admission is not admitted yet.
 #[derive(Debug, Clone)]
@@ -312,6 +400,87 @@ impl Drop for Counted {
 /// the head of the queue, so every submission behind it waits too.
 pub const PARKED_LONG: std::time::Duration = std::time::Duration::from_secs(60);
 
+fn hex_id(id: &[u8; 32]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the mempool's timeouts make of a judgement that took `timing.elapsed`.
+enum TimeoutOutcome {
+    /// Within the soft timeout, or no soft rejection exists in this era: judged as it
+    /// concluded.
+    InTime,
+    /// `rejectBecauseOfTimeoutSoft`: the tx is refused with this error, and the pool is as it
+    /// was.
+    SoftRejected(TxValidationError),
+    /// `throwIO (MkExnMempoolTimeout dur tx)`.
+    HardExceeded,
+}
+
+/// `doAddTx`'s decision on a judgement's duration (ouroboros-consensus release-5.4.0.1
+/// `Mempool/Update.hs` L267-297, quoted in full on [`MempoolTimeoutConfig`]'s users):
+///
+/// ```text
+/// case mbX of
+///   Nothing -> case (wti, mbTimeoutSoftTxErr) of            -- the hard timeout fired
+///     (Intervene, Just txerr) -> rejectBecauseOfTimeoutSoft txerr
+///     _ -> throwIO $ MkExnMempoolTimeout dur tx
+///   Just _ | Just toCfg <- mbToCfg, dur > mempoolTimeoutSoft toCfg, Just txerr <- mbTimeoutSoftTxErr ->
+///     rejectBecauseOfTimeoutSoft txerr
+/// ```
+///
+/// `Intervene` is a local client (`AddTxForLocalClient`), `DoNotIntervene` a remote peer.
+/// `mbTimeoutSoftTxErr` is `Just` in Conway only. Haskell interrupts the validation when the
+/// hard timeout passes; a validation here cannot be interrupted, so one that returned after
+/// `hard` is the one `timeout` would have interrupted.
+///
+/// One disclosed difference: for a local Conway client beyond `hard`, Haskell's `dur` is the
+/// time up to the interrupt (just over `hard`), so its `MempoolTxTooSlow (dur)` shows about
+/// `hard`; here `dur` is however long the validation ran to completion. Which tx is refused,
+/// and what happens to the connection, are the same. (A `hard` under one microsecond makes
+/// `timeout` return at once without running the validation; there `dur` is about zero in
+/// Haskell and the measured time here, for the same reason.)
+fn timeout_outcome<V: TxValidator + ?Sized>(
+    validator: &V,
+    cfg: &MempoolTimeoutConfig,
+    timing: &JudgementTiming,
+    remote: bool,
+    tx_era: u16,
+) -> TimeoutOutcome {
+    // `timeout hard` is `System.Timeout.timeout` over whole microseconds
+    // (`diffTimeToMicrosecondsAsInt`, rounded down): a negative number means no timeout at all
+    // (the action just runs, `Just`), zero returns `Nothing` without running it, and a positive
+    // one interrupts the action once that many microseconds have passed.
+    let hard_micros = cfg.hard.timeout_micros();
+    let hard_exceeded = match hard_micros {
+        m if m < 0 => false,
+        0 => true,
+        m => (timing.elapsed.as_nanos() as i128) > m * 1_000,
+    };
+    let soft_exceeded = cfg.soft.exceeded_by(timing.elapsed);
+    if !hard_exceeded && !soft_exceeded {
+        return TimeoutOutcome::InTime;
+    }
+    // Only a Conway ledger can phrase the soft rejection.
+    let soft_error = || {
+        (validator.ledger_era_id() == Some(CONWAY_ERA_INDEX)).then(|| {
+            TxValidationError::ConwayMempoolFailure {
+                text: tx_too_slow_text(timing.elapsed, &timing.tx_id, tx_era),
+            }
+        })
+    };
+    if hard_exceeded {
+        match (!remote, soft_error()) {
+            (true, Some(e)) => TimeoutOutcome::SoftRejected(e),
+            _ => TimeoutOutcome::HardExceeded,
+        }
+    } else {
+        match soft_error() {
+            Some(e) => TimeoutOutcome::SoftRejected(e),
+            None => TimeoutOutcome::InTime,
+        }
+    }
+}
+
 /// Admit a tx the way Haskell's `addTx` does: queue behind the other submitters, then judge the
 /// tx and insert it, and when the pool has no room wait until it changes and judge the tx AGAIN,
 /// against the ledger as it is then (`implAddTx`, `doAddTx`, ouroboros-consensus
@@ -362,7 +531,44 @@ where
         let parked_size = validator.room_size();
         // The stamp is read before the validator reads the ledger.
         let stamp = validator.admission_stamp();
-        let outcome = match validator.validate_tx_for_admission(era_id, tx_bytes) {
+        let TimedJudgement { verdict, timing } = validator.judge_for_admission(era_id, tx_bytes);
+        // The mempool's timeouts (`doAddTx`, `Update.hs` L244, L267-297), decided before the
+        // verdict is looked at: a validation that took too long is judged by its duration, not
+        // by what it concluded.
+        let mut verdict = verdict;
+        if let (Some(cfg), Some(timing)) = (validator.mempool_timeouts(), timing) {
+            match timeout_outcome(validator, &cfg, &timing, remote, era_id) {
+                TimeoutOutcome::InTime => {
+                    // `mkResult (FiniteDiffTimeMeasure dur)` (L304): the pool keeps how long
+                    // the tx took.
+                    if let Ok(charge) = verdict.as_mut() {
+                        charge.validation_time = timing.elapsed;
+                    }
+                }
+                TimeoutOutcome::SoftRejected(e) => {
+                    tracing::warn!(
+                        path,
+                        tx_id = %hex_id(&timing.tx_id),
+                        elapsed = %haskell_diff_time(timing.elapsed),
+                        "tx rejected: validating it took longer than the mempool's soft timeout"
+                    );
+                    return Err(e);
+                }
+                TimeoutOutcome::HardExceeded => {
+                    tracing::warn!(
+                        path,
+                        tx_id = %hex_id(&timing.tx_id),
+                        elapsed = %haskell_diff_time(timing.elapsed),
+                        "tx not admitted: validating it took longer than the mempool's hard \
+                         timeout; the submitter's connection ends"
+                    );
+                    return Ok(Err(AdmitError::TimedOut {
+                        elapsed: timing.elapsed,
+                    }));
+                }
+            }
+        }
+        let outcome = match verdict {
             Err(AdmissionBlock::Rejected(e)) => return Err(e),
             Err(AdmissionBlock::NoRoom) => Err(AdmitError::NoRoom),
             Ok(charge) => admit(charge, stamp),
@@ -467,6 +673,24 @@ pub trait TxValidator: Send + Sync + 'static {
             .map_err(AdmissionBlock::Rejected)
     }
 
+    /// The mempool's validation timeouts (Haskell's `mpEnvTimeoutConfig`, `Mempool/Update.hs`
+    /// L193): `None` applies none, and then no judgement is timed. A validator over a real
+    /// mempool answers with the mempool's own.
+    fn mempool_timeouts(&self) -> Option<MempoolTimeoutConfig> {
+        None
+    }
+
+    /// [`validate_tx_for_admission`](Self::validate_tx_for_admission) and how long it took
+    /// (`doAddTx`, `Update.hs` L241-266). A validator that has timeouts times the part Haskell
+    /// times: the validation itself, from after the ledger and the pool are read (not the wait
+    /// for them) to its verdict. The default is untimed.
+    fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> TimedJudgement {
+        TimedJudgement {
+            verdict: self.validate_tx_for_admission(era_id, tx_bytes),
+            timing: None,
+        }
+    }
+
     /// Queue behind the other submitters (see [`admit_when_room`]); the place is kept until the
     /// result drops. Required, like `room_changed`: an implementor that forgot the queue would
     /// silently lose the FIFO the waiting relies on. A validator over no mempool returns
@@ -513,6 +737,10 @@ pub trait TxValidator: Send + Sync + 'static {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MempoolCharge {
     pub ref_scripts_bytes: u64,
+    /// How long the tx took to validate, which the pool keeps with it (`mmDiffTime`) and sums
+    /// against `mempoolTimeoutCapacity`. Set by [`admit_when_room`] from the judgement's
+    /// timing; zero when the validation was not timed.
+    pub validation_time: std::time::Duration,
     /// The mempool capacity of the ledger parameters the tx was judged under (`bytes`, ex-mem,
     /// ex-steps, reference-script bytes), when the validator checked room. The insert checks
     /// the pool against it, so the tx is admitted or refused against the snapshot it was

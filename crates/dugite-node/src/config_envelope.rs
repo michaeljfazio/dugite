@@ -28,9 +28,12 @@
 //!   era geneses while parsing (`File.hs` L326-343); dugite does the same in
 //!   `NodeConfig::validate` (existence + hash) and `Node::new` (decode), both of
 //!   which run before the node starts.
-//! - It does not read the `HermodTracing`, `LocalConnections` or `Mempool`
-//!   sections, nor `Storage.LedgerDB`: dugite has no equivalent of them, exactly
-//!   as it ignores the same keys in the flat form.
+//! - It does not read the `HermodTracing` or `LocalConnections` sections, nor
+//!   `Storage.LedgerDB`: dugite has no equivalent of them, exactly as it ignores
+//!   the same keys in the flat form. Of the `Mempool` section it reads the three
+//!   timeouts only (`MempoolTimeoutSoft`, `MempoolTimeoutHard`,
+//!   `MempoolTimeoutCapacity`); the capacity override is the command-line
+//!   `--mempool-max-bytes`.
 
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
@@ -371,6 +374,7 @@ pub fn read_envelope(doc: &Value) -> Result<Envelope> {
     read_protocol(&configuration, &mut flat)?;
     read_consensus(&configuration, &mut flat)?;
     read_network(&configuration, &mut flat);
+    read_mempool(&configuration, &mut flat);
     read_testing(&configuration, &mut flat)?;
     if let Some(storage) = configuration.get("Storage") {
         // dugite's own storage overrides (`profile`, `utxoBackend`, …) may sit
@@ -779,6 +783,23 @@ fn read_network(configuration: &Map<String, Value>, flat: &mut Map<String, Value
     }
 }
 
+/// The `Mempool` section's timeouts, under the flat names cardano-node's own flat file uses
+/// (`POM.hs` L402-404). Whether they are all set or all unset is `NodeConfig`'s to refuse.
+fn read_mempool(configuration: &Map<String, Value>, flat: &mut Map<String, Value>) {
+    let Some(mempool) = section(configuration, "Mempool") else {
+        return;
+    };
+    copy_keys(
+        mempool,
+        &[
+            "MempoolTimeoutSoft",
+            "MempoolTimeoutHard",
+            "MempoolTimeoutCapacity",
+        ],
+        flat,
+    );
+}
+
 /// The `Testing` section. `cardano-config` `Testing.hs` L53-103, L112-123.
 ///
 /// The Dijkstra genesis is coupled to `ExperimentalHardForksEnabled`: a file
@@ -1101,5 +1122,27 @@ mod tests {
                 "{key} is not a NodeConfig key"
             );
         }
+    }
+
+    #[test]
+    fn the_mempool_sections_timeouts_reach_the_flat_form() {
+        let env = read_envelope(&envelope(json!({
+            "Protocol": protocol(),
+            "Mempool": {
+                "MempoolTimeoutSoft": 1.0,
+                "MempoolTimeoutHard": 1.5,
+                "MempoolTimeoutCapacity": 5.0,
+                "CapacityBytesOverride": 1000
+            },
+        })))
+        .unwrap();
+        let flat = env.flat.as_object().unwrap();
+        assert_eq!(flat["MempoolTimeoutSoft"], json!(1.0));
+        assert_eq!(flat["MempoolTimeoutHard"], json!(1.5));
+        assert_eq!(flat["MempoolTimeoutCapacity"], json!(5.0));
+        assert!(
+            !flat.contains_key("CapacityBytesOverride"),
+            "the capacity override is the command line's"
+        );
     }
 }

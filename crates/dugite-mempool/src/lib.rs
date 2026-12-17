@@ -15,6 +15,44 @@ pub mod capacity;
 mod chain_admission_tests;
 mod probe;
 pub use capacity::TxMeasure;
+pub use dugite_primitives::mempool::MempoolTimeoutConfig;
+
+/// A monotonic clock, read as the time since an arbitrary origin.
+///
+/// The mempool times each transaction's validation with it (Haskell's `getMonotonicTime`,
+/// ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L243, L264-266). The node uses
+/// [`MonotonicClock`]; a test injects a clock it controls, so no test sleeps or races a
+/// wall-clock bound.
+pub trait MempoolClock: Send + Sync + 'static {
+    /// The time elapsed since this clock's origin; never decreases.
+    fn now(&self) -> std::time::Duration;
+}
+
+/// The node's clock: `Instant`-based, so monotonic.
+#[derive(Debug)]
+pub struct MonotonicClock {
+    origin: std::time::Instant,
+}
+
+impl MonotonicClock {
+    pub fn new() -> Self {
+        MonotonicClock {
+            origin: std::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for MonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MempoolClock for MonotonicClock {
+    fn now(&self) -> std::time::Duration {
+        self.origin.elapsed()
+    }
+}
 
 /// Every input a tx needs to exist in the UTxO: its spending, collateral and
 /// reference inputs. From Babbage on the ledger requires all three to resolve
@@ -218,6 +256,10 @@ struct MempoolEntry {
     ex_units_mem: u64,
     ex_units_steps: u64,
     ref_scripts_bytes: usize,
+    /// How long the tx took to validate when it entered the pool, in nanoseconds: its
+    /// `mmDiffTime` (`Mempool/Impl/Common.hs` L392-395). Kept for as long as the tx is pooled,
+    /// a revalidation included, and `0` for a tx whose validation was not timed.
+    validation_nanos: u64,
 }
 
 /// The transaction mempool
@@ -308,6 +350,7 @@ struct Released {
     ex_mem: u64,
     ex_steps: u64,
     ref_scripts_bytes: usize,
+    validation_nanos: u64,
 }
 
 /// Capacity is enforced across multiple dimensions: transaction count,
@@ -382,6 +425,16 @@ pub struct Mempool {
     total_ex_steps: AtomicU64,
     /// Current total reference script bytes
     total_ref_scripts_bytes: AtomicUsize,
+    /// The summed validation time of the pooled txs, in nanoseconds: the `mmDiffTime` of the
+    /// pool's measure, which `mempoolTimeoutCapacity` bounds.
+    total_validation_nanos: AtomicU64,
+    /// The validation timeouts (`rnMempoolTimeoutConfig`): `None` is Haskell's `Nothing`, no
+    /// timeout and no cumulative-time capacity. The node sets them at startup
+    /// ([`Mempool::set_timeout_config`]); a pool nothing configured has none, as the Haskell
+    /// mempool tests do.
+    timeouts: RwLock<Option<MempoolTimeoutConfig>>,
+    /// The clock a validation is timed with.
+    clock: RwLock<Arc<dyn MempoolClock>>,
     /// Atomic transaction count for race-free capacity checks.
     /// The count is reserved (incremented) before inserting into the DashMap,
     /// preventing the TOCTOU race between `txs.len()` and `txs.insert()`.
@@ -468,6 +521,8 @@ pub enum CapacityDimension {
     ExUnitsSteps,
     /// Reference-script bytes (`txNonDistinctRefScriptsSize`).
     RefScriptBytes,
+    /// The summed validation time of the pooled txs (`mempoolTimeoutCapacity`).
+    ValidationTime,
 }
 
 impl std::fmt::Display for CapacityDimension {
@@ -478,6 +533,7 @@ impl std::fmt::Display for CapacityDimension {
             CapacityDimension::ExUnitsMem => "ExUnits memory",
             CapacityDimension::ExUnitsSteps => "ExUnits steps",
             CapacityDimension::RefScriptBytes => "reference-script bytes",
+            CapacityDimension::ValidationTime => "cumulative validation time (ns)",
         })
     }
 }
@@ -541,6 +597,9 @@ impl Mempool {
             total_ex_mem: AtomicU64::new(0),
             total_ex_steps: AtomicU64::new(0),
             total_ref_scripts_bytes: AtomicUsize::new(0),
+            total_validation_nanos: AtomicU64::new(0),
+            timeouts: RwLock::new(None),
+            clock: RwLock::new(Arc::new(MonotonicClock::new())),
             tx_count: AtomicUsize::new(0),
             config: RwLock::new(config),
             capacity_override: RwLock::new(None),
@@ -555,6 +614,61 @@ impl Mempool {
             tx_events: broadcast::channel(TX_EVENT_CHANNEL_CAP).0,
             phase2_generation: AtomicU64::new(0),
         }
+    }
+
+    /// Set the validation timeouts (`rnMempoolTimeoutConfig`, ouroboros-consensus
+    /// release-5.4.0.1 `Mempool/Update.hs` L195, L244, L295, L426): `None` is `Nothing`, none of
+    /// the three applies. Haskell fixes them when the mempool is created; the node calls this
+    /// once, before it serves a submission.
+    pub fn set_timeout_config(&self, config: Option<MempoolTimeoutConfig>) {
+        *self.timeouts.write() = config;
+    }
+
+    /// The validation timeouts, if any are set.
+    pub fn timeout_config(&self) -> Option<MempoolTimeoutConfig> {
+        *self.timeouts.read()
+    }
+
+    /// Replace the clock validations are timed with (a test injects one it controls).
+    pub fn set_clock(&self, clock: Arc<dyn MempoolClock>) {
+        *self.clock.write() = clock;
+    }
+
+    /// Now, by the pool's clock. A validation is timed as the difference of two reads
+    /// (`getMonotonicTime` before and after, `Update.hs` L243, L264-266).
+    pub fn now(&self) -> std::time::Duration {
+        self.clock.read().now()
+    }
+
+    /// The summed validation time of the pooled txs: the `mmDiffTime` of the pool's measure.
+    pub fn total_validation_time(&self) -> std::time::Duration {
+        std::time::Duration::from_nanos(self.total_validation_nanos.load(Ordering::Relaxed))
+    }
+
+    /// The cumulative-time half of `pureTryAddTx`'s capacity guard (`Update.hs` L426-428):
+    /// `Just toCfg <- mbToCfg, not $ mmDiffTime <= FiniteDiffTimeMeasure (mempoolTimeoutCapacity
+    /// toCfg) -> NotEnoughSpaceLeft`. The pool is full when what its txs took to validate sums
+    /// to MORE than `mempoolTimeoutCapacity`, so a tx is admitted while the sum is at most the
+    /// capacity and may carry it past ("admits one tx above the given limit", `API.hs` L283-302).
+    /// No timeouts set: never full.
+    ///
+    /// Haskell blocks the submitter while it is; this reports [`MempoolError::Full`] and the
+    /// caller waits, as it does for any other dimension.
+    pub fn check_validation_time_capacity(&self) -> Result<(), MempoolError> {
+        match self.exceeds_validation_time_capacity() {
+            Some((dimension, max)) => Err(MempoolError::Full { dimension, max }),
+            None => Ok(()),
+        }
+    }
+
+    fn exceeds_validation_time_capacity(&self) -> Option<(CapacityDimension, u64)> {
+        let cfg = (*self.timeouts.read())?;
+        // `not $ mmDiffTime <= capacity` (`Update.hs` L426-428), on a configured value of either
+        // sign: a negative capacity is never covered, not even by an empty pool.
+        let total =
+            std::time::Duration::from_nanos(self.total_validation_nanos.load(Ordering::Relaxed));
+        let max = u64::try_from(cfg.capacity.as_nanos().max(0)).unwrap_or(u64::MAX);
+        (!cfg.capacity.covers(total)).then_some((CapacityDimension::ValidationTime, max))
     }
 
     /// The current Phase-2 basis generation; read it BEFORE validating a transaction.
@@ -699,6 +813,8 @@ impl Mempool {
             .fetch_sub(released.ex_steps, Ordering::Relaxed);
         self.total_ref_scripts_bytes
             .fetch_sub(released.ref_scripts_bytes, Ordering::Relaxed);
+        self.total_validation_nanos
+            .fetch_sub(released.validation_nanos, Ordering::Relaxed);
         // Haskell wakes a parked adder when (count, bytes) changes, in either component.
         if released.count != 0 || released.measure_bytes != 0 {
             self.signal_room();
@@ -716,6 +832,7 @@ impl Mempool {
         self.total_ex_mem.store(0, Ordering::Relaxed);
         self.total_ex_steps.store(0, Ordering::Relaxed);
         self.total_ref_scripts_bytes.store(0, Ordering::Relaxed);
+        self.total_validation_nanos.store(0, Ordering::Relaxed);
         (count, count > 0 || measure_bytes > 0)
     }
 
@@ -836,6 +953,7 @@ impl Mempool {
             TxOrigin::Local,
             None,
             None,
+            std::time::Duration::ZERO,
         )
     }
 
@@ -866,6 +984,7 @@ impl Mempool {
             origin,
             None,
             None,
+            std::time::Duration::ZERO,
         )
     }
 
@@ -960,6 +1079,7 @@ impl Mempool {
             origin,
             None,
             None,
+            std::time::Duration::ZERO,
         )
     }
 
@@ -990,6 +1110,7 @@ impl Mempool {
             origin,
             Some(validated_at),
             None,
+            std::time::Duration::ZERO,
         )
     }
 
@@ -1014,6 +1135,7 @@ impl Mempool {
         origin: TxOrigin,
         validated_at: Option<u64>,
         judged: Option<TxMeasure>,
+        validation_time: std::time::Duration,
     ) -> Result<MempoolAddResult, MempoolError> {
         let fee = tx.body.fee;
         let (ex_mem, ex_steps) = capacity::tx_total_ex_units(&tx);
@@ -1030,6 +1152,7 @@ impl Mempool {
             origin,
             validated_at,
             judged,
+            validation_time,
         )
     }
 
@@ -1071,6 +1194,7 @@ impl Mempool {
             origin,
             Some(validated_at),
             None,
+            std::time::Duration::ZERO,
         )
     }
 
@@ -1093,6 +1217,7 @@ impl Mempool {
         origin: TxOrigin,
         validated_at: Option<u64>,
         judged: Option<TxMeasure>,
+        validation_time: std::time::Duration,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Dual-FIFO fairness: remote acquires remote_fifo then all_fifo,
         // local acquires only all_fifo. This gives local clients equal weight
@@ -1121,6 +1246,7 @@ impl Mempool {
             ex_units_steps,
             ref_scripts_bytes,
             judged,
+            validation_time,
         )
     }
 
@@ -1242,6 +1368,7 @@ impl Mempool {
         ex_units_steps: u64,
         ref_scripts_bytes: usize,
         judged: Option<TxMeasure>,
+        validation_time: std::time::Duration,
     ) -> Result<MempoolAddResult, MempoolError> {
         // Check if already exists (idempotent re-submission is silently accepted)
         if self.txs.contains_key(&tx_hash) {
@@ -1288,6 +1415,18 @@ impl Mempool {
                 ex_steps = ex_units_steps,
                 ref_scripts = ref_scripts_bytes,
                 "Mempool: no room for the tx now (the submitter waits for room)"
+            );
+            return Err(MempoolError::Full { dimension, max });
+        }
+        // `pureTryAddTx` checks the cumulative validation time with the other dimensions
+        // (`Update.hs` L426-428).
+        if let Some((dimension, max)) = self.exceeds_validation_time_capacity() {
+            debug!(
+                hash = %tx_hash.to_hex(),
+                %dimension,
+                max,
+                "Mempool: no room for the tx now, the pooled txs took too long to validate \
+                 (the submitter waits for room)"
             );
             return Err(MempoolError::Full { dimension, max });
         }
@@ -1398,6 +1537,8 @@ impl Mempool {
             self.virtual_utxo.insert(virt_input, output.clone());
         }
 
+        // `FiniteDiffTimeMeasure dur` (`Update.hs` L304).
+        let validation_nanos = u64::try_from(validation_time.as_nanos()).unwrap_or(u64::MAX);
         let entry = MempoolEntry {
             tx: tx.clone(),
             tx_hash,
@@ -1407,6 +1548,7 @@ impl Mempool {
             ex_units_mem,
             ex_units_steps,
             ref_scripts_bytes,
+            validation_nanos,
         };
 
         // Insert into fee-density sorted index
@@ -1456,6 +1598,8 @@ impl Mempool {
             .fetch_add(ex_units_steps, Ordering::Relaxed);
         self.total_ref_scripts_bytes
             .fetch_add(ref_scripts_bytes, Ordering::Relaxed);
+        self.total_validation_nanos
+            .fetch_add(validation_nanos, Ordering::Relaxed);
 
         debug!(
             hash = %tx_hash.to_hex(),
@@ -1633,6 +1777,7 @@ impl Mempool {
             ex_mem: entry.ex_units_mem,
             ex_steps: entry.ex_units_steps,
             ref_scripts_bytes: entry.ref_scripts_bytes,
+            validation_nanos: entry.validation_nanos,
         });
 
         debug!(
@@ -1709,6 +1854,7 @@ impl Mempool {
                 let mut child_ex_mem_total: u64 = 0;
                 let mut child_ex_steps_total: u64 = 0;
                 let mut child_ref_total: usize = 0;
+                let mut child_validation_nanos: u64 = 0;
                 let mut child_links: PoolVec<(TransactionHash, TransactionHash)> = PoolVec::new();
 
                 for child_hash in &all_children {
@@ -1742,6 +1888,7 @@ impl Mempool {
                         child_ex_mem_total += child_entry.ex_units_mem;
                         child_ex_steps_total += child_entry.ex_units_steps;
                         child_ref_total += child_entry.ref_scripts_bytes;
+                        child_validation_nanos += child_entry.validation_nanos;
 
                         debug!(
                             hash = %child_hash.to_hex(),
@@ -1783,6 +1930,7 @@ impl Mempool {
                     ex_mem: child_ex_mem_total,
                     ex_steps: child_ex_steps_total,
                     ref_scripts_bytes: child_ref_total,
+                    validation_nanos: child_validation_nanos,
                 });
             }
         }
@@ -7872,5 +8020,181 @@ mod tests {
             .add_tx_measured_at_generation(hash, tx, 200, 1024, TxOrigin::Remote, fresh)
             .unwrap();
         assert_eq!(mempool.total_ref_scripts_bytes(), 1024, "the full charge");
+    }
+
+    // ── The cumulative validation time (`mempoolTimeoutCapacity`) ───────────────────────────
+    //
+    // ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs` L426-428: the pool is full when
+    // `mmDiffTime`, the sum of the durations its txs took to validate, is MORE than
+    // `mempoolTimeoutCapacity`; each tx carries its duration in and out (L304).
+
+    use std::time::Duration;
+
+    fn secs(s: u64) -> Duration {
+        Duration::from_secs(s)
+    }
+
+    fn timed(capacity_s: u64) -> Mempool {
+        let m = Mempool::new(default_config());
+        m.set_timeout_config(Some(MempoolTimeoutConfig {
+            soft: secs(1).into(),
+            hard: secs(2).into(),
+            capacity: secs(capacity_s).into(),
+        }));
+        m
+    }
+
+    fn add_timed(
+        m: &Mempool,
+        tx: Transaction,
+        took: Duration,
+    ) -> Result<(TransactionHash, MempoolAddResult), MempoolError> {
+        let hash = tx.hash;
+        m.add_tx_measured_judged(hash, tx, 200, 0, TxOrigin::Local, None, None, took)
+            .map(|r| (hash, r))
+    }
+
+    fn distinct_tx(n: u8) -> Transaction {
+        let mut tx = make_dummy_tx();
+        tx.hash = Hash32::from_bytes([n; 32]);
+        tx
+    }
+
+    #[test]
+    fn the_pool_keeps_how_long_each_tx_took_to_validate_and_sums_it() {
+        let m = timed(100);
+        add_timed(&m, distinct_tx(1), secs(2)).unwrap();
+        add_timed(&m, distinct_tx(2), Duration::from_millis(500)).unwrap();
+        assert_eq!(m.total_validation_time(), Duration::from_millis(2500));
+    }
+
+    /// `not $ mmDiffTime <= capacity -> NotEnoughSpaceLeft`: the pool is full only when the sum
+    /// is STRICTLY above the capacity, so it admits the one tx that carries the sum over it.
+    #[test]
+    fn the_pool_is_full_when_the_sum_exceeds_the_capacity_and_admits_one_tx_over_it() {
+        let m = timed(5);
+        add_timed(&m, distinct_tx(1), secs(3)).unwrap();
+        // 3 <= 5: room. This tx takes the sum to 7, above the capacity.
+        add_timed(&m, distinct_tx(2), secs(4)).unwrap();
+        assert_eq!(m.total_validation_time(), secs(7));
+        assert!(m.check_validation_time_capacity().is_err());
+        match add_timed(&m, distinct_tx(3), Duration::ZERO) {
+            Err(MempoolError::Full { dimension, max }) => {
+                assert_eq!(dimension, CapacityDimension::ValidationTime);
+                assert_eq!(max, 5_000_000_000);
+            }
+            other => panic!("expected the pool to be full by validation time: {other:?}"),
+        }
+        assert_eq!(m.len(), 2, "a refused tx leaves the pool as it was");
+    }
+
+    /// A sum exactly at the capacity is NOT full (`<=`).
+    #[test]
+    fn a_sum_equal_to_the_capacity_is_not_full() {
+        let m = timed(5);
+        add_timed(&m, distinct_tx(1), secs(5)).unwrap();
+        assert!(m.check_validation_time_capacity().is_ok());
+        add_timed(&m, distinct_tx(2), secs(1)).expect("admitted: 5 <= 5");
+        assert!(m.check_validation_time_capacity().is_err());
+    }
+
+    /// A tx leaving the pool takes its duration with it, however it leaves, and the room
+    /// returns.
+    #[test]
+    fn a_tx_leaving_the_pool_gives_its_validation_time_back() {
+        let m = timed(5);
+        let (a, _) = add_timed(&m, distinct_tx(1), secs(3)).unwrap();
+        let (b, _) = add_timed(&m, distinct_tx(2), secs(4)).unwrap();
+        assert!(m.check_validation_time_capacity().is_err());
+        m.remove_tx(&b).expect("pooled");
+        assert_eq!(m.total_validation_time(), secs(3));
+        assert!(m.check_validation_time_capacity().is_ok(), "room again");
+        m.remove_tx(&a).expect("pooled");
+        assert_eq!(m.total_validation_time(), Duration::ZERO);
+    }
+
+    /// A child evicted with its parent takes its duration too (the cascade path).
+    #[test]
+    fn a_cascaded_child_gives_its_validation_time_back() {
+        let m = timed(100);
+        let (parent_tx, parent) = make_tx_with_outputs(&[1_000_000]);
+        m.add_tx_measured_judged(
+            parent,
+            parent_tx,
+            200,
+            0,
+            TxOrigin::Local,
+            None,
+            None,
+            secs(2),
+        )
+        .unwrap();
+        let child = make_tx_spending_virtual(parent, 0);
+        add_timed(&m, child, secs(3)).unwrap();
+        assert_eq!(m.total_validation_time(), secs(5));
+        m.remove_tx(&parent).expect("pooled");
+        assert_eq!(m.len(), 0, "the child went with its parent");
+        assert_eq!(m.total_validation_time(), Duration::ZERO);
+    }
+
+    /// No timeouts set: the pool never fills by time, whatever the txs took (`Nothing` in
+    /// Haskell's `mbToCfg`).
+    #[test]
+    fn without_timeouts_the_validation_time_never_fills_the_pool() {
+        let m = Mempool::new(default_config());
+        add_timed(&m, distinct_tx(1), secs(1_000)).unwrap();
+        add_timed(&m, distinct_tx(2), secs(1_000)).unwrap();
+        assert!(m.check_validation_time_capacity().is_ok());
+    }
+
+    /// `mmDiffTime <= capacity` with a configured capacity of either sign: a NEGATIVE capacity
+    /// is never covered, not even by an empty pool (0 <= -1 is false), so every tx waits; a ZERO
+    /// capacity is covered by a pool whose sum is zero and by nothing above it.
+    #[test]
+    fn a_negative_or_zero_capacity_is_compared_as_haskell_compares_it() {
+        use dugite_primitives::mempool::DiffTime;
+        let with_capacity = |nanos: i128| {
+            let m = Mempool::new(default_config());
+            m.set_timeout_config(Some(MempoolTimeoutConfig {
+                soft: secs(1).into(),
+                hard: secs(2).into(),
+                capacity: DiffTime::from_nanos(nanos),
+            }));
+            m
+        };
+        let negative = with_capacity(-1);
+        assert!(
+            negative.check_validation_time_capacity().is_err(),
+            "empty pool, still full"
+        );
+        assert!(matches!(
+            add_timed(&negative, distinct_tx(1), Duration::ZERO),
+            Err(MempoolError::Full {
+                dimension: CapacityDimension::ValidationTime,
+                ..
+            })
+        ));
+        let zero = with_capacity(0);
+        assert!(zero.check_validation_time_capacity().is_ok());
+        add_timed(&zero, distinct_tx(1), Duration::ZERO).expect("0 <= 0");
+        add_timed(&zero, distinct_tx(2), Duration::from_nanos(1)).expect("0 <= 0 still");
+        assert!(
+            zero.check_validation_time_capacity().is_err(),
+            "1 <= 0 is false"
+        );
+    }
+
+    /// The injected clock is what `now` reads: the node times a validation with it.
+    #[test]
+    fn the_pool_reads_the_clock_it_was_given() {
+        struct Fixed(Duration);
+        impl MempoolClock for Fixed {
+            fn now(&self) -> Duration {
+                self.0
+            }
+        }
+        let m = Mempool::new(default_config());
+        m.set_clock(Arc::new(Fixed(secs(42))));
+        assert_eq!(m.now(), secs(42));
     }
 }

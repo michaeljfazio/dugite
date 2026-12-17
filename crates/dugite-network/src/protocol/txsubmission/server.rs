@@ -327,6 +327,12 @@ impl TxSubmissionServer {
                                             ),
                                         });
                                     }
+                                    TxAdmission::TimedOut { elapsed } => {
+                                        return Err(ProtocolError::MempoolTimeout {
+                                            protocol: "TxSubmission2",
+                                            elapsed,
+                                        });
+                                    }
                                     TxAdmission::Convict => {
                                         return Err(ProtocolError::IntegrityViolation {
                                             protocol: "TxSubmission2",

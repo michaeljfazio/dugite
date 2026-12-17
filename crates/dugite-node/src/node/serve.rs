@@ -724,6 +724,10 @@ pub(crate) fn admit_n2c_tx(
                 text: dugite_network::MEMPOOL_FULL_TEXT.to_string(),
             },
             dugite_network::AdmitError::Other(refusal) => *refusal,
+            dugite_network::AdmitError::TimedOut { elapsed } => TxValidationError::Other(format!(
+                "validating the transaction took {}",
+                dugite_network::haskell_diff_time(elapsed)
+            )),
         })
     })
 }
@@ -906,7 +910,97 @@ pub(crate) fn admit_validated(
         origin,
         stamp,
         judged,
+        charge.validation_time,
     )
+}
+
+/// An ordered log of the steps one validation takes, for the tests that pin WHERE the timed span
+/// starts: the order of events, not any wait, is what they assert. The sink belongs to the thread
+/// that installed it (a validation runs synchronously on one thread), so concurrent tests do not
+/// see each other's events.
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) type Sink = Arc<Mutex<Vec<&'static str>>>;
+
+    thread_local! {
+        static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn begin(sink: Sink) {
+        SINK.with(|s| *s.borrow_mut() = Some(sink));
+    }
+
+    pub(crate) fn end() {
+        SINK.with(|s| *s.borrow_mut() = None);
+    }
+
+    pub(crate) fn note(event: &'static str) {
+        SINK.with(|s| {
+            if let Some(sink) = &*s.borrow() {
+                sink.lock().unwrap().push(event);
+            }
+        });
+    }
+}
+
+/// The UTxO values a tx's keys name, read before the validation is timed: the node's
+/// counterpart of the `tbs` that `doAddTx` reads with `roforkerReadTables` ahead of
+/// `before <- getMonotonicTime` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
+/// L238-240). The keys are the tx's `getTransactionKeySets`: its inputs, collateral and
+/// reference inputs. Anything else is read through to the view underneath.
+struct PrefetchedUtxoView<'a> {
+    inner: &'a dyn dugite_ledger::utxo::UtxoLookup,
+    read: std::collections::HashMap<
+        dugite_primitives::transaction::TransactionInput,
+        Option<dugite_primitives::transaction::TransactionOutput>,
+    >,
+}
+
+impl<'a> PrefetchedUtxoView<'a> {
+    fn read(
+        inner: &'a dyn dugite_ledger::utxo::UtxoLookup,
+        tx: &dugite_primitives::transaction::Transaction,
+    ) -> Self {
+        let read = tx
+            .body
+            .inputs
+            .iter()
+            .chain(&tx.body.collateral)
+            .chain(&tx.body.reference_inputs)
+            .map(|input| (input.clone(), inner.lookup(input)))
+            .collect();
+        PrefetchedUtxoView { inner, read }
+    }
+}
+
+impl dugite_ledger::utxo::UtxoLookup for PrefetchedUtxoView<'_> {
+    fn lookup(
+        &self,
+        input: &dugite_primitives::transaction::TransactionInput,
+    ) -> Option<dugite_primitives::transaction::TransactionOutput> {
+        match self.read.get(input) {
+            Some(value) => value.clone(),
+            None => self.inner.lookup(input),
+        }
+    }
+
+    fn contains(&self, input: &dugite_primitives::transaction::TransactionInput) -> bool {
+        match self.read.get(input) {
+            Some(value) => value.is_some(),
+            None => self.inner.contains(input),
+        }
+    }
+}
+
+/// Where the timed span of one validation began (see
+/// [`TxValidator::judge_for_admission`]): unset when the validation ended before the timed span.
+#[derive(Default)]
+struct ValidationStart {
+    start: Option<std::time::Duration>,
+    tx_id: Option<[u8; 32]>,
 }
 
 impl TxValidator for LedgerTxValidator {
@@ -933,6 +1027,30 @@ impl TxValidator for LedgerTxValidator {
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // A refusal was counted where it was given; a tx that waits for room is not refused.
         self.validate(era_id, tx_bytes, true)
+    }
+
+    fn mempool_timeouts(&self) -> Option<dugite_network::MempoolTimeoutConfig> {
+        self.mempool.as_ref().and_then(|m| m.timeout_config())
+    }
+
+    /// The judgement, timed as `doAddTx` times it (ouroboros-consensus release-5.4.0.1
+    /// `Mempool/Update.hs` L238-266): `before <- getMonotonicTime` is read once everything that
+    /// precedes `pureTryAddTx` is done (the waits for the queue, the pool's state and the
+    /// ledger, the mempool snapshot, the validation context, the era history, the phase-1
+    /// measure and the reads of the tx's UTxO values), `after` once the verdict is in. A tx that
+    /// does not decode never reaches `doAddTx` (the codec rejects it first), and one refused
+    /// before the timed span (phase-1 measure, the capacity for it) is not timed either.
+    fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
+        let mut started = ValidationStart::default();
+        let verdict = self.validate_inner(era_id, tx_bytes, true, &mut started);
+        let timing = match (started.start, started.tx_id, self.mempool.as_ref()) {
+            (Some(start), Some(tx_id), Some(mempool)) => Some(dugite_network::JudgementTiming {
+                elapsed: mempool.now().saturating_sub(start),
+                tx_id,
+            }),
+            _ => None,
+        };
+        dugite_network::TimedJudgement { verdict, timing }
     }
 
     fn admission_turn(
@@ -1039,6 +1157,23 @@ impl LedgerTxValidator {
         tx_bytes: &[u8],
         for_mempool: bool,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
+        self.validate_inner(
+            era_id,
+            tx_bytes,
+            for_mempool,
+            &mut ValidationStart::default(),
+        )
+    }
+
+    /// [`Self::validate`], recording in `started` where Haskell's timed span begins.
+    #[allow(clippy::result_large_err)]
+    fn validate_inner(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+        for_mempool: bool,
+        started: &mut ValidationStart,
+    ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
         // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
         // its `[era, tag24(tx)]` envelope names (`dispatchDecoder`; a failure there, an unknown
@@ -1060,6 +1195,8 @@ impl LedgerTxValidator {
         // real AB-BA deadlock against the apply path. See the design doc for #1090.
         let ledger_era =
             tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
+        #[cfg(test)]
+        trace::note("era_history_read");
         let matched = if era_id == 0 && ledger_era.to_era_index() != 0 {
             Err(byron_gentx_verdict(tx_bytes))
         } else {
@@ -1108,6 +1245,8 @@ impl LedgerTxValidator {
         // by the writer(s) ahead, which is exactly how long a real verdict
         // would take to compute against the post-apply state anyway.
         let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
+        #[cfg(test)]
+        trace::note("ledger_acquired");
         let tx_size = tx_bytes.len() as u64;
         let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
 
@@ -1118,8 +1257,14 @@ impl LedgerTxValidator {
             .as_ref()
             .map(|mp| mp.virtual_utxo_snapshot())
             .unwrap_or_default();
-        let utxo_view =
+        let base_view =
             dugite_ledger::utxo::CompositeUtxoView::new(&ledger.utxo.utxo_set, virtual_utxos);
+        // `roforkerReadTables frkr (getTransactionKeySets tx)` (`Mempool/Update.hs` L238-239):
+        // the values of the tx's inputs are read BEFORE `before <- getMonotonicTime`, so the
+        // store reads are not part of the timed span.
+        let utxo_view = PrefetchedUtxoView::read(&base_view, &tx);
+        #[cfg(test)]
+        trace::note("utxo_read");
 
         // The ledger-derived context — pool/DRep/VRF registries, the Conway
         // governance state (so `DisallowedVoters`, `VotersDoNotExist`,
@@ -1135,6 +1280,8 @@ impl LedgerTxValidator {
         let context = ledger
             .mempool_validation_context()
             .with_network(self.network);
+        #[cfg(test)]
+        trace::note("context_built");
 
         // Compute the per-tx safe-zone horizon and inject it into the
         // SlotConfig so the Plutus context-builder rejects any tx whose
@@ -1158,6 +1305,9 @@ impl LedgerTxValidator {
             }
             sc
         });
+
+        #[cfg(test)]
+        trace::note("slot_config_read");
 
         let pv_major = ledger.epochs.protocol_params.protocol_version_major;
 
@@ -1204,6 +1354,17 @@ impl LedgerTxValidator {
             mempool
                 .check_capacity_within(&phase1, &capacity)
                 .map_err(no_room)?;
+            #[cfg(test)]
+            trace::note("phase1_checked");
+            // `before <- getMonotonicTime` (`Mempool/Update.hs` L240): everything above is what
+            // Haskell does BEFORE it, outside `dur` (`doAddTx` L209-236 `txMeasurePhase1` and the
+            // capacity for it, then L238-239 `roforkerReadTables`); here that is the ledger lock
+            // wait, the mempool snapshot, `mempool_validation_context`, the era history reads, the
+            // phase-1 measure and the UTxO reads. The timed span is `pureTryAddTx` (L246): from
+            // `txMeasurePhase2` (L348) through the capacity checks (L383-428) and
+            // `validateNewTransaction` (L431), which is what follows.
+            started.start = Some(mempool.now());
+            started.tx_id = Some(*tx.hash.as_bytes());
             let ref_scripts_bytes =
                 dugite_mempool::capacity::measure_ref_scripts(&tx, &utxo_view, pp, snapshot_era)
                     .map_err(|e| reject_measure(vec![*e]))?;
@@ -1214,6 +1375,9 @@ impl LedgerTxValidator {
             mempool
                 .check_capacity_within(&full, &capacity)
                 .map_err(no_room)?;
+            // `pureTryAddTx`'s last guard (`Update.hs` L426-428): the txs already pooled took
+            // longer than `mempoolTimeoutCapacity` to validate between them.
+            mempool.check_validation_time_capacity().map_err(no_room)?;
             charge.ref_scripts_bytes = ref_scripts_bytes;
             charge.capacity = Some(dugite_network::JudgedCapacity {
                 bytes: capacity.bytes,
