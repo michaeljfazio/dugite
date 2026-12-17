@@ -209,20 +209,27 @@ fn deepest_possible_constant_value_is_safe_on_the_node_stack() {
     exercise_script(bytes, "deepest value");
 }
 
-/// Decode time is linear in the depth, not quadratic: doubling the depth must
-/// not come near quadrupling the time. (The bound is generous because debug
+/// Decode time is linear in the depth, not quadratic: quadrupling the depth must
+/// not come near sixteen times the time. (The bound is generous because debug
 /// timings are noisy; a quadratic decode misses it by an order of magnitude at
-/// these depths.)
+/// these depths.) Each side is the best of five decodes, so a burst of CPU load
+/// on the host during one of them cannot fail the ratio.
 #[test]
 fn decode_time_is_linear_in_the_depth() {
+    const RUNS: usize = 5;
     let time = |depth: usize| {
         let bytes = script_bytes(move || Term::Const(deep_value_constant(depth)));
         run_on_stack(node_stack(), move || {
-            let start = Instant::now();
-            let program = Program::from_cbor(&bytes).expect("decode");
-            let t = start.elapsed();
-            drop(program);
-            t
+            (0..RUNS)
+                .map(|_| {
+                    let start = Instant::now();
+                    let program = Program::from_cbor(&bytes).expect("decode");
+                    let t = start.elapsed();
+                    drop(program);
+                    t
+                })
+                .min()
+                .expect("ran")
         })
     };
     let small = time(MAX_VALUE_DEPTH / 4).max(Duration::from_millis(5));
