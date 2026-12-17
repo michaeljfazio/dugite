@@ -33,7 +33,14 @@ impl fmt::Display for MempoolAddError {
 #[derive(Debug, Clone)]
 pub struct MempoolSnapshot {
     pub tx_count: usize,
+    /// Sum of the transactions' wire lengths.
     pub total_bytes: usize,
+    /// Haskell's `msNumBytes`: the sum of every transaction's charge (`sizeTxF` + 4), the
+    /// `sizeInBytes` of LocalTxMonitor's `MsgReplyGetSizes`.
+    pub charged_bytes: usize,
+    /// Haskell's `txMeasureByteSize capacity`: the byte capacity of the mempool when the
+    /// snapshot was taken, the `capacityInBytes` of `MsgReplyGetSizes`.
+    pub capacity_bytes: usize,
     pub tx_hashes: Vec<TransactionHash>,
 }
 
@@ -88,6 +95,15 @@ pub trait MempoolProvider: Send + Sync + 'static {
     /// Maximum number of transactions the mempool can hold.
     fn capacity(&self) -> usize;
 
+    /// Haskell's `msNumBytes`: the sum of every pooled transaction's charge, `sizeTxF` plus
+    /// 4 bytes of per-transaction overhead (as opposed to [`total_bytes`](Self::total_bytes),
+    /// the wire lengths).
+    fn charged_bytes(&self) -> usize;
+
+    /// Haskell's `txMeasureByteSize capacity`: the byte capacity, twice the ledger's block
+    /// body capacity (`maxBlockBodySize - 1024`) under the current protocol parameters.
+    fn capacity_bytes(&self) -> usize;
+
     /// Snapshot of current mempool state.
     fn snapshot(&self) -> MempoolSnapshot;
 }
@@ -115,6 +131,8 @@ mod tests {
         let snap = MempoolSnapshot {
             tx_count: 2,
             total_bytes: 1024,
+            charged_bytes: 1032,
+            capacity_bytes: 178_176,
             tx_hashes: hashes.clone(),
         };
         assert_eq!(snap.tx_count, 2);
@@ -127,6 +145,8 @@ mod tests {
         let snap = MempoolSnapshot {
             tx_count: 0,
             total_bytes: 0,
+            charged_bytes: 0,
+            capacity_bytes: 0,
             tx_hashes: vec![],
         };
         assert_eq!(snap.tx_count, 0);
@@ -180,10 +200,18 @@ mod tests {
         fn capacity(&self) -> usize {
             100
         }
+        fn charged_bytes(&self) -> usize {
+            0
+        }
+        fn capacity_bytes(&self) -> usize {
+            0
+        }
         fn snapshot(&self) -> MempoolSnapshot {
             MempoolSnapshot {
                 tx_count: self.count,
                 total_bytes: 0,
+                charged_bytes: 0,
+                capacity_bytes: 0,
                 tx_hashes: vec![],
             }
         }
