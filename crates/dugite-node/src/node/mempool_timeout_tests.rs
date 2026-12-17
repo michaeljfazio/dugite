@@ -495,101 +495,63 @@ async fn a_pool_whose_txs_took_too_long_between_them_holds_the_next_tx_until_roo
 
 // ── Where the timed span starts ─────────────────────────────────────────────────────────────
 
-/// A clock that only moves when the test moves it, and counts its reads.
-#[derive(Default)]
-struct HandClock {
-    now_ms: std::sync::atomic::AtomicU64,
-    reads: AtomicUsize,
-}
+/// A clock that reads as zero and logs each read into the validation's event log.
+struct LoggingClock;
 
-impl HandClock {
-    fn advance(&self, by: Duration) {
-        self.now_ms
-            .fetch_add(by.as_millis() as u64, Ordering::SeqCst);
-    }
-}
-
-impl MempoolClock for HandClock {
+impl MempoolClock for LoggingClock {
     fn now(&self) -> Duration {
-        self.reads.fetch_add(1, Ordering::SeqCst);
-        Duration::from_millis(self.now_ms.load(Ordering::SeqCst))
+        super::serve::trace::note("clock_read");
+        Duration::ZERO
     }
 }
 
-/// Whether the clock was read within a generous real-time window. Only the SEQUENCING of the
-/// test depends on it: correct code leaves the clock unread for the whole window (the wait it is
-/// parked in comes before the timed span), and the verdict below is judged on counted time, not
-/// on how long the window was.
-async fn read_within_window(clock: &HandClock) -> bool {
-    for _ in 0..250 {
-        if clock.reads.load(Ordering::SeqCst) > 0 {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(4)).await;
-    }
-    false
-}
-
-/// `before <- getMonotonicTime` is read once the state and the tx's table values are in hand
-/// (`Mempool/Update.hs` L238-240), so a wait for them is not `dur`. The validation takes, in
-/// order: the era history (the ledger's era), the ledger, then the era history again (the slot
-/// config, after the pool snapshot, the validation context and the UTxO reads are built) and a
-/// third time (the era for the capacity). Here it is parked at each of the first three in turn,
-/// and the clock moves ten seconds during each wait. The validation is then timed, and took no
-/// time at all: no wait, and nothing the validation did before the timed span, is charged.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+/// `before <- getMonotonicTime` is read once the state and the tx's table values are in hand,
+/// and the phase-1 measure and its capacity check are done (`Mempool/Update.hs` L209-240), so
+/// none of those, and no wait for them, is `dur`. The validation logs each of its steps and the
+/// clock logs its reads into one list; the ORDER of that list is the assertion, so nothing here
+/// waits on a wall clock and the result is the same however loaded the machine is. A timer
+/// started before the ledger lock, after it, or anywhere before the phase-1 checks reads the
+/// clock earlier in the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_waits_and_the_work_before_the_timed_span_are_not_charged() {
     let p = params();
     let f = Arc::new(fixture(ledger_with_funds(8, 0, 0, &p)));
     f.mempool
         .set_timeout_config(Some(MempoolTimeoutConfig::default()));
-    let clock = Arc::new(HandClock::default());
-    f.mempool.set_clock(clock.clone());
+    f.mempool.set_clock(Arc::new(LoggingClock));
 
-    let ledger = f.validator.ledger.clone().write_owned().await;
-    let history = f.validator.era_history.clone().write_owned().await;
+    let events: super::serve::trace::Sink = Arc::default();
     let job = {
-        let (f, t) = (f.clone(), tx(0));
-        tokio::spawn(async move { f.validator.judge_for_admission(CONWAY, &t) })
+        let (f, t, sink) = (f.clone(), tx(0), events.clone());
+        tokio::spawn(async move {
+            super::serve::trace::begin(sink);
+            let judged = f.validator.judge_for_admission(CONWAY, &t);
+            super::serve::trace::end();
+            judged
+        })
     };
-
-    // Parked on the era history, before the ledger.
-    assert!(
-        !read_within_window(&clock).await,
-        "the timed span began before the validation had the era history"
-    );
-    clock.advance(Duration::from_secs(10));
-    // The queued validation takes the history's read lock first (the lock is fair), and the
-    // test's next write waits behind it: held again once the validation moves on to the ledger.
-    drop(history);
-    let history = f.validator.era_history.clone().write_owned().await;
-    // Parked on the ledger.
-    assert!(
-        !read_within_window(&clock).await,
-        "the timed span began before the validation had the ledger"
-    );
-    clock.advance(Duration::from_secs(10));
-    drop(ledger);
-    // Parked on the era history again, AFTER the ledger is held and the context is built.
-    assert!(
-        !read_within_window(&clock).await,
-        "the timed span began before the validation's ledger-derived work was done"
-    );
-    clock.advance(Duration::from_secs(10));
-    drop(history);
-
-    let judged = tokio::time::timeout(Duration::from_secs(30), job)
+    // A hang guard only: it never decides anything but a hang.
+    let judged = tokio::time::timeout(Duration::from_secs(60), job)
         .await
-        .expect("the validation finishes once it has both")
+        .expect("the validation finishes")
         .unwrap();
     assert!(judged.verdict.is_ok(), "a valid tx");
-    let timing = judged
-        .timing
-        .expect("a validation that reached the ledger is timed");
     assert_eq!(
-        timing.elapsed,
+        judged.timing.expect("timed").elapsed,
         Duration::ZERO,
-        "the waits were charged to the tx"
+        "a clock that never moves"
     );
-    assert_eq!(clock.reads.load(Ordering::SeqCst), 2, "one start, one end");
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            "era_history_read",
+            "ledger_acquired",
+            "utxo_read",
+            "context_built",
+            "slot_config_read",
+            "phase1_checked",
+            "clock_read",
+            "clock_read",
+        ]
+    );
 }

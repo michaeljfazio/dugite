@@ -914,6 +914,38 @@ pub(crate) fn admit_validated(
     )
 }
 
+/// An ordered log of the steps one validation takes, for the tests that pin WHERE the timed span
+/// starts: the order of events, not any wait, is what they assert. The sink belongs to the thread
+/// that installed it (a validation runs synchronously on one thread), so concurrent tests do not
+/// see each other's events.
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::cell::RefCell;
+    use std::sync::{Arc, Mutex};
+
+    pub(crate) type Sink = Arc<Mutex<Vec<&'static str>>>;
+
+    thread_local! {
+        static SINK: RefCell<Option<Sink>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn begin(sink: Sink) {
+        SINK.with(|s| *s.borrow_mut() = Some(sink));
+    }
+
+    pub(crate) fn end() {
+        SINK.with(|s| *s.borrow_mut() = None);
+    }
+
+    pub(crate) fn note(event: &'static str) {
+        SINK.with(|s| {
+            if let Some(sink) = &*s.borrow() {
+                sink.lock().unwrap().push(event);
+            }
+        });
+    }
+}
+
 /// The UTxO values a tx's keys name, read before the validation is timed: the node's
 /// counterpart of the `tbs` that `doAddTx` reads with `roforkerReadTables` ahead of
 /// `before <- getMonotonicTime` (ouroboros-consensus release-5.4.0.1 `Mempool/Update.hs`
@@ -1163,6 +1195,8 @@ impl LedgerTxValidator {
         // real AB-BA deadlock against the apply path. See the design doc for #1090.
         let ledger_era =
             tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
+        #[cfg(test)]
+        trace::note("era_history_read");
         let matched = if era_id == 0 && ledger_era.to_era_index() != 0 {
             Err(byron_gentx_verdict(tx_bytes))
         } else {
@@ -1211,6 +1245,8 @@ impl LedgerTxValidator {
         // by the writer(s) ahead, which is exactly how long a real verdict
         // would take to compute against the post-apply state anyway.
         let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
+        #[cfg(test)]
+        trace::note("ledger_acquired");
         let tx_size = tx_bytes.len() as u64;
         let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
 
@@ -1227,6 +1263,8 @@ impl LedgerTxValidator {
         // the values of the tx's inputs are read BEFORE `before <- getMonotonicTime`, so the
         // store reads are not part of the timed span.
         let utxo_view = PrefetchedUtxoView::read(&base_view, &tx);
+        #[cfg(test)]
+        trace::note("utxo_read");
 
         // The ledger-derived context — pool/DRep/VRF registries, the Conway
         // governance state (so `DisallowedVoters`, `VotersDoNotExist`,
@@ -1242,6 +1280,8 @@ impl LedgerTxValidator {
         let context = ledger
             .mempool_validation_context()
             .with_network(self.network);
+        #[cfg(test)]
+        trace::note("context_built");
 
         // Compute the per-tx safe-zone horizon and inject it into the
         // SlotConfig so the Plutus context-builder rejects any tx whose
@@ -1265,6 +1305,9 @@ impl LedgerTxValidator {
             }
             sc
         });
+
+        #[cfg(test)]
+        trace::note("slot_config_read");
 
         let pv_major = ledger.epochs.protocol_params.protocol_version_major;
 
@@ -1311,6 +1354,8 @@ impl LedgerTxValidator {
             mempool
                 .check_capacity_within(&phase1, &capacity)
                 .map_err(no_room)?;
+            #[cfg(test)]
+            trace::note("phase1_checked");
             // `before <- getMonotonicTime` (`Mempool/Update.hs` L240): everything above is what
             // Haskell does BEFORE it, outside `dur` (`doAddTx` L209-236 `txMeasurePhase1` and the
             // capacity for it, then L238-239 `roforkerReadTables`); here that is the ledger lock
