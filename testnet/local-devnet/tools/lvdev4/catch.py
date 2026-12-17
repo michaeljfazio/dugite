@@ -23,9 +23,9 @@ while time.time()-t0<1500:
         t=time.time()
         pre={'slot':hit,'dugite':d[hit],'cardano':c[hit],'t_trigger':time.strftime('%FT%T',time.gmtime(t))+('%.3f'%(t%1))[1:]+'Z'}
         pre['tip_dbp_pre']=tip(SOCKS+'/dbp.sock'); pre['tip_relay_pre']=tip(SOCKS+'/relay.sock')
-        json.dump(pre,open(f'{L}/catch-{N}.json','w'))
+        OUT=os.environ["LV_OUT"]; json.dump(pre,open(f'{OUT}/catch-{N}.json','w'))
         r=subprocess.run(["bash",NODE_SH,"restart","dugite-bp",f"item8 equal-height-tips restart attempt {N} battle slot {hit}"],capture_output=True,text=True)
         pre['restart_out']=r.stdout[-400:]; pre['t_up']=time.strftime('%FT%TZ',time.gmtime())
-        json.dump(pre,open(f'{L}/catch-{N}.json','w')); print(json.dumps(pre)); sys.exit(0)
+        json.dump(pre,open(f'{OUT}/catch-{N}.json','w')); print(json.dumps(pre)); sys.exit(0)
     time.sleep(0.02)
 print("no battle in 1500 s"); sys.exit(1)
