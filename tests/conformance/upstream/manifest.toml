@@ -30,7 +30,7 @@ asset  = "plutus.tar.gz"
 target = "plutus"
 
 [area.ledger-rules]
-asset  = "ledger-rules.tar.gz"
+asset  = "ledger-rules.tar.zst"
 target = "ledger-rules"
 
 [area.cardano-base]
