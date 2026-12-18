@@ -16,9 +16,13 @@ pub(super) struct DugiteProcess {
 /// `dugite-node`, returning its PID and (if parseable) the
 /// `--database-path` argument.
 pub(super) fn find_dugite_node_processes() -> Vec<DugiteProcess> {
-    let mut sys = System::new_with_specifics(
+    // sysinfo 0.40 reports a platform it cannot query as an error; there is
+    // then no process to find, the same as when none is running.
+    let Ok(mut sys) = System::new_with_specifics(
         RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing()),
-    );
+    ) else {
+        return Vec::new();
+    };
     sys.refresh_processes(sysinfo::ProcessesToUpdate::All, false);
 
     let mut out = Vec::new();

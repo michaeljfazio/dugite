@@ -225,7 +225,11 @@ pub fn discover_dugite_nodes() -> Vec<RunningNode> {
             .with_cwd(UpdateKind::Always)
             .with_exe(UpdateKind::Always),
     );
-    let mut sys = System::new_with_specifics(refresh);
+    // sysinfo 0.40 reports a platform it cannot query as an error; there is
+    // then nothing to discover, which the caller already handles.
+    let Ok(mut sys) = System::new_with_specifics(refresh) else {
+        return Vec::new();
+    };
     sys.refresh_processes_specifics(ProcessesToUpdate::All, true, refresh.processes().unwrap());
 
     let mut nodes = Vec::new();
