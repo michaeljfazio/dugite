@@ -602,6 +602,54 @@ fn the_oracle_report_scores_every_fixture() {
     assert_eq!(scored, 368);
 }
 
+/// The oracle report above is read with the `zstd` crate, and the corpus is not always present, so
+/// this pins the reader on its own: frames written by zstd 1.5.7 (the library the `zstd` 0.13 line
+/// bundled; made with the `zstd` 1.5.7 CLI, with its default content checksum) still decode to the
+/// same bytes after the bump to the `zstd` 0.14 line, which bundles zstd 1.6.0.
+#[test]
+fn zstd_frames_written_by_zstd_1_5_7_still_decode() {
+    // `json.dumps(..., sort_keys=True)` of a report-shaped document, compressed at levels 3 and 19.
+    const LEVEL_3: &str = concat!(
+        "28b52ffd64dd05dd0500a247191b70c73adee3c385693e0a7c0a4a40f5b1724bb64c961208ff7f28018fe0b9c674a952",
+        "d5ab35e9738d7d5d5dfffbe9cf35e66565f56d273fd7d852fa5d6830229e4c222424874518c011d309a02277890c2c20",
+        "c6262232252ab2898ab218830659d8c0239d2f20d0531a03b4800ec440adb22ddbb22ddbb255b6a5800ec440adb22ddb",
+        "b22ddbb255b6a5800ec440adb22ddbb22ddbb255b6a528d0a584211f880109e8400c246aeaf26d3bb927afa29d1909d9",
+        "44c02a33138e56f72d",
+    );
+    const LEVEL_19: &str = concat!(
+        "28b52ffd64dd05150500f286171880ab035a18c777cbbb426c9011acdd2575669e260b9aa304d1009f6bcd56f3aa86cf",
+        "35b69a9957317cae2ddbd5bc6ae1738dade67f6736019122d30fe479d904518da99090a2fe321b5764f19a00559aa23a",
+        "3349968270e4bbe38642012da811c0b2b0a5f56e602f69c6112404084142a01046102111fe697ec49098e2f9866286fc",
+        "f62327d2ef8420f68e1471012d040f6a23acf70480f69a626b6ea0028e56f72d",
+    );
+    let scenarios: Vec<String> = (0..40)
+        .map(|i| {
+            let result = if i % 7 == 0 { "fail" } else { "pass" };
+            format!("{{\"id\": \"scenario-{i:03}\", \"result\": \"{result}\"}}")
+        })
+        .collect();
+    let expected = format!(
+        "{{\"dataset_commit\": \"{}\", \"scenarios\": [{}]}}",
+        "0".repeat(40),
+        scenarios.join(", ")
+    );
+    assert_eq!(expected.len(), 1757);
+    for (level, hex_frame) in [(3, LEVEL_3), (19, LEVEL_19)] {
+        let frame = hex::decode(hex_frame).unwrap();
+        let decoded = zstd::decode_all(frame.as_slice())
+            .unwrap_or_else(|e| panic!("level {level} frame: {e}"));
+        assert_eq!(decoded, expected.as_bytes(), "level {level} frame");
+    }
+    // And this library's own frames round-trip at the levels used above.
+    for level in [3, 19] {
+        let frame = zstd::encode_all(expected.as_bytes(), level).unwrap();
+        assert_eq!(
+            zstd::decode_all(frame.as_slice()).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
 // ── the report ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
