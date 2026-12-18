@@ -952,7 +952,7 @@ mod tests {
     };
 
     fn params(c: &Chain) -> (EraParams, EraParams) {
-        let sw = dugite_consensus::stability_window_slots(c.k, 0.05);
+        let sw = dugite_consensus::stability_window_slots(c.k, (1, 20));
         (
             EraParams {
                 epoch_size: c.byron_epoch_slots,

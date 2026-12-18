@@ -16749,7 +16749,10 @@ mod tests {
         let (utxo_set, input) = make_simple_utxo_set();
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 5;
-        params.active_slots_coeff = 0.05;
+        params.active_slots_coeff = dugite_primitives::transaction::Rational {
+            numerator: 1,
+            denominator: 20,
+        };
         let tx = make_mir_tx(
             input,
             MIRSource::Reserves,

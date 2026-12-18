@@ -36,7 +36,7 @@ async fn forging_node() -> (Harness, u64) {
     assert_eq!(
         dugite_consensus::stability_window_slots(
             h.node.consensus.security_param,
-            h.node.consensus.active_slot_coeff,
+            h.node.consensus.active_slot_coeff_rational,
         ),
         STABILITY_WINDOW
     );

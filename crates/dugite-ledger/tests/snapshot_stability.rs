@@ -207,7 +207,13 @@ fn snapshot_format_hash_stability() {
     // `rupd_pulses` (after `rupd_snapshot`), the reward pulser's position: the
     // number of pulses taken since the mark, which a restored state replays to
     // rebuild the fold where `nesRu` held it. The fixture sets it non-zero.
-    const EXPECTED_HASH: &str = "bccb3b2918bcebc0f1a58f79f83ed8daa2d58ffab1fd19268876484bd3174469";
+    //     Previous hash (SNAPSHOT 47):
+    //       bccb3b2918bcebc0f1a58f79f83ed8daa2d58ffab1fd19268876484bd3174469
+    //
+    // #1659 — SNAPSHOT_VERSION 47 -> 48 (#1717 took 47 first).
+    // `ProtocolParameters.active_slots_coeff` is the exact genesis ratio (`Rational`),
+    // not an `f64`: a positional change inside every embedded `ProtocolParameters`.
+    const EXPECTED_HASH: &str = "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -258,7 +264,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 47;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 48;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -331,6 +337,11 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         47,
         "bccb3b2918bcebc0f1a58f79f83ed8daa2d58ffab1fd19268876484bd3174469",
+    ),
+    // #1659: `ProtocolParameters.active_slots_coeff` is an exact `Rational`, not an `f64`.
+    (
+        48,
+        "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960",
     ),
 ];
 

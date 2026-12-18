@@ -86,7 +86,11 @@ pub fn vrf_proof_to_hash(proof_bytes: &[u8]) -> Result<[u8; 64], VrfError> {
 ///
 /// Uses 34-decimal-digit fixed-point arithmetic (matching Haskell's `Digits34`)
 /// with continued fraction ln() and Taylor series exp() comparison for exact precision.
-pub fn check_leader_value(vrf_output: &[u8], relative_stake: f64, active_slot_coeff: f64) -> bool {
+pub fn check_leader_value(
+    vrf_output: &[u8],
+    relative_stake: f64,
+    active_slot_coeff: (u64, u64),
+) -> bool {
     leader_check::check_leader_value_exact(vrf_output, relative_stake, active_slot_coeff)
 }
 
@@ -95,7 +99,7 @@ pub fn check_leader_value(vrf_output: &[u8], relative_stake: f64, active_slot_co
 pub fn check_leader_value_tpraos(
     vrf_output: &[u8],
     relative_stake: f64,
-    active_slot_coeff: f64,
+    active_slot_coeff: (u64, u64),
 ) -> bool {
     leader_check::check_leader_value_tpraos(vrf_output, relative_stake, active_slot_coeff)
 }
@@ -525,20 +529,27 @@ mod leader_check {
         Unknown, // couldn't determine
     }
 
-    /// Exact VRF leader eligibility check with f64 inputs.
+    /// `1 - f` as the 34-digit fixed point Haskell computes it, for `f = f_num / f_den`:
+    /// `(1 :: FixedPoint) - fromRational (unboundRational v)`
+    /// (cardano-ledger 95b369053fd3 `BaseTypes.hs` L742-756, `mkActiveSlotCoeff`).
+    /// `fromRational` into a `Fixed E34` truncates (`floor`), so the subtraction is
+    /// `P - floor(f * P)`, which is `ceil((1 - f) * P)` and differs from
+    /// `floor((1 - f) * P)` by one unit whenever `f * P` is not an integer.
+    fn one_minus_f_fp(f_num: u64, f_den: u64) -> IBig {
+        let f_fp = IBig::from(f_num) * &*PRECISION / IBig::from(f_den);
+        &*PRECISION - f_fp
+    }
+
+    /// Exact VRF leader eligibility check with a rational coefficient.
     pub fn check_leader_value_exact(
         vrf_output: &[u8],
         relative_stake: f64,
-        active_slot_coeff: f64,
+        active_slot_coeff: (u64, u64),
     ) -> bool {
         if relative_stake <= 0.0 {
             return false;
         }
-        if active_slot_coeff >= 1.0 {
-            return true;
-        }
-
-        let (f_num, f_den) = f64_to_rational(active_slot_coeff);
+        let (f_num, f_den) = active_slot_coeff;
         check_leader_value_with_rational_coeff(vrf_output, relative_stake, f_num, f_den)
     }
 
@@ -547,16 +558,12 @@ mod leader_check {
     pub fn check_leader_value_tpraos(
         vrf_output: &[u8],
         relative_stake: f64,
-        active_slot_coeff: f64,
+        active_slot_coeff: (u64, u64),
     ) -> bool {
         if relative_stake <= 0.0 {
             return false;
         }
-        if active_slot_coeff >= 1.0 {
-            return true;
-        }
-
-        let (f_num, f_den) = f64_to_rational(active_slot_coeff);
+        let (f_num, f_den) = active_slot_coeff;
         if f_den == 0 || f_num >= f_den {
             return true;
         }
@@ -577,7 +584,7 @@ mod leader_check {
         let mut recip_q = IBig::from(0);
         fp_div(&mut recip_q, &cert_nat_max, &q);
 
-        let one_minus_f_fp = IBig::from(f_den - f_num) * &*PRECISION / IBig::from(f_den);
+        let one_minus_f_fp = one_minus_f_fp(f_num, f_den);
 
         let mut ln_one_minus_f = IBig::from(0);
         ref_ln(&mut ln_one_minus_f, &one_minus_f_fp);
@@ -635,9 +642,7 @@ mod leader_check {
 
         // Compute (1-f) in exact fixed-point from rational:
         // 1 - f_num/f_den = (f_den - f_num) / f_den
-        let one_minus_f_fp = IBig::from(active_slot_coeff_den - active_slot_coeff_num)
-            * &*PRECISION
-            / IBig::from(active_slot_coeff_den);
+        let one_minus_f_fp = one_minus_f_fp(active_slot_coeff_num, active_slot_coeff_den);
 
         // c = |ln(1 - f)| (positive, since ln(1-f) < 0 for f in (0,1))
         let mut ln_one_minus_f = IBig::from(0);
@@ -712,7 +717,7 @@ mod leader_check {
 
         // Compute (1-f) in exact fixed-point from rational:
         // 1 - f_num/f_den = (f_den - f_num) / f_den
-        let one_minus_f_fp = IBig::from(f_den - f_num) * &*PRECISION / IBig::from(f_den);
+        let one_minus_f_fp = one_minus_f_fp(f_num, f_den);
 
         // c = |ln(1 - f)| (positive, since ln(1-f) < 0 for f in (0,1))
         let mut ln_one_minus_f = IBig::from(0);
@@ -759,7 +764,7 @@ mod leader_check {
             return None;
         }
         // (1 - f) in exact fixed-point: (f_den - f_num) / f_den * PRECISION
-        let one_minus_f_fp = IBig::from(f_den - f_num) * &*PRECISION / IBig::from(f_den);
+        let one_minus_f_fp = one_minus_f_fp(f_num, f_den);
         let mut ln_one_minus_f = IBig::from(0);
         ref_ln(&mut ln_one_minus_f, &one_minus_f_fp);
         // ln(1-f) is negative for f in (0,1); take its negation.
@@ -824,31 +829,6 @@ mod leader_check {
         }
     }
 
-    /// Convert an f64 to the nearest rational p/q with q <= 10000.
-    fn f64_to_rational(value: f64) -> (u64, u64) {
-        for den in [1, 2, 4, 5, 10, 20, 25, 50, 100, 200, 1000, 10000] {
-            let num = (value * den as f64).round() as u64;
-            let reconstructed = num as f64 / den as f64;
-            if (reconstructed - value).abs() < 1e-15 {
-                let g = gcd(num, den);
-                return (num / g, den / g);
-            }
-        }
-        let den = 1_000_000u64;
-        let num = (value * den as f64).round() as u64;
-        let g = gcd(num, den);
-        (num / g, den / g)
-    }
-
-    fn gcd(mut a: u64, mut b: u64) -> u64 {
-        while b != 0 {
-            let t = b;
-            b = a % b;
-            a = t;
-        }
-        a
-    }
-
     /// Convert an f64 value to fixed-point IBig with 10^34 scale.
     fn float_to_fixed(value: f64) -> IBig {
         // Guard against NaN/infinity which would cause infinite recursion
@@ -880,6 +860,19 @@ mod leader_check {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        /// The reduced ratio of a short test decimal such as `0.05` (thousandths). Test inputs
+        /// only; production reads the exact genesis ratio.
+        fn rat(f: f64) -> (u64, u64) {
+            let (mut n, mut d) = ((f * 1000.0).round() as u64, 1000u64);
+            let (mut a, mut b) = (n, d);
+            while b != 0 {
+                (a, b) = (b, a % b);
+            }
+            n /= a;
+            d /= a;
+            (n, d)
+        }
 
         fn ibig_to_f64(val: &IBig) -> f64 {
             let is_negative = val < &*ZERO;
@@ -947,27 +940,59 @@ mod leader_check {
             );
         }
 
+        /// `1 - f` is computed as Haskell does: `(1 :: FixedPoint) - fromRational f`
+        /// (cardano-ledger 95b369053fd3 `BaseTypes.hs` L742-756), i.e. `P - floor(f * P)`.
+        ///
+        /// For every coefficient a genesis can spell as a decimal of up to 34 places (so, every
+        /// real one: mainnet, preprod, preview all carry 0.05 = 1/20) that equals the previous
+        /// `floor((1 - f) * P)` bit for bit. For a ratio that is not (1/3, from the object
+        /// spelling), the two differ by the one unit Haskell's truncation of `f` introduces.
         #[test]
-        fn test_f64_to_rational() {
-            assert_eq!(f64_to_rational(0.05), (1, 20));
-            assert_eq!(f64_to_rational(0.1), (1, 10));
-            assert_eq!(f64_to_rational(0.5), (1, 2));
-            assert_eq!(f64_to_rational(1.0), (1, 1));
+        fn one_minus_f_matches_haskell_and_the_old_value_where_f_is_decimal() {
+            let old = |n: u64, d: u64| IBig::from(d - n) * &*PRECISION / IBig::from(d);
+            for (n, d) in [
+                (1u64, 20u64),
+                (1, 10),
+                (1, 5),
+                (1, 4),
+                (1, 2),
+                (500_001, 10_000_000),
+                (30_000_000_000_000_001, 100_000_000_000_000_000),
+                (9_999_999_999_999_999_999, 10_000_000_000_000_000_000),
+            ] {
+                assert_eq!(one_minus_f_fp(n, d), old(n, d), "{n}/{d}");
+            }
+            // 1/3: f truncates to 0.3333...3 (34 threes), so 1 - f ends in ...67, one above
+            // floor(2/3 * P) = ...66.
+            let third = one_minus_f_fp(1, 3);
+            assert_eq!(third, old(1, 3) + IBig::from(1));
+            assert_eq!(third.to_string(), "6666666666666666666666666666666667");
+        }
+
+        /// The leader threshold at 0.05 is bit-identical: the cached `|ln(1-f)|` for 1/20 equals
+        /// the value from the previous expression.
+        #[test]
+        fn the_one_in_twenty_threshold_is_unchanged() {
+            let old_one_minus_f = IBig::from(20u64 - 1) * &*PRECISION / IBig::from(20u64);
+            let mut ln = IBig::from(0);
+            ref_ln(&mut ln, &old_one_minus_f);
+            let cached = compute_log(1, 20).expect("1/20 has a log");
+            assert_eq!(cached.c, -ln);
         }
 
         #[test]
         fn test_exact_check_full_stake() {
-            assert!(check_leader_value_exact(&[0u8; 32], 1.0, 0.05));
+            assert!(check_leader_value_exact(&[0u8; 32], 1.0, (1, 20)));
         }
 
         #[test]
         fn test_exact_check_zero_stake() {
-            assert!(!check_leader_value_exact(&[0u8; 32], 0.0, 0.05));
+            assert!(!check_leader_value_exact(&[0u8; 32], 0.0, (1, 20)));
         }
 
         #[test]
         fn test_exact_check_high_output() {
-            assert!(!check_leader_value_exact(&[0xFFu8; 32], 0.5, 0.05));
+            assert!(!check_leader_value_exact(&[0xFFu8; 32], 0.5, (1, 20)));
         }
 
         #[test]
@@ -981,7 +1006,7 @@ mod leader_check {
             ];
 
             for (output, stake, f, expected) in test_cases {
-                let result = check_leader_value_exact(&output, stake, f);
+                let result = check_leader_value_exact(&output, stake, rat(f));
                 assert_eq!(
                     result, expected,
                     "Failed for stake={}, output[0]={:02x}",
@@ -994,12 +1019,12 @@ mod leader_check {
         fn test_rational_coeff_matches() {
             let output = [0u8; 32];
             assert_eq!(
-                check_leader_value_exact(&output, 1.0, 0.05),
+                check_leader_value_exact(&output, 1.0, (1, 20)),
                 check_leader_value_with_rational_coeff(&output, 1.0, 1, 20),
             );
             let output2 = [0x80u8; 32];
             assert_eq!(
-                check_leader_value_exact(&output2, 0.5, 0.05),
+                check_leader_value_exact(&output2, 0.5, (1, 20)),
                 check_leader_value_with_rational_coeff(&output2, 0.5, 1, 20),
             );
         }
@@ -1106,7 +1131,7 @@ mod leader_check {
             // So a VRF output near zero should definitely be elected.
             let small_output = [0u8; 32]; // certNat = 0, smallest possible
             assert!(
-                check_leader_value_exact(&small_output, 0.0009, 0.05),
+                check_leader_value_exact(&small_output, 0.0009, (1, 20)),
                 "Pool with 0.09% stake should be leader with VRF output = 0"
             );
 
@@ -1116,7 +1141,7 @@ mod leader_check {
             // p_elect ≈ 0.0000461, threshold ≈ 0.0000461 * 2^256
             // 0x01000...000 / 2^256 = 1/256 ≈ 0.0039 >> 0.0000461 → should NOT be leader
             assert!(
-                !check_leader_value_exact(&medium_output, 0.0009, 0.05),
+                !check_leader_value_exact(&medium_output, 0.0009, (1, 20)),
                 "Pool with 0.09% stake should NOT be leader with VRF output 0x01..."
             );
         }
@@ -1142,7 +1167,7 @@ mod leader_check {
             // Lower stakes should be less likely to be elected
             let results: Vec<bool> = [0.001, 0.01, 0.1, 0.5, 1.0]
                 .iter()
-                .map(|s| check_leader_value_exact(&vrf_output, *s, 0.05))
+                .map(|s| check_leader_value_exact(&vrf_output, *s, (1, 20)))
                 .collect();
 
             // Verify monotonicity: if elected at stake s, should be elected at all stakes > s
@@ -1166,8 +1191,8 @@ mod leader_check {
             let vrf_output = [0x10u8; 32]; // ~6.3% of max
             let stake = 0.5;
 
-            let result_005 = check_leader_value_exact(&vrf_output, stake, 0.05);
-            let result_010 = check_leader_value_exact(&vrf_output, stake, 0.1);
+            let result_005 = check_leader_value_exact(&vrf_output, stake, (1, 20));
+            let result_010 = check_leader_value_exact(&vrf_output, stake, (1, 10));
 
             // With f=0.1, probability is higher than f=0.05
             // If elected with f=0.05, definitely elected with f=0.1
@@ -1194,7 +1219,7 @@ mod leader_check {
                 // Spread outputs across the range
                 let val = (i as u64 * (u64::MAX / trials as u64)).to_be_bytes();
                 output[..8].copy_from_slice(&val);
-                if check_leader_value_exact(&output, stake, f) {
+                if check_leader_value_exact(&output, stake, rat(f)) {
                     elected += 1;
                 }
             }
@@ -1241,9 +1266,8 @@ mod leader_check {
             // A block produced by this pool must have certNat/certNatMax < 0.002052
             // This means the leader_value first byte must be 0x00.
             let sigma = 0.039146;
-            let f = 0.05;
-            let (f_num, f_den) = f64_to_rational(f);
-            assert_eq!((f_num, f_den), (1, 20), "f=0.05 should be 1/20");
+            let f: f64 = 0.05;
+            let (f_num, f_den) = (1u64, 20u64);
 
             // Expected threshold: phi_f(sigma) = 1 - (1-f)^sigma
             let phi = 1.0 - (1.0 - f).powf(sigma);
@@ -1252,7 +1276,7 @@ mod leader_check {
             // A leader_value that SHOULD pass (certNat = 0, minimum possible)
             let leader_value_zero = [0u8; 32];
             assert!(
-                check_leader_value_exact(&leader_value_zero, sigma, f),
+                check_leader_value_exact(&leader_value_zero, sigma, rat(f)),
                 "certNat=0 must always be leader"
             );
 
@@ -1267,7 +1291,7 @@ mod leader_check {
                 phi
             );
             assert!(
-                check_leader_value_exact(&leader_just_below, sigma, f),
+                check_leader_value_exact(&leader_just_below, sigma, rat(f)),
                 "certNat = 2^-24 should be well below phi = {:.6e}",
                 phi
             );
@@ -1276,7 +1300,7 @@ mod leader_check {
             let mut leader_above = [0u8; 32];
             leader_above[0] = 0x10; // certNat/certNatMax ≈ 16/256 = 0.0625 >> phi
             assert!(
-                !check_leader_value_exact(&leader_above, sigma, f),
+                !check_leader_value_exact(&leader_above, sigma, rat(f)),
                 "certNat ratio 0.0625 should NOT be leader (phi = {:.6})",
                 phi
             );
@@ -1290,7 +1314,7 @@ mod leader_check {
             let recip_q_f64 = ibig_to_f64(&recip_q);
             eprintln!("recip_q (1/(1-a)) = {:.15}", recip_q_f64);
 
-            let one_minus_f_fp = IBig::from(f_den - f_num) * &*PRECISION / IBig::from(f_den);
+            let one_minus_f_fp = one_minus_f_fp(f_num, f_den);
             let mut ln_one_minus_f = IBig::from(0);
             ref_ln(&mut ln_one_minus_f, &one_minus_f_fp);
             let c = -&ln_one_minus_f;
@@ -1358,7 +1382,7 @@ mod leader_check {
                 // A VRF output of all zeros MUST pass (certNat = 0)
                 let zero_output = [0u8; 32];
                 assert!(
-                    check_leader_value_exact(&zero_output, *sigma, f),
+                    check_leader_value_exact(&zero_output, *sigma, rat(f)),
                     "certNat=0 must always pass for sigma={}",
                     sigma
                 );
@@ -1368,7 +1392,7 @@ mod leader_check {
                 let mut high_output = [0u8; 32];
                 high_output[0] = 0x10;
                 assert!(
-                    !check_leader_value_exact(&high_output, *sigma, f),
+                    !check_leader_value_exact(&high_output, *sigma, rat(f)),
                     "certNat ≈ 6.25% should NOT pass for sigma={}",
                     sigma
                 );
@@ -1380,13 +1404,13 @@ mod leader_check {
             // TPraos: raw 64-byte output, certNatMax = 2^512
             // With sigma=1.0, f=0.05: phi = 0.05
             // certNat=0 should always pass
-            assert!(check_leader_value_tpraos(&[0u8; 64], 1.0, 0.05));
+            assert!(check_leader_value_tpraos(&[0u8; 64], 1.0, (1, 20)));
 
             // High output should fail
-            assert!(!check_leader_value_tpraos(&[0xFFu8; 64], 1.0, 0.05));
+            assert!(!check_leader_value_tpraos(&[0xFFu8; 64], 1.0, (1, 20)));
 
             // Zero stake never passes
-            assert!(!check_leader_value_tpraos(&[0u8; 64], 0.0, 0.05));
+            assert!(!check_leader_value_tpraos(&[0u8; 64], 0.0, (1, 20)));
         }
 
         #[test]
@@ -1566,14 +1590,14 @@ mod leader_check {
             let f: f64 = 0.05;
 
             assert!(
-                check_leader_value_exact(&[0u8; 32], sigma, f),
+                check_leader_value_exact(&[0u8; 32], sigma, rat(f)),
                 "certNat=0 must always be leader"
             );
 
             let mut above = [0u8; 32];
             above[0] = 0x10;
             assert!(
-                !check_leader_value_exact(&above, sigma, f),
+                !check_leader_value_exact(&above, sigma, rat(f)),
                 "certNat ≈ 6.25% should NOT be leader (phi ≈ 0.05%)"
             );
         }
@@ -1585,12 +1609,12 @@ mod leader_check {
             let sigma = 0.5;
             let f = 0.05;
 
-            assert!(check_leader_value_exact(&[0u8; 32], sigma, f));
-            assert!(check_leader_value_tpraos(&[0u8; 64], sigma, f));
+            assert!(check_leader_value_exact(&[0u8; 32], sigma, rat(f)));
+            assert!(check_leader_value_tpraos(&[0u8; 64], sigma, rat(f)));
 
             // Both should reject max output
-            assert!(!check_leader_value_exact(&[0xFFu8; 32], sigma, f));
-            assert!(!check_leader_value_tpraos(&[0xFFu8; 64], sigma, f));
+            assert!(!check_leader_value_exact(&[0xFFu8; 32], sigma, rat(f)));
+            assert!(!check_leader_value_tpraos(&[0xFFu8; 64], sigma, rat(f)));
         }
 
         #[test]
@@ -2193,10 +2217,10 @@ mod tests {
     #[test]
     fn test_leader_check() {
         // A pool with 100% stake and f=0.05 should almost always be elected
-        assert!(check_leader_value(&[0u8; 32], 1.0, 0.05));
+        assert!(check_leader_value(&[0u8; 32], 1.0, (1, 20)));
 
         // A pool with 0% stake should never be elected
-        assert!(!check_leader_value(&[128u8; 32], 0.0, 0.05));
+        assert!(!check_leader_value(&[128u8; 32], 0.0, (1, 20)));
     }
 
     #[test]
@@ -2313,7 +2337,7 @@ mod tests {
             let mut seed = vec![0u8; 32]; // epoch nonce
             seed.extend_from_slice(&slot.to_be_bytes());
             let (_, output) = generate_vrf_proof(&kp.secret_key, &seed).unwrap();
-            if check_leader_value(&output, 1.0, 0.05) {
+            if check_leader_value(&output, 1.0, (1, 20)) {
                 elected += 1;
             }
         }

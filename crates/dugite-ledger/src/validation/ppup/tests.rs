@@ -25,7 +25,10 @@ fn params_with_pv(major: u64, minor: u64) -> ProtocolParameters {
     let mut p = ProtocolParameters::mainnet_defaults();
     p.protocol_version_major = major;
     p.protocol_version_minor = minor;
-    p.active_slots_coeff = 0.05; // f = 1/20
+    p.active_slots_coeff = dugite_primitives::transaction::Rational {
+        numerator: 1,
+        denominator: 20,
+    }; // f = 1/20
     p
 }
 

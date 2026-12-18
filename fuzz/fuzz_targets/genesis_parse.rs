@@ -291,13 +291,19 @@ fn check_ratio_fields(
         PositiveUnit,
         s_ok,
         s.map(|g| {
-            // consumed as an f64: pin the verdict and that it is the nearest f64 of the ratio
+            // held as the exact ratio: pin the verdict and that the stored ratio is the reference's
             match reference_ratio(
                 &raw_literal(text, &["activeSlotsCoeff"]).unwrap(),
                 PositiveUnit,
             ) {
                 Verdict::Ratio(n, d) => {
-                    assert_eq!(g.active_slots_coeff, n as f64 / d as f64);
+                    assert_eq!(
+                        (
+                            g.active_slots_coeff.numerator(),
+                            g.active_slots_coeff.denominator()
+                        ),
+                        (n, d)
+                    );
                     (n, d)
                 }
                 _ => (0, 0),

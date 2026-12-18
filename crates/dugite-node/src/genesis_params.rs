@@ -26,8 +26,8 @@ use dugite_primitives::time::GenesisSlotLength;
 pub struct GenesisParams {
     /// Security parameter `k` from the Shelley genesis.
     pub security_param_k: u64,
-    /// Active slot coefficient `f` from the Shelley genesis.
-    pub active_slot_coeff: f64,
+    /// Active slot coefficient `f` from the Shelley genesis, the exact reduced ratio.
+    pub active_slot_coeff: (u64, u64),
     /// Shelley-era slot length, exact (mainnet: 1 s).
     pub slot_length: GenesisSlotLength,
     /// Genesis window `sgen = ceil(3k/f)` in slots.
@@ -50,7 +50,7 @@ impl GenesisParams {
     /// only matters near the wall-clock present).
     pub fn from_network(
         security_param_k: u64,
-        active_slot_coeff: f64,
+        active_slot_coeff: (u64, u64),
         slot_length: GenesisSlotLength,
         min_big_ledger_peers: usize,
         options: LowLevelGenesisOptions,
@@ -85,7 +85,7 @@ mod tests {
         // Mainnet/preprod: k=2160, f=0.05, 1 s slots.
         let p = GenesisParams::from_network(
             2160,
-            0.05,
+            (1, 20),
             GenesisSlotLength::from_secs(1),
             5,
             Default::default(),
@@ -105,7 +105,7 @@ mod tests {
         // (the old hardcoded 129 600 was a mainnet value).
         let p = GenesisParams::from_network(
             432,
-            0.05,
+            (1, 20),
             GenesisSlotLength::from_secs(1),
             5,
             Default::default(),
@@ -119,7 +119,7 @@ mod tests {
         // Local devnet shape: k=10, f=0.1, 1 s slots.
         let p = GenesisParams::from_network(
             10,
-            0.1,
+            (1, 10),
             GenesisSlotLength::from_secs(1),
             5,
             Default::default(),

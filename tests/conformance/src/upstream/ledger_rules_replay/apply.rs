@@ -70,8 +70,8 @@ pub fn import_state(imp: ImpState) -> (LedgerState, Option<u64>) {
     });
     state.set_update_quorum(5);
     state.set_shelley_transition(0, 0, IMP_NETWORK_MAGIC);
-    state.epochs.protocol_params.active_slots_coeff = IMP_ACTIVE_SLOTS_COEFF;
-    state.epochs.prev_protocol_params.active_slots_coeff = IMP_ACTIVE_SLOTS_COEFF;
+    state.epochs.protocol_params.active_slots_coeff = IMP_ACTIVE_SLOTS_COEFF.clone();
+    state.epochs.prev_protocol_params.active_slots_coeff = IMP_ACTIVE_SLOTS_COEFF.clone();
     state.finalise_genesis_derived_windows();
     state.node_network = Some(NetworkId::Testnet);
     state.max_lovelace_supply = IMP_MAX_LOVELACE_SUPPLY;

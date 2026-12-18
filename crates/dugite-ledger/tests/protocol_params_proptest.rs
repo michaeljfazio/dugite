@@ -464,7 +464,7 @@ proptest! {
 //
 // Note: `ProtocolParameters` does not derive `PartialEq` (because `f64`
 // fields prevent a derived `Eq`). We compare each field individually. The
-// `active_slots_coeff` field is an `f64` and uses `==` comparison — since
+// `active_slots_coeff` field is an exact `Rational` and uses `==` comparison — since
 // we are performing an exact clone with no arithmetic, bit-identical
 // floating-point equality is correct here.
 
@@ -670,13 +670,13 @@ proptest! {
             "max_block_ex_units changed after single-field update"
         );
 
-        // ── Verify: active_slots_coeff unchanged (f64 exact equality) ────────
+        // ── Verify: active_slots_coeff unchanged (exact equality) ────────
         // We are cloning without arithmetic, so bit-identical equality holds.
         prop_assert!(
             updated.active_slots_coeff == original.active_slots_coeff,
             "active_slots_coeff changed: {} -> {}",
-            original.active_slots_coeff,
-            updated.active_slots_coeff
+            original.active_slots_coeff.numerator as f64 / original.active_slots_coeff.denominator as f64,
+            updated.active_slots_coeff.numerator as f64 / updated.active_slots_coeff.denominator as f64
         );
     }
 }
