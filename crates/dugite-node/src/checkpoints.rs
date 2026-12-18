@@ -6,15 +6,25 @@
 //! hash of the raw file bytes (`CheckpointsFileHash`). Duplicate block
 //! numbers are a parse error (cardano-node `Cardano.Node.Protocol.Checkpoints`).
 //!
-//! The resulting map is installed on `OuroborosPraos` and enforced in
-//! `validate_header` for every header in BOTH consensus modes — exactly
-//! cardano-node's `validateIfCheckpoint` semantics (after the block-number
-//! and slot envelope checks, before additional checks).
+//! The resulting map is installed on `OuroborosPraos` with `set_checkpoints`.
+//!
+//! cardano-node REJECTS a header whose block number is checkpointed and whose hash differs
+//! (`validateIfCheckpoint`, called from `validateEnvelope`, ouroboros-consensus 5.5.0.0
+//! `Ouroboros.Consensus.HeaderValidation`). dugite does NOT do that on the sync path:
+//! `Praos::validate_header`, the one function that reads the map, has no production caller,
+//! and the `validate_header_full*` family the sync path runs never consults it. The file is
+//! loaded, its hash pinned, and the map installed, but nothing is enforced; startup says so
+//! ([`NOT_ENFORCED_WARNING`]; the test is `tests/checkpoints_warning.rs`).
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use dugite_primitives::hash::Hash32;
+
+/// What the node logs at startup when a checkpoints file is configured.
+pub const NOT_ENFORCED_WARNING: &str =
+    "checkpoints file loaded but checkpoints are not enforced: a chain whose block at a \
+     checkpointed height has a different hash is not rejected";
 
 /// Load and validate a checkpoints file.
 ///
@@ -69,6 +79,11 @@ pub fn load_checkpoints(
             return Err(format!("duplicate checkpoint for block number {block_no}"));
         }
     }
+    tracing::warn!(
+        path = %path.display(),
+        checkpoints = map.len(),
+        "{NOT_ENFORCED_WARNING}"
+    );
     Ok(map)
 }
 

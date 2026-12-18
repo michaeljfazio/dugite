@@ -8,7 +8,7 @@ configs in (see [cardano-node 11.2 enveloped configs](#cardano-node-112-envelope
 
 ## Configuration File Format
 
-The configuration file uses PascalCase keys (matching the cardano-node convention). This is `config/preview/config.json` as shipped in the repository:
+The configuration file uses PascalCase keys (matching the cardano-node convention). The files shipped under `config/<network>/` are cardano-node 11.2.4's own, in the `cardano-config` envelope (see [cardano-node 11.2 enveloped configs](#cardano-node-112-enveloped-configs)); `config/cardano-node-release.manifest` pins them. This is the same kind of file in the flat form, the one dugite shipped before:
 
 ```json
 {
@@ -108,10 +108,10 @@ These parameters control the P2P peer governor's target counts, matching the car
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `TargetNumberOfRootPeers` | integer | 60 | Target number of root peers (bootstrap + local + public roots) |
+| `TargetNumberOfRootPeers` | integer | 60 (100 for a block producer) | Target number of root peers (bootstrap + local + public roots) |
 | `TargetNumberOfActivePeers` | integer | 20 | Target number of active (hot) peers — fully syncing with ChainSync + BlockFetch |
 | `TargetNumberOfEstablishedPeers` | integer | 30 | Target number of established (warm) peers — TCP connected, keepalive running |
-| `TargetNumberOfKnownPeers` | integer | 150 | Target number of known (cold) peers in the peer table |
+| `TargetNumberOfKnownPeers` | integer | 150 (100 for a block producer) | Target number of known (cold) peers in the peer table |
 | `TargetNumberOfActiveBigLedgerPeers` | integer | 5 | Target number of active big ledger peers (high-stake SPOs, prioritised during sync) |
 | `TargetNumberOfEstablishedBigLedgerPeers` | integer | 10 | Target number of established big ledger peers |
 | `TargetNumberOfKnownBigLedgerPeers` | integer | 15 | Target number of known big ledger peers |
@@ -194,7 +194,7 @@ the upstream defaults.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `CheckpointsFile` | string | none | Path to a lightweight-checkpoints JSON file (`{"checkpoints":[{"blockNo":N,"hash":"<hex>"},...]}`), resolved relative to the config file's directory. Checkpoints are enforced for every header in **both** consensus modes |
+| `CheckpointsFile` | string | none | Path to a lightweight-checkpoints JSON file (`{"checkpoints":[{"blockNo":N,"hash":"<hex>"},...]}`), resolved relative to the config file's directory. dugite loads and hash-checks the file but does **not** enforce it yet (cardano-node rejects a header whose block number is checkpointed and whose hash differs); startup logs a warning saying so |
 | `CheckpointsFileHash` | string | none | Blake2b-256 hex of the checkpoints file bytes. A mismatch is a fatal startup error |
 
 ### Connection Management

@@ -8,8 +8,7 @@ The topology file defines the peers that the node connects to. Dugite supports t
 {
   "bootstrapPeers": [
     { "address": "backbone.cardano.iog.io", "port": 3001 },
-    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 },
-    { "address": "backbone.mainnet.emurgornd.com", "port": 3001 }
+    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 }
   ],
   "localRoots": [
     {
@@ -120,7 +119,11 @@ After the node syncs past the `useLedgerAfterSlot` slot, it discovers peers from
 ```
 
 Set to a negative value or omit to disable ledger peer discovery. `0` enables it
-immediately — which is what the shipped `config/mainnet/topology.json` uses.
+immediately. The shipped topologies are cardano-node 11.2.4's, and use the slot
+that release uses for each network (mainnet 200620811, preview 125712163,
+preprod 136598413): until the ledger reaches it, big ledger peers come from the
+peer snapshot, not from a ledger state old enough to list pools that have since
+retired.
 
 ### Peer Snapshot File
 
@@ -154,7 +157,8 @@ Legacy producers are registered as untrusted, non-advertised peers. Prefer
 ## Example Topologies
 
 These are the topology files shipped in the repository under
-`config/<network>/topology.json`.
+`config/<network>/topology.json`. They are cardano-node 11.2.4's own files, byte for byte
+(`config/cardano-node-release.manifest` pins them).
 
 ### Preview Testnet Relay
 
@@ -166,15 +170,11 @@ These are the topology files shipped in the repository under
   "localRoots": [
     { "accessPoints": [], "advertise": false, "trustable": false, "valency": 1 }
   ],
+  "peerSnapshotFile": "peer-snapshot.json",
   "publicRoots": [
-    {
-      "accessPoints": [
-        { "address": "preview-node.play.dev.cardano.org", "port": 3001 }
-      ],
-      "advertise": false
-    }
+    { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 102729600
+  "useLedgerAfterSlot": 125712163
 }
 ```
 
@@ -188,15 +188,11 @@ These are the topology files shipped in the repository under
   "localRoots": [
     { "accessPoints": [], "advertise": false, "trustable": false, "valency": 1 }
   ],
+  "peerSnapshotFile": "peer-snapshot.json",
   "publicRoots": [
-    {
-      "accessPoints": [
-        { "address": "preprod-node.play.dev.cardano.org", "port": 3001 }
-      ],
-      "advertise": false
-    }
+    { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 76723200
+  "useLedgerAfterSlot": 136598413
 }
 ```
 
@@ -206,21 +202,16 @@ These are the topology files shipped in the repository under
 {
   "bootstrapPeers": [
     { "address": "backbone.cardano.iog.io", "port": 3001 },
-    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 },
-    { "address": "backbone.mainnet.emurgornd.com", "port": 3001 }
+    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 }
   ],
-  "localRoots": [],
+  "localRoots": [
+    { "accessPoints": [], "advertise": false, "trustable": false, "valency": 1 }
+  ],
+  "peerSnapshotFile": "peer-snapshot.json",
   "publicRoots": [
-    {
-      "accessPoints": [
-        { "address": "backbone.cardano.iog.io", "port": 3001 },
-        { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 }
-      ],
-      "advertise": false
-    }
+    { "accessPoints": [], "advertise": false }
   ],
-  "useLedgerAfterSlot": 0,
-  "peerSnapshotFile": "peer-snapshot.json"
+  "useLedgerAfterSlot": 200620811
 }
 ```
 

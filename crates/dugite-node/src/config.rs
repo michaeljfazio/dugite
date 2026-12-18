@@ -767,6 +767,90 @@ fn default_network() -> NetworkId {
     NetworkId::Mainnet
 }
 
+/// Whether this node forges. cardano-node's `hasProtocolFile` (`Cardano.Node.Types`, cardano-node
+/// 11.2.4): any protocol file given (dugite's are the KES key, VRF key and operational
+/// certificate) makes the node a block producer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeRole {
+    Relay,
+    BlockProducer,
+}
+
+impl NodeRole {
+    /// The role `POM.hs` `makeNodeConfiguration` (L867-872) picks from the protocol files.
+    pub fn from_protocol_files(
+        kes_key: Option<&Path>,
+        vrf_key: Option<&Path>,
+        operational_certificate: Option<&Path>,
+    ) -> Self {
+        if kes_key.is_some() || vrf_key.is_some() || operational_certificate.is_some() {
+            NodeRole::BlockProducer
+        } else {
+            NodeRole::Relay
+        }
+    }
+}
+
+static NODE_ROLE: std::sync::OnceLock<NodeRole> = std::sync::OnceLock::new();
+
+/// Record the node's role, once, before the configuration is read, so every later read of
+/// the file (the start-up read and the SIGHUP reload) applies the same role's defaults.
+pub fn set_node_role(role: NodeRole) {
+    let _ = NODE_ROLE.set(role);
+}
+
+/// The role recorded by [`set_node_role`]; a relay until one is.
+pub fn node_role() -> NodeRole {
+    NODE_ROLE.get().copied().unwrap_or(NodeRole::Relay)
+}
+
+impl NodeConfig {
+    /// The configuration read the way `run_node` reads it: the node's role is recorded from
+    /// its protocol-file arguments first (so this read and every later one, the SIGHUP reload
+    /// included, give a producer a producer's peer-target defaults), then the file is loaded.
+    pub fn load_for_startup(
+        path: &Path,
+        kes_key: Option<&Path>,
+        vrf_key: Option<&Path>,
+        operational_certificate: Option<&Path>,
+    ) -> Result<Self> {
+        set_node_role(NodeRole::from_protocol_files(
+            kes_key,
+            vrf_key,
+            operational_certificate,
+        ));
+        Self::load(path)
+    }
+}
+
+/// `Ouroboros.defaultDeadlineTargets` (ouroboros-network 2.1.1.0, revision f4bf3dd0,
+/// `Ouroboros/Network/Diffusion/Configuration.hs` L64-75) is the only default that depends on
+/// the role:
+///
+/// ```haskell
+/// targetNumberOfRootPeers  = case bp of { BlockProducer -> 100; Relay -> 60  },
+/// targetNumberOfKnownPeers = case bp of { BlockProducer -> 100; Relay -> 150 },
+/// targetNumberOfEstablishedPeers = 30, targetNumberOfActivePeers = 20,
+/// targetNumberOfKnownBigLedgerPeers = 15, targetNumberOfEstablishedBigLedgerPeers = 10,
+/// targetNumberOfActiveBigLedgerPeers = 5
+/// ```
+///
+/// The relay values are the serde defaults; a block producer's root and known targets are
+/// written into a document that does not state them (`POM.hs` `<>!`: a stated value wins).
+/// The sync targets (`Cardano.defaultSyncTargets`, cardano-diffusion 1.4.1.0,
+/// `Cardano/Network/Diffusion/Configuration.hs` L55-64: 0/150/10/5, BLP 100/40/30) and
+/// `MinBigLedgerPeersForTrustedState` (`defaultNumberOfBigLedgerPeers` = 5) do not depend on it.
+fn apply_role_defaults(flat: &mut serde_json::Value, role: NodeRole) {
+    if role != NodeRole::BlockProducer {
+        return;
+    }
+    if let Some(obj) = flat.as_object_mut() {
+        for key in ["TargetNumberOfRootPeers", "TargetNumberOfKnownPeers"] {
+            obj.entry(key).or_insert(serde_json::json!(100));
+        }
+    }
+}
+
 fn default_root_peers() -> usize {
     60
 }
@@ -1045,7 +1129,8 @@ impl NodeConfig {
     ///
     /// `maxMajorProtVer` is derived from this: nodes that claim ProtVer 11 will accept
     /// blocks with on-chain ProtVer <= 11; those claiming ProtVer 12 accept <= 12.
-    /// For preview testnet (Dijkstra active, ProtVer 12), set ExperimentalHardForksEnabled=true.
+    /// cardano-node 11.2.4 ships `ExperimentalHardForksEnabled: false` on every network, preview
+    /// included; `true` also needs a Dijkstra genesis (`config_envelope::read_testing`).
     pub fn node_protocol_version(&self) -> ProtocolVersion {
         if self.experimental_hard_forks_enabled {
             ProtocolVersion {
@@ -1122,11 +1207,20 @@ impl NodeConfig {
     ///   absent). Without them dugite used to start on built-in mainnet
     ///   parameters, with no error.
     pub fn from_document(doc: serde_json::Value) -> Result<Self> {
+        Self::from_document_for_role(doc, node_role())
+    }
+
+    /// [`NodeConfig::from_document`] for a node of the given role.
+    ///
+    /// The role decides the deadline targets a configuration that does not state them gets
+    /// ([`apply_role_defaults`]). A target the document states is never touched.
+    pub fn from_document_for_role(mut doc: serde_json::Value, role: NodeRole) -> Result<Self> {
         if crate::config_envelope::is_envelope(&doc) {
-            let envelope = crate::config_envelope::read_envelope(&doc)?;
+            let mut envelope = crate::config_envelope::read_envelope(&doc)?;
             for warning in &envelope.warnings {
                 tracing::warn!("node configuration: {warning}");
             }
+            apply_role_defaults(&mut envelope.flat, role);
             let config: Self = serde_json::from_value(envelope.flat)
                 .context("Failed to read the enveloped configuration")?;
             tracing::info!(
@@ -1136,6 +1230,7 @@ impl NodeConfig {
             );
             Ok(config)
         } else {
+            apply_role_defaults(&mut doc, role);
             let config: Self = serde_json::from_value(doc)?;
             config.require_genesis_files()?;
             Ok(config)
@@ -2513,7 +2608,11 @@ mod tests {
     #[test]
     fn load_refuses_a_flat_config_without_any_one_genesis_file() {
         let shipped: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(repo_root().join("config/preprod/config.json")).unwrap(),
+            &std::fs::read_to_string(
+                repo_root()
+                    .join("crates/dugite-node/tests/fixtures/flat-config/preprod.config.json"),
+            )
+            .unwrap(),
         )
         .unwrap();
         for key in [
@@ -2590,11 +2689,13 @@ mod tests {
             if !path.exists() {
                 continue;
             }
-            // The setting lives under `Protocol` (or at the top level).
+            // The setting lives under `Configuration.Protocol` in an envelope,
+            // under `Protocol` or at the top level in the flat form.
             let json: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            let configured = json["Protocol"]["RequiresNetworkMagic"]
+            let configured = json["Configuration"]["Protocol"]["RequiresNetworkMagic"]
                 .as_str()
+                .or_else(|| json["Protocol"]["RequiresNetworkMagic"].as_str())
                 .or_else(|| json["RequiresNetworkMagic"].as_str())
                 // absent: the node's default (`default_requires_network_magic`)
                 .or(Some("RequiresMagic"));
@@ -2782,6 +2883,121 @@ ConwayGenesisHash = "dd"
         assert_eq!(
             (t.soft.as_nanos(), t.hard.as_nanos(), t.capacity.as_nanos()),
             (2_000_000_000, 3_500_000_000, 9_000_000_000)
+        );
+    }
+
+    // ── Peer-target defaults per role (cardano-node 11.2.4 `POM.hs` L867-872) ─────────
+
+    const GENESIS_FILES: &str = r#""ByronGenesisFile": "b.json", "ShelleyGenesisFile": "s.json",
+        "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json""#;
+
+    fn flat_doc(extra: &str) -> serde_json::Value {
+        serde_json::from_str(&format!("{{{GENESIS_FILES}{extra}}}")).unwrap()
+    }
+
+    fn deadline_targets(c: &NodeConfig) -> [usize; 7] {
+        [
+            c.target_number_of_root_peers,
+            c.target_number_of_known_peers,
+            c.target_number_of_established_peers,
+            c.target_number_of_active_peers,
+            c.target_number_of_known_big_ledger_peers,
+            c.target_number_of_established_big_ledger_peers,
+            c.target_number_of_active_big_ledger_peers,
+        ]
+    }
+
+    fn sync_targets(c: &NodeConfig) -> [usize; 8] {
+        [
+            c.sync_target_number_of_root_peers,
+            c.sync_target_number_of_known_peers,
+            c.sync_target_number_of_established_peers,
+            c.sync_target_number_of_active_peers,
+            c.sync_target_number_of_known_big_ledger_peers,
+            c.sync_target_number_of_established_big_ledger_peers,
+            c.sync_target_number_of_active_big_ledger_peers,
+            c.min_big_ledger_peers_for_trusted_state,
+        ]
+    }
+
+    /// `defaultDeadlineTargets Relay` (root 60, known 150, established 30, active 20, BLP
+    /// 15/10/5), `defaultSyncTargets` (0/150/10/5, BLP 100/40/30) and
+    /// `defaultNumberOfBigLedgerPeers` (5).
+    #[test]
+    fn a_relay_without_targets_gets_the_relay_defaults() {
+        let c = NodeConfig::from_document_for_role(flat_doc(""), NodeRole::Relay).unwrap();
+        assert_eq!(deadline_targets(&c), [60, 150, 30, 20, 15, 10, 5]);
+        assert_eq!(sync_targets(&c), [0, 150, 10, 5, 100, 40, 30, 5]);
+    }
+
+    /// `defaultDeadlineTargets BlockProducer`: root 100 and known 100, the rest as a relay's.
+    #[test]
+    fn a_block_producer_without_targets_gets_the_block_producer_defaults() {
+        let c = NodeConfig::from_document_for_role(flat_doc(""), NodeRole::BlockProducer).unwrap();
+        assert_eq!(deadline_targets(&c), [100, 100, 30, 20, 15, 10, 5]);
+        assert_eq!(sync_targets(&c), [0, 150, 10, 5, 100, 40, 30, 5]);
+    }
+
+    /// `POM.hs` `<>!`: a target the file states wins over the role's default.
+    #[test]
+    fn the_config_file_overrides_the_role_defaults() {
+        let extra = r#", "TargetNumberOfRootPeers": 7, "TargetNumberOfKnownPeers": 9"#;
+        for role in [NodeRole::Relay, NodeRole::BlockProducer] {
+            let c = NodeConfig::from_document_for_role(flat_doc(extra), role).unwrap();
+            assert_eq!(
+                (
+                    c.target_number_of_root_peers,
+                    c.target_number_of_known_peers
+                ),
+                (7, 9),
+                "{role:?}"
+            );
+        }
+    }
+
+    /// The same override through a `cardano-config` envelope, whose key is the
+    /// `Deadline`-prefixed one.
+    #[test]
+    fn an_enveloped_config_overrides_the_role_defaults_too() {
+        let doc = serde_json::json!({
+            "Version": 2,
+            "Configuration": {
+                "Network": {"DeadlineTargetNumberOfRootPeers": 7},
+                "Protocol": {
+                    "ByronGenesisFile": "b.json", "ByronGenesisHash": "00",
+                    "ShelleyGenesisFile": "s.json", "ShelleyGenesisHash": "00",
+                    "AlonzoGenesisFile": "a.json", "AlonzoGenesisHash": "00",
+                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00"
+                }
+            }
+        });
+        let c = NodeConfig::from_document_for_role(doc, NodeRole::BlockProducer).unwrap();
+        assert_eq!(c.target_number_of_root_peers, 7, "stated: kept");
+        assert_eq!(
+            c.target_number_of_known_peers, 100,
+            "not stated: the producer's"
+        );
+    }
+
+    /// `hasProtocolFile`: any protocol file makes the node a block producer.
+    #[test]
+    fn any_protocol_file_makes_a_block_producer() {
+        let f = Some(Path::new("k"));
+        assert_eq!(
+            NodeRole::from_protocol_files(None, None, None),
+            NodeRole::Relay
+        );
+        assert_eq!(
+            NodeRole::from_protocol_files(f, None, None),
+            NodeRole::BlockProducer
+        );
+        assert_eq!(
+            NodeRole::from_protocol_files(None, f, None),
+            NodeRole::BlockProducer
+        );
+        assert_eq!(
+            NodeRole::from_protocol_files(None, None, f),
+            NodeRole::BlockProducer
         );
     }
 }

@@ -3133,9 +3133,11 @@ impl Node {
         }
 
         // Lightweight checkpoints (cardano-node CheckpointsFile): loaded once
-        // at startup and enforced for every header in BOTH consensus modes
-        // (validateIfCheckpoint). Path resolves relative to the config file's
-        // directory. A parse error or file-hash mismatch is fatal.
+        // at startup. cardano-node enforces them (validateIfCheckpoint); dugite
+        // does NOT yet: `Praos::validate_header`, the only reader of the map, has
+        // no production caller (load_checkpoints logs a warning saying so). Path
+        // resolves relative to the config file's directory. A parse error or
+        // file-hash mismatch is fatal.
         if let Some(ref cp_file) = args.config.checkpoints_file {
             let cp_dir = args
                 .config_path

@@ -177,6 +177,10 @@ spec:
               mountPath: /etc/dugite/topology.json
               subPath: topology.json
               readOnly: true
+            - name: topology
+              mountPath: /etc/dugite/peer-snapshot.json
+              subPath: peer-snapshot.json
+              readOnly: true
             - name: node-config
               mountPath: /etc/dugite/config.json
               subPath: config.json

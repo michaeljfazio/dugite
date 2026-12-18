@@ -8,12 +8,36 @@ chart.
 
 | Path | Purpose |
 |------|---------|
-| `mainnet/` | Cardano mainnet config, topology, and four genesis files. |
-| `preview/` | Cardano preview testnet config, topology, and genesis files. |
-| `preprod/` | Cardano preprod testnet config, topology, and genesis files. |
+| `mainnet/` | Cardano mainnet config, topology, peer snapshot, and four genesis files. |
+| `preview/` | Cardano preview testnet config, topology, peer snapshot, and genesis files. |
+| `preprod/` | Cardano preprod testnet config, topology, peer snapshot, and genesis files. |
 | `bp-pair/` | Sandstone preview soak rig — paired dugite-BP + dugite-relay + Haskell-relay configs. References `preview/` genesis via `../preview/`. |
 | `monitoring/` | Grafana dashboard JSON, Prometheus scrape + alert rules. Consumed by `scripts/monitoring/start.sh`. |
 | `examples/` | Reusable example payloads (e.g. `pool-metadata.json`). |
+
+## Provenance: cardano-node 11.2.4
+
+`config.json`, `topology.json`, `peer-snapshot.json` and the four genesis files of
+`mainnet/`, `preview/` and `preprod/` are the files cardano-node 11.2.4
+(git rev `206291115de9cc2c6661827e60748468062f421b`) ships under
+`share/<network>/`. `cardano-node-release.manifest` pins each by sha256, and
+`crates/dugite-node/tests/shipped_network_files.rs` (plain `cargo test`) fails
+when one drifts. `config.json` is cardano-node's `cardano-config` envelope.
+
+`topology.json`, `peer-snapshot.json` and (mainnet, preview) `checkpoints.json` are the release's, byte for byte. Each
+`config.json` is too, except for:
+
+| File | Difference from the release | Why |
+|------|-----------------------------|-----|
+| `mainnet/config.json` | `Configuration.MetricsPort: 12800` added | dugite reads it (`resolve_metrics_port`); cardano-node ignores it. A port per network, so nodes on two networks do not collide on the built-in 12796 |
+| `preprod/config.json` | `Configuration.MetricsPort: 12799` added | same |
+
+`preview/cn-*.json` and `preprod/cn-*.json` are the same release files, for running
+cardano-node itself (the cross-validation scripts); `preprod/cn-preprod-oracle-config.json`
+is `config.json` with the Prometheus port moved to 12799. `mainnet/config-csj.json` and
+`bp-pair/` are dugite's own and are not part of the manifest.
+
+To move to a new release, see the header of `scripts/dev/regen-network-manifest.py`.
 
 Each network directory contains a stable `config.json` + `topology.json` pair
 plus four era genesis files (`byron-`, `shelley-`, `alonzo-`, `conway-`). The

@@ -17,6 +17,8 @@ docs/book/
 checkpoints.json
 # Test fixtures are published network files and must be tracked.
 !crates/dugite-node/tests/fixtures/**/checkpoints.json
+# The shipped network checkpoints are cardano-node's own, pinned by sha256.
+!config/*/checkpoints.json
 .monitoring-data/
 .dump/
 .DS_Store

@@ -60,11 +60,11 @@ http://localhost:12796/metrics
 
 ### Which port?
 
-The built-in fallback is **12796**, deliberately offset from cardano-node's 12798 so a dugite node and a Haskell node can co-exist on one host. The shipped per-network configs each pin a port explicitly, so in practice the port comes from the config file:
+The built-in fallback is **12796**, deliberately offset from cardano-node's 12798 so a dugite node and a Haskell node can co-exist on one host. The shipped mainnet and preprod configs pin a port explicitly (a `MetricsPort` key under `Configuration`, which dugite reads and cardano-node ignores), so that nodes on two networks do not collide; preview takes the built-in fallback:
 
 | Config | `MetricsPort` |
 |--------|---------------|
-| `config/preview/config.json` | 12796 |
+| `config/preview/config.json` | *(field absent)* 12796 |
 | `config/preprod/config.json` | 12799 |
 | `config/mainnet/config.json` | 12800 |
 | *(field absent)* | 12796 |

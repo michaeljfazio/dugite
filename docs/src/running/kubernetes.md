@@ -58,7 +58,7 @@ network:
   name: preview              # mainnet, preview, or preprod
   port: 3001                 # N2N port
   hostAddr: "0.0.0.0"
-  diffusionMode: InitiatorAndResponder  # use InitiatorOnly for BPs behind NAT
+  diffusionMode: null        # null = node default (InitiatorAndResponder); InitiatorOnly for BPs behind NAT
   peerSharing: null          # null = auto (on for relay, off for BP); set true/false to override
 ```
 
@@ -142,17 +142,17 @@ When `rpc.enabled` is true the deployment adds an `rpc` container port and the n
 ### Consensus mode (genesis sync) — #535
 
 ```yaml
-consensusMode: ""            # "" = praos (default); set "genesis" to opt in to Genesis sync
+consensusMode: ""            # "" = the config's ConsensusMode, GenesisMode on every network; "praos" or "genesis" overrides
 ```
 
-Currently the JSON config field `ConsensusMode` is not wired through to the runtime gate, so the chart passes the value via `--consensus-mode` on the CLI when set.
+The default Helm install runs **Genesis mode** (cardano-node 11.2.4's config for the network). `consensusMode` is passed via `--consensus-mode` when set and wins over the config; set `"praos"` to go back. Genesis mode is incomplete on main, so check the release notes before pointing a production node at it. The chart's topology is the release's too, with its peer snapshot mounted beside it, so a Genesis node has the big ledger peers it needs from the first start.
 
 ### Logging
 
 ```yaml
 logging:
-  minSeverity: Info          # Debug | Info | Notice | Warning | Error | Critical
-  rustLog: "info"            # tracing_subscriber EnvFilter directive
+  minSeverity: null          # null = node default (Info); Debug | Info | Notice | Warning | Error | Critical
+  rustLog: null              # tracing_subscriber EnvFilter directive (pod RUST_LOG defaults to "info")
   format: text               # text (human-readable) or json (structured for log shippers)
   noColor: true              # disable ANSI colors in container stdout
 ```
@@ -169,39 +169,37 @@ This is passed via `--liveness-threshold-secs`. Set to 0 to make `/live` always 
 
 ```yaml
 topology:
-  bootstrapPeers:
-    - address: preview-node.play.dev.cardano.org
-      port: 3001
-  localRoots: []
-  publicRoots:
-    - accessPoints:
-        - address: preview-node.play.dev.cardano.org
-          port: 3001
-      advertise: false
-  useLedgerAfterSlot: 102729600   # mainnet=0, preview=102729600, preprod=76723200
+  bootstrapPeers: null           # null = the release's value for network.name
+  localRoots: null
+  publicRoots: null
+  useLedgerAfterSlot: null       # release: mainnet=200620811, preview=125712163, preprod=136598413
 ```
+
+The base is cardano-node 11.2.4's topology for the network, with its `peer-snapshot.json` mounted beside it (the topology's `peerSnapshotFile` names it). A key you set replaces that key; the rest stays the release's.
 
 ### Peer targets and governor tuning
 
-These mirror cardano-node's defaults. Leave them alone unless you have a
-measured reason to change them.
+Unset (the default), these are not written to the config and the node applies cardano-node
+11.2.4's defaults for its role (a producer's root and known targets are 100/100, a relay's
+60/150; established 30, active 20, big-ledger 15/10/5). Set one only when you have a measured
+reason to change it; a value set here is written to `Configuration.Network` and wins.
 
 ```yaml
 network:
-  targetRootPeers: 60
-  targetActivePeers: 20
-  targetEstablishedPeers: 30
-  targetKnownPeers: 150
-  targetActiveBigLedgerPeers: 5
-  targetEstablishedBigLedgerPeers: 10
-  targetKnownBigLedgerPeers: 15
+  targetRootPeers: null
+  targetActivePeers: null
+  targetEstablishedPeers: null
+  targetKnownPeers: null
+  targetActiveBigLedgerPeers: null
+  targetEstablishedBigLedgerPeers: null
+  targetKnownBigLedgerPeers: null
 
-peerGovernor:
-  churnIntervalNormalSecs: 3300   # 55 min
-  churnIntervalSyncSecs: 900      # 15 min
-  stallDemotionCycles: 6          # each ~30s
-  errorDemotionThreshold: 5
+peerGovernor: {}                    # node defaults: churn 3300 s normal / 900 s sync
 ```
+
+The network ConfigMap is cardano-node 11.2.4's own config for the network (shipped in the
+chart as `files/<network>-config.json`, Genesis mode included); only the values above, when
+set, change it.
 
 ### Probes
 
@@ -287,8 +285,6 @@ topology:
       port: 3001
     - address: backbone.mainnet.cardanofoundation.org
       port: 3001
-    - address: backbone.mainnet.emurgornd.com
-      port: 3001
   localRoots:
     - accessPoints:
         - address: dugite-producer-dugite-node.default.svc.cluster.local
@@ -303,7 +299,7 @@ topology:
         - address: backbone.mainnet.cardanofoundation.org
           port: 3001
       advertise: false
-  useLedgerAfterSlot: 0
+  useLedgerAfterSlot: 200620811
 ```
 
 ### Relay with Prometheus Operator
@@ -458,17 +454,17 @@ grpcurl -plaintext localhost:50051 list
 | `network.name` | `preview` | Network: `mainnet`, `preview`, `preprod` |
 | `network.magic` | `null` | Auto-derived from `network.name`; override only for private networks |
 | `network.port` | `3001` | N2N port |
-| `network.diffusionMode` | `InitiatorAndResponder` | `InitiatorOnly` for BPs behind NAT |
+| `network.diffusionMode` | `null` | Node default `InitiatorAndResponder`; `InitiatorOnly` for BPs behind NAT |
 | `network.peerSharing` | `null` | `true`/`false` to override the relay/BP default |
-| `network.targetActivePeers` | `20` | Peer governor targets (mirror cardano-node defaults) |
+| `network.targetActivePeers` | `null` | Peer governor targets (null = cardano-node 11.2.4's defaults for the role) |
 | `mithril.enabled` | `true` | Run Mithril import on first start |
 | `mithril.includeAncillary` | `true` | Download Haskell ledger state (~15 min bootstrap) |
 | `ledger.replayLimit` | `null` | Max blocks to replay (`null` = unlimited) |
 | `ledger.pipelineDepth` | `150` | ChainSync pipeline depth |
 | `storageProfile` | `high-memory` | `ultra-memory` / `high-memory` / `low-memory` / `minimal` |
-| `consensusMode` | `""` | Set `"genesis"` to opt in to Genesis sync (#535) |
+| `consensusMode` | `""` | Empty = the config's `ConsensusMode` (`GenesisMode` on every network); `"praos"` or `"genesis"` overrides |
 | `livenessThresholdSecs` | `600` | `/live` returns 503 after this idle window |
-| `experimentalHardForksEnabled` | `false` | Signal PV 11 0 in forged headers |
+| `experimentalHardForksEnabled` | `false` | Must stay `false`: `true` fails the render (the node refuses `ExperimentalHardForksEnabled` without a Dijkstra genesis, which the image does not ship) |
 | `persistence.enabled` | `true` | Enable persistent storage |
 | `persistence.size` | `100Gi` | Volume size |
 | `persistence.storageClass` | `""` | Blank = cluster default |
@@ -482,13 +478,13 @@ grpcurl -plaintext localhost:50051 list
 | `rpc.port` | `50051` | RPC port |
 | `rpc.service` | `false` | Expose RPC on the cluster Service |
 | `logging.format` | `text` | `text` or `json` |
-| `logging.minSeverity` | `Info` | `Debug` … `Critical` |
-| `logging.rustLog` | `info` | `EnvFilter` directive |
+| `logging.minSeverity` | `null` | `Debug` … `Critical` (null = node default, Info) |
+| `logging.rustLog` | `null` | `EnvFilter` directive (pod RUST_LOG defaults to `info`) |
 | `producer.existingSecret` | `""` | Secret with `kes.skey` / `vrf.skey` / `node.cert` |
 | `producer.kesKey` / `vrfKey` / `operationalCertificate` | `""` | Inline key material (chart creates the Secret). Prefer `existingSecret`. |
 | `networkPolicy.enabled` | `true` | Create the producer NetworkPolicy (`role=producer` only) |
-| `peerGovernor.churnIntervalNormalSecs` | `3300` | Churn interval in steady state |
-| `peerGovernor.churnIntervalSyncSecs` | `900` | Churn interval while syncing |
+| `peerGovernor.churnIntervalNormalSecs` | unset (3300) | Churn interval in steady state |
+| `peerGovernor.churnIntervalSyncSecs` | unset (900) | Churn interval while syncing |
 | `service.type` | `ClusterIP` | |
 | `serviceAccount.create` | `true` | |
 | `resources.requests.cpu` | `1` | CPU request |

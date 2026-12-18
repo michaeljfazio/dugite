@@ -1,10 +1,61 @@
 {{/*
   Network-specific node configuration.
-  Genesis files are bundled in the container image at /opt/dugite/config/.
-  The config file references genesis files using absolute paths to the image's
-  config dir, so the bundled config/{mainnet,preview,preprod}/*.json files are
-  the source of truth for the per-network genesis hashes.
+
+  The base is cardano-node 11.2.4's own configuration for the network, shipped byte for byte
+  as files/<network>-config.json (a copy of config/<network>/config.json; the
+  `shipped_network_files` test holds the two together and `helm_config_render` renders this
+  template against it). Genesis files and the checkpoints file are bundled in the container
+  image at /opt/dugite/config/<network>/, so only their paths are rewritten here, to
+  absolute ones. Nothing else changes unless a value below is set:
+
+    network.diffusionMode, network.peerSharing, network.target*  -> Configuration.Network
+    experimentalHardForksEnabled: true                            -> refused (see below)
+    logging.minSeverity / logging.rustLog, peerGovernor.*, rpc.*  -> dugite-only keys read
+    from inside Configuration (config_envelope.rs DUGITE_EXTENSION_KEYS)
+    metrics.port                                                  -> Configuration.MetricsPort
 */}}
+{{- $name := .Values.network.name -}}
+{{- $cfg := (.Files.Get (printf "files/%s-config.json" $name)) | fromJson -}}
+{{- $c := $cfg.Configuration -}}
+{{- $dir := printf "/opt/dugite/config/%s" $name -}}
+{{- range $key := list "ByronGenesisFile" "ShelleyGenesisFile" "AlonzoGenesisFile" "ConwayGenesisFile" "CheckpointsFile" -}}
+{{- if hasKey $c.Protocol $key -}}
+{{- $_ := set $c.Protocol $key (printf "%s/%s" $dir (get $c.Protocol $key)) -}}
+{{- end -}}
+{{- end -}}
+{{- if not (hasKey $c "Network") -}}{{- $_ := set $c "Network" (dict) -}}{{- end -}}
+{{- $net := $c.Network -}}
+{{- with .Values.network.diffusionMode -}}{{- $_ := set $net "DiffusionMode" . -}}{{- end -}}
+{{- if ne (toString .Values.network.peerSharing) "<nil>" -}}{{- $_ := set $net "PeerSharing" .Values.network.peerSharing -}}{{- end -}}
+{{- range $pair := list
+      (list "targetRootPeers" "DeadlineTargetNumberOfRootPeers")
+      (list "targetActivePeers" "DeadlineTargetNumberOfActivePeers")
+      (list "targetEstablishedPeers" "DeadlineTargetNumberOfEstablishedPeers")
+      (list "targetKnownPeers" "DeadlineTargetNumberOfKnownPeers")
+      (list "targetActiveBigLedgerPeers" "DeadlineTargetNumberOfActiveBigLedgerPeers")
+      (list "targetEstablishedBigLedgerPeers" "DeadlineTargetNumberOfEstablishedBigLedgerPeers")
+      (list "targetKnownBigLedgerPeers" "DeadlineTargetNumberOfKnownBigLedgerPeers") -}}
+{{- $v := index $.Values.network (index $pair 0) -}}
+{{- if ne (toString $v) "<nil>" -}}{{- $_ := set $net (index $pair 1) $v -}}{{- end -}}
+{{- end -}}
+{{- if not $net -}}{{- $_ := unset $c "Network" -}}{{- end -}}
+{{- if .Values.experimentalHardForksEnabled -}}
+{{- fail "experimentalHardForksEnabled: true cannot be rendered: cardano-node and dugite both refuse a config with Testing.ExperimentalHardForksEnabled true and no Dijkstra genesis (cardano-config Testing.hs finalizeTesting), and this image ships none. Leave it false." -}}
+{{- end -}}
+{{- with .Values.logging.minSeverity -}}{{- $_ := set $c "MinSeverity" . -}}{{- end -}}
+{{- with .Values.logging.rustLog -}}{{- $_ := set $c "LogDirective" . -}}{{- end -}}
+{{- with .Values.peerGovernor -}}
+{{- range $pair := list
+      (list "churnIntervalNormalSecs" "ChurnIntervalNormalSecs")
+      (list "churnIntervalSyncSecs" "ChurnIntervalSyncSecs") -}}
+{{- if hasKey $.Values.peerGovernor (index $pair 0) -}}{{- $_ := set $c (index $pair 1) (index $.Values.peerGovernor (index $pair 0)) -}}{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.rpc .Values.rpc.enabled -}}
+{{- $_ := set $c "Rpc" (dict "Enabled" true "ListenAddr" (.Values.rpc.host | default "127.0.0.1") "Port" (.Values.rpc.port | default 50051)) -}}
+{{- end -}}
+{{- if not (hasKey $c "MetricsPort") -}}{{- $_ := set $c "MetricsPort" (.Values.metrics.port | default 12796) -}}{{- end -}}
+{{- if .Values.metrics.port -}}{{- $_ := set $c "MetricsPort" .Values.metrics.port -}}{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,45 +64,4 @@ metadata:
     {{- include "dugite-node.labels" . | nindent 4 }}
 data:
   config.json: |
-    {
-      "Network": {{ if eq .Values.network.name "mainnet" }}"Mainnet"{{ else }}"Testnet"{{ end }},
-      "NetworkMagic": {{ include "dugite-node.networkMagic" . }},
-      "Protocol": "Cardano",
-      "RequiresNetworkMagic": {{ if eq .Values.network.name "mainnet" }}"RequiresNoMagic"{{ else }}"RequiresMagic"{{ end }},
-      "DiffusionMode": {{ .Values.network.diffusionMode | default "InitiatorAndResponder" | quote }},
-      {{- if ne (toString .Values.network.peerSharing) "<nil>" }}
-      "PeerSharing": {{ .Values.network.peerSharing }},
-      {{- end }}
-      "TargetNumberOfRootPeers": {{ .Values.network.targetRootPeers | default 60 }},
-      "TargetNumberOfActivePeers": {{ .Values.network.targetActivePeers | default 20 }},
-      "TargetNumberOfEstablishedPeers": {{ .Values.network.targetEstablishedPeers | default 30 }},
-      "TargetNumberOfKnownPeers": {{ .Values.network.targetKnownPeers | default 150 }},
-      "TargetNumberOfActiveBigLedgerPeers": {{ .Values.network.targetActiveBigLedgerPeers | default 5 }},
-      "TargetNumberOfEstablishedBigLedgerPeers": {{ .Values.network.targetEstablishedBigLedgerPeers | default 10 }},
-      "TargetNumberOfKnownBigLedgerPeers": {{ .Values.network.targetKnownBigLedgerPeers | default 15 }},
-      "ByronGenesisFile": "/opt/dugite/config/{{ .Values.network.name }}/byron-genesis.json",
-      "ShelleyGenesisFile": "/opt/dugite/config/{{ .Values.network.name }}/shelley-genesis.json",
-      "AlonzoGenesisFile": "/opt/dugite/config/{{ .Values.network.name }}/alonzo-genesis.json",
-      "ConwayGenesisFile": "/opt/dugite/config/{{ .Values.network.name }}/conway-genesis.json",
-      "MinSeverity": {{ .Values.logging.minSeverity | default "Info" | quote }},
-      {{- if .Values.logging.rustLog }}
-      "LogDirective": {{ .Values.logging.rustLog | quote }},
-      {{- end }}
-      {{- if .Values.experimentalHardForksEnabled }}
-      "ExperimentalHardForksEnabled": true,
-      {{- end }}
-      {{- if .Values.peerGovernor }}
-      "ChurnIntervalNormalSecs": {{ .Values.peerGovernor.churnIntervalNormalSecs | default 3300 }},
-      "ChurnIntervalSyncSecs": {{ .Values.peerGovernor.churnIntervalSyncSecs | default 900 }},
-      "StallDemotionCycles": {{ .Values.peerGovernor.stallDemotionCycles | default 6 }},
-      "ErrorDemotionThreshold": {{ .Values.peerGovernor.errorDemotionThreshold | default 5 }},
-      {{- end }}
-      {{- if and .Values.rpc .Values.rpc.enabled }}
-      "Rpc": {
-        "Enabled": true,
-        "ListenAddr": {{ .Values.rpc.host | default "127.0.0.1" | quote }},
-        "Port": {{ .Values.rpc.port | default 50051 }}
-      },
-      {{- end }}
-      "MetricsPort": {{ .Values.metrics.port | default 12796 }}
-    }
+    {{- $cfg | toPrettyJson | nindent 4 }}
