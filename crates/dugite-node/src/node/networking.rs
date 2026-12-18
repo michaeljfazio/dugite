@@ -3320,6 +3320,118 @@ mod tests {
         assert!(pm.inner.get_peer(&shared).is_none());
     }
 
+    /// Every address class through both production entry points for ledger
+    /// relays, `add_ledger_peer` (ordinary ledger peers) and
+    /// `complete_big_ledger_peer_request` (big ledger peers; the test-only
+    /// `add_big_ledger_peer` inserts with no checks), with
+    /// `AllowNonPublicLedgerPeers` off (the default) and on. Off: every
+    /// non-public class, the node's own address and port 0 are refused. On:
+    /// the non-public classes are accepted, and the own address and port 0
+    /// are still refused. The public controls are accepted in both modes.
+    /// Checked on the peer set, not the predicate.
+    #[test]
+    fn every_address_class_through_both_ledger_paths_in_both_modes() {
+        // (class, address, accepted when off, accepted when on)
+        let own: SocketAddr = "1.0.0.9:3001".parse().unwrap();
+        let table: &[(&str, &str, bool, bool)] = &[
+            ("self", "1.0.0.9:3001", false, false),
+            ("rfc1918 10/8", "10.1.2.3:3001", false, true),
+            ("rfc1918 172.16/12 low", "172.16.0.1:3001", false, true),
+            ("rfc1918 172.16/12 high", "172.31.255.254:3001", false, true),
+            ("rfc1918 192.168/16", "192.168.1.1:3001", false, true),
+            ("loopback 127/8", "127.0.0.2:3001", false, true),
+            ("loopback ::1", "[::1]:3001", false, true),
+            ("link-local 169.254/16", "169.254.10.20:3001", false, true),
+            ("link-local fe80::/10", "[fe80::1]:3001", false, true),
+            ("link-local fe80::/10 high", "[febf::1]:3001", false, true),
+            ("unspecified 0.0.0.0", "0.0.0.0:3001", false, true),
+            ("unspecified ::", "[::]:3001", false, true),
+            ("this network 0/8", "0.1.2.3:3001", false, true),
+            ("cgnat 100.64/10 low", "100.64.0.1:3001", false, true),
+            ("cgnat 100.64/10 high", "100.127.255.254:3001", false, true),
+            ("multicast 224/4", "224.0.0.251:3001", false, true),
+            ("multicast ff00::/8", "[ff02::fb]:3001", false, true),
+            ("broadcast", "255.255.255.255:3001", false, true),
+            ("unique-local fc00::/7 fc", "[fc00::1]:3001", false, true),
+            (
+                "unique-local fc00::/7 fd",
+                "[fd12:3456::1]:3001",
+                false,
+                true,
+            ),
+            (
+                "documentation 2001:db8::/32",
+                "[2001:db8::1]:3001",
+                false,
+                true,
+            ),
+            ("documentation 192.0.2/24", "192.0.2.1:3001", false, true),
+            ("port 0, public v4", "1.1.1.1:0", false, false),
+            ("port 0, public v6", "[2606:4700::1111]:0", false, false),
+            ("public v4 control", "1.1.1.1:3001", true, true),
+            (
+                "public v4 control below cgnat",
+                "100.63.255.254:3001",
+                true,
+                true,
+            ),
+            (
+                "public v4 control above cgnat",
+                "100.128.0.1:3001",
+                true,
+                true,
+            ),
+            ("public v6 control", "[2606:4700::1111]:3001", true, true),
+        ];
+        for allow in [false, true] {
+            for &(class, addr, off, on) in table {
+                let addr: SocketAddr = addr.parse().unwrap();
+                let want = if allow { on } else { off };
+                let fresh = || {
+                    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+                    pm.set_local_addr(own);
+                    if allow {
+                        pm.set_allow_non_public_ledger_peers(true);
+                    }
+                    pm
+                };
+
+                let mut pm = fresh();
+                pm.add_ledger_peer(addr);
+                let known = pm.inner.get_peer(&addr);
+                assert_eq!(
+                    known.is_some(),
+                    want,
+                    "add_ledger_peer, {class} {addr}, allow={allow}"
+                );
+                if let Some(p) = known {
+                    assert_eq!(p.source, PeerSource::Ledger, "{class} {addr}");
+                }
+                assert!(pm.big_ledger_peers().is_empty(), "{class} {addr}");
+
+                let mut pm = fresh();
+                let added =
+                    pm.complete_big_ledger_peer_request(std::time::Instant::now(), answer(&[addr]));
+                assert_eq!(
+                    added == vec![addr],
+                    want,
+                    "big ledger peer answer, {class} {addr}, allow={allow}: {added:?}"
+                );
+                assert_eq!(
+                    pm.big_ledger_peers().contains(&addr),
+                    want,
+                    "big ledger peer set, {class} {addr}, allow={allow}"
+                );
+                assert_eq!(
+                    pm.inner.get_peer(&addr).is_some(),
+                    want,
+                    "known peers after the answer, {class} {addr}, allow={allow}"
+                );
+                assert!(added.is_empty() || added == vec![addr], "{added:?}");
+            }
+        }
+    }
+
     /// The disjointness check sees every kind of root: a big ledger peer
     /// forced in (the test-only `add_big_ledger_peer` bypasses the insertion
     /// rules) beside a local root, a configured peer and a bootstrap peer is

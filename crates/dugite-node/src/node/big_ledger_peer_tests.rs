@@ -1330,6 +1330,115 @@ fn the_deadline_targets_in_force_are_the_roles() {
 
 // ── AllowNonPublicLedgerPeers through Node::run ─────────────────────────────
 
+/// A tracing writer into a shared buffer.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+/// The start of the WARN `Node::run` logs when `AllowNonPublicLedgerPeers`
+/// is on.
+const ALLOW_NON_PUBLIC_WARN: &str = "AllowNonPublicLedgerPeers is on";
+
+/// `Node::run`'s WARN-level log until it knows a big ledger peer, with
+/// `AllowNonPublicLedgerPeers` set to `allow` (and a snapshot of private
+/// relays when it is on, public ones when it is off, so that a big ledger
+/// peer becoming known shows that `Node::run` passed the point where it
+/// logs). The capture is a subscriber scoped to the test's runtime thread,
+/// which polls `Node::run` (`block_on`); other tests' threads never write to
+/// it. tracing caches per call site, for the whole process, whether it is
+/// enabled, so the cache is rebuilt after the subscriber is installed:
+/// another test in the same process may have reached this `warn!` with no
+/// subscriber first (the way `checkpoints_warning.rs`'s line was hidden).
+fn node_run_warn_log(allow: bool, name: &'static str) -> String {
+    let buf = LogBuf::default();
+    let out = buf.clone();
+    with_hang_guard(name, move || async move {
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buf)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let mut h = prepared(String::new()).await;
+        let relays: Vec<SocketAddr> = if allow {
+            (0..SNAPSHOT_POOLS)
+                .map(|i| format!("10.7.0.{}:3001", 10 + i).parse().unwrap())
+                .collect()
+        } else {
+            snapshot_relays()
+        };
+        std::fs::write(
+            h.dir.path().join("peer-snapshot.json"),
+            peer_snapshot_at(h.node.network_magic, SNAPSHOT_SLOT, &relays),
+        )
+        .unwrap();
+        h.node.config.allow_non_public_ledger_peers = allow;
+        let pm = h.node.peer_manager.clone();
+        let wait = async {
+            loop {
+                if !pm.read().await.big_ledger_peers().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = wait => {}
+            () = tokio::time::sleep(Duration::from_secs(30)) => {
+                panic!("no big ledger peer became known")
+            }
+        }
+        assert_eq!(pm.read().await.allows_non_public_ledger_peers(), allow);
+    });
+    let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
+    log
+}
+
+/// With `AllowNonPublicLedgerPeers: true`, `Node::run` logs one WARN that
+/// the address check is off (a dugite-only key: cardano-node has no such
+/// filter to turn off).
+#[test]
+fn node_run_warns_when_allow_non_public_ledger_peers_is_on() {
+    let log = node_run_warn_log(true, "blp_run_warn_on");
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|l| l.contains(ALLOW_NON_PUBLIC_WARN))
+        .collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(lines[0].contains("WARN"), "{log}");
+    assert!(lines[0].contains("devnets only"), "{log}");
+    assert!(
+        !lines[0].contains('#'),
+        "no issue number in the log text: {log}"
+    );
+}
+
+/// With the flag off (the default), `Node::run` does not log that WARN.
+#[test]
+fn node_run_does_not_warn_when_allow_non_public_ledger_peers_is_off() {
+    let log = node_run_warn_log(false, "blp_run_warn_off");
+    assert!(!log.contains(ALLOW_NON_PUBLIC_WARN), "{log}");
+}
+
 /// A devnet whose pools register private relays: with
 /// `AllowNonPublicLedgerPeers` the running node learns them as big ledger
 /// peers (without it the address checks refuse them all; see
