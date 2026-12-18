@@ -185,17 +185,10 @@ fn chunk_roll_between_flush_and_compaction_loses_nothing() {
 
 /// EVERY public `ChainDB` method that appends a block to the volatile store
 /// (`grep -n "pub fn add_" crates/dugite-storage/src/chain_db.rs`: add_block,
-/// add_block_with_header, add_self_forged_block,
-/// add_self_forged_block_with_header, add_blocks_batch; `put_blocks_batch`
+/// add_block_with_header, add_blocks_batch; `put_blocks_batch`
 /// writes the ImmutableDB directly and never touches the WAL). A method added
 /// there must be added here.
-const APPEND_ENTRY_POINTS: [&str; 5] = [
-    "add_block",
-    "add_block_with_header",
-    "add_self_forged_block",
-    "add_self_forged_block_with_header",
-    "add_blocks_batch",
-];
+const APPEND_ENTRY_POINTS: [&str; 3] = ["add_block", "add_block_with_header", "add_blocks_batch"];
 
 /// Append block 11 (on top of block 10) through the named entry point.
 fn append_block_11(db: &mut ChainDB, entry_point: &str) {
@@ -211,14 +204,6 @@ fn append_block_11(db: &mut ChainDB, entry_point: &str) {
         }
         "add_block_with_header" => {
             db.add_block_with_header(hash, slot, number, prev, cbor, header)
-                .unwrap();
-        }
-        "add_self_forged_block" => {
-            db.add_self_forged_block(hash, slot, number, prev, cbor)
-                .unwrap();
-        }
-        "add_self_forged_block_with_header" => {
-            db.add_self_forged_block_with_header(hash, slot, number, prev, cbor, header)
                 .unwrap();
         }
         "add_blocks_batch" => {

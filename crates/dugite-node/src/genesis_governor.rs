@@ -95,6 +95,77 @@ fn suffix_at_imm_tip(
     }
 }
 
+/// A peer's candidate as Haskell's GDD reads it (`csCandidate`): the peer's
+/// chain from the immutable tip.
+///
+/// Haskell's ChainSync candidate contains the part of our chain the peer
+/// shares, so `sharedCandidatePrefix` (`Genesis/Governor.hs` L294-311,
+/// ouroboros-consensus 5.5.0.0) splits each candidate after the immutable tip
+/// and takes the common prefix of those suffixes. Our own selection is not
+/// one of the candidates: the LoE fragment is what the peers agree on, and a
+/// block of ours past the point where a peer's chain leaves it is not on it.
+///
+/// dugite keeps a peer's fragment from the point where its chain met ours
+/// (`frag.anchor`). This puts back the part below that point: our selection
+/// (`selection`, immutable tip exclusive, oldest first) up to the anchor when
+/// the anchor is on it, else the anchor's stored ancestry (`stored_parent`
+/// gives a VolatileDB block's entry and parent hash) down to the first block
+/// on the selection, or down to the end of the VolatileDB, which on any chain
+/// that can be adopted is the immutable tip (the rule `loe_trim` walks by).
+/// A fragment anchored at the immutable tip, at Origin, or at a block the
+/// VolatileDB does not hold is returned as it is, for
+/// [`shared_candidate_prefix`] to split at the immutable tip (Haskell: a
+/// candidate with no intersection is empty at the immutable tip).
+pub fn candidate_from_immutable_tip(
+    imm_tip: Option<(u64, [u8; 32])>,
+    selection: &[FragEntry],
+    stored_parent: impl Fn(&[u8; 32]) -> Option<(FragEntry, [u8; 32])>,
+    frag: &CandidateFragment,
+) -> CandidateFragment {
+    let FragAnchor::Point(a_slot, a_hash) = frag.anchor else {
+        return frag.clone();
+    };
+    if imm_tip == Some((a_slot, a_hash)) {
+        return frag.clone();
+    }
+    let imm_anchor = match imm_tip {
+        Some((slot, hash)) => FragAnchor::Point(slot, hash),
+        None => FragAnchor::Origin,
+    };
+    let on_selection = |hash: &[u8; 32]| selection.iter().position(|e| e.hash == *hash);
+    // The anchor's ancestry off the selection, newest first, and where it meets
+    // the selection (`None`: at the immutable tip).
+    let mut off_selection: Vec<FragEntry> = Vec::new();
+    let mut cur = a_hash;
+    let meets = loop {
+        if let Some(i) = on_selection(&cur) {
+            break Some(i);
+        }
+        if imm_tip.is_some_and(|(_, h)| h == cur) {
+            break None;
+        }
+        match stored_parent(&cur) {
+            Some((entry, parent)) => {
+                off_selection.push(entry);
+                cur = parent;
+            }
+            // The anchor itself is not stored: nothing to put back.
+            None if off_selection.is_empty() => return frag.clone(),
+            None => break None,
+        }
+    };
+    let mut entries: imbl::Vector<FragEntry> = match meets {
+        Some(i) => selection[..=i].iter().copied().collect(),
+        None => imbl::Vector::new(),
+    };
+    entries.extend(off_selection.into_iter().rev());
+    entries.append(frag.entries.clone());
+    CandidateFragment {
+        anchor: imm_anchor,
+        entries,
+    }
+}
+
 /// `sharedCandidatePrefix`: the longest common prefix of all candidate
 /// fragments (anchored at the immutable tip), plus the per-peer suffixes
 /// beyond it.
@@ -352,6 +423,104 @@ mod tests {
                 block_no: *slot,
             })
             .collect()
+    }
+
+    // ── candidate_from_immutable_tip ─────────────────────────────────────
+
+    fn entry(slot: u64, b: u8) -> FragEntry {
+        FragEntry {
+            slot,
+            hash: h(b),
+            block_no: slot,
+        }
+    }
+
+    fn hashes(f: &CandidateFragment) -> Vec<u8> {
+        f.entries.iter().map(|e| e.hash[0]).collect()
+    }
+
+    /// Our selection past the immutable tip (slot 10, 0xff): 11 12 13.
+    fn selection() -> Vec<FragEntry> {
+        vec![entry(11, 1), entry(12, 2), entry(13, 3)]
+    }
+
+    /// A stored fork off 11: 0xa2 (slot 14) then 0xa3 (slot 15).
+    fn stored(hash: &[u8; 32]) -> Option<(FragEntry, [u8; 32])> {
+        match hash[0] {
+            0xa2 => Some((entry(14, 0xa2), h(1))),
+            0xa3 => Some((entry(15, 0xa3), h(0xa2))),
+            // Its root's parent left the VolatileDB.
+            0xb1 => Some((entry(16, 0xb1), h(0x77))),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_peer_fragment_starting_on_our_selection_gets_our_prefix_up_to_its_anchor() {
+        let imm = Some((10, h(0xff)));
+        let f = frag(FragAnchor::Point(12, h(2)), &[(20, 0xc1)]);
+        let c = candidate_from_immutable_tip(imm, &selection(), stored, &f);
+        assert_eq!(c.anchor, FragAnchor::Point(10, h(0xff)));
+        assert_eq!(hashes(&c), vec![1, 2, 0xc1], "13 is ours alone");
+        let sp = shared_candidate_prefix(imm, &[(addr(1), c)]);
+        assert_eq!(sp.prefix.len(), 3);
+    }
+
+    #[test]
+    fn a_peer_fragment_starting_off_our_selection_gets_its_stored_ancestry() {
+        let imm = Some((10, h(0xff)));
+        let f = frag(FragAnchor::Point(15, h(0xa3)), &[(21, 0xc2)]);
+        let c = candidate_from_immutable_tip(imm, &selection(), stored, &f);
+        assert_eq!(c.anchor, FragAnchor::Point(10, h(0xff)));
+        assert_eq!(hashes(&c), vec![1, 0xa2, 0xa3, 0xc2]);
+    }
+
+    #[test]
+    fn a_stored_ancestry_that_leaves_the_volatile_db_meets_the_immutable_tip() {
+        let imm = Some((10, h(0xff)));
+        let f = frag(FragAnchor::Point(16, h(0xb1)), &[(22, 0xc3)]);
+        let c = candidate_from_immutable_tip(imm, &selection(), stored, &f);
+        assert_eq!(c.anchor, FragAnchor::Point(10, h(0xff)));
+        assert_eq!(hashes(&c), vec![0xb1, 0xc3]);
+    }
+
+    #[test]
+    fn a_stored_ancestry_reaching_the_immutable_tip_stops_there() {
+        let imm = Some((10, h(0xff)));
+        // The immutable tip's block is still in the VolatileDB (not yet
+        // collected): the walk stops at it all the same.
+        let reach = |hash: &[u8; 32]| match hash[0] {
+            0xd1 => Some((entry(17, 0xd1), h(0xff))),
+            0xff => Some((entry(10, 0xff), h(0xfe))),
+            0xfe => Some((entry(9, 0xfe), h(0xfd))),
+            _ => None,
+        };
+        let f = frag(FragAnchor::Point(17, h(0xd1)), &[(23, 0xc4)]);
+        let c = candidate_from_immutable_tip(imm, &selection(), reach, &f);
+        assert_eq!(c.anchor, FragAnchor::Point(10, h(0xff)));
+        assert_eq!(hashes(&c), vec![0xd1, 0xc4]);
+    }
+
+    #[test]
+    fn fragments_at_the_immutable_tip_at_origin_or_off_the_volatile_db_are_kept() {
+        let imm = Some((10, h(0xff)));
+        for f in [
+            frag(FragAnchor::Point(10, h(0xff)), &[(11, 1)]),
+            frag(FragAnchor::Origin, &[(9, 9), (10, 0xff), (11, 1)]),
+            frag(FragAnchor::Point(5, h(0x55)), &[(6, 6)]),
+        ] {
+            let c = candidate_from_immutable_tip(imm, &selection(), stored, &f);
+            assert_eq!(c.anchor, f.anchor);
+            assert_eq!(hashes(&c), hashes(&f));
+        }
+    }
+
+    #[test]
+    fn with_the_immutable_tip_at_origin_the_candidate_is_anchored_at_origin() {
+        let f = frag(FragAnchor::Point(11, h(1)), &[(30, 0xc5)]);
+        let c = candidate_from_immutable_tip(None, &selection(), stored, &f);
+        assert_eq!(c.anchor, FragAnchor::Origin);
+        assert_eq!(hashes(&c), vec![1, 0xc5]);
     }
 
     // ── sharedCandidatePrefix ────────────────────────────────────────────

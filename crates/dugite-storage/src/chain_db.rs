@@ -540,42 +540,6 @@ impl ChainDB {
         Ok(extended)
     }
 
-    /// Add a block the LOCAL node forged, bypassing the Limit on Eagerness
-    /// (the node's own production extends its selection unconditionally).
-    pub fn add_self_forged_block(
-        &mut self,
-        hash: BlockHeaderHash,
-        slot: SlotNo,
-        block_no: BlockNo,
-        prev_hash: BlockHeaderHash,
-        cbor: Vec<u8>,
-    ) -> Result<bool, ChainDBError> {
-        if self.has_block(&hash) {
-            return Ok(false);
-        }
-        Ok(self
-            .volatile
-            .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, true))
-    }
-
-    /// Header-carrying variant of [`add_self_forged_block`].
-    pub fn add_self_forged_block_with_header(
-        &mut self,
-        hash: BlockHeaderHash,
-        slot: SlotNo,
-        block_no: BlockNo,
-        prev_hash: BlockHeaderHash,
-        cbor: Vec<u8>,
-        header: dugite_primitives::block::BlockHeader,
-    ) -> Result<bool, ChainDBError> {
-        if self.has_block(&hash) {
-            return Ok(false);
-        }
-        Ok(self
-            .volatile
-            .add_block_with_header_gated(hash, slot.0, block_no.0, prev_hash, cbor, header, true))
-    }
-
     /// Install the LoE handle published by the Genesis governor.
     ///
     /// Absent handle (or a published `LoeState::Disabled`) keeps chain
@@ -647,6 +611,18 @@ impl ChainDB {
         self.volatile
             .get_block(hash)
             .map(|b| (SlotNo(b.slot), BlockNo(b.block_no)))
+    }
+
+    /// Slot, block number and parent hash of a VolatileDB block: enough to
+    /// walk a stored chain back (the Genesis governor rebuilds a peer's
+    /// candidate below the point where it met our chain).
+    pub fn get_volatile_block_link(
+        &self,
+        hash: &BlockHeaderHash,
+    ) -> Option<(SlotNo, BlockNo, BlockHeaderHash)> {
+        self.volatile
+            .get_block(hash)
+            .map(|b| (SlotNo(b.slot), BlockNo(b.block_no), b.prev_hash))
     }
 
     /// Look up a previously cached VolatileDB header.
@@ -863,10 +839,9 @@ impl ChainDB {
     /// zeroed.  Callers that need the full header should fetch it from
     /// VolatileDB via `get_block`.
     /// The volatile selected-chain points (immutable tip exclusive →
-    /// selection tip inclusive) as `(slot, hash)`, oldest first. This is the
-    /// node's own already-adopted volatile window — the base of the Genesis
-    /// LoE fragment (the peers agreed up to the intersection, which is at or
-    /// above the selection tip, so the whole window is part of the LoE).
+    /// selection tip inclusive) as `(slot, hash)`, oldest first: the node's
+    /// own already-adopted volatile window. The Genesis governor puts its
+    /// prefix back under a peer's fragment that starts on it.
     pub fn volatile_selected_points(&self) -> Vec<(u64, [u8; 32])> {
         self.volatile
             .selected_chain_entries()

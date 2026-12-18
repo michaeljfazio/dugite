@@ -879,30 +879,22 @@ pub async fn run_gsm_actor(
                 dirty = false;
 
                 // ── LoE per state (setGetLoEFragment) ────────────────────
-                // The Genesis LoE is anchored at the immutable tip but INCLUDES
-                // the node's own volatile selected chain (immutable tip →
-                // selection tip) as its base: the peers intersect at/above the
-                // selection tip, so that whole window is agreed. The peers'
-                // candidate fragments are anchored at the intersection (the
-                // selection tip) and provide the forward extension.
-                #[allow(clippy::type_complexity)]
-                let (imm_tip, selection_tip, volatile_window): (
-                    Option<(u64, [u8; 32])>,
-                    Option<(u64, [u8; 32])>,
-                    Vec<(u64, [u8; 32])>,
-                ) = {
+                // In Syncing the LoE is Haskell's `sharedCandidatePrefix
+                // curChain candidates` (`Genesis/Governor.hs` L294-311,
+                // ouroboros-consensus 5.5.0.0): anchored at the immutable tip,
+                // the common prefix of the PEERS' candidates. Our selection is
+                // not a candidate; it reaches the LoE only as far as the peers'
+                // chains share it, so a block of ours past the point where a
+                // peer's chain leaves ours is trimmed (`trimToLoE`'s
+                // `candPrefix`), own forged blocks included.
+                let imm_tip: Option<(u64, [u8; 32])> = {
                     let db = chain_db.read().await;
-                    let imm = match db.get_immutable_tip_point() {
+                    match db.get_immutable_tip_point() {
                         None | Some(dugite_primitives::block::Point::Origin) => None,
                         Some(dugite_primitives::block::Point::Specific(slot, hash)) => {
                             Some((slot.0, *hash.as_bytes()))
                         }
-                    };
-                    let sel = db
-                        .get_tip_info()
-                        .map(|(slot, hash, _bn)| (slot.0, *hash.as_bytes()));
-                    let win = db.volatile_selected_points();
-                    (imm, sel, win)
+                    }
                 };
 
                 match gsm.state() {
@@ -912,42 +904,76 @@ pub async fn run_gsm_actor(
                         }
                     }
                     GenesisSyncState::Syncing => {
-                        // Re-anchor peer fragments to the selection tip (the
-                        // intersection point) so they all align, then snapshot.
+                        // Keep each peer's fragment from the immutable tip on
+                        // (Haskell trims a candidate to its part after the
+                        // immutable tip, `splitAfterImmutableTip`).
                         let peers = registry.all();
-                        if let Some((s, h)) = selection_tip {
+                        if let Some((s, h)) = imm_tip {
                             for (_, st) in &peers {
                                 let _ = st.reanchor_to_immutable_tip(s, &h);
                             }
                         }
-                        let frags: Vec<(SocketAddr, crate::genesis_peer_state::CandidateFragment)> =
-                            peers
-                                .iter()
-                                .map(|(a, st)| (*a, st.fragment_snapshot()))
-                                .collect();
-
-                        if frags.is_empty() {
-                            // "Losing all peers effectively disables the LoE
-                            // constraint": LoE = current selection.
-                            loe_out.store(std::sync::Arc::new(LoeState::SelectionTip { k }));
-                            gsm.set_loe_tip_slot(selection_tip.map(|(s, _)| s).unwrap_or(0));
-                        } else {
-                            // Shared FORWARD extension among peers, anchored at
-                            // the selection tip.
-                            let sp = crate::genesis_governor::shared_candidate_prefix(
-                                selection_tip, &frags,
-                            );
-                            // The LoE fragment = volatile window (immutable →
-                            // selection) ++ shared forward. The LoE tip is the
-                            // furthest peer agreement.
-                            let mut loe_entries: Vec<LoePoint> = volatile_window
-                                .iter()
-                                .map(|(slot, hash)| LoePoint {
-                                    slot: *slot,
-                                    hash: *hash,
+                        let frags: Vec<(SocketAddr, crate::genesis_peer_state::CandidateFragment)> = {
+                            let db = chain_db.read().await;
+                            let selection: Vec<crate::genesis_peer_state::FragEntry> = db
+                                .volatile_selected_points()
+                                .into_iter()
+                                .filter_map(|(slot, hash)| {
+                                    db.get_volatile_block_meta(&dugite_primitives::hash::Hash32::from_bytes(hash))
+                                        .map(|(_, bn)| crate::genesis_peer_state::FragEntry {
+                                            slot,
+                                            hash,
+                                            block_no: bn.0,
+                                        })
                                 })
                                 .collect();
-                            loe_entries.extend(sp.prefix.iter().copied());
+                            let stored_parent = |hash: &[u8; 32]| {
+                                db.get_volatile_block_link(&dugite_primitives::hash::Hash32::from_bytes(*hash))
+                                    .map(|(slot, bn, prev)| {
+                                        (
+                                            crate::genesis_peer_state::FragEntry {
+                                                slot: slot.0,
+                                                hash: *hash,
+                                                block_no: bn.0,
+                                            },
+                                            *prev.as_bytes(),
+                                        )
+                                    })
+                            };
+                            peers
+                                .iter()
+                                .map(|(a, st)| {
+                                    let frag = st.fragment_snapshot();
+                                    (
+                                        *a,
+                                        crate::genesis_governor::candidate_from_immutable_tip(
+                                            imm_tip,
+                                            &selection,
+                                            stored_parent,
+                                            &frag,
+                                        ),
+                                    )
+                                })
+                                .collect()
+                        };
+
+                        if frags.is_empty() {
+                            // No candidates: `stripCommonPrefix` gives
+                            // `AF.Empty sharedAnchor`, the empty fragment at the
+                            // immutable tip (which is what `SelectionTip`
+                            // trims to).
+                            loe_out.store(std::sync::Arc::new(LoeState::SelectionTip { k }));
+                            let selection_tip = chain_db
+                                .read()
+                                .await
+                                .get_tip_info()
+                                .map(|(slot, _, _)| slot.0);
+                            gsm.set_loe_tip_slot(selection_tip.unwrap_or(0));
+                        } else {
+                            let sp = crate::genesis_governor::shared_candidate_prefix(
+                                imm_tip, &frags,
+                            );
+                            let loe_entries: Vec<LoePoint> = sp.prefix.clone();
                             let loe_tip = match loe_entries.last() {
                                 Some(p) => crate::genesis_peer_state::WithOrigin::At(p.slot),
                                 None => match imm_tip {

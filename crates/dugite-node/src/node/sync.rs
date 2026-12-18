@@ -4955,6 +4955,11 @@ pub async fn chainsync_client_task(
     // ChainSync Jumping coordinator — `None` in praos mode or when
     // `EnableCSJ=false` (Haskell `noJumping`: every peer streams normally).
     csj: Option<Arc<crate::csj::CsjRegistry>>,
+    // The Limit on Eagerness is on (Genesis mode with `EnableLoEAndGDD`). A
+    // peer whose intersection is below our k window then ends its ChainSync
+    // even when its tip is on our chain, as Haskell's client does for every
+    // such peer; see the k-window check below.
+    loe_enabled: bool,
     // #910 — set to `true` exactly when this session ended with the pipelined
     // responses drained to zero and `MsgDone` sent (or the server having sent
     // `MsgDone` first), i.e. when the mux's ChainSync instance is genuinely
@@ -5222,10 +5227,20 @@ pub async fn chainsync_client_task(
     // tip and older ImmutableDB anchors (#552), so such a peer can intersect
     // below the window instead. That is one of two cases:
     //   * the peer's chain is a prefix of ours (its tip is on our chain): it is
-    //     behind us, and the #552 behaviour keeps following it;
+    //     behind us, and the #552 behaviour keeps following it, except with the
+    //     Limit on Eagerness on (below);
     //   * otherwise its chain forked below our oldest rollback point, which no
     //     chain switch can reach: Haskell's `ForkTooDeep`, so end ChainSync the
     //     same way as the genesis-only case below.
+    // With the LoE on, the peer behind us ends its ChainSync too, as in
+    // Haskell. Its candidate would be a fragment that never reaches our
+    // immutable tip, and the Genesis governor counts such a candidate as empty
+    // at the immutable tip (`sharedCandidatePrefix`, Genesis/Governor.hs
+    // L305-311), relying on the ChainSync client to end any peer with no
+    // intersection in our window (Note [CSJ truncates the candidate
+    // fragments], L336-340). Kept, it would hold the LoE at the immutable tip
+    // for as long as it keeps sending, and no block past immutable tip + k
+    // would be selected. In Praos mode there is no LoE, and #552 stands.
     // The check applies only when the window was offered in the normal order
     // (not in the `chain_diverged` / #927 states, which offer other anchors).
     if let Some(CodecPoint::Specific(slot, hash)) = intersection.as_ref() {
@@ -5239,21 +5254,36 @@ pub async fn chainsync_client_task(
                 .read()
                 .await
                 .is_on_chain(&dugite_primitives::hash::Hash32::from_bytes(peer_tip.hash));
-            if !peer_tip_on_our_chain {
+            if !peer_tip_on_our_chain || loe_enabled {
                 let oldest_rollback_point =
                     intersection_window.last().cloned().unwrap_or(Point::Origin);
-                info!(
-                    %peer_addr,
-                    intersection = %found,
-                    %oldest_rollback_point,
-                    local_tip = %chain_tip,
-                    peer_tip_slot = peer_tip.slot,
-                    peer_tip_block_number = peer_tip.block_number,
-                    security_param,
-                    "ChainSync intersection is below our k window and the peer's tip is \
-                     not on our chain — fork deeper than k, ending ChainSync, demoting \
-                     for backoff (Haskell ForkTooDeep)"
-                );
+                if peer_tip_on_our_chain {
+                    info!(
+                        %peer_addr,
+                        intersection = %found,
+                        %oldest_rollback_point,
+                        local_tip = %chain_tip,
+                        peer_tip_slot = peer_tip.slot,
+                        peer_tip_block_number = peer_tip.block_number,
+                        security_param,
+                        "ChainSync intersection is below our k window and the peer is behind \
+                         it, with the Limit on Eagerness on — no intersection within k, ending \
+                         ChainSync, demoting for backoff (Haskell ForkTooDeep)"
+                    );
+                } else {
+                    info!(
+                        %peer_addr,
+                        intersection = %found,
+                        %oldest_rollback_point,
+                        local_tip = %chain_tip,
+                        peer_tip_slot = peer_tip.slot,
+                        peer_tip_block_number = peer_tip.block_number,
+                        security_param,
+                        "ChainSync intersection is below our k window and the peer's tip is \
+                         not on our chain — fork deeper than k, ending ChainSync, demoting \
+                         for backoff (Haskell ForkTooDeep)"
+                    );
+                }
                 return Err(anyhow::Error::new(
                     super::connection_lifecycle::PeerUnsuitable {
                         reason: format!(

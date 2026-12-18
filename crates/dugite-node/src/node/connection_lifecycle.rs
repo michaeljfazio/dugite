@@ -1561,6 +1561,11 @@ pub struct ConnectionLifecycleManager {
     /// Historicity cutoff seconds; `None` = praos (noCheck).
     historicity_cutoff_secs: Option<u64>,
 
+    /// The Limit on Eagerness is on (Genesis mode with `EnableLoEAndGDD`):
+    /// ChainSync then ends a peer with no intersection in our k window, as
+    /// Haskell's client does. Off (the default) in Praos mode.
+    loe_enabled: bool,
+
     /// ChainSync Jumping coordinator; `None` = disabled (praos / EnableCSJ
     /// false → noJumping).
     csj: Option<Arc<crate::csj::CsjRegistry>>,
@@ -1751,6 +1756,7 @@ impl ConnectionLifecycleManager {
             gsm_snapshot_rx,
             lop_params,
             historicity_cutoff_secs,
+            loe_enabled: false,
             csj,
             block_provider,
             rollback_announcement_tx,
@@ -1766,6 +1772,17 @@ impl ConnectionLifecycleManager {
     /// duplex-paired source-port binding. Call once after construction.
     pub fn set_local_listen_addr(&mut self, addr: SocketAddr) {
         self.local_listen_addr = Some(addr);
+    }
+
+    /// Whether the Limit on Eagerness is on (Genesis mode with
+    /// `EnableLoEAndGDD`). Call once after construction.
+    pub fn set_loe_enabled(&mut self, loe_enabled: bool) {
+        self.loe_enabled = loe_enabled;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loe_enabled(&self) -> bool {
+        self.loe_enabled
     }
 
     /// `ChainSelStarvation` — a block was dequeued from the fetched-blocks
@@ -2948,6 +2965,7 @@ impl ConnectionLifecycleManager {
         let gsm_snapshot_rx = self.gsm_snapshot_rx.clone();
         let lop_params = self.lop_params;
         let historicity_cutoff_secs = self.historicity_cutoff_secs;
+        let loe_enabled = self.loe_enabled;
         let csj = self.csj.clone();
         let peer_failure_tx = self.peer_failure_tx.clone();
         let peer_manager = self.peer_manager_for_servers.clone();
@@ -2991,6 +3009,7 @@ impl ConnectionLifecycleManager {
                         lop_params,
                         historicity_cutoff_secs,
                         csj,
+                        loe_enabled,
                         drain_ok,
                     ) => r
                 };
@@ -5164,7 +5183,7 @@ impl ConnectionLifecycleManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Verify CandidateChainState can be constructed and cloned.
@@ -7400,7 +7419,7 @@ mod tests {
 
     /// How the real ChainSync client ended its intersection phase.
     #[derive(Debug, PartialEq, Eq)]
-    enum IntersectionOutcome {
+    pub(crate) enum IntersectionOutcome {
         /// The client accepted the intersection and asked for headers.
         Streaming(dugite_network::codec::Point),
         /// The client ended ChainSync and reported the peer unsuitable
@@ -7488,22 +7507,80 @@ mod tests {
         ledger: Option<(u64, dugite_primitives::hash::Hash32, u64)>,
         decodable: bool,
     ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
+        run_intersection_scenario_with(
+            false,
+            k,
+            our_len,
+            immutable_len,
+            shared,
+            peer_extra,
+            ledger,
+            decodable,
+        )
+        .await
+    }
+
+    /// [`run_intersection_against_peer`] with the Limit on Eagerness on.
+    async fn run_intersection_against_peer_with_loe(
+        k: u64,
+        our_len: u64,
+        immutable_len: u64,
+        shared: u64,
+        peer_extra: u64,
+    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
+        run_intersection_scenario_with(
+            true,
+            k,
+            our_len,
+            immutable_len,
+            shared,
+            peer_extra,
+            None,
+            false,
+        )
+        .await
+    }
+
+    /// A lifecycle manager whose ChainSync client runs on these stores and
+    /// peer registry, with security parameter `k` and the LoE on or off.
+    pub(crate) fn lifecycle_on(
+        chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
+        ledger_state: Arc<RwLock<dugite_ledger::LedgerState>>,
+        peer_registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
+        k: u64,
+        loe_enabled: bool,
+    ) -> (
+        ConnectionLifecycleManager,
+        mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
+    ) {
+        let (mut lc, failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+        lc.chain_db = chain_db;
+        lc.ledger_state = ledger_state;
+        lc.peer_registry = peer_registry;
+        lc.security_param = k;
+        lc.set_loe_enabled(loe_enabled);
+        (lc, failure_rx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_intersection_scenario_with(
+        loe_enabled: bool,
+        k: u64,
+        our_len: u64,
+        immutable_len: u64,
+        shared: u64,
+        peer_extra: u64,
+        ledger: Option<(u64, dugite_primitives::hash::Hash32, u64)>,
+        decodable: bool,
+    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
         use dugite_network::codec::Point as CP;
-        use dugite_network::mux::channel::MuxChannel;
-        use dugite_network::mux::Direction;
-        use dugite_network::protocol::chainsync::{
-            decode_message, encode_message, ChainSyncMessage,
-        };
         use dugite_primitives::block::{Point, Tip};
         use dugite_primitives::hash::Hash32;
         use dugite_primitives::time::{BlockNo, SlotNo};
-        use std::sync::{atomic::AtomicUsize, Arc};
-        use std::time::Duration;
-        use tokio::sync::mpsc;
-        use tokio_util::sync::CancellationToken;
 
         let (mut lc, mut failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
         lc.security_param = k;
+        lc.set_loe_enabled(loe_enabled);
         // The test manager's own ChainDB directory is already gone; give the
         // client one whose directory outlives the run.
         let db_dir = tempfile::tempdir().unwrap();
@@ -7540,7 +7617,7 @@ mod tests {
             block_number: BlockNo(l_no),
         };
 
-        let peer_has = |p: &CP| match p {
+        let peer_has = move |p: &CP| match p {
             CP::Origin => true,
             CP::Specific(s, h) => {
                 (*s <= shared && *h == *fork_test_hash(0, *s).as_bytes())
@@ -7555,8 +7632,65 @@ mod tests {
         } else {
             fork_test_hash(0, peer_tip_no)
         };
-
         let addr: std::net::SocketAddr = "10.0.0.17:3001".parse().unwrap();
+        let (offered, outcome, session) = drive_intersection(
+            &mut lc,
+            &mut failure_rx,
+            addr,
+            peer_has,
+            (peer_tip_no, peer_tip_hash, peer_tip_no),
+        )
+        .await;
+        session.end().await;
+        (offered, outcome)
+    }
+
+    /// A ChainSync client session the test peer keeps open.
+    pub(crate) struct TestChainSyncSession {
+        cancel: tokio_util::sync::CancellationToken,
+        handle: tokio::task::JoinHandle<()>,
+        _ingress_tx: tokio::sync::mpsc::Sender<tokio_util::bytes::Bytes>,
+        _egress_rx: tokio::sync::mpsc::Receiver<(
+            u16,
+            dugite_network::mux::Direction,
+            tokio_util::bytes::Bytes,
+        )>,
+    }
+
+    impl TestChainSyncSession {
+        /// Cancel the client and wait for it to end.
+        pub(crate) async fn end(self) {
+            self.cancel.cancel();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), self.handle).await;
+        }
+    }
+
+    /// Run `lc`'s real ChainSync client task for `addr` against a test peer
+    /// that holds the points `peer_has` accepts and whose tip is `peer_tip`
+    /// (slot, hash, block number). The peer answers the first
+    /// `MsgFindIntersect` (with the newest offered point it holds) and then
+    /// says nothing more. Returns the offer, how the client ended its
+    /// intersection phase, and the session, still open when it streams.
+    pub(crate) async fn drive_intersection(
+        lc: &mut ConnectionLifecycleManager,
+        failure_rx: &mut mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
+        addr: SocketAddr,
+        peer_has: impl Fn(&dugite_network::codec::Point) -> bool,
+        peer_tip: (u64, dugite_primitives::hash::Hash32, u64),
+    ) -> (
+        Vec<dugite_network::codec::Point>,
+        IntersectionOutcome,
+        TestChainSyncSession,
+    ) {
+        use dugite_network::mux::channel::MuxChannel;
+        use dugite_network::mux::Direction;
+        use dugite_network::protocol::chainsync::{
+            decode_message, encode_message, ChainSyncMessage,
+        };
+        use std::sync::{atomic::AtomicUsize, Arc};
+        use std::time::Duration;
+        use tokio_util::sync::CancellationToken;
+        let (peer_tip_no, peer_tip_hash, peer_tip_block_no) = peer_tip;
         let (egress_tx, mut egress_rx) =
             mpsc::channel::<(u16, Direction, tokio_util::bytes::Bytes)>(64);
         let (ingress_tx, ingress_rx) = mpsc::channel::<tokio_util::bytes::Bytes>(64);
@@ -7584,12 +7718,12 @@ mod tests {
                 point: point.clone(),
                 tip_slot: peer_tip_no,
                 tip_hash: *peer_tip_hash.as_bytes(),
-                tip_block_number: peer_tip_no,
+                tip_block_number: peer_tip_block_no,
             },
             None => ChainSyncMessage::MsgIntersectNotFound {
                 tip_slot: peer_tip_no,
                 tip_hash: *peer_tip_hash.as_bytes(),
-                tip_block_number: peer_tip_no,
+                tip_block_number: peer_tip_block_no,
             },
         };
         let found = match &reply {
@@ -7629,10 +7763,16 @@ mod tests {
         })
         .await
         .expect("the client neither streamed nor reported the peer");
-        cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        drop(ingress_tx);
-        (offered, outcome)
+        (
+            offered,
+            outcome,
+            TestChainSyncSession {
+                cancel,
+                handle,
+                _ingress_tx: ingress_tx,
+                _egress_rx: egress_rx,
+            },
+        )
     }
 
     /// Haskell's offsets for a chain of `len` blocks above an Origin anchor,
@@ -7739,6 +7879,45 @@ mod tests {
         assert_eq!(
             outcome,
             IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
+        );
+    }
+
+    /// With the Limit on Eagerness on, a peer BEHIND our k window ends its
+    /// ChainSync as in Haskell, although its tip is on our chain: Haskell
+    /// offers only the window (Client.hs L1056-1064) and terminates on
+    /// `MsgIntersectNotFound` (L1077-1079). Kept, its fragment never reaches our
+    /// immutable tip and holds the Genesis LoE there. Praos mode keeps #552
+    /// (the test above).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_with_the_loe_on_ends_a_peer_behind_the_k_window() {
+        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 10, 30, 0).await;
+        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        // Its tip at our immutable tip, below the window (50 volatile blocks).
+        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 50, 50, 0).await;
+        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+    }
+
+    /// With the Limit on Eagerness on, a peer whose intersection is in our k
+    /// window is followed as before: a fork 15 deep, a peer behind us within
+    /// the window, and a peer at our immutable tip when the window reaches it
+    /// (at most k volatile blocks, so the anchor is offered, as in Haskell).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_with_the_loe_on_follows_a_peer_within_the_k_window() {
+        use dugite_network::codec::Point as CP;
+        let (_, outcome) = run_intersection_against_peer_with_loe(40, 316, 0, 301, 22).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(295, *fork_test_hash(0, 295).as_bytes()))
+        );
+        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 50, 95, 0).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(95, *fork_test_hash(0, 95).as_bytes()))
+        );
+        let (_, outcome) = run_intersection_against_peer_with_loe(40, 80, 50, 50, 0).await;
+        assert_eq!(
+            outcome,
+            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
         );
     }
 

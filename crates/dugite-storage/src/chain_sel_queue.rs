@@ -73,12 +73,6 @@ pub enum ChainSelMessage {
         /// `None` for legacy callers and Byron blocks; comparator falls back to
         /// strict-greater block_no in that case.
         header: Option<dugite_primitives::block::BlockHeader>,
-        /// True when the LOCAL node forged this block. A self-forged block
-        /// extends the node's own selection unconditionally — the Limit on
-        /// Eagerness constrains trust in PEER chains, never the node's own
-        /// production (which an adversary cannot forge). Genesis-mode block
-        /// producers would otherwise have their own blocks deferred past k.
-        self_forged: bool,
         /// Fulfillment channel for the processing result.
         result_tx: oneshot::Sender<AddBlockResult>,
     },
@@ -335,7 +329,6 @@ pub async fn add_block_runner(
                 prev_hash,
                 cbor,
                 header,
-                self_forged,
                 result_tx,
             } => {
                 let result = process_add_block(
@@ -345,7 +338,6 @@ pub async fn add_block_runner(
                     prev_hash,
                     cbor,
                     header.as_ref(),
-                    self_forged,
                     &chain_db,
                     &invalid_cache,
                     &ledger_can_reach_origin,
@@ -699,7 +691,6 @@ async fn process_add_block(
     prev_hash: BlockHeaderHash,
     cbor: Vec<u8>,
     header: Option<&dugite_primitives::block::BlockHeader>,
-    self_forged: bool,
     chain_db: &Arc<RwLock<ChainDB>>,
     invalid_cache: &Arc<RwLock<InvalidBlockCache>>,
     // #1057 half A: gates `switch_chain`'s genesis-anchor arm.
@@ -715,40 +706,12 @@ async fn process_add_block(
         }
     }
 
-    // --- Self-forged fast path (LoE-exempt) --------------------------------
-    //
-    // The node's own forged block extends its selection unconditionally: the
-    // Limit on Eagerness restrains trust in PEER chains, not the node's own
-    // production. Bypassing the LoE here keeps a genesis-mode block producer
-    // from deferring its own blocks past k. Chain selection over competing
-    // forks is unnecessary — the forge built this block directly on the
-    // current tip.
-    if self_forged {
-        let mut db = chain_db.write().await;
-        let extended = match header {
-            Some(h) => db.add_self_forged_block_with_header(
-                hash.to_owned(),
-                slot,
-                block_no,
-                prev_hash,
-                cbor,
-                h.clone(),
-            ),
-            None => db.add_self_forged_block(hash.to_owned(), slot, block_no, prev_hash, cbor),
-        };
-        return match extended {
-            Ok(true) => match db.get_tip_info() {
-                Some((tip_slot, tip_hash, tip_block_no)) => AddBlockResult::AddedAsTip {
-                    tip_hash,
-                    tip_slot,
-                    tip_block_no,
-                },
-                None => AddBlockResult::StoredAsFork,
-            },
-            Ok(false) => AddBlockResult::StoredAsFork,
-            Err(e) => AddBlockResult::Invalid(format!("self-forged storage write failed: {e}")),
-        };
-    }
+    // A block the node forged itself takes this same path (Haskell's forge
+    // calls `ChainDB.addBlockAsync chainDB noPunish newBlock`, NodeKernel/
+    // Forge.hs, ouroboros-consensus 5.5.0.0): it is stored and then selected
+    // only if `trimToLoE` leaves it in a preferable candidate. In Genesis mode
+    // an own block the Limit on Eagerness does not reach is stored and not
+    // adopted, and the forge reports TraceDidntAdoptBlock.
 
     // --- Step 2: Invalid-block cache check ---------------------------------
     //
@@ -1027,7 +990,6 @@ impl ChainSelHandle {
                 prev_hash,
                 cbor,
                 header: None, // legacy path, no Praos tiebreak
-                self_forged: false,
                 result_tx,
             })
             .await
@@ -1062,40 +1024,11 @@ impl ChainSelHandle {
                 prev_hash,
                 cbor,
                 header: Some(header),
-                self_forged: false,
                 result_tx,
             })
             .await
             .ok()?;
 
-        result_rx.await.ok()
-    }
-
-    /// Submit a block the LOCAL node forged. LoE-exempt: it extends the
-    /// node's own selection unconditionally (see `AddBlock::self_forged`).
-    pub async fn submit_self_forged_block_with_header(
-        &self,
-        hash: BlockHeaderHash,
-        slot: SlotNo,
-        block_no: BlockNo,
-        prev_hash: BlockHeaderHash,
-        cbor: Vec<u8>,
-        header: dugite_primitives::block::BlockHeader,
-    ) -> Option<AddBlockResult> {
-        let (result_tx, result_rx) = oneshot::channel();
-        self.tx
-            .send(ChainSelMessage::AddBlock {
-                hash,
-                slot,
-                block_no,
-                prev_hash,
-                cbor,
-                header: Some(header),
-                self_forged: true,
-                result_tx,
-            })
-            .await
-            .ok()?;
         result_rx.await.ok()
     }
 }
@@ -3125,22 +3058,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn self_forged_blocks_bypass_the_loe() {
-        // A genesis-mode block producer: LoE empty@Origin, k=2 — a SYNCED
-        // peer block beyond k defers, but the node's OWN forged blocks
-        // extend unconditionally (the LoE constrains peer chains, not the
-        // node's own production).
+    async fn header_carrying_blocks_obey_the_loe_like_any_other() {
+        // The forge submits its own block through `submit_block_with_header`,
+        // the call BlockFetch uses (Haskell: `addBlockAsync`, with no
+        // exemption for the node's own block). LoE empty@Origin, k = 2:
+        // blocks 1 and 2 are adopted, every later block is stored and not
+        // adopted.
         let dir = tempfile::tempdir().unwrap();
         let chain_db = make_chain_db(dir.path());
         let _loe = install_loe(&chain_db, loe_fragment(None, &[], 2)).await;
         let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
         let _runner_task = tokio::spawn(runner);
 
-        // Forge 6 blocks (well past k=2) — every one must be adopted as tip.
         for i in 1..=6u8 {
             let prev = if i == 1 { Hash32::ZERO } else { h(i - 1) };
             let r = handle
-                .submit_self_forged_block_with_header(
+                .submit_block_with_header(
                     h(i),
                     SlotNo(i as u64 * 10),
                     BlockNo(i as u64),
@@ -3163,15 +3096,27 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert!(
-                matches!(r, AddBlockResult::AddedAsTip { .. }),
-                "self-forged block {i} must extend the chain past the LoE: {r:?}"
-            );
+            if i <= 2 {
+                assert!(
+                    matches!(r, AddBlockResult::AddedAsTip { .. }),
+                    "block {i} is within k of the LoE tip: {r:?}"
+                );
+            } else {
+                assert_eq!(
+                    r,
+                    AddBlockResult::StoredAsFork,
+                    "block {i} is past k of the LoE tip: stored, not adopted"
+                );
+                assert!(
+                    chain_db.read().await.has_block(&h(i)),
+                    "block {i} is stored"
+                );
+            }
         }
         assert_eq!(
             chain_db.read().await.get_tip_info().map(|(_, _, bn)| bn.0),
-            Some(6),
-            "forger advanced to block 6 despite k=2 LoE"
+            Some(2),
+            "the selection stops at LoE tip + k"
         );
     }
 
