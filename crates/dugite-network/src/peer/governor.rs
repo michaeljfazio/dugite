@@ -22,7 +22,7 @@ use super::selection::{
 /// Aggregate targets (`target_warm`, `target_hot`, `max_cold`) apply to ALL
 /// peers regardless of category. Big-ledger targets enforce a MINIMUM number
 /// of warm/hot connections to "Big Ledger Peers" (the top-90% of stake — see
-/// `gsm::identify_big_ledger_peers`). Big-ledger peers count toward the
+/// `dugite_node::ledger_peers::accumulate_big_ledger_stake`). Big-ledger peers count toward the
 /// aggregate targets too, so `target_hot_big_ledger <= target_hot` should
 /// hold (typically 5 BLPs out of 20 total hot, matching cardano-node's
 /// `TargetNumberOfActiveBigLedgerPeers` default).
@@ -331,6 +331,97 @@ impl Governor {
         self.in_progress_promote_warm.remove(addr);
     }
 
+    /// cardano-node's demotions of big ledger peers above their targets
+    /// (ouroboros-network 2.1.1.0 `Governor/ActivePeers.hs`
+    /// `aboveTargetBigLedgerPeers` L657-735, `Governor/EstablishedPeers.hs`
+    /// `aboveTargetBigLedgerPeers` L780-857):
+    ///
+    /// - hot: above `target_hot_big_ledger`, demote `active - target -
+    ///   |demoting to cold|` of the hot big ledger peers that are not local
+    ///   roots and not already demoting to cold, worst first by the hot
+    ///   demotion rank, to warm;
+    /// - warm: above `target_warm_big_ledger`, demote `min(established -
+    ///   target, established - active) - |warm→hot in flight| - |warm big
+    ///   ledger peers demoting to cold|` of the warm big ledger peers not in
+    ///   flight, picked at random, to cold.
+    ///
+    /// Peers the trusted-only clamp demotes to cold this tick are the ones
+    /// `inProgressDemoteToCold` holds. A warm→cold demotion completes before
+    /// the next tick here, so `inProgressDemoteWarm` is empty at a tick.
+    fn demote_big_ledger_peers_above_target(
+        &mut self,
+        peer_manager: &PeerManager,
+        big_ledger_peers: &HashSet<SocketAddr>,
+        local_root_members: &HashSet<SocketAddr>,
+        demoting_to_cold: &HashSet<SocketAddr>,
+        now: Instant,
+        actions: &mut Vec<GovernorAction>,
+    ) {
+        use super::selection::hot_demotion_rank;
+        use rand::seq::SliceRandom;
+
+        let state = |a: &SocketAddr| peer_manager.get_peer(a).map(|p| p.state);
+        let hot: Vec<SocketAddr> = big_ledger_peers
+            .iter()
+            .copied()
+            .filter(|a| state(a) == Some(PeerState::Hot))
+            .collect();
+        let warm: Vec<SocketAddr> = big_ledger_peers
+            .iter()
+            .copied()
+            .filter(|a| state(a) == Some(PeerState::Warm))
+            .collect();
+        let active = hot.len();
+        let established = active + warm.len();
+
+        // ActivePeers.aboveTargetBigLedgerPeers.
+        let target_hot = self.config.targets.target_hot_big_ledger;
+        if active > target_hot {
+            let hot_demoting_to_cold = hot.iter().filter(|a| demoting_to_cold.contains(a)).count();
+            let to_demote = active - target_hot;
+            let to_demote = to_demote.saturating_sub(hot_demoting_to_cold);
+            let mut available: Vec<(SocketAddr, f64)> = hot
+                .iter()
+                .copied()
+                .filter(|a| !demoting_to_cold.contains(a) && !local_root_members.contains(a))
+                .filter_map(|a| {
+                    peer_manager
+                        .get_peer(&a)
+                        .map(|p| (a, hot_demotion_rank(p, self.bulk_sync_mode)))
+                })
+                .collect();
+            available
+                .sort_by(|(_, x), (_, y)| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+            for (addr, _) in available.into_iter().take(to_demote) {
+                actions.push(GovernorAction::DemoteToWarm(addr));
+                self.record_demote(addr, now);
+            }
+        }
+
+        // EstablishedPeers.aboveTargetBigLedgerPeers.
+        let target_warm = self.config.targets.target_warm_big_ledger;
+        if established > target_warm {
+            let warm_demoting_to_cold =
+                warm.iter().filter(|a| demoting_to_cold.contains(a)).count();
+            let to_demote = (established - target_warm).min(established - active);
+            let to_demote = to_demote
+                .saturating_sub(self.in_progress_promote_warm.len())
+                .saturating_sub(warm_demoting_to_cold);
+            let mut available: Vec<SocketAddr> = warm
+                .iter()
+                .copied()
+                .filter(|a| {
+                    !self.in_progress_promote_warm.contains(a) && !demoting_to_cold.contains(a)
+                })
+                .collect();
+            available.sort();
+            available.shuffle(&mut rand::rng());
+            for addr in available.into_iter().take(to_demote) {
+                actions.push(GovernorAction::DemoteToCold(addr));
+            }
+        }
+    }
+
     /// Compute the actions needed to bring peer counts toward targets.
     ///
     /// This is the main decision function, called periodically by the
@@ -359,7 +450,7 @@ impl Governor {
 
     /// Like [`compute_actions`] but with explicit knowledge of which peers
     /// are Big Ledger Peers (BLPs) — top-90%-stake pools per
-    /// `gsm::identify_big_ledger_peers`. The governor enforces
+    /// `dugite_node::ledger_peers::accumulate_big_ledger_stake`. The governor enforces
     /// `target_warm_big_ledger` / `target_hot_big_ledger` minimums against
     /// this set after local-root targets and before aggregate targets.
     ///
@@ -407,11 +498,34 @@ impl Governor {
         active_fetch_peer: Option<SocketAddr>,
         untrusted_established: &HashSet<SocketAddr>,
     ) -> Vec<GovernorAction> {
+        self.compute_actions_with_blp_at(
+            Instant::now(),
+            peer_manager,
+            local_root_groups,
+            big_ledger_peers,
+            fresh_inbound,
+            active_fetch_peer,
+            untrusted_established,
+        )
+    }
+
+    /// [`Self::compute_actions_with_blp`] at the time `now`: every churn
+    /// timer and cooldown is read against `now`, so a test can run the
+    /// governor on a simulated clock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_actions_with_blp_at(
+        &mut self,
+        now: Instant,
+        peer_manager: &PeerManager,
+        local_root_groups: &[LocalRootGroupTarget],
+        big_ledger_peers: &HashSet<SocketAddr>,
+        fresh_inbound: &HashSet<SocketAddr>,
+        active_fetch_peer: Option<SocketAddr>,
+        untrusted_established: &HashSet<SocketAddr>,
+    ) -> Vec<GovernorAction> {
         use rand::seq::IndexedRandom;
 
         let mut actions = Vec::new();
-
-        let now = Instant::now();
 
         // ── Local root membership ───────────────────────────────────────
         // Computed once and used by every belowTargetOther/aboveTarget
@@ -424,6 +538,17 @@ impl Governor {
             .flat_map(|g| g.members.iter().copied())
             .collect();
 
+        // Big ledger peers are disjoint from local roots (ouroboros-network
+        // 2.1.1.0 `Governor/Types.hs` L1444-1445 asserts it; `Monitor.hs`
+        // L83-86 and L382-389 restore it when local roots change). The node
+        // keeps its set disjoint on insertion; here no local root is treated
+        // as a big ledger peer either, so none is demoted, forgotten or
+        // counted towards the big-ledger-peer targets as one.
+        let big_ledger_peers: &HashSet<SocketAddr> = &big_ledger_peers
+            .difference(&local_root_members)
+            .copied()
+            .collect();
+
         // ── Post-demote cooldown GC ─────────────────────────────────────
         // Mirror Haskell's `minActivateTime` housekeeping: drop expired
         // entries so the cooldown map cannot grow unbounded.
@@ -432,9 +557,22 @@ impl Governor {
         self.recently_demoted
             .retain(|addr, expiry| now < *expiry && !local_root_members.contains(addr));
 
-        let warm_count = peer_manager.count_by_state(PeerState::Warm);
-        let hot_count = peer_manager.count_by_state(PeerState::Hot);
-        let cold_count = peer_manager.count_by_state(PeerState::Cold);
+        // The ordinary (aggregate) targets count peers that are not big
+        // ledger peers: ouroboros-network 2.1.1.0 `Governor/Types.hs`
+        // `peerSelectionStateToView` builds `viewKnownPeers`,
+        // `viewEstablishedPeers` and `viewActivePeers` from the known,
+        // established and active sets minus the big ledger peers, and the
+        // big ledger peers have their own targets and rules.
+        let non_big = |state: PeerState| {
+            peer_manager.count_by_state(state)
+                - big_ledger_peers
+                    .iter()
+                    .filter(|a| peer_manager.get_peer(a).is_some_and(|p| p.state == state))
+                    .count()
+        };
+        let warm_count = non_big(PeerState::Warm);
+        let hot_count = non_big(PeerState::Hot);
+        let cold_count = non_big(PeerState::Cold);
 
         // ── Per-group local root promotions (belowTargetLocal) ─────────
         // Each local root group is checked independently against its own
@@ -532,7 +670,7 @@ impl Governor {
         // ── Big-ledger peer targets (belowTargetBigLedger) ─────────────────
         //
         // Enforce minimums on connections to Big Ledger Peers (BLPs — the
-        // top-90%-stake pools per `gsm::identify_big_ledger_peers`). These
+        // top-90%-stake pools per `dugite_node::ledger_peers::accumulate_big_ledger_stake`). These
         // run AFTER local-root targets but BEFORE aggregate targets so that
         // BLP minimums are honoured even when the aggregate hot/warm count
         // is at its limit; they then count toward the aggregate too.
@@ -650,8 +788,16 @@ impl Governor {
         // Skip peers already promoted by per-group local root logic above.
         // Skip local root members — they are managed exclusively by
         // belowTargetLocal above.
-        if warm_count + hot_count < self.config.targets.target_warm {
-            let needed = self.config.targets.target_warm - (warm_count + hot_count);
+        // `EstablishedPeers.belowTargetOther`: `target - numEstablishedPeers
+        // - numConnectInProgress`, both counted without big ledger peers.
+        let connects_in_progress = self
+            .in_progress_promote_cold
+            .iter()
+            .filter(|a| !big_ledger_peers.contains(a))
+            .count();
+        if warm_count + hot_count + connects_in_progress < self.config.targets.target_warm {
+            let needed =
+                self.config.targets.target_warm - (warm_count + hot_count + connects_in_progress);
             let cold_peers = peer_manager.peers_eligible_to_connect();
             let mut promoted = 0;
             for &addr in &cold_peers {
@@ -667,6 +813,12 @@ impl Governor {
                 }
                 // Exclude local root members from aggregate promotion.
                 if local_root_members.contains(&addr) {
+                    continue;
+                }
+                // Big ledger peers are promoted by their own rule only
+                // (`EstablishedPeers.belowTargetOther` draws from
+                // `availableToConnect` minus the big ledger peers).
+                if big_ledger_peers.contains(&addr) {
                     continue;
                 }
                 // Skip peers in post-demote cooldown — see #671. This is
@@ -697,8 +849,15 @@ impl Governor {
         // Promote warm → hot if below target (belowTargetOther warm→hot).
         // Skip peers already promoted by per-group local root logic above.
         // Skip local root members — handled exclusively by belowTargetLocal.
-        if hot_count < self.config.targets.target_hot {
-            let needed = self.config.targets.target_hot - hot_count;
+        // `ActivePeers.belowTargetOther`: `numActivePeers +
+        // numPromoteInProgress < target`, both without big ledger peers.
+        let activations_in_progress = self
+            .in_progress_promote_warm
+            .iter()
+            .filter(|a| !big_ledger_peers.contains(a))
+            .count();
+        if hot_count + activations_in_progress < self.config.targets.target_hot {
+            let needed = self.config.targets.target_hot - (hot_count + activations_in_progress);
             let warm_peers = peer_manager.peers_in_state(PeerState::Warm);
             let mut promoted = 0;
             for &addr in &warm_peers {
@@ -714,6 +873,11 @@ impl Governor {
                 }
                 // Exclude local root members from aggregate promotion.
                 if local_root_members.contains(&addr) {
+                    continue;
+                }
+                // Big ledger peers are activated by their own rule only
+                // (`ActivePeers.belowTargetOther` excludes them).
+                if big_ledger_peers.contains(&addr) {
                     continue;
                 }
                 // Skip peers in post-demote cooldown — see #671.
@@ -776,9 +940,10 @@ impl Governor {
             for &addr in untrusted_established {
                 actions.push(GovernorAction::DemoteToCold(addr));
                 trusted_clamp_demoted.insert(addr);
-                if peer_manager
-                    .get_peer(&addr)
-                    .is_some_and(|p| p.state == PeerState::Hot)
+                if !big_ledger_peers.contains(&addr)
+                    && peer_manager
+                        .get_peer(&addr)
+                        .is_some_and(|p| p.state == PeerState::Hot)
                 {
                     trusted_clamp_demoted_hot += 1;
                 }
@@ -797,7 +962,11 @@ impl Governor {
         // demotions are delayed by one tick after a BLP swap, leaving the
         // cluster temporarily above target. The combined effect is the
         // atomic-swap behaviour the Haskell reference exhibits.
-        let in_progress_warm_to_hot = self.in_progress_promote_warm.len();
+        let in_progress_warm_to_hot = self
+            .in_progress_promote_warm
+            .iter()
+            .filter(|a| !big_ledger_peers.contains(a))
+            .count();
         // Subtract peers the trusted-only clamp sweep above already demoted
         // to Cold this tick — `peer_manager` is a read-only snapshot from
         // before this tick's actions were computed, so `hot_count` still
@@ -867,6 +1036,16 @@ impl Governor {
             }
         }
 
+        // ── Big ledger peers above their active and established targets ──
+        self.demote_big_ledger_peers_above_target(
+            peer_manager,
+            big_ledger_peers,
+            &local_root_members,
+            &trusted_clamp_demoted,
+            now,
+            &mut actions,
+        );
+
         // ── aboveTargetLocal hot→warm for local root groups ────────────
         // When a local root group has MORE hot members than its hotValency,
         // the excess must be demoted. This is the ONLY path that can demote
@@ -915,7 +1094,9 @@ impl Governor {
         // Uses scoring to demote the worst hot peer and promote the best warm.
         // The cadence is faster while bulk-syncing (catch-up) than when caught
         // up, mirroring Haskell's BulkSync vs Deadline churn intervals.
-        if self.last_hot_churn.elapsed() >= self.effective_hot_churn_interval() && hot_count > 1 {
+        if now.saturating_duration_since(self.last_hot_churn) >= self.effective_hot_churn_interval()
+            && hot_count > 1
+        {
             // #909: the churn-rotation path had NO fetch-slot exclusion at all
             // (only Topology peers were protected) and ranked by `peer_score`,
             // so at the bulk-sync cadence it could rotate out the live
@@ -928,9 +1109,15 @@ impl Governor {
             // (it reconciles via `NotConnected`) but noisy, and the churn
             // slot is better spent rotating a peer that will still be
             // established next tick.
+            // Big ledger peers are not churned by the ordinary churn: its
+            // active target counts no big ledger peer, and cardano-node
+            // churns them by lowering their own target
+            // (cardano-diffusion 1.4.1.0 `Churn.hs` L417-428
+            // `decreaseActiveBigLedgerPeers`).
             let fetch_exclusion: HashSet<SocketAddr> = active_fetch_peer
                 .into_iter()
                 .chain(trusted_clamp_demoted.iter().copied())
+                .chain(big_ledger_peers.iter().copied())
                 .collect();
             if let Some(churn_out) =
                 select_worst_hot(peer_manager, self.bulk_sync_mode, &fetch_exclusion)
@@ -938,7 +1125,7 @@ impl Governor {
                 actions.push(GovernorAction::DemoteToWarm(churn_out));
                 self.record_demote(churn_out, now);
             }
-            if let Some(churn_in) = select_best_warm(peer_manager) {
+            if let Some(churn_in) = select_best_warm(peer_manager, big_ledger_peers) {
                 // Don't promote a peer that's in cooldown — picking another
                 // candidate keeps the churn cycle productive.
                 // Also skip immature inbound peers (#703 fix B).
@@ -946,13 +1133,13 @@ impl Governor {
                     actions.push(GovernorAction::PromoteToHot(churn_in));
                 }
             }
-            self.last_hot_churn = Instant::now();
+            self.last_hot_churn = now;
         }
 
         // ── Cold churn ──────────────────────────────────────────────────
         // Forget lowest-reputation cold peers when the pool exceeds 150% of
         // max_cold. Topology peers are never forgotten (root peers from config).
-        if self.last_cold_churn.elapsed() >= self.config.cold_churn_interval {
+        if now.saturating_duration_since(self.last_cold_churn) >= self.config.cold_churn_interval {
             let threshold = self.config.targets.max_cold * 3 / 2;
             if cold_count > threshold {
                 let excess = cold_count - self.config.targets.max_cold;
@@ -965,7 +1152,7 @@ impl Governor {
                     actions.push(GovernorAction::ForgetPeer(addr));
                 }
             }
-            self.last_cold_churn = Instant::now();
+            self.last_cold_churn = now;
         }
 
         // ── Warm churn ──────────────────────────────────────────────────
@@ -975,20 +1162,20 @@ impl Governor {
         // Note: warm-churn emits `DemoteToCold` (full disconnect), not
         // `DemoteToWarm`. This is the warm-pool turnover path, not the
         // hot-flap path #671 addresses, so we do NOT record a cooldown.
-        if self.last_warm_churn.elapsed() >= self.config.warm_churn_interval {
+        if now.saturating_duration_since(self.last_warm_churn) >= self.config.warm_churn_interval {
             if warm_count > self.config.targets.target_warm {
-                if let Some(worst) = select_worst_warm(peer_manager) {
+                if let Some(worst) = select_worst_warm(peer_manager, big_ledger_peers) {
                     actions.push(GovernorAction::DemoteToCold(worst));
                 }
             }
             if warm_count < self.config.targets.target_warm {
-                if let Some(best) = select_best_cold_eligible(peer_manager) {
+                if let Some(best) = select_best_cold_eligible(peer_manager, big_ledger_peers) {
                     if !self.in_cooldown(&best, now) {
                         actions.push(GovernorAction::PromoteToWarm(best));
                     }
                 }
             }
-            self.last_warm_churn = Instant::now();
+            self.last_warm_churn = now;
         }
 
         // ── Peer discovery ──────────────────────────────────────────────
@@ -2504,19 +2691,14 @@ mod tests {
         );
     }
 
-    /// BLP-vs-aggregate-target convergence (per Haskell's
-    /// `belowTargetBigLedgerPeers`): BLPs CAN be promoted above the
-    /// aggregate `target_hot`, and `aboveTargetOther` then demotes
-    /// non-BLPs to restore the aggregate. The combined effect on tick 1
-    /// is a swap (promote 5 BLPs, demote 5 non-BLPs) — net hot still
-    /// equals `target_hot`. On tick 2, the demoted non-BLPs are in
-    /// cooldown (per #671 fix), so they do NOT immediately reconnect,
-    /// stopping the flap.
-    ///
-    /// Reference: IntersectMBO/ouroboros-network commit `d842a238`,
-    /// `Governor.ActivePeers.hs:143-165`.
+    /// BLPs below their own active target are promoted
+    /// (`belowTargetBigLedgerPeers`, `ActivePeers.hs` L143-165), and the
+    /// ordinary active target counts no BLP (`peerSelectionStateToView`
+    /// builds `viewActivePeers` without them): 15 ordinary hot peers at
+    /// the ordinary target of 15 stay hot while 5 BLPs are promoted. Tick
+    /// 2 is stable: nothing demoted, nothing re-promoted.
     #[test]
-    fn issue_671_blp_under_target_swaps_with_non_blp_then_stabilises() {
+    fn issue_671_blp_under_target_promotes_without_demoting_ordinary_peers() {
         let mut pm = PeerManager::new();
         let mut blp_set: HashSet<SocketAddr> = HashSet::new();
 
@@ -2552,7 +2734,7 @@ mod tests {
         };
         let mut gov = Governor::new(config);
 
-        // Tick 1: BLP promotes 5 (hot=20), aboveTargetOther demotes 5 non-BLPs.
+        // Tick 1: 5 BLPs promoted; the ordinary peers are at their target.
         let actions = gov.compute_actions_with_blp(
             &pm,
             &[],
@@ -2574,8 +2756,8 @@ mod tests {
             "tick 1: expected 5 BLP promotions, got {blp_promotes}"
         );
         assert_eq!(
-            non_blp_demotes, 5,
-            "tick 1: expected 5 non-BLP demotions, got {non_blp_demotes}"
+            non_blp_demotes, 0,
+            "tick 1: expected no non-BLP demotion, got {non_blp_demotes}"
         );
 
         // Apply the tick 1 actions to the peer manager so tick 2 sees
@@ -2597,15 +2779,9 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            gov.cooldown_size(),
-            5,
-            "5 non-BLPs should now be in post-demote cooldown"
-        );
+        assert_eq!(gov.cooldown_size(), 0, "nothing was demoted");
 
-        // Tick 2: cooldown blocks the demoted peers from reconnecting.
-        // Governor should NOT emit any cold→warm promotion for them, and
-        // should NOT emit any demote (hot is back at target).
+        // Tick 2: every target is met: no demotion, no reconnect.
         let actions2 = gov.compute_actions_with_blp(
             &pm,
             &[],
@@ -2646,7 +2822,7 @@ mod tests {
             make_hot(&mut pm, addr, 100.0);
             blp_set.insert(addr);
         }
-        for i in 0..10u16 {
+        for i in 0..15u16 {
             make_hot(&mut pm, test_addr(5000 + i), 100.0);
         }
         for i in 0..10u16 {
@@ -3153,5 +3329,382 @@ mod tests {
             "fetcher must not be demoted"
         );
         assert!(demoted.contains(&ok_addr), "non-fetcher should be demoted");
+    }
+
+    // ── Big ledger peers above their active and established targets ──────
+    //
+    // ouroboros-network 2.1.1.0 `Governor/ActivePeers.hs`
+    // `aboveTargetBigLedgerPeers` (L657) and `Governor/EstablishedPeers.hs`
+    // `aboveTargetBigLedgerPeers` (L780).
+
+    fn blp_governor(target_warm_blp: usize, target_hot_blp: usize) -> Governor {
+        Governor::new(GovernorConfig {
+            targets: PeerTargets {
+                target_warm: 100,
+                target_hot: 100,
+                max_cold: 1000,
+                target_warm_big_ledger: target_warm_blp,
+                target_hot_big_ledger: target_hot_blp,
+            },
+            hot_churn_interval: Duration::from_secs(3600),
+            bulk_sync_churn_interval: Duration::from_secs(3600),
+            cold_churn_interval: Duration::from_secs(3600),
+            warm_churn_interval: Duration::from_secs(3600),
+            demote_cooldown: Duration::from_secs(3600),
+        })
+    }
+
+    /// `hot` hot and `warm` warm big ledger peers, with a hot and a warm
+    /// ordinary peer beside them.
+    fn blp_peers(hot: u16, warm: u16) -> (PeerManager, HashSet<SocketAddr>) {
+        let mut pm = PeerManager::new();
+        let mut blps = HashSet::new();
+        for i in 0..hot + warm {
+            let a = test_addr(4000 + i);
+            pm.add_peer(a, PeerSource::Ledger);
+            pm.promote_to_warm(&a);
+            if i < hot {
+                pm.promote_to_hot(&a);
+            }
+            blps.insert(a);
+        }
+        for (port, to_hot) in [(5000, true), (5001, false)] {
+            let a = test_addr(port);
+            pm.add_peer(a, PeerSource::Dns);
+            pm.promote_to_warm(&a);
+            if to_hot {
+                pm.promote_to_hot(&a);
+            }
+        }
+        (pm, blps)
+    }
+
+    fn demotions(actions: &[GovernorAction]) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
+        let mut to_warm = Vec::new();
+        let mut to_cold = Vec::new();
+        for a in actions {
+            match a {
+                GovernorAction::DemoteToWarm(x) => to_warm.push(*x),
+                GovernorAction::DemoteToCold(x) => to_cold.push(*x),
+                _ => {}
+            }
+        }
+        (to_warm, to_cold)
+    }
+
+    /// Ten hot big ledger peers, target five (Genesis sync targets giving
+    /// way to the caught-up ones): five of them are demoted to warm, and no
+    /// ordinary peer.
+    #[test]
+    fn hot_big_ledger_peers_above_their_target_are_demoted_to_warm() {
+        let (pm, blps) = blp_peers(10, 0);
+        let mut gov = blp_governor(100, 5);
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &HashSet::new());
+        let (to_warm, to_cold) = demotions(&actions);
+        assert_eq!(to_warm.len(), 5, "{actions:?}");
+        assert!(to_warm.iter().all(|a| blps.contains(a)), "{to_warm:?}");
+        assert!(to_cold.is_empty(), "{to_cold:?}");
+    }
+
+    /// A hot big ledger peer that is a local root is not demoted by this
+    /// rule (`Set.\\ LocalRootPeers.keysSet localRootPeers`).
+    #[test]
+    fn a_hot_big_ledger_local_root_is_not_demoted_above_target() {
+        let (pm, blps) = blp_peers(2, 0);
+        let mut sorted: Vec<SocketAddr> = blps.iter().copied().collect();
+        sorted.sort();
+        let group = LocalRootGroupTarget {
+            members: sorted.iter().copied().collect(),
+            warm_valency: 2,
+            hot_valency: 2,
+        };
+        let mut gov = blp_governor(100, 1);
+        let actions = gov.compute_actions_with_blp(
+            &pm,
+            &[group],
+            &blps,
+            &HashSet::new(),
+            None,
+            &HashSet::new(),
+        );
+        let (to_warm, _) = demotions(&actions);
+        assert!(to_warm.is_empty(), "{actions:?}");
+    }
+
+    /// Ten warm and two hot big ledger peers, established target five:
+    /// `min(12 - 5, 12 - 2) = 7` warm ones are demoted to cold, no hot one.
+    #[test]
+    fn warm_big_ledger_peers_above_the_established_target_are_demoted_to_cold() {
+        let (pm, blps) = blp_peers(2, 10);
+        // The ordinary active target (100) is far above the active count:
+        // the ordinary rule never promotes a warm big ledger peer, but it
+        // promotes the warm ordinary peer, and cardano-node subtracts every
+        // warm-to-hot promotion in progress, ordinary ones included
+        // (`EstablishedPeers.hs` L846-850): seven above the target, six
+        // demoted.
+        let mut gov = blp_governor(5, 2);
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &HashSet::new());
+        let ordinary_to_hot = actions
+            .iter()
+            .filter(|a| matches!(a, GovernorAction::PromoteToHot(x) if !blps.contains(x)))
+            .count();
+        assert_eq!(ordinary_to_hot, 1, "{actions:?}");
+        let (to_warm, to_cold) = demotions(&actions);
+        assert!(to_warm.is_empty(), "{to_warm:?}");
+        assert_eq!(to_cold.len(), 7 - ordinary_to_hot, "{actions:?}");
+        for a in &to_cold {
+            assert!(blps.contains(a));
+            assert_eq!(pm.get_peer(a).unwrap().state, PeerState::Warm);
+        }
+    }
+
+    /// The ordinary active rule counts the promotions in progress
+    /// (`ActivePeers.belowTargetOther`: `numActivePeers +
+    /// numPromoteInProgress < targetNumberOfActivePeers`): one hot peer,
+    /// target three, two promotions started and not yet complete: the next
+    /// tick starts no other, and neither does a tick after the target
+    /// drops to two (one hot plus two in progress is above it).
+    #[test]
+    fn an_activation_in_progress_counts_toward_the_active_target() {
+        let mut pm = PeerManager::new();
+        make_hot(&mut pm, test_addr(5000), 100.0);
+        for i in 0..3u16 {
+            make_warm(&mut pm, test_addr(7000 + i), 100.0);
+        }
+        let mut gov = blp_governor(0, 0);
+        gov.config.targets.target_warm = 4;
+        gov.config.targets.target_hot = 3;
+        let to_hot = |actions: &[GovernorAction]| {
+            actions
+                .iter()
+                .filter(|a| matches!(a, GovernorAction::PromoteToHot(_)))
+                .count()
+        };
+        let empty = HashSet::new();
+        let first = gov.compute_actions_with_blp(&pm, &[], &empty, &empty, None, &empty);
+        assert_eq!(to_hot(&first), 2, "{first:?}");
+        let second = gov.compute_actions_with_blp(&pm, &[], &empty, &empty, None, &empty);
+        assert_eq!(to_hot(&second), 0, "{second:?}");
+        gov.config.targets.target_hot = 2;
+        let third = gov.compute_actions_with_blp(&pm, &[], &empty, &empty, None, &empty);
+        assert_eq!(to_hot(&third), 0, "{third:?}");
+    }
+
+    /// The warm rule demotes at most the warm ones: `min(established -
+    /// target, established - active)`, less every warm-to-hot promotion in
+    /// progress (`EstablishedPeers.hs` L846-850). Three hot and two warm big
+    /// ledger peers, established target one, active target three, and the
+    /// ordinary warm peer promoted this tick: `min(4, 2) - 1 = 1` is
+    /// demoted, not `4 - 1` capped at the two warm ones.
+    #[test]
+    fn the_warm_rule_counts_only_the_warm_big_ledger_peers() {
+        let (pm, blps) = blp_peers(3, 2);
+        let mut gov = blp_governor(1, 3);
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &HashSet::new());
+        let ordinary_to_hot = actions
+            .iter()
+            .filter(|a| matches!(a, GovernorAction::PromoteToHot(x) if !blps.contains(x)))
+            .count();
+        assert_eq!(ordinary_to_hot, 1, "{actions:?}");
+        let (to_warm, to_cold) = demotions(&actions);
+        assert!(to_warm.is_empty(), "{actions:?}");
+        assert_eq!(to_cold.len(), 1, "{actions:?}");
+    }
+
+    /// Hot big ledger peers count as established but are never picked by
+    /// the warm rule: with every established one hot, `established -
+    /// active = 0` and nothing is demoted to cold.
+    #[test]
+    fn the_established_rule_never_demotes_a_hot_big_ledger_peer() {
+        let (pm, blps) = blp_peers(6, 0);
+        let mut gov = blp_governor(2, 10);
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &HashSet::new());
+        let (to_warm, to_cold) = demotions(&actions);
+        assert!(to_warm.is_empty() && to_cold.is_empty(), "{actions:?}");
+    }
+
+    /// Big ledger peers the trusted-only clamp already demotes to cold this
+    /// tick count against the excess (`inProgressDemoteToCold`): three hot,
+    /// target two, one of them untrusted, demotes no other.
+    #[test]
+    fn big_ledger_peers_demoting_to_cold_count_against_the_excess() {
+        let (pm, blps) = blp_peers(3, 0);
+        let mut sorted: Vec<SocketAddr> = blps.iter().copied().collect();
+        sorted.sort();
+        let mut gov = blp_governor(100, 2);
+        gov.set_sync_trusted_restriction(Some(sorted[1..].iter().copied().collect()));
+        let untrusted: HashSet<SocketAddr> = [sorted[0]].into_iter().collect();
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &untrusted);
+        let (to_warm, to_cold) = demotions(&actions);
+        assert!(to_warm.is_empty(), "{actions:?}");
+        assert_eq!(to_cold, vec![sorted[0]], "{actions:?}");
+    }
+
+    /// Warm big ledger peers the trusted-only clamp already demotes to cold
+    /// this tick count against the warm excess too (`Set.size
+    /// (Set.intersection warmBigLedgerPeers inProgressDemoteToCold)`):
+    /// four warm, established target two, one untrusted: the clamp demotes
+    /// it and the rule `min(2, 4) - 1 = 1` more, three warm ones left.
+    #[test]
+    fn warm_big_ledger_peers_demoting_to_cold_count_against_the_excess() {
+        let (pm, blps) = blp_peers(0, 4);
+        let mut sorted: Vec<SocketAddr> = blps.iter().copied().collect();
+        sorted.sort();
+        let mut gov = blp_governor(2, 0);
+        gov.config.targets.target_hot = 1;
+        let trusted: HashSet<SocketAddr> = sorted[1..]
+            .iter()
+            .copied()
+            .chain([test_addr(5000), test_addr(5001)])
+            .collect();
+        gov.set_sync_trusted_restriction(Some(trusted));
+        let untrusted: HashSet<SocketAddr> = [sorted[0]].into_iter().collect();
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &untrusted);
+        let (to_warm, to_cold) = demotions(&actions);
+        assert!(to_warm.is_empty(), "{actions:?}");
+        assert!(to_cold.contains(&sorted[0]), "{actions:?}");
+        assert_eq!(
+            to_cold.iter().filter(|a| blps.contains(a)).count(),
+            2,
+            "{actions:?}"
+        );
+    }
+
+    /// A local root that the node's set also names as a big ledger peer is
+    /// not one to the governor (local roots and big ledger peers are
+    /// disjoint, `Governor/Types.hs` L1444-1445): three warm big ledger
+    /// peers, one of them a local root, established target two: two big
+    /// ledger peers are established, so none is demoted, and the local root
+    /// never is.
+    #[test]
+    fn a_local_root_never_counts_or_is_demoted_as_a_big_ledger_peer() {
+        let (pm, blps) = blp_peers(0, 3);
+        let mut sorted: Vec<SocketAddr> = blps.iter().copied().collect();
+        sorted.sort();
+        let group = LocalRootGroupTarget {
+            members: [sorted[0]].into_iter().collect(),
+            warm_valency: 1,
+            hot_valency: 0,
+        };
+        let mut gov = blp_governor(2, 0);
+        // At the hot target (the ordinary hot peer): nothing is promoted.
+        gov.config.targets.target_hot = 1;
+        for _ in 0..20 {
+            let actions = gov.compute_actions_with_blp(
+                &pm,
+                std::slice::from_ref(&group),
+                &blps,
+                &HashSet::new(),
+                None,
+                &HashSet::new(),
+            );
+            let (to_warm, to_cold) = demotions(&actions);
+            assert!(to_warm.is_empty() && to_cold.is_empty(), "{actions:?}");
+        }
+    }
+
+    /// The ordinary (aggregate) rules never promote a big ledger peer:
+    /// `EstablishedPeers.belowTargetOther` and `ActivePeers.belowTargetOther`
+    /// draw from sets without big ledger peers. With the big-ledger-peer
+    /// targets met, three cold and three warm big ledger peers stay where they
+    /// are however far below its own targets the aggregate is.
+    #[test]
+    fn the_ordinary_rules_never_promote_a_big_ledger_peer() {
+        let mut pm = PeerManager::new();
+        let mut blps = HashSet::new();
+        for i in 0..6u16 {
+            let a = test_addr(4100 + i);
+            pm.add_peer(a, PeerSource::Ledger);
+            if i >= 3 {
+                pm.promote_to_warm(&a);
+            }
+            blps.insert(a);
+        }
+        // Big-ledger-peer targets: three established, none active, so their
+        // own rules ask for nothing.
+        let mut gov = blp_governor(3, 0);
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &HashSet::new());
+        for a in &actions {
+            if let GovernorAction::PromoteToWarm(x) | GovernorAction::PromoteToHot(x) = a {
+                assert!(!blps.contains(x), "{actions:?}");
+            }
+        }
+    }
+
+    /// Big ledger peers do not count toward the ordinary targets
+    /// (`peerSelectionStateToView` counts the established and active sets
+    /// minus the big ledger peers): ten hot big ledger peers (their target
+    /// ten) and one hot ordinary peer, ordinary active target five, demote
+    /// nothing.
+    #[test]
+    fn big_ledger_peers_do_not_count_toward_the_ordinary_targets() {
+        let (pm, blps) = blp_peers(10, 0);
+        let mut gov = blp_governor(100, 10);
+        gov.config.targets.target_hot = 5;
+        let actions =
+            gov.compute_actions_with_blp(&pm, &[], &blps, &HashSet::new(), None, &HashSet::new());
+        let (to_warm, to_cold) = demotions(&actions);
+        assert!(to_warm.is_empty() && to_cold.is_empty(), "{actions:?}");
+    }
+
+    /// The ordinary hot churn never takes a big ledger peer out, even when
+    /// they are the worst hot peers, and never puts one in: five hot big
+    /// ledger peers with a 5 s latency, two hot ordinary peers, the churn
+    /// interval elapsed on the governor's clock. cardano-node churns big
+    /// ledger peers only by lowering their own target (`Churn.hs` L417-428).
+    #[test]
+    fn hot_churn_never_takes_out_a_big_ledger_peer() {
+        let mut pm = PeerManager::new();
+        let mut blps = HashSet::new();
+        for i in 0..5u16 {
+            let a = test_addr(4200 + i);
+            pm.add_peer(a, PeerSource::Ledger);
+            pm.promote_to_warm(&a);
+            pm.promote_to_hot(&a);
+            pm.get_peer_mut(&a).unwrap().latency_ms = Some(5000.0);
+            blps.insert(a);
+        }
+        let warm_blp = test_addr(4210);
+        pm.add_peer(warm_blp, PeerSource::Ledger);
+        pm.promote_to_warm(&warm_blp);
+        pm.get_peer_mut(&warm_blp).unwrap().latency_ms = Some(1.0);
+        blps.insert(warm_blp);
+        for port in [5100u16, 5101] {
+            let a = test_addr(port);
+            pm.add_peer(a, PeerSource::Dns);
+            pm.promote_to_warm(&a);
+            pm.promote_to_hot(&a);
+            pm.get_peer_mut(&a).unwrap().latency_ms = Some(50.0);
+        }
+        // Targets met everywhere, so only the churn acts.
+        let mut gov = blp_governor(6, 5);
+        gov.config.targets.target_hot = 2;
+        gov.config.targets.target_warm = 2;
+        gov.config.hot_churn_interval = Duration::from_secs(60);
+        let later = Instant::now() + Duration::from_secs(61);
+        let actions = gov.compute_actions_with_blp_at(
+            later,
+            &pm,
+            &[],
+            &blps,
+            &HashSet::new(),
+            None,
+            &HashSet::new(),
+        );
+        let (to_warm, _) = demotions(&actions);
+        assert_eq!(to_warm.len(), 1, "the churn ran: {actions:?}");
+        assert!(!blps.contains(&to_warm[0]), "{actions:?}");
+        for a in &actions {
+            if let GovernorAction::PromoteToHot(x) = a {
+                assert!(!blps.contains(x), "{actions:?}");
+            }
+        }
     }
 }

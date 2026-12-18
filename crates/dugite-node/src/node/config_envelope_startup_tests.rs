@@ -505,13 +505,15 @@ fn the_shipped_topologies_and_peer_snapshots_parse() {
             .peer_snapshot_file
             .as_deref()
             .unwrap_or_else(|| panic!("{network}: the release names a peerSnapshotFile"));
-        let entries = crate::gsm::load_peer_snapshot(&dir.join(snapshot_name))
+        let text = std::fs::read_to_string(dir.join(snapshot_name))
+            .unwrap_or_else(|e| panic!("{network} peer snapshot: {e}"));
+        let snapshot = crate::ledger_peers::parse_peer_snapshot(&text)
             .unwrap_or_else(|e| panic!("{network} peer snapshot: {e}"));
         assert!(
-            entries.len() > 10,
-            "{network}: the snapshot yields {} big ledger peers",
-            entries.len()
+            snapshot.pools.len() > 10,
+            "{network}: the snapshot yields {} big pools",
+            snapshot.pools.len()
         );
-        assert!(entries.iter().all(|e| !e.host.is_empty() && e.port > 0));
+        assert!(snapshot.pools.iter().all(|p| !p.relays.is_empty()));
     }
 }

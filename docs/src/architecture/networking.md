@@ -392,6 +392,8 @@ The discovery process runs on a periodic 5-minute interval and works as follows:
 4. **DNS resolution** — Hostnames are resolved to socket addresses via async DNS lookup.
 5. **Peer manager integration** — Resolved addresses are added as cold peers with `PeerSource::Ledger` classification, alongside existing bootstrap and public root peers.
 
+This pass finds ordinary ledger peers only. Big ledger peers come from the governor's requests (see the P2P governor chapter).
+
 As pool registrations change over time (new pools register, existing pools update relay addresses, pools retire), the ledger peer set evolves dynamically. This provides a protocol-native discovery mechanism that does not depend on any centralized directory.
 
 ## Block Relay

@@ -207,6 +207,7 @@ the upstream defaults.
 | `PerIpRateLimitN2n` | integer | 5 | Maximum concurrent N2N inbound connections per source IP. `0` disables per-IP limiting (not recommended) |
 | `MaxN2cConnections` | integer | 16 | Maximum concurrent N2C (Unix socket) connections |
 | `BlockFetchMaxRange` | integer | max | Maximum blocks pulled by a single BlockFetch `MsgRequestRange`. Clamped to `[64, 2000]` at use; omitted means the 2000-block network cap. The `DUGITE_BLOCKFETCH_MAX_RANGE` env var overrides this field |
+| `AllowNonPublicLedgerPeers` | bool | false | dugite only. Accept ledger and big ledger peers at non-public IPs (loopback, private, link-local, CGNAT), for devnets whose pools register private relays. Off by default as SSRF hardening; cardano-node has no such filter. A relay at the node's own address or on port 0 is refused either way. The node logs a warning at startup when it is on. Read at startup |
 
 `AcceptedConnectionsLimit` also accepts the older long key names
 (`acceptedConnectionsHardLimit`, `acceptedConnectionsSoftLimit`,
@@ -386,7 +387,7 @@ How the envelope maps onto the fields above:
 | `Configuration.Network.*` (other keys) | `SyncTargetNumberOf*`, `MinBigLedgerPeersForTrustedState`, `DiffusionMode`, `PeerSharing`, `ProtocolIdleTimeout`, `TimeWaitTimeout`, `EgressPollInterval`, `ChainSyncIdleTimeout`; `AcceptedConnectionsLimit` with `HardLimit`/`SoftLimit`/`Delay` |
 | `Configuration.Testing.*` | `ExperimentalHardForksEnabled`, `Test<Era>HardForkAtEpoch`; `DijkstraGenesisFile`/`Hash` only when `ExperimentalHardForksEnabled` is `true` |
 | `Configuration.Storage` | dugite's own `Storage` overrides may sit here beside `LedgerDB`, which dugite does not read |
-| `Configuration.MinSeverity`, `LogDirective`, `MetricsPort`, `TurnOnLogMetrics`, `Rpc`, `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `PerIpRateLimitN2n`, `MaxN2cConnections`, `BlockFetchMaxRange` | dugite-only settings, read as in the flat form (cardano-node reports them as unrecognised and ignores them) |
+| `Configuration.MinSeverity`, `LogDirective`, `MetricsPort`, `TurnOnLogMetrics`, `Rpc`, `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `PerIpRateLimitN2n`, `MaxN2cConnections`, `BlockFetchMaxRange`, `AllowNonPublicLedgerPeers` | dugite-only settings, read as in the flat form (cardano-node reports them as unrecognised and ignores them) |
 
 `HermodTracing`, `LocalConnections`, `Mempool` and `Storage.LedgerDB` configure
 cardano-node subsystems dugite does not have, and are not read. `Network` and

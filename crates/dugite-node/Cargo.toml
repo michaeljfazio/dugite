@@ -66,6 +66,8 @@ fs2 = { workspace = true }
 rayon = { workspace = true }
 libc.workspace = true
 num-bigint = { workspace = true }
+num-rational = { workspace = true }
+num-traits = { workspace = true }
 tokio-util = { workspace = true }
 mithril-client = { workspace = true }
 arc-swap = { workspace = true }

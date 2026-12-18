@@ -2,6 +2,7 @@
 use dugite_node::config;
 use dugite_node::config_reload;
 use dugite_node::forge;
+use dugite_node::ledger_peers;
 mod checkpoints;
 mod csj;
 mod disk_monitor;

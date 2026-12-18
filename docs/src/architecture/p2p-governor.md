@@ -24,7 +24,7 @@ address, with `PeerInfo.state` holding each peer's temperature.
 | Exponential backoff | 5s → 10s → 20s → 40s → 80s → 160s (capped) ± 2s fuzz on connection failure |
 | Inbound connection limit | Configurable max inbound connections |
 | `DiffusionMode` | InitiatorOnly / InitiatorAndResponder |
-| Failure-count time decay | Halves every 5 minutes |
+| Failure count | Not decayed with time; cleared 120 s after the peer is made hot (cardano-node's `policyClearFailCountDelay`), unless it fails first. A peer that is not a root is forgotten on its sixth failure in a row |
 
 ### Governor (`governor.rs`)
 
@@ -102,6 +102,18 @@ The governor maintains six independent target counts:
 When any target is not met, the governor attempts to satisfy the deficit.
 When any target is exceeded, surplus peers are demoted by lowest reputation.
 
+The known, established and active targets count only peers that are not big
+ledger peers, and their rules never promote a big ledger peer; big ledger
+peers have their own three targets and rules (cardano-node's
+`peerSelectionStateToView` builds the ordinary counts without them). A
+promotion already in progress counts toward its target.
+
+The targets in force are the sync targets while a Genesis node's ledger is
+too old, the deadline targets otherwise. A SIGHUP reloads the deadline
+targets: they apply at once when in force, and at CaughtUp otherwise; the
+sync targets are never reloaded. cardano-node reloads no target on SIGHUP,
+so this is a dugite extension.
+
 ---
 
 ## Local Root Peer Pinning
@@ -121,14 +133,55 @@ The governor performs periodic churn to rotate peers:
 - **Bulk sync churn** — During active block download, churn cycles are more
   aggressive (~15 minutes) to shed peers with poor block-fetch performance.
 
+The ordinary churn never takes out or brings in a big ledger peer; as in
+cardano-node, those are churned through their own targets.
+
 ---
 
 ## Big Ledger Peer Preference During Sync
 
-Big ledger peers (SPOs in the top 90% of stake, obtained via
-`GetLedgerPeerSnapshot`) serve as trusted anchors during bulk block download.
-The governor maintains a separate target bucket for BLPs. When `SyncState` is
-`Syncing` or `PreSyncing`, BLP targets take priority.
+Big ledger peers are the relays of the pools that hold the top 90% of stake
+(every pool, largest first, while the stake before it is at most 90%), taken
+from the peer snapshot while its slot is at or past the immutable tip, and from
+the immutable ledger after that. They serve as trusted anchors during bulk
+block download. The governor maintains a separate target bucket for BLPs. When
+`SyncState` is `Syncing` or `PreSyncing`, BLP targets take priority.
+
+As in cardano-node's governor, big ledger peers are requested, not rebuilt:
+below the known-BLP target the governor asks for `target - known` of them (the
+first request at once, the next after the answer's 5 s TTL, or after
+`2^min(n, 8)` s when `n` answers in a row added nothing), and above the target
+it forgets cold ones, those with more failures first. Warm and hot big ledger
+peers are never forgotten for being above target, and the set is never
+cleared. Above the established and active big-ledger-peer targets (for
+example when the sync targets give way to the caught-up ones), warm big
+ledger peers are demoted to cold, at random, and hot ones to warm, worst
+first. While the worker has no source yet (no usable snapshot and a ledger
+before `useLedgerAfterSlot`), a request returns the topology's public roots
+instead, and any new one becomes a public root; a request that fails backs
+off `2^min(n, 8)` s for `n` failures in a row. The requests stop only while
+bootstrap peers are in use (configured, and not in Genesis mode) and the
+ledger is too old (`requiresBootstrapPeers`). dugite has no Praos-mode GSM, so
+in Praos mode the ledger is never too old and the requests never stop.
+Big ledger peers and roots (local roots, configured peers, bootstrap peers)
+are disjoint, as cardano-node keeps them: a peer that becomes a root, also on
+a SIGHUP reload, stops being a big ledger peer, and an answer never makes a
+root one; debug builds assert this after every change of either set. A
+request never forgets a big ledger peer whose promotion is in progress, the
+ones the same governor tick starts included. The ordinary 300 s ledger-peer
+pass does not run under the sync targets, whose root-peer target is 0, so a
+syncing Genesis node takes no ordinary ledger peer. Big ledger peers take the ledger-peer address checks: a relay at
+the node's own address, a non-public IP or port 0 is not added.
+cardano-node has no such filter; dugite keeps it because pool relays are
+registered by anyone (SSRF hardening). For a devnet whose pools register
+private relays, `AllowNonPublicLedgerPeers: true` turns off the non-public-IP
+check for ledger and big ledger peers (the node warns at startup); the
+own-address and port-0 checks stay. A relay name is looked up with the queries of the node's
+listening socket's family (A for IPv4, AAAA for IPv6), each with its own 3 s
+timeout, as cardano-node chooses them by its bound sockets.
+A SIGHUP rereads the peer snapshot with the startup checks, but none of them
+stops the node: a snapshot older than `useLedgerAfterSlot` is refused and the
+current one stays, and an unusable one leaves the node without a snapshot.
 
 ---
 
