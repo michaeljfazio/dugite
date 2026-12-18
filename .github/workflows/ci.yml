@@ -103,6 +103,13 @@ jobs:
       - name: Guard — fuzz targets are formatted
         run: cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check
 
+      # The Helm render tests (crates/dugite-node/tests/helm_config_render.rs) run `helm template`.
+      # Same pin as release.yml; the tests refuse to be skipped when CI is set.
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.16.3
+
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
@@ -278,6 +285,13 @@ jobs:
         uses: dtolnay/rust-toolchain@1.97.0
         with:
           components: llvm-tools-preview
+
+      # The Helm render tests (crates/dugite-node/tests/helm_config_render.rs) run `helm template`.
+      # Same pin as release.yml; the tests refuse to be skipped when CI is set.
+      - name: Install Helm
+        uses: azure/setup-helm@v5
+        with:
+          version: v3.16.3
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@cargo-llvm-cov

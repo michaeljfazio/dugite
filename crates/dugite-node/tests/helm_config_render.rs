@@ -21,10 +21,28 @@ fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+/// Whether the tests are skipped: only on a machine that says so, never under CI, where a
+/// skipped test is a test that silently stopped guarding the chart.
+fn skip_helm_tests(ci: bool, skip: bool) -> Result<bool, String> {
+    if ci && skip {
+        return Err(
+            "DUGITE_SKIP_HELM_TESTS is set while CI is set: the Helm render tests \
+                    cannot be skipped in CI. Unset it and install helm."
+                .to_string(),
+        );
+    }
+    Ok(skip)
+}
+
 /// `helm template` of the network ConfigMap with `sets`, its `config.json` parsed.
 /// `None` when the opt-out is set.
 fn render(network: &str, sets: &[&str]) -> Option<Value> {
-    if std::env::var_os("DUGITE_SKIP_HELM_TESTS").is_some() {
+    if skip_helm_tests(
+        std::env::var_os("CI").is_some(),
+        std::env::var_os("DUGITE_SKIP_HELM_TESTS").is_some(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"))
+    {
         return None;
     }
     let mut cmd = Command::new("helm");
@@ -203,4 +221,17 @@ fn chart_values_are_written_only_when_set() {
     assert_eq!(c["MinSeverity"], json!("Debug"));
     // The rest of the release's Network section is still there.
     assert_eq!(c["Network"]["ExperimentalProtocolsEnabled"], json!(false));
+}
+
+/// The opt-out works on a developer machine and is refused under CI.
+#[test]
+fn the_skip_opt_out_is_refused_under_ci() {
+    assert_eq!(skip_helm_tests(false, true), Ok(true));
+    assert_eq!(skip_helm_tests(false, false), Ok(false));
+    assert_eq!(skip_helm_tests(true, false), Ok(false));
+    let err = skip_helm_tests(true, true).unwrap_err();
+    assert!(
+        err.contains("DUGITE_SKIP_HELM_TESTS") && err.contains("CI"),
+        "{err}"
+    );
 }
