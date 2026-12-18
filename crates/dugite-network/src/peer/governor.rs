@@ -22,7 +22,7 @@ use super::selection::{
 /// Aggregate targets (`target_warm`, `target_hot`, `max_cold`) apply to ALL
 /// peers regardless of category. Big-ledger targets enforce a MINIMUM number
 /// of warm/hot connections to "Big Ledger Peers" (the top-90% of stake — see
-/// `gsm::identify_big_ledger_peers`). Big-ledger peers count toward the
+/// `dugite_node::ledger_peers::accumulate_big_ledger_stake`). Big-ledger peers count toward the
 /// aggregate targets too, so `target_hot_big_ledger <= target_hot` should
 /// hold (typically 5 BLPs out of 20 total hot, matching cardano-node's
 /// `TargetNumberOfActiveBigLedgerPeers` default).
@@ -359,7 +359,7 @@ impl Governor {
 
     /// Like [`compute_actions`] but with explicit knowledge of which peers
     /// are Big Ledger Peers (BLPs) — top-90%-stake pools per
-    /// `gsm::identify_big_ledger_peers`. The governor enforces
+    /// `dugite_node::ledger_peers::accumulate_big_ledger_stake`. The governor enforces
     /// `target_warm_big_ledger` / `target_hot_big_ledger` minimums against
     /// this set after local-root targets and before aggregate targets.
     ///
@@ -532,7 +532,7 @@ impl Governor {
         // ── Big-ledger peer targets (belowTargetBigLedger) ─────────────────
         //
         // Enforce minimums on connections to Big Ledger Peers (BLPs — the
-        // top-90%-stake pools per `gsm::identify_big_ledger_peers`). These
+        // top-90%-stake pools per `dugite_node::ledger_peers::accumulate_big_ledger_stake`). These
         // run AFTER local-root targets but BEFORE aggregate targets so that
         // BLP minimums are honoured even when the aggregate hot/warm count
         // is at its limit; they then count toward the aggregate too.

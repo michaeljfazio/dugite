@@ -125,10 +125,20 @@ The governor performs periodic churn to rotate peers:
 
 ## Big Ledger Peer Preference During Sync
 
-Big ledger peers (SPOs in the top 90% of stake, obtained via
-`GetLedgerPeerSnapshot`) serve as trusted anchors during bulk block download.
-The governor maintains a separate target bucket for BLPs. When `SyncState` is
-`Syncing` or `PreSyncing`, BLP targets take priority.
+Big ledger peers are the relays of the pools that hold the top 90% of stake
+(every pool, largest first, while the stake before it is at most 90%), taken
+from the peer snapshot while its slot is at or past the immutable tip, and from
+the immutable ledger after that. They serve as trusted anchors during bulk
+block download. The governor maintains a separate target bucket for BLPs. When
+`SyncState` is `Syncing` or `PreSyncing`, BLP targets take priority.
+
+As in cardano-node's governor, big ledger peers are requested, not rebuilt:
+below the known-BLP target the governor asks for `target - known` of them (the
+first request at once, the next after the answer's 5 s TTL, or after
+`2^min(n, 8)` s when `n` answers in a row added nothing), and above the target
+it forgets cold ones, those with more failures first. Warm and hot big ledger
+peers are never forgotten for being above target, and the set is never
+cleared.
 
 ---
 

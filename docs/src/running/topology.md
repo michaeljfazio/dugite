@@ -127,19 +127,33 @@ retired.
 
 ### Peer Snapshot File
 
-Optional path to a big ledger peer snapshot, used to seed the big-ledger-peer
-candidate pool at startup before the live ledger has caught up far enough for
-`useLedgerAfterSlot` discovery to populate it:
+Optional path to a big ledger peer snapshot in cardano-node's format, as
+`cardano-cli query ledger-peer-snapshot` writes it (`NodeToClientVersion` 23, a
+`Point`, the `NetworkMagic`, and `bigLedgerPools` with `accumulatedStake`,
+`relativeStake` and `relays`):
 
 ```json
 "peerSnapshotFile": "peer-snapshot.json"
 ```
 
 The path is resolved relative to the **topology file's** directory (matching
-cardano-node), not the config file's. Two shapes are accepted: the IOG
-cardano-node 10.x format with a `bigLedgerPools` array of `{relays: [{address,
-port}]}`, and a legacy flat array of `{addr, port}` objects. Entries from either
-shape are treated as big ledger peers. Hostnames are resolved once, at startup.
+cardano-node), not the config file's. The snapshot is read only when ledger
+peers are on (`useLedgerAfterSlot` 0 or more). Big ledger peers then come from
+it while its slot is at or past the node's immutable tip, and from the ledger
+after that.
+
+At startup the node checks the snapshot as cardano-node 11.2.4 does, and
+**refuses to start** when:
+
+- the snapshot is at the genesis point (`"Point": "origin"`);
+- its `NetworkMagic` is not the node's;
+- its slot is older than `useLedgerAfterSlot`;
+- it cannot be read or parsed, in Genesis mode. In Praos mode an unreadable
+  snapshot is logged and ignored.
+
+The legacy flat array of `{addr, port}` objects is no longer accepted: take the
+snapshot cardano-node ships for the network, or write one with
+`cardano-cli query ledger-peer-snapshot`.
 
 ### Legacy Producers Format
 

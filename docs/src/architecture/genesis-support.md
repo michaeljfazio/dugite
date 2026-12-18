@@ -47,7 +47,7 @@ A `caught_up.marker` file is written to the database directory when the node rea
 
 The "absent marker + recent tip → `Syncing`" row does not exist in Haskell, where an absent
 marker always starts in `PreSyncing`. Haskell avoids the resulting stall by requiring a
-`peerSnapshotFile` in the topology so big-ledger peers are seeded instantly; dugite adds this
+`peerSnapshotFile` in the topology so big-ledger peers are known at once; dugite adds this
 startup shortcut instead, for deployments (e.g. fresh Mithril-snapshot bootstraps) without a peer
 snapshot file — without it, a node that is already near the live tip (its chain already certified
 by the Mithril certificate chain) would otherwise wait through a full HAA bootstrap it doesn't

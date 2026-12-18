@@ -1040,42 +1040,6 @@ pub async fn run_gsm_actor(
     }
 }
 
-// ── Big ledger peer identification ──────────────────────────────────────────
-
-/// Identify big ledger peers from the stake distribution.
-///
-/// Sorts pools by active stake descending and accumulates until 90 % of total
-/// active stake is covered. Pools in the top 90 % are "big ledger peers" (BLPs).
-///
-/// Returns `(big_ledger_pool_ids, remaining_pool_ids)`.
-#[allow(dead_code)] // future use: Genesis peer selection will use BLP classification
-pub fn identify_big_ledger_peers(pool_stakes: &[(Vec<u8>, u64)]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
-    if pool_stakes.is_empty() {
-        return (Vec::new(), Vec::new());
-    }
-
-    let total_stake: u64 = pool_stakes.iter().map(|(_, s)| s).sum();
-    let threshold = (total_stake as f64 * 0.9) as u64;
-
-    let mut sorted: Vec<_> = pool_stakes.to_vec();
-    sorted.sort_by_key(|r| std::cmp::Reverse(r.1)); // descending by stake
-
-    let mut accumulated = 0u64;
-    let mut big_ledger = Vec::new();
-    let mut remaining = Vec::new();
-
-    for (pool_id, stake) in sorted {
-        if accumulated < threshold {
-            accumulated += stake;
-            big_ledger.push(pool_id);
-        } else {
-            remaining.push(pool_id);
-        }
-    }
-
-    (big_ledger, remaining)
-}
-
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1866,29 +1830,5 @@ mod tests {
 
     fn h2(b: u8) -> [u8; 32] {
         [b; 32]
-    }
-
-    // ── Big ledger peer identification ───────────────────────────────────
-
-    #[test]
-    fn test_identify_big_ledger_peers() {
-        let pools = vec![
-            (vec![1], 1000), // 50%
-            (vec![2], 500),  // 25%
-            (vec![3], 300),  // 15%
-            (vec![4], 100),  // 5%
-            (vec![5], 100),  // 5%
-        ];
-
-        let (big, remaining) = identify_big_ledger_peers(&pools);
-        assert!(big.len() >= 2, "Should have at least 2 big ledger peers");
-        assert!(!remaining.is_empty(), "Should have remaining small pools");
-    }
-
-    #[test]
-    fn test_identify_big_ledger_peers_empty() {
-        let (big, remaining) = identify_big_ledger_peers(&[]);
-        assert!(big.is_empty());
-        assert!(remaining.is_empty());
     }
 }

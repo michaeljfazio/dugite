@@ -233,8 +233,13 @@ pub struct NodePeerManager {
     local_addr: Option<SocketAddr>,
     /// Configured local root peer groups.
     local_root_groups: Vec<LocalRootGroupInfo>,
-    /// Set of big ledger peer addresses.
+    /// The known big ledger peers: the big-ledger part of cardano-node's
+    /// `publicRootPeers`. Filled only by big-ledger-peer requests
+    /// ([`Self::complete_big_ledger_peer_request`]); emptied only by
+    /// forgetting a peer (above target, or after repeated failures).
     big_ledger_peers: std::collections::HashSet<SocketAddr>,
+    /// The state of big-ledger-peer requests.
+    big_ledger_peer_requests: BigLedgerPeerRequests,
     /// Set of bootstrap peer addresses (topology `bootstrapPeers`, always
     /// trustable). Mirrors Haskell's bootstrap-peer set used by
     /// `outboundConnectionsState`: in `UseBootstrapPeers` mode the
@@ -273,6 +278,17 @@ pub struct NodePeerManager {
     last_failure_at: HashMap<SocketAddr, std::time::Instant>,
 }
 
+/// cardano-node's `bigLedgerPeerRetryTime`, `bigLedgerPeerBackoffs` and
+/// `inProgressBigLedgerPeersReq` (`Governor/Types.hs` L1147-1149: retry time
+/// `Time 0`, so the first request is immediate, and no backoff).
+#[derive(Debug, Default, Clone)]
+pub struct BigLedgerPeerRequests {
+    /// `None` until the first request completes.
+    pub retry_at: Option<std::time::Instant>,
+    pub backoffs: i32,
+    pub in_progress: bool,
+}
+
 /// Collapse window for [`NodePeerManager::peer_failed`] (#908).
 ///
 /// The unit Haskell's outbound governor backs off on is a failed *connection
@@ -307,6 +323,7 @@ impl NodePeerManager {
             local_addr: None,
             local_root_groups: Vec::new(),
             big_ledger_peers: std::collections::HashSet::new(),
+            big_ledger_peer_requests: BigLedgerPeerRequests::default(),
             bootstrap_peer_addrs: std::collections::HashSet::new(),
             fresh_inbound: HashMap::new(),
             rollback_below_immutable_witnesses: HashMap::new(),
@@ -552,21 +569,130 @@ impl NodePeerManager {
         self.inner.add_peer(addr, PeerSource::PeerSharing);
     }
 
-    /// Mark a peer as a big ledger peer.
+    /// Mark a peer as a big ledger peer (tests; the governor's requests add
+    /// them through [`Self::complete_big_ledger_peer_request`]).
+    #[cfg(test)]
     pub fn add_big_ledger_peer(&mut self, addr: SocketAddr) {
         self.big_ledger_peers.insert(addr);
     }
 
-    /// Clear the big-ledger-peer set so the next ledger-discovery pass can
-    /// rebuild it from scratch (#879).
+    /// `BigLedgerPeers.belowTarget`'s guards (ouroboros-network 2.1.1.0
+    /// `Governor/BigLedgerPeers.hs` L62-93): progress-making actions enabled,
+    /// fewer known big ledger peers than `target_known`, no request in
+    /// progress, and the retry time reached. Returns the request size,
+    /// `target_known - known`.
+    pub fn big_ledger_peer_request_due(
+        &self,
+        now: std::time::Instant,
+        target_known: usize,
+        enabled: bool,
+    ) -> Option<usize> {
+        let r = &self.big_ledger_peer_requests;
+        let known = self.big_ledger_peers.len();
+        let due = r.retry_at.is_none_or(|at| now >= at);
+        (enabled && target_known > known && !r.in_progress && due).then(|| target_known - known)
+    }
+
+    /// Mark a big-ledger-peer request as started (`inProgressBigLedgerPeersReq`).
+    pub fn begin_big_ledger_peer_request(&mut self) {
+        self.big_ledger_peer_requests.in_progress = true;
+    }
+
+    /// A big-ledger-peer request's answer (`jobReqBigLedgerPeers`' completion,
+    /// `BigLedgerPeers.hs` L164-226). `None` is the ledger-peers worker's
+    /// `Nothing` (no source yet): cardano-node then hands the governor its
+    /// public roots as extra peers, never as big ledger peers, so here no big
+    /// ledger peer is added.
     ///
-    /// The BLP set was previously insert-only, so cold-churn/`peer_failed`
-    /// forgets and rotating-DNS re-adds under fresh `SocketAddr`s left it
-    /// growing unbounded with stale/duplicate membership that distorted
-    /// governor decisions. Rebuilding each pass keeps it a faithful snapshot of
-    /// the current top-stake relays.
-    pub fn clear_big_ledger_peers(&mut self) {
-        self.big_ledger_peers.clear();
+    /// New peers are the answer minus every local root and every public root
+    /// already known (ledger, big ledger, bootstrap, configured): a peer that
+    /// is already one of those keeps its class (`PublicRootPeers.mergeG`).
+    /// Peers known only through peer sharing become big ledger peers. With no
+    /// new peer the backoff grows and the next request waits `2^min n 8` s;
+    /// otherwise it waits the answer's TTL. Returns the peers added.
+    pub fn complete_big_ledger_peer_request(
+        &mut self,
+        now: std::time::Instant,
+        answer: Option<(std::collections::BTreeSet<SocketAddr>, std::time::Duration)>,
+    ) -> Vec<SocketAddr> {
+        let (addrs, ttl) = answer.unwrap_or_default();
+        let mut added = Vec::new();
+        for addr in addrs {
+            let already_root = self.big_ledger_peers.contains(&addr)
+                || self.bootstrap_peer_addrs.contains(&addr)
+                || self
+                    .inner
+                    .get_peer(&addr)
+                    .is_some_and(|p| p.source != PeerSource::PeerSharing);
+            if already_root {
+                continue;
+            }
+            self.add_ledger_peer(addr);
+            if self.inner.get_peer(&addr).is_some() {
+                self.big_ledger_peers.insert(addr);
+                added.push(addr);
+            }
+        }
+        let r = &mut self.big_ledger_peer_requests;
+        r.in_progress = false;
+        let wait = if added.is_empty() {
+            r.backoffs = r.backoffs.max(0) + 1;
+            std::time::Duration::from_secs(1u64 << r.backoffs.min(8))
+        } else {
+            r.backoffs = 0;
+            ttl
+        };
+        r.retry_at = Some(now + wait);
+        added
+    }
+
+    /// `BigLedgerPeers.aboveTarget` (`BigLedgerPeers.hs` L229-305): while more
+    /// big ledger peers are known than `target_known` and than are
+    /// established, forget cold ones (never warm or hot, never one with a
+    /// promotion in progress) down to the target. The ones forgotten are the
+    /// lowest of `r / (failures + 1)` for a uniform `r` (`coldForgetPolicy`,
+    /// `Diffusion/Policies.hs` L191-229). Returns the peers forgotten.
+    pub fn forget_big_ledger_peers_above_target(
+        &mut self,
+        target_known: usize,
+        promotions_in_progress: &std::collections::HashSet<SocketAddr>,
+        rng: &mut impl rand::RngCore,
+    ) -> Vec<SocketAddr> {
+        let known = self.big_ledger_peers.len();
+        let established: std::collections::HashSet<SocketAddr> = self
+            .big_ledger_peers
+            .iter()
+            .filter(|a| {
+                self.inner
+                    .get_peer(a)
+                    .is_some_and(|p| matches!(p.state, PeerState::Warm | PeerState::Hot))
+            })
+            .copied()
+            .collect();
+        if known <= target_known || known <= established.len() {
+            return Vec::new();
+        }
+        let mut available: Vec<(u32, SocketAddr)> = self
+            .big_ledger_peers
+            .iter()
+            .filter(|a| !established.contains(a) && !promotions_in_progress.contains(a))
+            .map(|a| {
+                let failures = self.inner.get_peer(a).map_or(0, |p| p.failure_count);
+                (rng.next_u32() / failures.saturating_add(1), *a)
+            })
+            .collect();
+        available.sort();
+        let forget: Vec<SocketAddr> = available
+            .into_iter()
+            .take(known - target_known)
+            .map(|(_, a)| a)
+            .collect();
+        for a in &forget {
+            self.inner.remove_peer(a);
+            self.big_ledger_peers.remove(a);
+            self.last_failure_at.remove(a);
+        }
+        forget
     }
 
     /// Mark a peer as a bootstrap peer (topology `bootstrapPeers`). Bootstrap
@@ -2565,5 +2691,193 @@ mod tests {
             std::time::Duration::from_secs(15 * 60),
         );
         assert_eq!(pm.rollback_below_immutable_witnesses.len(), 0);
+    }
+
+    // ─── Big-ledger-peer requests (BigLedgerPeers.hs) ──────────────────────
+
+    fn blp(i: u8) -> SocketAddr {
+        format!("198.18.4.{i}:3001").parse().unwrap()
+    }
+
+    fn secs(s: u64) -> std::time::Duration {
+        std::time::Duration::from_secs(s)
+    }
+
+    fn answer(
+        addrs: &[SocketAddr],
+    ) -> Option<(std::collections::BTreeSet<SocketAddr>, std::time::Duration)> {
+        Some((addrs.iter().copied().collect(), secs(5)))
+    }
+
+    /// `belowTarget`: enabled, below target, none in progress, retry time
+    /// reached (initially `Time 0`: at once). The size is `target - known`.
+    #[test]
+    fn a_big_ledger_peer_request_is_due_below_target_only() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let t0 = std::time::Instant::now();
+        assert_eq!(
+            pm.big_ledger_peer_request_due(t0, 15, true),
+            Some(15),
+            "the first at once"
+        );
+        assert_eq!(
+            pm.big_ledger_peer_request_due(t0, 15, false),
+            None,
+            "not enabled"
+        );
+        assert_eq!(
+            pm.big_ledger_peer_request_due(t0, 0, true),
+            None,
+            "target 0"
+        );
+        pm.begin_big_ledger_peer_request();
+        assert_eq!(
+            pm.big_ledger_peer_request_due(t0, 15, true),
+            None,
+            "one in progress"
+        );
+        let added = pm.complete_big_ledger_peer_request(t0, answer(&[blp(1), blp(2)]));
+        assert_eq!(added, vec![blp(1), blp(2)]);
+        // New peers: the next request waits the answer's TTL (5 s).
+        let just_before = t0 + secs(5) - std::time::Duration::from_millis(1);
+        assert_eq!(pm.big_ledger_peer_request_due(just_before, 15, true), None);
+        assert_eq!(
+            pm.big_ledger_peer_request_due(t0 + secs(5), 15, true),
+            Some(13)
+        );
+        assert_eq!(
+            pm.big_ledger_peer_request_due(t0 + secs(5), 2, true),
+            None,
+            "at target"
+        );
+    }
+
+    /// No new peer: the backoff grows and the next request waits
+    /// `2^min(backoffs, 8)` s; new peers reset it to the TTL.
+    #[test]
+    fn an_answer_without_new_peers_backs_off_exponentially_up_to_256_s() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut now = std::time::Instant::now();
+        let mut waits = Vec::new();
+        for _ in 0..10 {
+            pm.begin_big_ledger_peer_request();
+            pm.complete_big_ledger_peer_request(now, None);
+            let wait = (1..=300u64)
+                .find(|s| {
+                    pm.big_ledger_peer_request_due(now + secs(*s), 15, true)
+                        .is_some()
+                })
+                .unwrap();
+            let just_before = now + secs(wait) - std::time::Duration::from_millis(1);
+            assert_eq!(pm.big_ledger_peer_request_due(just_before, 15, true), None);
+            waits.push(wait);
+            now += secs(wait);
+        }
+        assert_eq!(waits, vec![2, 4, 8, 16, 32, 64, 128, 256, 256, 256]);
+        pm.begin_big_ledger_peer_request();
+        pm.complete_big_ledger_peer_request(now, answer(&[blp(1)]));
+        assert_eq!(
+            pm.big_ledger_peer_request_due(now + secs(4), 15, true),
+            None
+        );
+        assert_eq!(
+            pm.big_ledger_peer_request_due(now + secs(5), 15, true),
+            Some(14),
+            "the TTL"
+        );
+        // An answer of known peers only: no new peer, backoff from 0 again.
+        pm.begin_big_ledger_peer_request();
+        pm.complete_big_ledger_peer_request(now, answer(&[blp(1)]));
+        assert_eq!(
+            pm.big_ledger_peer_request_due(now + secs(1), 15, true),
+            None
+        );
+        assert!(pm
+            .big_ledger_peer_request_due(now + secs(2), 15, true)
+            .is_some());
+    }
+
+    /// Peers already known as roots keep their class (ordinary ledger peers,
+    /// configured peers); peers known only through peer sharing become big
+    /// ledger peers.
+    #[test]
+    fn known_root_peers_keep_their_class() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        pm.add_ledger_peer(blp(1));
+        pm.add_config_peer(blp(2));
+        pm.add_shared_peer(blp(3));
+        pm.begin_big_ledger_peer_request();
+        let added = pm.complete_big_ledger_peer_request(
+            std::time::Instant::now(),
+            answer(&[blp(1), blp(2), blp(3), blp(4)]),
+        );
+        assert_eq!(added, vec![blp(3), blp(4)]);
+        assert!(!pm.big_ledger_peers().contains(&blp(1)));
+        assert!(!pm.big_ledger_peers().contains(&blp(2)));
+    }
+
+    /// `aboveTarget`: above the known target (and above the established
+    /// count), cold big ledger peers are forgotten down to the target; never
+    /// a warm or hot one, never one being promoted.
+    #[test]
+    fn above_target_only_cold_big_ledger_peers_are_forgotten() {
+        use rand::SeedableRng;
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        pm.begin_big_ledger_peer_request();
+        let all: Vec<SocketAddr> = (1..=10).map(blp).collect();
+        pm.complete_big_ledger_peer_request(std::time::Instant::now(), answer(&all));
+        pm.peer_connected(&blp(1), ConnectionDirection::Outbound);
+        pm.peer_connected(&blp(2), ConnectionDirection::Outbound);
+        pm.inner.promote_to_hot(&blp(2));
+        let promoting: std::collections::HashSet<SocketAddr> = [blp(3)].into();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(1);
+        assert!(pm
+            .forget_big_ledger_peers_above_target(10, &promoting, &mut rng)
+            .is_empty());
+        let forgotten = pm.forget_big_ledger_peers_above_target(4, &promoting, &mut rng);
+        assert_eq!(forgotten.len(), 6);
+        for kept in [blp(1), blp(2), blp(3)] {
+            assert!(!forgotten.contains(&kept));
+            assert!(pm.big_ledger_peers().contains(&kept));
+        }
+        for f in &forgotten {
+            assert!(pm.inner.get_peer(f).is_none());
+            assert!(!pm.big_ledger_peers().contains(f));
+        }
+        assert_eq!(pm.big_ledger_peers().len(), 4);
+        // Target 0: only the one cold peer that is not being promoted goes.
+        let forgotten = pm.forget_big_ledger_peers_above_target(0, &promoting, &mut rng);
+        assert_eq!(forgotten.len(), 1);
+        assert_eq!(pm.big_ledger_peers().len(), 3);
+        // Known no more than established + promoting: nothing to forget.
+        assert!(pm
+            .forget_big_ledger_peers_above_target(0, &promoting, &mut rng)
+            .is_empty());
+    }
+
+    /// `coldForgetPolicy`: the forgotten are the lowest of `r / (failures+1)`,
+    /// so a peer that keeps failing goes first far more often.
+    #[test]
+    fn peers_with_failures_are_forgotten_first() {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2);
+        let mut failing_first = 0;
+        for _ in 0..400 {
+            let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+            pm.begin_big_ledger_peer_request();
+            pm.complete_big_ledger_peer_request(
+                std::time::Instant::now(),
+                answer(&[blp(1), blp(2)]),
+            );
+            for _ in 0..3 {
+                pm.inner.get_peer_mut(&blp(1)).unwrap().record_failure();
+            }
+            let f = pm.forget_big_ledger_peers_above_target(1, &Default::default(), &mut rng);
+            if f == vec![blp(1)] {
+                failing_first += 1;
+            }
+        }
+        // P(r1 / 4 < r2) = 7/8 of 400 = 350.
+        assert!((325..=375).contains(&failing_first), "{failing_first}");
     }
 }
