@@ -55,7 +55,38 @@ fn is_non_public_ipv4(ip: Ipv4Addr) -> bool {
         || ip.octets()[0] == 0
 }
 
+/// The IPv4 address an IPv6 address carries, for the forms that route to it:
+/// IPv4-mapped `::ffff:a.b.c.d`, IPv4-translated (SIIT, RFC 2765)
+/// `::ffff:0:a.b.c.d`, IPv4-compatible `::a.b.c.d` (deprecated; `::` and `::1`
+/// are not), NAT64 `64:ff9b::/96` (RFC 6052, the low 32 bits) and 6to4
+/// `2002::/16` (RFC 3056, segments 1 and 2). Without this,
+/// `::ffff:127.0.0.1` or `2002:a9fe:a9fe::` passes the IPv6 checks while
+/// reaching a loopback or link-local IPv4 host.
+fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    let s = ip.segments();
+    let v4 = |hi: u16, lo: u16| Ipv4Addr::from(((hi as u32) << 16) | lo as u32);
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    if s[..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(v4(s[6], s[7]));
+    }
+    if s[..6] == [0; 6] && !ip.is_unspecified() && !ip.is_loopback() {
+        return Some(v4(s[6], s[7]));
+    }
+    if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+        return Some(v4(s[6], s[7]));
+    }
+    if s[0] == 0x2002 {
+        return Some(v4(s[1], s[2]));
+    }
+    None
+}
+
 fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = embedded_ipv4(ip) {
+        return is_non_public_ipv4(v4);
+    }
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
@@ -65,6 +96,10 @@ fn is_non_public_ipv6(ip: Ipv6Addr) -> bool {
         || (ip.segments()[0] & 0xfe00) == 0xfc00
         // 2001:db8::/32 — documentation
         || (ip.segments()[0] == 0x2001 && ip.segments()[1] == 0x0db8)
+        // 64:ff9b:1::/48 — NAT64 local-use (RFC 8215): never routed
+        // publicly, and where the IPv4 address sits depends on the site's
+        // prefix length, so the whole prefix is refused
+        || ip.segments()[..3] == [0x64, 0xff9b, 1]
 }
 
 use dugite_network::connection::state::{
@@ -528,16 +563,15 @@ impl NodePeerManager {
         let Some(local) = self.local_addr else {
             return false;
         };
-        if local == addr {
-            return true;
+        // `::ffff:a.b.c.d` reaches the same host as `a.b.c.d`: compare the
+        // canonical forms, so a mapped spelling of our own address (or of
+        // loopback, under a wildcard bind) is still ourselves.
+        let local_ip = local.ip().to_canonical();
+        let ip = addr.ip().to_canonical();
+        if local.port() != addr.port() {
+            return false;
         }
-        if local.port() == addr.port()
-            && local.ip().is_unspecified()
-            && (addr.ip().is_loopback() || addr.ip().is_unspecified())
-        {
-            return true;
-        }
-        false
+        local_ip == ip || (local_ip.is_unspecified() && (ip.is_loopback() || ip.is_unspecified()))
     }
 
     /// Get the diffusion mode.
@@ -3335,6 +3369,25 @@ mod tests {
         let own: SocketAddr = "1.0.0.9:3001".parse().unwrap();
         let table: &[(&str, &str, bool, bool)] = &[
             ("self", "1.0.0.9:3001", false, false),
+            ("self, v4-mapped", "[::ffff:1.0.0.9]:3001", false, false),
+            (
+                "own ip v4-mapped, other port (control)",
+                "[::ffff:1.0.0.9]:3002",
+                true,
+                true,
+            ),
+            (
+                "nat64 local-use 64:ff9b:1::/48",
+                "[64:ff9b:1::a01:203]:3001",
+                false,
+                true,
+            ),
+            (
+                "nat64 local-use 64:ff9b:1::/48 high",
+                "[64:ff9b:1:ffff::1]:3001",
+                false,
+                true,
+            ),
             ("rfc1918 10/8", "10.1.2.3:3001", false, true),
             ("rfc1918 172.16/12 low", "172.16.0.1:3001", false, true),
             ("rfc1918 172.16/12 high", "172.31.255.254:3001", false, true),
@@ -3366,6 +3419,126 @@ mod tests {
                 true,
             ),
             ("documentation 192.0.2/24", "192.0.2.1:3001", false, true),
+            ("v4-mapped loopback", "[::ffff:127.0.0.1]:3001", false, true),
+            ("v4-mapped 10/8", "[::ffff:10.1.2.3]:3001", false, true),
+            (
+                "v4-mapped link-local metadata",
+                "[::ffff:169.254.169.254]:3001",
+                false,
+                true,
+            ),
+            ("v4-mapped cgnat", "[::ffff:100.64.0.1]:3001", false, true),
+            (
+                "v4-mapped public control",
+                "[::ffff:1.1.1.1]:3001",
+                true,
+                true,
+            ),
+            (
+                "v4-translated (siit) loopback",
+                "[::ffff:0:127.0.0.1]:3001",
+                false,
+                true,
+            ),
+            (
+                "v4-translated (siit) 10/8",
+                "[::ffff:0:10.1.2.3]:3001",
+                false,
+                true,
+            ),
+            (
+                "v4-translated (siit) link-local metadata",
+                "[::ffff:0:169.254.169.254]:3001",
+                false,
+                true,
+            ),
+            (
+                "v4-translated (siit) cgnat",
+                "[::ffff:0:100.64.0.1]:3001",
+                false,
+                true,
+            ),
+            (
+                "v4-translated (siit) public control",
+                "[::ffff:0:1.1.1.1]:3001",
+                true,
+                true,
+            ),
+            ("v4-compatible loopback", "[::127.0.0.1]:3001", false, true),
+            ("v4-compatible 10/8", "[::10.1.2.3]:3001", false, true),
+            (
+                "v4-compatible link-local metadata",
+                "[::169.254.169.254]:3001",
+                false,
+                true,
+            ),
+            ("v4-compatible cgnat", "[::100.64.0.1]:3001", false, true),
+            (
+                "v4-compatible public control",
+                "[::1.1.1.1]:3001",
+                true,
+                true,
+            ),
+            (
+                "nat64 64:ff9b::/96 loopback",
+                "[64:ff9b::127.0.0.1]:3001",
+                false,
+                true,
+            ),
+            (
+                "nat64 64:ff9b::/96 10/8",
+                "[64:ff9b::10.1.2.3]:3001",
+                false,
+                true,
+            ),
+            (
+                "nat64 64:ff9b::/96 link-local metadata",
+                "[64:ff9b::169.254.169.254]:3001",
+                false,
+                true,
+            ),
+            (
+                "nat64 64:ff9b::/96 cgnat",
+                "[64:ff9b::100.64.0.1]:3001",
+                false,
+                true,
+            ),
+            (
+                "nat64 64:ff9b::/96 public control",
+                "[64:ff9b::1.1.1.1]:3001",
+                true,
+                true,
+            ),
+            (
+                "6to4 2002::/16 loopback",
+                "[2002:7f00:0001::1]:3001",
+                false,
+                true,
+            ),
+            (
+                "6to4 2002::/16 10/8",
+                "[2002:0a01:0203::1]:3001",
+                false,
+                true,
+            ),
+            (
+                "6to4 2002::/16 link-local metadata",
+                "[2002:a9fe:a9fe::1]:3001",
+                false,
+                true,
+            ),
+            (
+                "6to4 2002::/16 cgnat",
+                "[2002:6440:0001::1]:3001",
+                false,
+                true,
+            ),
+            (
+                "6to4 2002::/16 public control",
+                "[2002:0101:0101::1]:3001",
+                true,
+                true,
+            ),
             ("port 0, public v4", "1.1.1.1:0", false, false),
             ("port 0, public v6", "[2606:4700::1111]:0", false, false),
             ("public v4 control", "1.1.1.1:3001", true, true),
@@ -3428,6 +3601,64 @@ mod tests {
                     "known peers after the answer, {class} {addr}, allow={allow}"
                 );
                 assert!(added.is_empty() || added == vec![addr], "{added:?}");
+            }
+        }
+    }
+
+    /// The own-address check compares canonical addresses: a v4-mapped
+    /// spelling of the node's own address, of loopback under a wildcard
+    /// bind, or a v4-mapped bind itself, is still the node. It stays on with
+    /// `AllowNonPublicLedgerPeers`. A different port is another peer.
+    #[test]
+    fn the_self_check_sees_ipv4_mapped_forms_in_both_modes() {
+        // (bind, candidate, accepted when off, accepted when on)
+        let table: &[(&str, &str, bool, bool)] = &[
+            ("1.0.0.9:3001", "[::ffff:1.0.0.9]:3001", false, false),
+            (
+                "203.0.113.5:3001",
+                "[::ffff:203.0.113.5]:3001",
+                false,
+                false,
+            ),
+            ("0.0.0.0:3001", "[::ffff:127.0.0.1]:3001", false, false),
+            ("0.0.0.0:3001", "[::ffff:0.0.0.0]:3001", false, false),
+            ("[::ffff:1.0.0.9]:3001", "1.0.0.9:3001", false, false),
+            ("[::ffff:0.0.0.0]:3001", "127.0.0.1:3001", false, false),
+            ("1.0.0.9:3001", "[::ffff:1.0.0.9]:3002", true, true),
+            ("0.0.0.0:3001", "[::ffff:127.0.0.1]:3002", false, true),
+            ("[::ffff:1.0.0.9]:3001", "1.0.0.9:3002", true, true),
+        ];
+        for allow in [false, true] {
+            for &(bind, addr, off, on) in table {
+                let bind: SocketAddr = bind.parse().unwrap();
+                let addr: SocketAddr = addr.parse().unwrap();
+                let want = if allow { on } else { off };
+                let fresh = || {
+                    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+                    pm.set_local_addr(bind);
+                    pm.set_allow_non_public_ledger_peers(allow);
+                    pm
+                };
+                let mut pm = fresh();
+                pm.add_ledger_peer(addr);
+                assert_eq!(
+                    pm.inner.get_peer(&addr).is_some(),
+                    want,
+                    "add_ledger_peer, bind {bind}, {addr}, allow={allow}"
+                );
+                let mut pm = fresh();
+                let added =
+                    pm.complete_big_ledger_peer_request(std::time::Instant::now(), answer(&[addr]));
+                assert_eq!(
+                    pm.big_ledger_peers().contains(&addr),
+                    want,
+                    "big ledger peer, bind {bind}, {addr}, allow={allow}: {added:?}"
+                );
+                assert_eq!(
+                    pm.inner.get_peer(&addr).is_some(),
+                    want,
+                    "bind {bind}, {addr}"
+                );
             }
         }
     }
