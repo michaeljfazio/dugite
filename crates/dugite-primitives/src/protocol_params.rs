@@ -548,16 +548,36 @@ impl ProtocolParameters {
 ///
 /// This computes `ceil(numerator * k * f_den / f_num)` without floating-point.
 /// Used for stability window (3k/f) and randomness stabilisation window (4k/f).
+///
+/// Saturates: returns `u64::MAX` for a zero `f` (a window nothing can reach) and when the
+/// product or the quotient does not fit, instead of panicking or wrapping.
 pub fn ceiling_div_by_rational(multiplier: u64, k: u64, f_num: u64, f_den: u64) -> u64 {
-    assert!(f_num > 0, "active_slot_coeff numerator must be > 0");
-    let numerator = multiplier as u128 * k as u128 * f_den as u128;
-    let denominator = f_num as u128;
-    numerator.div_ceil(denominator) as u64
+    if f_num == 0 || f_den == 0 {
+        return u64::MAX;
+    }
+    match u128::from(multiplier)
+        .checked_mul(u128::from(k))
+        .and_then(|p| p.checked_mul(u128::from(f_den)))
+    {
+        Some(numerator) => u64::try_from(numerator.div_ceil(u128::from(f_num))).unwrap_or(u64::MAX),
+        None => u64::MAX,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ceiling_div_by_rational_saturates_instead_of_wrapping_or_panicking() {
+        // A zero f: nothing can reach the window.
+        assert_eq!(ceiling_div_by_rational(3, 2160, 0, 1), u64::MAX);
+        assert_eq!(ceiling_div_by_rational(3, 2160, 1, 0), u64::MAX);
+        // The product overflows u128: 3 * u64::MAX * u64::MAX.
+        assert_eq!(ceiling_div_by_rational(3, u64::MAX, 1, u64::MAX), u64::MAX);
+        // The quotient overflows u64.
+        assert_eq!(ceiling_div_by_rational(4, u64::MAX, 1, 20), u64::MAX);
+    }
 
     #[test]
     fn test_active_slot_coeff_rational() {

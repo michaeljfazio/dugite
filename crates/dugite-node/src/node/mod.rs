@@ -13498,6 +13498,8 @@ mod fork_reselect_tests;
 #[cfg(test)]
 mod gap_bridge_tests;
 #[cfg(test)]
+mod genesis_config_coeff_tests;
+#[cfg(test)]
 mod genesis_extra_config_tests;
 #[cfg(test)]
 mod genesis_pool_margin_tests;

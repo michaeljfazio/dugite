@@ -8,6 +8,61 @@ use super::Node;
 
 // ─── Arithmetic helpers ───────────────────────────────────────────────────────
 
+/// The N2C `GetGenesisConfig` snapshot of a Shelley genesis. The active slots coefficient is the
+/// genesis's own exact ratio (never a constant), as `sgActiveSlotsCoeff` is in Haskell.
+pub(crate) fn genesis_config_snapshot(
+    g: &crate::genesis::ShelleyGenesis,
+) -> super::n2c_query::GenesisConfigSnapshot {
+    use super::n2c_query::{GenesisConfigSnapshot, ShelleyPParamsSnapshot};
+    let gp = &g.protocol_params;
+    // Convert a0 from f64 to rational
+    let (a0_num, a0_den) = (gp.a0.numerator(), gp.a0.denominator());
+    let (rho_num, rho_den) = (gp.rho.numerator(), gp.rho.denominator());
+    let (tau_num, tau_den) = (gp.tau.numerator(), gp.tau.denominator());
+    let (asc_num, asc_den) = (
+        g.active_slots_coeff.numerator(),
+        g.active_slots_coeff.denominator(),
+    );
+    GenesisConfigSnapshot {
+        system_start: g.system_start.clone(),
+        network_magic: g.network_magic as u32,
+        network_id: if g.network_id == "Mainnet" { 1 } else { 0 },
+        active_slots_coeff_num: asc_num,
+        active_slots_coeff_den: asc_den,
+        security_param: g.security_param,
+        epoch_length: g.epoch_length,
+        slots_per_kes_period: g.slots_per_k_e_s_period,
+        max_kes_evolutions: g.max_k_e_s_evolutions,
+        slot_length_micros: g.slot_length.as_micros(),
+        update_quorum: g.update_quorum,
+        max_lovelace_supply: g.max_lovelace_supply,
+        protocol_params: ShelleyPParamsSnapshot {
+            min_fee_a: gp.min_fee_a,
+            min_fee_b: gp.min_fee_b,
+            max_block_body_size: gp.max_block_body_size as u32,
+            max_tx_size: gp.max_tx_size as u32,
+            max_block_header_size: gp.max_block_header_size as u16,
+            key_deposit: gp.key_deposit,
+            pool_deposit: gp.pool_deposit,
+            e_max: gp.e_max as u32,
+            n_opt: gp.n_opt as u16,
+            a0_num,
+            a0_den,
+            rho_num,
+            rho_den,
+            tau_num,
+            tau_den,
+            d_num: 0,
+            d_den: 1,
+            protocol_version_major: gp.protocol_version.major,
+            protocol_version_minor: gp.protocol_version.minor,
+            min_utxo_value: gp.min_u_tx_o_value,
+            min_pool_cost: gp.min_pool_cost,
+        },
+        gen_delegs: g.gen_delegs_entries(),
+    }
+}
+
 /// Convert a Credential to (type, hash_bytes) for vote maps.
 /// Returns (0, hash_28) for VerificationKey, (1, hash_28) for Script.
 pub(crate) fn credential_to_bytes(
@@ -963,8 +1018,8 @@ impl Node {
     /// on-chain state.
     pub async fn update_query_state(&self) {
         use super::n2c_query::{
-            GenesisConfigSnapshot, PoolParamsSnapshot, PoolStakeSnapshotEntry, ProposalSnapshot,
-            ShelleyPParamsSnapshot, StakePoolSnapshot, StakeSnapshotsResult,
+            PoolParamsSnapshot, PoolStakeSnapshotEntry, ProposalSnapshot, StakePoolSnapshot,
+            StakeSnapshotsResult,
         };
 
         let ls = self.ledger_state.read().await;
@@ -1705,55 +1760,7 @@ impl Node {
             active_delegations: ls.certs.delegations.len() as u64,
             protocol_version_major: ls.epochs.protocol_params.protocol_version_major,
             protocol_version_minor: ls.epochs.protocol_params.protocol_version_minor,
-            genesis_config: self.shelley_genesis.as_ref().map(|g| {
-                let gp = &g.protocol_params;
-                // Convert a0 from f64 to rational
-                let (a0_num, a0_den) = (gp.a0.numerator(), gp.a0.denominator());
-                let (rho_num, rho_den) = (gp.rho.numerator(), gp.rho.denominator());
-                let (tau_num, tau_den) = (gp.tau.numerator(), gp.tau.denominator());
-                let (asc_num, asc_den) = (
-                    g.active_slots_coeff.numerator(),
-                    g.active_slots_coeff.denominator(),
-                );
-                GenesisConfigSnapshot {
-                    system_start: g.system_start.clone(),
-                    network_magic: g.network_magic as u32,
-                    network_id: if g.network_id == "Mainnet" { 1 } else { 0 },
-                    active_slots_coeff_num: asc_num,
-                    active_slots_coeff_den: asc_den,
-                    security_param: g.security_param,
-                    epoch_length: g.epoch_length,
-                    slots_per_kes_period: g.slots_per_k_e_s_period,
-                    max_kes_evolutions: g.max_k_e_s_evolutions,
-                    slot_length_micros: g.slot_length.as_micros(),
-                    update_quorum: g.update_quorum,
-                    max_lovelace_supply: g.max_lovelace_supply,
-                    protocol_params: ShelleyPParamsSnapshot {
-                        min_fee_a: gp.min_fee_a,
-                        min_fee_b: gp.min_fee_b,
-                        max_block_body_size: gp.max_block_body_size as u32,
-                        max_tx_size: gp.max_tx_size as u32,
-                        max_block_header_size: gp.max_block_header_size as u16,
-                        key_deposit: gp.key_deposit,
-                        pool_deposit: gp.pool_deposit,
-                        e_max: gp.e_max as u32,
-                        n_opt: gp.n_opt as u16,
-                        a0_num,
-                        a0_den,
-                        rho_num,
-                        rho_den,
-                        tau_num,
-                        tau_den,
-                        d_num: 0,
-                        d_den: 1,
-                        protocol_version_major: gp.protocol_version.major,
-                        protocol_version_minor: gp.protocol_version.minor,
-                        min_utxo_value: gp.min_u_tx_o_value,
-                        min_pool_cost: gp.min_pool_cost,
-                    },
-                    gen_delegs: g.gen_delegs_entries(),
-                }
-            }),
+            genesis_config: self.shelley_genesis.as_ref().map(genesis_config_snapshot),
         };
 
         // Drop the ledger read lock before acquiring the query handler write lock
