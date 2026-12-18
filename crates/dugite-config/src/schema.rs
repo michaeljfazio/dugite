@@ -690,6 +690,22 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         reloadability: Reloadability::Restart,
     },
     ParamDef {
+        key: "AllowNonPublicLedgerPeers",
+        section: "Network",
+        param_type: ParamType::Bool,
+        default: "false",
+        description: "dugite only. Accept ledger and big ledger peers at non-public \
+                      IPs (loopback, private, link-local, CGNAT). Off by default: pool \
+                      relays are registered by anyone, so dugite refuses relays that \
+                      point into a private network (cardano-node has no such filter). \
+                      A relay at the node's own address or on port 0 is refused either \
+                      way. The node logs a warning at startup when it is on.",
+        tuning_hint: "Leave off on mainnet and the public testnets. Turn on only for a \
+                      devnet whose pools register private relay addresses and that uses \
+                      ledger peers.",
+        reloadability: Reloadability::Restart,
+    },
+    ParamDef {
         key: "DiffusionMode",
         section: "Network",
         param_type: ParamType::Enum {

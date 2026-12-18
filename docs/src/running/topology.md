@@ -276,6 +276,14 @@ kill -HUP $(pgrep -x dugite-node)
 
 This allows you to add or remove peers without restarting the node.
 
+The reload also rereads `useLedgerAfterSlot` and the peer snapshot named by
+`peerSnapshotFile`, with the startup checks, as cardano-node does. On a reload
+none of them stops the node: an unreadable file, a genesis point or another
+network's snapshot leaves the node without a snapshot, and a snapshot older
+than `useLedgerAfterSlot` is refused while the one in use stays. If the
+topology file cannot be read, the snapshot is reread from the previous one's
+settings.
+
 The same signal also re-reads the node **config** file. Peer targets, churn
 intervals, and log verbosity are applied live; everything else is logged as
 needing a restart. See [Live Reload](./configuration.md#live-reload-sighup).

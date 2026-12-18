@@ -60,6 +60,75 @@ pub trait DnsResolver: Send + Sync {
 
     /// Perform an A/AAAA lookup on `host`, returning all IP addresses.
     async fn a_aaaa_lookup(&self, host: &str) -> Vec<IpAddr>;
+
+    /// An A query alone (cardano-node's `LookupReqAOnly` half). The default
+    /// keeps the IPv4 addresses of [`Self::a_aaaa_lookup`].
+    async fn a_lookup(&self, host: &str) -> Vec<IpAddr> {
+        let mut ips = self.a_aaaa_lookup(host).await;
+        ips.retain(IpAddr::is_ipv4);
+        ips
+    }
+
+    /// An AAAA query alone (`LookupReqAAAAOnly`). The default keeps the IPv6
+    /// addresses of [`Self::a_aaaa_lookup`].
+    async fn aaaa_lookup(&self, host: &str) -> Vec<IpAddr> {
+        let mut ips = self.a_aaaa_lookup(host).await;
+        ips.retain(IpAddr::is_ipv6);
+        ips
+    }
+}
+
+/// At most this many SRV records are read from one answer. A 64 KiB TCP
+/// answer holds at most about 3,450, so a real answer is never trimmed.
+pub const MAX_SRV_ANSWERS: usize = 4096;
+
+/// At most this many glue (additional-section) addresses are kept for one
+/// SRV target.
+pub const MAX_GLUE_PER_TARGET: usize = 16;
+
+/// The SRV records of an answer, each with the glue addresses of ITS target
+/// (additional records whose owner name is the target), bounded as they are
+/// read: at most [`MAX_SRV_ANSWERS`] records and [`MAX_GLUE_PER_TARGET`]
+/// addresses per target, so no answer costs more than about 65,000
+/// addresses, whatever its shape.
+pub fn srv_records_from(
+    answers: &[hickory_resolver::proto::rr::Record],
+    additionals: &[hickory_resolver::proto::rr::Record],
+) -> Vec<SrvRecord> {
+    use hickory_resolver::proto::rr::RData;
+
+    let key = |n: &str| n.trim_end_matches('.').to_ascii_lowercase();
+    let mut glue: std::collections::HashMap<String, Vec<IpAddr>> = std::collections::HashMap::new();
+    for r in additionals {
+        let ip = match &r.data {
+            RData::A(a) => IpAddr::V4(a.0),
+            RData::AAAA(a) => IpAddr::V6(a.0),
+            _ => continue,
+        };
+        let ips = glue.entry(key(&r.name.to_string())).or_default();
+        if ips.len() < MAX_GLUE_PER_TARGET {
+            ips.push(ip);
+        }
+    }
+    answers
+        .iter()
+        .filter_map(|r| match &r.data {
+            RData::SRV(srv) => Some(srv),
+            _ => None,
+        })
+        .take(MAX_SRV_ANSWERS)
+        .map(|srv| {
+            let target = srv.target.to_string().trim_end_matches('.').to_string();
+            let ips = glue.get(&key(&target)).cloned().unwrap_or_default();
+            SrvRecord {
+                priority: srv.priority,
+                weight: srv.weight,
+                port: srv.port,
+                target,
+                ips,
+            }
+        })
+        .collect()
 }
 
 /// Fallback resolver that always returns "no records".  Kept for unit-test
@@ -164,42 +233,11 @@ impl HickoryDnsResolver {
 #[async_trait::async_trait]
 impl DnsResolver for HickoryDnsResolver {
     async fn srv_lookup(&self, host: &str) -> Result<Vec<SrvRecord>, String> {
-        use hickory_resolver::proto::rr::RData;
-
         let srv_name = format!("_cardano._tcp.{host}");
         match self.inner.srv_lookup(srv_name.as_str()).await {
-            Ok(lookup) => {
-                // hickory 0.26 returns a generic `Lookup` rather than the typed
-                // `SrvLookup` shape from 0.25 — pull SRV rdata out of the answer
-                // section and collect any glue A/AAAA records from additionals.
-                let glue_ips: Vec<IpAddr> = lookup
-                    .additionals()
-                    .iter()
-                    .filter_map(|r| match &r.data {
-                        RData::A(a) => Some(IpAddr::V4(a.0)),
-                        RData::AAAA(a) => Some(IpAddr::V6(a.0)),
-                        _ => None,
-                    })
-                    .collect();
-                let records: Vec<SrvRecord> = lookup
-                    .answers()
-                    .iter()
-                    .filter_map(|r| match &r.data {
-                        RData::SRV(srv) => {
-                            let target = srv.target.to_string().trim_end_matches('.').to_string();
-                            Some(SrvRecord {
-                                priority: srv.priority,
-                                weight: srv.weight,
-                                port: srv.port,
-                                target,
-                                ips: glue_ips.clone(),
-                            })
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                Ok(records)
-            }
+            // hickory 0.26 returns a generic `Lookup`: the SRV rdata of the
+            // answer section, glue from the additional section.
+            Ok(lookup) => Ok(srv_records_from(lookup.answers(), lookup.additionals())),
             Err(e) => {
                 // NXDOMAIN or NOERROR/empty answer → treat as "no SRV records".
                 if e.is_nx_domain() || e.is_no_records_found() {
@@ -216,6 +254,42 @@ impl DnsResolver for HickoryDnsResolver {
             Ok(response) => response.iter().collect(),
             Err(e) => {
                 tracing::debug!(error = %e, hostname = host, "A/AAAA lookup failed");
+                vec![]
+            }
+        }
+    }
+
+    async fn a_lookup(&self, host: &str) -> Vec<IpAddr> {
+        use hickory_resolver::proto::rr::RData;
+        match self.inner.ipv4_lookup(host).await {
+            Ok(lookup) => lookup
+                .answers()
+                .iter()
+                .filter_map(|r| match &r.data {
+                    RData::A(a) => Some(IpAddr::V4(a.0)),
+                    _ => None,
+                })
+                .collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, hostname = host, "A lookup failed");
+                vec![]
+            }
+        }
+    }
+
+    async fn aaaa_lookup(&self, host: &str) -> Vec<IpAddr> {
+        use hickory_resolver::proto::rr::RData;
+        match self.inner.ipv6_lookup(host).await {
+            Ok(lookup) => lookup
+                .answers()
+                .iter()
+                .filter_map(|r| match &r.data {
+                    RData::AAAA(a) => Some(IpAddr::V6(a.0)),
+                    _ => None,
+                })
+                .collect(),
+            Err(e) => {
+                tracing::debug!(error = %e, hostname = host, "AAAA lookup failed");
                 vec![]
             }
         }
@@ -824,5 +898,56 @@ mod tests {
             MAX_SRV_RECORDS,
             "massive SRV flood must be truncated to {MAX_SRV_RECORDS}"
         );
+    }
+
+    /// The hickory answer path, on the records hickory hands back: a 64 KiB
+    /// answer shaped as about 1,600 SRV records to one target and 2,000 glue
+    /// A records for it used to copy every glue address into every record
+    /// (3.2 million addresses). Now the glue kept is the target's own,
+    /// bounded per target, and the records are bounded as they are read.
+    #[test]
+    fn srv_answers_are_bounded_before_any_copy() {
+        use hickory_resolver::proto::rr::rdata::{A, SRV};
+        use hickory_resolver::proto::rr::{Name, RData, Record};
+
+        let name = |s: &str| Name::from_ascii(s).unwrap();
+        let srv = |target: &str| {
+            Record::from_rdata(
+                name("_cardano._tcp.evil.example."),
+                60,
+                RData::SRV(SRV::new(0, 1, 3001, name(target))),
+            )
+        };
+        let glue = |owner: &str, i: u32| {
+            Record::from_rdata(
+                name(owner),
+                60,
+                RData::A(A(std::net::Ipv4Addr::from(0xC612_0000 + i))),
+            )
+        };
+        let answers: Vec<Record> = (0..1_600).map(|_| srv("t.evil.example.")).collect();
+        let mut additionals: Vec<Record> = (0..2_000).map(|i| glue("t.evil.example.", i)).collect();
+        additionals.push(glue("other.example.", 9));
+        let records = srv_records_from(&answers, &additionals);
+        assert_eq!(records.len(), 1_600);
+        let total: usize = records.iter().map(|r| r.ips.len()).sum();
+        assert_eq!(total, 1_600 * MAX_GLUE_PER_TARGET);
+        assert!(records.iter().all(|r| r.target == "t.evil.example"));
+
+        // Glue belongs to its own owner name only.
+        let records = srv_records_from(
+            &[srv("a.example.")],
+            &[glue("b.example.", 1), glue("A.Example.", 2)],
+        );
+        assert_eq!(
+            records[0].ips,
+            vec![IpAddr::V4(std::net::Ipv4Addr::from(0xC612_0000 + 2))]
+        );
+
+        // More SRV records than the cap: the rest are never read.
+        let answers: Vec<Record> = (0..MAX_SRV_ANSWERS + 500)
+            .map(|_| srv("t.evil.example."))
+            .collect();
+        assert_eq!(srv_records_from(&answers, &[]).len(), MAX_SRV_ANSWERS);
     }
 }

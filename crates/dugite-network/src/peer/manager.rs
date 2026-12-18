@@ -4,7 +4,8 @@
 //! - Cold/warm/hot classification
 //! - EWMA (exponentially weighted moving average) latency from KeepAlive
 //! - Reputation score (decays toward neutral, boosted/penalized on events)
-//! - Failure count with 5-minute decay timer
+//! - Failure count (cardano-node's `knownPeerFailCount`: not decayed over
+//!   time; the node clears it 120 s after the peer is made hot)
 //!
 //! The PeerManager is the data layer; the Governor makes decisions based on this data.
 
@@ -273,15 +274,15 @@ impl PeerInfo {
         self.reputation = (self.reputation + 0.01).min(1.0);
     }
 
-    /// Apply failure count decay (halves every 5 minutes).
+    /// Let reputation recover, +0.05 per 5 minutes. The failure count is
+    /// not decayed: it is cardano-node's `knownPeerFailCount`
+    /// (ouroboros-network 2.1.1.0 `State/KnownPeers.hs`), which only a clear
+    /// 120 s after a hot promotion resets.
     pub fn decay_failures(&mut self) {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_failure_decay);
         if elapsed >= FAILURE_DECAY_INTERVAL {
             let decay_periods = elapsed.as_secs() / FAILURE_DECAY_INTERVAL.as_secs();
-            for _ in 0..decay_periods {
-                self.failure_count /= 2;
-            }
             self.last_failure_decay = now;
             // Reputation slowly recovers during decay
             self.reputation = (self.reputation + 0.05 * decay_periods as f64).min(1.0);
@@ -856,5 +857,21 @@ mod tests {
         assert_eq!(cold.len(), 1);
         let warm = pm.peers_in_state(PeerState::Warm);
         assert_eq!(warm.len(), 2);
+    }
+
+    /// The failure count is cardano-node's `knownPeerFailCount`: time alone
+    /// never lowers it (only the node's clear 120 s after a hot promotion
+    /// does); reputation still recovers.
+    #[test]
+    fn the_failure_count_does_not_decay_with_time() {
+        let mut peer = PeerInfo::new(PeerSource::Ledger);
+        for _ in 0..4 {
+            peer.record_failure();
+        }
+        let reputation = peer.reputation;
+        peer.last_failure_decay = Instant::now() - Duration::from_secs(20 * 60);
+        peer.decay_failures();
+        assert_eq!(peer.failure_count, 4);
+        assert!(peer.reputation > reputation, "reputation recovers");
     }
 }

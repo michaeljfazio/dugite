@@ -282,6 +282,7 @@ pub const DUGITE_EXTENSION_KEYS: &[&str] = &[
     "PerIpRateLimitN2n",
     "MaxN2cConnections",
     "BlockFetchMaxRange",
+    "AllowNonPublicLedgerPeers",
 ];
 
 /// The four era geneses every configuration must name, with the hash key that

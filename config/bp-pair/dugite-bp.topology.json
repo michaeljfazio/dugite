@@ -13,7 +13,7 @@
       "valency": 1
     }
   ],
-  "peerSnapshotFile": "preview-peer-snapshot.json",
+  "peerSnapshotFile": "../preview/peer-snapshot.json",
   "publicRoots": [
     {
       "accessPoints": [],

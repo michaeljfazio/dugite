@@ -153,12 +153,17 @@ pub fn select_lowest_reputation_cold(
 /// Select the worst warm peer for demotion to cold during warm churn.
 ///
 /// Returns the warm peer with the lowest composite score.
-/// Topology peers (local roots) are excluded — they must never be demoted.
-pub fn select_worst_warm(peer_manager: &PeerManager) -> Option<SocketAddr> {
+/// Topology peers (local roots) are excluded — they must never be demoted —
+/// and so is every peer in `exclude`.
+pub fn select_worst_warm(
+    peer_manager: &PeerManager,
+    exclude: &std::collections::HashSet<SocketAddr>,
+) -> Option<SocketAddr> {
     use super::manager::PeerSource;
     peer_manager
         .peers_in_state(PeerState::Warm)
         .into_iter()
+        .filter(|addr| !exclude.contains(addr))
         .filter_map(|addr| {
             peer_manager.get_peer(&addr).and_then(|info| {
                 // Never demote local root peers (topology-configured).
@@ -174,11 +179,16 @@ pub fn select_worst_warm(peer_manager: &PeerManager) -> Option<SocketAddr> {
 
 /// Select the best warm peer for promotion to hot during hot churn.
 ///
-/// Returns the warm peer with the highest composite score.
-pub fn select_best_warm(peer_manager: &PeerManager) -> Option<SocketAddr> {
+/// Returns the warm peer with the highest composite score that is not in
+/// `exclude`.
+pub fn select_best_warm(
+    peer_manager: &PeerManager,
+    exclude: &std::collections::HashSet<SocketAddr>,
+) -> Option<SocketAddr> {
     peer_manager
         .peers_in_state(PeerState::Warm)
         .into_iter()
+        .filter(|addr| !exclude.contains(addr))
         .filter_map(|addr| {
             peer_manager
                 .get_peer(&addr)
@@ -192,8 +202,11 @@ pub fn select_best_warm(peer_manager: &PeerManager) -> Option<SocketAddr> {
 ///
 /// Like [`select_best_cold`] but only considers peers whose exponential
 /// backoff window has passed, matching what the Governor should use for
-/// cold→warm promotions during warm churn.
-pub fn select_best_cold_eligible(peer_manager: &PeerManager) -> Option<SocketAddr> {
+/// cold→warm promotions during warm churn. Peers in `exclude` are skipped.
+pub fn select_best_cold_eligible(
+    peer_manager: &PeerManager,
+    exclude: &std::collections::HashSet<SocketAddr>,
+) -> Option<SocketAddr> {
     let eligible: std::collections::HashSet<SocketAddr> = peer_manager
         .peers_eligible_to_connect()
         .into_iter()
@@ -202,7 +215,7 @@ pub fn select_best_cold_eligible(peer_manager: &PeerManager) -> Option<SocketAdd
     peer_manager
         .peers_in_state(PeerState::Cold)
         .into_iter()
-        .filter(|addr| eligible.contains(addr))
+        .filter(|addr| eligible.contains(addr) && !exclude.contains(addr))
         .filter_map(|addr| {
             peer_manager
                 .get_peer(&addr)
@@ -331,7 +344,7 @@ mod tests {
             .unwrap()
             .update_latency(999.0); // slow
 
-        let worst = select_worst_warm(&pm).unwrap();
+        let worst = select_worst_warm(&pm, &Default::default()).unwrap();
         assert_eq!(worst, test_addr(3002));
     }
 
@@ -350,7 +363,7 @@ mod tests {
             .unwrap()
             .update_latency(999.0); // slow
 
-        let best = select_best_warm(&pm).unwrap();
+        let best = select_best_warm(&pm, &Default::default()).unwrap();
         assert_eq!(best, test_addr(3001));
     }
 
@@ -465,7 +478,7 @@ mod tests {
             .unwrap()
             .update_latency(100.0);
 
-        let worst = select_worst_warm(&pm).unwrap();
+        let worst = select_worst_warm(&pm, &Default::default()).unwrap();
         assert_eq!(worst, test_addr(3002));
     }
 
@@ -487,7 +500,7 @@ mod tests {
         pm.get_peer_mut(&test_addr(3001)).unwrap().record_failure();
 
         // Should pick 3002 (only eligible peer).
-        let best = select_best_cold_eligible(&pm).unwrap();
+        let best = select_best_cold_eligible(&pm, &Default::default()).unwrap();
         assert_eq!(best, test_addr(3002));
     }
 }

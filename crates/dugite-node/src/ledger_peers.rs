@@ -288,12 +288,29 @@ impl PeerSnapshot {
     }
 }
 
-/// An exact decimal literal (a JSON number's text) as a rational: aeson reads
-/// `Rational` from the number's `Scientific` value, with no float rounding.
-pub fn parse_decimal_rational(text: &str) -> Option<BigRational> {
+/// A JSON number's text as aeson's `Scientific`: the coefficient (all the
+/// digits, signed) and the base-10 exponent (the `e` part minus the number
+/// of fraction digits), with no normalisation, as aeson's decoder builds it.
+/// `None` for text that is not a JSON number.
+fn scientific(text: &str) -> Option<(BigInt, i64)> {
     let text = text.trim();
     let (mantissa, exponent) = match text.find(['e', 'E']) {
-        Some(i) => (&text[..i], text[i + 1..].parse::<i64>().ok()?),
+        Some(i) => {
+            let e = &text[i + 1..];
+            let digits = e.strip_prefix(['+', '-']).unwrap_or(e);
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            // An exponent past i64 is past every bound below.
+            (
+                &text[..i],
+                e.parse::<i64>().unwrap_or(if e.starts_with('-') {
+                    i64::MIN / 2
+                } else {
+                    i64::MAX / 2
+                }),
+            )
+        }
         None => (text, 0),
     };
     let (negative, mantissa) = match mantissa.strip_prefix('-') {
@@ -306,51 +323,116 @@ pub fn parse_decimal_rational(text: &str) -> Option<BigRational> {
     };
     if int_part.is_empty()
         || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || (int_part.len() > 1 && int_part.starts_with('0'))
         || !frac_part.bytes().all(|b| b.is_ascii_digit())
         || (mantissa.contains('.') && frac_part.is_empty())
     {
         return None;
     }
-    // A huge exponent is a resource attack on the bignum, not a stake.
-    let exponent = exponent.checked_sub(frac_part.len() as i64)?;
-    if exponent.unsigned_abs() > 400 {
-        return None;
-    }
-    let digits: BigInt = format!("{int_part}{frac_part}").parse().ok()?;
-    let ten = BigInt::from(10);
-    let scale = num_traits::pow(ten, exponent.unsigned_abs() as usize);
-    let mut value = if exponent >= 0 {
-        BigRational::from_integer(digits * scale)
-    } else {
-        BigRational::new(digits, scale)
-    };
+    let exponent = exponent.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+    let mut coefficient: BigInt = format!("{int_part}{frac_part}").parse().ok()?;
     if negative {
-        value = -value;
+        coefficient = -coefficient;
     }
-    Some(value)
+    Some((coefficient, exponent))
 }
 
-/// A stake field, read from the number's TEXT: going through
-/// `serde_json::Value` would round it to an f64.
+fn pow10(n: u64) -> BigInt {
+    num_traits::pow(BigInt::from(10), n as usize)
+}
+
+/// aeson's `FromJSON (Ratio a)` on a number (aeson 2.2.3.0
+/// `Types/FromJSON.hs` L1708-1715): exact, when the base-10 exponent is in
+/// [-1024, 1024].
+fn scientific_rational((c, e): (BigInt, i64)) -> Option<BigRational> {
+    if !(-1024..=1024).contains(&e) {
+        return None;
+    }
+    Some(if e >= 0 {
+        BigRational::from_integer(c * pow10(e as u64))
+    } else {
+        BigRational::new(c, pow10(e.unsigned_abs()))
+    })
+}
+
+/// The integer a `Scientific` is, if it is one (`floatingOrInteger`).
+fn scientific_integer((c, e): (BigInt, i64), max_digits: u64) -> Option<BigInt> {
+    if c.is_zero() {
+        return Some(c);
+    }
+    let digits = c.magnitude().to_string().len() as u64;
+    if e >= 0 {
+        // Past `max_digits` the value is out of every range asked for.
+        if digits.saturating_add(e as u64) > max_digits {
+            return None;
+        }
+        return Some(c * pow10(e as u64));
+    }
+    let shift = e.unsigned_abs();
+    if shift >= digits.saturating_add(1) {
+        return None; // 0 < |value| < 1
+    }
+    let scale = pow10(shift);
+    (&c % &scale).is_zero().then(|| c / scale)
+}
+
+/// aeson's bounded integral instances (`Int`, `Word16`, `Word32`,
+/// `Word64`: `parseBoundedIntegral`, `toBoundedInteger`): an integral
+/// number in the type's range, whatever its spelling (`23`, `23.0`,
+/// `2.3e1`).
+fn json_bounded<T: TryFrom<BigInt>>(raw: &serde_json::value::RawValue) -> Option<T> {
+    let value = scientific_integer(scientific(raw.get())?, 40)?;
+    T::try_from(value).ok()
+}
+
+/// aeson's `Integer` instance (`parseIntegral`): an integral number whose
+/// base-10 exponent is at most 1024.
+fn json_integer(raw: &serde_json::value::RawValue) -> Option<BigInt> {
+    let (c, e) = scientific(raw.get())?;
+    if e > 1024 {
+        return None;
+    }
+    scientific_integer((c, e), 1100)
+}
+
+/// A stake: aeson's `FromJSON Rational`, read from the number's TEXT (going
+/// through `serde_json::Value` would round it to an f64). A number with a
+/// base-10 exponent in [-1024, 1024], or an object
+/// `{"numerator": n, "denominator": d}` of integers with `d /= 0`.
 fn json_rational(raw: &serde_json::value::RawValue, what: &str) -> Result<BigRational, String> {
     let text = raw.get().trim();
-    if !text.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
-        return Err(format!("{what}: expected a number"));
+    if text.starts_with('{') {
+        let obj: RawObject = serde_json::from_str(text)
+            .map_err(|_| format!("{what}: expected a number or a ratio"))?;
+        let part = |k: &str| {
+            obj.get(k)
+                .and_then(|r| json_integer(r))
+                .ok_or_else(|| format!("{what}: \"{k}\" must be an integer"))
+        };
+        let (n, d) = (part("numerator")?, part("denominator")?);
+        if d.is_zero() {
+            return Err(format!("{what}: Ratio denominator was 0"));
+        }
+        return Ok(BigRational::new(n, d));
     }
-    parse_decimal_rational(text).ok_or_else(|| format!("{what}: not a usable number: {text}"))
+    scientific(text)
+        .and_then(scientific_rational)
+        .ok_or_else(|| format!("{what}: not a usable number: {text}"))
 }
+
+type RawObject = std::collections::HashMap<String, Box<serde_json::value::RawValue>>;
 
 /// Parse a ledger relay of a snapshot (ON `RelayAccessPoint.hs` L208-225):
 /// with a `port` an IP literal is an address and anything else a domain made
 /// fully qualified; without a usable `port` the address is an SRV domain.
-fn json_relay(v: &serde_json::Value, what: &str) -> Result<RelayAccessPoint, String> {
-    let obj = v
-        .as_object()
-        .ok_or_else(|| format!("{what}: expected an object"))?;
-    let address = obj
+fn json_relay(raw: &serde_json::value::RawValue, what: &str) -> Result<RelayAccessPoint, String> {
+    let obj: RawObject =
+        serde_json::from_str(raw.get()).map_err(|_| format!("{what}: expected an object"))?;
+    let address: String = obj
         .get("address")
-        .and_then(|a| a.as_str())
+        .and_then(|a| serde_json::from_str(a.get()).ok())
         .ok_or_else(|| format!("{what}: missing \"address\""))?;
+    let address = address.as_str();
     let fully_qualified = |d: &str| {
         if d.ends_with('.') {
             d.to_string()
@@ -359,12 +441,7 @@ fn json_relay(v: &serde_json::Value, what: &str) -> Result<RelayAccessPoint, Str
         }
     };
     // `o .: "port"` as an `Int`; any failure makes the relay an SRV domain.
-    let port = obj.get("port").and_then(|p| match p {
-        serde_json::Value::Number(n) => n
-            .as_i64()
-            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0).map(|f| f as i64)),
-        _ => None,
-    });
+    let port = obj.get("port").and_then(|p| json_bounded::<i64>(p));
     Ok(match port {
         // `fromIntegral :: Int -> PortNumber` wraps modulo 2^16.
         Some(port) => match address.parse::<IpAddr>() {
@@ -386,47 +463,44 @@ fn json_relay(v: &serde_json::Value, what: &str) -> Result<RelayAccessPoint, Str
 /// pool needs `accumulatedStake`, `relativeStake` (exact rationals) and a
 /// non-empty `relays` list.
 pub fn parse_peer_snapshot(text: &str) -> Result<PeerSnapshot, String> {
-    type RawObject = std::collections::HashMap<String, Box<serde_json::value::RawValue>>;
     let top: RawObject = serde_json::from_str(text)
         .map_err(|e| format!("LedgerPeerSnapshot: expected an object: {e}"))?;
-    let value = |key: &str| -> Option<serde_json::Value> {
-        top.get(key)
-            .and_then(|r| serde_json::from_str(r.get()).ok())
-    };
-    let obj: serde_json::Map<String, serde_json::Value> =
-        ["NodeToClientVersion", "Point", "NetworkMagic"]
-            .into_iter()
-            .filter_map(|k| value(k).map(|v| (k.to_string(), v)))
-            .collect();
-    let version = obj
+    // `vNum :: Int <- v .: "NodeToClientVersion"`.
+    let version = top
         .get("NodeToClientVersion")
-        .and_then(|n| n.as_i64())
+        .and_then(|n| json_bounded::<i64>(n))
         .ok_or("LedgerPeerSnapshot: missing \"NodeToClientVersion\"")?;
     if version != 23 {
         return Err(format!(
             "Network.LedgerPeers.Type: parseJSON: failed to parse unsupported version {version}"
         ));
     }
-    let point = match obj.get("Point") {
-        Some(serde_json::Value::String(s)) if s == "origin" => SnapshotPoint::Genesis,
-        Some(serde_json::Value::Object(p)) => {
+    let point_raw = top
+        .get("Point")
+        .ok_or("LedgerPeerSnapshot: missing \"Point\"")?;
+    let point = match serde_json::from_str::<String>(point_raw.get()) {
+        Ok(s) if s == "origin" => SnapshotPoint::Genesis,
+        Ok(_) => return Err("LedgerPeerSnapshot: invalid \"Point\"".into()),
+        Err(_) => {
+            let p: RawObject = serde_json::from_str(point_raw.get())
+                .map_err(|_| "LedgerPeerSnapshot: invalid \"Point\"")?;
+            // `SlotNo` is a `Word64`.
             let slot = p
                 .get("blockPointSlot")
-                .and_then(|s| s.as_u64())
-                .ok_or("Point: missing \"blockPointSlot\"")?;
-            let hash = p
+                .and_then(|s| json_bounded::<u64>(s))
+                .ok_or("Point: missing or invalid \"blockPointSlot\"")?;
+            let hash: String = p
                 .get("blockPointHash")
-                .and_then(|h| h.as_str())
+                .and_then(|h| serde_json::from_str(h.get()).ok())
                 .ok_or("Point: missing \"blockPointHash\"")?;
             let hash = hex::decode(hash).map_err(|e| format!("Point: blockPointHash: {e}"))?;
             SnapshotPoint::Block { slot, hash }
         }
-        _ => return Err("LedgerPeerSnapshot: missing or invalid \"Point\"".into()),
     };
-    let network_magic = obj
+    // `NetworkMagic` is a `Word32`.
+    let network_magic = top
         .get("NetworkMagic")
-        .and_then(|m| m.as_u64())
-        .and_then(|m| u32::try_from(m).ok())
+        .and_then(|m| json_bounded::<u32>(m))
         .ok_or("LedgerPeerSnapshot: missing or invalid \"NetworkMagic\"")?;
     let raw_pools: Vec<RawObject> = top
         .get("bigLedgerPools")
@@ -448,7 +522,7 @@ pub fn parse_peer_snapshot(text: &str) -> Result<PeerSnapshot, String> {
                 .ok_or_else(|| format!("{what}: missing \"relativeStake\""))?,
             &what,
         )?;
-        let relays: Vec<serde_json::Value> = p
+        let relays: Vec<Box<serde_json::value::RawValue>> = p
             .get("relays")
             .and_then(|r| serde_json::from_str(r.get()).ok())
             .ok_or_else(|| format!("{what}: missing \"relays\""))?;
@@ -507,6 +581,48 @@ pub enum PeerSnapshotDecision {
     Use(PeerSnapshot),
     /// Praos mode, unreadable file: log the error and run without it.
     DroppedUnreadable(PeerSnapshotError),
+}
+
+/// What a SIGHUP reload does with the peer snapshot.
+#[derive(Debug)]
+pub enum PeerSnapshotReload {
+    /// Replace the snapshot (`None`: run without one).
+    Set(Option<PeerSnapshot>),
+    /// Keep the current one: the new file is older than
+    /// `useLedgerAfterSlot`.
+    Keep(PeerSnapshotError),
+}
+
+/// cardano-node 11.2.4 `Run.hs` `updateLedgerPeerSnapshot` on a SIGHUP
+/// (`isStartup = False`, L748-794), after the topology is reread:
+///
+/// - `DontUseLedgerPeers`, or no `peerSnapshotFile`: no snapshot;
+/// - unreadable, a `GenesisPoint`, or a wrong `NetworkMagic`: the error is
+///   traced (`NetworkConfigUpdateError`) and the node runs without a snapshot,
+///   in either mode (`oops` is `empty` off startup);
+/// - `After n` with the file's slot below `n`: `LedgerPeerSnapshotTooOld` is
+///   thrown in the signal handler's own thread (GHC runs handlers with
+///   `forkIO`), so the node keeps running and the snapshot is not written:
+///   the current one stays. Unlike at startup, it is not fatal.
+///
+/// `contents` is the file's text, or the read error; `None` when the
+/// topology names no snapshot.
+pub fn reload_peer_snapshot(
+    path: &str,
+    contents: Option<Result<String, String>>,
+    use_ledger_peers: UseLedgerPeers,
+    network_magic: u32,
+) -> (PeerSnapshotReload, Option<PeerSnapshotError>) {
+    let Some(contents) = contents else {
+        return (PeerSnapshotReload::Set(None), None);
+    };
+    match check_peer_snapshot(path, contents, use_ledger_peers, network_magic, false) {
+        Ok(PeerSnapshotDecision::Use(s)) => (PeerSnapshotReload::Set(Some(s)), None),
+        Ok(PeerSnapshotDecision::None) => (PeerSnapshotReload::Set(None), None),
+        Ok(PeerSnapshotDecision::DroppedUnreadable(e)) => (PeerSnapshotReload::Set(None), Some(e)),
+        Err(e @ PeerSnapshotError::TooOld { .. }) => (PeerSnapshotReload::Keep(e), None),
+        Err(e) => (PeerSnapshotReload::Set(None), Some(e)),
+    }
 }
 
 /// cardano-node 11.2.4 `Run.hs` `updateLedgerPeerSnapshot` (L762-792), at
@@ -704,6 +820,31 @@ pub struct DnsLimits {
     pub max_concurrency: usize,
     pub query_timeout: Duration,
     pub max_srv_records: usize,
+    pub lookup_type: DnsLookupType,
+}
+
+/// Which address queries a domain gets (ON `DNSActions.hs` L117-119
+/// `DNSLookupType`), chosen by the sockets the node bound (ON
+/// `Diffusion.hs` L447-451): an IPv4 socket only, A; IPv6 only, AAAA; both,
+/// both, concurrently, each with its own timeout, keeping whichever
+/// answered (`domainLookupWithTTL`, L543-563: the AAAA answers, then the A
+/// answers).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DnsLookupType {
+    AOnly,
+    AaaaOnly,
+    AAndAaaa,
+}
+
+impl DnsLookupType {
+    /// The lookup type of a node listening on `listen` (dugite binds one
+    /// socket).
+    pub fn for_listen_addr(listen: SocketAddr) -> Self {
+        match listen {
+            SocketAddr::V4(_) => Self::AOnly,
+            SocketAddr::V6(_) => Self::AaaaOnly,
+        }
+    }
 }
 
 impl Default for DnsLimits {
@@ -712,6 +853,7 @@ impl Default for DnsLimits {
             max_concurrency: 8,
             query_timeout: Duration::from_secs(3),
             max_srv_records: 4096,
+            lookup_type: DnsLookupType::AAndAaaa,
         }
     }
 }
@@ -719,7 +861,10 @@ impl Default for DnsLimits {
 /// `srvRecordLookupWithTTL`'s choice of target (ON `DNSActions.hs`
 /// L416-488): drop root (`.`) targets, keep only the lowest priority, and
 /// draw one record by weight: `pick = randomR (0, sum)`, then the first
-/// record whose running weight sum is `>= pick`.
+/// record whose running weight sum is `>= pick`. The sums are `Word16`
+/// (`aggregate`, L474-476), so they wrap modulo 65536, and where two records
+/// share a running sum the first keeps it (`Map.fromList` over the reversed
+/// list keeps the last element, the earliest record).
 fn choose_srv_target(rng: &mut impl RngCore, mut records: Vec<SrvRecord>) -> Option<SrvRecord> {
     records.retain(|r| !(r.target.is_empty() || r.target == "."));
     let top = records.iter().map(|r| r.priority).min()?;
@@ -727,10 +872,10 @@ fn choose_srv_target(rng: &mut impl RngCore, mut records: Vec<SrvRecord>) -> Opt
     if group.len() == 1 {
         return group.into_iter().next();
     }
-    let mut cdf: BTreeMap<u64, usize> = BTreeMap::new();
-    let mut upper: u64 = 0;
+    let mut cdf: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut upper: u16 = 0;
     for (i, r) in group.iter().enumerate() {
-        upper += u64::from(r.weight);
+        upper = upper.wrapping_add(r.weight);
         cdf.entry(upper).or_insert(i);
     }
     let pick = rng.random_range(0..=upper);
@@ -740,6 +885,32 @@ fn choose_srv_target(rng: &mut impl RngCore, mut records: Vec<SrvRecord>) -> Opt
 
 async fn timed<T>(limit: Duration, fut: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(limit, fut).await.ok()
+}
+
+/// `domainLookupWithTTL` (ON `DNSActions.hs` L527-563): the queries of
+/// `limits.lookup_type`, each bounded by `limits.query_timeout` on its own.
+async fn lookup_addresses(
+    resolver: &dyn DnsResolver,
+    host: &str,
+    limits: DnsLimits,
+) -> Vec<IpAddr> {
+    let t = limits.query_timeout;
+    match limits.lookup_type {
+        DnsLookupType::AOnly => timed(t, resolver.a_lookup(host)).await.unwrap_or_default(),
+        DnsLookupType::AaaaOnly => timed(t, resolver.aaaa_lookup(host))
+            .await
+            .unwrap_or_default(),
+        DnsLookupType::AAndAaaa => {
+            let (v6, v4) = tokio::join!(
+                timed(t, resolver.aaaa_lookup(host)),
+                timed(t, resolver.a_lookup(host))
+            );
+            v6.unwrap_or_default()
+                .into_iter()
+                .chain(v4.unwrap_or_default())
+                .collect()
+        }
+    }
 }
 
 /// Resolve one domain relay to its addresses, bounded by `limits`.
@@ -752,14 +923,11 @@ async fn resolve_one(
     use rand::SeedableRng;
     match point {
         RelayAccessPoint::Address(addr) => [*addr].into_iter().collect(),
-        RelayAccessPoint::Domain { name, port } => {
-            timed(limits.query_timeout, resolver.a_aaaa_lookup(name))
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|ip| SocketAddr::new(ip, *port))
-                .collect()
-        }
+        RelayAccessPoint::Domain { name, port } => lookup_addresses(resolver, name, limits)
+            .await
+            .into_iter()
+            .map(|ip| SocketAddr::new(ip, *port))
+            .collect(),
         RelayAccessPoint::SrvDomain { name } => {
             let Some(Ok(mut records)) =
                 timed(limits.query_timeout, resolver.srv_lookup(name)).await
@@ -771,9 +939,8 @@ async fn resolve_one(
             let Some(target) = choose_srv_target(&mut rng, records) else {
                 return BTreeSet::new();
             };
-            timed(limits.query_timeout, resolver.a_aaaa_lookup(&target.target))
+            lookup_addresses(resolver, &target.target, limits)
                 .await
-                .unwrap_or_default()
                 .into_iter()
                 .map(|ip| SocketAddr::new(ip, target.port))
                 .collect()
@@ -822,6 +989,12 @@ pub const SHORT_PEER_LIST_LIFE_TIME: Duration = Duration::from_secs(30);
 pub const LONG_PEER_LIST_LIFE_TIME: Duration = Duration::from_secs(1847);
 /// The TTL of an answer, "used as re-request interval by the governor".
 pub const LEDGER_PEERS_TTL: Duration = Duration::from_secs(5);
+/// The TTL of the public roots answered when there is no source:
+/// `ttlForResults` (`RootPeersDNS/LocalRootPeers.hs` L327-333) is the largest
+/// of the DNS answers' TTLs clipped to 60..900 s, and `minTTL` (60 s) with no
+/// DNS answer (addresses given as IPs). dugite's resolver does not report
+/// record TTLs, so names count as answering with the minimum.
+pub const PUBLIC_ROOTS_TTL: Duration = Duration::from_secs(60);
 
 /// What a request reads about the immutable tip.
 pub trait ImmutableLedger: Send + Sync {
@@ -873,6 +1046,40 @@ impl LedgerPeersWorker {
             last_source: Source::None,
             rng,
         }
+    }
+
+    /// Replace the peer snapshot (a SIGHUP reload: [`reload_peer_snapshot`]).
+    /// The maps are not rebuilt before their lifetime is up, as cardano-node's
+    /// worker reads the snapshot only when it rebuilds them.
+    pub fn set_snapshot(&mut self, snapshot: Option<PeerSnapshot>) {
+        self.snapshot = snapshot;
+    }
+
+    /// Replace `useLedgerAfterSlot` (a SIGHUP reload of the topology); the
+    /// worker reads it at every request (`wlpGetUseLedgerPeers`).
+    pub fn set_use_ledger_peers(&mut self, use_ledger_peers: UseLedgerPeers) {
+        self.use_ledger_peers = use_ledger_peers;
+    }
+
+    /// The current peer snapshot.
+    pub fn snapshot(&self) -> Option<&PeerSnapshot> {
+        self.snapshot.as_ref()
+    }
+
+    /// The configured public roots for a request the worker answered
+    /// `Nothing` (ouroboros-network 2.1.1.0 `PeerSelectionActions.hs`
+    /// L156-163, `publicRootPeersProvider`): every access point looked up,
+    /// every address kept, with `ttlForResults` of the answers' TTLs.
+    pub async fn public_roots(&self, roots: &[(String, u16)]) -> (BTreeSet<SocketAddr>, Duration) {
+        let lookups = roots.iter().map(|(host, port)| {
+            dugite_network::peer::discovery::resolve_with_srv(self.resolver.as_ref(), host, *port)
+        });
+        let addrs: BTreeSet<SocketAddr> = futures::future::join_all(lookups)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+        (addrs, PUBLIC_ROOTS_TTL)
     }
 
     /// The source the current maps came from.

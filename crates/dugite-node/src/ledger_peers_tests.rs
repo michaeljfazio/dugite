@@ -655,6 +655,9 @@ struct Script {
     delay: Option<Duration>,
     srv_calls: AtomicUsize,
     a_calls: AtomicUsize,
+    aaaa_calls: AtomicUsize,
+    /// The AAAA queries never answer.
+    aaaa_hangs: bool,
     a_targets: std::sync::Mutex<Vec<String>>,
     in_flight: AtomicUsize,
     max_in_flight: AtomicUsize,
@@ -678,11 +681,22 @@ impl DnsResolver for Script {
         self.enter().await;
         Ok(self.srv.clone())
     }
-    async fn a_aaaa_lookup(&self, host: &str) -> Vec<IpAddr> {
+    async fn a_aaaa_lookup(&self, _host: &str) -> Vec<IpAddr> {
+        self.ips.clone()
+    }
+    async fn a_lookup(&self, host: &str) -> Vec<IpAddr> {
         self.a_calls.fetch_add(1, Ordering::SeqCst);
         self.a_targets.lock().unwrap().push(host.to_string());
         self.enter().await;
-        self.ips.clone()
+        self.ips.iter().copied().filter(IpAddr::is_ipv4).collect()
+    }
+    async fn aaaa_lookup(&self, _host: &str) -> Vec<IpAddr> {
+        self.aaaa_calls.fetch_add(1, Ordering::SeqCst);
+        if self.aaaa_hangs {
+            std::future::pending::<()>().await;
+        }
+        self.enter().await;
+        self.ips.iter().copied().filter(IpAddr::is_ipv6).collect()
     }
 }
 
@@ -837,7 +851,12 @@ async fn at_most_eight_lookups_run_at_once() {
             port: 1,
         })
         .collect();
-    let out = resolve_ledger_peers(script.clone(), domains, DnsLimits::default(), &mut rng()).await;
+    // One query per lookup, so the queries in flight count the lookups.
+    let limits = DnsLimits {
+        lookup_type: DnsLookupType::AOnly,
+        ..DnsLimits::default()
+    };
+    let out = resolve_ledger_peers(script.clone(), domains, limits, &mut rng()).await;
     assert_eq!(out.len(), 40);
     assert_eq!(script.max_in_flight.load(Ordering::SeqCst), 8);
 }
@@ -962,4 +981,265 @@ async fn one_address_is_kept_per_domain() {
         1,
         "15 picks of one domain, one address: {addrs:?}"
     );
+}
+
+/// cardano-node `Run.hs` `updateLedgerPeerSnapshot` on a SIGHUP
+/// (`isStartup = False`): nothing is fatal. Unreadable, genesis point or
+/// wrong magic: no snapshot, in either mode. Too old: refused, the current
+/// one stays. Ledger peers off, or no file named: no snapshot.
+#[test]
+fn reload_snapshot_checks_match_update_ledger_peer_snapshot_off_startup() {
+    let pool = r#"{ "accumulatedStake": 0.5, "relativeStake": 0.5, "relays": [ { "address": "1.2.3.4", "port": 1 } ] }"#;
+    let reload = |text: Option<Result<String, String>>, ulp| {
+        reload_peer_snapshot("peer-snapshot.json", text, ulp, 764824073)
+    };
+    let after = UseLedgerPeers::After;
+    let good = || Some(Ok(snapshot_json(POINT, 764824073, pool)));
+    assert!(matches!(
+        reload(good(), after(1)),
+        (PeerSnapshotReload::Set(Some(_)), None)
+    ));
+    assert!(matches!(
+        reload(None, after(1)),
+        (PeerSnapshotReload::Set(None), None)
+    ));
+    assert!(matches!(
+        reload(good(), UseLedgerPeers::Dont),
+        (PeerSnapshotReload::Set(None), None)
+    ));
+    for bad in [
+        Some(Err("missing".to_string())),
+        Some(Ok(snapshot_json(r#""origin""#, 764824073, pool))),
+        Some(Ok(snapshot_json(POINT, 1, pool))),
+    ] {
+        assert!(matches!(
+            reload(bad, after(1)),
+            (PeerSnapshotReload::Set(None), Some(_))
+        ));
+    }
+    assert!(matches!(
+        reload(good(), after(200_803_836)),
+        (
+            PeerSnapshotReload::Keep(PeerSnapshotError::TooOld { .. }),
+            None
+        )
+    ));
+}
+
+// ── aeson's acceptance, exactly ─────────────────────────────────────────────
+
+fn one_pool(acc: &str, rel: &str, relay: &str) -> String {
+    format!(r#"{{ "accumulatedStake": {acc}, "relativeStake": {rel}, "relays": [ {relay} ] }}"#)
+}
+
+const RELAY: &str = r#"{ "address": "1.2.3.4", "port": 1 }"#;
+
+/// aeson 2.2.3.0 `FromJSON (Ratio a)` (L1708-1723): a number whose base-10
+/// exponent (unnormalised: digits after the point count) is in
+/// [-1024, 1024], or `{"numerator": n, "denominator": d}` of `Integer`s with
+/// `d /= 0`.
+#[test]
+fn stakes_are_read_as_aesons_rational() {
+    let stake =
+        |acc: &str| parse_peer_snapshot(&snapshot_json(POINT, 1, &one_pool(acc, "0.5", RELAY)));
+    let ok = |acc: &str| {
+        stake(acc).unwrap_or_else(|e| panic!("{acc}: {e}")).pools[0]
+            .accumulated
+            .clone()
+    };
+    assert_eq!(ok(r#"{ "numerator": 1, "denominator": 2 }"#), ratio(1, 2));
+    assert_eq!(ok(r#"{ "numerator": -3, "denominator": -6 }"#), ratio(1, 2));
+    assert_eq!(
+        ok(r#"{ "numerator": 1e2, "denominator": 4.0 }"#),
+        ratio(25, 1)
+    );
+    assert_eq!(
+        ok("1e1024"),
+        BigRational::from_integer(num_traits::pow(BigInt::from(10), 1024))
+    );
+    // `10e1024` is 10 × 10^1024: exponent 1024, accepted.
+    assert!(stake("10e1024").is_ok());
+    assert!(stake("1e-1024").is_ok());
+    for bad in [
+        "1e1025",
+        "0.5e-1024", // exponent -1025
+        r#"{ "numerator": 1, "denominator": 0 }"#,
+        r#"{ "numerator": 1.5, "denominator": 2 }"#,
+        r#"{ "numerator": 1e1025, "denominator": 2 }"#,
+        r#"{ "numerator": 1 }"#,
+        r#""0.5""#,
+    ] {
+        assert!(stake(bad).is_err(), "{bad}");
+    }
+}
+
+/// aeson's bounded integral instances (`Int`, `Word32`, `Word64`): any
+/// spelling of an integral value in range.
+#[test]
+fn integers_are_read_as_aesons_bounded_integrals() {
+    let pool = one_pool("0.5", "0.5", RELAY);
+    let base = snapshot_json(POINT, 764824073, &pool);
+    for version in ["23", "23.0", "2.3e1", "230e-1"] {
+        let text = base.replace(
+            "\"NodeToClientVersion\": 23",
+            &format!("\"NodeToClientVersion\": {version}"),
+        );
+        assert!(parse_peer_snapshot(&text).is_ok(), "{version}");
+    }
+    for version in ["23.5", "\"23\"", "1e400"] {
+        let text = base.replace(
+            "\"NodeToClientVersion\": 23",
+            &format!("\"NodeToClientVersion\": {version}"),
+        );
+        assert!(parse_peer_snapshot(&text).is_err(), "{version}");
+    }
+    let text = base.replace("764824073", "7.64824073e8");
+    assert_eq!(parse_peer_snapshot(&text).unwrap().network_magic, 764824073);
+    let text = base.replace("764824073", "4294967296"); // past Word32
+    assert!(parse_peer_snapshot(&text).is_err());
+    let text = base.replace("200803835", "2.00803835e8");
+    assert_eq!(parse_peer_snapshot(&text).unwrap().slot(), Some(200803835));
+    // The port is an `Int`: `3001.0` is 3001; a number past `Int`, or not
+    // integral, fails the port parse and the relay is an SRV domain.
+    let relays = |port: &str| {
+        let relay = format!(r#"{{ "address": "relay.example", "port": {port} }}"#);
+        parse_peer_snapshot(&snapshot_json(POINT, 1, &one_pool("0.5", "0.5", &relay)))
+            .unwrap()
+            .pools[0]
+            .relays[0]
+            .clone()
+    };
+    assert_eq!(
+        relays("3001.0"),
+        RelayAccessPoint::Domain {
+            name: "relay.example.".into(),
+            port: 3001
+        }
+    );
+    for port in ["1e30", "3001.5", "9223372036854775808"] {
+        assert_eq!(
+            relays(port),
+            RelayAccessPoint::SrvDomain {
+                name: "relay.example.".into()
+            },
+            "{port}"
+        );
+    }
+    // `fromIntegral :: Int -> PortNumber` wraps.
+    assert_eq!(
+        relays("65537"),
+        RelayAccessPoint::Domain {
+            name: "relay.example.".into(),
+            port: 1
+        }
+    );
+}
+
+// ── SRV weights are Word16 ───────────────────────────────────────────────────
+
+/// `aggregate` sums the weights as `Word16`: with weights 65535, 1, 1 the
+/// running sums are 65535, 0, 1, the bound is 1, and the first record (the
+/// heaviest) is never drawn.
+#[test]
+fn srv_weight_sums_wrap_as_word16() {
+    let mut r = rng();
+    let mut seen = std::collections::BTreeMap::new();
+    for _ in 0..400 {
+        let t = choose_srv_target(
+            &mut r,
+            vec![srv(1, 65535, 1, "a"), srv(1, 1, 1, "b"), srv(1, 1, 1, "c")],
+        )
+        .unwrap();
+        *seen.entry(t.target).or_insert(0) += 1;
+    }
+    assert!(!seen.contains_key("a"), "{seen:?}");
+    assert!(seen.contains_key("b") && seen.contains_key("c"), "{seen:?}");
+}
+
+// ── A and AAAA ───────────────────────────────────────────────────────────────
+
+/// The queries follow the node's bound socket: an IPv4 node asks A only.
+#[tokio::test]
+async fn an_ipv4_node_asks_a_only() {
+    let script = Arc::new(Script {
+        ips: vec![
+            "198.18.5.6".parse().unwrap(),
+            "2001:db8::6".parse().unwrap(),
+        ],
+        ..Default::default()
+    });
+    let limits = DnsLimits {
+        lookup_type: DnsLookupType::for_listen_addr(addr("0.0.0.0:3001")),
+        ..DnsLimits::default()
+    };
+    let out = resolve_ledger_peers(
+        script.clone(),
+        vec![RelayAccessPoint::Domain {
+            name: "d.example".into(),
+            port: 1,
+        }],
+        limits,
+        &mut rng(),
+    )
+    .await;
+    let addrs: Vec<_> = out.into_values().flatten().collect();
+    assert_eq!(addrs, vec![addr("198.18.5.6:1")]);
+    assert_eq!(script.aaaa_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        DnsLookupType::for_listen_addr(addr("[::]:3001")),
+        DnsLookupType::AaaaOnly
+    );
+}
+
+/// Both queries, each with its own timeout: an AAAA query that never
+/// answers loses only its own answers; the A answers are kept, at 3 s.
+#[tokio::test(start_paused = true)]
+async fn a_hung_aaaa_query_keeps_the_a_answers() {
+    let script = Arc::new(Script {
+        ips: vec!["198.18.5.7".parse().unwrap()],
+        aaaa_hangs: true,
+        ..Default::default()
+    });
+    let start = tokio::time::Instant::now();
+    let out = resolve_ledger_peers(
+        script.clone(),
+        vec![RelayAccessPoint::Domain {
+            name: "d.example".into(),
+            port: 1,
+        }],
+        DnsLimits::default(),
+        &mut rng(),
+    )
+    .await;
+    let addrs: Vec<_> = out.into_values().flatten().collect();
+    assert_eq!(addrs, vec![addr("198.18.5.7:1")]);
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
+    assert_eq!(script.aaaa_calls.load(Ordering::SeqCst), 1);
+}
+
+/// The draw is on [0, 0.9] (`pickPeers`: `x = r % maxBound * 0.9`): with a
+/// pool ending exactly at 0.9 of the stake and one after it, every draw is
+/// at most 0.9, so `lookupGE` always finds the first and never the second.
+/// A draw on [0, 1] would pick the second about one time in ten.
+#[test]
+fn the_draw_never_passes_ninety_percent() {
+    let mut big = BigPeerMap::new();
+    big.insert(
+        ratio(9, 10),
+        vec![RelayAccessPoint::Address(addr("198.18.0.1:1"))],
+    );
+    big.insert(
+        ratio(1, 1),
+        vec![RelayAccessPoint::Address(addr("198.18.0.2:1"))],
+    );
+    let maps = SourceMaps {
+        all_peers_nonempty: true,
+        big,
+        cached_slot: None,
+    };
+    let picks = pick_big_ledger_peers(&mut rng(), &maps, 5000);
+    assert_eq!(picks.len(), 5000);
+    assert!(picks
+        .iter()
+        .all(|p| *p == RelayAccessPoint::Address(addr("198.18.0.1:1"))));
 }

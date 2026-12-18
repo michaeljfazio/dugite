@@ -2168,8 +2168,9 @@ impl ConnectionLifecycleManager {
         let conn = self.connections.get_mut(&cid).unwrap();
         conn.start_hot_protocols(chainsync_fn, blockfetch_fn, txsubmission_fn)?;
 
-        // Update peer manager: warm -> hot.
-        peer_manager.inner.promote_to_hot(&addr);
+        // Update peer manager: warm -> hot, the failure count cleared 120 s
+        // from now unless it fails first.
+        peer_manager.peer_activated(&addr, std::time::Instant::now());
 
         // Update connection state: idle → active (outbound or inbound).
         if peer_manager.is_inbound(&addr) {

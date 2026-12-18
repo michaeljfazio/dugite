@@ -676,6 +676,15 @@ pub struct NodeConfig {
     #[serde(default, rename = "BlockFetchMaxRange")]
     pub blockfetch_max_range: Option<usize>,
 
+    /// `AllowNonPublicLedgerPeers` (dugite only, default `false`): accept
+    /// ledger and big ledger peers at non-public IPs (loopback, RFC 1918,
+    /// link-local, CGNAT, ...), for devnets whose pools register private
+    /// relays. cardano-node has no such filter; dugite keeps it on by default
+    /// as SSRF hardening, since pool relays are registered by anyone. A relay
+    /// at the node's own address or on port 0 is refused either way.
+    #[serde(default, rename = "AllowNonPublicLedgerPeers")]
+    pub allow_non_public_ledger_peers: bool,
+
     /// `MempoolTimeoutSoft`, in seconds: a tx whose validation takes longer is discarded
     /// instead of admitted (cardano-node 11.2.4 `POM.hs` L402-404, L939-946). All three
     /// timeouts are set or none is; none means 1 / 1.5 / 5 seconds.
@@ -1563,6 +1572,7 @@ impl Default for NodeConfig {
             per_ip_rate_limit_n2n: default_per_ip_rate_limit_n2n(),
             max_n2c_connections: default_max_n2c_connections(),
             blockfetch_max_range: None,
+            allow_non_public_ledger_peers: false,
             mempool_timeout_soft: None,
             mempool_timeout_hard: None,
             mempool_timeout_capacity: None,
@@ -2977,6 +2987,34 @@ ConwayGenesisHash = "dd"
             c.target_number_of_known_peers, 100,
             "not stated: the producer's"
         );
+    }
+
+    /// `AllowNonPublicLedgerPeers` is off unless stated, and is read from the
+    /// flat form and from an envelope (a dugite extension key there).
+    #[test]
+    fn allow_non_public_ledger_peers_is_off_unless_stated() {
+        let off = NodeConfig::from_document_for_role(flat_doc(""), NodeRole::Relay).unwrap();
+        assert!(!off.allow_non_public_ledger_peers);
+        let on = NodeConfig::from_document_for_role(
+            flat_doc(r#", "AllowNonPublicLedgerPeers": true"#),
+            NodeRole::Relay,
+        )
+        .unwrap();
+        assert!(on.allow_non_public_ledger_peers);
+        let doc = serde_json::json!({
+            "Version": 2,
+            "Configuration": {
+                "AllowNonPublicLedgerPeers": true,
+                "Protocol": {
+                    "ByronGenesisFile": "b.json", "ByronGenesisHash": "00",
+                    "ShelleyGenesisFile": "s.json", "ShelleyGenesisHash": "00",
+                    "AlonzoGenesisFile": "a.json", "AlonzoGenesisHash": "00",
+                    "ConwayGenesisFile": "c.json", "ConwayGenesisHash": "00"
+                }
+            }
+        });
+        let enveloped = NodeConfig::from_document_for_role(doc, NodeRole::Relay).unwrap();
+        assert!(enveloped.allow_non_public_ledger_peers);
     }
 
     /// `hasProtocolFile`: any protocol file makes the node a block producer.

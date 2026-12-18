@@ -66,8 +66,10 @@ const OLD_TIP_AGE_SECS: u64 = 200_000;
 const TICK: Duration = Duration::from_secs(2);
 /// The ledger-peer pass runs every 300 s (`Node::run`), first at 300 s.
 const PASS_TICKS: usize = 150;
-/// Two passes.
-const GOVERNOR_TICKS: usize = 2 * PASS_TICKS + 20;
+/// 100 minutes of ticks: twenty passes, six bulk-sync hot churns (every
+/// 900 s), ten warm churns (every 600 s), and every 300 s demotion cooldown
+/// running out many times over.
+const GOVERNOR_TICKS: usize = 3000;
 
 fn snapshot_relays() -> Vec<SocketAddr> {
     (0..SNAPSHOT_POOLS)
@@ -90,7 +92,12 @@ fn closed_loopback_addr() -> SocketAddr {
 
 /// A peer snapshot in cardano-node's format at [`SNAPSHOT_SLOT`].
 fn peer_snapshot(magic: u64) -> String {
-    let pools: Vec<String> = snapshot_relays()
+    peer_snapshot_at(magic, SNAPSHOT_SLOT, &snapshot_relays())
+}
+
+/// A peer snapshot at `slot` with one pool per relay.
+fn peer_snapshot_at(magic: u64, slot: u64, relays: &[SocketAddr]) -> String {
+    let pools: Vec<String> = relays
         .iter()
         .enumerate()
         .map(|(i, a)| {
@@ -103,22 +110,38 @@ fn peer_snapshot(magic: u64) -> String {
         })
         .collect();
     format!(
-        r#"{{ "NetworkMagic": {magic}, "NodeToClientVersion": 23, "Point": {{ "blockPointHash": "7021b0be095d2f652a3cc45c655059bf1b9ef5d5e6717dbb168d1f42d7dd3f9b", "blockPointSlot": {SNAPSHOT_SLOT} }}, "bigLedgerPools": [ {} ] }}"#,
+        r#"{{ "NetworkMagic": {magic}, "NodeToClientVersion": 23, "Point": {{ "blockPointHash": "7021b0be095d2f652a3cc45c655059bf1b9ef5d5e6717dbb168d1f42d7dd3f9b", "blockPointSlot": {slot} }}, "bigLedgerPools": [ {} ] }}"#,
         pools.join(", ")
     )
 }
 
-/// A Genesis relay's topology: 11.2.4's mainnet `useLedgerAfterSlot` and a
-/// peer snapshot; no local roots and no bootstrap peers (no trusted-only
-/// clamp); one public root, unreachable, through which registration is
-/// observed.
-fn topology(public_root: SocketAddr) -> String {
+/// A Genesis relay's topology: `use_ledger_after` (11.2.4's mainnet
+/// `useLedgerAfterSlot` in every test) and a peer snapshot; one public root,
+/// unreachable, through which registration is observed. Without `trusted`,
+/// no local roots and no bootstrap peers (no trusted-only clamp); with it,
+/// that peer is a trustable local root and a bootstrap peer.
+fn topology_with(
+    public_root: SocketAddr,
+    trusted: Option<SocketAddr>,
+    use_ledger_after: i64,
+) -> String {
+    let (bootstrap, local) = match trusted {
+        None => ("null".to_string(), String::new()),
+        Some(t) => (
+            format!(r#"[ {{ "address": "{}", "port": {} }} ]"#, t.ip(), t.port()),
+            format!(
+                r#"{{ "accessPoints": [ {{ "address": "{}", "port": {} }} ], "advertise": false, "trustable": true, "hotValency": 1, "warmValency": 1 }}"#,
+                t.ip(),
+                t.port()
+            ),
+        ),
+    };
     format!(
         r#"{{
-  "bootstrapPeers": null,
-  "localRoots": [],
+  "bootstrapPeers": {bootstrap},
+  "localRoots": [ {local} ],
   "publicRoots": [ {{ "accessPoints": [ {{ "address": "{}", "port": {} }} ], "advertise": false }} ],
-  "useLedgerAfterSlot": {USE_LEDGER_AFTER},
+  "useLedgerAfterSlot": {use_ledger_after},
   "peerSnapshotFile": "peer-snapshot.json"
 }}"#,
         public_root.ip(),
@@ -137,20 +160,33 @@ struct Machinery {
 
 impl Machinery {
     fn new(h: &Harness) -> Self {
-        use rand::SeedableRng;
         let snapshot = h
             .node
             .checked_peer_snapshot()
             .expect("the startup checks pass");
         assert!(snapshot.is_some(), "the snapshot is in use");
+        Self::with_worker(
+            crate::ledger_peers::UseLedgerPeers::from_topology(
+                h.node.topology.use_ledger_after_slot,
+            ),
+            snapshot,
+            Arc::new(dugite_network::peer::discovery::NoopDnsResolver),
+        )
+    }
+
+    /// A worker from these parts, as `Node::run` builds it.
+    fn with_worker(
+        use_ledger_peers: crate::ledger_peers::UseLedgerPeers,
+        snapshot: Option<crate::ledger_peers::PeerSnapshot>,
+        resolver: Arc<dyn dugite_network::peer::discovery::DnsResolver>,
+    ) -> Self {
+        use rand::SeedableRng;
         Self {
             worker: Arc::new(tokio::sync::Mutex::new(
                 crate::ledger_peers::LedgerPeersWorker::new(
-                    crate::ledger_peers::UseLedgerPeers::from_topology(
-                        h.node.topology.use_ledger_after_slot,
-                    ),
+                    use_ledger_peers,
                     snapshot,
-                    Arc::new(dugite_network::peer::discovery::NoopDnsResolver),
+                    resolver,
                     crate::ledger_peers::DnsLimits::default(),
                     rand::rngs::StdRng::seed_from_u64(1847),
                 ),
@@ -164,18 +200,99 @@ impl Machinery {
         self.tick(h, now, target_known).await;
     }
 
-    /// The 300 s ledger-peer pass.
+    /// The 300 s ledger-peer pass, with the deadline root-peer target.
     async fn pass(&self, h: &Harness) {
+        self.pass_with(h, h.node.config.target_number_of_root_peers)
+            .await;
+    }
+
+    /// The 300 s ledger-peer pass with a root-peer target.
+    async fn pass_with(&self, h: &Harness, root_target: usize) {
         super::ledger_peer_discovery_pass(
             &h.node.ledger_state,
             &h.node.topology,
             &h.node.peer_manager,
+            root_target,
         )
         .await;
     }
 
-    /// The governor tick's big-ledger-peer step (its request awaited).
+    /// The governor tick's big-ledger-peer step (its request awaited), with
+    /// the node's public roots.
     async fn tick(&self, h: &Harness, now: Instant, target_known: usize) {
+        let roots = super::public_root_access_points(&h.node.topology);
+        self.tick_with(h, now, target_known, true, roots).await;
+    }
+
+    /// The step with a request gate and public roots given.
+    async fn tick_with(
+        &self,
+        h: &Harness,
+        now: Instant,
+        target_known: usize,
+        enabled: bool,
+        public_roots: Vec<(String, u16)>,
+    ) {
+        if let Some(task) = super::big_ledger_peer_step(
+            &h.node.peer_manager,
+            &self.worker,
+            &h.node.ledger_seq,
+            now,
+            target_known,
+            enabled,
+            &HashSet::new(),
+            &[],
+            public_roots,
+        )
+        .await
+        {
+            task.await.expect("the request task");
+        }
+    }
+
+    /// The ordinary pass under the sync targets (root-peer target 0).
+    async fn sync_pass(&self, h: &Harness) {
+        self.pass_with(h, h.node.config.sync_target_number_of_root_peers)
+            .await;
+    }
+
+    /// One governor tick at `now`, as `Node::run` computes it.
+    fn governor_tick(
+        &self,
+        governor: &mut Governor,
+        pm: &NodePeerManager,
+        now: Instant,
+    ) -> Vec<GovernorAction> {
+        let local_root_targets: Vec<LocalRootGroupTarget> = pm
+            .local_root_groups()
+            .iter()
+            .map(|g| LocalRootGroupTarget {
+                members: g.addrs.iter().copied().collect(),
+                warm_valency: g.warm_valency,
+                hot_valency: g.hot_valency,
+            })
+            .collect();
+        let big_ledger = pm.big_ledger_peers().clone();
+        governor.compute_actions_with_blp_at(
+            now,
+            &pm.inner,
+            &local_root_targets,
+            &big_ledger,
+            &HashSet::new(),
+            None,
+            &HashSet::new(),
+        )
+    }
+
+    /// The tick's big-ledger-peer step, given the tick's governor actions
+    /// (its request awaited), with the node's public roots.
+    async fn step(
+        &self,
+        h: &Harness,
+        now: Instant,
+        target_known: usize,
+        actions: &[GovernorAction],
+    ) {
         if let Some(task) = super::big_ledger_peer_step(
             &h.node.peer_manager,
             &self.worker,
@@ -184,11 +301,30 @@ impl Machinery {
             target_known,
             true,
             &HashSet::new(),
+            actions,
+            super::public_root_access_points(&h.node.topology),
         )
         .await
         {
             task.await.expect("the request task");
         }
+    }
+
+    /// A SIGHUP's reload of the worker (`Node::run`'s SIGHUP handler).
+    async fn sighup(&self, h: &Harness) {
+        let topology = Topology::load(&h.node.topology_path).expect("a valid topology");
+        super::reload_ledger_peers_on_sighup(
+            &self.worker,
+            &h.node.topology_path,
+            &topology,
+            u32::try_from(h.node.network_magic).unwrap(),
+        )
+        .await;
+    }
+
+    /// The worker's snapshot slot.
+    async fn snapshot_slot(&self) -> Option<u64> {
+        self.worker.lock().await.snapshot().and_then(|s| s.slot())
     }
 
     /// The big pools of the worker's current source.
@@ -209,12 +345,26 @@ fn registered(pm: &NodePeerManager, public_root: SocketAddr) -> bool {
 /// [`LEDGER_POOLS`] registered pools, an immutable tip (the LedgerSeq
 /// anchor) at `immutable_slot` and a volatile tip at `volatile_slot`.
 async fn relay(immutable_slot: u64, volatile_slot: u64) -> (Harness, Machinery) {
+    relay_with(immutable_slot, volatile_slot, None).await
+}
+
+/// [`relay`] with, if given, a trusted peer as a trustable local root and a
+/// bootstrap peer.
+async fn relay_with(
+    immutable_slot: u64,
+    volatile_slot: u64,
+    trusted: Option<SocketAddr>,
+) -> (Harness, Machinery) {
     let mut h = Harness::new(PV).await;
     let (tip, _) = h.bootstrap(Era::Conway, PV).await;
     h.node.consensus_mode = "genesis".into();
     let public_root = closed_loopback_addr();
     let path = h.dir.path().join("topology.json");
-    std::fs::write(&path, topology(public_root)).unwrap();
+    std::fs::write(
+        &path,
+        topology_with(public_root, trusted, USE_LEDGER_AFTER as i64),
+    )
+    .unwrap();
     std::fs::write(
         h.dir.path().join("peer-snapshot.json"),
         peer_snapshot(h.node.network_magic),
@@ -461,27 +611,6 @@ fn syncing_governor(cfg: &crate::config::NodeConfig) -> Governor {
     governor
 }
 
-fn governor_tick(governor: &mut Governor, pm: &NodePeerManager) -> Vec<GovernorAction> {
-    let local_root_targets: Vec<LocalRootGroupTarget> = pm
-        .local_root_groups()
-        .iter()
-        .map(|g| LocalRootGroupTarget {
-            members: g.addrs.iter().copied().collect(),
-            warm_valency: g.warm_valency,
-            hot_valency: g.hot_valency,
-        })
-        .collect();
-    let big_ledger = pm.big_ledger_peers().clone();
-    governor.compute_actions_with_blp(
-        &pm.inner,
-        &local_root_targets,
-        &big_ledger,
-        &HashSet::new(),
-        None,
-        &HashSet::new(),
-    )
-}
-
 /// The SyncStatus emitter's active-BLP signal (`Node::run`): the minimum
 /// when the HAA holds, the active big-ledger-peer count otherwise.
 fn gsm_signal(pm: &NodePeerManager) -> usize {
@@ -495,10 +624,14 @@ fn gsm_signal(pm: &NodePeerManager) -> usize {
 /// A restarted Genesis relay: the caught-up marker from its last run is on
 /// disk but its tip is more than 36 h old, so the GSM starts in PreSyncing
 /// (`initializationGsmState`). Its immutable tip is past
-/// `useLedgerAfterSlot`. Tick by tick (2 s): the governor's big-ledger-peer
-/// step, the ledger-peer pass every 300 s, the real governor with the sync
-/// targets, connects that succeed for big ledger peers, the GSM. The relay reaches five hot big ledger peers and leaves
-/// PreSyncing; once the HAA holds it never drops, and the GSM never goes back.
+/// `useLedgerAfterSlot`. Tick by tick (2 s on one simulated clock), in
+/// `Node::run`'s order: the real governor with the sync targets and the
+/// bulk-sync churn, then the big-ledger-peer step given that tick's
+/// actions, then the actions (every connect succeeds), the ledger-peer pass
+/// every 300 s, the GSM. Over 100 minutes the churns and cooldowns run many
+/// times. The relay reaches five hot big ledger peers and leaves PreSyncing;
+/// once the HAA holds it never drops, the GSM never goes back, and no big
+/// ledger peer being promoted is forgotten.
 #[test]
 fn a_restart_too_old_to_be_caught_up_reaches_five_hot_big_ledger_peers_and_leaves_presyncing() {
     with_hang_guard("blp_restart", || async {
@@ -531,37 +664,53 @@ fn a_restart_too_old_to_be_caught_up_reaches_five_hot_big_ledger_peers_and_leave
             block_no: 1,
         });
 
+        // Twenty ordinary peers learned through peer sharing: the ordinary
+        // targets (5 active, 10 established) and churns work on them.
+        {
+            let mut pm = h.node.peer_manager.write().await;
+            for i in 0..20u8 {
+                pm.add_shared_peer(format!("198.18.2.{}:3001", 10 + i).parse().unwrap());
+            }
+        }
         let mut governor = syncing_governor(&h.node.config);
+        governor.set_bulk_sync_mode(true);
         let target = sync_target_known(&h);
         let t0 = Instant::now();
         let mut trace = Vec::new();
         let mut haa_held = false;
         let mut left_presyncing = false;
+        let mut demotions = 0usize;
         for tick in 0..GOVERNOR_TICKS {
             if tick > 0 && tick % PASS_TICKS == 0 {
-                m.pass(&h).await;
+                m.sync_pass(&h).await;
             }
-            m.tick(&h, t0 + TICK * tick as u32, target).await;
+            let now = t0 + TICK * tick as u32;
+            let actions = m.governor_tick(&mut governor, &*h.node.peer_manager.read().await, now);
+            m.step(&h, now, target, &actions).await;
             let mut pm = h.node.peer_manager.write().await;
-            let big_ledger = pm.big_ledger_peers().clone();
-            for action in governor_tick(&mut governor, &pm) {
+            for action in actions {
                 match action {
                     GovernorAction::PromoteToWarm(a) => {
                         governor.promotion_cold_completed(&a);
-                        if big_ledger.contains(&a) {
-                            pm.peer_connected(&a, ConnectionDirection::Outbound);
-                        } else {
-                            pm.peer_failed(&a);
-                        }
+                        let was_big = pm.big_ledger_peers().contains(&a);
+                        pm.peer_connected(&a, ConnectionDirection::Outbound);
+                        assert!(
+                            !was_big || pm.big_ledger_peers().contains(&a),
+                            "a big ledger peer being promoted was forgotten: {a}"
+                        );
                     }
                     GovernorAction::PromoteToHot(a) => {
                         pm.inner.promote_to_hot(&a);
                         governor.promotion_warm_completed(&a);
                     }
                     GovernorAction::DemoteToWarm(a) => {
+                        demotions += 1;
                         pm.inner.demote_to_warm(&a);
                     }
-                    GovernorAction::DemoteToCold(a) => pm.peer_disconnected(&a),
+                    GovernorAction::DemoteToCold(a) => {
+                        demotions += 1;
+                        pm.peer_disconnected(&a);
+                    }
                     _ => {}
                 }
             }
@@ -587,10 +736,638 @@ fn a_restart_too_old_to_be_caught_up_reaches_five_hot_big_ledger_peers_and_leave
             left_presyncing |= state != GenesisSyncState::PreSyncing;
         }
         assert!(haa_held, "five hot big ledger peers\n{}", trace.join("\n"));
+        assert!(demotions > 0, "the churns ran\n{}", trace.join("\n"));
         assert!(
             left_presyncing,
             "the GSM left PreSyncing\n{}",
             trace.join("\n")
         );
+    });
+}
+
+// ── Requests while the trusted-only clamp holds ─────────────────────────────
+
+/// A Genesis relay with a trustable local root and a bootstrap peer, too old
+/// to be caught up: `Node::run`'s own governor loop holds dugite's
+/// trusted-only clamp. cardano-node gates big-ledger-peer requests on
+/// `enableProgressMakingActions = not (requiresBootstrapPeers ...)`, and in
+/// Genesis mode it reverts `bootstrapPeers` to `DontUseBootstrapPeers`, so
+/// the requests go on: the running relay learns its big ledger peers while
+/// the clamp holds.
+#[test]
+fn big_ledger_peers_are_requested_while_the_trusted_only_clamp_holds() {
+    with_hang_guard("blp_clamp_requests", || async {
+        let mut h = prepared_with(String::new(), Some(closed_loopback_addr())).await;
+        let path = h.dir.path().join("peer-snapshot.json");
+        std::fs::write(path, peer_snapshot(h.node.network_magic)).unwrap();
+        // The harness node was built in Praos mode, so its GSM starts
+        // CaughtUp: publish PreSyncing (a restart too old to be caught up)
+        // in its place, as the Genesis GSM would.
+        let parts = h.node.gsm_actor_parts.take().expect("the GSM actor parts");
+        parts.snapshot_tx.send_replace(crate::gsm::GsmSnapshot {
+            state: GenesisSyncState::PreSyncing,
+            loe_slot: Some(0),
+        });
+        drop(parts);
+        assert!(!h.node.topology.local_roots.is_empty());
+        assert!(h
+            .node
+            .topology
+            .bootstrap_peers
+            .as_ref()
+            .is_some_and(|b| !b.is_empty()));
+        let pm = h.node.peer_manager.clone();
+        let wait = async {
+            loop {
+                {
+                    let pm = pm.read().await;
+                    if pm.sync_trusted_clamp_active() && !pm.big_ledger_peers().is_empty() {
+                        return;
+                    }
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = wait => {}
+            () = tokio::time::sleep(Duration::from_secs(30)) => {
+                let pm = pm.read().await;
+                panic!(
+                    "clamp active: {}, big ledger peers known: {}",
+                    pm.sync_trusted_clamp_active(),
+                    pm.big_ledger_peers().len()
+                )
+            }
+        }
+    });
+}
+
+/// The gate's every arm (`requiresBootstrapPeers ubp lsj = isBootstrapPeersEnabled
+/// ubp && lsj == TooOld`), with cardano-node's inputs: Genesis mode drops
+/// the bootstrap peers, Praos mode uses them (an empty list included), and
+/// the ledger is too old below CaughtUp.
+#[test]
+fn the_request_gate_is_requires_bootstrap_peers() {
+    use super::requires_bootstrap_peers;
+    assert!(requires_bootstrap_peers(true, true));
+    assert!(!requires_bootstrap_peers(true, false));
+    assert!(!requires_bootstrap_peers(false, true));
+    assert!(!requires_bootstrap_peers(false, false));
+    with_hang_guard("blp_gate_arms", || async {
+        let mut h = Harness::new(PV).await;
+        let path = h.dir.path().join("topology.json");
+        let mut gate = |bootstrap: &str, genesis: bool, gsm: GenesisSyncState| {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{ "bootstrapPeers": {bootstrap}, "localRoots": [ {{ "accessPoints": [ {{ "address": "198.18.9.2", "port": 3001 }} ], "advertise": false, "trustable": true, "hotValency": 1, "warmValency": 1 }} ], "publicRoots": [] }}"#
+                ),
+            )
+            .unwrap();
+            h.node.topology = Topology::load(&path).expect("a valid topology");
+            h.node.big_ledger_peer_requests_enabled(genesis, gsm)
+        };
+        let some = r#"[ { "address": "198.18.9.1", "port": 3001 } ]"#;
+        use GenesisSyncState::{CaughtUp, PreSyncing, Syncing};
+        // Praos with bootstrap peers: closed while too old.
+        assert!(!gate(some, false, Syncing));
+        assert!(!gate(some, false, PreSyncing));
+        assert!(!gate("[]", false, Syncing), "an empty list is in use");
+        assert!(gate(some, false, CaughtUp));
+        // Praos without bootstrap peers, and Genesis whatever its topology.
+        assert!(gate("null", false, Syncing));
+        assert!(gate(some, true, Syncing));
+        assert!(gate(some, true, PreSyncing));
+        assert!(gate("null", true, Syncing));
+    });
+}
+
+// ── A request with no source yet, and a request that fails ─────────────────
+
+/// A resolver for public roots given by name: every name answers `ips`;
+/// the `panic_on`-th lookup panics.
+struct ScriptedResolver {
+    lookups: std::sync::atomic::AtomicUsize,
+    panic_on: Option<usize>,
+    ips: Vec<std::net::IpAddr>,
+}
+
+#[async_trait::async_trait]
+impl dugite_network::peer::discovery::DnsResolver for ScriptedResolver {
+    async fn srv_lookup(
+        &self,
+        _host: &str,
+    ) -> Result<Vec<dugite_network::peer::discovery::SrvRecord>, String> {
+        let k = self
+            .lookups
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        assert!(Some(k) != self.panic_on, "the resolver fails");
+        Ok(vec![])
+    }
+    async fn a_aaaa_lookup(&self, _host: &str) -> Vec<std::net::IpAddr> {
+        self.ips.clone()
+    }
+}
+
+/// A relay whose ledger is not yet past `useLedgerAfterSlot` and that has no
+/// peer snapshot: the worker has no source and answers `Nothing`, so
+/// cardano-node's request returns the configured public roots, resolved.
+/// The new ones become public roots, never big ledger peers, and the next
+/// request waits their TTL (60 s, `minTTL`).
+#[test]
+fn with_no_source_a_request_adds_the_public_roots() {
+    with_hang_guard("blp_no_source", || async {
+        let (h, _) = relay(USE_LEDGER_AFTER - 1000, USE_LEDGER_AFTER - 1000).await;
+        let new_root: SocketAddr = "198.18.3.7:3001".parse().unwrap();
+        let m = Machinery::with_worker(
+            crate::ledger_peers::UseLedgerPeers::After(USE_LEDGER_AFTER),
+            None,
+            Arc::new(ScriptedResolver {
+                lookups: Default::default(),
+                panic_on: None,
+                ips: vec![new_root.ip()],
+            }),
+        );
+        let t0 = Instant::now();
+        let roots = vec![("relays.example".to_string(), 3001)];
+        m.tick_with(&h, t0, sync_target_known(&h), true, roots)
+            .await;
+        let pm = h.node.peer_manager.read().await;
+        assert!(pm.big_ledger_peers().is_empty());
+        assert_eq!(
+            pm.inner.get_peer(&new_root).map(|p| p.source),
+            Some(dugite_network::peer::manager::PeerSource::Topology),
+            "the public root answered is a public root"
+        );
+        let target = sync_target_known(&h);
+        assert_eq!(
+            pm.big_ledger_peer_request_due(t0 + Duration::from_secs(59), target, true),
+            None
+        );
+        assert!(pm
+            .big_ledger_peer_request_due(t0 + Duration::from_secs(61), target, true)
+            .is_some());
+    });
+}
+
+/// A request whose job fails takes the exception path: after one answer
+/// with no new peer (backoff 1, 2 s), a failure steps the backoff the
+/// failure way (`min 1 0 - 1 = -1`) and the next request waits 2 s, where
+/// one more answer without new peers would wait 4 s. (Each wait counts from
+/// the request's completion, a little after the tick.)
+#[test]
+fn a_failed_request_takes_the_exception_backoff() {
+    with_hang_guard("blp_request_failure", || async {
+        let (h, _) = relay(USE_LEDGER_AFTER - 1000, USE_LEDGER_AFTER - 1000).await;
+        let m = Machinery::with_worker(
+            crate::ledger_peers::UseLedgerPeers::After(USE_LEDGER_AFTER),
+            None,
+            Arc::new(ScriptedResolver {
+                lookups: Default::default(),
+                panic_on: Some(2),
+                ips: vec![],
+            }),
+        );
+        let target = sync_target_known(&h);
+        let roots = vec![("relays.example".to_string(), 3001)];
+        let t0 = Instant::now();
+        m.tick_with(&h, t0, target, true, roots.clone()).await;
+        let t1 = t0 + Duration::from_secs(3);
+        {
+            let pm = h.node.peer_manager.read().await;
+            assert!(
+                pm.big_ledger_peer_request_due(t1, target, true).is_some(),
+                "no new peer: the next request after 2 s"
+            );
+        }
+        m.tick_with(&h, t1, target, true, roots).await;
+        let pm = h.node.peer_manager.read().await;
+        assert!(
+            pm.big_ledger_peer_request_due(t1 + Duration::from_secs(3), target, true)
+                .is_some(),
+            "the failure waits 2 s, not 4 s"
+        );
+    });
+}
+
+// ── A SIGHUP reloads the peer snapshot ──────────────────────────────────────
+
+/// cardano-node rereads the peer snapshot on SIGHUP with its startup checks,
+/// except that nothing stops the node: a snapshot older than
+/// `useLedgerAfterSlot` is refused and the current one stays; an unusable
+/// one (wrong network) leaves the node without a snapshot; a newer one is
+/// used, from the worker's next rebuild of its maps.
+#[test]
+fn a_sighup_reloads_the_peer_snapshot() {
+    with_hang_guard("blp_sighup_snapshot", || async {
+        let (h, m) = relay(USE_LEDGER_AFTER + 1000, USE_LEDGER_AFTER + 1000).await;
+        let target = sync_target_known(&h).max(SNAPSHOT_POOLS + 10);
+        let file = h.dir.path().join("peer-snapshot.json");
+        let magic = h.node.network_magic;
+        let t0 = Instant::now();
+        m.tick(&h, t0, target).await;
+        assert_eq!(m.snapshot_slot().await, Some(SNAPSHOT_SLOT));
+
+        let newer = SNAPSHOT_SLOT + 500;
+        let relays: Vec<SocketAddr> = (0..SNAPSHOT_POOLS)
+            .map(|i| format!("198.18.2.{}:3001", 10 + i).parse().unwrap())
+            .collect();
+        std::fs::write(&file, peer_snapshot_at(magic, newer, &relays)).unwrap();
+        m.sighup(&h).await;
+        assert_eq!(m.snapshot_slot().await, Some(newer), "the newer snapshot");
+        // Past the maps' lifetime, the next request draws from it.
+        m.tick(&h, t0 + Duration::from_secs(1848), target).await;
+        {
+            let pm = h.node.peer_manager.read().await;
+            assert!(
+                relays.iter().any(|a| pm.big_ledger_peers().contains(a)),
+                "big ledger peers from the reloaded snapshot"
+            );
+        }
+
+        std::fs::write(
+            &file,
+            peer_snapshot_at(magic, USE_LEDGER_AFTER - 1, &relays),
+        )
+        .unwrap();
+        m.sighup(&h).await;
+        assert_eq!(
+            m.snapshot_slot().await,
+            Some(newer),
+            "too old: refused, the current one stays"
+        );
+
+        std::fs::write(&file, peer_snapshot_at(magic + 1, newer, &relays)).unwrap();
+        m.sighup(&h).await;
+        assert_eq!(m.snapshot_slot().await, None, "wrong network: none");
+    });
+}
+
+// ── Roots and big ledger peers stay disjoint across a SIGHUP ────────────────
+
+/// A big ledger peer from the snapshot that a SIGHUP topology reload names
+/// as a local root (and a bootstrap peer) is a big ledger peer no more, and
+/// later requests never add it back (`Governor/Monitor.hs` L382-389,
+/// `BigLedgerPeers.hs` L172-175).
+#[test]
+fn a_big_ledger_peer_named_a_local_root_on_sighup_is_one_no_more() {
+    with_hang_guard("blp_sighup_local_root", || async {
+        let (h, m) = relay(USE_LEDGER_AFTER + 1000, USE_LEDGER_AFTER + 1000).await;
+        let target = sync_target_known(&h).max(SNAPSHOT_POOLS + 10);
+        let t0 = Instant::now();
+        m.tick(&h, t0, target).await;
+        let x = {
+            let pm = h.node.peer_manager.read().await;
+            *pm.big_ledger_peers()
+                .iter()
+                .min()
+                .expect("big ledger peers from the snapshot")
+        };
+        let public_root = closed_loopback_addr();
+        std::fs::write(
+            &h.node.topology_path,
+            topology_with(public_root, Some(x), USE_LEDGER_AFTER as i64),
+        )
+        .unwrap();
+        let topology = Topology::load(&h.node.topology_path).expect("a valid topology");
+        let public_roots = std::sync::RwLock::new(Vec::new());
+        super::add_reloaded_topology_peers(&h.node.peer_manager, &public_roots, &topology).await;
+        assert_eq!(
+            *public_roots.read().unwrap(),
+            vec![(public_root.ip().to_string(), public_root.port())],
+            "the reloaded topology's public roots"
+        );
+        {
+            let pm = h.node.peer_manager.read().await;
+            assert!(!pm.big_ledger_peers().contains(&x), "a root now");
+            assert_eq!(
+                pm.inner.get_peer(&x).map(|p| p.source),
+                Some(dugite_network::peer::manager::PeerSource::Topology)
+            );
+        }
+        // Later requests (past the maps' lifetime) never add it back.
+        for k in 1..=3u64 {
+            m.tick(&h, t0 + Duration::from_secs(1848 * k), target).await;
+        }
+        let pm = h.node.peer_manager.read().await;
+        assert!(
+            !pm.big_ledger_peers().contains(&x),
+            "never a big ledger peer again"
+        );
+    });
+}
+
+// ── Node::run itself: the startup checks and the governor's requests ───────
+
+/// A Genesis relay set up as [`relay`] sets it up, with `snapshot` as its
+/// peer snapshot file, before `Node::run`.
+async fn prepared(snapshot: String) -> Harness {
+    prepared_with(snapshot, None).await
+}
+
+/// [`prepared`] with, if given, a trusted peer as a trustable local root
+/// and a bootstrap peer.
+async fn prepared_with(snapshot: String, trusted: Option<SocketAddr>) -> Harness {
+    let mut h = Harness::new(PV).await;
+    let (tip, _) = h.bootstrap(Era::Conway, PV).await;
+    h.node.consensus_mode = "genesis".into();
+    let path = h.dir.path().join("topology.json");
+    std::fs::write(
+        &path,
+        topology_with(closed_loopback_addr(), trusted, USE_LEDGER_AFTER as i64),
+    )
+    .unwrap();
+    std::fs::write(h.dir.path().join("peer-snapshot.json"), snapshot).unwrap();
+    h.node.topology = Topology::load(&path).expect("a valid topology");
+    h.node.topology_path = path;
+    let (clock, _) = counted_clock(&h, tip + 1, RUN_SLOTS).await;
+    h.node.slot_clock_now_for_test = Some(clock);
+    h
+}
+
+/// `Node::run`'s outcome within `limit`, `None` while it is still running.
+async fn run_for(h: &mut Harness, limit: Duration) -> Option<String> {
+    match tokio::time::timeout(limit, h.node.run()).await {
+        Ok(r) => Some(format!("{r:?}")),
+        Err(_) => None,
+    }
+}
+
+/// cardano-node refuses to start on a snapshot for another network, in
+/// either consensus mode (`Run.hs` L742-794 with `isStartup = True`):
+/// `Node::run` returns the error before anything else starts.
+#[test]
+fn node_run_refuses_a_snapshot_for_another_network() {
+    with_hang_guard("blp_run_wrong_magic", || async {
+        let mut h = prepared(String::new()).await;
+        let path = h.dir.path().join("peer-snapshot.json");
+        std::fs::write(path, peer_snapshot(h.node.network_magic + 1)).unwrap();
+        let out = run_for(&mut h, Duration::from_secs(20)).await;
+        let out = out.expect("Node::run returns");
+        assert!(out.starts_with("Err"), "{out}");
+        assert!(out.contains("NetworkMagic"), "{out}");
+    });
+}
+
+/// In Genesis mode an unreadable snapshot is fatal too.
+#[test]
+fn node_run_refuses_an_unreadable_snapshot_in_genesis_mode() {
+    with_hang_guard("blp_run_unreadable", || async {
+        let mut h = prepared("{ not json".to_string()).await;
+        let out = run_for(&mut h, Duration::from_secs(20)).await;
+        let out = out.expect("Node::run returns");
+        assert!(out.starts_with("Err"), "{out}");
+    });
+}
+
+/// The running node's own governor loop asks its own worker for big ledger
+/// peers, which come from the startup-checked snapshot.
+#[test]
+fn the_running_governor_learns_big_ledger_peers_from_the_snapshot() {
+    with_hang_guard("blp_run_governor", || async {
+        let mut h = prepared(String::new()).await;
+        let path = h.dir.path().join("peer-snapshot.json");
+        std::fs::write(path, peer_snapshot(h.node.network_magic)).unwrap();
+        let pm = h.node.peer_manager.clone();
+        let wait = async {
+            loop {
+                if !pm.read().await.big_ledger_peers().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = wait => {}
+            () = tokio::time::sleep(Duration::from_secs(30)) => {
+                panic!("no big ledger peer became known")
+            }
+        }
+        let pm = pm.read().await;
+        let relays: HashSet<SocketAddr> = snapshot_relays().into_iter().collect();
+        assert!(
+            pm.big_ledger_peers().iter().all(|a| relays.contains(a)),
+            "every big ledger peer is a snapshot relay"
+        );
+    });
+}
+
+// ── A promotion and a forget in one tick ────────────────────────────────────
+
+/// One governor tick in `Node::run`'s order, known big ledger peers above
+/// the known target: the governor starts promoting cold big ledger peers,
+/// then the big-ledger-peer step, given that tick's actions, forgets cold
+/// ones down to the target. None of the peers being promoted is forgotten,
+/// as `BigLedgerPeers.aboveTarget` never forgets one in
+/// `inProgressPromoteCold` (L262-266), and the others are.
+#[test]
+fn a_big_ledger_peer_being_promoted_is_not_forgotten_in_the_same_tick() {
+    with_hang_guard("blp_promote_forget", || async {
+        let (h, m) = relay(USE_LEDGER_AFTER + 1000, USE_LEDGER_AFTER + 1000).await;
+        m.tick(&h, Instant::now(), sync_target_known(&h)).await;
+        let known = h.node.peer_manager.read().await.big_ledger_peers().len();
+        assert!(
+            known > 12,
+            "control: more known than promoted plus target: {known}"
+        );
+        // Ten established big ledger peers wanted, nothing else.
+        let mut governor = Governor::new(GovernorConfig {
+            targets: PeerTargets {
+                target_warm: 0,
+                target_hot: 0,
+                max_cold: 1000,
+                target_warm_big_ledger: 10,
+                target_hot_big_ledger: 0,
+            },
+            ..Default::default()
+        });
+        let now = Instant::now();
+        let actions = m.governor_tick(&mut governor, &*h.node.peer_manager.read().await, now);
+        let promoting: Vec<SocketAddr> = actions
+            .iter()
+            .filter_map(|a| match a {
+                GovernorAction::PromoteToWarm(x) => Some(*x),
+                _ => None,
+            })
+            .collect();
+        assert!(!promoting.is_empty(), "control: the governor promotes");
+        assert_eq!(promoting.len(), 10, "control: ten promoted");
+        let roots = super::public_root_access_points(&h.node.topology);
+        let _ = super::big_ledger_peer_step(
+            &h.node.peer_manager,
+            &m.worker,
+            &h.node.ledger_seq,
+            now,
+            2,
+            false,
+            &HashSet::new(),
+            &actions,
+            roots,
+        )
+        .await;
+        let pm = h.node.peer_manager.read().await;
+        for a in &promoting {
+            assert!(
+                pm.big_ledger_peers().contains(a),
+                "forgotten while promoted: {a}"
+            );
+            assert!(
+                pm.inner.get_peer(a).is_some(),
+                "forgotten while promoted: {a}"
+            );
+        }
+        assert_eq!(
+            pm.big_ledger_peers().len(),
+            promoting.len(),
+            "every other cold one was forgotten"
+        );
+    });
+}
+
+// ── The ordinary pass under the sync targets ────────────────────────────────
+
+/// cardano-node's Genesis sync targets ask for no root peers
+/// (`defaultSyncTargets`: `targetNumberOfRootPeers = 0`), so a syncing
+/// Genesis node requests no ordinary ledger peer that could claim a big
+/// pool's relay first. The pass under the sync root-peer target adds
+/// nothing; under the deadline one it adds the ledger's relays.
+#[test]
+fn a_syncing_genesis_node_takes_no_ordinary_ledger_peers() {
+    with_hang_guard("blp_sync_pass", || async {
+        let (h, m) = relay(USE_LEDGER_AFTER + 1000, USE_LEDGER_AFTER + 1000).await;
+        assert_eq!(h.node.config.sync_target_number_of_root_peers, 0);
+        let known = |pm: &NodePeerManager| {
+            ledger_relays()
+                .iter()
+                .filter(|a| pm.inner.get_peer(a).is_some())
+                .count()
+        };
+        m.pass_with(&h, h.node.config.sync_target_number_of_root_peers)
+            .await;
+        assert_eq!(known(&*h.node.peer_manager.read().await), 0);
+        m.pass(&h).await;
+        assert!(known(&*h.node.peer_manager.read().await) > 0);
+    });
+}
+
+// ── The targets in force ────────────────────────────────────────────────────
+
+/// One rule picks the targets at boot, at a GSM edge and on a SIGHUP: the
+/// configured sync targets while syncing (`getPeerSelectionTargets`:
+/// `(GenesisMode, TooOld) -> syncTargets`), else the deadline targets as
+/// last reloaded. A reload while syncing changes nothing until CaughtUp,
+/// and CaughtUp applies the reloaded ones, not the startup ones.
+#[test]
+fn the_targets_in_force_follow_one_rule() {
+    let cfg = crate::config::NodeConfig::default();
+    let mut rt = crate::config_reload::RuntimeConfig::from_node_config(&cfg);
+    rt.target_number_of_active_peers = 7;
+    rt.target_number_of_established_peers = 11;
+    rt.target_number_of_known_peers = 70;
+    rt.target_number_of_active_big_ledger_peers = 3;
+    rt.target_number_of_established_big_ledger_peers = 6;
+    rt.target_number_of_known_big_ledger_peers = 9;
+    let syncing = super::peer_selection_targets(true, &cfg, &rt);
+    assert_eq!(
+        (
+            syncing.target_hot,
+            syncing.target_warm,
+            syncing.max_cold,
+            syncing.target_hot_big_ledger,
+            syncing.target_warm_big_ledger
+        ),
+        (
+            cfg.sync_target_number_of_active_peers,
+            cfg.sync_target_number_of_established_peers,
+            cfg.sync_target_number_of_known_peers,
+            cfg.sync_target_number_of_active_big_ledger_peers,
+            cfg.sync_target_number_of_established_big_ledger_peers
+        )
+    );
+    let deadline = super::peer_selection_targets(false, &cfg, &rt);
+    assert_eq!(
+        (
+            deadline.target_hot,
+            deadline.target_warm,
+            deadline.max_cold,
+            deadline.target_hot_big_ledger,
+            deadline.target_warm_big_ledger
+        ),
+        (7, 11, 70, 3, 6)
+    );
+    assert_eq!(
+        super::known_big_ledger_peer_target(true, &cfg, &rt),
+        cfg.sync_target_number_of_known_big_ledger_peers
+    );
+    assert_eq!(super::known_big_ledger_peer_target(false, &cfg, &rt), 9);
+}
+
+/// The deadline targets in force are the role's (`defaultDeadlineTargets`:
+/// known 100 for a block producer, 150 for a relay), through the same load
+/// a SIGHUP reload makes; the sync targets do not depend on the role.
+#[test]
+fn the_deadline_targets_in_force_are_the_roles() {
+    use crate::config::{NodeConfig, NodeRole};
+    let doc = serde_json::json!({
+        "ByronGenesisFile": "b.json", "ShelleyGenesisFile": "s.json",
+        "AlonzoGenesisFile": "a.json", "ConwayGenesisFile": "c.json"
+    });
+    let known = |role, syncing| {
+        let cfg = NodeConfig::from_document_for_role(doc.clone(), role).unwrap();
+        let rt = crate::config_reload::RuntimeConfig::from_node_config(&cfg);
+        super::peer_selection_targets(syncing, &cfg, &rt).max_cold
+    };
+    assert_eq!(known(NodeRole::BlockProducer, false), 100);
+    assert_eq!(known(NodeRole::Relay, false), 150);
+    assert_eq!(known(NodeRole::BlockProducer, true), 150);
+    assert_eq!(known(NodeRole::Relay, true), 150);
+}
+
+// ── AllowNonPublicLedgerPeers through Node::run ─────────────────────────────
+
+/// A devnet whose pools register private relays: with
+/// `AllowNonPublicLedgerPeers` the running node learns them as big ledger
+/// peers (without it the address checks refuse them all; see
+/// `big_ledger_peers_are_address_checked`).
+#[test]
+fn node_run_applies_allow_non_public_ledger_peers() {
+    with_hang_guard("blp_run_private", || async {
+        let mut h = prepared(String::new()).await;
+        let private: Vec<SocketAddr> = (0..SNAPSHOT_POOLS)
+            .map(|i| format!("10.7.0.{}:3001", 10 + i).parse().unwrap())
+            .collect();
+        let path = h.dir.path().join("peer-snapshot.json");
+        std::fs::write(
+            path,
+            peer_snapshot_at(h.node.network_magic, SNAPSHOT_SLOT, &private),
+        )
+        .unwrap();
+        h.node.config.allow_non_public_ledger_peers = true;
+        let pm = h.node.peer_manager.clone();
+        let wait = async {
+            loop {
+                if !pm.read().await.big_ledger_peers().is_empty() {
+                    return;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = wait => {}
+            () = tokio::time::sleep(Duration::from_secs(30)) => {
+                panic!("no private big ledger peer became known")
+            }
+        }
+        let pm = pm.read().await;
+        assert!(pm.allows_non_public_ledger_peers());
+        let relays: HashSet<SocketAddr> = private.into_iter().collect();
+        assert!(pm.big_ledger_peers().iter().all(|a| relays.contains(a)));
     });
 }
