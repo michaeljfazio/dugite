@@ -452,6 +452,21 @@ impl Harness {
         block_no: u64,
         prev_hash: Hash32,
     ) -> Vec<u8> {
+        self.forge_at_with_txs(era, pv_major, slot, block_no, prev_hash, vec![])
+            .await
+    }
+
+    /// As [`Harness::forge_at`], with `txs` in the block body (the forge's
+    /// block builder, which does not judge them).
+    pub(super) async fn forge_at_with_txs(
+        &mut self,
+        era: Era,
+        pv_major: u64,
+        slot: u64,
+        block_no: u64,
+        prev_hash: Hash32,
+        txs: Vec<dugite_primitives::transaction::Transaction>,
+    ) -> Vec<u8> {
         let nonce = self
             .node
             .ledger_state
@@ -475,7 +490,7 @@ impl Harness {
             wire_block_no(block_no),
             prev_hash,
             &nonce,
-            vec![],
+            txs,
         )
         .expect("forge");
         cbor

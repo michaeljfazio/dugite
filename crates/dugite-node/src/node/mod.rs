@@ -116,8 +116,8 @@ const APPLY_STALL_CHECK_INTERVAL: Duration = Duration::from_secs(30);
 /// ahead-of-storage snapshot.
 const APPLY_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// `DUGITE_TRUSTED_CATCHUP=1`: apply blocks fetched from peers, fork blocks
-/// included, with `ApplyOnly` instead of `ValidateAll`, for dev/profiling
+/// `DUGITE_TRUSTED_CATCHUP=1`: apply blocks fetched from peers that extend the
+/// selected chain with `ApplyOnly` instead of `ValidateAll`, for dev/profiling
 /// throughput runs only. cardano-node validates every block it receives, so this
 /// accepts blocks cardano-node would refuse. Read once per process, and a WARN
 /// is logged when it is on: a verdict that differs from cardano-node's must never
@@ -8803,13 +8803,18 @@ impl Node {
         // is ordered oldest-first and every hash is already present in
         // the VolatileDB (they were stored as part of the competing fork
         // before chain selection switched the tip).
-        // Fork blocks come from peers too — full-validate by default
-        // (cardano-node parity); DUGITE_TRUSTED_CATCHUP=1 opts out.
-        let validation_mode = if trusted_catchup_enabled() {
-            BlockValidationMode::ApplyOnly
-        } else {
-            BlockValidationMode::ValidateAll
-        };
+        // Every block of the switch is fully validated, with the full decoder,
+        // whatever DUGITE_TRUSTED_CATCHUP says. Haskell's `validateCandidate`
+        // (ChainSel.hs L1304-1305, ouroboros-consensus 5.5.0.0) runs
+        // `LedgerDB.validateFork`, which APPLIES (`tickThenApply`, full
+        // validation) every block not in the previously-applied set and only
+        // REAPPLIES blocks that are in it (`mkAps`, LedgerDB/Forker.hs
+        // L344-357, L431-449). A switch can carry blocks this ledger never
+        // validated: our own forged block, or a fetched block deferred by the
+        // LoE. ValidateAll for all of them is the one rule that never
+        // reapplies an unvalidated block (re-validating one already validated
+        // costs time, not correctness).
+        let validation_mode = BlockValidationMode::ValidateAll;
         // Captures the last successfully-applied fork block so we
         // can refresh post-apply state (N2C snapshot etc.) once
         // after the loop without re-reading + re-decoding the CBOR.

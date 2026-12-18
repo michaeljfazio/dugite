@@ -1020,3 +1020,163 @@ async fn syncing_a_peer_on_our_chain_puts_our_selection_on_the_gsm_loe() {
         .expect("the producer forges");
     assert!(matches!(f, Forged::Adopted { .. }), "{f:?}");
 }
+
+// ── The switch replay validates the forged block fully ──────────────────────
+
+/// Set in the child process [`run_in_trusted_catchup_child`] starts.
+const TRUSTED_CATCHUP_CHILD: &str = "DUGITE_FORGE_LOE_TESTS_TRUSTED_CATCHUP_CHILD";
+
+/// `DUGITE_TRUSTED_CATCHUP` is read once per process (`trusted_catchup_enabled`
+/// caches it), so a test that needs it on runs its body in a child process of
+/// this test binary, the only process with the variable set (as
+/// `stored_header_tests` does). Returns `true` in the child, which then runs
+/// the body; in the parent it requires that exactly this one test ran and
+/// passed in the child, and returns `false`.
+fn run_in_trusted_catchup_child(test: &str) -> bool {
+    if std::env::var_os(TRUSTED_CATCHUP_CHILD).is_some() {
+        assert_eq!(
+            std::env::var("DUGITE_TRUSTED_CATCHUP").as_deref(),
+            Ok("1"),
+            "the child runs with trusted catchup on"
+        );
+        return true;
+    }
+    let name = format!("node::forge_loe_tests::{test}");
+    let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([name.as_str(), "--exact", "--test-threads=1"])
+        .env(TRUSTED_CATCHUP_CHILD, "1")
+        .env("DUGITE_TRUSTED_CATCHUP", "1")
+        .output()
+        .expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "`{name}` must run and pass in the child ({}):\n{stdout}\n{stderr}",
+        out.status
+    );
+    false
+}
+
+/// A forged block that full validation refuses must be refused by the switch
+/// replay, whatever `DUGITE_TRUSTED_CATCHUP` says. B3 carries a transaction
+/// whose witness is by the wrong key: `ApplyOnly` (and the witness-dropping
+/// decoder it uses) accepts it, full validation refuses it (missing key
+/// witness). The ChainDB was rolled back under the ledger, so B3's selection
+/// pass is a switch, A2 then B3, and it goes the way the forge's
+/// `TriggeredFork` arm takes it: the shared `apply_fork_switch_plan`, then the
+/// forge's verdict. Haskell's `validateFork` APPLIES (fully validates) every
+/// block it has not applied before (LedgerDB/Forker.hs L344-357, L431-449,
+/// ouroboros-consensus 5.5.0.0). B3 is refused and put in the invalid set, its
+/// transaction leaves the mempool (`TraceForgedInvalidBlock`), and ledger and
+/// ChainDB both end on A2.
+///
+/// The forge's mempool snapshot checks witnesses, so the real forge never puts
+/// this transaction in a block; the block is built with the forge's block
+/// builder instead, and handed to chain selection as the forge hands it.
+///
+/// Before: the replay took `DUGITE_TRUSTED_CATCHUP` for the whole switch and
+/// applied B3 with `ApplyOnly`: adopted, never validated.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_block_that_fails_full_validation_is_refused_by_the_switch_replay() {
+    if !run_in_trusted_catchup_child(
+        "a_forged_block_that_fails_full_validation_is_refused_by_the_switch_replay",
+    ) {
+        return;
+    }
+    use super::startup_replay_tests::{output_to, signed_spend, spender};
+    use dugite_primitives::transaction::TransactionInput;
+
+    let (mut h, tip) = producer().await;
+    let a1 = Point::Specific(SlotNo(tip), tip_hash(&h.ledger_tip_point().await));
+    let Some(Forged::Adopted {
+        slot: a2_slot,
+        hash: a2,
+    }) = forge_next(&mut h, tip + 1, tip + 1 + 6 * K).await
+    else {
+        panic!("A2 is forged and adopted");
+    };
+    // Not recorded in any block's diff: present on every ledger of the test.
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x5e; 32]),
+        index: 0,
+    };
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(input.clone(), output_to(&spender(), 10_000_000));
+    let intruder = dugite_crypto::keys::PaymentSigningKey::from_bytes(&[0x45; 32]).expect("key");
+    let tx = signed_spend(&intruder, input, 10_000_000);
+    let tx_hash = tx.hash;
+    h.node
+        .mempool
+        .add_tx(tx_hash, tx.clone(), 200)
+        .expect("pooled");
+
+    // B3 on A2, at a slot the pool leads, with the bad transaction.
+    let (b3_slot, _) = h
+        .honest_leader_block(Era::Conway, PV, a2_slot + 1, a2_slot + 1 + 6 * K, 3, a2)
+        .await;
+    let cbor = h
+        .forge_at_with_txs(Era::Conway, PV, b3_slot, 3, a2, vec![tx])
+        .await;
+    let b3 = h.decode(&cbor).expect("B3 decodes");
+    assert_eq!(b3.transactions.len(), 1);
+
+    h.node
+        .chain_db
+        .write()
+        .await
+        .rollback_to_point(&a1)
+        .expect("selection back to A1");
+    let forged_before = counter(&h.node.metrics.blocks_forged);
+    let lost_before = counter(&h.node.metrics.forge_race_lost);
+
+    let handle = h.node.chain_sel_handle.clone().expect("chain selection");
+    let verdict = handle
+        .submit_block(*b3.hash(), SlotNo(b3_slot), b3.block_number(), a2, cbor)
+        .await;
+    let Some(dugite_storage::AddBlockResult::TriggeredFork {
+        intersection_hash,
+        intersection_slot,
+        rollback,
+        apply,
+    }) = verdict
+    else {
+        panic!("B3's selection pass switches to A2 B3: {verdict:?}");
+    };
+    assert_eq!(apply, vec![a2, *b3.hash()]);
+    h.node
+        .apply_fork_switch_plan(intersection_hash, intersection_slot, rollback, apply)
+        .await;
+    h.node.settle_forge_fork_switch(&b3, SlotNo(b3_slot)).await;
+
+    let a2_point = Point::Specific(SlotNo(a2_slot), a2);
+    assert_eq!(h.ledger_tip_point().await, a2_point, "B3 is not adopted");
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        a2_point,
+        "the ledger tip is the ChainDB tip"
+    );
+    assert!(
+        h.is_marked_invalid(b3.hash()).await,
+        "B3 is in the invalid set"
+    );
+    assert_eq!(
+        counter(&h.node.metrics.blocks_forged),
+        forged_before,
+        "no TraceAdoptedBlock"
+    );
+    assert_eq!(
+        counter(&h.node.metrics.forge_race_lost),
+        lost_before,
+        "TraceForgedInvalidBlock, not TraceDidntAdoptBlock"
+    );
+    assert!(
+        !h.node.mempool.contains(&tx_hash),
+        "the refused block's transaction left the mempool"
+    );
+}
