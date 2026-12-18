@@ -4215,7 +4215,63 @@ impl Node {
 
     // ─── run() ───────────────────────────────────────────────────────────────
 
+    /// The topology's `peerSnapshotFile`, read and checked as cardano-node
+    /// 11.2.4's `updateLedgerPeerSnapshot` does at startup (see
+    /// [`crate::ledger_peers::check_peer_snapshot`]). `Err` stops the node.
+    /// The path is relative to the topology file's directory.
+    pub(crate) fn checked_peer_snapshot(
+        &self,
+    ) -> Result<Option<crate::ledger_peers::PeerSnapshot>> {
+        use crate::ledger_peers::{check_peer_snapshot, PeerSnapshotDecision, UseLedgerPeers};
+        let Some(file) = self.topology.peer_snapshot_file.as_deref() else {
+            return Ok(None);
+        };
+        let use_ledger_peers = UseLedgerPeers::from_topology(self.topology.use_ledger_after_slot);
+        if !use_ledger_peers.is_enabled() {
+            return Ok(None);
+        }
+        let path = self
+            .topology_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .join(file);
+        let contents = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+        let magic = u32::try_from(self.network_magic).unwrap_or(u32::MAX);
+        let genesis_mode = self.consensus_mode == "genesis";
+        match check_peer_snapshot(
+            &path.display().to_string(),
+            contents,
+            use_ledger_peers,
+            magic,
+            genesis_mode,
+        ) {
+            Ok(PeerSnapshotDecision::Use(snapshot)) => {
+                info!(
+                    snapshot = %path.display(),
+                    slot = snapshot.slot().unwrap_or(0),
+                    pools = snapshot.pools.len(),
+                    "Peer snapshot accepted",
+                );
+                Ok(Some(snapshot))
+            }
+            Ok(PeerSnapshotDecision::DroppedUnreadable(e)) => {
+                warn!(error = %e, "Peer snapshot unreadable; running without it");
+                Ok(None)
+            }
+            Ok(PeerSnapshotDecision::None) => Ok(None),
+            Err(e) => {
+                error!(error = %e, "Peer snapshot refused");
+                Err(anyhow::anyhow!(e))
+            }
+        }
+    }
+
     pub async fn run(&mut self) -> Result<()> {
+        // The peer snapshot is checked before anything else runs: a wrong
+        // network, a genesis point or a snapshot older than useLedgerAfterSlot
+        // stops the node here rather than after a replay.
+        let peer_snapshot = self.checked_peer_snapshot()?;
+
         let tip = self.chain_db.read().await.get_tip();
 
         // If ChainDB already has blocks, genesis was validated on a prior run
@@ -5292,47 +5348,32 @@ impl Node {
             // Path resolution: relative to the topology file's directory
             // (matching cardano-node behaviour). DNS hostnames are kept
             // as-is and resolved when the peer is dialed.
-            if let Some(snapshot_filename) = self.topology.peer_snapshot_file.as_deref() {
-                let topology_dir = self
-                    .topology_path
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                let snapshot_path = topology_dir.join(snapshot_filename);
-                match crate::gsm::load_peer_snapshot(&snapshot_path) {
-                    Ok(entries) => {
-                        let mut blp_count = 0usize;
-                        let mut total_resolved = 0usize;
-                        for entry in &entries {
-                            // Resolve DNS synchronously here at startup.
-                            // This is bounded by the snapshot size and only
-                            // runs once.
-                            let host_port = format!("{}:{}", entry.host, entry.port);
-                            if let Ok(addrs) = host_port.to_socket_addrs() {
-                                for socket_addr in addrs {
-                                    pm.add_ledger_peer(socket_addr);
-                                    if entry.is_big_ledger {
-                                        pm.add_big_ledger_peer(socket_addr);
-                                        blp_count += 1;
-                                    }
-                                    total_resolved += 1;
-                                }
-                            }
+            if let Some(snapshot) = peer_snapshot.as_ref() {
+                let mut blp_count = 0usize;
+                let mut total_resolved = 0usize;
+                for relay in snapshot.pools.iter().flat_map(|p| p.relays.iter()) {
+                    let host_port = match relay {
+                        crate::ledger_peers::RelayAccessPoint::Address(a) => a.to_string(),
+                        crate::ledger_peers::RelayAccessPoint::Domain { name, port } => {
+                            format!("{}:{port}", name.trim_end_matches('.'))
                         }
-                        info!(
-                            snapshot = %snapshot_path.display(),
-                            entries = entries.len(),
-                            resolved = total_resolved,
-                            big_ledger = blp_count,
-                            "Loaded peer snapshot",
-                        );
-                    }
-                    Err(e) => {
-                        // Non-fatal: log and continue. The periodic
-                        // ledger-peer discovery loop will populate peers
-                        // once the chain catches up.
-                        warn!(snapshot = %snapshot_path.display(), error = %e, "Failed to load peer snapshot");
+                        crate::ledger_peers::RelayAccessPoint::SrvDomain { .. } => continue,
+                    };
+                    if let Ok(addrs) = host_port.to_socket_addrs() {
+                        for socket_addr in addrs {
+                            pm.add_ledger_peer(socket_addr);
+                            pm.add_big_ledger_peer(socket_addr);
+                            blp_count += 1;
+                            total_resolved += 1;
+                        }
                     }
                 }
+                info!(
+                    pools = snapshot.pools.len(),
+                    resolved = total_resolved,
+                    big_ledger = blp_count,
+                    "Loaded peer snapshot",
+                );
             }
 
             let stats = pm.stats();

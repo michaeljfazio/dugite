@@ -1782,6 +1782,8 @@ dependencies = [
  "minicbor 0.26.5",
  "mithril-client",
  "num-bigint",
+ "num-rational",
+ "num-traits",
  "parking_lot",
  "proptest",
  "rand 0.9.4",
