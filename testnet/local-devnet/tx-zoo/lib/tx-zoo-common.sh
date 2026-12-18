@@ -431,7 +431,7 @@ zoo_pparams_file() {
 # Lifecycle: `zoo_anchor_start` is invoked once by run-all.sh before any
 # script runs; `zoo_anchor_stop` is invoked at the end. Individual
 # scripts call only `zoo_anchor_url` and `zoo_anchor_hash`.
-ZOO_ANCHOR_PORT="${ZOO_ANCHOR_PORT:-18019}"
+ZOO_ANCHOR_PORT="${ZOO_ANCHOR_PORT:-14719}"
 ZOO_ANCHOR_DIR="$ZOO_STATE/anchor"
 ZOO_ANCHOR_PID="$ZOO_STATE/anchor.pid"
 

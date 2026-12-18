@@ -20,9 +20,9 @@ LD_MAGIC=42
 # N2N ports — single-digit-incremented from the standard Cardano BP port so
 # they are easy to remember. dugite-bp keeps 3001 (Cardano default) so that
 # `dugite-monitor` and `cardano-cli` connect without overrides.
-LD_DUGITE_BP_PORT=3001
-LD_RELAY_PORT=3002
-LD_CARDANO_BP_PORT=3003
+LD_DUGITE_BP_PORT=14001
+LD_RELAY_PORT=14002
+LD_CARDANO_BP_PORT=14003
 # Two-forger arbiter (#957) — a THIRD cardano-node, non-forging, peered
 # directly with BOTH producers.
 #
@@ -33,12 +33,12 @@ LD_CARDANO_BP_PORT=3003
 # tiebreaker, and the question this round exists to answer is whether dugite
 # applies the SAME tiebreaker as cardano-node — which needs a Haskell node that
 # saw both candidate blocks to arbitrate.
-LD_CARDANO_ARBITER_PORT=3004
+LD_CARDANO_ARBITER_PORT=14004
 # Prometheus metrics ports — single-digit-incremented from 12798 (the
 # dugite-monitor default). dugite-bp keeps 12798. The relay gets 12799 to
 # avoid the two dugite processes fighting for the same listener.
-LD_DUGITE_BP_METRICS_PORT=12798
-LD_DUGITE_RELAY_METRICS_PORT=12799
+LD_DUGITE_BP_METRICS_PORT=14798
+LD_DUGITE_RELAY_METRICS_PORT=14799
 # UTxO RPC (gRPC) ports — #960.
 #
 # Until now `run.sh` never passed `--rpc-port` at all, so dugite-rpc's four
@@ -46,14 +46,14 @@ LD_DUGITE_RELAY_METRICS_PORT=12799
 # coverage while SKILL.md listed gRPC `submit_tx` as a covered submit path and
 # "RPC oversized/replay/flood" as a covered actor. Both nodes now expose it,
 # bound to loopback only.
-LD_DUGITE_BP_RPC_PORT=9090
-LD_DUGITE_RELAY_RPC_PORT=9091
+LD_DUGITE_BP_RPC_PORT=14090
+LD_DUGITE_RELAY_RPC_PORT=14091
 # Unix-domain socket paths.
 #
 # macOS imposes a 104-byte SUN_LEN limit on sun_path; both the worktree path
 # and the default $TMPDIR (a long `/var/folders/...` path on macOS) blow past
 # that. Place sockets under /tmp/ld-<uid>/ which is short and per-user.
-LD_SOCK_DIR="/tmp/ld-$(id -u)"
+LD_SOCK_DIR="/tmp/ld2-$(id -u)"
 mkdir -p "$LD_SOCK_DIR" 2>/dev/null || true
 LD_RELAY_SOCK="$LD_SOCK_DIR/relay.sock"
 LD_DUGITE_BP_SOCK="$LD_SOCK_DIR/dbp.sock"

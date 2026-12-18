@@ -374,7 +374,7 @@ C1_CBP_MARK=$(log_mark "$LD_LOGS/cardano-bp.log")
 C1_CARB_MARK=$(log_mark "$LD_LOGS/cardano-arbiter.log")
 
 partition_groups_start
-chaos_record "rollback-round" "case1-partition-start" "0" "IN_PROGRESS" "port-pairs=3002/3003+3001/3004 duration=${RB_CASE1_SEC}s"
+chaos_record "rollback-round" "case1-partition-start" "0" "IN_PROGRESS" "port-pairs=14002/14003+14001/14004 duration=${RB_CASE1_SEC}s"
 rb_evidence "case1" "partition-start" "IN_PROGRESS" "duration=${RB_CASE1_SEC}s"
 
 sleep "$RB_DIVERGE_PROBE_DELAY"
@@ -526,7 +526,7 @@ C2_CBP_MARK=$(log_mark "$LD_LOGS/cardano-bp.log")
 C2_CARB_MARK=$(log_mark "$LD_LOGS/cardano-arbiter.log")
 
 partition_groups_start
-chaos_record "rollback-round" "case2-partition-start" "0" "IN_PROGRESS" "port-pairs=3002/3003+3001/3004 duration=${RB_CASE2_SEC}s"
+chaos_record "rollback-round" "case2-partition-start" "0" "IN_PROGRESS" "port-pairs=14002/14003+14001/14004 duration=${RB_CASE2_SEC}s"
 rb_evidence "case2" "partition-start" "IN_PROGRESS" "duration=${RB_CASE2_SEC}s"
 sleep "$RB_CASE2_SEC"
 partition_groups_end

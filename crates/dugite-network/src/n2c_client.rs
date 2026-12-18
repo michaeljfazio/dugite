@@ -206,6 +206,36 @@ impl N2CClient {
         Ok(())
     }
 
+    /// Acquire the ledger state at an EXPLICIT point `(slot, header_hash)`.
+    ///
+    /// Sends `MsgAcquire SpecificPoint` = `[0, [slot, hash]]`. A `MsgFailure`
+    /// (point not on the node's chain, or too old) is returned as an error;
+    /// callers must not fall back to the volatile tip.
+    pub async fn acquire_at(&mut self, slot: u64, hash: &[u8; 32]) -> Result<(), NetworkError> {
+        let mut buf = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.array(2).map_err(cbor_err)?;
+        enc.u32(0).map_err(cbor_err)?; // MsgAcquire SpecificPoint
+        enc.array(2).map_err(cbor_err)?;
+        enc.u64(slot).map_err(cbor_err)?;
+        enc.bytes(hash).map_err(cbor_err)?;
+        self.send_query(buf).await?;
+
+        let resp = self.recv_query().await?;
+        let mut dec = minicbor::Decoder::new(&resp);
+        let _ = dec.array();
+        let tag = dec
+            .u32()
+            .map_err(|e| protocol_err(format!("bad acquire response: {e}")))?;
+        if tag != 1 {
+            return Err(protocol_err(format!(
+                "MsgAcquire SpecificPoint({slot}) refused: expected MsgAcquired(1), got {tag}"
+            )));
+        }
+        self.acquired = true;
+        Ok(())
+    }
+
     /// Release the acquired ledger state.
     ///
     /// Sends `MsgRelease` (tag 5) on the LocalStateQuery channel.

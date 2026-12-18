@@ -39,10 +39,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: capture_nesru <socket-path> <network-magic>")?
         .parse()?;
 
+    // NESRU_POINT=<slot>:<64-hex hash> -> explicit point; failure is fatal, no tip fallback.
+    let point: Option<(u64, [u8; 32])> = match std::env::var("NESRU_POINT") {
+        Ok(pt) => {
+            let (s, h) = pt.split_once(':').ok_or("NESRU_POINT must be slot:hash")?;
+            let hb: [u8; 32] = hex::decode(h)?
+                .try_into()
+                .map_err(|_| "hash must be 32 bytes")?;
+            Some((s.parse()?, hb))
+        }
+        Err(_) => None,
+    };
     let rt = tokio::runtime::Runtime::new()?;
     let raw = rt.block_on(async {
         let mut c = dugite_network::N2CClient::connect(&socket, magic).await?;
-        c.acquire().await?;
+        match &point {
+            Some((s, h)) => c.acquire_at(*s, h).await?,
+            None => c.acquire().await?,
+        }
         let r = c.query_debug_new_epoch_state().await;
         c.release().await.ok();
         c.done().await.ok();
@@ -50,6 +64,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
 
     eprintln!("MsgResult payload: {} bytes", raw.len());
+    if let Ok(path) = std::env::var("NESRU_FULL") {
+        std::fs::write(&path, hex::encode(&raw))?;
+    }
 
     let (start, end) = locate_nesru(&raw).ok_or("could not locate NewEpochState[4]")?;
     let slice = &raw[start..end];

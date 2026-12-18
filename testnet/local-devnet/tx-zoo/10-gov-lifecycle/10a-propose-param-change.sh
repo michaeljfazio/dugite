@@ -76,6 +76,7 @@ cardano-cli conway governance action create-protocol-parameters-update \
     --anchor-url  "$(zoo_anchor_url gov-proposal)" \
     --anchor-data-hash "$(zoo_anchor_hash gov-proposal)" \
     --min-fee-linear "$NEW_MIN_FEE_A" \
+    ${LV2_EXTRA_PARAMS:+--key-reg-deposit-amt ${LV2_KD:-3000000} --max-block-execution-units "${LV2_MBEU:-(93000000,20000000000)}"} \
     "${PREV_ACTION_ARGS[@]}" \
     --out-file "$ACTION"
 
