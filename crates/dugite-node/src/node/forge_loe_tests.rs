@@ -736,6 +736,7 @@ async fn a_forge_outcome_with_no_handling_stops_forging() {
     drop(runner);
     h.node.chain_sel_handle = Some(dead);
     let before = h.ledger_tip_point().await;
+    assert_eq!(counter(&h.node.metrics.forging_stopped), 0);
     let elected = |h: &Harness| {
         counter(&h.node.metrics.leader_checks_total)
             - counter(&h.node.metrics.leader_checks_not_elected)
@@ -752,6 +753,11 @@ async fn a_forge_outcome_with_no_handling_stops_forging() {
         slot += 1;
     }
     assert_eq!(h.ledger_tip_point().await, before);
+    assert_eq!(
+        counter(&h.node.metrics.forging_stopped),
+        1,
+        "dugite_forging_stopped reports the stop"
+    );
 
     // The rest of the forecast window (3k/f = 6k slots past the tip), with
     // selection working again: no slot is even checked for leadership.
@@ -806,6 +812,11 @@ async fn a_fork_switch_that_leaves_the_ledger_off_the_chain_db_tip_stops_forging
     h.node
         .settle_forge_fork_switch(&a2_block, SlotNo(a2_slot))
         .await;
+    assert_eq!(
+        counter(&h.node.metrics.forging_stopped),
+        1,
+        "dugite_forging_stopped reports the stop"
+    );
 
     let ledger = h.ledger_tip_point().await;
     for slot in a2_slot + 1..a2_slot + 1 + 6 * K {
@@ -1179,4 +1190,204 @@ async fn a_forged_block_that_fails_full_validation_is_refused_by_the_switch_repl
         !h.node.mempool.contains(&tx_hash),
         "the refused block's transaction left the mempool"
     );
+}
+
+// ── A peer behind our k window is not a Syncing LoE candidate ───────────────
+
+/// Syncing, through the real GSM actor and the real ChainSync client, with one
+/// up-to-date peer and one peer whose chain ends at our immutable tip, with
+/// more than k blocks of ours above it: the immutable tip is not in our k
+/// window. Haskell's ChainSync client offers only that window (Client.hs
+/// L1056-1064, ouroboros-consensus 5.5.0.0), so this peer answers
+/// `MsgIntersectNotFound` and the client terminates (L1077-1079): it is never
+/// a candidate. With the LoE on, dugite's client (which also offers the
+/// immutable tip, #552) ends it the same way, and the LoE is the up-to-date
+/// peer's chain. It advances as that peer's chain does: our forged block and a
+/// fetched block are adopted.
+///
+/// Before: the client followed the lagging peer; its candidate was empty at
+/// the immutable tip (`sharedCandidatePrefix`, Genesis/Governor.hs L294-311),
+/// and so was the LoE, for as long as the peer stayed connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn syncing_a_peer_behind_our_k_window_is_not_a_gsm_loe_candidate() {
+    let (mut h, tip) = producer().await;
+    h.node.volatile_retain_override = Some(K);
+    let tip_info = |db: &dugite_storage::ChainDB| {
+        let (slot, hash, bn) = db.get_tip_info().expect("a tip");
+        (slot.0, hash, bn.0)
+    };
+    // Our blocks, oldest first: (slot, hash, block number).
+    let mut ours = vec![tip_info(&*h.node.chain_db.read().await)];
+    // Forge on, LoE off, until the ImmutableDB holds a block.
+    let mut slot = tip + 1;
+    while h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_immutable_tip_point()
+        .is_none()
+    {
+        let Some(Forged::Adopted { slot: s, .. }) = forge_next(&mut h, slot, slot + 6 * K).await
+        else {
+            panic!("the producer forges and adopts while the LoE is off");
+        };
+        ours.push(tip_info(&*h.node.chain_db.read().await));
+        h.node.run_background_maintenance().await;
+        slot = s + 1;
+        assert!(
+            slot < tip + 40 * K,
+            "the ImmutableDB never received a block"
+        );
+    }
+    // One more, not flushed: k + 1 volatile blocks, so the window ends above
+    // the immutable tip.
+    let Some(Forged::Adopted { slot: s, .. }) = forge_next(&mut h, slot, slot + 6 * K).await else {
+        panic!("the producer forges and adopts while the LoE is off");
+    };
+    ours.push(tip_info(&*h.node.chain_db.read().await));
+    slot = s + 1;
+    let Some(Point::Specific(imm_slot, imm_hash)) =
+        h.node.chain_db.read().await.get_immutable_tip_point()
+    else {
+        panic!("an immutable tip");
+    };
+    let imm_point = Point::Specific(imm_slot, imm_hash);
+    assert!(
+        !h.node
+            .chain_db
+            .read()
+            .await
+            .intersection_window(K)
+            .contains(&imm_point),
+        "test setup: the immutable tip is below our k window"
+    );
+    let imm_block_no = ours
+        .iter()
+        .find(|(_, hash, _)| *hash == imm_hash)
+        .map(|(_, _, bn)| *bn)
+        .expect("the immutable tip is one of our blocks");
+    let (our_tip_slot, our_tip_hash, _) = *ours.last().unwrap();
+
+    let actor = GsmActor::spawn(&h, K, 1).await;
+    // The up-to-date peer: its fragment starts at our tip.
+    let ahead: std::net::SocketAddr = "198.51.100.21:3001".parse().unwrap();
+    let ahead_state = actor.registry.register(
+        ahead,
+        crate::genesis_peer_state::FragAnchor::Point(our_tip_slot, *our_tip_hash.as_bytes()),
+    );
+    // The lagging peer, through the real ChainSync client, LoE on: its chain
+    // is ours up to the immutable tip.
+    let (mut lc, mut failures) = super::connection_lifecycle::tests::lifecycle_on(
+        Arc::clone(&h.node.chain_db),
+        Arc::clone(&h.node.ledger_state),
+        actor.registry.clone(),
+        K,
+        true,
+    );
+    let behind: std::net::SocketAddr = "198.51.100.22:3001".parse().unwrap();
+    let lagging: Vec<(u64, [u8; 32])> = ours
+        .iter()
+        .filter(|(s, _, _)| *s <= imm_slot.0)
+        .map(|(s, hash, _)| (*s, *hash.as_bytes()))
+        .collect();
+    let peer_has = move |p: &dugite_network::codec::Point| match p {
+        dugite_network::codec::Point::Origin => true,
+        dugite_network::codec::Point::Specific(s, hash) => lagging.contains(&(*s, *hash)),
+    };
+    let (offered, outcome, session) = super::connection_lifecycle::tests::drive_intersection(
+        &mut lc,
+        &mut failures,
+        behind,
+        peer_has,
+        (imm_slot.0, imm_hash, imm_block_no),
+    )
+    .await;
+    assert!(
+        offered.contains(&dugite_network::codec::Point::Specific(
+            imm_slot.0,
+            *imm_hash.as_bytes()
+        )),
+        "test setup: dugite offers the immutable tip, so the peer intersects there: {offered:?}"
+    );
+
+    assert_eq!(
+        actor.status(&h, 1).await,
+        crate::gsm::GenesisSyncState::Syncing
+    );
+    let selection: Vec<[u8; 32]> = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .volatile_selected_points()
+        .into_iter()
+        .map(|(_, hash)| hash)
+        .collect();
+    let loe_hashes = |h: &Harness| match &**h.node.loe_out.load() {
+        LoeState::Fragment { entries, .. } => entries.iter().map(|p| p.hash).collect::<Vec<_>>(),
+        other => panic!("Syncing publishes a fragment: {other:?}"),
+    };
+    assert!(!selection.is_empty());
+    assert_eq!(
+        loe_hashes(&h),
+        selection,
+        "the LoE is the up-to-date peer's chain: our selection up to its tip"
+    );
+
+    // Our block is adopted, and the LoE advances as the peer's chain does.
+    let Some(Forged::Adopted {
+        slot: b_slot,
+        hash: b,
+    }) = forge_next(&mut h, slot, slot + 6 * K).await
+    else {
+        panic!("a forged block on the LoE is adopted");
+    };
+    let b_block_no = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_tip_info()
+        .map(|(_, _, bn)| bn.0)
+        .expect("a tip");
+    ahead_state.on_roll_forward(crate::genesis_peer_state::FragEntry {
+        slot: b_slot,
+        hash: *b.as_bytes(),
+        block_no: b_block_no,
+    });
+    actor.status(&h, 1).await;
+    assert_eq!(
+        loe_hashes(&h).last(),
+        Some(b.as_bytes()),
+        "the LoE advances to our block, which the peer now has"
+    );
+
+    // A fetched block on it is adopted.
+    let (c_slot, cbor) = h
+        .honest_leader_block(
+            Era::Conway,
+            PV,
+            b_slot + 1,
+            b_slot + 1 + 6 * K,
+            b_block_no + 2,
+            b,
+        )
+        .await;
+    let c = h.deliver(&cbor).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(c_slot), *c.hash()),
+        "the fetched block is adopted"
+    );
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(SlotNo(c_slot), *c.hash())
+    );
+    assert_eq!(
+        outcome,
+        super::connection_lifecycle::tests::IntersectionOutcome::Unsuitable,
+        "the lagging peer's ChainSync ended (Haskell ForkTooDeep)"
+    );
+    session.end().await;
 }

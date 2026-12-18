@@ -323,6 +323,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 |--------|-------------|
 | `dugite_uptime_seconds` | Seconds since node startup |
 | `dugite_is_block_producer` | 1 when forge credentials are loaded, 0 for relay |
+| `dugite_forging_stopped` | 1 when forging has stopped until restart after an unhandled chain-selection outcome for a forged block (a dugite safety stop with no cardano-node equivalent; the ERROR log line gives the reason), else 0 |
 | `dugite_disk_available_bytes` / `dugite_disk_used_bytes` / `dugite_disk_total_bytes` | Database volume disk usage |
 | `dugite_mem_resident_bytes` | Resident set size (RSS) in bytes |
 | `dugite_mem_peak_bytes` | Peak RSS in bytes |

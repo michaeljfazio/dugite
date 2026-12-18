@@ -6189,6 +6189,17 @@ impl Node {
         let n2n_tx_validator: Arc<dyn dugite_network::TxValidator> =
             Arc::new(self.ledger_tx_validator());
 
+        let genesis_enabled = self.consensus_mode == "genesis";
+        // LoE/GDD master switch (LowLevelGenesisOptions.EnableLoEAndGDD,
+        // default true). Mirrors the construction-time gate so LoE enforcement
+        // and GDD disconnects are skipped when an operator disables them.
+        let loe_gdd_enabled = genesis_enabled
+            && self
+                .config
+                .low_level_genesis_options
+                .as_ref()
+                .map(|o| o.enable_loe_and_gdd)
+                .unwrap_or(true);
         let mut lifecycle = ConnectionLifecycleManager::new(
             self.network_magic,
             self.config
@@ -6286,6 +6297,9 @@ impl Node {
                 "outbound source-port pairing disabled (listen IP is loopback; outbound will use ephemeral source)"
             );
         }
+        // With the LoE on, ChainSync ends a peer with no intersection in our k
+        // window, as Haskell's client does (see `chainsync_client_task`).
+        lifecycle.set_loe_enabled(loe_gdd_enabled);
         self.connection_lifecycle = Some(lifecycle);
         self.fetched_blocks_rx = Some(fetched_blocks_rx);
         self.peer_failure_tx = Some(peer_failure_tx);
@@ -6308,17 +6322,6 @@ impl Node {
         // `bfcMaxConcurrencyBulkSync = 1`).
 
         // ─── GSM (Genesis State Machine) ─────────────────────────────────
-        let genesis_enabled = self.consensus_mode == "genesis";
-        // LoE/GDD master switch (LowLevelGenesisOptions.EnableLoEAndGDD,
-        // default true). Mirrors the construction-time gate so LoE enforcement
-        // and GDD disconnects are skipped when an operator disables them.
-        let loe_gdd_enabled = genesis_enabled
-            && self
-                .config
-                .low_level_genesis_options
-                .as_ref()
-                .map(|o| o.enable_loe_and_gdd)
-                .unwrap_or(true);
         if genesis_enabled {
             let gsm_state = self.gsm_snapshot_rx.borrow().state;
             info!(
@@ -12531,6 +12534,23 @@ impl Node {
              Restart the node to resume forging",
         );
         self.forging_stopped = Some(reason.to_owned());
+        self.metrics
+            .forging_stopped
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Haskell `getIsInvalidBlock` for a forged block: chain selection put it
+    /// in the invalid set.
+    async fn forged_block_marked_invalid(&self, block: &dugite_primitives::block::Block) -> bool {
+        match self.chain_sel_handle.as_ref() {
+            Some(handle) => handle
+                .invalid_cache
+                .write()
+                .await
+                .get(block.hash())
+                .is_some(),
+            None => false,
+        }
     }
 
     /// Haskell `TraceDidntAdoptBlock` (Error): the forged block is stored and
@@ -12583,15 +12603,7 @@ impl Node {
     ) {
         let ledger_tip = self.ledger_state.read().await.tip.point.clone();
         let chain_tip = self.chain_db.read().await.get_tip().point;
-        let refused = match self.chain_sel_handle.as_ref() {
-            Some(handle) => handle
-                .invalid_cache
-                .write()
-                .await
-                .get(block.hash())
-                .is_some(),
-            None => false,
-        };
+        let refused = self.forged_block_marked_invalid(block).await;
         if refused {
             // Haskell: TraceForgedInvalidBlock (Error), then the block's
             // transactions leave the mempool. The replay put the block in the
@@ -13295,14 +13307,33 @@ impl Node {
                         apply,
                     }) => Some((intersection_hash, intersection_slot, rollback, apply)),
                     Some(dugite_storage::AddBlockResult::Invalid(reason)) => {
-                        // Haskell: TraceForgedInvalidBlock (Error).
-                        error!(
-                            target: "forge",
-                            slot = next_slot.0,
-                            block_no = block_number.0,
-                            reason,
-                            "TraceForgedInvalidBlock: forged block rejected by ChainSelQueue",
-                        );
+                        // Not adopted. Haskell asks `getIsInvalidBlock`
+                        // (NodeKernel/Forge.hs L289-309): a block chain
+                        // selection put in the invalid set is
+                        // TraceForgedInvalidBlock, and its transactions leave
+                        // the mempool (`removeTxsEvenIfValid`). `Invalid` also
+                        // reports a VolatileDB write failure, which marks
+                        // nothing invalid and blames no transaction.
+                        if self.forged_block_marked_invalid(&block).await {
+                            error!(
+                                target: "forge",
+                                slot = next_slot.0,
+                                block_no = block_number.0,
+                                reason,
+                                "TraceForgedInvalidBlock: forged block rejected by chain selection — NOT announced",
+                            );
+                            let tx_hashes: Vec<_> =
+                                block.transactions.iter().map(|tx| tx.hash).collect();
+                            self.evict_forged_block_txs(&tx_hashes).await;
+                        } else {
+                            error!(
+                                target: "forge",
+                                slot = next_slot.0,
+                                block_no = block_number.0,
+                                reason,
+                                "Forged block not stored by chain selection — NOT announced",
+                            );
+                        }
                         return;
                     }
                     other => {
