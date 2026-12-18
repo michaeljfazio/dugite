@@ -83,7 +83,25 @@ fn normalised(mut v: Value, network: &str) -> Value {
         .as_object_mut()
         .unwrap()
         .remove("MetricsPort");
+    integral_floats_as_integers(&mut v);
     v
+}
+
+/// Helm's JSON round trip writes the release's `2.0` as `2`; the two are the same number
+/// (a tracing frequency dugite does not read), so compare them as one.
+fn integral_floats_as_integers(v: &mut Value) {
+    match v {
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64() {
+                if n.is_f64() && f.fract() == 0.0 && f.abs() < 9.0e15 {
+                    *v = json!(f as i64);
+                }
+            }
+        }
+        Value::Array(a) => a.iter_mut().for_each(integral_floats_as_integers),
+        Value::Object(o) => o.values_mut().for_each(integral_floats_as_integers),
+        _ => {}
+    }
 }
 
 /// With default values the chart's config is cardano-node 11.2.4's: every key and value, the
