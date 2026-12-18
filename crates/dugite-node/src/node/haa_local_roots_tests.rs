@@ -900,14 +900,11 @@ async fn forge_under_gsm_state(state: GenesisSyncState) -> Vec<(u64, u64, bool)>
 /// adopts every block it forges over consecutive slots, `block_no` advancing
 /// by one each time, well past `k` blocks beyond the immutable tip.
 ///
-/// What this does NOT show: that the forge would stall under the PreSyncing
-/// LoE. Chain selection lets the node's own forged blocks past the LoE
-/// (`chain_sel_queue::tests::self_forged_blocks_bypass_the_loe`), so in dugite
-/// the forge adopts in every GSM state, and this test fails only through the
-/// GSM half (the producer must reach CaughtUp). cardano-node applies the LoE
-/// to its own blocks too (ouroboros-consensus 5.5.0.0 `NodeKernel/Forge.hs`
-/// L283-297 adds them through ChainSel, which trims to `k` past the LoE tip);
-/// that difference is separate from the association mode.
+/// The forge applies the LoE to its own blocks, as cardano-node does
+/// (ouroboros-consensus 5.5.0.0 `NodeKernel/Forge.hs` L283-297 adds them
+/// through ChainSel, which trims to `k` past the LoE tip), so under the
+/// PreSyncing LoE it would stop k blocks past the immutable tip; see
+/// `a_producer_the_gsm_keeps_in_presyncing_stops_k_blocks_past_the_immutable_tip`.
 #[test]
 fn local_roots_only_producer_forges_and_adopts_under_the_gsm_loe() {
     // The work is counted (slots, blocks), never timed.
@@ -935,6 +932,168 @@ fn local_roots_only_producer_forges_and_adopts_under_the_gsm_loe() {
         assert!(
             forged.len() as u64 > FORGE_K + 1,
             "the run goes past k blocks beyond the immutable tip"
+        );
+    });
+}
+
+// ── The forge stall of the Genesis devnet producer, driven by the GSM ───────
+//
+// The devnet producer (one trustable local root, no ledger peers, no
+// bootstrap peers) stayed in PreSyncing, whose LoE is the empty fragment at
+// the immutable tip. Once the forge stopped bypassing the LoE, that froze it
+// k blocks past the immutable tip, re-forging the same block number at every
+// leader slot. cardano-node classifies the producer `LocalRootsOnly`, whose
+// HAA holds, so its GSM leaves PreSyncing. These tests drive the forge under
+// the LoE the real GSM actor publishes from the HAA signal of the producer
+// `Node::run` registers.
+
+/// The HAA signal the SyncStatus emitter sends (`gsm_active_blp_signal`) for
+/// the devnet producer registered by `Node::run` with `peer_sharing`, its
+/// relay hot.
+async fn producer_blp_signal(peer_sharing: Option<bool>) -> (AssociationMode, usize) {
+    let h = run_until_registered(Setup {
+        topology: bp_topology(closed_loopback_addr(), "null"),
+        producer: true,
+        peer_sharing,
+        genesis: true,
+        peer_snapshot: None,
+    })
+    .await;
+    let mut pm = h.node.peer_manager.write().await;
+    let root = local_root(&pm, 0);
+    pm.peer_connected(&root, ConnectionDirection::Outbound);
+    pm.inner.promote_to_hot(&root);
+    (pm.association_mode(), pm.gsm_active_blp_signal(MIN_BLP))
+}
+
+/// One forge per slot over `slots` slots on a fresh producer (k =
+/// [`FORGE_K`]), with the real GSM actor sent `signal` before each slot and
+/// its relay idle on our chain (its fragment starts at our tip and follows
+/// every block we adopt, as the relay fetching our blocks does). Stops after
+/// [`FORGE_BLOCKS`] forged blocks. Returns `(slot, wire block_no, adopted)`
+/// per forged block and the GSM state at each slot.
+async fn forge_under_the_gsm_actor(
+    signal: usize,
+    slots: u64,
+) -> (Vec<(u64, u64, bool)>, Vec<GenesisSyncState>) {
+    use super::forge_loe_tests::GsmActor;
+    let mut h = Harness::new_with(10, FORGE_K, dugite_storage::StorageConfig::default()).await;
+    let (tip, tip_hash) = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let actor = GsmActor::spawn(&h, FORGE_K, MIN_BLP).await;
+    let relay = actor.registry.register(
+        SYNCED_PEER.parse().unwrap(),
+        FragAnchor::Point(tip, *tip_hash.as_bytes()),
+    );
+    relay.on_await_reply();
+
+    let mut forged: Vec<(u64, u64, bool)> = Vec::new();
+    let mut states = Vec::new();
+    for slot in tip + 1..tip + 1 + slots {
+        if forged.len() == FORGE_BLOCKS {
+            break;
+        }
+        states.push(actor.status(&h, signal).await);
+        let before: Vec<Hash32> = h
+            .node
+            .chain_db
+            .read()
+            .await
+            .get_all_fork_tips()
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        let tip_before = h.ledger_tip_point().await;
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+        let tip_after = h.ledger_tip_point().await;
+        let db = h.node.chain_db.read().await;
+        if tip_after != tip_before {
+            let Point::Specific(s, hash) = tip_after else {
+                panic!("the tip moved to Origin");
+            };
+            let block_no = db.get_volatile_block_meta(&hash).unwrap().1 .0;
+            forged.push((slot, block_no, true));
+            relay.on_roll_forward(FragEntry {
+                slot: s.0,
+                hash: *hash.as_bytes(),
+                block_no,
+            });
+            relay.on_await_reply();
+        } else {
+            for (hash, bn, _) in db.get_all_fork_tips() {
+                if !before.contains(&hash) {
+                    forged.push((slot, bn.0, false));
+                }
+            }
+        }
+    }
+    (forged, states)
+}
+
+/// The devnet producer, `LocalRootsOnly`, under the real GSM actor: its HAA
+/// holds, the GSM goes PreSyncing -> Syncing -> CaughtUp, and the forge adopts
+/// every block it forges, well past k blocks beyond the immutable tip. The
+/// stall does not happen.
+#[test]
+fn local_roots_only_producer_does_not_stall_under_the_gsm_actor() {
+    with_hang_guard("producer_no_stall", || async {
+        let (mode, signal) = producer_blp_signal(None).await;
+        assert_eq!(mode, AssociationMode::LocalRootsOnly);
+        assert_eq!(signal, MIN_BLP, "the emitter reports the HAA held");
+
+        let (forged, states) = forge_under_the_gsm_actor(signal, 400).await;
+        assert_eq!(
+            forged.len(),
+            FORGE_BLOCKS,
+            "forged (slot, block_no, adopted) = {forged:?}"
+        );
+        assert!(
+            forged.iter().all(|f| f.2),
+            "every forged block adopted: {forged:?}"
+        );
+        assert!(
+            forged.windows(2).all(|w| w[1].1 == w[0].1 + 1),
+            "no block number is forged twice: {forged:?}"
+        );
+        assert!(forged.len() as u64 > FORGE_K + 1, "past k blocks");
+        assert_eq!(states[0], GenesisSyncState::Syncing, "{states:?}");
+        assert_eq!(
+            states.last(),
+            Some(&GenesisSyncState::CaughtUp),
+            "{states:?}"
+        );
+        assert!(
+            !states.contains(&GenesisSyncState::PreSyncing),
+            "{states:?}"
+        );
+    });
+}
+
+/// The control: the same producer with peer sharing on is `Unrestricted`, its
+/// HAA needs big-ledger peers it has none of, and the GSM stays in PreSyncing.
+/// Under the PreSyncing LoE the forge adopts k blocks past Origin (the
+/// bootstrap block and two forged ones: wire 0, 1 and 2) and then re-forges
+/// wire block 3 at every leader slot, never adopting it. That is the stall,
+/// and the Haskell result for a node in PreSyncing (`trimToLoE` keeps
+/// `AF.takeOldest k` past the empty LoE fragment at the immutable tip).
+#[test]
+fn a_producer_the_gsm_keeps_in_presyncing_stops_k_blocks_past_the_immutable_tip() {
+    with_hang_guard("producer_presyncing_stall", || async {
+        let (mode, signal) = producer_blp_signal(Some(true)).await;
+        assert_eq!(mode, AssociationMode::Unrestricted);
+        assert_eq!(signal, 0, "no big-ledger peer");
+
+        let (forged, states) = forge_under_the_gsm_actor(signal, 400).await;
+        assert!(
+            states.iter().all(|s| *s == GenesisSyncState::PreSyncing),
+            "{states:?}"
+        );
+        assert_eq!(forged.len(), FORGE_BLOCKS, "{forged:?}");
+        let adopted: Vec<u64> = forged.iter().filter(|f| f.2).map(|f| f.1).collect();
+        assert_eq!(adopted, vec![1, 2], "k = 3 blocks past Origin: {forged:?}");
+        assert!(
+            forged.iter().filter(|f| !f.2).all(|f| f.1 == FORGE_K),
+            "every later block is wire block 3, re-forged: {forged:?}"
         );
     });
 }

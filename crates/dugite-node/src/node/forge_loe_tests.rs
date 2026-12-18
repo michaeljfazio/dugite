@@ -138,6 +138,13 @@ async fn forge_n(h: &mut Harness, after: u64, n: usize) -> Vec<Forged> {
 /// further. The k-th block (the bootstrap block is the first) is forged and
 /// adopted; the next one is forged, stored, and not adopted, and both tips stay
 /// where they were.
+///
+/// Block numbering: the comments below count blocks by their position from
+/// the anchor (the bootstrap block is block 1). The wire block number is one
+/// less (Haskell numbers the first block of a chain 0, see
+/// `era_tag_tests::wire_block_no`), so the node logs the refused block, the
+/// fourth past Origin, as `block_no = 3`. k = 3 blocks are adopted, as
+/// `trimToLoE` keeps `AF.takeOldest k` of the candidate past the LoE tip.
 #[tokio::test(flavor = "multi_thread")]
 async fn presyncing_a_forged_block_past_k_is_stored_and_not_adopted() {
     let (mut h, tip) = producer().await;
@@ -148,7 +155,8 @@ async fn presyncing_a_forged_block_past_k_is_stored_and_not_adopted() {
     );
     publish_loe(&h, loe);
 
-    // Blocks 2 and 3: depth 2 and 3 past the anchor, within k.
+    // Blocks 2 and 3 (positions; wire 1 and 2): depth 2 and 3 past the
+    // anchor, within k.
     let within = forge_n(&mut h, tip, (K - 1) as usize).await;
     for f in &within {
         assert!(
@@ -170,7 +178,7 @@ async fn presyncing_a_forged_block_past_k_is_stored_and_not_adopted() {
         .blocks_forged
         .load(std::sync::atomic::Ordering::Relaxed);
 
-    // Block 4: depth k + 1.
+    // Block 4 (position; wire 3): depth k + 1.
     let past = forge_next(&mut h, k_slot + 1, k_slot + 1 + 6 * K)
         .await
         .expect("the producer forges a block past k");
@@ -398,4 +406,617 @@ async fn presyncing_a_fetched_block_past_k_is_stored_and_not_adopted() {
         prev = *block.hash();
         from = slot + 1;
     }
+}
+
+// ── The forge's fork switches go through the fetched-block handler ──────────
+//
+// Haskell's `chainSelectionForBlock` builds only candidates that contain the
+// new block, so adding a forged block selects a chain through it or changes
+// nothing. dugite's selection pass looks at every stored fork tip, so the pass
+// a forged block starts can switch to a stored fork that leaves the block out,
+// for instance one a moved LoE now allows. That switch is committed in the
+// ChainDB, and the ledger must follow it: the forge replays it with
+// `apply_fork_switch_plan`, the handler a fetched block's switch uses.
+
+fn loe_point(slot: u64, hash: Hash32) -> LoePoint {
+    LoePoint {
+        slot,
+        hash: *hash.as_bytes(),
+    }
+}
+
+/// The hash of the block at the tip of `p`.
+fn tip_hash(p: &Point) -> Hash32 {
+    match p {
+        Point::Specific(_, h) => *h,
+        Point::Origin => panic!("at Origin"),
+    }
+}
+
+fn counter(c: &std::sync::atomic::AtomicU64) -> u64 {
+    c.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Deliver the fetched blocks `block_nos` (harness positions), each on the
+/// last, from `prev`, at the first leader slots from `from`. Returns
+/// `(slot, hash)` per block.
+async fn deliver_chain(
+    h: &mut Harness,
+    from: u64,
+    mut prev: Hash32,
+    block_nos: std::ops::RangeInclusive<u64>,
+) -> Vec<(u64, Hash32)> {
+    let mut out = Vec::new();
+    let mut from = from;
+    for block_no in block_nos {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, from, from + 6 * K, block_no, prev)
+            .await;
+        let block = h.deliver(&cbor).await;
+        out.push((slot, *block.hash()));
+        prev = *block.hash();
+        from = slot + 1;
+    }
+    out
+}
+
+/// The harness seeds the pool's stake into the live ledger after `Node::new`
+/// (`Harness::new_with`), so the ledger the LedgerSeq restores on a rollback
+/// (its anchor, from before the seed) has none, and the forge finds no stake.
+/// A node's real anchor carries its snapshots. Put the seed back after a
+/// switch that rolled the ledger back, before forging on.
+async fn reseed_stake(h: &Harness, snapshots: &dugite_ledger::state::EpochSnapshots) {
+    h.node.ledger_state.write().await.epochs.snapshots = snapshots.clone();
+}
+
+async fn seeded_stake(h: &Harness) -> dugite_ledger::state::EpochSnapshots {
+    h.node.ledger_state.read().await.epochs.snapshots.clone()
+}
+
+/// Run the real forge at each slot of `[from, to)` until the ChainDB tip moves
+/// off `tip`; returns the slot.
+async fn forge_until_chain_db_moves(h: &mut Harness, tip: &Point, from: u64, to: u64) -> u64 {
+    for slot in from..to {
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+        if h.chain_db_tip_point().await != *tip {
+            return slot;
+        }
+    }
+    panic!("no forge in {from}..{to} moved the ChainDB tip");
+}
+
+/// Our selection is A1 A2; a fetched fork F2 F3 F4 off A1 is stored and not
+/// selected, because the peers agree on A2. The peers then move to the fork,
+/// and before anything reprocesses, the producer forges B3 on A2. B3's
+/// selection pass switches the ChainDB to F4, a chain without B3. The ledger
+/// must move to F4 with it; B3 is stored and not adopted.
+///
+/// Before: the forge logged "race lost" and returned, leaving the ChainDB on F4
+/// and the ledger on A2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forge_whose_pass_switches_to_a_chain_without_its_block_moves_the_ledger_too() {
+    let (mut h, tip) = producer().await;
+    let stake = seeded_stake(&h).await;
+    let a1 = tip_hash(&h.ledger_tip_point().await);
+    publish_loe(
+        &h,
+        LoeState::Fragment {
+            anchor: None,
+            entries: vec![loe_point(tip, a1)],
+            k: K,
+        },
+    );
+    let Some(Forged::Adopted {
+        slot: a2_slot,
+        hash: a2,
+    }) = forge_next(&mut h, tip + 1, tip + 1 + 6 * K).await
+    else {
+        panic!("A2 is forged and adopted");
+    };
+    publish_loe(
+        &h,
+        LoeState::Fragment {
+            anchor: None,
+            entries: vec![loe_point(tip, a1), loe_point(a2_slot, a2)],
+            k: K,
+        },
+    );
+    let fork = deliver_chain(&mut h, a2_slot + 1, a1, 2..=4).await;
+    let a2_point = Point::Specific(SlotNo(a2_slot), a2);
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        a2_point,
+        "the fork is not selected"
+    );
+    assert_eq!(h.ledger_tip_point().await, a2_point);
+
+    // The peers move to the fork. Nothing reprocesses: the next selection
+    // pass is the one the forged block starts.
+    publish_loe(
+        &h,
+        LoeState::Fragment {
+            anchor: None,
+            entries: vec![loe_point(tip, a1), loe_point(fork[0].0, fork[0].1)],
+            k: K,
+        },
+    );
+    let forged_before = counter(&h.node.metrics.blocks_forged);
+    let lost_before = counter(&h.node.metrics.forge_race_lost);
+    let after_fork = fork[2].0 + 1;
+    let b3_slot =
+        forge_until_chain_db_moves(&mut h, &a2_point, after_fork, after_fork + 6 * K).await;
+
+    let f4 = Point::Specific(SlotNo(fork[2].0), fork[2].1);
+    assert_eq!(h.chain_db_tip_point().await, f4, "the pass switched to F4");
+    assert_eq!(
+        h.ledger_tip_point().await,
+        h.chain_db_tip_point().await,
+        "the ledger tip is the ChainDB tip"
+    );
+    let db = h.node.chain_db.read().await;
+    let (_, a2_no) = db.get_volatile_block_meta(&a2).expect("A2 stored");
+    let b3: Vec<Hash32> = db
+        .get_all_fork_tips()
+        .into_iter()
+        .filter(|(hash, bn, slot)| {
+            bn.0 == a2_no.0 + 1 && slot.0 == b3_slot && !fork.iter().any(|f| f.1 == *hash)
+        })
+        .map(|(hash, _, _)| hash)
+        .collect();
+    assert_eq!(b3.len(), 1, "B3 is stored, on A2");
+    drop(db);
+    assert_eq!(
+        counter(&h.node.metrics.blocks_forged),
+        forged_before,
+        "B3 is not adopted"
+    );
+    assert_eq!(
+        counter(&h.node.metrics.forge_race_lost),
+        lost_before + 1,
+        "TraceDidntAdoptBlock for B3"
+    );
+
+    // Forging goes on, on the fork: F4 is two past the LoE tip F2, so the next
+    // block is within k and is adopted.
+    reseed_stake(&h, &stake).await;
+    let next = forge_next(&mut h, b3_slot + 1, b3_slot + 1 + 6 * K)
+        .await
+        .expect("the producer forges again");
+    assert!(
+        matches!(next, Forged::Adopted { .. }),
+        "forging continues on the selected chain: {next:?}"
+    );
+}
+
+/// The ChainDB selection is A1 while the ledger is on A2 (the store fell back
+/// under the ledger). The producer forges B3 on the ledger tip A2; its pass
+/// switches the ChainDB to A1 A2 B3, a fork that ends in B3. The shared
+/// handler replays A2 and B3, and B3 is the tip of both: adopted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forge_whose_pass_switches_to_a_chain_ending_in_its_block_adopts_it() {
+    let (mut h, tip) = producer().await;
+    let a1 = Point::Specific(SlotNo(tip), tip_hash(&h.ledger_tip_point().await));
+    let Some(Forged::Adopted { slot: a2_slot, .. }) =
+        forge_next(&mut h, tip + 1, tip + 1 + 6 * K).await
+    else {
+        panic!("A2 is forged and adopted");
+    };
+    h.node
+        .chain_db
+        .write()
+        .await
+        .rollback_to_point(&a1)
+        .expect("selection back to A1");
+    assert_eq!(h.chain_db_tip_point().await, a1);
+    let forged_before = counter(&h.node.metrics.blocks_forged);
+
+    forge_until_chain_db_moves(&mut h, &a1, a2_slot + 1, a2_slot + 1 + 6 * K).await;
+
+    let tip_now = h.ledger_tip_point().await;
+    assert_eq!(h.chain_db_tip_point().await, tip_now, "both tips agree");
+    assert_eq!(
+        counter(&h.node.metrics.blocks_forged),
+        forged_before + 1,
+        "TraceAdoptedBlock for B3"
+    );
+    let db = h.node.chain_db.read().await;
+    let (_, bn) = db
+        .get_volatile_block_meta(&tip_hash(&tip_now))
+        .expect("the tip is stored");
+    let (_, a1_no) = db.get_volatile_block_meta(&tip_hash(&a1)).expect("A1");
+    assert_eq!(bn.0, a1_no.0 + 2, "the tip is B3, on A2");
+}
+
+/// As above, but the ledger cannot apply B3 after the switch: the output its
+/// first transaction spends was created on A2 only in the ledger the forge
+/// read, so replaying A2 from the ChainDB does not recreate it. The replay
+/// refuses B3, and the forge reports it as Haskell does
+/// (`TraceForgedInvalidBlock`, not `TraceDidntAdoptBlock`) and takes ALL of
+/// B3's transactions out of the mempool, the second one too, though it is
+/// still valid on the ledger the node ends on (`removeTxsEvenIfValid`,
+/// `Forge.hs` L298-309). Ledger and ChainDB end on A2.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_block_the_switch_replay_refuses_has_its_transactions_evicted() {
+    use super::startup_replay_tests::{output_to, signed_spend, spender};
+    use dugite_primitives::transaction::TransactionInput;
+
+    let (mut h, tip) = producer().await;
+    let a1 = Point::Specific(SlotNo(tip), tip_hash(&h.ledger_tip_point().await));
+    let stake = seeded_stake(&h).await;
+    let Some(Forged::Adopted {
+        slot: a2_slot,
+        hash: a2,
+    }) = forge_next(&mut h, tip + 1, tip + 1 + 6 * K).await
+    else {
+        panic!("A2 is forged and adopted");
+    };
+    let input = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x5c; 32]),
+        index: 0,
+    };
+    // Not recorded in any block's diff: a rollback leaves it in place, so the
+    // second transaction is valid on every ledger of this test.
+    let lasting = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x5d; 32]),
+        index: 0,
+    };
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let out = output_to(&spender(), 10_000_000);
+        ls.utxo.utxo_set.insert(input.clone(), out.clone());
+        ls.utxo
+            .utxo_set
+            .insert(lasting.clone(), output_to(&spender(), 10_000_000));
+        let (_, last, diff) = ls.utxo.diff_seq.diffs.back_mut().expect("A2's diff");
+        assert_eq!(*last, a2);
+        diff.record_insert(input.clone(), out);
+    }
+    let tx = signed_spend(&spender(), input, 10_000_000);
+    let tx_hash = tx.hash;
+    h.node.mempool.add_tx(tx_hash, tx, 200).expect("pooled");
+    let valid = signed_spend(&spender(), lasting, 10_000_000);
+    let valid_hash = valid.hash;
+    h.node
+        .mempool
+        .add_tx(valid_hash, valid, 200)
+        .expect("pooled");
+    h.node
+        .chain_db
+        .write()
+        .await
+        .rollback_to_point(&a1)
+        .expect("selection back to A1");
+    let forged_before = counter(&h.node.metrics.blocks_forged);
+    let lost_before = counter(&h.node.metrics.forge_race_lost);
+
+    let mut slot = a2_slot + 1;
+    while h.node.mempool.contains(&tx_hash) && slot < a2_slot + 1 + 6 * K {
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+        slot += 1;
+    }
+
+    assert!(
+        !h.node.mempool.contains(&tx_hash),
+        "the refused block's transaction left the mempool"
+    );
+    assert!(
+        !h.node.mempool.contains(&valid_hash),
+        "its other transaction left too, though still valid"
+    );
+    assert_eq!(
+        counter(&h.node.metrics.forge_race_lost),
+        lost_before,
+        "TraceForgedInvalidBlock, not TraceDidntAdoptBlock"
+    );
+    let a2_point = Point::Specific(SlotNo(a2_slot), a2);
+    assert_eq!(h.ledger_tip_point().await, a2_point);
+    assert_eq!(h.chain_db_tip_point().await, a2_point);
+    assert_eq!(
+        counter(&h.node.metrics.blocks_forged),
+        forged_before,
+        "no TraceAdoptedBlock"
+    );
+    // Forging goes on.
+    reseed_stake(&h, &stake).await;
+    let next = forge_next(&mut h, slot, slot + 6 * K)
+        .await
+        .expect("the producer forges again");
+    assert!(matches!(next, Forged::Adopted { .. }), "{next:?}");
+}
+
+/// A chain-selection outcome the forge has no handling for (here: no answer,
+/// the selection runner is gone) leaves the ledger's position against the
+/// ChainDB unknown. The forge reports it and forges nothing more, even once
+/// selection works again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forge_outcome_with_no_handling_stops_forging() {
+    let (mut h, tip) = producer().await;
+    let live = h.node.chain_sel_handle.take();
+    let (dead, runner) = dugite_storage::ChainSelHandle::new(Arc::clone(&h.node.chain_db));
+    drop(runner);
+    h.node.chain_sel_handle = Some(dead);
+    let before = h.ledger_tip_point().await;
+    let elected = |h: &Harness| {
+        counter(&h.node.metrics.leader_checks_total)
+            - counter(&h.node.metrics.leader_checks_not_elected)
+    };
+    // Up to the first slot the pool leads: the forge forges, gets no answer.
+    let elected_before = elected(&h);
+    let mut slot = tip + 1;
+    while elected(&h) == elected_before {
+        assert!(
+            slot < tip + 6 * K - 1,
+            "the pool leads a slot early in the window"
+        );
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+        slot += 1;
+    }
+    assert_eq!(h.ledger_tip_point().await, before);
+
+    // The rest of the forecast window (3k/f = 6k slots past the tip), with
+    // selection working again: no slot is even checked for leadership.
+    h.node.chain_sel_handle = live;
+    let checks = counter(&h.node.metrics.leader_checks_total);
+    for s in slot..tip + 6 * K {
+        h.node.try_forge_block_at(SlotNo(s)).await;
+    }
+    assert_eq!(
+        counter(&h.node.metrics.leader_checks_total),
+        checks,
+        "no leadership check after an unhandled outcome"
+    );
+    assert_eq!(
+        h.ledger_tip_point().await,
+        before,
+        "nothing is forged after an unhandled outcome"
+    );
+    assert_eq!(h.chain_db_tip_point().await, before);
+}
+
+/// The fork-switch verdict when the replay left the ledger off the ChainDB
+/// tip: forging stops. (The ChainDB is put back under the ledger here, as an
+/// aborted replay can leave it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_switch_that_leaves_the_ledger_off_the_chain_db_tip_stops_forging() {
+    let (mut h, tip) = producer().await;
+    let a1 = Point::Specific(SlotNo(tip), tip_hash(&h.ledger_tip_point().await));
+    let Some(Forged::Adopted {
+        slot: a2_slot,
+        hash: a2,
+    }) = forge_next(&mut h, tip + 1, tip + 1 + 6 * K).await
+    else {
+        panic!("A2 is forged and adopted");
+    };
+    let cbor = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_block(&a2)
+        .unwrap()
+        .expect("A2 stored");
+    let a2_block = h.decode(&cbor).unwrap();
+    h.node
+        .chain_db
+        .write()
+        .await
+        .rollback_to_point(&a1)
+        .expect("selection back to A1");
+
+    h.node
+        .settle_forge_fork_switch(&a2_block, SlotNo(a2_slot))
+        .await;
+
+    let ledger = h.ledger_tip_point().await;
+    for slot in a2_slot + 1..a2_slot + 1 + 6 * K {
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+    }
+    assert_eq!(h.ledger_tip_point().await, ledger, "nothing is forged");
+    assert_eq!(h.chain_db_tip_point().await, a1, "nothing is stored");
+}
+
+// ── The LoE the real GSM actor publishes ────────────────────────────────────
+
+/// The real GSM actor (`gsm::run_gsm_actor`) on a harness node's ChainDB,
+/// era history and LoE slot, as `Node::run` spawns it, with its peer registry.
+/// The SyncStatus events the emitter sends every 10 s are sent by
+/// [`GsmActor::status`], one at a time.
+pub(super) struct GsmActor {
+    pub(super) registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
+    event_tx: tokio::sync::mpsc::Sender<crate::gsm::GsmEvent>,
+    snapshot_rx: tokio::sync::watch::Receiver<crate::gsm::GsmSnapshot>,
+    _action_rx: tokio::sync::mpsc::Receiver<crate::gsm::GddAction>,
+    loe_out: Arc<arc_swap::ArcSwap<LoeState>>,
+    task: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for GsmActor {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl GsmActor {
+    /// Spawn the actor (Genesis mode, no marker, an old tip: it starts in
+    /// PreSyncing) and wait for its first LoE publication.
+    pub(super) async fn spawn(h: &Harness, k: u64, min_active_blp: usize) -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::gsm::GsmConfig {
+            min_active_blp,
+            min_caught_up_dwell_secs: 0,
+            anti_thundering_herd_max_secs: 0,
+            gdd_rate_limit_ms: 2,
+            security_param_k: k,
+            marker_path: dir.path().join("caught_up.marker"),
+            ..Default::default()
+        };
+        let registry = crate::genesis_peer_state::PeerStateRegistry::new();
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(16);
+        let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
+            state: crate::gsm::GenesisSyncState::PreSyncing,
+            loe_slot: None,
+        });
+        let (action_tx, action_rx) = tokio::sync::mpsc::channel(64);
+        let loe_out = Arc::clone(&h.node.loe_out);
+        let before = Arc::as_ptr(&loe_out.load_full());
+        let task = tokio::spawn(crate::gsm::run_gsm_actor(
+            config,
+            true,
+            registry.clone(),
+            Arc::clone(&h.node.chain_db),
+            Arc::clone(&h.node.era_history),
+            Arc::clone(&loe_out),
+            Some(200_000),
+            event_rx,
+            snapshot_tx,
+            action_tx,
+        ));
+        let actor = GsmActor {
+            registry,
+            event_tx,
+            snapshot_rx,
+            _action_rx: action_rx,
+            loe_out,
+            task,
+            _dir: dir,
+        };
+        actor.wait_for_publication(before).await;
+        actor
+    }
+
+    async fn wait_for_publication(&self, before: *const LoeState) {
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            while Arc::as_ptr(&self.loe_out.load_full()) == before {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the GSM actor published no LoE in 30 s");
+    }
+
+    /// Send the SyncStatus the emitter sends for `active_blp_count` and the
+    /// node's current selection, and wait until the actor has published the
+    /// LoE of the state it is then in. Returns that state.
+    pub(super) async fn status(
+        &self,
+        h: &Harness,
+        active_blp_count: usize,
+    ) -> crate::gsm::GenesisSyncState {
+        let selection_block_no = h
+            .node
+            .chain_db
+            .read()
+            .await
+            .get_tip_info()
+            .map(|(_, _, bn)| bn.0)
+            .unwrap_or(0);
+        let before = Arc::as_ptr(&self.loe_out.load_full());
+        self.event_tx
+            .send(crate::gsm::GsmEvent::SyncStatus {
+                active_blp_count,
+                selection_block_no,
+                // A producer forging now has a fresh tip.
+                tip_age_secs: 0,
+            })
+            .await
+            .expect("actor running");
+        self.wait_for_publication(before).await;
+        self.snapshot_rx.borrow().state
+    }
+}
+
+/// Syncing, through the real GSM actor: the one peer's chain leaves ours at
+/// A1, so the LoE the actor publishes is the peer's chain from the immutable
+/// tip, A1 then the peer's block, and does not contain our A2. A block forged
+/// on A2 leaves the LoE fragment before its tip and is trimmed to A1
+/// (`trimToLoE`'s `candPrefix`): stored and not adopted, as in Haskell, where
+/// `sharedCandidatePrefix` takes only the peers' candidates.
+///
+/// Before: the actor put our whole selection (A1 A2) under the peers' shared
+/// extension, so our own blocks were always on the LoE and B3 was adopted.
+#[tokio::test(flavor = "multi_thread")]
+async fn syncing_the_gsm_loe_is_the_peers_chain_and_trims_our_blocks_off_it() {
+    let (mut h, tip) = producer().await;
+    let a1 = tip_hash(&h.ledger_tip_point().await);
+    let Some(Forged::Adopted {
+        slot: a2_slot,
+        hash: a2,
+    }) = forge_next(&mut h, tip + 1, tip + 1 + 6 * K).await
+    else {
+        panic!("A2 is forged and adopted (the LoE is off)");
+    };
+    let a2_point = Point::Specific(SlotNo(a2_slot), a2);
+
+    let actor = GsmActor::spawn(&h, K, 1).await;
+    let peer: std::net::SocketAddr = "198.51.100.7:3001".parse().unwrap();
+    let st = actor.registry.register(
+        peer,
+        crate::genesis_peer_state::FragAnchor::Point(tip, *a1.as_bytes()),
+    );
+    let theirs = crate::genesis_peer_state::FragEntry {
+        slot: a2_slot + 1,
+        hash: [0xF2; 32],
+        block_no: 1,
+    };
+    st.on_roll_forward(theirs);
+    assert_eq!(
+        actor.status(&h, 1).await,
+        crate::gsm::GenesisSyncState::Syncing,
+        "the HAA holds; the peer is not idle, so not CaughtUp"
+    );
+    match &**h.node.loe_out.load() {
+        LoeState::Fragment {
+            anchor, entries, ..
+        } => {
+            assert_eq!(*anchor, None, "anchored at the immutable tip (Origin)");
+            assert_eq!(
+                entries.iter().map(|p| p.hash).collect::<Vec<_>>(),
+                vec![*a1.as_bytes(), theirs.hash],
+                "the LoE is the peer's chain: A1, then its block"
+            );
+        }
+        other => panic!("Syncing publishes a fragment: {other:?}"),
+    }
+
+    let f = forge_next(&mut h, a2_slot + 1, a2_slot + 1 + 6 * K)
+        .await
+        .expect("the producer forges");
+    assert!(
+        matches!(f, Forged::StoredNotAdopted { .. }),
+        "a forged block off the peers' common prefix is not adopted: {f:?}"
+    );
+    assert_eq!(h.ledger_tip_point().await, a2_point);
+    assert_eq!(h.chain_db_tip_point().await, a2_point);
+}
+
+/// Syncing, through the real GSM actor, with the peer on our chain (its
+/// fragment starts at our tip): the LoE reaches our tip and a block forged on
+/// it is adopted.
+#[tokio::test(flavor = "multi_thread")]
+async fn syncing_a_peer_on_our_chain_puts_our_selection_on_the_gsm_loe() {
+    let (mut h, tip) = producer().await;
+    let a1 = tip_hash(&h.ledger_tip_point().await);
+    let actor = GsmActor::spawn(&h, K, 1).await;
+    let peer: std::net::SocketAddr = "198.51.100.8:3001".parse().unwrap();
+    actor.registry.register(
+        peer,
+        crate::genesis_peer_state::FragAnchor::Point(tip, *a1.as_bytes()),
+    );
+    assert_eq!(
+        actor.status(&h, 1).await,
+        crate::gsm::GenesisSyncState::Syncing
+    );
+    match &**h.node.loe_out.load() {
+        LoeState::Fragment { entries, .. } => assert_eq!(
+            entries.iter().map(|p| p.hash).collect::<Vec<_>>(),
+            vec![*a1.as_bytes()],
+            "the LoE is our selection up to where the peer's fragment starts"
+        ),
+        other => panic!("Syncing publishes a fragment: {other:?}"),
+    }
+    let f = forge_next(&mut h, tip + 1, tip + 1 + 6 * K)
+        .await
+        .expect("the producer forges");
+    assert!(matches!(f, Forged::Adopted { .. }), "{f:?}");
 }

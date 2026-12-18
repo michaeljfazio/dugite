@@ -1,17 +1,19 @@
-//! The forge path's replay of the fork blocks before the node's own block.
+//! The fork replay a forge's chain selection can start.
 //!
-//! When the forge's chain selection switches to a fork that ends with the
-//! node's own block, the blocks before it are replayed from the ChainDB onto
-//! the ledger (`replay_forge_fork_prefix`). They are peer blocks, so they get
-//! the peer fork replay's rules: the stored copy must bind to its header, a
-//! failed apply is undone before the ledger lock is released, and a rejected
-//! block goes through `reject_stored_block` so that only a body proven bound
-//! to its header is cached as invalid. These tests drive that function on the
-//! real node, as `body_binding_tests` does the peer path.
+//! When the forge's chain-selection pass switches forks, the switch is replayed
+//! by `apply_fork_switch_plan`, the handler a fetched block's switch goes
+//! through (one path, as Haskell has one: the forge adds its block with
+//! `ChainDB.addBlockAsync`, NodeKernel/Forge.hs L284, ouroboros-consensus
+//! 5.5.0.0). The forge used to replay the blocks before its own with a copy of
+//! that handler; these tests held the copy to the shared rules, and now drive
+//! the shared handler with the same cases: the stored copy must bind to its
+//! header, a failed apply is undone before the ledger lock is released, and a
+//! rejected block goes through `reject_stored_block` so that only a body
+//! proven bound to its header is cached as invalid.
 
-use dugite_ledger::state::BlockValidationMode;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
 use dugite_primitives::transaction::TransactionInput;
 
 use super::body_binding_tests::{
@@ -38,6 +40,14 @@ async fn store_fork_block(h: &mut Harness, cbor: &[u8], parent: (u64, Hash32)) -
         db.rollback_to_point(&point(parent)).unwrap();
     }
     *block.hash()
+}
+
+/// Replay the switch from `parent` to the stored block `hash` with the shared
+/// fork-switch handler, as the forge does after its pass switched forks.
+async fn replay_switch(h: &mut Harness, parent: (u64, Hash32), hash: Hash32) {
+    h.node
+        .apply_fork_switch_plan(parent.1, SlotNo(parent.0), Vec::new(), vec![hash])
+        .await;
 }
 
 /// A spendable output in the ledger, and a spend of it paying `fee`.
@@ -82,12 +92,8 @@ async fn forge_replay_refuses_a_stored_copy_whose_body_does_not_bind() {
         "same header hash"
     );
 
-    let replayed = h
-        .node
-        .replay_forge_fork_prefix(&[bad_hash], point(a), BlockValidationMode::ValidateAll)
-        .await;
+    replay_switch(&mut h, a, bad_hash).await;
 
-    assert!(!replayed, "the replay stops at a body that does not bind");
     assert_eq!(h.ledger_tip_point().await, point(a), "nothing was applied");
     assert!(!h.is_marked_invalid(&bad_hash).await, "hash not cached");
     assert!(
@@ -106,12 +112,8 @@ async fn forge_replay_does_not_cache_a_substituted_copy_that_fails_the_ledger() 
     let (_, _honest, bad) = honest_and_substituted(&mut h, a, 2).await;
     let bad_hash = store_fork_block(&mut h, &bad, a).await;
 
-    let replayed = h
-        .node
-        .replay_forge_fork_prefix(&[bad_hash], point(a), BlockValidationMode::ValidateAll)
-        .await;
+    replay_switch(&mut h, a, bad_hash).await;
 
-    assert!(!replayed);
     assert!(!h.is_marked_invalid(&bad_hash).await, "hash not cached");
     assert_eq!(h.ledger_tip_point().await, point(a));
 }
@@ -139,12 +141,8 @@ async fn forge_replay_undoes_a_failed_apply_and_caches_a_bound_block() {
     let hash = store_fork_block(&mut h, &cbor, a).await;
     let fees_before = h.node.ledger_state.read().await.utxo.epoch_fees;
 
-    let replayed = h
-        .node
-        .replay_forge_fork_prefix(&[hash], point(a), BlockValidationMode::ValidateAll)
-        .await;
+    replay_switch(&mut h, a, hash).await;
 
-    assert!(!replayed);
     assert!(
         h.is_marked_invalid(&hash).await,
         "a bound body that fails the ledger is cached as invalid"
@@ -183,12 +181,8 @@ async fn forge_replay_refuses_a_fork_block_with_an_invalid_header() {
     let cbor = found.expect("a slot where the pool is not elected");
     let hash = store_fork_block(&mut h, &cbor, a).await;
 
-    let replayed = h
-        .node
-        .replay_forge_fork_prefix(&[hash], point(a), BlockValidationMode::ValidateAll)
-        .await;
+    replay_switch(&mut h, a, hash).await;
 
-    assert!(!replayed, "the replay stops at an invalid header");
     assert_eq!(h.ledger_tip_point().await, point(a), "nothing was applied");
     assert!(
         h.is_marked_invalid(&hash).await,

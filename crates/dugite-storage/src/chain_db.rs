@@ -613,6 +613,18 @@ impl ChainDB {
             .map(|b| (SlotNo(b.slot), BlockNo(b.block_no)))
     }
 
+    /// Slot, block number and parent hash of a VolatileDB block: enough to
+    /// walk a stored chain back (the Genesis governor rebuilds a peer's
+    /// candidate below the point where it met our chain).
+    pub fn get_volatile_block_link(
+        &self,
+        hash: &BlockHeaderHash,
+    ) -> Option<(SlotNo, BlockNo, BlockHeaderHash)> {
+        self.volatile
+            .get_block(hash)
+            .map(|b| (SlotNo(b.slot), BlockNo(b.block_no), b.prev_hash))
+    }
+
     /// Look up a previously cached VolatileDB header.
     pub fn get_volatile_header(
         &self,
@@ -827,10 +839,9 @@ impl ChainDB {
     /// zeroed.  Callers that need the full header should fetch it from
     /// VolatileDB via `get_block`.
     /// The volatile selected-chain points (immutable tip exclusive →
-    /// selection tip inclusive) as `(slot, hash)`, oldest first. This is the
-    /// node's own already-adopted volatile window — the base of the Genesis
-    /// LoE fragment (the peers agreed up to the intersection, which is at or
-    /// above the selection tip, so the whole window is part of the LoE).
+    /// selection tip inclusive) as `(slot, hash)`, oldest first: the node's
+    /// own already-adopted volatile window. The Genesis governor puts its
+    /// prefix back under a peer's fragment that starts on it.
     pub fn volatile_selected_points(&self) -> Vec<(u64, [u8; 32])> {
         self.volatile
             .selected_chain_entries()
