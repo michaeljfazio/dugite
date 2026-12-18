@@ -250,6 +250,11 @@ Peer sharing behaviour is auto-configured by default:
 
 Override with the `PeerSharing` config field (`true`/`false`) if needed.
 
+The setting also feeds the Genesis Honest-Availability-Assumption: a node with peer sharing off,
+no ledger peers and no bootstrap peers is `LocalRootsOnly`, and is trusted while every outbound
+peer it has established is a `trustable` local root (see
+[Genesis support](genesis-support.md)).
+
 The PeerSharing protocol filters out non-routable addresses (RFC1918, CGNAT, loopback, link-local, IPv6 ULA) before sharing.
 
 ## Peer Manager

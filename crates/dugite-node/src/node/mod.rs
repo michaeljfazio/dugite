@@ -4371,7 +4371,54 @@ impl Node {
         }
     }
 
+    /// cardano-node 11.2.4 `TopologyP2P.hs` `readTopologyFile` L71-88: with a
+    /// `peerSnapshotFile` and ledger peers off, a producer is told the snapshot
+    /// is disabled (info), and in Praos mode either role is warned that the
+    /// file is ignored.
+    fn log_ignored_peer_snapshot_notices(&self) {
+        let ledger_peers =
+            crate::ledger_peers::UseLedgerPeers::from_topology(self.topology.use_ledger_after_slot);
+        if self.topology.peer_snapshot_file.is_none() || ledger_peers.is_enabled() {
+            return;
+        }
+        const PREFIX: &str = "Cardano.Node.Configuration.Topology.readTopologyFile: ";
+        if self.has_forging_credentials {
+            info!(
+                "{PREFIX}Ledger peers and peer snapshot, although specified in the \
+                 topology file, are disabled in line with recommended BP operation"
+            );
+        }
+        if self.consensus_mode != "genesis" {
+            let fix = if self.has_forging_credentials {
+                "To turn off this message remove peerSnapshotFile from the topology file."
+            } else {
+                "To turn off this message enable the use of ledger peers or remove \
+                 peerSnapshotFile from the topology file."
+            };
+            warn!(
+                "{PREFIX}Peer snapshot file specified but topology disables ledger \
+                 peers - ignoring file. {fix}"
+            );
+        }
+    }
+
     pub async fn run(&mut self) -> Result<()> {
+        // cardano-node's notices for a peer snapshot that ledger peers being
+        // off makes it ignore (cardano-node 11.2.4 `TopologyP2P.hs`
+        // `readTopologyFile` L71-88); `checked_peer_snapshot` does the ignoring.
+        self.log_ignored_peer_snapshot_notices();
+
+        // cardano-node discards `bootstrapPeers` in Genesis mode (TopologyP2P
+        // `readTopologyFile`), before anything reads the topology: they are not
+        // dialed, not trusted, and the HAA, the sync clamp and peer selection
+        // see `DontUseBootstrapPeers`.
+        if self
+            .topology
+            .discard_bootstrap_peers_in_genesis(self.consensus_mode == "genesis")
+        {
+            warn!("{}", crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS);
+        }
+
         // The peer snapshot is checked before anything else runs: a wrong
         // network, a genesis point or a snapshot older than useLedgerAfterSlot
         // stops the node here rather than after a replay.
@@ -5032,24 +5079,8 @@ impl Node {
 
         // Initialize peer manager
         {
-            let pm_config = PeerManagerConfig {
-                diffusion_mode: match self.config.diffusion_mode {
-                    crate::config::DiffusionMode::InitiatorOnly => DiffusionMode::InitiatorOnly,
-                    crate::config::DiffusionMode::InitiatorAndResponder => {
-                        DiffusionMode::InitiatorAndResponder
-                    }
-                },
-                peer_sharing_enabled: self
-                    .config
-                    .effective_peer_sharing(self.has_forging_credentials),
-                target_hot_peers: self.config.target_number_of_active_peers,
-                target_warm_peers: self
-                    .config
-                    .target_number_of_established_peers
-                    .saturating_sub(self.config.target_number_of_active_peers),
-                target_known_peers: self.config.target_number_of_known_peers,
-                ..PeerManagerConfig::default()
-            };
+            let pm_config =
+                peer_manager_config(&self.config, &self.topology, self.has_forging_credentials);
             let mut pm = NodePeerManager::new(pm_config);
             // Register our own listen address to prevent self-connections
             // (peers may share our address back to us via peer sharing)
@@ -5276,11 +5307,12 @@ impl Node {
             };
 
             let mut resolved_peers: Vec<std::net::SocketAddr> = Vec::new();
-            // Bootstrap / trustable peers' resolved addresses, registered with
-            // the PeerManager so haa_satisfied() can recognise them as the
-            // trusted external set (Haskell UseBootstrapPeers HAA path). A
-            // `trustable` topology entry is a bootstrap peer or a trustable
-            // local root — exactly Haskell's trusted-peer set.
+            // Topology `bootstrapPeers` resolved addresses, registered with the
+            // PeerManager as its bootstrap set (Haskell `viewActiveBootstrapPeers`
+            // in the UseBootstrapPeers HAA branch). Trustable LOCAL ROOTS are
+            // not bootstrap peers: they reach the trusted set through their
+            // group's `trustable` flag (`add_local_root_group`), and counting
+            // them here would make a hot local root an "active bootstrap peer".
             let mut resolved_bootstrap: Vec<std::net::SocketAddr> = Vec::new();
             for peer in &detailed_peers {
                 let addrs = resolve_with_srv(dns_resolver.as_ref(), &peer.address, peer.port).await;
@@ -5291,7 +5323,7 @@ impl Node {
                         "Failed to resolve peer address (SRV + A/AAAA both failed)"
                     );
                 } else {
-                    if peer.trustable {
+                    if registers_as_bootstrap_peer(peer) {
                         resolved_bootstrap.extend(addrs.iter().copied());
                     }
                     resolved_peers.extend(addrs);
@@ -5301,23 +5333,8 @@ impl Node {
             // Resolve local root group members for per-group valency registration.
             // Each entry carries resolved addresses plus all topology metadata so
             // `add_local_root_group` can be called with fully-populated info.
-            struct ResolvedGroup {
-                orig_index: usize,
-                addrs: Vec<std::net::SocketAddr>,
-                hot_valency: usize,
-                warm_valency: usize,
-                diffusion_mode: Option<networking::DiffusionMode>,
-                behind_firewall: bool,
-                advertise: bool,
-            }
-            let mut resolved_groups: Vec<ResolvedGroup> = Vec::new();
+            let mut resolved_groups: Vec<networking::LocalRootGroupInfo> = Vec::new();
             for (orig_index, group) in self.topology.local_roots.iter().enumerate() {
-                let hot_val = usize::from(group.effective_hot_valency());
-                let warm_val = usize::from(group.effective_warm_valency());
-                let diffusion_mode = group.diffusion_mode.as_deref().map(|s| match s {
-                    "InitiatorOnly" => networking::DiffusionMode::InitiatorOnly,
-                    _ => networking::DiffusionMode::InitiatorAndResponder,
-                });
                 let mut group_addrs = Vec::new();
                 for ap in &group.access_points {
                     let addrs = resolve_with_srv(dns_resolver.as_ref(), &ap.address, ap.port).await;
@@ -5332,15 +5349,7 @@ impl Node {
                     }
                 }
                 if !group_addrs.is_empty() {
-                    resolved_groups.push(ResolvedGroup {
-                        orig_index,
-                        addrs: group_addrs,
-                        hot_valency: hot_val,
-                        warm_valency: warm_val,
-                        diffusion_mode,
-                        behind_firewall: group.is_behind_firewall(),
-                        advertise: group.advertise,
-                    });
+                    resolved_groups.push(local_root_group_info(orig_index, group, group_addrs));
                 }
             }
 
@@ -5388,19 +5397,13 @@ impl Node {
                             let mut w = re_pm.write().await;
                             for a in &addrs {
                                 w.add_config_peer(*a);
-                                if peer.trustable {
+                                if registers_as_bootstrap_peer(peer) {
                                     w.add_bootstrap_peer(*a);
                                 }
                             }
                         }
                         // Re-resolve local-root groups, upserting by stable name.
                         for (gi, group) in re_groups.iter().enumerate() {
-                            let hot_val = usize::from(group.effective_hot_valency());
-                            let warm_val = usize::from(group.effective_warm_valency());
-                            let diffusion_mode = group.diffusion_mode.as_deref().map(|s| match s {
-                                "InitiatorOnly" => networking::DiffusionMode::InitiatorOnly,
-                                _ => networking::DiffusionMode::InitiatorAndResponder,
-                            });
                             let mut group_addrs = Vec::new();
                             for ap in &group.access_points {
                                 let addrs =
@@ -5411,15 +5414,7 @@ impl Node {
                                 continue; // keep previous group on transient failure
                             }
                             let mut w = re_pm.write().await;
-                            w.add_local_root_group(networking::LocalRootGroupInfo {
-                                name: format!("local-root-{gi}"),
-                                addrs: group_addrs,
-                                hot_valency: hot_val,
-                                warm_valency: warm_val,
-                                diffusion_mode,
-                                behind_firewall: group.is_behind_firewall(),
-                                advertise: group.advertise,
-                            });
+                            w.add_local_root_group(local_root_group_info(gi, group, group_addrs));
                         }
                     }
                     tracing::debug!("DNS re-resolution loop exiting (shutdown)");
@@ -5430,8 +5425,8 @@ impl Node {
             for socket_addr in resolved_peers {
                 pm.add_config_peer(socket_addr);
             }
-            // Register bootstrap/trustable peers for the UseBootstrapPeers HAA
-            // path (must be AFTER add_config_peer so the peer table has them).
+            // Register bootstrap peers for the UseBootstrapPeers HAA path (must
+            // be AFTER add_config_peer so the peer table has them).
             for socket_addr in resolved_bootstrap {
                 pm.add_bootstrap_peer(socket_addr);
             }
@@ -5439,16 +5434,8 @@ impl Node {
             // add_config_peer() calls so the peer table contains the members.
             // #871: give each group a stable name (its topology index) so the
             // periodic DNS re-resolution loop can upsert it in place.
-            for rg in resolved_groups.into_iter() {
-                pm.add_local_root_group(networking::LocalRootGroupInfo {
-                    name: format!("local-root-{}", rg.orig_index),
-                    addrs: rg.addrs,
-                    hot_valency: rg.hot_valency,
-                    warm_valency: rg.warm_valency,
-                    diffusion_mode: rg.diffusion_mode,
-                    behind_firewall: rg.behind_firewall,
-                    advertise: rg.advertise,
-                });
+            for group in resolved_groups {
+                pm.add_local_root_group(group);
             }
 
             let stats = pm.stats();
@@ -5538,6 +5525,7 @@ impl Node {
             let config_path = self.config_path.clone();
             let log_handle = self.log_handle.clone();
             let pm_for_sighup = peer_manager.clone();
+            let genesis_for_sighup = self.consensus_mode == "genesis";
             let metrics_for_sighup = self.metrics.clone();
             let runtime_config_tx_for_sighup = runtime_config_tx;
             let worker_for_sighup = ledger_peers_worker.clone();
@@ -5565,7 +5553,15 @@ impl Node {
 
                             // ── Step 1: topology reload ───────────────────────────
                             match crate::topology::Topology::load(&topology_path) {
-                                Ok(new_topology) => {
+                                Ok(mut new_topology) => {
+                                    if new_topology
+                                        .discard_bootstrap_peers_in_genesis(genesis_for_sighup)
+                                    {
+                                        warn!(
+                                            "{}",
+                                            crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS
+                                        );
+                                    }
                                     add_reloaded_topology_peers(
                                         &pm_for_sighup,
                                         &public_roots_for_sighup,
@@ -6399,19 +6395,11 @@ impl Node {
                     }
 
                     let active_blp = {
-                        let pm = status_pm.read().await;
-                        // HAA satisfaction (Haskell outboundConnectionsState —
-                        // an independent case split over (bootstrapPeersFlag,
-                        // consensusMode), #933). Report a synthetic count the
-                        // GSM's `>= min` gate reads (min when the HAA holds,
-                        // the real BLP count otherwise). In Praos mode the
-                        // value is inert: `evaluate()` returns None when the
-                        // GSM is disabled, and nothing else consumes it.
-                        if pm.haa_satisfied(status_min_blp) {
-                            status_min_blp
-                        } else {
-                            pm.active_big_ledger_peer_count()
-                        }
+                        // HAA satisfaction as the count the GSM's `>= min` gate
+                        // reads. In Praos mode the value is inert: `evaluate()`
+                        // returns None when the GSM is disabled, and nothing
+                        // else consumes it.
+                        status_pm.read().await.gsm_active_blp_signal(status_min_blp)
                     };
                     let selection_block_no = {
                         let db = status_chain_db.read().await;
@@ -6910,9 +6898,9 @@ impl Node {
                         // immutable-tip + k — the 2026-07-28 mainnet
                         // from-genesis permanent stall. Recomputed every
                         // tick so late bootstrap DNS resolutions extend the
-                        // set. An empty trusted set applies NO clamp (no
-                        // bootstrap/local roots configured — praos-style
-                        // topologies must keep current behaviour).
+                        // set. Only a node with bootstrap peers in use is
+                        // clamped; Genesis mode discards them, so this is
+                        // None there (see the function's doc).
                         let trusted_restriction = self.compute_sync_trusted_restriction(
                             genesis_enabled,
                             last_seen_gsm_state,
@@ -7653,48 +7641,58 @@ impl Node {
         genesis_enabled: bool,
         gsm_state: crate::gsm::GenesisSyncState,
     ) -> bool {
-        let use_bootstrap_peers = !genesis_enabled && self.topology.bootstrap_peers.is_some();
+        use crate::node::networking::{requires_bootstrap_peers, UseBootstrapPeers};
+        // `Node::run` has already discarded `bootstrapPeers` in Genesis mode;
+        // the guard keeps the gate right for a topology read without it.
+        let use_bootstrap_peers = if genesis_enabled {
+            UseBootstrapPeers::DontUseBootstrapPeers
+        } else {
+            self.topology.use_bootstrap_peers()
+        };
         let ledger_too_old = gsm_state != crate::gsm::GenesisSyncState::CaughtUp;
         !requires_bootstrap_peers(use_bootstrap_peers, ledger_too_old)
     }
 
     /// Whether the sync-time trusted-only establishment clamp should be
-    /// active, and the trusted set to enforce if so.
+    /// active, and the trusted set (bootstrap peers ∪ trustable local roots)
+    /// to enforce if so.
     ///
-    /// `Some(set)` while genesis mode is on, bootstrap/local-root peers are
-    /// configured, and the GSM is below CaughtUp (Haskell
-    /// `requiresBootstrapPeers`); `None` otherwise (no clamp — praos-style
-    /// topologies and CaughtUp both keep unrestricted establishment).
+    /// The clamp is cardano-node's sensitive state, which holds exactly while
+    /// `requiresBootstrapPeers ubp lsj` (cardano-diffusion 1.4.1.0
+    /// `api/lib/Cardano/Network/PeerSelection/Bootstrap.hs` L44-46):
     ///
-    /// Shared by the per-tick governor path (which recomputes this every 2s
-    /// so late bootstrap DNS resolutions extend the set) and the one-shot
-    /// CaughtUp-boundary sweep (#920) so the two can never diverge on the
-    /// activation condition — see `sync_trusted_clamp` (connection_lifecycle.rs)
-    /// and `Governor::sync_trusted_only` for the two enforcement layers this
-    /// feeds.
-    fn compute_sync_trusted_restriction(
+    /// ```text
+    /// requiresBootstrapPeers _ubp YoungEnough = False
+    /// requiresBootstrapPeers ubp  TooOld      = isBootstrapPeersEnabled ubp
+    /// ```
+    ///
+    /// with the ledger judgement TooOld below CaughtUp (PreSyncing and Syncing
+    /// both). Without bootstrap peers there is no clamp, local roots or not.
+    /// In Genesis mode `Node::run` has already discarded `bootstrapPeers`, as
+    /// cardano-node does, so in Genesis mode the clamp never engages. dugite
+    /// evaluates it only in Genesis mode because only there does it have a
+    /// ledger judgement (the GSM); the Praos bootstrap-mode clamp is not
+    /// implemented.
+    ///
+    /// Shared by the per-tick governor path and the one-shot CaughtUp-boundary
+    /// sweep (#920) so the two can never diverge on the activation condition —
+    /// see `sync_trusted_clamp` (connection_lifecycle.rs) and
+    /// `Governor::sync_trusted_only` for the two enforcement layers this feeds.
+    /// The set may be empty while bootstrap DNS is in flight: an empty `Some`
+    /// refuses all outbound establishment, as cardano-node does with no
+    /// trusted peer reachable.
+    pub(crate) fn compute_sync_trusted_restriction(
         &self,
         genesis_enabled: bool,
         gsm_state: crate::gsm::GenesisSyncState,
         pm: &crate::node::networking::NodePeerManager,
     ) -> Option<std::collections::HashSet<SocketAddr>> {
-        // The clamp keys on bootstrap peers being CONFIGURED, not resolved:
-        // `trusted_peer_addrs()` may still be empty while bootstrap DNS is in
-        // flight, and a None-fallback here would leave the first governor
-        // ticks unclamped — exactly the window in which 14 untrusted public
-        // peers got established on the 2026-07-28 diagnosis run. An empty
-        // `Some` refuses all outbound establishment until resolution lands
-        // (Haskell bootstrap mode behaves the same: no trusted peers
-        // reachable ⇒ no peers at all).
-        let bootstrap_configured = self
-            .topology
-            .bootstrap_peers
-            .as_ref()
-            .is_some_and(|b| !b.is_empty())
-            || !self.topology.local_roots.is_empty();
+        let ledger_too_old = gsm_state != crate::gsm::GenesisSyncState::CaughtUp;
         if genesis_enabled
-            && bootstrap_configured
-            && gsm_state != crate::gsm::GenesisSyncState::CaughtUp
+            && crate::node::networking::requires_bootstrap_peers(
+                self.topology.use_bootstrap_peers(),
+                ledger_too_old,
+            )
         {
             Some(pm.trusted_peer_addrs())
         } else {
@@ -13878,6 +13876,16 @@ fn ledger_peers_resolver() -> Arc<dyn dugite_network::peer::discovery::DnsResolv
 /// big ledger peers), and its public roots replace `public_roots` (what a
 /// big-ledger-peer request with no source answers with, cardano-node's
 /// `publicRootsVar`). Returns the number of addresses added.
+///
+/// The reloaded `useLedgerAfterSlot` and `bootstrapPeers` (after the Genesis
+/// discard) also become the association mode's inputs, as cardano-node writes
+/// them to `useLedgerVar` and `useBootstrapPeersVar` on a reload (cardano-node
+/// 11.2.4 `Run.hs` L733-738) and the governor rereads both on every loop
+/// (`readAssociationMode readUseLedgerPeers peerSharing (bootstrapPeersFlag
+/// ...)`, cardano-diffusion 1.4.1.0 `Governor/Types.hs` L150-159; the flag
+/// follows `readUseBootstrapPeers` through `monitorBootstrapPeersFlag`,
+/// `Governor/Monitor.hs` L392-430). PeerSharing comes from the node config,
+/// which a topology reload does not change.
 pub(crate) async fn add_reloaded_topology_peers(
     pm: &Arc<RwLock<NodePeerManager>>,
     public_roots: &std::sync::RwLock<Vec<(String, u16)>>,
@@ -13899,6 +13907,10 @@ pub(crate) async fn add_reloaded_topology_peers(
         }
     }
     let mut pm = pm.write().await;
+    pm.set_topology_association_inputs(
+        crate::ledger_peers::UseLedgerPeers::from_topology(topology.use_ledger_after_slot),
+        topology.use_bootstrap_peers(),
+    );
     let added = resolved.len();
     for socket_addr in resolved {
         pm.add_config_peer(socket_addr);
@@ -14107,12 +14119,6 @@ pub(crate) fn known_big_ledger_peer_target(
     }
 }
 
-/// `requiresBootstrapPeers ubp lsj = isBootstrapPeersEnabled ubp && lsj ==
-/// TooOld` (cardano-diffusion 1.4.1.0 `Bootstrap.hs` L44-46).
-pub(crate) fn requires_bootstrap_peers(use_bootstrap_peers: bool, ledger_too_old: bool) -> bool {
-    use_bootstrap_peers && ledger_too_old
-}
-
 /// The cold-to-warm promotions in progress (cardano-node's
 /// `inProgressPromoteCold`): the connects in flight and this tick's
 /// `PromoteToWarm` actions. cardano-node adds a peer to
@@ -14156,6 +14162,79 @@ impl Node {
         let n2c_tx_validator = Arc::new(self.ledger_tx_validator());
         let n2c_slot_config = n2c_tx_validator.slot_config;
         (n2c_slot_config, n2c_tx_validator)
+    }
+}
+
+/// Whether `Node::run` registers a resolved topology peer as a BOOTSTRAP peer
+/// (the set the HAA bootstrap branch's `viewActiveBootstrapPeers` reads).
+/// Only `bootstrapPeers` entries are: a trustable local root reaches the
+/// trusted set through its group's `trustable` flag
+/// ([`local_root_group_info`]), and counting it here would make a hot local
+/// root an "active bootstrap peer". Used at startup and by the DNS
+/// re-resolution loop.
+pub(crate) fn registers_as_bootstrap_peer(peer: &crate::topology::TopologyPeer) -> bool {
+    peer.source == crate::topology::TopologyPeerSource::Bootstrap
+}
+
+/// The local-root group `Node::run` registers for topology group `index`
+/// resolved to `addrs`, under the stable name the DNS re-resolution loop
+/// upserts it by. `trustable` is the group's flag (Haskell `PeerTrustable`),
+/// which puts its members in `trustableLocalRootSet`. Used at startup and by
+/// the DNS re-resolution loop.
+pub(crate) fn local_root_group_info(
+    index: usize,
+    group: &crate::topology::LocalRootGroup,
+    addrs: Vec<SocketAddr>,
+) -> networking::LocalRootGroupInfo {
+    networking::LocalRootGroupInfo {
+        name: format!("local-root-{index}"),
+        addrs,
+        hot_valency: usize::from(group.effective_hot_valency()),
+        warm_valency: usize::from(group.effective_warm_valency()),
+        diffusion_mode: group.diffusion_mode.as_deref().map(|s| match s {
+            "InitiatorOnly" => networking::DiffusionMode::InitiatorOnly,
+            _ => networking::DiffusionMode::InitiatorAndResponder,
+        }),
+        behind_firewall: group.is_behind_firewall(),
+        advertise: group.advertise,
+        trustable: group.trustable,
+    }
+}
+
+/// The peer manager's configuration, from the node config, the topology and
+/// whether block-producer credentials were given.
+///
+/// It carries the three inputs of Haskell `readAssociationMode` (cardano-diffusion
+/// 1.4.1.0 `Cardano/Network/PeerSelection/Governor/Types.hs` L184-203), which make
+/// a node with no ledger peers, peer sharing off and no bootstrap peers
+/// `LocalRootsOnly` for the HAA: the topology's `useLedgerAfterSlot` and
+/// `bootstrapPeers`, and the node's PeerSharing setting — the `PeerSharing` key,
+/// else off for a block producer and on for a relay (cardano-node 11.2.4
+/// `POM.hs` L949-955: `if hasProtocolFile protocolFiles then PeerSharingDisabled
+/// else PeerSharingEnabled`).
+pub(crate) fn peer_manager_config(
+    config: &crate::config::NodeConfig,
+    topology: &crate::topology::Topology,
+    has_forging_credentials: bool,
+) -> PeerManagerConfig {
+    PeerManagerConfig {
+        diffusion_mode: match config.diffusion_mode {
+            crate::config::DiffusionMode::InitiatorOnly => DiffusionMode::InitiatorOnly,
+            crate::config::DiffusionMode::InitiatorAndResponder => {
+                DiffusionMode::InitiatorAndResponder
+            }
+        },
+        peer_sharing_enabled: config.effective_peer_sharing(has_forging_credentials),
+        use_ledger_peers: crate::ledger_peers::UseLedgerPeers::from_topology(
+            topology.use_ledger_after_slot,
+        ),
+        use_bootstrap_peers: topology.use_bootstrap_peers(),
+        target_hot_peers: config.target_number_of_active_peers,
+        target_warm_peers: config
+            .target_number_of_established_peers
+            .saturating_sub(config.target_number_of_active_peers),
+        target_known_peers: config.target_number_of_known_peers,
+        ..PeerManagerConfig::default()
     }
 }
 
@@ -14217,6 +14296,8 @@ mod genesis_stake_seed_tests;
 mod genesis_startup_tests;
 #[cfg(test)]
 mod genesis_supply_restore_tests;
+#[cfg(test)]
+mod haa_local_roots_tests;
 #[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]

@@ -1500,9 +1500,9 @@ pub struct ConnectionLifecycleManager {
     chainsync_drain_ok: HashMap<SocketAddr, Arc<std::sync::atomic::AtomicBool>>,
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
     ///
-    /// `Some(set)` while the GSM is below CaughtUp in genesis mode with
-    /// bootstrap/local-root peers configured (stored per governor tick by the
-    /// node): [`Self::promote_to_warm`] (outbound establishment) and
+    /// `Some(set)` while the node requires bootstrap peers (Haskell
+    /// `requiresBootstrapPeers`; computed per governor tick by
+    /// `Node::compute_sync_trusted_restriction` and stored here): [`Self::promote_to_warm`] (outbound establishment) and
     /// [`Self::promote_to_hot`] (activation) refuse peers outside the set,
     /// regardless of which driver requested the transition — governor
     /// actions, dynamo/starvation rotation, or reconnect fallbacks.

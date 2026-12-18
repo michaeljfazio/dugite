@@ -119,25 +119,98 @@ pub enum DiffusionMode {
     InitiatorAndResponder,
 }
 
+pub use crate::ledger_peers::UseLedgerPeers;
+pub use crate::topology::UseBootstrapPeers;
+
+/// Haskell `AssociationMode` (ouroboros-network 2.1.1.0
+/// `Ouroboros/Network/PeerSelection/Governor/Types.hs` L725-744): a node that
+/// can only ever be connected to its local roots (a block producer or a
+/// hidden relay) is `LocalRootsOnly`; every other node is `Unrestricted`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssociationMode {
+    LocalRootsOnly,
+    Unrestricted,
+}
+
+/// Haskell `readAssociationMode` (cardano-diffusion 1.4.1.0
+/// `Cardano/Network/PeerSelection/Governor/Types.hs` L184-203):
+///
+/// ```text
+/// case (useLedgerPeers, peerSharing, useBootstrapPeers) of
+///   (DontUseLedgerPeers, PeerSharingDisabled, DontUseBootstrapPeers)
+///     -> LocalRootsOnly
+///   (DontUseLedgerPeers, PeerSharingDisabled, UseBootstrapPeers config)
+///     |  null config
+///     -> LocalRootsOnly
+///   _ -> Unrestricted
+/// ```
+///
+/// `peer_sharing` is the node's own PeerSharing setting (cardano-node
+/// `ncPeerSharing`, passed to the governor as `dcPeerSharing`), i.e. dugite's
+/// `NodeConfig::effective_peer_sharing`.
+pub fn read_association_mode(
+    use_ledger_peers: UseLedgerPeers,
+    peer_sharing: bool,
+    use_bootstrap_peers: UseBootstrapPeers,
+) -> AssociationMode {
+    match (use_ledger_peers, peer_sharing, use_bootstrap_peers) {
+        (UseLedgerPeers::Dont, false, UseBootstrapPeers::DontUseBootstrapPeers) => {
+            AssociationMode::LocalRootsOnly
+        }
+        (
+            UseLedgerPeers::Dont,
+            false,
+            UseBootstrapPeers::UseBootstrapPeers { access_points: 0 },
+        ) => AssociationMode::LocalRootsOnly,
+        _ => AssociationMode::Unrestricted,
+    }
+}
+
+/// Haskell `requiresBootstrapPeers` (cardano-diffusion 1.4.1.0
+/// `api/lib/Cardano/Network/PeerSelection/Bootstrap.hs` L44-46):
+///
+/// ```text
+/// requiresBootstrapPeers :: UseBootstrapPeers -> LedgerStateJudgement -> Bool
+/// requiresBootstrapPeers _ubp YoungEnough = False
+/// requiresBootstrapPeers ubp  TooOld      = isBootstrapPeersEnabled ubp
+///
+/// isBootstrapPeersEnabled DontUseBootstrapPeers = False
+/// isBootstrapPeersEnabled _                     = True
+/// ```
+///
+/// Whether the node is in the sensitive state in which the governor
+/// establishes trusted peers only. Without bootstrap peers configured it is
+/// never in it, whatever its local roots.
+pub fn requires_bootstrap_peers(
+    use_bootstrap_peers: UseBootstrapPeers,
+    ledger_too_old: bool,
+) -> bool {
+    ledger_too_old && use_bootstrap_peers != UseBootstrapPeers::DontUseBootstrapPeers
+}
+
 /// Configuration for the node's peer management.
 ///
-/// `diffusion_mode` is read by [`NodePeerManager`]. The remaining fields are
-/// populated from live config at construction (`Node::run`, see
-/// `node/mod.rs`) but not yet consulted here: governor targets flow through
+/// `diffusion_mode`, `peer_sharing_enabled`, `use_ledger_peers` and
+/// `use_bootstrap_peers` are read by [`NodePeerManager`]; the last three are
+/// the inputs of the HAA association mode ([`read_association_mode`]). The
+/// target fields are populated from live config at construction (`Node::run`,
+/// see `node/mod.rs`) but not consulted here: governor targets flow through
 /// the separate `PeerTargets`/`Governor::update_targets` path instead (see
-/// `node/mod.rs`'s governor tick), and `peer_sharing_enabled`/`network_magic`
-/// are threaded directly to the handshake/peer-sharing call sites rather than
-/// read back off this struct. Kept (not deleted) because real config values
-/// already flow into them at construction — issue #1003 follow-up: either
-/// wire them into `NodePeerManager` or drop them from this struct.
+/// `node/mod.rs`'s governor tick), and `network_magic` is threaded directly
+/// to the handshake call sites. Kept (not deleted) because real config values
+/// already flow into them at construction.
 #[derive(Debug, Clone)]
 pub struct PeerManagerConfig {
     /// Diffusion mode (InitiatorOnly or InitiatorAndResponder).
     pub diffusion_mode: DiffusionMode,
-    /// Whether peer sharing is enabled. Not yet read back by
-    /// `NodePeerManager` — see the struct-level doc comment.
-    #[allow(dead_code)]
+    /// The node's own PeerSharing setting (`NodeConfig::effective_peer_sharing`:
+    /// the `PeerSharing` config key, else disabled for a block producer and
+    /// enabled for a relay, the cardano-node `POM.hs` default).
     pub peer_sharing_enabled: bool,
+    /// Topology `useLedgerAfterSlot`, as `readAssociationMode` reads it.
+    pub use_ledger_peers: UseLedgerPeers,
+    /// Topology `bootstrapPeers`, as configured.
+    pub use_bootstrap_peers: UseBootstrapPeers,
     /// Target number of hot (active) peers. Not yet read back by
     /// `NodePeerManager` — see the struct-level doc comment.
     #[allow(dead_code)]
@@ -161,6 +234,8 @@ impl Default for PeerManagerConfig {
         Self {
             diffusion_mode: DiffusionMode::InitiatorAndResponder,
             peer_sharing_enabled: true,
+            use_ledger_peers: UseLedgerPeers::Dont,
+            use_bootstrap_peers: UseBootstrapPeers::DontUseBootstrapPeers,
             target_hot_peers: 5,
             target_warm_peers: 10,
             target_known_peers: 100,
@@ -193,6 +268,11 @@ pub struct LocalRootGroupInfo {
     pub behind_firewall: bool,
     /// Whether peers in this group can be shared via the peer sharing protocol.
     pub advertise: bool,
+    /// Topology `trustable` (default false). Only trustable local roots are in
+    /// Haskell's `trustableLocalRootSet` (cardano-diffusion 1.4.1.0
+    /// `LocalRootPeers.trustableKeysSet`), the set the HAA and the sync-time
+    /// trusted-only clamp accept.
+    pub trustable: bool,
 }
 
 // ─── Announcement Types ──────────────────────────────────────────────────────
@@ -1241,7 +1321,8 @@ impl NodePeerManager {
             .count()
     }
 
-    /// The set of trusted local-root addresses (topology `localRoots`).
+    /// The addresses of every configured local root (topology `localRoots`),
+    /// trustable or not.
     fn local_root_addrs(&self) -> std::collections::HashSet<SocketAddr> {
         self.local_root_groups
             .iter()
@@ -1249,28 +1330,84 @@ impl NodePeerManager {
             .collect()
     }
 
-    /// The trusted external peer set: bootstrap peers ∪ local roots
-    /// (Haskell `viewEstablishedBootstrapPeers ∪ trustableLocalRootSet`).
+    /// Haskell `trustableLocalRootSet` (cardano-diffusion 1.4.1.0
+    /// `LocalRootPeers.trustableKeysSet`): the addresses of the local-root
+    /// groups configured with `trustable: true`. A local root without it is
+    /// NOT trusted.
+    fn trustable_local_root_addrs(&self) -> std::collections::HashSet<SocketAddr> {
+        self.local_root_groups
+            .iter()
+            .filter(|g| g.trustable)
+            .flat_map(|g| g.addrs.iter().copied())
+            .collect()
+    }
+
+    /// The trusted external peer set: bootstrap peers ∪ trustable local roots
+    /// (Haskell `viewEstablishedBootstrapPeers ∪ trustableLocalRootSet`; the
+    /// governor's sensitive-state set is the same, cardano-diffusion 1.4.1.0
+    /// `Governor/Monitor.hs` L656-659: bootstrap peers `<>`
+    /// `clampToTrustable localRootPeers`).
     ///
-    /// This is the SAME set `haa_satisfied` checks its closure against and
-    /// the set the governor's sync-time trusted-only clamp
-    /// (`Governor::set_sync_trusted_restriction`) establishes from — the two
-    /// must stay in lockstep or the HAA closure becomes unsatisfiable again.
+    /// This is the set `haa_satisfied`'s bootstrap branch checks its closure
+    /// against, and the set the sync-time clamp keeps while it holds
+    /// (`Node::compute_sync_trusted_restriction`): the two must stay in
+    /// lockstep or the HAA closure becomes unsatisfiable again.
     pub fn trusted_peer_addrs(&self) -> std::collections::HashSet<SocketAddr> {
-        let mut trusted = self.local_root_addrs();
+        let mut trusted = self.trustable_local_root_addrs();
         trusted.extend(self.bootstrap_peer_addrs.iter().copied());
         trusted
     }
 
+    /// Whether `addr` is an OUTBOUND connection (Haskell's outbound governor
+    /// only tracks connections it established; peers that connected TO us
+    /// are not in its `establishedPeers`).
+    fn is_outbound_conn(&self, addr: &SocketAddr) -> bool {
+        matches!(
+            self.conn_states.get(addr),
+            Some(
+                ConnectionState::OutboundIdle(_)
+                    | ConnectionState::OutboundUni
+                    | ConnectionState::OutboundDup
+                    | ConnectionState::DuplexConn
+            )
+        )
+    }
+
+    /// OUTBOUND established (warm + hot) peers.
+    fn established_outbound(&self) -> Vec<SocketAddr> {
+        let mut established = self.inner.peers_in_state(PeerState::Warm);
+        established.extend(self.inner.peers_in_state(PeerState::Hot));
+        established
+            .into_iter()
+            .filter(|a| self.is_outbound_conn(a))
+            .collect()
+    }
+
+    /// Haskell `viewEstablishedPeers` as `outboundConnectionsState` receives
+    /// it: the outbound governor's established peers MINUS the established
+    /// big-ledger peers (ouroboros-network 2.1.1.0
+    /// `PeerSelection/Governor/Types.hs` L1251, L1315 `establishedPeersSet =
+    /// establishedSet Set.\\ establishedBigLedgerPeersSet`). Haskell keeps
+    /// local roots and big-ledger peers disjoint, so a big-ledger address
+    /// that is also a local root counts as a local root and stays in.
+    fn view_established_peers(&self) -> Vec<SocketAddr> {
+        let local_roots = self.local_root_addrs();
+        self.established_outbound()
+            .into_iter()
+            .filter(|a| !self.big_ledger_peers.contains(a) || local_roots.contains(a))
+            .collect()
+    }
+
     /// The set of OUTBOUND established (warm + hot) peers that are NOT in
-    /// the trusted set (bootstrap peers ∪ trustable local roots).
+    /// the trusted set ([`Self::trusted_peer_addrs`]), big-ledger peers
+    /// included.
     ///
-    /// This is exactly the HAA clause-(b) failure set (Haskell
-    /// `viewEstablishedPeers \ (viewEstablishedBootstrapPeers ∪
-    /// trustableLocalRootSet)`) — factored out so [`Self::haa_satisfied`]
-    /// and the governor's self-healing demotion sweep (#920) can never
-    /// diverge on which peers violate the trusted-only clamp. `haa_satisfied`
-    /// clause (b) fails if and only if this returns non-empty.
+    /// The governor's self-healing demotion sweep (#920) demotes exactly
+    /// these while the sync-time clamp holds, which is only while bootstrap
+    /// peers are required (`Node::compute_sync_trusted_restriction`). The HAA
+    /// bootstrap branch's clause (b) is this set without the big-ledger peers
+    /// (Haskell `viewEstablishedPeers` excludes them): it fails if and only if
+    /// this set has a member that is not a big-ledger peer.
     ///
     /// Used both by the per-tick governor enforcement (which demotes every
     /// entry straight to Cold while the sync-time clamp holds — see
@@ -1278,53 +1415,59 @@ impl NodePeerManager {
     /// on the CaughtUp→Syncing/PreSyncing boundary edge.
     pub fn untrusted_established_outbound(&self) -> Vec<SocketAddr> {
         let trusted = self.trusted_peer_addrs();
-        let is_outbound = |a: &SocketAddr| {
-            matches!(
-                self.conn_states.get(a),
-                Some(
-                    ConnectionState::OutboundIdle(_)
-                        | ConnectionState::OutboundUni
-                        | ConnectionState::OutboundDup
-                        | ConnectionState::DuplexConn
-                )
-            )
-        };
-        let mut established = self.inner.peers_in_state(PeerState::Warm);
-        established.extend(self.inner.peers_in_state(PeerState::Hot));
-        established
+        self.established_outbound()
             .into_iter()
-            .filter(|a| is_outbound(a) && !trusted.contains(a))
+            .filter(|a| !trusted.contains(a))
             .collect()
+    }
+
+    /// Replace the topology's association-mode inputs, `useLedgerAfterSlot`
+    /// and `bootstrapPeers`, after a topology reload (SIGHUP); the next
+    /// [`Self::association_mode`] reads them.
+    pub fn set_topology_association_inputs(
+        &mut self,
+        use_ledger_peers: UseLedgerPeers,
+        use_bootstrap_peers: UseBootstrapPeers,
+    ) {
+        self.config.use_ledger_peers = use_ledger_peers;
+        self.config.use_bootstrap_peers = use_bootstrap_peers;
+    }
+
+    /// The HAA association mode, derived from the configuration exactly as
+    /// Haskell `readAssociationMode` derives it — see
+    /// [`read_association_mode`]. The topology inputs follow a SIGHUP reload
+    /// ([`Self::set_topology_association_inputs`]).
+    pub fn association_mode(&self) -> AssociationMode {
+        read_association_mode(
+            self.config.use_ledger_peers,
+            self.config.peer_sharing_enabled,
+            self.config.use_bootstrap_peers,
+        )
     }
 
     /// Honest-Availability-Assumption satisfaction (Haskell
     /// `outboundConnectionsState` → `TrustedStateWithExternalPeers`).
     ///
     /// Mirrors Haskell's INDEPENDENT case split over `(associationMode,
-    /// bootstrapPeersFlag, consensusMode)` — cardano-diffusion
-    /// `Cardano.Network.PeerSelection.Governor.Types.outboundConnectionsState`
-    /// at rev a98c885 (the exact pin cardano-node 11.0.1 builds against).
-    /// The branches are genuinely alternative code paths, NOT layered
-    /// AND/OR clauses (#933 — the pre-#933 layering ran the BLP count
-    /// first and fell through to the bootstrap clauses, which made the BLP
-    /// criterion structurally unreachable during clamped Genesis sync and
-    /// let a Genesis node with bootstrap peers "fall through" between
-    /// criteria in ways Haskell cannot):
+    /// bootstrapPeersFlag, consensusMode)` — cardano-diffusion 1.4.1.0
+    /// (cardano-node 11.2.4)
+    /// `Cardano/Network/PeerSelection/Governor/Types.hs` L59-118
+    /// `outboundConnectionsState`. The branches are genuinely alternative
+    /// code paths, NOT layered AND/OR clauses (#933). The association mode is
+    /// DERIVED from the configuration ([`Self::association_mode`], Haskell
+    /// `readAssociationMode`), never configured directly:
     ///
-    /// - `(LocalRootsOnly, _, _)` — NOT APPLICABLE: dugite has no
-    ///   LocalRootsOnly association mode (no configuration restricts
-    ///   dialing to local roots only — ledger-peer discovery and peer
-    ///   sharing are always available), so dugite's `associationMode` is
-    ///   always `Unrestricted`. Implement this branch (established ⊆
-    ///   trustable local roots) if such a mode is ever introduced.
+    /// - `(LocalRootsOnly, _, _)` — no ledger peers, peer sharing off and no
+    ///   (or an empty list of) bootstrap peers: a block producer or a hidden
+    ///   relay. Satisfied iff `viewEstablishedPeers ⊆ trustableLocalRootSet`
+    ///   — every outbound established peer (big-ledger peers aside) is a
+    ///   TRUSTABLE local root. Vacuously true with no established peer, as
+    ///   Haskell's `Set.isSubsetOf` is. See
+    ///   [`Self::haa_satisfied_local_roots_only`].
     /// - `(Unrestricted, UseBootstrapPeers{}, _)` — bootstrap peers
-    ///   configured, EITHER consensus mode: every OUTBOUND established
-    ///   (warm+hot) peer ∈ bootstrap ∪ trustable local roots AND ≥1 hot
-    ///   outbound trusted peer — see [`Self::haa_satisfied_via_bootstrap`].
-    ///   This is how a from-genesis node (whose ledger has not reached
-    ///   `useLedgerAfterSlot`, so no big-ledger peers are classified)
-    ///   satisfies the HAA via its bootstrap relays; without it such a
-    ///   node stalls permanently in PreSyncing.
+    ///   configured, EITHER consensus mode: `viewEstablishedPeers ⊆
+    ///   bootstrap ∪ trustable local roots` AND ≥1 hot outbound bootstrap
+    ///   peer — see [`Self::haa_satisfied_via_bootstrap`].
     /// - `(Unrestricted, DontUseBootstrapPeers, PraosMode)` →
     ///   `UntrustedState`, unconditionally — and SILENTLY: this is normal
     ///   cardano-node operation (nothing in Haskell warns here), see #931.
@@ -1334,18 +1477,25 @@ impl NodePeerManager {
     ///   ignoring `viewEstablishedPeers` and local-root trust completely
     ///   (big-ledger peers ARE the trust source in this mode).
     pub fn haa_satisfied(&self, min_active_blp: usize) -> bool {
-        // bootstrapPeersFlag ≙ topology `bootstrapPeers` resolved to a
-        // non-empty address set; consensusMode ≙ the startup mirror set by
-        // `set_genesis_mode`. associationMode is always Unrestricted (see
-        // the doc comment above).
-        let use_bootstrap_peers = !self.bootstrap_peer_addrs.is_empty();
-        match (use_bootstrap_peers, self.genesis_mode()) {
+        // bootstrapPeersFlag ≙ topology `bootstrapPeers` as configured;
+        // consensusMode ≙ the startup mirror set by `set_genesis_mode`.
+        let use_bootstrap_peers = matches!(
+            self.config.use_bootstrap_peers,
+            UseBootstrapPeers::UseBootstrapPeers { .. }
+        );
+        match (
+            self.association_mode(),
+            use_bootstrap_peers,
+            self.genesis_mode(),
+        ) {
+            // (LocalRootsOnly, _, _)
+            (AssociationMode::LocalRootsOnly, _, _) => self.haa_satisfied_local_roots_only(),
             // (Unrestricted, UseBootstrapPeers{}, _)
-            (true, _) => self.haa_satisfied_via_bootstrap(),
+            (AssociationMode::Unrestricted, true, _) => self.haa_satisfied_via_bootstrap(),
             // (Unrestricted, DontUseBootstrapPeers, PraosMode) →
             // UntrustedState. Silent — Haskell treats this as normal
             // operation; at most a throttled debug for observability.
-            (false, false) => {
+            (AssociationMode::Unrestricted, false, false) => {
                 if self.haa_warn_permitted() {
                     tracing::debug!(
                         "HAA not satisfied: Praos mode without bootstrap \
@@ -1357,19 +1507,40 @@ impl NodePeerManager {
             }
             // (Unrestricted, DontUseBootstrapPeers, GenesisMode) →
             // active-BLP quorum only.
-            (false, true) => self.active_big_ledger_peer_count() >= min_active_blp,
+            (AssociationMode::Unrestricted, false, true) => {
+                self.active_big_ledger_peer_count() >= min_active_blp
+            }
         }
+    }
+
+    /// The `active_blp_count` the SyncStatus emitter (`node/mod.rs`) sends the
+    /// GSM: `min_active_blp` while [`Self::haa_satisfied`] holds (Haskell
+    /// `TrustedStateWithExternalPeers`), else the real active big-ledger-peer
+    /// count. The GSM's PreSyncing → Syncing gate is `>= min_active_blp`.
+    pub fn gsm_active_blp_signal(&self, min_active_blp: usize) -> usize {
+        if self.haa_satisfied(min_active_blp) {
+            min_active_blp
+        } else {
+            self.active_big_ledger_peer_count()
+        }
+    }
+
+    /// The `(LocalRootsOnly, _, _)` branch of [`Self::haa_satisfied`]:
+    /// Haskell `viewEstablishedPeers `Set.isSubsetOf` trustableLocalRootSet`.
+    fn haa_satisfied_local_roots_only(&self) -> bool {
+        let trustable = self.trustable_local_root_addrs();
+        self.view_established_peers()
+            .iter()
+            .all(|a| trustable.contains(a))
     }
 
     /// The `(Unrestricted, UseBootstrapPeers{}, _)` branch of
     /// [`Self::haa_satisfied`]: every OUTBOUND established (warm+hot) peer
     /// must be in `bootstrap ∪ trustable local roots` (Haskell
     /// `viewEstablishedPeers ⊆ viewEstablishedBootstrapPeers <>
-    /// trustableLocalRootSet`) AND at least one hot outbound peer must be
-    /// trusted. Note the deliberate (pre-#933, kept verbatim) widening of
-    /// the second condition vs Haskell's `not (Set.null
-    /// viewActiveBootstrapPeers)`: dugite accepts a hot trustable LOCAL
-    /// ROOT too, not only a hot bootstrap peer.
+    /// trustableLocalRootSet`, big-ledger peers aside) AND at least one hot
+    /// outbound BOOTSTRAP peer must exist (Haskell `not (Set.null
+    /// viewActiveBootstrapPeers)`).
     ///
     /// Carries the #931 clamp-gated clause (a)/(b) failure diagnostics —
     /// they only ever made sense in this branch (the clamp exists exactly
@@ -1379,24 +1550,12 @@ impl NodePeerManager {
         // (Haskell `viewEstablishedBootstrapPeers ∪ trustableLocalRootSet`).
         // Kept in lockstep with the governor's sync-time trusted-only clamp
         // via the shared `trusted_peer_addrs()` — see that method's docs.
-        // Never empty here: this branch requires `bootstrap_peer_addrs`
-        // non-empty, and the trusted set is a superset of it.
         let trusted = self.trusted_peer_addrs();
         // Haskell `outboundConnectionsState` assesses only OUTBOUND-initiated
         // connections — peers that connect TO us (inbound) are not part of
         // the honest-availability assessment of our own chain. Without this
         // restriction an inbound peer (e.g. a downstream node) flaps the HAA.
-        let is_outbound = |a: &SocketAddr| {
-            matches!(
-                self.conn_states.get(a),
-                Some(
-                    ConnectionState::OutboundIdle(_)
-                        | ConnectionState::OutboundUni
-                        | ConnectionState::OutboundDup
-                        | ConnectionState::DuplexConn
-                )
-            )
-        };
+        let is_outbound = |a: &SocketAddr| self.is_outbound_conn(a);
         // At least one ACTIVE (hot) outbound BOOTSTRAP peer — Haskell
         // `not (Set.null viewActiveBootstrapPeers)` is specific to bootstrap
         // peers; a hot trustable local root satisfies the CLOSURE clause but
@@ -1423,15 +1582,15 @@ impl NodePeerManager {
                         trusted_total = trusted.len(),
                         hot_sample = ?hot_peers.iter().take(5).collect::<Vec<_>>(),
                         "HAA clause (a) failed while the sync-time \
-                         trusted-only clamp is active: no hot outbound peer \
-                         is in the trusted set (bootstrap ∪ local roots)"
+                         trusted-only clamp is active: no hot outbound \
+                         bootstrap peer"
                     ),
                     HaaDiagnosticLevel::Debug => tracing::debug!(
                         hot_total = hot_peers.len(),
                         trusted_total = trusted.len(),
                         hot_sample = ?hot_peers.iter().take(5).collect::<Vec<_>>(),
-                        "HAA clause (a) not satisfied: no hot outbound peer \
-                         in the trusted set (bootstrap ∪ local roots) — no \
+                        "HAA clause (a) not satisfied: no hot outbound \
+                         bootstrap peer — no \
                          sync-time clamp active; normal outside clamped \
                          genesis-mode sync (Haskell UntrustedState is silent)"
                     ),
@@ -1440,8 +1599,13 @@ impl NodePeerManager {
             return false;
         }
         // Every OUTBOUND established (warm + hot) peer must be trusted (Haskell
-        // `viewEstablishedPeers ⊆ viewEstablishedBootstrapPeers ∪ trustableLocalRootSet`).
-        let untrusted_established = self.untrusted_established_outbound();
+        // `viewEstablishedPeers ⊆ viewEstablishedBootstrapPeers ∪ trustableLocalRootSet`),
+        // where `viewEstablishedPeers` leaves the big-ledger peers out.
+        let untrusted_established: Vec<SocketAddr> = self
+            .view_established_peers()
+            .into_iter()
+            .filter(|a| !trusted.contains(a))
+            .collect();
         if !untrusted_established.is_empty() {
             if self.haa_warn_permitted() {
                 match diag_level {
@@ -1793,6 +1957,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: false,
         });
         assert_eq!(pm.local_root_groups().len(), 1);
 
@@ -1805,6 +1970,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: false,
         });
         assert_eq!(
             pm.local_root_groups().len(),
@@ -1826,20 +1992,32 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: false,
         });
         assert_eq!(pm.local_root_groups().len(), 2);
     }
 
+    /// A peer manager whose topology configures bootstrap peers (one access
+    /// point), with the default relay settings otherwise (peer sharing on), so
+    /// its association mode is `Unrestricted` and the bootstrap branch of the
+    /// case split governs.
+    fn pm_using_bootstrap_peers() -> NodePeerManager {
+        NodePeerManager::new(PeerManagerConfig {
+            use_bootstrap_peers: UseBootstrapPeers::UseBootstrapPeers { access_points: 1 },
+            ..PeerManagerConfig::default()
+        })
+    }
+
     #[test]
     fn test_haa_local_roots_alone_do_not_satisfy_without_bootstrap() {
-        // #933: with NO bootstrap peers configured, the case split lands in
+        // #933: with NO bootstrap peers configured and peer sharing on (the
+        // default relay config, so `Unrestricted`), the case split lands in
         // the `DontUseBootstrapPeers` branches — Praos is UntrustedState
-        // unconditionally, so a hot trustable local root alone can no longer
+        // unconditionally, so a hot trustable local root alone does not
         // satisfy the HAA. Haskell `outboundConnectionsState`:
-        // `(Unrestricted, DontUseBootstrapPeers, PraosMode) -> UntrustedState`
-        // (the local-root closure only appears in the LocalRootsOnly and
-        // UseBootstrapPeers branches, neither of which applies here).
+        // `(Unrestricted, DontUseBootstrapPeers, PraosMode) -> UntrustedState`.
         let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        assert_eq!(pm.association_mode(), AssociationMode::Unrestricted);
         let root: SocketAddr = "127.0.0.1:3002".parse().unwrap();
         pm.add_local_root_group(LocalRootGroupInfo {
             name: "relays".into(),
@@ -1849,6 +2027,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: true,
         });
         pm.peer_connected(&root, ConnectionDirection::Outbound);
         pm.inner.promote_to_hot(&root);
@@ -1865,7 +2044,7 @@ mod tests {
         // `not (Set.null viewActiveBootstrapPeers)` — an ACTIVE (hot)
         // BOOTSTRAP peer specifically. A hot trustable local root keeps the
         // closure clause happy but does NOT meet the active requirement.
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut pm = pm_using_bootstrap_peers();
         let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
         pm.add_bootstrap_peer(boot);
         let root: SocketAddr = "127.0.0.1:3002".parse().unwrap();
@@ -1877,6 +2056,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: true,
         });
         // Warm local root only → not satisfied (needs an ACTIVE peer).
         pm.peer_connected(&root, ConnectionDirection::Outbound);
@@ -1901,7 +2081,7 @@ mod tests {
         // outbound peers. Otherwise a relay's inbound downstream flaps the HAA.
         // (Bootstrap-configured branch: the only branch with an established-
         // peer closure the inbound peer could otherwise violate.)
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut pm = pm_using_bootstrap_peers();
         let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
         let downstream: SocketAddr = "127.0.0.1:3003".parse().unwrap();
         pm.add_bootstrap_peer(boot);
@@ -1931,6 +2111,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: true,
         });
         pm.peer_connected(&public, ConnectionDirection::Outbound);
         pm.inner.promote_to_hot(&public);
@@ -1968,7 +2149,7 @@ mod tests {
     /// violation — both must be excluded from the enumeration.
     #[test]
     fn untrusted_established_outbound_excludes_inbound_and_trusted() {
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut pm = pm_using_bootstrap_peers();
 
         let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
         pm.add_bootstrap_peer(boot);
@@ -1984,13 +2165,56 @@ mod tests {
         );
     }
 
-    /// Property: `haa_satisfied` clause (b) fails if and only if the
-    /// enumeration helper is non-empty. The two must never diverge — the
-    /// governor's self-healing demotion sweep (#920) uses the helper as its
-    /// candidate set, and `haa_satisfied` uses it to decide clause (b).
+    /// The trusted set is bootstrap peers ∪ TRUSTABLE local roots (Haskell
+    /// `trustableLocalRootSet`; the governor's sensitive state keeps
+    /// `clampToTrustable localRootPeers`). A local root without `trustable`
+    /// is outside it, and the clamp sweep enumerates it like any untrusted
+    /// peer — as it does an established big-ledger peer.
+    #[test]
+    fn trusted_set_holds_only_trustable_local_roots() {
+        let mut pm = pm_using_bootstrap_peers();
+        let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
+        pm.add_bootstrap_peer(boot);
+        let trustable = add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
+        let plain = add_hot_local_root(&mut pm, "127.0.0.1:3003", false);
+        let trusted = pm.trusted_peer_addrs();
+        assert!(trusted.contains(&boot));
+        assert!(trusted.contains(&trustable));
+        assert!(!trusted.contains(&plain));
+        add_hot_blps(&mut pm, 0..1);
+        let blp: SocketAddr = "203.0.113.10:3001".parse().unwrap();
+        let mut swept = pm.untrusted_established_outbound();
+        swept.sort();
+        let mut expected = vec![plain, blp];
+        expected.sort();
+        assert_eq!(swept, expected);
+    }
+
+    /// Haskell `requiresBootstrapPeers` (Bootstrap.hs L44-46), every case:
+    /// only a node with bootstrap peers configured (any list, the empty one
+    /// included: `isBootstrapPeersEnabled` matches the constructor) whose
+    /// ledger is TooOld is in the sensitive state. Local roots play no part.
+    #[test]
+    fn requires_bootstrap_peers_truth_table() {
+        let dont = UseBootstrapPeers::DontUseBootstrapPeers;
+        let empty = UseBootstrapPeers::UseBootstrapPeers { access_points: 0 };
+        let some = UseBootstrapPeers::UseBootstrapPeers { access_points: 3 };
+        assert!(!requires_bootstrap_peers(dont, true));
+        assert!(!requires_bootstrap_peers(dont, false));
+        assert!(requires_bootstrap_peers(empty, true));
+        assert!(!requires_bootstrap_peers(empty, false));
+        assert!(requires_bootstrap_peers(some, true));
+        assert!(!requires_bootstrap_peers(some, false));
+    }
+
+    /// Property: for peers that are not big-ledger peers, `haa_satisfied`
+    /// clause (b) fails if and only if the enumeration helper is non-empty.
+    /// The governor's self-healing demotion sweep (#920) uses the helper as
+    /// its candidate set; clause (b) is the same set without the big-ledger
+    /// peers (Haskell `viewEstablishedPeers` excludes them).
     #[test]
     fn untrusted_established_outbound_matches_haa_clause_b() {
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut pm = pm_using_bootstrap_peers();
         let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
         pm.add_bootstrap_peer(boot);
         pm.peer_connected(&boot, ConnectionDirection::Outbound);
@@ -2017,7 +2241,7 @@ mod tests {
         // ZERO big-ledger peers and NO local roots. This is exactly what a
         // from-genesis node needs to leave PreSyncing; without the bootstrap
         // term in the trusted set it stalls forever (the genesis bulk-sync bug).
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut pm = pm_using_bootstrap_peers();
         let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
         pm.add_bootstrap_peer(boot);
         // Warm only → not satisfied (Haskell needs an ACTIVE/hot peer).
@@ -2085,7 +2309,7 @@ mod tests {
     /// A peer manager whose clause (b) fails: one hot trusted bootstrap peer
     /// (clause (a) satisfied) plus one established untrusted public peer.
     fn pm_with_clause_b_failure() -> NodePeerManager {
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut pm = pm_using_bootstrap_peers();
         let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
         pm.add_bootstrap_peer(boot);
         pm.peer_connected(&boot, ConnectionDirection::Outbound);
@@ -2179,7 +2403,7 @@ mod tests {
         // diagnostics — governs) but not hot; the only hot outbound peer
         // is untrusted.
         let make_pm = || {
-            let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+            let mut pm = pm_using_bootstrap_peers();
             pm.add_bootstrap_peer("3.74.40.92:3001".parse().unwrap());
             pm.add_local_root_group(LocalRootGroupInfo {
                 name: "relays".into(),
@@ -2189,6 +2413,7 @@ mod tests {
                 diffusion_mode: None,
                 behind_firewall: false,
                 advertise: false,
+                trustable: true,
             });
             let public: SocketAddr = "8.8.8.8:3001".parse().unwrap();
             pm.peer_connected(&public, ConnectionDirection::Outbound);
@@ -2238,7 +2463,7 @@ mod tests {
         assert!(!pm.haa_satisfied(5), "clamp active: still unsatisfied");
 
         // Satisfied set (hot trusted bootstrap only): true regardless.
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let mut pm = pm_using_bootstrap_peers();
         let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
         pm.add_bootstrap_peer(boot);
         pm.peer_connected(&boot, ConnectionDirection::Outbound);
@@ -2321,12 +2546,22 @@ mod tests {
         );
     }
 
-    /// In the Genesis `DontUseBootstrapPeers` branch, hot trustable local
-    /// roots contribute NOTHING (Haskell branch 4 has no trusted-closure
-    /// alternative) — pre-#933 the layered clause pair returned true here.
+    /// In the Genesis `(Unrestricted, DontUseBootstrapPeers, GenesisMode)`
+    /// branch, hot trustable local roots contribute NOTHING (that branch reads
+    /// only `activeNumBigLedgerPeers`). The node must be `Unrestricted` for
+    /// this: here peer sharing is on (the relay default). With ledger peers,
+    /// peer sharing AND bootstrap peers all off the node is `LocalRootsOnly`
+    /// instead, and the same hot trustable root DOES satisfy the HAA — see
+    /// `haa_local_roots_only_trustable_root_satisfies_both_modes`.
     #[test]
-    fn haa_genesis_no_bootstrap_local_roots_cannot_satisfy() {
-        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+    fn haa_genesis_unrestricted_local_roots_cannot_satisfy() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig {
+            peer_sharing_enabled: true,
+            use_ledger_peers: UseLedgerPeers::Dont,
+            use_bootstrap_peers: UseBootstrapPeers::DontUseBootstrapPeers,
+            ..PeerManagerConfig::default()
+        });
+        assert_eq!(pm.association_mode(), AssociationMode::Unrestricted);
         pm.set_genesis_mode(true);
         let root: SocketAddr = "127.0.0.1:3002".parse().unwrap();
         pm.add_local_root_group(LocalRootGroupInfo {
@@ -2337,6 +2572,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: true,
         });
         pm.peer_connected(&root, ConnectionDirection::Outbound);
         pm.inner.promote_to_hot(&root);
@@ -2349,27 +2585,326 @@ mod tests {
 
     /// With bootstrap peers configured the `UseBootstrapPeers` branch governs
     /// in BOTH consensus modes — a hot-BLP quorum must NOT short-circuit past
-    /// its closure (the pre-#933 layering did exactly that: the BLP clause
-    /// ran first). Haskell `(Unrestricted, UseBootstrapPeers{}, _)` requires
-    /// established ⊆ bootstrap ∪ trustable-local AND an active trusted peer,
-    /// regardless of `activeNumBigLedgerPeers`.
+    /// it (the pre-#933 layering did exactly that: the BLP clause ran first).
+    /// Haskell `(Unrestricted, UseBootstrapPeers{}, _)` requires
+    /// `viewEstablishedPeers ⊆ bootstrap ∪ trustable-local` AND an active
+    /// bootstrap peer, regardless of `activeNumBigLedgerPeers`.
+    ///
+    /// `viewEstablishedPeers` leaves the established big-ledger peers out
+    /// (ouroboros-network 2.1.1.0 `Governor/Types.hs` L1315), so hot BLPs do
+    /// not break the closure: with a hot bootstrap peer the branch holds; a
+    /// hot NON-BLP untrusted peer still breaks it; without a hot bootstrap
+    /// peer five hot BLPs do not satisfy it.
     #[test]
     fn haa_bootstrap_branch_governs_even_with_blp_quorum() {
         for genesis in [false, true] {
-            let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+            // No active bootstrap peer: a BLP quorum does not help.
+            let mut pm = pm_using_bootstrap_peers();
             pm.set_genesis_mode(genesis);
             let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
             pm.add_bootstrap_peer(boot);
-            pm.peer_connected(&boot, ConnectionDirection::Outbound);
-            pm.inner.promote_to_hot(&boot);
             add_hot_blps(&mut pm, 0..5);
-            // The hot BLPs are untrusted established outbound peers → the
-            // bootstrap branch's closure fails, BLP count notwithstanding.
             assert!(
                 !pm.haa_satisfied(5),
-                "genesis={genesis}: bootstrap branch must govern (closure \
-                 violated by untrusted BLPs) even at BLP quorum"
+                "genesis={genesis}: bootstrap branch governs: no active \
+                 bootstrap peer, BLP quorum notwithstanding"
             );
+
+            // Hot bootstrap peer: the hot BLPs are outside
+            // `viewEstablishedPeers`, so the closure holds.
+            pm.peer_connected(&boot, ConnectionDirection::Outbound);
+            pm.inner.promote_to_hot(&boot);
+            assert!(
+                pm.haa_satisfied(5),
+                "genesis={genesis}: established big-ledger peers are not in \
+                 Haskell's viewEstablishedPeers"
+            );
+
+            // A hot untrusted peer that is NOT a big-ledger peer breaks it.
+            let public: SocketAddr = "8.8.8.8:3001".parse().unwrap();
+            pm.peer_connected(&public, ConnectionDirection::Outbound);
+            pm.inner.promote_to_hot(&public);
+            assert!(
+                !pm.haa_satisfied(5),
+                "genesis={genesis}: an untrusted non-BLP established peer \
+                 violates the closure"
+            );
+        }
+    }
+
+    /// `UseBootstrapPeers` with an EMPTY list, when ledger peers or peer
+    /// sharing make the node `Unrestricted`, lands in the bootstrap branch,
+    /// which has no bootstrap peer to make active: UntrustedState, even with
+    /// a hot trustable local root and a BLP quorum (Haskell matches
+    /// `UseBootstrapPeers {}` whatever the list holds).
+    #[test]
+    fn haa_unrestricted_empty_bootstrap_list_is_untrusted() {
+        for genesis in [false, true] {
+            let mut pm = NodePeerManager::new(PeerManagerConfig {
+                peer_sharing_enabled: false,
+                use_ledger_peers: UseLedgerPeers::Always,
+                use_bootstrap_peers: UseBootstrapPeers::UseBootstrapPeers { access_points: 0 },
+                ..PeerManagerConfig::default()
+            });
+            assert_eq!(pm.association_mode(), AssociationMode::Unrestricted);
+            pm.set_genesis_mode(genesis);
+            add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
+            add_hot_blps(&mut pm, 0..5);
+            assert!(!pm.haa_satisfied(5), "genesis={genesis}");
+        }
+    }
+
+    // ─── LocalRootsOnly (Haskell `readAssociationMode` +
+    //     `outboundConnectionsState` `(LocalRootsOnly, _, _)`) ─────────────
+
+    /// A peer manager configured as Haskell `readAssociationMode` classifies
+    /// `LocalRootsOnly`: no ledger peers, peer sharing off, no bootstrap peers
+    /// (a block producer's default config, e.g. the local-devnet producer).
+    fn pm_local_roots_only() -> NodePeerManager {
+        let pm = NodePeerManager::new(PeerManagerConfig {
+            peer_sharing_enabled: false,
+            use_ledger_peers: UseLedgerPeers::Dont,
+            use_bootstrap_peers: UseBootstrapPeers::DontUseBootstrapPeers,
+            ..PeerManagerConfig::default()
+        });
+        assert_eq!(pm.association_mode(), AssociationMode::LocalRootsOnly);
+        pm
+    }
+
+    /// Register a one-address local-root group and make it a hot OUTBOUND
+    /// peer.
+    fn add_hot_local_root(pm: &mut NodePeerManager, addr: &str, trustable: bool) -> SocketAddr {
+        let root: SocketAddr = addr.parse().unwrap();
+        pm.add_local_root_group(LocalRootGroupInfo {
+            name: format!("root-{addr}"),
+            addrs: vec![root],
+            hot_valency: 1,
+            warm_valency: 1,
+            diffusion_mode: None,
+            behind_firewall: false,
+            advertise: false,
+            trustable,
+        });
+        pm.peer_connected(&root, ConnectionDirection::Outbound);
+        pm.inner.promote_to_hot(&root);
+        root
+    }
+
+    /// `readAssociationMode`, every input combination: `LocalRootsOnly` iff
+    /// no ledger peers AND peer sharing off AND (no bootstrap peers OR an
+    /// empty bootstrap list).
+    #[test]
+    fn read_association_mode_truth_table() {
+        use AssociationMode::{LocalRootsOnly, Unrestricted};
+        // `After slot` uses ledger peers even before the slot, as `Always` does.
+        let ledger = [
+            UseLedgerPeers::Dont,
+            UseLedgerPeers::Always,
+            UseLedgerPeers::After(200_620_811),
+        ];
+        let bootstrap = [
+            UseBootstrapPeers::DontUseBootstrapPeers,
+            UseBootstrapPeers::UseBootstrapPeers { access_points: 0 },
+            UseBootstrapPeers::UseBootstrapPeers { access_points: 2 },
+        ];
+        let mut local_roots_only = 0;
+        for l in ledger {
+            for ps in [false, true] {
+                for b in bootstrap {
+                    let expected = match (l, ps, b) {
+                        (
+                            UseLedgerPeers::Dont,
+                            false,
+                            UseBootstrapPeers::DontUseBootstrapPeers
+                            | UseBootstrapPeers::UseBootstrapPeers { access_points: 0 },
+                        ) => LocalRootsOnly,
+                        _ => Unrestricted,
+                    };
+                    let got = read_association_mode(l, ps, b);
+                    assert_eq!(got, expected, "({l:?}, peer_sharing={ps}, {b:?})");
+                    if got == LocalRootsOnly {
+                        local_roots_only += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(local_roots_only, 2, "exactly two of the eighteen cases");
+    }
+
+    /// The devnet-producer case: LocalRootsOnly with one hot outbound
+    /// TRUSTABLE local root satisfies the HAA, in both consensus modes
+    /// (Haskell `(LocalRootsOnly, _, _)` matches any mode), with zero
+    /// big-ledger peers. A WARM trustable root alone satisfies it too: the
+    /// branch has no active-peer clause.
+    #[test]
+    fn haa_local_roots_only_trustable_root_satisfies_both_modes() {
+        for genesis in [false, true] {
+            let mut pm = pm_local_roots_only();
+            pm.set_genesis_mode(genesis);
+            let root: SocketAddr = "127.0.0.1:3002".parse().unwrap();
+            pm.add_local_root_group(LocalRootGroupInfo {
+                name: "relay".into(),
+                addrs: vec![root],
+                hot_valency: 1,
+                warm_valency: 1,
+                diffusion_mode: None,
+                behind_firewall: false,
+                advertise: false,
+                trustable: true,
+            });
+            pm.peer_connected(&root, ConnectionDirection::Outbound);
+            assert!(
+                pm.haa_satisfied(5),
+                "genesis={genesis}: warm trustable root"
+            );
+            pm.inner.promote_to_hot(&root);
+            assert!(pm.haa_satisfied(5), "genesis={genesis}: hot trustable root");
+            assert_eq!(pm.active_big_ledger_peer_count(), 0);
+            assert_eq!(pm.gsm_active_blp_signal(5), 5);
+        }
+    }
+
+    /// `viewEstablishedPeers ⊆ trustableLocalRootSet` holds vacuously with
+    /// no established peer at all (Haskell `Set.isSubsetOf` on the empty
+    /// set), the case of a producer that has lost its relay.
+    #[test]
+    fn haa_local_roots_only_no_established_peer_is_vacuously_trusted() {
+        let mut pm = pm_local_roots_only();
+        pm.set_genesis_mode(true);
+        pm.add_local_root_group(LocalRootGroupInfo {
+            name: "relay".into(),
+            addrs: vec!["127.0.0.1:3002".parse().unwrap()],
+            hot_valency: 1,
+            warm_valency: 1,
+            diffusion_mode: None,
+            behind_firewall: false,
+            advertise: false,
+            trustable: true,
+        });
+        assert!(pm.haa_satisfied(5));
+    }
+
+    /// A local root whose group is NOT `trustable` is not in
+    /// `trustableLocalRootSet`: established, it makes LocalRootsOnly
+    /// UntrustedState (unchanged from before: no branch accepted it).
+    #[test]
+    fn haa_local_roots_only_non_trustable_root_is_untrusted() {
+        for genesis in [false, true] {
+            let mut pm = pm_local_roots_only();
+            pm.set_genesis_mode(genesis);
+            add_hot_local_root(&mut pm, "127.0.0.1:3002", false);
+            assert!(!pm.haa_satisfied(5), "genesis={genesis}");
+            // Next to a trustable root it still breaks the subset check.
+            add_hot_local_root(&mut pm, "127.0.0.1:3003", true);
+            assert!(!pm.haa_satisfied(5), "genesis={genesis}");
+        }
+    }
+
+    /// An OUTBOUND connection to a peer that is not a local root breaks
+    /// LocalRootsOnly (unchanged: it was untrusted before too).
+    #[test]
+    fn haa_local_roots_only_outbound_non_local_root_is_untrusted() {
+        for genesis in [false, true] {
+            let mut pm = pm_local_roots_only();
+            pm.set_genesis_mode(genesis);
+            add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
+            assert!(pm.haa_satisfied(5));
+            let other: SocketAddr = "203.0.113.7:3001".parse().unwrap();
+            pm.peer_connected(&other, ConnectionDirection::Outbound);
+            assert!(
+                !pm.haa_satisfied(5),
+                "genesis={genesis}: a warm outbound non-local-root peer"
+            );
+            pm.inner.promote_to_hot(&other);
+            assert!(
+                !pm.haa_satisfied(5),
+                "genesis={genesis}: a hot outbound non-local-root peer"
+            );
+        }
+    }
+
+    /// INBOUND peers are not in Haskell's outbound `establishedPeers`, so a
+    /// downstream peer connecting to a LocalRootsOnly node does not break it
+    /// (as `test_haa_ignores_inbound_peers` pins for the bootstrap branch).
+    #[test]
+    fn haa_local_roots_only_ignores_inbound_peers() {
+        let mut pm = pm_local_roots_only();
+        pm.set_genesis_mode(true);
+        add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
+        let downstream: SocketAddr = "127.0.0.1:3010".parse().unwrap();
+        pm.peer_connected(&downstream, ConnectionDirection::Inbound);
+        pm.inner.promote_to_hot(&downstream);
+        assert!(pm.haa_satisfied(5), "inbound downstream must be ignored");
+    }
+
+    /// `UseBootstrapPeers []` with no ledger peers and peer sharing off is
+    /// `LocalRootsOnly` too (`readAssociationMode`'s `null config` case).
+    #[test]
+    fn haa_empty_bootstrap_list_without_ledger_or_sharing_is_local_roots_only() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig {
+            peer_sharing_enabled: false,
+            use_ledger_peers: UseLedgerPeers::Dont,
+            use_bootstrap_peers: UseBootstrapPeers::UseBootstrapPeers { access_points: 0 },
+            ..PeerManagerConfig::default()
+        });
+        assert_eq!(pm.association_mode(), AssociationMode::LocalRootsOnly);
+        pm.set_genesis_mode(true);
+        add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
+        assert!(pm.haa_satisfied(5));
+    }
+
+    /// Unchanged: each input that makes the node `Unrestricted` takes the
+    /// devnet-producer peer set (one hot trustable local root, no BLPs) out
+    /// of the LocalRootsOnly branch, so it is NOT satisfied in Genesis mode
+    /// (BLP quorum branch, or bootstrap branch with no hot bootstrap peer)
+    /// — and a five-BLP quorum then satisfies the ledger-peer relay.
+    #[test]
+    fn haa_unrestricted_inputs_keep_the_old_branches() {
+        let cases = [
+            (
+                "relay with ledger peers",
+                UseLedgerPeers::Always,
+                false,
+                UseBootstrapPeers::DontUseBootstrapPeers,
+            ),
+            (
+                "peer sharing on",
+                UseLedgerPeers::Dont,
+                true,
+                UseBootstrapPeers::DontUseBootstrapPeers,
+            ),
+            (
+                "non-empty bootstrapPeers",
+                UseLedgerPeers::Dont,
+                false,
+                UseBootstrapPeers::UseBootstrapPeers { access_points: 1 },
+            ),
+        ];
+        for (name, l, ps, b) in cases {
+            let mut pm = NodePeerManager::new(PeerManagerConfig {
+                peer_sharing_enabled: ps,
+                use_ledger_peers: l,
+                use_bootstrap_peers: b,
+                ..PeerManagerConfig::default()
+            });
+            assert_eq!(
+                pm.association_mode(),
+                AssociationMode::Unrestricted,
+                "{name}"
+            );
+            pm.set_genesis_mode(true);
+            add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
+            assert!(!pm.haa_satisfied(5), "{name}: hot trustable root alone");
+            if b == UseBootstrapPeers::DontUseBootstrapPeers {
+                add_hot_blps(&mut pm, 0..5);
+                assert!(pm.haa_satisfied(5), "{name}: BLP quorum");
+            } else {
+                let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
+                pm.add_bootstrap_peer(boot);
+                pm.peer_connected(&boot, ConnectionDirection::Outbound);
+                pm.inner.promote_to_hot(&boot);
+                assert!(pm.haa_satisfied(5), "{name}: hot bootstrap peer");
+            }
         }
     }
 
@@ -2380,7 +2915,7 @@ mod tests {
     #[test]
     fn haa_bootstrap_branch_satisfied_with_zero_blps_both_modes() {
         for genesis in [false, true] {
-            let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+            let mut pm = pm_using_bootstrap_peers();
             pm.set_genesis_mode(genesis);
             let boot: SocketAddr = "3.74.40.92:3001".parse().unwrap();
             pm.add_bootstrap_peer(boot);
@@ -2413,6 +2948,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: true,
+            trustable: false,
         });
         pm.add_local_root_group(LocalRootGroupInfo {
             name: "bp-relays".into(),
@@ -2422,6 +2958,7 @@ mod tests {
             diffusion_mode: Some(DiffusionMode::InitiatorOnly),
             behind_firewall: false,
             advertise: false,
+            trustable: false,
         });
 
         // Relay inherits node-level default.
@@ -2456,6 +2993,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: true,
             advertise: false,
+            trustable: false,
         });
         pm.add_local_root_group(LocalRootGroupInfo {
             name: "normal-group".into(),
@@ -2465,6 +3003,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: true,
+            trustable: false,
         });
 
         assert!(pm.is_behind_firewall(&fw_addr));
@@ -2584,6 +3123,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: false,
         });
         pm.add_local_root_group(LocalRootGroupInfo {
             name: "external".into(),
@@ -2593,6 +3133,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: true,
+            trustable: false,
         });
 
         let ips = pm.static_topology_ips();
@@ -2777,6 +3318,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: false,
         });
         pm.peer_connected(&addr, ConnectionDirection::Inbound);
         assert_eq!(
@@ -3235,6 +3777,7 @@ mod tests {
             diffusion_mode: None,
             behind_firewall: false,
             advertise: false,
+            trustable: false,
         }
     }
 

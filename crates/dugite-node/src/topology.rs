@@ -2,6 +2,32 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Haskell `UseBootstrapPeers`: the topology `bootstrapPeers` field as
+/// CONFIGURED (null or absent = `DontUseBootstrapPeers`; any list, the empty
+/// list included, = `UseBootstrapPeers`), not the set of addresses it
+/// resolved to (cardano-diffusion 1.4.1.0
+/// `orphan-instances/Cardano/Network/OrphanInstances.hs` L38-40, L106).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseBootstrapPeers {
+    DontUseBootstrapPeers,
+    /// `access_points` is the length of the configured list; only its
+    /// emptiness matters (`readAssociationMode`'s `null config`).
+    UseBootstrapPeers {
+        access_points: usize,
+    },
+}
+
+/// cardano-node's warning when Genesis mode discards `bootstrapPeers`
+/// (cardano-node 11.2.4 `Configuration/TopologyP2P.hs` L124-130
+/// `genesisIncompatible`, with its `createMsg` prefix).
+pub const GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS: &str =
+    "Cardano.Node.Configuration.Topology.readTopologyFile: Bootstrap peers (field \
+     'bootstrapPeers') are not compatible with Genesis syncing mode, \
+     reverting to 'DontUseBootstrapPeers'. Big ledger peers will be leveraged for \
+     decentralized syncing - it is recommended to provide an up-to-date big ledger peer \
+     snapshot file (field 'peerSnapshotFile' in topology configuration) to facilitate this \
+     process.";
+
 /// Network topology configuration (compatible with cardano-node P2P format)
 ///
 /// Supports the full cardano-node 10.x+ topology format including:
@@ -145,7 +171,11 @@ pub struct TopologyPeer {
     pub address: String,
     pub port: u16,
     /// Topology source category for this peer
-    pub _source: TopologyPeerSource,
+    pub source: TopologyPeerSource,
+    /// Exercised by the `test_detailed_peers` unit test; no production reader.
+    /// The HAA reads local-root trust from `LocalRootGroupInfo::trustable`
+    /// and the bootstrap set from `source == Bootstrap`.
+    #[allow(dead_code)]
     pub trustable: bool,
     /// Exercised directly by the `test_detailed_peers` unit test below; no
     /// production reader currently consults it. The live PeerSharing gate
@@ -259,7 +289,7 @@ impl Topology {
             peers.push(TopologyPeer {
                 address: p.addr.clone(),
                 port: p.port,
-                _source: TopologyPeerSource::Producer,
+                source: TopologyPeerSource::Producer,
                 trustable: false,
                 advertise: false,
                 _behind_firewall: false,
@@ -272,7 +302,7 @@ impl Topology {
                 peers.push(TopologyPeer {
                     address: bp.address.clone(),
                     port: bp.port,
-                    _source: TopologyPeerSource::Bootstrap,
+                    source: TopologyPeerSource::Bootstrap,
                     trustable: true,
                     advertise: false,
                     _behind_firewall: false,
@@ -286,7 +316,7 @@ impl Topology {
                 peers.push(TopologyPeer {
                     address: ap.address.clone(),
                     port: ap.port,
-                    _source: TopologyPeerSource::LocalRoot,
+                    source: TopologyPeerSource::LocalRoot,
                     trustable: group.trustable,
                     advertise: group.advertise,
                     _behind_firewall: group.is_behind_firewall(),
@@ -300,7 +330,7 @@ impl Topology {
                 peers.push(TopologyPeer {
                     address: ap.address.clone(),
                     port: ap.port,
-                    _source: TopologyPeerSource::PublicRoot,
+                    source: TopologyPeerSource::PublicRoot,
                     trustable: false,
                     advertise: root.advertise,
                     _behind_firewall: false,
@@ -316,6 +346,50 @@ impl Topology {
         match self.use_ledger_after_slot {
             Some(slot) if slot >= 0 => current_slot >= slot as u64,
             _ => false,
+        }
+    }
+
+    /// Haskell `UseBootstrapPeers`: a null or absent `bootstrapPeers` is
+    /// `DontUseBootstrapPeers`; any list, the empty list included, is
+    /// `UseBootstrapPeers` (cardano-diffusion 1.4.1.0
+    /// `orphan-instances/Cardano/Network/OrphanInstances.hs` L38-40, L106).
+    pub fn use_bootstrap_peers(&self) -> UseBootstrapPeers {
+        match &self.bootstrap_peers {
+            None => UseBootstrapPeers::DontUseBootstrapPeers,
+            Some(aps) => UseBootstrapPeers::UseBootstrapPeers {
+                access_points: aps.len(),
+            },
+        }
+    }
+
+    /// cardano-node's Genesis-mode treatment of `bootstrapPeers` (cardano-node
+    /// 11.2.4 `Configuration/TopologyP2P.hs` `readTopologyFile` L104-108,
+    /// L139-140):
+    ///
+    /// ```text
+    /// if isGenesisCompatible ncConsensusMode extraConfig
+    ///    then pure topology
+    ///    else do traceWith tracer (NetworkConfigUpdateWarning genesisIncompatible)
+    ///            pure topology{extraConfig = DontUseBootstrapPeers}
+    /// isGenesisCompatible GenesisMode UseBootstrapPeers{} = False
+    /// isGenesisCompatible _ _ = True
+    /// ```
+    ///
+    /// In Genesis mode any `bootstrapPeers` list, the empty list included, is
+    /// replaced by `DontUseBootstrapPeers`: the bootstrap peers are not dialed,
+    /// not trusted and not in the HAA. `readTopologyFile` does this AFTER
+    /// `isValidTrustedPeerConfiguration` (L62-63), so an invalid
+    /// `bootstrapPeers: []` is still rejected by [`Self::load`] first, and on
+    /// the SIGHUP reload too (`Run.hs` L721 reads through the same function).
+    ///
+    /// Returns whether a `bootstrapPeers` setting was discarded, so the caller
+    /// can log cardano-node's warning ([`GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS`]).
+    pub fn discard_bootstrap_peers_in_genesis(&mut self, genesis_mode: bool) -> bool {
+        if genesis_mode && self.bootstrap_peers.is_some() {
+            self.bootstrap_peers = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -444,17 +518,17 @@ mod tests {
         assert_eq!(detailed.len(), 3);
 
         // Bootstrap peer is trusted
-        assert_eq!(detailed[0]._source, TopologyPeerSource::Bootstrap);
+        assert_eq!(detailed[0].source, TopologyPeerSource::Bootstrap);
         assert!(detailed[0].trustable);
 
         // Local root peer
-        assert_eq!(detailed[1]._source, TopologyPeerSource::LocalRoot);
+        assert_eq!(detailed[1].source, TopologyPeerSource::LocalRoot);
         assert!(detailed[1].trustable);
         assert!(detailed[1].advertise);
         assert!(detailed[1]._behind_firewall);
 
         // Public root
-        assert_eq!(detailed[2]._source, TopologyPeerSource::PublicRoot);
+        assert_eq!(detailed[2].source, TopologyPeerSource::PublicRoot);
         assert!(!detailed[2].trustable);
     }
 
@@ -766,5 +840,83 @@ mod tests {
         ] {
             load_json(json).unwrap_or_else(|e| panic!("{json}: {e:#}"));
         }
+    }
+
+    /// cardano-node's `readTopologyFile` Genesis revert
+    /// (`isGenesisCompatible GenesisMode UseBootstrapPeers{} = False`): in
+    /// Genesis mode any `bootstrapPeers` list, the empty one included, becomes
+    /// `DontUseBootstrapPeers` and is no longer a peer; in Praos mode, and with
+    /// no list, nothing changes. Validation runs first: an invalid empty list
+    /// is still rejected by `load`.
+    #[test]
+    fn genesis_mode_discards_any_bootstrap_peers_list() {
+        let with = |list: &str| {
+            load_json(&format!(
+                r#"{{ "bootstrapPeers": {list}, "publicRoots": [],
+                     "localRoots": [{{ "accessPoints": [{{ "address": "10.0.0.1", "port": 3001 }}],
+                                      "valency": 1, "trustable": true }}] }}"#
+            ))
+            .unwrap()
+        };
+        for list in [r#"[{ "address": "10.0.0.2", "port": 3001 }]"#, "[]"] {
+            let mut genesis = with(list);
+            assert!(genesis.discard_bootstrap_peers_in_genesis(true), "{list}");
+            assert_eq!(
+                genesis.use_bootstrap_peers(),
+                UseBootstrapPeers::DontUseBootstrapPeers
+            );
+            assert!(genesis
+                .detailed_peers()
+                .iter()
+                .all(|p| p.source != TopologyPeerSource::Bootstrap));
+
+            let mut praos = with(list);
+            assert!(!praos.discard_bootstrap_peers_in_genesis(false), "{list}");
+            assert_eq!(
+                praos.use_bootstrap_peers(),
+                with(list).use_bootstrap_peers()
+            );
+        }
+        let mut none = with("null");
+        assert!(!none.discard_bootstrap_peers_in_genesis(true));
+        assert_eq!(
+            none.use_bootstrap_peers(),
+            UseBootstrapPeers::DontUseBootstrapPeers
+        );
+
+        // Validated before the revert: an empty list with no trustable local
+        // root is rejected in either mode.
+        assert!(
+            load_json(r#"{ "bootstrapPeers": [], "localRoots": [], "publicRoots": [] }"#).is_err()
+        );
+    }
+
+    /// `bootstrapPeers` → Haskell `UseBootstrapPeers`: null or absent is
+    /// `DontUseBootstrapPeers`; a list, even an empty one, is
+    /// `UseBootstrapPeers` with that many access points.
+    #[test]
+    fn use_bootstrap_peers_follows_haskell_parsing() {
+        let parse = |field: &str| -> UseBootstrapPeers {
+            let json = format!(r#"{{"localRoots": [], "publicRoots": []{field}}}"#);
+            serde_json::from_str::<Topology>(&json)
+                .unwrap()
+                .use_bootstrap_peers()
+        };
+        assert_eq!(parse(""), UseBootstrapPeers::DontUseBootstrapPeers);
+        assert_eq!(
+            parse(r#", "bootstrapPeers": null"#),
+            UseBootstrapPeers::DontUseBootstrapPeers
+        );
+        assert_eq!(
+            parse(r#", "bootstrapPeers": []"#),
+            UseBootstrapPeers::UseBootstrapPeers { access_points: 0 }
+        );
+        assert_eq!(
+            parse(
+                r#", "bootstrapPeers": [{"address": "backbone.cardano.iog.io", "port": 3001},
+                                         {"address": "backbone.mainnet.emurgornd.com", "port": 3001}]"#
+            ),
+            UseBootstrapPeers::UseBootstrapPeers { access_points: 2 }
+        );
     }
 }
