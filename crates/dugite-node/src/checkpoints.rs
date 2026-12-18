@@ -14,7 +14,7 @@
 //! `Praos::validate_header`, the one function that reads the map, has no production caller,
 //! and the `validate_header_full*` family the sync path runs never consults it. The file is
 //! loaded, its hash pinned, and the map installed, but nothing is enforced; startup says so
-//! ([`NOT_ENFORCED_WARNING`]).
+//! ([`NOT_ENFORCED_WARNING`]; the test is `tests/checkpoints_warning.rs`).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -95,49 +95,6 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, content).unwrap();
         p
-    }
-
-    /// A configured checkpoints file is loaded but not enforced; the node says so at startup.
-    #[test]
-    fn loading_a_checkpoints_file_warns_that_they_are_not_enforced() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
-            type Writer = Buf;
-            fn make_writer(&'a self) -> Buf {
-                self.clone()
-            }
-        }
-        let buf = Buf::default();
-        let sub = tracing_subscriber::fmt()
-            .with_writer(buf.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::WARN)
-            .finish();
-        let dir = tempfile::tempdir().unwrap();
-        let hash = "00".repeat(32);
-        let p = write(
-            dir.path(),
-            "cp.json",
-            &format!(r#"{{"checkpoints":[{{"blockNo":1000,"hash":"{hash}"}}]}}"#),
-        );
-        let map = tracing::subscriber::with_default(sub, || load_checkpoints(&p, None).unwrap());
-        assert_eq!(map.len(), 1);
-        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(out.contains("WARN"), "{out}");
-        assert!(out.contains(NOT_ENFORCED_WARNING), "{out}");
-        assert!(out.contains("checkpoints=1"), "{out}");
-        assert!(!out.contains('#'), "no issue number in the log text: {out}");
     }
 
     #[test]

@@ -277,6 +277,12 @@ fn the_deployment_mounts_the_snapshot_beside_the_topology() {
         "{text}"
     );
     assert!(text.contains("subPath: peer-snapshot.json"), "{text}");
+    // Both ConfigMap files are mounted read-only.
+    for sub in ["subPath: topology.json", "subPath: peer-snapshot.json"] {
+        let at = text.find(sub).unwrap_or_else(|| panic!("no {sub}: {text}"));
+        let next = text[at + sub.len()..].lines().nth(1).unwrap_or("").trim();
+        assert_eq!(next, "readOnly: true", "{sub} is not mounted read-only: {text}");
+    }
 }
 
 /// A chart value reaches the config under the key the node reads; unset values write nothing
