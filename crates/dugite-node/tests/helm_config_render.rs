@@ -11,6 +11,7 @@
 //! Needs the `helm` binary. A machine without one must say so with `DUGITE_SKIP_HELM_TESTS=1`;
 //! a missing binary is never a silent pass.
 
+use dugite_node::config::NodeConfig;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -34,9 +35,9 @@ fn skip_helm_tests(ci: bool, skip: bool) -> Result<bool, String> {
     Ok(skip)
 }
 
-/// `helm template` of the network ConfigMap with `sets`, its `config.json` parsed.
+/// `helm template t charts/dugite-node` with `sets`, as `Ok(stdout)` or `Err(stderr)`.
 /// `None` when the opt-out is set.
-fn render(network: &str, sets: &[&str]) -> Option<Value> {
+fn helm(network: &str, sets: &[&str], show_only: Option<&str>) -> Option<Result<String, String>> {
     if skip_helm_tests(
         std::env::var_os("CI").is_some(),
         std::env::var_os("DUGITE_SKIP_HELM_TESTS").is_some(),
@@ -49,30 +50,57 @@ fn render(network: &str, sets: &[&str]) -> Option<Value> {
     cmd.arg("template")
         .arg("t")
         .arg(repo().join("charts/dugite-node"))
-        .args(["--set", &format!("network.name={network}")])
-        .args(["--show-only", "templates/configmap-network.yaml"]);
+        .args(["--set", &format!("network.name={network}")]);
+    if let Some(t) = show_only {
+        cmd.args(["--show-only", t]);
+    }
     for s in sets {
         cmd.args(["--set", s]);
     }
     let out = cmd.output().unwrap_or_else(|e| {
         panic!("cannot run `helm` ({e}); install it or set DUGITE_SKIP_HELM_TESTS=1")
     });
-    assert!(
-        out.status.success(),
-        "helm template failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8(out.stdout).unwrap();
-    // The block scalar after `config.json: |`, indented four spaces.
+    Some(if out.status.success() {
+        Ok(String::from_utf8(out.stdout).unwrap())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    })
+}
+
+/// The block scalar after `  <key>: |` in a ConfigMap render, indented four spaces, parsed.
+fn data_block(text: &str, key: &str) -> Value {
+    let header = format!("  {key}: |");
     let body: Vec<&str> = text
         .lines()
-        .skip_while(|l| l.trim_end() != "  config.json: |")
+        .skip_while(|l| l.trim_end() != header)
         .skip(1)
-        .take_while(|l| l.starts_with("    "))
-        .map(|l| &l[4..])
+        .take_while(|l| l.starts_with("    ") || l.is_empty())
+        .map(|l| l.get(4..).unwrap_or(""))
         .collect();
-    assert!(!body.is_empty(), "no config.json in the render:\n{text}");
-    Some(serde_json::from_str(&body.join("\n")).expect("the rendered config.json is JSON"))
+    assert!(!body.is_empty(), "no {key} in the render:\n{text}");
+    serde_json::from_str(&body.join("\n")).unwrap_or_else(|e| panic!("{key} is not JSON: {e}"))
+}
+
+/// `helm template` of the network ConfigMap with `sets`, its `config.json` parsed, and
+/// checked to be a configuration dugite's own reader accepts.
+/// `None` when the opt-out is set.
+fn render(network: &str, sets: &[&str]) -> Option<Value> {
+    let text = helm(network, sets, Some("templates/configmap-network.yaml"))?
+        .unwrap_or_else(|e| panic!("helm template failed: {e}"));
+    let config = data_block(&text, "config.json");
+    NodeConfig::from_document(config.clone())
+        .unwrap_or_else(|e| panic!("dugite refuses the rendered {network} config {sets:?}: {e:#}"));
+    Some(config)
+}
+
+/// The topology ConfigMap's two files, parsed.
+fn render_topology(network: &str, sets: &[&str]) -> Option<(Value, Value)> {
+    let text = helm(network, sets, Some("templates/configmap.yaml"))?
+        .unwrap_or_else(|e| panic!("helm template failed: {e}"));
+    Some((
+        data_block(&text, "topology.json"),
+        data_block(&text, "peer-snapshot.json"),
+    ))
 }
 
 fn shipped(network: &str) -> Value {
@@ -160,10 +188,13 @@ fn the_default_render_is_the_shipped_release_config() {
     assert_eq!(checked, NETWORKS.len());
 }
 
-/// 11.2.4 does not enable experimental hard forks on any network; the chart renders that, and
-/// only the chart value turns it on.
+/// 11.2.4 does not enable experimental hard forks on any network, and the chart renders
+/// that. `true` is refused at render time: cardano-node (`cardano-config` `Testing.hs`
+/// `finalizeTesting`) and dugite (`read_testing`) both refuse the flag without a Dijkstra
+/// genesis, which the image does not ship, so rendering it would be a config the node cannot
+/// start on.
 #[test]
-fn experimental_hard_forks_are_off_unless_the_chart_value_turns_them_on() {
+fn experimental_hard_forks_are_off_and_the_chart_value_cannot_turn_them_on() {
     let Some(off) = render("preview", &[]) else {
         return;
     };
@@ -179,11 +210,73 @@ fn experimental_hard_forks_are_off_unless_the_chart_value_turns_them_on() {
             "{net}"
         );
     }
-    let on = render("preview", &["experimentalHardForksEnabled=true"]).unwrap();
-    assert_eq!(
-        on["Configuration"]["Testing"]["ExperimentalHardForksEnabled"],
-        json!(true)
+    let on = helm("preview", &["experimentalHardForksEnabled=true"], None).unwrap();
+    let err = on.expect_err("the chart renders a config the node refuses");
+    assert!(
+        err.contains("experimentalHardForksEnabled") && err.contains("Dijkstra"),
+        "{err}"
     );
+}
+
+/// Default topology: the release's, `peerSnapshotFile` included, with the release's snapshot
+/// beside it; the Genesis-mode chart has the big ledger peers it needs. Set values replace
+/// only their own key.
+#[test]
+fn the_default_topology_is_the_shipped_one_with_its_peer_snapshot() {
+    for net in NETWORKS {
+        let Some((topology, snapshot)) = render_topology(net, &[]) else {
+            return;
+        };
+        let dir = repo().join("config").join(net);
+        let file = |f: &str| -> Value {
+            serde_json::from_slice(&std::fs::read(dir.join(f)).unwrap()).unwrap()
+        };
+        assert_eq!(topology, file("topology.json"), "{net} topology");
+        assert_eq!(snapshot, file("peer-snapshot.json"), "{net} peer snapshot");
+        // The topology names the snapshot relative to itself, so the snapshot is mounted
+        // beside it.
+        assert_eq!(topology["peerSnapshotFile"], json!("peer-snapshot.json"));
+    }
+    let (set, _) = render_topology(
+        "mainnet",
+        &[
+            "topology.useLedgerAfterSlot=5",
+            "topology.bootstrapPeers[0].address=x.example",
+        ],
+    )
+    .unwrap();
+    assert_eq!(set["useLedgerAfterSlot"], json!(5));
+    assert_eq!(set["bootstrapPeers"][0]["address"], json!("x.example"));
+    assert_eq!(set["peerSnapshotFile"], json!("peer-snapshot.json"));
+    assert_eq!(
+        set["publicRoots"],
+        shipped_topology("mainnet")["publicRoots"]
+    );
+}
+
+fn shipped_topology(network: &str) -> Value {
+    serde_json::from_slice(
+        &std::fs::read(repo().join("config").join(network).join("topology.json")).unwrap(),
+    )
+    .unwrap()
+}
+
+/// The deployment mounts the snapshot where the topology's relative `peerSnapshotFile` finds it.
+#[test]
+fn the_deployment_mounts_the_snapshot_beside_the_topology() {
+    let Some(text) = helm("mainnet", &[], Some("templates/deployment.yaml")) else {
+        return;
+    };
+    let text = text.unwrap();
+    assert!(
+        text.contains("mountPath: /etc/dugite/topology.json"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mountPath: /etc/dugite/peer-snapshot.json"),
+        "{text}"
+    );
+    assert!(text.contains("subPath: peer-snapshot.json"), "{text}");
 }
 
 /// A chart value reaches the config under the key the node reads; unset values write nothing

@@ -804,6 +804,25 @@ pub fn node_role() -> NodeRole {
     NODE_ROLE.get().copied().unwrap_or(NodeRole::Relay)
 }
 
+impl NodeConfig {
+    /// The configuration read the way `run_node` reads it: the node's role is recorded from
+    /// its protocol-file arguments first (so this read and every later one, the SIGHUP reload
+    /// included, give a producer a producer's peer-target defaults), then the file is loaded.
+    pub fn load_for_startup(
+        path: &Path,
+        kes_key: Option<&Path>,
+        vrf_key: Option<&Path>,
+        operational_certificate: Option<&Path>,
+    ) -> Result<Self> {
+        set_node_role(NodeRole::from_protocol_files(
+            kes_key,
+            vrf_key,
+            operational_certificate,
+        ));
+        Self::load(path)
+    }
+}
+
 /// `Ouroboros.defaultDeadlineTargets` (ouroboros-network 2.1.1.0, revision f4bf3dd0,
 /// `Ouroboros/Network/Diffusion/Configuration.hs` L64-75) is the only default that depends on
 /// the role:
@@ -1110,7 +1129,8 @@ impl NodeConfig {
     ///
     /// `maxMajorProtVer` is derived from this: nodes that claim ProtVer 11 will accept
     /// blocks with on-chain ProtVer <= 11; those claiming ProtVer 12 accept <= 12.
-    /// For preview testnet (Dijkstra active, ProtVer 12), set ExperimentalHardForksEnabled=true.
+    /// cardano-node 11.2.4 ships `ExperimentalHardForksEnabled: false` on every network, preview
+    /// included; `true` also needs a Dijkstra genesis (`config_envelope::read_testing`).
     pub fn node_protocol_version(&self) -> ProtocolVersion {
         if self.experimental_hard_forks_enabled {
             ProtocolVersion {

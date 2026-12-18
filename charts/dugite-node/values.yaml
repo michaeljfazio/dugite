@@ -86,27 +86,24 @@ rpc:
 
 # -- Topology configuration
 topology:
-  # -- Bootstrap peers for initial connection
-  bootstrapPeers:
-    - address: preview-node.play.dev.cardano.org
-      port: 3001
-  # -- Local roots (e.g., your own block producer)
-  localRoots: []
+  # The base is cardano-node 11.2.4's topology for `network.name`, with its peer snapshot
+  # (`peerSnapshotFile`, mounted beside the topology). A key set below replaces that key;
+  # null leaves the release's value.
+  # -- Bootstrap peers (list of {address, port}). null = the release's.
+  bootstrapPeers: null
+  # -- Local roots (e.g., your own block producer). null = the release's (one empty group).
+  localRoots: null
   #  - accessPoints:
   #      - address: producer.internal
   #        port: 3001
   #    advertise: false
   #    trustable: true
   #    valency: 1
-  # -- Public roots for peer discovery
-  publicRoots:
-    - accessPoints:
-        - address: preview-node.play.dev.cardano.org
-          port: 3001
-      advertise: false
-  # -- Slot after which to use ledger-based peer discovery.
-  # cardano-node 11.2.4's: mainnet=200620811, preview=125712163, preprod=136598413.
-  useLedgerAfterSlot: 125712163
+  # -- Public roots for peer discovery. null = the release's (none).
+  publicRoots: null
+  # -- Slot after which to use ledger-based peer discovery. null = the release's
+  # (mainnet=200620811, preview=125712163, preprod=136598413).
+  useLedgerAfterSlot: null
 
 # -- Mithril snapshot import for fast initial sync
 mithril:
@@ -132,8 +129,7 @@ logging:
   noColor: true
 
 # -- Peer governor tuning (advanced). Empty = not written to the config, so the node's
-# defaults apply. Keys: churnIntervalNormalSecs (3300), churnIntervalSyncSecs (900),
-# stallDemotionCycles (6), errorDemotionThreshold (5).
+# defaults apply. Keys: churnIntervalNormalSecs (3300), churnIntervalSyncSecs (900).
 peerGovernor: {}
 
 # -- Ledger / sync configuration
@@ -150,9 +146,9 @@ ledger:
 # low-memory (8GB), or minimal (4GB). Tune alongside `resources.limits.memory`.
 storageProfile: high-memory
 
-# -- Consensus mode override: "praos" (default) or "genesis".
-# When set, the value is passed via `--consensus-mode` (#535 — the JSON
-# config field is not yet wired through to the runtime gate).
+# -- Consensus mode override: "praos" or "genesis". Empty = the config's own
+# `Consensus.ConsensusMode`, which is `GenesisMode` on every network (cardano-node 11.2.4's).
+# When set, the value is passed via `--consensus-mode` and wins over the config.
 consensusMode: ""
 
 # -- Liveness threshold in seconds — /live returns 503 when no block has

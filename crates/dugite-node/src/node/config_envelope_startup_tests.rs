@@ -480,3 +480,38 @@ async fn an_envelope_with_start_as_non_producing_node_does_not_forge() {
         "Configuration.Protocol.StartAsNonProducingNode: true must disable forging"
     );
 }
+
+/// Every shipped topology and peer snapshot goes through the parsers the node uses, and the
+/// snapshot the topology names is found where the node looks for it (beside the topology).
+/// A byte-exact copy of the release that the node cannot read is no copy at all.
+#[test]
+fn the_shipped_topologies_and_peer_snapshots_parse() {
+    for network in ["mainnet", "preview", "preprod"] {
+        let dir = repo_root().join("config").join(network);
+        let topology = crate::topology::Topology::load(&dir.join("topology.json"))
+            .unwrap_or_else(|e| panic!("{network} topology: {e:#}"));
+        assert!(
+            topology
+                .bootstrap_peers
+                .as_ref()
+                .is_some_and(|b| !b.is_empty()),
+            "{network}: the release lists bootstrap peers"
+        );
+        assert!(
+            topology.use_ledger_after_slot.is_some_and(|s| s > 0),
+            "{network}: the release's useLedgerAfterSlot"
+        );
+        let snapshot_name = topology
+            .peer_snapshot_file
+            .as_deref()
+            .unwrap_or_else(|| panic!("{network}: the release names a peerSnapshotFile"));
+        let entries = crate::gsm::load_peer_snapshot(&dir.join(snapshot_name))
+            .unwrap_or_else(|e| panic!("{network} peer snapshot: {e}"));
+        assert!(
+            entries.len() > 10,
+            "{network}: the snapshot yields {} big ledger peers",
+            entries.len()
+        );
+        assert!(entries.iter().all(|e| !e.host.is_empty() && e.port > 0));
+    }
+}

@@ -142,10 +142,10 @@ When `rpc.enabled` is true the deployment adds an `rpc` container port and the n
 ### Consensus mode (genesis sync) — #535
 
 ```yaml
-consensusMode: ""            # "" = praos (default); set "genesis" to opt in to Genesis sync
+consensusMode: ""            # "" = the config's ConsensusMode, GenesisMode on every network; "praos" or "genesis" overrides
 ```
 
-Currently the JSON config field `ConsensusMode` is not wired through to the runtime gate, so the chart passes the value via `--consensus-mode` on the CLI when set.
+The default Helm install runs **Genesis mode** (cardano-node 11.2.4's config for the network). `consensusMode` is passed via `--consensus-mode` when set and wins over the config; set `"praos"` to go back. Genesis mode is incomplete on main, so check the release notes before pointing a production node at it. The chart's topology is the release's too, with its peer snapshot mounted beside it, so a Genesis node has the big ledger peers it needs from the first start.
 
 ### Logging
 
@@ -169,17 +169,13 @@ This is passed via `--liveness-threshold-secs`. Set to 0 to make `/live` always 
 
 ```yaml
 topology:
-  bootstrapPeers:
-    - address: preview-node.play.dev.cardano.org
-      port: 3001
-  localRoots: []
-  publicRoots:
-    - accessPoints:
-        - address: preview-node.play.dev.cardano.org
-          port: 3001
-      advertise: false
-  useLedgerAfterSlot: 125712163   # mainnet=200620811, preview=125712163, preprod=136598413
+  bootstrapPeers: null           # null = the release's value for network.name
+  localRoots: null
+  publicRoots: null
+  useLedgerAfterSlot: null       # release: mainnet=200620811, preview=125712163, preprod=136598413
 ```
+
+The base is cardano-node 11.2.4's topology for the network, with its `peer-snapshot.json` mounted beside it (the topology's `peerSnapshotFile` names it). A key you set replaces that key; the rest stays the release's.
 
 ### Peer targets and governor tuning
 
@@ -198,8 +194,7 @@ network:
   targetEstablishedBigLedgerPeers: null
   targetKnownBigLedgerPeers: null
 
-peerGovernor: {}                    # node defaults: churn 3300 s normal / 900 s sync,
-                                    # stallDemotionCycles 6, errorDemotionThreshold 5
+peerGovernor: {}                    # node defaults: churn 3300 s normal / 900 s sync
 ```
 
 The network ConfigMap is cardano-node 11.2.4's own config for the network (shipped in the
@@ -290,8 +285,6 @@ topology:
       port: 3001
     - address: backbone.mainnet.cardanofoundation.org
       port: 3001
-    - address: backbone.mainnet.emurgornd.com
-      port: 3001
   localRoots:
     - accessPoints:
         - address: dugite-producer-dugite-node.default.svc.cluster.local
@@ -306,7 +299,7 @@ topology:
         - address: backbone.mainnet.cardanofoundation.org
           port: 3001
       advertise: false
-  useLedgerAfterSlot: 0
+  useLedgerAfterSlot: 200620811
 ```
 
 ### Relay with Prometheus Operator
@@ -469,9 +462,9 @@ grpcurl -plaintext localhost:50051 list
 | `ledger.replayLimit` | `null` | Max blocks to replay (`null` = unlimited) |
 | `ledger.pipelineDepth` | `150` | ChainSync pipeline depth |
 | `storageProfile` | `high-memory` | `ultra-memory` / `high-memory` / `low-memory` / `minimal` |
-| `consensusMode` | `""` | Set `"genesis"` to opt in to Genesis sync (#535) |
+| `consensusMode` | `""` | Empty = the config's `ConsensusMode` (`GenesisMode` on every network); `"praos"` or `"genesis"` overrides |
 | `livenessThresholdSecs` | `600` | `/live` returns 503 after this idle window |
-| `experimentalHardForksEnabled` | `false` | Signal PV 11 0 in forged headers |
+| `experimentalHardForksEnabled` | `false` | Must stay `false`: `true` fails the render (the node refuses `ExperimentalHardForksEnabled` without a Dijkstra genesis, which the image does not ship) |
 | `persistence.enabled` | `true` | Enable persistent storage |
 | `persistence.size` | `100Gi` | Volume size |
 | `persistence.storageClass` | `""` | Blank = cluster default |

@@ -8,8 +8,7 @@ The topology file defines the peers that the node connects to. Dugite supports t
 {
   "bootstrapPeers": [
     { "address": "backbone.cardano.iog.io", "port": 3001 },
-    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 },
-    { "address": "backbone.mainnet.emurgornd.com", "port": 3001 }
+    { "address": "backbone.mainnet.cardanofoundation.org", "port": 3001 }
   ],
   "localRoots": [
     {

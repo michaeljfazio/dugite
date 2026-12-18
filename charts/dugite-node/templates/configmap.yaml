@@ -1,3 +1,16 @@
+{{/*
+  Topology. The base is cardano-node 11.2.4's own topology for the network, shipped as
+  files/<network>-topology.json with its peer snapshot files/<network>-peer-snapshot.json
+  (copies of config/<network>/, held equal by test). The topology names the snapshot
+  relative to itself (`peerSnapshotFile`), so the snapshot is mounted beside it. A topology
+  value that is set replaces that key of the shipped topology; unset values change nothing.
+*/}}
+{{- $name := .Values.network.name -}}
+{{- $topo := (.Files.Get (printf "files/%s-topology.json" $name)) | fromJson -}}
+{{- if not (kindIs "invalid" .Values.topology.bootstrapPeers) -}}{{- $_ := set $topo "bootstrapPeers" .Values.topology.bootstrapPeers -}}{{- end -}}
+{{- if not (kindIs "invalid" .Values.topology.localRoots) -}}{{- $_ := set $topo "localRoots" .Values.topology.localRoots -}}{{- end -}}
+{{- if not (kindIs "invalid" .Values.topology.publicRoots) -}}{{- $_ := set $topo "publicRoots" .Values.topology.publicRoots -}}{{- end -}}
+{{- if not (kindIs "invalid" .Values.topology.useLedgerAfterSlot) -}}{{- $_ := set $topo "useLedgerAfterSlot" (.Values.topology.useLedgerAfterSlot | int64) -}}{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -6,19 +19,6 @@ metadata:
     {{- include "dugite-node.labels" . | nindent 4 }}
 data:
   topology.json: |
-    {
-      "bootstrapPeers": {{ .Values.topology.bootstrapPeers | toJson }},
-      "localRoots": [
-        {{- range $i, $root := .Values.topology.localRoots }}
-        {{- if $i }},{{ end }}
-        {
-          "accessPoints": {{ $root.accessPoints | toJson }},
-          "advertise": {{ $root.advertise | default false }},
-          "trustable": {{ $root.trustable | default false }},
-          "valency": {{ $root.valency | default 1 }}
-        }
-        {{- end }}
-      ],
-      "publicRoots": {{ .Values.topology.publicRoots | toJson }},
-      "useLedgerAfterSlot": {{ .Values.topology.useLedgerAfterSlot | int64 }}
-    }
+    {{- $topo | toPrettyJson | nindent 4 }}
+  peer-snapshot.json: |
+    {{- (.Files.Get (printf "files/%s-peer-snapshot.json" $name)) | nindent 4 }}

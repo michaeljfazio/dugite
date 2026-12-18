@@ -19,6 +19,7 @@
 //! bootstrap peer too many, and a peer snapshot 14.9M slots older.
 
 use dugite_node::config::NodeConfig;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -177,17 +178,88 @@ fn mainnet_and_preview_ship_the_release_checkpoints_and_preprod_none() {
 #[test]
 fn the_helm_chart_files_are_the_shipped_configs_byte_for_byte() {
     for net in NETWORKS {
-        let chart = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../charts/dugite-node/files")
-            .join(format!("{net}-config.json"));
-        let shipped = config_dir().join(net).join("config.json");
-        assert_eq!(
-            sha256_hex(
-                &std::fs::read(&chart).unwrap_or_else(|e| panic!("{}: {e}", chart.display()))
-            ),
-            sha256_hex(&std::fs::read(&shipped).unwrap()),
-            "charts/dugite-node/files/{net}-config.json differs from config/{net}/config.json"
+        for (chart_name, shipped_name) in [
+            ("config", "config.json"),
+            ("topology", "topology.json"),
+            ("peer-snapshot", "peer-snapshot.json"),
+        ] {
+            let chart = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../charts/dugite-node/files")
+                .join(format!("{net}-{chart_name}.json"));
+            let shipped = config_dir().join(net).join(shipped_name);
+            assert_eq!(
+                sha256_hex(
+                    &std::fs::read(&chart).unwrap_or_else(|e| panic!("{}: {e}", chart.display()))
+                ),
+                sha256_hex(&std::fs::read(&shipped).unwrap()),
+                "charts/dugite-node/files/{net}-{chart_name}.json differs from config/{net}/{shipped_name}"
+            );
+        }
+    }
+}
+
+/// A row with a stated difference is checked for THAT difference and no other: undoing the
+/// stated edit must give back the release file's bytes (its pinned release sha256), so a
+/// further edit hidden behind a refreshed pin fails here.
+///
+/// - `config.json` of mainnet and preprod: `Configuration.MetricsPort` is the only addition.
+///   Removing it and writing the document the way cardano-node's file is written (two-space
+///   indent, sorted keys, trailing newline) gives the release bytes.
+/// - `preprod/cn-preprod-oracle-config.json`: only the Prometheus port moved to 12799.
+#[test]
+fn a_stated_difference_is_the_only_difference() {
+    let (_, rows) = manifest();
+    let row = |p: &str| {
+        rows.iter()
+            .find(|r| r.shipped_path == p)
+            .unwrap_or_else(|| panic!("{p} is not in the manifest"))
+    };
+    for (net, port) in [("mainnet", 12800), ("preprod", 12799)] {
+        let p = format!("{net}/config.json");
+        let r = row(&p);
+        assert!(
+            r.difference.contains("MetricsPort"),
+            "{p}: {}",
+            r.difference
         );
+        let mut doc: Value =
+            serde_json::from_slice(&std::fs::read(config_dir().join(&p)).unwrap()).unwrap();
+        let removed = doc["Configuration"]
+            .as_object_mut()
+            .unwrap()
+            .remove("MetricsPort");
+        assert_eq!(removed, Some(Value::from(port)), "{p}");
+        let mut bytes = serde_json::to_vec_pretty(&doc).unwrap();
+        bytes.push(b'\n');
+        assert_eq!(
+            sha256_hex(&bytes),
+            r.release_sha,
+            "{p} without its MetricsPort is not the release file"
+        );
+    }
+    let p = "preprod/cn-preprod-oracle-config.json";
+    let r = row(p);
+    let text = String::from_utf8(std::fs::read(config_dir().join(p)).unwrap()).unwrap();
+    let undone = text.replace("127.0.0.1 12799", "127.0.0.1 12798");
+    assert_ne!(undone, text, "{p}: the stated port is not in the file");
+    assert_eq!(
+        sha256_hex(undone.as_bytes()),
+        r.release_sha,
+        "{p} with the port put back is not the release's config"
+    );
+    // Every other row is the release file itself.
+    for r in &rows {
+        if !matches!(
+            r.shipped_path.as_str(),
+            "mainnet/config.json" | "preprod/config.json" | "preprod/cn-preprod-oracle-config.json"
+        ) {
+            assert!(
+                r.difference.is_empty() && r.shipped_sha == r.release_sha,
+                "{}: unexpected stated difference: {}",
+                r.shipped_path,
+                r.difference
+            );
+        }
     }
 }
 

@@ -9,7 +9,7 @@
 //! The resulting map is installed on `OuroborosPraos` with `set_checkpoints`.
 //!
 //! cardano-node REJECTS a header whose block number is checkpointed and whose hash differs
-//! (`validateIfCheckpoint`, called from `validateEnvelope`, ouroboros-consensus 5.4.0.1
+//! (`validateIfCheckpoint`, called from `validateEnvelope`, ouroboros-consensus 5.5.0.0
 //! `Ouroboros.Consensus.HeaderValidation`). dugite does NOT do that on the sync path:
 //! `Praos::validate_header`, the one function that reads the map, has no production caller,
 //! and the `validate_header_full*` family the sync path runs never consults it. The file is

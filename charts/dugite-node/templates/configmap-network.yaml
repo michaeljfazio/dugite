@@ -9,7 +9,7 @@
   absolute ones. Nothing else changes unless a value below is set:
 
     network.diffusionMode, network.peerSharing, network.target*  -> Configuration.Network
-    experimentalHardForksEnabled: true                            -> Configuration.Testing
+    experimentalHardForksEnabled: true                            -> refused (see below)
     logging.minSeverity / logging.rustLog, peerGovernor.*, rpc.*  -> dugite-only keys read
     from inside Configuration (config_envelope.rs DUGITE_EXTENSION_KEYS)
     metrics.port                                                  -> Configuration.MetricsPort
@@ -40,17 +40,14 @@
 {{- end -}}
 {{- if not $net -}}{{- $_ := unset $c "Network" -}}{{- end -}}
 {{- if .Values.experimentalHardForksEnabled -}}
-{{- if not (hasKey $c "Testing") -}}{{- $_ := set $c "Testing" (dict) -}}{{- end -}}
-{{- $_ := set $c.Testing "ExperimentalHardForksEnabled" true -}}
+{{- fail "experimentalHardForksEnabled: true cannot be rendered: cardano-node and dugite both refuse a config with Testing.ExperimentalHardForksEnabled true and no Dijkstra genesis (cardano-config Testing.hs finalizeTesting), and this image ships none. Leave it false." -}}
 {{- end -}}
 {{- with .Values.logging.minSeverity -}}{{- $_ := set $c "MinSeverity" . -}}{{- end -}}
 {{- with .Values.logging.rustLog -}}{{- $_ := set $c "LogDirective" . -}}{{- end -}}
 {{- with .Values.peerGovernor -}}
 {{- range $pair := list
       (list "churnIntervalNormalSecs" "ChurnIntervalNormalSecs")
-      (list "churnIntervalSyncSecs" "ChurnIntervalSyncSecs")
-      (list "stallDemotionCycles" "StallDemotionCycles")
-      (list "errorDemotionThreshold" "ErrorDemotionThreshold") -}}
+      (list "churnIntervalSyncSecs" "ChurnIntervalSyncSecs") -}}
 {{- if hasKey $.Values.peerGovernor (index $pair 0) -}}{{- $_ := set $c (index $pair 1) (index $.Values.peerGovernor (index $pair 0)) -}}{{- end -}}
 {{- end -}}
 {{- end -}}
