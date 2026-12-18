@@ -2554,6 +2554,23 @@ mod tests {
         assert_eq!(s, 129_600, "Mainnet genesis window should be 129_600 slots");
     }
 
+    /// The genesis window is `computeStabilityWindow k asc` for the genesis's own exact
+    /// coefficient (cardano-ledger `Shelley/StabilityWindow.hs` L18-21), not a 1/20 default.
+    #[test]
+    fn test_genesis_window_size_uses_the_genesis_coefficient() {
+        for (f, want) in [
+            ((1u64, 10u64), 64_800u64),
+            ((1, 3), 19_440),
+            ((499_999, 10_000_000), 129_601),
+        ] {
+            assert_eq!(
+                GenesisDensityComparator::window_size_from_params(2160, f),
+                want,
+                "f = {f:?}"
+            );
+        }
+    }
+
     #[test]
     fn test_genesis_window_size_zero_f() {
         // Zero active slot coefficient should not panic

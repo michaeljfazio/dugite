@@ -5201,6 +5201,17 @@ mod tests {
             exact_ratio_from_json_text(r#"{"numerator": 1, "denominator": 18446744073709551617}"#),
             None
         );
+        // The `PositiveUnitInterval` floor `1 % 10^19` (`positiveIntervalEpsilon`), reachable
+        // only through the object spelling: the floor itself loads, one denominator past it
+        // (still a Word64) is "outside of bounds".
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1, "denominator": 10000000000000000000}"#),
+            Some((1, 10_000_000_000_000_000_000))
+        );
+        assert_eq!(
+            exact_ratio_from_json_text(r#"{"numerator": 1, "denominator": 10000000000000000001}"#),
+            None
+        );
     }
 
     // ── slot_to_utc (additional coverage) ────────────────────────────────────
