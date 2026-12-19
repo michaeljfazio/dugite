@@ -1,0 +1,79 @@
+# cargo-audit configuration (format of cargo-audit 0.23.0, the version CI pins).
+#
+# The Dependency Audit job in .github/workflows/code-scanning.yml runs
+# `cargo audit --deny warnings` on Cargo.lock and fuzz/Cargo.lock. Any
+# vulnerability, unmaintained, unsound or yanked finding fails it.
+#
+# Rules for this list:
+# - Every entry names one advisory ID, a one-line reason, and an OPEN issue
+#   that owns its removal. Nothing is ignored without an open issue.
+# - Only IDs that cargo-audit actually reports are listed. There are no
+#   blanket ignores by warning kind.
+# - Remove an entry in the same PR that clears the advisory.
+# - Yanked crates cannot be ignored here (cargo-audit 0.23 has no per-crate
+#   yanked ignore): update the lockfile instead.
+
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3, AVX-512 IFMA scalar-mult bug. The IFMA backend is
+    # compiled only under cfg(nightly); all shipped builds are stable.
+    # Owners: https://github.com/michaeljfazio/dugite/issues/1880 (upgrade to 5.1+),
+    #         https://github.com/michaeljfazio/dugite/issues/1874 (nightly fuzz build).
+    "RUSTSEC-2026-0620",
+
+    # curve25519-dalek 3.2.0, timing in Scalar::sub on the VRF proving path
+    # (git fork used by vrf_dalek); needs the fork moved to >= 4.1.3.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1873
+    "RUSTSEC-2024-0344",
+
+    # crypto-bigint 0.5.5, timing variability. Used only by Plutus secp256k1
+    # verify builtins on public data.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1878
+    "RUSTSEC-2026-0387",
+
+    # imbl-sized-chunks 0.1.3, double free on panicking Drop; fix is 0.2.0
+    # (via imbl 7.0.2), not a lockfile-only patch of this crate.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1876
+    "RUSTSEC-2026-0292",
+
+    # tokio 1.52.3, AsyncFd I/O-safety unsoundness; no patched 1.52.x, the fix
+    # is tokio >= 1.53.3 (a minor bump). dugite does not call AsyncFd itself.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1877
+    "RUSTSEC-2026-0386",
+
+    # bincode 1.3.3 / 2.0.1, unmaintained. 1.x is the ledger snapshot
+    # container; 2.x comes from mithril-common. No maintained release exists.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1879
+    "RUSTSEC-2025-0141",
+
+    # bitmaps 3.2.1, unmaintained (via imbl 7.0.0). No maintained release exists.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1879
+    "RUSTSEC-2026-0247",
+
+    # bitmaps 3.2.1, unsound Bitmap::try_from(&[u8]) (via imbl 7.0.0); no
+    # patched release, imbl 7.0.2 drops the dependency.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1879
+    "RUSTSEC-2025-0167",
+
+    # chrono 0.4.45, unmaintained. A direct workspace dependency; no maintained
+    # release exists.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1879
+    "RUSTSEC-2026-0543",
+
+    # paste 1.0.15, unmaintained proc-macro (via netstat2 in dugite-monitor).
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1879
+    "RUSTSEC-2024-0436",
+]
+
+[output]
+# "warnings" denies the unmaintained, unsound and yanked kinds; vulnerabilities
+# always fail. CI also passes --deny warnings so the job does not depend on this
+# file being found.
+deny = ["warnings"]
+format = "terminal"
+quiet = false
+show_tree = true
+
+[yanked]
+enabled = true
+update_index = true
