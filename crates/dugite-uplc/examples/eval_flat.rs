@@ -39,7 +39,15 @@ fn main() {
 
     let mut tracker = BudgetTracker::new_counting();
     let mut logs: Vec<String> = Vec::new();
-    match evaluate_with_budget(prog.term, &mut tracker, Some(&mut logs), variant) {
+    // Variants A-E all run below the Dijkstra protocol version, where `case`
+    // on Data is never available; the PV that matches the variant selects
+    // the same caser Haskell would.
+    let pv = match variant {
+        SemanticsVariant::A | SemanticsVariant::B | SemanticsVariant::C => 10,
+        _ => 11,
+    };
+    let caser = dugite_uplc::builtin::semantics::CaserBuiltin::for_program(pv, &prog.version);
+    match evaluate_with_budget(prog.term, &mut tracker, Some(&mut logs), variant, caser) {
         Ok(_) => println!("result: OK"),
         Err(e) => println!("result: ERROR {e}"),
     }

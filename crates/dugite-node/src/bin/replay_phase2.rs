@@ -106,11 +106,13 @@ fn main() {
             dugite_uplc::machine::cost::BudgetTracker::new(huge)
         };
         let variant = dugite_uplc::builtin::semantics::SemanticsVariant::for_script(lang, 11);
+        let caser = dugite_uplc::builtin::semantics::CaserBuiltin::for_program(11, &prog.version);
         let res = dugite_uplc::machine::step::evaluate_with_budget(
             prog.term,
             &mut tracker,
             None,
             variant,
+            caser,
         );
         let consumed = tracker.consumed();
         let steps = dugite_uplc::machine::cost::take_step_trace();

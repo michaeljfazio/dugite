@@ -36,7 +36,7 @@
 // the dead-code warning unconditionally for this test binary.
 #![allow(dead_code)]
 
-use dugite_uplc::builtin::semantics::SemanticsVariant;
+use dugite_uplc::builtin::semantics::{CaserBuiltin, SemanticsVariant, DIJKSTRA_PV};
 use dugite_uplc::machine::cost::BudgetTracker;
 use dugite_uplc::machine::env::Env;
 use dugite_uplc::machine::step::evaluate_with_budget;
@@ -160,12 +160,21 @@ fn check(corpus_rel: &str, input: Option<Program>, expected: Expected, expected_
     // The corpus is generated against the latest semantics, so use the
     // LATEST `SemanticsVariant` — e.g. its `consByteString` vectors expect
     // the V3 range-checking behaviour.
+    //
+    // The caser is chosen separately, as the Haskell harness does:
+    // `defaultCaserBuiltinFor newestPV v` (plutus 1.71.0.0,
+    // `plutus-conformance/src/PlutusConformance/CekEvaluator.hs` L54), with
+    // `newestPV = dijkstraPV` (`PlutusLedgerApi/Common/ProtocolVersions.hs`
+    // L114-115) and `v` the program's declared version. So `case` on Data
+    // runs for `program 1.2.0` vectors and is refused for older ones.
+    let caser = CaserBuiltin::for_program(DIJKSTRA_PV, &input_prog.version);
     let mut tracker = BudgetTracker::new_counting();
     let eval = evaluate_with_budget(
         input_prog.term.clone(),
         &mut tracker,
         None,
         SemanticsVariant::LATEST,
+        caser,
     );
 
     let value = match eval {

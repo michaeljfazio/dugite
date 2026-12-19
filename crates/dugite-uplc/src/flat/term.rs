@@ -367,11 +367,11 @@ type PlcVersionsIntroduced = (u32, &'static [(u8, u8, u8)]);
 /// (`ProtocolVersions.hs`).
 ///
 /// Not yet followed: plutus `1.71.0.0` (pre-release cardano-node 11.2.x) adds
-/// `(dijkstraPV, [plcVersion120])` to every language, together with a change
-/// to `case` on builtin values that depends on the program version
-/// (`Eval.hs` `defaultCaserBuiltinFor pv plcVersion`: `caseBuiltin` only for
-/// `plcVersion >= plcVersion120` at `dijkstraPV`). dugite's machine does not
-/// implement that semantics, so 1.2.0 stays unavailable until it does.
+/// `(dijkstraPV, [plcVersion120])` to every language. The machine side of
+/// 1.2.0 that cardano-node runs, `case` on Data under `defaultCaserBuiltinFor`
+/// (`Eval.hs` L144-148), is implemented as
+/// [`crate::builtin::semantics::CaserBuiltin`]; the version stays unavailable
+/// here until dugite implements the Dijkstra protocol version (12) it belongs to.
 const fn plc_versions_introduced_in(language: ScriptLanguage) -> &'static [PlcVersionsIntroduced] {
     const V100: (u8, u8, u8) = (1, 0, 0);
     const V110: (u8, u8, u8) = (1, 1, 0);
@@ -2524,6 +2524,44 @@ mod tests {
             let err = validate_program_availability(&Term::Error, &v, lang, pv)
                 .expect_err(&format!("{v:?} as {lang:?} at PV{pv} must be rejected"));
             assert!(matches!(err, UplcError::FlatDecode(_)), "got {err:?}");
+        }
+    }
+
+    /// A 1.2.0 program whose body is the one 1.2.0 feature the machine now
+    /// implements (`case` on Data, conformance vector data-01) is still
+    /// refused on chain at every Conway protocol version, for every
+    /// language, by the program-version gate, before the CEK machine runs.
+    /// Its 1.1.0 twin passes the gate where 1.1.0 is available, so the
+    /// refusal is the version's, not the term's.
+    #[test]
+    fn plc_version_120_case_on_data_program_refused_at_conway_pvs() {
+        use crate::data::Data;
+        use ScriptLanguage::*;
+        let term = Term::Case {
+            scrutinee: Rc::new(Term::Const(Constant::Data(Rc::new(Data::Constr(
+                num_bigint::BigInt::from(0),
+                vec![],
+            ))))),
+            branches: vec![Rc::new(Term::Lam(Rc::new(Term::Const(Constant::Integer(
+                num_bigint::BigInt::from(42),
+            )))))],
+        };
+        for lang in [PlutusV1, PlutusV2, PlutusV3] {
+            for pv in [9u32, 10, 11] {
+                let err = validate_program_availability(&term, &ver(1, 2, 0), lang, pv)
+                    .expect_err(&format!("1.2.0 as {lang:?} at PV{pv} must be refused"));
+                match err {
+                    UplcError::FlatDecode(m) => assert_eq!(
+                        m,
+                        format!(
+                            "Plutus Core language version 1.2.0 is not available for \
+                             ledger language {lang:?} at protocol version {pv}"
+                        )
+                    ),
+                    other => panic!("{lang:?} PV{pv}: got {other:?}"),
+                }
+            }
+            assert!(validate_program_availability(&term, &ver(1, 1, 0), lang, 11).is_ok());
         }
     }
 
