@@ -62,6 +62,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      # A Cargo.lock that no longer matches what cargo resolves breaks every
+      # `--locked` or `--frozen` build, while unlocked builds (as below) quietly
+      # rewrite it and stay green. Fail here instead.
+      - name: Guard — Cargo.lock files are up to date
+        run: |
+          cargo metadata --locked --format-version 1 > /dev/null
+          cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+
       - name: Build
         run: cargo build --all-targets
 
