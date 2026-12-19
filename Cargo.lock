@@ -7396,7 +7396,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
- "zstd",
+ "zstd 0.14.5",
 ]
 
 [[package]]
