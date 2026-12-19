@@ -272,6 +272,9 @@ struct Tally {
     diverged: usize,
     agreed_reject: usize,
     decode_reject: usize,
+    /// Listed decode rejections of a vector Haskell's in-memory rule ACCEPTED: the
+    /// node's wire decoder refuses those bytes, so no rule result is compared.
+    decode_reject_rule_accepted: usize,
     harness_errors: usize,
 }
 
@@ -361,7 +364,7 @@ fn is_replayed_dir(test_dir: &Path) -> bool {
 
 /// Apply every LEDGER and NEWEPOCH vector under `dir` through dugite's ledger,
 /// compare with Haskell's `st_out`, and judge each verdict against the
-/// expected-results contract. Replays in parallel (~8,000 vectors).
+/// expected-results contract. Replays in parallel (~8,500 vectors).
 ///
 /// This is the CHEAP umbrella. Each vector is replayed and gated by its own
 /// per-vector test (so no single test carries the whole corpus and every one
@@ -566,7 +569,11 @@ fn run_checks(dir: &Path, selection: Selection) {
                     Verdict::DecodeReject(o) => {
                         let tag = expected::manifest_tag().unwrap_or_default();
                         if expected::decode_reject_check(&id, &tag, o).is_ok() {
-                            t.decode_reject += 1
+                            if o.starts_with("DECODE_REJECT_RULE_ACCEPTED") {
+                                t.decode_reject_rule_accepted += 1
+                            } else {
+                                t.decode_reject += 1
+                            }
                         } else {
                             t.harness_errors += 1
                         }
@@ -643,8 +650,14 @@ fn run_checks(dir: &Path, selection: Selection) {
         );
         for (rule, t) in &tallies {
             eprintln!(
-                "[ledger-rules]   {rule}: applied {} · matched {} · agreed-reject {} · decode-reject {} · diverged {} · harness errors {}",
-                t.applied, t.matched, t.agreed_reject, t.decode_reject, t.diverged, t.harness_errors
+                "[ledger-rules]   {rule}: applied {} · matched {} · agreed-reject {} · decode-reject {} · decode-reject (rule accepted, not compared) {} · diverged {} · harness errors {}",
+                t.applied,
+                t.matched,
+                t.agreed_reject,
+                t.decode_reject,
+                t.decode_reject_rule_accepted,
+                t.diverged,
+                t.harness_errors
             );
         }
         for (class, n) in &classes {

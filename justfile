@@ -378,7 +378,7 @@ download-upstream-fixtures-area AREA:
 # Run the full upstream conformance suite (UPLC + upstream_tests; reports real 0 skipped).
 test-conformance: test-conformance-uplc test-conformance-upstream
 
-# UPLC: 1003 plutus-core evaluation vectors (IntersectMBO/plutus 1.66.0.0).
+# UPLC: 1009 plutus-core evaluation vectors (IntersectMBO/plutus 1.71.0.0), textual and flat.
 test-conformance-uplc:
     DUGITE_REQUIRE_UPSTREAM=1 cargo nextest run -p dugite-uplc --features upstream-conformance --test conformance
 

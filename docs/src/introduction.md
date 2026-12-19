@@ -25,7 +25,7 @@ The Cardano ecosystem benefits from client diversity. Running multiple independe
 - **Multi-era support** — Byron, Shelley, Allegra, Mary, Alonzo, Babbage, Conway, and Dijkstra eras.
 - **Conway governance (CIP-1694)** — DRep registration, voting, proposals, constitutional committee, treasury withdrawals.
 - **Pipelined sync** — ChainSync headers are pipelined per peer (default depth 300, tunable via `DUGITE_PIPELINE_DEPTH`), decoupled from block fetching. Bulk block fetch uses a single active fetch slot contested by the fastest peers, mirroring cardano-node's `maxConcurrencyBulkSync = 1`.
-- **Plutus script execution** — Plutus V1/V2/V3 (and V4 from Dijkstra) evaluation via the in-house `dugite-uplc` CEK machine (fully conformant, all 999 upstream test vectors pass).
+- **Plutus script execution** — Plutus V1/V2/V3 (and V4 from Dijkstra) evaluation via the in-house `dugite-uplc` CEK machine (1009 upstream plutus 1.71 evaluation vectors, textual and flat; two case-on-Data vectors gated to protocol version 12 are skipped).
 - **Node-to-Node (N2N) protocol** — Full Ouroboros mini-protocol suite: ChainSync, BlockFetch, TxSubmission2, KeepAlive, PeerSharing.
 - **Node-to-Client (N2C) protocol** — Unix domain socket server with LocalChainSync, LocalStateQuery, LocalTxSubmission, and LocalTxMonitor.
 - **UTxO RPC (gRPC) server** — Optional native `utxorpc` server (sync, query, submit, watch) with reflection and gRPC-Web support. See [UTxO RPC](./running/utxo-rpc.md).

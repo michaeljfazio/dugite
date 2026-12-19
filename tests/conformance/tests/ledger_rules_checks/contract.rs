@@ -10,7 +10,9 @@ use dugite_conformance::upstream::ledger_rules_replay::expected::{
     decode_reject_check, entry_for, gate, issue_for, manifest_tag, pinned_counts,
     DecodeRejectVector, Entry, Expected, Gate, DECODE_REJECT_VECTORS, ISSUE_TITLES,
 };
-use dugite_conformance::upstream::ledger_rules_replay::replay::{decode_reject_observed, Verdict};
+use dugite_conformance::upstream::ledger_rules_replay::replay::{
+    decode_reject_observed, HaskellRule, Verdict,
+};
 
 fn exp(entries: &[(&str, &str, &str)]) -> Expected {
     Expected {
@@ -292,7 +294,7 @@ fn a_corpus_count_is_pinned_for_the_manifest_tag() {
 
 // ── DECODE_REJECT: the Haskell wire decoder's refusal, an explicit per-vector exception ──
 
-const LISTED: &str = "LEDGER/test_6004";
+const LISTED: &str = "LEDGER/test_6164";
 
 fn listed() -> DecodeRejectVector {
     *DECODE_REJECT_VECTORS
@@ -301,14 +303,14 @@ fn listed() -> DecodeRejectVector {
         .unwrap()
 }
 
-/// The result for a decode error text.
+/// The result for a decode error text, on the listed vector's signal and rule verdict.
 fn decode_obs(msg: &str) -> String {
-    decode_reject_observed(msg)
+    decode_reject_observed(msg, listed().sig_sha256, listed().rule)
 }
 
 /// The reviewed result of the listed vector.
 fn reviewed_obs() -> String {
-    decode_obs(listed().error)
+    listed().observed()
 }
 
 /// A contract file for the corpus the listed vector was reviewed on.
@@ -367,6 +369,64 @@ fn a_different_decode_error_under_a_listed_id_is_a_harness_error() {
             .is_err_and(|m| m.contains("not the reviewed one")),
         "{r:?}"
     );
+}
+
+#[test]
+fn another_signal_or_rule_verdict_under_a_listed_id_is_a_harness_error() {
+    // The review is of exact signal bytes and of what Haskell's rule did with them. A
+    // different signal under the same id (ids are positional, the ImpSpec is
+    // randomised) or the other rule verdict is not the reviewed rejection.
+    let v = listed();
+    let other_rule = match v.rule {
+        HaskellRule::Accepted => HaskellRule::Rejected,
+        HaskellRule::Rejected => HaskellRule::Accepted,
+    };
+    let other_sig = "00".repeat(32);
+    for o in [
+        decode_reject_observed(v.error, v.sig_sha256, other_rule),
+        decode_reject_observed(v.error, &other_sig, v.rule),
+    ] {
+        assert_ne!(o, v.observed());
+        let verdict = Verdict::DecodeReject(o.clone());
+        for e in [
+            exp_on_listed_corpus(&[]),
+            exp_on_listed_corpus(&[(LISTED, &o, "-")]),
+            exp_on_listed_corpus(&[(LISTED, &v.observed(), "-")]),
+        ] {
+            match gate(&e, LISTED, &verdict) {
+                Gate::HarnessError(m) => assert!(m.contains("not the reviewed one"), "{m}"),
+                g => panic!("{o}: not a harness error: {g:?}"),
+            }
+        }
+        assert!(entry_for(LISTED, &verdict).is_err());
+    }
+}
+
+#[test]
+fn every_listed_vector_pins_a_full_signal_digest_and_both_classes_are_distinct() {
+    for v in DECODE_REJECT_VECTORS {
+        assert_eq!(v.sig_sha256.len(), 64, "{}", v.id);
+        assert!(
+            v.sig_sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "{}",
+            v.id
+        );
+        let o = v.observed();
+        match v.rule {
+            HaskellRule::Accepted => assert!(o.starts_with("DECODE_REJECT_RULE_ACCEPTED "), "{o}"),
+            HaskellRule::Rejected => assert!(o.starts_with("DECODE_REJECT tx-decode="), "{o}"),
+        }
+    }
+    // a rule-accepted listing exists, and none shares an id
+    assert!(DECODE_REJECT_VECTORS
+        .iter()
+        .any(|v| v.rule == HaskellRule::Accepted));
+    let mut ids: Vec<_> = DECODE_REJECT_VECTORS.iter().map(|v| v.id).collect();
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), DECODE_REJECT_VECTORS.len());
 }
 
 #[test]
@@ -458,7 +518,7 @@ fn the_committed_file_records_exactly_the_listed_decode_rejections() {
             .get(v.id)
             .unwrap_or_else(|| panic!("{}: listed but not recorded", v.id));
         // the FULL reviewed result, error text and digest, not a prefix
-        assert_eq!(ent.observed, decode_obs(v.error), "{}", v.id);
+        assert_eq!(ent.observed, v.observed(), "{}", v.id);
         assert_eq!(ent.issue, "-", "{}", v.id);
         // the entry was reviewed on the corpus the file is bound to
         assert_eq!(v.corpus_tag, e.corpus_tag, "{}", v.id);

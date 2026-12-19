@@ -65,7 +65,7 @@ just dual-decode-report                 # summarise mismatch artefacts
 just download-upstream-fixtures         # all seven fixture areas at the pinned tag
 just download-upstream-fixtures-area plutus
 just test-conformance                   # UPLC + every upstream golden test
-just test-conformance-uplc              # 999 plutus-core evaluation vectors
+just test-conformance-uplc              # 1009 plutus-core evaluation vectors, textual and flat
 just test-conformance-upstream          # all upstream goldens in one binary
 just regenerate-corpus-local            # rebuild corpus tarballs locally
 

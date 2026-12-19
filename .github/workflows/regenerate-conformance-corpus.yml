@@ -110,6 +110,7 @@ jobs:
             pkg-config \
             libsodium-dev \
             libsecp256k1-dev \
+            zstd \
             build-essential
 
           # Build and install libblst from source (not in Ubuntu 24.04 apt repos).
@@ -130,15 +131,15 @@ jobs:
           cd -
 
       # ── Haskell toolchain (required for ledger-rules corpus generation) ──────
-      # GHC 9.6.5 + cabal 3.10.x matches IntersectMBO/cardano-ledger's CI matrix
+      # GHC 9.6.7 + cabal 3.16 match IntersectMBO/cardano-ledger's CI matrix
       # at the pinned SHA. The first cold run takes ~45 minutes to build the
       # ledger deps; subsequent runs restore from cache in ~10 minutes.
-      - name: Set up Haskell (GHC 9.6.5 + cabal 3.10.x)
+      - name: Set up Haskell (GHC 9.6.7 + cabal 3.16)
         uses: haskell-actions/setup@v2
         id: setup-haskell
         with:
-          ghc-version: "9.6.5"
-          cabal-version: "3.10.3.0"
+          ghc-version: "9.6.7"
+          cabal-version: "3.16"
 
       - name: Cache cabal store
         uses: actions/cache@v6
@@ -147,9 +148,9 @@ jobs:
           # Key on: GHC version + OS + the ledger-rules SHA from sources.toml.
           # The SHA uniquely identifies which cardano-ledger revision we build,
           # so a pin bump automatically invalidates the cache.
-          key: ${{ runner.os }}-ghc-9.6.5-cabal-${{ hashFiles('tests/conformance/upstream/sources.toml') }}
+          key: ${{ runner.os }}-ghc-9.6.7-cabal-${{ hashFiles('tests/conformance/upstream/sources.toml') }}
           restore-keys: |
-            ${{ runner.os }}-ghc-9.6.5-cabal-
+            ${{ runner.os }}-ghc-9.6.7-cabal-
 
       - name: Cache ~/.cabal (downloaded packages)
         uses: actions/cache@v6
@@ -188,9 +189,10 @@ jobs:
 
           ASSETS="$(gh release view "${LATEST_TAG}" --repo "${GH_REPO}" --json assets --jq '[.assets[].name]')"
 
-          for area in ouroboros-consensus cardano-ledger cardano-node plutus ledger-rules cardano-base mithril; do
-            echo "${ASSETS}" | python3 -c "import sys,json; a=json.load(sys.stdin); assert '${area}.tar.gz' in a, 'Missing asset: ${area}.tar.gz'"
-            echo "  [ok] ${area}.tar.gz"
+          # ledger-rules ships as .tar.zst (see area_asset in regenerate.sh).
+          for asset in ouroboros-consensus.tar.gz cardano-ledger.tar.gz cardano-node.tar.gz plutus.tar.gz ledger-rules.tar.zst cardano-base.tar.gz mithril.tar.gz; do
+            echo "${ASSETS}" | python3 -c "import sys,json; a=json.load(sys.stdin); assert '${asset}' in a, 'Missing asset: ${asset}'"
+            echo "  [ok] ${asset}"
           done
 
           echo "${ASSETS}" | python3 -c "import sys,json; a=json.load(sys.stdin); assert 'corpus-manifest.json' in a, 'Missing corpus-manifest.json'"

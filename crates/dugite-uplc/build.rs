@@ -3,7 +3,8 @@
 //!
 //! When the `upstream-conformance` (or its alias `conformance`) cargo feature
 //! is enabled, walks the unified fixture root and emits one test function per
-//! leaf directory containing a `*.uplc` file. The harness itself lives in
+//! leaf directory containing a `*.uplc` file, plus one `flat_*` test per
+//! `*.flat` input (plutus >= 1.67). The harness itself lives in
 //! `tests/conformance.rs`; this script only generates the entries it includes
 //! via `include!(concat!(env!("OUT_DIR"), "/generated_conformance_tests.rs"))`.
 //!
@@ -113,15 +114,19 @@ fn conformance_corpus_missing() {
         let ignore_attr = if ignored { "#[ignore]\n" } else { "" };
         // We pass the corpus-relative path so the runner can produce
         // informative failure messages without leaking absolute paths.
+        let (runner, read) = match entry.format {
+            Format::Textual => ("run_conformance_test", "include_str"),
+            Format::Flat => ("run_flat_conformance_test", "include_bytes"),
+        };
         out.push_str(&format!(
             "{ignore_attr}#[test]\nfn {name}() {{\n    \
-             run_conformance_test(\n        {rel:?},\n        \
-             include_str!({input:?}),\n        \
-             include_str!({expected:?}),\n        \
+             {runner}(\n        {rel:?},\n        \
+             {read}!({input:?}),\n        \
+             {read}!({expected:?}),\n        \
              include_str!({budget:?}),\n    );\n}}\n\n",
             name = entry.test_name,
             rel = entry.rel_dir_forward,
-            input = entry.uplc_path.display().to_string(),
+            input = entry.input_path.display().to_string(),
             expected = entry.expected_path.display().to_string(),
             budget = entry.budget_path.display().to_string(),
         ));
@@ -130,19 +135,33 @@ fn conformance_corpus_missing() {
     fs::write(&out_file, out).expect("write generated_conformance_tests.rs");
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Format {
+    /// `<name>.uplc`, golden `<name>.uplc.expected`.
+    Textual,
+    /// `<name>.flat`, golden `<name>.flat.expected` (plutus >= 1.67).
+    Flat,
+}
+
 struct TestEntry {
+    format: Format,
     /// Sanitised Rust identifier for the `#[test]` fn name.
     test_name: String,
     /// Forward-slashed path relative to the corpus root (used for skip
     /// list lookup and runner diagnostics).
     rel_dir_forward: String,
-    /// Absolute path to the `.uplc` input.
-    uplc_path: PathBuf,
-    /// Absolute path to the `.uplc.expected` golden.
+    /// Absolute path to the `.uplc` / `.flat` input.
+    input_path: PathBuf,
+    /// Absolute path to the `.uplc.expected` / `.flat.expected` golden.
     expected_path: PathBuf,
-    /// Absolute path to the `.uplc.budget.expected` golden.
+    /// Absolute path to the budget golden (`.budget.expected`, or the
+    /// pre-1.67 `.uplc.budget.expected`).
     budget_path: PathBuf,
 }
+
+/// Directories whose vectors test the textual parser only, so they ship no
+/// `.flat` input (`PlutusConformance.Common.dirsWithNoFlatFiles`).
+const DIRS_WITH_NO_FLAT_FILES: [&str; 2] = ["builtin/parser", "term/parser"];
 
 fn collect_tests(root: &Path, dir: &Path, out: &mut Vec<TestEntry>) {
     let Ok(read) = fs::read_dir(dir) else {
@@ -155,16 +174,9 @@ fn collect_tests(root: &Path, dir: &Path, out: &mut Vec<TestEntry>) {
             collect_tests(root, &path, out);
             continue;
         }
-        // Match exactly *.uplc (NOT *.uplc.expected / *.uplc.budget.expected).
+        // Match exactly *.uplc (NOT *.uplc.expected / *.budget.expected).
+        // The `.flat` sibling, if any, is picked up alongside it.
         if path.extension().and_then(OsStr::to_str) != Some("uplc") {
-            continue;
-        }
-        let stem_ok = path
-            .file_name()
-            .and_then(OsStr::to_str)
-            .map(|n| n.ends_with(".uplc") && !n.ends_with(".expected"))
-            .unwrap_or(false);
-        if !stem_ok {
             continue;
         }
         let parent = path
@@ -179,23 +191,54 @@ fn collect_tests(root: &Path, dir: &Path, out: &mut Vec<TestEntry>) {
 
         let test_name = sanitise_test_name(&rel_dir_forward);
 
-        let expected_path = path.with_file_name(format!(
-            "{}.expected",
-            path.file_name().and_then(OsStr::to_str).unwrap_or("")
-        ));
-        let budget_path = path.with_file_name(format!(
-            "{}.budget.expected",
-            path.file_name().and_then(OsStr::to_str).unwrap_or("")
-        ));
+        // plutus >= 1.67 names the budget golden `<name>.budget.expected`
+        // (it is shared by the `.uplc` and `.flat` inputs); earlier corpora
+        // used `<name>.uplc.budget.expected`.
+        let budget_path = {
+            let current = path.with_extension("budget.expected");
+            if current.exists() {
+                current
+            } else {
+                path.with_extension("uplc.budget.expected")
+            }
+        };
 
         out.push(TestEntry {
-            test_name,
-            rel_dir_forward,
-            uplc_path: path.clone(),
-            expected_path,
-            budget_path,
+            format: Format::Textual,
+            test_name: test_name.clone(),
+            rel_dir_forward: rel_dir_forward.clone(),
+            input_path: path.clone(),
+            expected_path: path.with_extension("uplc.expected"),
+            budget_path: budget_path.clone(),
         });
+
+        // Flat mode. Upstream treats a missing `.flat` as an error outside
+        // the parser-only directories; so do we, so that a corpus change can
+        // never silently drop the flat half of the suite. A corpus with no
+        // `.flat` files at all (plutus < 1.67) has no flat mode.
+        let flat = path.with_extension("flat");
+        if flat.exists() {
+            out.push(TestEntry {
+                format: Format::Flat,
+                test_name: format!("flat_{test_name}"),
+                rel_dir_forward,
+                input_path: flat.clone(),
+                expected_path: path.with_extension("flat.expected"),
+                budget_path,
+            });
+        } else if corpus_has_flat(root)
+            && !DIRS_WITH_NO_FLAT_FILES
+                .iter()
+                .any(|d| rel_dir_forward == *d || rel_dir_forward.starts_with(&format!("{d}/")))
+        {
+            panic!("conformance vector {rel_dir_forward} has no .flat input");
+        }
     }
+}
+
+/// Whether the corpus ships flat vectors at all (a known always-present one).
+fn corpus_has_flat(root: &Path) -> bool {
+    root.join("term/var/var.flat").exists()
 }
 
 /// Map a corpus-relative directory like `builtin/semantics/addInteger/addInteger-1`

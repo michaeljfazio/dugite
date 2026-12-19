@@ -135,6 +135,26 @@ fn hex_sha256(data: &[u8]) -> String {
         .collect()
 }
 
+/// The decompressor for a release asset, by its extension: `.tar.zst` or gzip.
+///
+/// `.tar.zst` assets are written with `zstd --long`, so the decoder must accept a
+/// window larger than its 128 MiB default (ledger-rules: 9.7 GB of near-identical
+/// states, 1.6 GB as gzip, ~35 MB as long-window zstd).
+fn archive_decoder<'a, R: std::io::BufRead + 'a>(
+    url: &str,
+    reader: R,
+) -> Result<Box<dyn std::io::Read + 'a>> {
+    if url.ends_with(".tar.zst") {
+        let mut dec = zstd::stream::read::Decoder::with_buffer(reader)
+            .context("Cannot start zstd decoder")?;
+        dec.window_log_max(31)
+            .context("Cannot raise zstd window limit")?;
+        Ok(Box::new(dec))
+    } else {
+        Ok(Box::new(flate2::read::GzDecoder::new(reader)))
+    }
+}
+
 fn download_and_extract(url: &str, target_dir: &Path, token: Option<&str>) -> Result<()> {
     // Clear target dir to ensure no stale files remain.
     if target_dir.exists() {
@@ -145,13 +165,13 @@ fn download_and_extract(url: &str, target_dir: &Path, token: Option<&str>) -> Re
         .with_context(|| format!("Cannot create {}", target_dir.display()))?;
 
     // Stream to a temp file (not an in-memory Vec) with HTTP-Range resume —
-    // some assets are hundreds of MB (ledger-rules ~875MB) and a whole-body
+    // some assets are hundreds of MB and a whole-body
     // `.bytes()` read aborts on any mid-stream blip with "error decoding
     // response body". 5 attempts, resuming from the last byte written.
     let tmp = download_to_temp_with_resume(url, token, 5)?;
     let file = fs::File::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
-    let gz = flate2::read::GzDecoder::new(std::io::BufReader::new(file));
-    let mut archive = tar::Archive::new(gz);
+    let decoded = archive_decoder(url, std::io::BufReader::new(file))?;
+    let mut archive = tar::Archive::new(decoded);
     archive.set_overwrite(true);
     let unpack = archive
         .unpack(target_dir)
@@ -268,4 +288,55 @@ fn count_files(dir: &Path) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod archive_decoder_tests {
+    use super::archive_decoder;
+    use std::io::{Read, Write};
+
+    const PAYLOAD: &[u8] = b"conformance corpus payload";
+
+    /// A frame that declares a 256 MiB window, as `zstd --long=28` writes one.
+    fn long_window_zstd() -> Vec<u8> {
+        let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        enc.window_log(28).unwrap();
+        enc.long_distance_matching(true).unwrap();
+        enc.write_all(PAYLOAD).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn a_tar_zst_asset_decodes_with_a_long_window() {
+        let z = long_window_zstd();
+        // The frame really exceeds a default decoder's window limit...
+        let mut plain = zstd::stream::read::Decoder::new(&z[..]).unwrap();
+        assert!(plain.read_to_end(&mut Vec::new()).is_err());
+        // ...and the asset decoder reads it.
+        let mut out = Vec::new();
+        archive_decoder("https://x/ledger-rules.tar.zst", &z[..])
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, PAYLOAD);
+    }
+
+    #[test]
+    fn any_other_asset_is_gzip() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(PAYLOAD).unwrap();
+        let gz = gz.finish().unwrap();
+        let mut out = Vec::new();
+        archive_decoder("https://x/plutus.tar.gz", &gz[..])
+            .unwrap()
+            .read_to_end(&mut out)
+            .unwrap();
+        assert_eq!(out, PAYLOAD);
+        // a zstd body under a gzip name is not silently accepted
+        let z = long_window_zstd();
+        assert!(archive_decoder("https://x/plutus.tar.gz", &z[..])
+            .unwrap()
+            .read_to_end(&mut Vec::new())
+            .is_err());
+    }
 }

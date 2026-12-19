@@ -33,7 +33,6 @@ use dugite_conformance::upstream::ledger_rules_replay::expected::{
 };
 use dugite_conformance::upstream::ledger_rules_replay::imp_state::RuleKind;
 use dugite_conformance::upstream::ledger_rules_replay::project::{from_dugite, Scope};
-use dugite_conformance::upstream::ledger_rules_replay::replay::decode_reject_observed;
 use dugite_conformance::upstream::ledger_rules_replay::replay::{
     replay_vector, rule_kind, Replay, Verdict,
 };
@@ -497,10 +496,9 @@ fn accept_reject_axis_goes_red() {
     }
 
     // 4. An undecodable signal is never a "both reject" match, and is never recordable
-    //    in general: where Haskell rejected, the replay says `DecodeReject` and the gate
-    //    turns it into a harness error for any vector not named in
-    //    `DECODE_REJECT_VECTORS`, even if the file carries an entry for it; where Haskell
-    //    accepted, the replay itself says harness error.
+    //    in general: the replay says `DecodeReject` and the gate turns it into a harness
+    //    error for any vector not named in `DECODE_REJECT_VECTORS`, even if the file
+    //    carries an entry for it, whether Haskell's rule rejected or accepted it.
     let mut v = copy(&agreed);
     v.sig_cbor = vec![0xff, 0x00];
     let observed = match replay_vector(&v).expect("replayed").verdict {
@@ -521,12 +519,26 @@ fn accept_reject_axis_goes_red() {
     ));
     let mut v = copy(&accepted);
     v.sig_cbor = vec![0xff, 0x00];
-    match replay_vector(&v).expect("replayed").verdict {
-        Verdict::HarnessError(_) => {}
+    let observed = match replay_vector(&v).expect("replayed").verdict {
+        Verdict::DecodeReject(o) => o,
         other => panic!(
-            "undecodable signal on a Haskell-accepted vector was not a harness error: {other:?}"
+            "undecodable signal on a Haskell-accepted vector was not a DecodeReject: {other:?}"
         ),
-    }
+    };
+    assert!(
+        observed.starts_with("DECODE_REJECT_RULE_ACCEPTED "),
+        "{observed}"
+    );
+    let recorded_anyway =
+        Expected::parse(&format!("# corpus: t\nLEDGER/test_1\t{observed}\t-\n")).unwrap();
+    assert!(matches!(
+        gate(
+            &recorded_anyway,
+            "LEDGER/test_1",
+            &Verdict::DecodeReject(observed)
+        ),
+        Gate::HarnessError(_)
+    ));
 
     // 5. The gate rejects a recorded agreed-rejection that now matches, and a
     //    verdict whose reason changed.
@@ -560,8 +572,10 @@ fn accept_reject_axis_goes_red() {
 /// explicit, per-vector exception and nothing more:
 ///
 /// * (a) an unrecorded decode failure is a harness error, never a verdict;
-/// * (b) a decode failure on a vector Haskell ACCEPTED is a dugite false reject: a
-///   harness error that no entry can record, listed id or not;
+/// * (b) a decode failure on a vector Haskell's rule ACCEPTED is a dugite false reject
+///   unless it is exactly a listed `DECODE_REJECT_RULE_ACCEPTED` (same signal bytes):
+///   the replay marks it, and the same failure on any other vector, or flipped to the
+///   other rule verdict, is a harness error, recorded or not;
 /// * (c) a recorded `DECODE_REJECT` whose vector now decodes fails the gate.
 #[test]
 fn decode_reject_is_an_explicit_recorded_exception_only() {
@@ -586,7 +600,7 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
         "{observed}"
     );
     // The reviewed result of the listed vector, and a file on the corpus it was reviewed on.
-    let reviewed = decode_reject_observed(listed_v.error);
+    let reviewed = listed_v.observed();
     let rec = |id: &str, o: &str| {
         Expected::parse(&format!(
             "# corpus: {}\n{id}\t{o}\t-\n",
@@ -623,24 +637,46 @@ fn decode_reject_is_an_explicit_recorded_exception_only() {
     // Recorded for the listed vector with the reviewed error: passes.
     assert_eq!(gate(&rec(listed, &reviewed), listed, &reviewed_v), Gate::Ok);
 
-    // (b) the same undecodable signal on a vector Haskell ACCEPTED: a harness error from
-    // the replay itself, which no entry (listed id, matching text) turns into a pass.
+    // (b) the same undecodable signal on a vector Haskell's rule ACCEPTED: the replay
+    // marks it rule-accepted, and no entry (listed id, matching text) turns it into a pass.
     let mut undecodable_accepted = copy(&accepted);
     undecodable_accepted.sig_cbor = vec![0xff, 0x00];
     let verdict = replay_vector(&undecodable_accepted)
         .expect("replayed")
         .verdict;
-    let Verdict::HarnessError(msg) = &verdict else {
-        panic!(
-            "a decode failure on a Haskell-accepted vector was not a harness error: {verdict:?}"
-        );
+    let Verdict::DecodeReject(o) = &verdict else {
+        panic!("a decode failure on a Haskell-accepted vector was not a DecodeReject: {verdict:?}");
     };
-    assert!(msg.contains("Haskell accepted"), "{msg}");
-    assert!(matches!(
-        gate(&rec(listed, &reviewed), listed, &verdict),
-        Gate::HarnessError(_)
-    ));
+    assert!(o.starts_with("DECODE_REJECT_RULE_ACCEPTED "), "{o}");
+    for e in [rec(listed, &reviewed), rec(listed, o)] {
+        assert!(matches!(gate(&e, listed, &verdict), Gate::HarnessError(_)));
+    }
     assert!(entry_for(listed, &verdict).is_err());
+
+    // (b') every listed vector, replayed from its fixture: produces exactly its reviewed
+    // result, and the same bytes with Haskell's rule verdict flipped do not pass.
+    for lv in DECODE_REJECT_VECTORS {
+        let d = dir.join(lv.id);
+        let Ok(real) = decode_vector(&d) else {
+            panic!("{}: listed vector missing from the corpus", lv.id)
+        };
+        let got = replay_vector(&real).expect("replayed").verdict;
+        assert_eq!(got, Verdict::DecodeReject(lv.observed()), "{}", lv.id);
+        let mut flipped = copy(&real);
+        flipped.st_out_cbor = match flipped.st_out_cbor {
+            Some(_) => None,
+            None => accepted.st_out_cbor.clone(),
+        };
+        let fv = replay_vector(&flipped).expect("replayed").verdict;
+        assert!(
+            matches!(
+                gate(&rec(lv.id, &lv.observed()), lv.id, &fv),
+                Gate::HarnessError(_)
+            ),
+            "{}: flipped rule verdict passed: {fv:?}",
+            lv.id
+        );
+    }
 
     // (c) a recorded DECODE_REJECT whose vector now decodes: the replay no longer says
     // DecodeReject, so the entry differs (or the vector now matches) and the gate fails.

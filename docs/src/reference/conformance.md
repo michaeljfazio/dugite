@@ -36,11 +36,11 @@ Fixtures land in `tests/conformance/upstream/fixtures/`, which is gitignored —
 
 | Area | Source | Coverage | Status |
 |---|---|---|---|
-| UPLC (Plutus) | IntersectMBO/plutus | 1003 evaluation cases | 100% — skip list empty |
+| UPLC (Plutus) | IntersectMBO/plutus | 1009 evaluation cases, textual and flat (1915 tests) | passing — 2 vectors skipped (PV12 case-on-Data) |
 | ouroboros-consensus | IntersectMBO/ouroboros-consensus | Block / header golden files per era | passing |
 | cardano-ledger | IntersectMBO/cardano-ledger | Genesis JSON, CDDL schema, golden transactions | passing |
 | cardano-node | IntersectMBO/cardano-node | Genesis spec files | passing |
-| ledger-rules (ImpSpec), decode only | IntersectMBO/cardano-ledger | ~8100 CBOR STS-rule vectors from ImpSpec, across 11 rule families; signals are decoded, no ledger rule is applied | decode checks passing — `SKIP_LIST` empty |
+| ledger-rules (ImpSpec) | IntersectMBO/cardano-ledger | Conway-era CBOR STS-rule vectors from ImpSpec, across 11 rule families; LEDGER and NEWEPOCH are applied and compared, the rest decoded | decode checks passing — `SKIP_LIST` empty |
 | cardano-base | IntersectMBO/cardano-base | VRF v03 crypto test vectors | passing |
 | mithril | input-output-hk/mithril | Certificate fixture JSON | passing |
 
@@ -55,18 +55,21 @@ coverage gap.
 
 ### UPLC (Plutus)
 
-**Source:** [IntersectMBO/plutus](https://github.com/IntersectMBO/plutus), pinned to tag `1.66.0.0` in `sources.toml`.
+**Source:** [IntersectMBO/plutus](https://github.com/IntersectMBO/plutus), pinned to tag `1.71.0.0` (the release cardano-node 11.2.4 builds against) in `sources.toml`.
 
-**What's validated:** 1003 evaluation test cases from `plutus-conformance/test-cases/uplc/evaluation/`. Each test case provides a UPLC program and the expected result (a term, a budget exhaustion, or a specific runtime error). The dugite-uplc CEK machine evaluates each program and the harness compares term-for-term, budget-for-budget against the expected output.
+**What's validated:** 1009 evaluation test cases from `plutus-conformance/test-cases/uplc/evaluation/`. Each test case provides a UPLC program and the expected result (a term, a budget exhaustion, or a specific runtime error). The dugite-uplc CEK machine evaluates each program and the harness compares term-for-term, budget-for-budget against the expected output (`<name>.budget.expected`). Since plutus 1.71 most cases also ship a `.flat` encoding with a `.flat.expected` result; each is run as a second test, decoded with `Program::from_flat` (constr/case need program version 1.1.0, a free variable is a decode error), as upstream's harness does. `builtin/parser` and `term/parser` have no flat files upstream; anywhere else a missing `.flat` fails the build.
 
-**Status:** 100% passing. The skip list (`crates/dugite-uplc/tests/conformance_skip.txt`) has been empty since v1.7.0 — it currently contains only comments. The build script fails loudly if a skip entry names a directory that is not in the downloaded corpus, so a stale entry cannot silently hide a fix. The harness covers normalisation by evaluation (NbE) readback, per-builtin cost model wiring, CIP-122 bit ordering, BLS LE scalar handling with null augmentation, and BIP-340 `verify_raw` semantics (not the SHA-256-wrapped `verify`).
+**Status:** 1911 of 1915 tests pass. The skip list (`crates/dugite-uplc/tests/conformance_skip.txt`) names two vectors, `term/constant-case/data/data-01` and `data-02` (both modes): case on `Data` is gated to protocol version 12 and program version 1.2.0 in plutus 1.71 (`defaultCaserBuiltinFor`), and dugite does not implement it yet. Everything else passes. The build script fails loudly if a skip entry names a directory that is not in the downloaded corpus, so a stale entry cannot silently hide a fix. The harness covers normalisation by evaluation (NbE) readback, per-builtin cost model wiring, CIP-122 bit ordering, BLS LE scalar handling with null augmentation, and BIP-340 `verify_raw` semantics (not the SHA-256-wrapped `verify`).
 
 > **This pin is version-coupled, not just a version bump.** The UPLC parser
 > (`syn::parser::parse_value_literal`) tracks the corpus's own semantics —
 > 1.66.0.0 reworked `builtin/constant/value` (`key-*` → `currencyID-*` /
 > `tokenID-*`) and changed non-canonical `value` literals from *normalised* to
-> *rejected*. `sources.toml` and `manifest.toml` must therefore advance
-> together; bumping one alone breaks the suite.
+> *rejected*; 1.71.0.0 renamed the budget file, changed the parse-error sentinel
+> to `parse/decode error`, added the flat cases and re-costed the Value
+> builtins (`DEFAULT` in `builtin/cost.rs` follows `builtinCostModelE`).
+> `sources.toml` and `manifest.toml` must therefore advance together; bumping
+> one alone breaks the suite.
 
 **Replay locally:**
 
@@ -120,11 +123,11 @@ just download-upstream-fixtures
 just test-conformance-cardano-node
 ```
 
-### ledger-rules (ImpSpec) — signal decode only
+### ledger-rules (ImpSpec)
 
-**Source:** [IntersectMBO/cardano-ledger](https://github.com/IntersectMBO/cardano-ledger) ImpSpec, SHA-pinned in `sources.toml`. The corpus regeneration pipeline builds cardano-ledger from source (GHC 9.6.5 + cabal 3.10.x, ≈35 min cold / 5 min cached) and runs the upstream ImpSpec conformance suite with `CONFORMANCE_CBOR_DUMP_PATH` set to capture every test vector as CBOR.
+**Source:** [IntersectMBO/cardano-ledger](https://github.com/IntersectMBO/cardano-ledger) ImpSpec, SHA-pinned in `sources.toml`. The corpus regeneration pipeline builds cardano-ledger from source (GHC 9.6.7 + cabal 3.16, ≈35 min cold / 5 min cached) and runs the upstream ImpSpec conformance suite with `CONFORMANCE_CBOR_DUMP_PATH` set to capture every test vector as CBOR.
 
-**What's validated:** that each captured vector decodes. No ledger rule is applied and no state is compared. Eleven STS-rule families are covered — `NEWEPOCH` and `ConwayNEWEPOCH`, `LEDGER`, `POOL`, `CERT`, `CERTS`, `DELEG`, `GOVCERT`, `GOV`, `ENACT`, and `RATIFY` — across roughly 8,100 captured test-case directories. Per rule:
+**What's validated:** that each captured vector decodes. No ledger rule is applied and no state is compared. Eleven STS-rule families are covered — `NEWEPOCH` and `ConwayNEWEPOCH`, `LEDGER`, `POOL`, `CERT`, `CERTS`, `DELEG`, `GOVCERT`, `GOV`, `ENACT`, and `RATIFY` — across the captured test-case directories. The capture keeps **Conway-era vectors only**: the patched dump records each vector's era (`eraName`), and vectors of other eras (the ImpSpec also runs its Dijkstra specs, whose states do not decode as Conway) are left out and counted, by rule and era, in the corpus's `EXCLUDED_ERAS.txt`. Vector ids keep the dump's numbering. The ledger-rules area ships as `ledger-rules.tar.zst` (zstd, long window) because the gzip tarball exceeds GitHub's 2 GiB release-asset limit. Per rule:
 
 - `LEDGER` and `UTXO`: the signal decodes as a transaction.
 - `POOL`, `CERT`, `CERTS`, `DELEG`, `GOVCERT`, `GOV`, `ENACT`, `RATIFY`: the signal has the expected CBOR shape.
@@ -134,7 +137,7 @@ The state-comparison helper `compare::compare_states` has no caller. A check tha
 
 Note that an empty `SKIP_LIST` means no vector is skipped *by policy*. A vector can still report `Skipped` at runtime if the runner cannot construct its precondition; that is visible in the run output, not hidden by the list.
 
-**LEDGER and NEWEPOCH** (about 8,000 vectors) are the exception: each is decoded with the production Haskell-snapshot decoder, imported through `LedgerState::from_haskell_snapshot`, applied through `LedgerState::apply_block`, and compared with Haskell's `st_out` over an enumerated field list (`ledger_rules_replay/project.rs`, which also lists the fields that are not compared and why). LEDGER accept/reject is dugite's validator's verdict (not `apply_block`'s, which applies Phase-1-invalid transactions of a confirmed block, #1131); a vector Haskell rejected must be rejected by the validator, and its reason is pinned. NEWEPOCH has no coverage of ratification, enactment or expiry until the snapshot import maps `cgsDRepPulsingState` (#1132). Known divergences are pinned in `tests/conformance/expected/ledger_rules_replay.tsv`; the gate fails on an unknown id, an entry that now matches, a changed observed result and a stale id, and every divergence entry links an open issue.
+**LEDGER and NEWEPOCH** (about 8,000 vectors) are the exception: each is decoded with the production Haskell-snapshot decoder, imported through `LedgerState::from_haskell_snapshot`, applied through `LedgerState::apply_block`, and compared with Haskell's `st_out` over an enumerated field list (`ledger_rules_replay/project.rs`, which also lists the fields that are not compared and why). LEDGER accept/reject is dugite's validator's verdict (not `apply_block`'s, which applies Phase-1-invalid transactions of a confirmed block, #1131); a vector Haskell rejected must be rejected by the validator, and its reason is pinned. A transaction dugite's wire decoder refuses is a harness error unless it is listed in `DECODE_REJECT_VECTORS` (`expected.rs`): exact signal bytes (SHA-256), corpus tag, decode error and Haskell's rule verdict, reviewed against the Haskell wire decoder. ImpSpec builds transactions in memory and never decodes them, so a listed vector can be one Haskell's rule *accepted* (a metadata bytes or text leaf over 64 bytes, which `decodeMetadatum` refuses); such vectors are reported as `DECODE_REJECT_RULE_ACCEPTED` and counted separately, with no rule result compared. NEWEPOCH has no coverage of ratification, enactment or expiry until the snapshot import maps `cgsDRepPulsingState` (#1132). Known divergences are pinned in `tests/conformance/expected/ledger_rules_replay.tsv`; the gate fails on an unknown id, an entry that now matches, a changed observed result and a stale id, and every divergence entry links an open issue.
 
 ```bash
 just test-conformance-ledger-rules-apply-compare
@@ -214,13 +217,15 @@ To iterate on a capture script without publishing a release, `just regenerate-co
 
 | Area | Pin |
 |---|---|
-| ouroboros-consensus | `f205a7103deb732cc07cabd51fa76ce22f84f0d0` |
-| cardano-ledger | `a88b60bdcf3248dfe5a2f9372c188c399233f479` |
-| cardano-node | `0a21a7437fb9d38060b297c5997275d316e60d5c` |
-| plutus | tag `1.66.0.0` |
-| ledger-rules | `a88b60bdcf3248dfe5a2f9372c188c399233f479` (same tree as cardano-ledger) |
-| cardano-base | `12168e4b32b44d30dd401010ccd969accaf2add7` |
-| mithril | `2eedbd254e6bb656f6c10ec83930327dd0768a4a` |
+| ouroboros-consensus | `88ae3dbc203891130b77247d9efd0f5606da1533` (5.5.0.0) |
+| cardano-ledger | `8af7a3a915a28ddfb091948dadc90b5609376a07` (cardano-ledger-conway 1.24.0.2) |
+| cardano-node | `206291115de9cc2c6661827e60748468062f421b` (11.2.4) |
+| plutus | tag `1.71.0.0` |
+| ledger-rules | `8af7a3a915a28ddfb091948dadc90b5609376a07` (same tree as cardano-ledger) |
+| cardano-base | `c42ce806b7be04108982de6b9cedbbd70caab6c2` (cardano-crypto-class 2.6.0.1) |
+| mithril | `bf2724d8e4f000b01814c84dbceb0ab25dca714c` (2650.0) |
+
+Every pin is the release cardano-node 11.2.4 builds against (its cabal bounds and CHaP index-state), not upstream `HEAD`; `sources.toml` records why.
 
 ## See also
 

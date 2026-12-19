@@ -1,185 +1,304 @@
 # Vectors on which dugite does not simply match Haskell, among the replayed ImpSpec rules.
 # One `<vector id><TAB><observed result><TAB><issue>` per line. The gate fails on an unknown id,
 # on an entry that now matches (delete it), on a changed observed result, on a stale id and on
-# an entry without an issue. A DECODE_REJECT is the Haskell wire decoder's refusal, which dugite
-# shares; only the vectors named in expected.rs may carry one (cardano-ledger rev
-# 95b369053fd32422695a81fb7d5289d6dd35eee2: Cardano/Ledger/BaseTypes.hs L247-264 decodeProtVer,
-# used by the HardForkInitiation decoder, Conway/Governance/Procedures.hs L946-965).
+# an entry without an issue. A DECODE_REJECT[_RULE_ACCEPTED] is the Haskell wire decoder's
+# refusal of those exact signal bytes, which dugite shares; only the vectors named in
+# expected.rs DECODE_REJECT_VECTORS may carry one, with the cardano-ledger source cited there.
 # Regenerate only to RECORD a reviewed change (see expected.rs).
-# corpus: conformance-corpus-v20261128-084556
+# corpus: conformance-corpus-v20261217-144327
 # issue #1197: ledger: mark snapshot keeps delegations of zero-stake credentials
 
 # 14 vector(s), issue -: AGREED_REJECT validator=Phase2CollectError pre=none
-LEDGER/test_7939	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
-LEDGER/test_7945	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
-LEDGER/test_7951	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
-LEDGER/test_7957	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
-LEDGER/test_7960	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
-LEDGER/test_7963	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
-LEDGER/test_7966	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
-LEDGER/test_7969	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
-LEDGER/test_7972	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
-LEDGER/test_7975	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
-LEDGER/test_7981	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
-LEDGER/test_7987	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
-LEDGER/test_7993	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
-LEDGER/test_7999	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
+LEDGER/test_8482	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
+LEDGER/test_8488	AGREED_REJECT validator=Phase2CollectError pre=none #2f25583e10e2	-
+LEDGER/test_8494	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
+LEDGER/test_8500	AGREED_REJECT validator=Phase2CollectError pre=none #b8c6943afc34	-
+LEDGER/test_8503	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
+LEDGER/test_8506	AGREED_REJECT validator=Phase2CollectError pre=none #da25a3b1f1a8	-
+LEDGER/test_8509	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
+LEDGER/test_8512	AGREED_REJECT validator=Phase2CollectError pre=none #0ed2ecf7c6ae	-
+LEDGER/test_8515	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
+LEDGER/test_8518	AGREED_REJECT validator=Phase2CollectError pre=none #70aac6324438	-
+LEDGER/test_8524	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
+LEDGER/test_8530	AGREED_REJECT validator=Phase2CollectError pre=none #3f6ccef8137f	-
+LEDGER/test_8536	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
+LEDGER/test_8542	AGREED_REJECT validator=Phase2CollectError pre=none #5803dc9b072a	-
+
+# 12 vector(s), issue -: AGREED_REJECT validator=TtlExpired pre=none
+LEDGER/test_7931	AGREED_REJECT validator=TtlExpired pre=none #b4d1334daf8c	-
+LEDGER/test_7932	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
+LEDGER/test_7935	AGREED_REJECT validator=TtlExpired pre=none #b4d1334daf8c	-
+LEDGER/test_7936	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
+LEDGER/test_7939	AGREED_REJECT validator=TtlExpired pre=none #b4d1334daf8c	-
+LEDGER/test_7940	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
+LEDGER/test_7947	AGREED_REJECT validator=TtlExpired pre=none #d79191ce8649	-
+LEDGER/test_7948	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
+LEDGER/test_7951	AGREED_REJECT validator=TtlExpired pre=none #d79191ce8649	-
+LEDGER/test_7952	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
+LEDGER/test_7955	AGREED_REJECT validator=TtlExpired pre=none #d79191ce8649	-
+LEDGER/test_7956	AGREED_REJECT validator=TtlExpired pre=none #7d7b297af681	-
 
 # 11 vector(s), issue -: AGREED_REJECT validator=MalformedProposal pre=none
-LEDGER/test_6011	AGREED_REJECT validator=MalformedProposal pre=none #614ffb0c3a62	-
-LEDGER/test_6014	AGREED_REJECT validator=MalformedProposal pre=none #db74198f78d4	-
-LEDGER/test_6017	AGREED_REJECT validator=MalformedProposal pre=none #1e507d47e991	-
-LEDGER/test_6020	AGREED_REJECT validator=MalformedProposal pre=none #84a70f913790	-
-LEDGER/test_6023	AGREED_REJECT validator=MalformedProposal pre=none #b18d950ec7a0	-
-LEDGER/test_6026	AGREED_REJECT validator=MalformedProposal pre=none #9748c6554592	-
-LEDGER/test_6029	AGREED_REJECT validator=MalformedProposal pre=none #6b162b883676	-
-LEDGER/test_6032	AGREED_REJECT validator=MalformedProposal pre=none #03d5e2546cc2	-
-LEDGER/test_6035	AGREED_REJECT validator=MalformedProposal pre=none #c37fced19f67	-
-LEDGER/test_6038	AGREED_REJECT validator=MalformedProposal pre=none #e2b29ee0f297	-
-LEDGER/test_6041	AGREED_REJECT validator=MalformedProposal pre=none #ade76d1b0914	-
+LEDGER/test_6171	AGREED_REJECT validator=MalformedProposal pre=none #614ffb0c3a62	-
+LEDGER/test_6174	AGREED_REJECT validator=MalformedProposal pre=none #db74198f78d4	-
+LEDGER/test_6177	AGREED_REJECT validator=MalformedProposal pre=none #1e507d47e991	-
+LEDGER/test_6180	AGREED_REJECT validator=MalformedProposal pre=none #84a70f913790	-
+LEDGER/test_6183	AGREED_REJECT validator=MalformedProposal pre=none #b18d950ec7a0	-
+LEDGER/test_6186	AGREED_REJECT validator=MalformedProposal pre=none #9748c6554592	-
+LEDGER/test_6189	AGREED_REJECT validator=MalformedProposal pre=none #6b162b883676	-
+LEDGER/test_6192	AGREED_REJECT validator=MalformedProposal pre=none #03d5e2546cc2	-
+LEDGER/test_6195	AGREED_REJECT validator=MalformedProposal pre=none #c37fced19f67	-
+LEDGER/test_6198	AGREED_REJECT validator=MalformedProposal pre=none #e2b29ee0f297	-
+LEDGER/test_6201	AGREED_REJECT validator=MalformedProposal pre=none #ade76d1b0914	-
 
-# 9 vector(s), issue -: AGREED_REJECT validator=Phase2ContextError pre=none
-LEDGER/test_7853	AGREED_REJECT validator=Phase2ContextError pre=none #29a071b06b09	-
-LEDGER/test_7880	AGREED_REJECT validator=Phase2ContextError pre=none #736cb5c9b6a0	-
-LEDGER/test_7885	AGREED_REJECT validator=Phase2ContextError pre=none #736cb5c9b6a0	-
-LEDGER/test_7892	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
-LEDGER/test_7899	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
-LEDGER/test_7903	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
-LEDGER/test_7907	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
-LEDGER/test_7910	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
-LEDGER/test_7913	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
+# 10 vector(s), issue -: AGREED_REJECT validator=Phase2ContextError pre=none
+LEDGER/test_8140	AGREED_REJECT validator=Phase2ContextError pre=none #f1bd1b3f856b	-
+LEDGER/test_8396	AGREED_REJECT validator=Phase2ContextError pre=none #2a675cb7437a	-
+LEDGER/test_8423	AGREED_REJECT validator=Phase2ContextError pre=none #132f9c85d3b5	-
+LEDGER/test_8428	AGREED_REJECT validator=Phase2ContextError pre=none #132f9c85d3b5	-
+LEDGER/test_8435	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
+LEDGER/test_8442	AGREED_REJECT validator=Phase2ContextError pre=none #fc9e45871296	-
+LEDGER/test_8446	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
+LEDGER/test_8450	AGREED_REJECT validator=Phase2ContextError pre=none #b445ce6a7f33	-
+LEDGER/test_8453	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
+LEDGER/test_8456	AGREED_REJECT validator=Phase2ContextError pre=none #ac322af61f70	-
+
+# 5 vector(s), issue -: AGREED_REJECT validator=ExtraDatumWitness pre=none
+LEDGER/test_8050	AGREED_REJECT validator=ExtraDatumWitness pre=none #325b86ed58ac	-
+LEDGER/test_8077	AGREED_REJECT validator=ExtraDatumWitness pre=none #325b86ed58ac	-
+LEDGER/test_8098	AGREED_REJECT validator=ExtraDatumWitness pre=none #325b86ed58ac	-
+LEDGER/test_8151	AGREED_REJECT validator=ExtraDatumWitness pre=none #32271da36176	-
+LEDGER/test_8165	AGREED_REJECT validator=ExtraDatumWitness pre=none #32271da36176	-
+
+# 5 vector(s), issue -: AGREED_REJECT validator=MissingDatumWitness pre=none
+LEDGER/test_8047	AGREED_REJECT validator=MissingDatumWitness pre=none #e6d9e8d6c857	-
+LEDGER/test_8074	AGREED_REJECT validator=MissingDatumWitness pre=none #e6d9e8d6c857	-
+LEDGER/test_8095	AGREED_REJECT validator=MissingDatumWitness pre=none #e6d9e8d6c857	-
+LEDGER/test_8154	AGREED_REJECT validator=MissingDatumWitness pre=none #c3ec39dcbd75	-
+LEDGER/test_8168	AGREED_REJECT validator=MissingDatumWitness pre=none #c3ec39dcbd75	-
+
+# 4 vector(s), issue -: AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none
+LEDGER/test_8065	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #eb0a561fc9ae	-
+LEDGER/test_8068	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #384224ba724c	-
+LEDGER/test_8143	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #eb0a561fc9ae	-
+LEDGER/test_8157	AGREED_REJECT validator=ExtraRedeemer+RedeemerIndexOutOfRange pre=none #eb0a561fc9ae	-
 
 # 4 vector(s), issue -: AGREED_REJECT validator=InvalidPrevGovActionId pre=none
-LEDGER/test_5660	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
-LEDGER/test_5666	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
-LEDGER/test_5672	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #8aa379ffd015	-
-LEDGER/test_5681	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e6a3e3de339c	-
+LEDGER/test_5820	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
+LEDGER/test_5826	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e719ef52b3e9	-
+LEDGER/test_5832	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #8aa379ffd015	-
+LEDGER/test_5841	AGREED_REJECT validator=InvalidPrevGovActionId pre=none #e6a3e3de339c	-
+
+# 4 vector(s), issue -: AGREED_REJECT validator=MissingInputWitness pre=none
+LEDGER/test_7991	AGREED_REJECT validator=MissingInputWitness pre=none #c18d1e242bc4	-
+LEDGER/test_8062	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f57bd	-
+LEDGER/test_8089	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f57bd	-
+LEDGER/test_8109	AGREED_REJECT validator=MissingInputWitness pre=none #5813500f57bd	-
+
+# 4 vector(s), issue -: AGREED_REJECT validator=MissingScriptWitness pre=none
+LEDGER/test_7993	AGREED_REJECT validator=MissingScriptWitness pre=none #a9dd501a7fc8	-
+LEDGER/test_8056	AGREED_REJECT validator=MissingScriptWitness pre=none #2fdf8f920c13	-
+LEDGER/test_8083	AGREED_REJECT validator=MissingScriptWitness pre=none #f9f6c5b9ef55	-
+LEDGER/test_8103	AGREED_REJECT validator=MissingScriptWitness pre=none #7abbeeb77da1	-
+
+# 4 vector(s), issue -: AGREED_REJECT validator=NotYetValid pre=none
+LEDGER/test_7942	AGREED_REJECT validator=NotYetValid pre=none #05bc08f57bae	-
+LEDGER/test_7945	AGREED_REJECT validator=NotYetValid pre=none #05bc08f57bae	-
+LEDGER/test_7958	AGREED_REJECT validator=NotYetValid pre=none #a37b0215a5ae	-
+LEDGER/test_7961	AGREED_REJECT validator=NotYetValid pre=none #a37b0215a5ae	-
+
+# 4 vector(s), issue -: AGREED_REJECT validator=NotYetValid+TtlExpired pre=none
+LEDGER/test_7943	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #f9814c1004e1	-
+LEDGER/test_7944	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #5834074c1387	-
+LEDGER/test_7959	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #45cff8806cbd	-
+LEDGER/test_7960	AGREED_REJECT validator=NotYetValid+TtlExpired pre=none #32fd8819bd17	-
+
+# 4 vector(s), issue -: AGREED_REJECT validator=Phase2NoCostModel pre=none
+LEDGER/test_8211	AGREED_REJECT validator=Phase2NoCostModel pre=none #f93bea7b2843	-
+LEDGER/test_8248	AGREED_REJECT validator=Phase2NoCostModel pre=none #35bb257d7405	-
+LEDGER/test_8285	AGREED_REJECT validator=Phase2NoCostModel pre=none #e42756cf1e76	-
+LEDGER/test_8386	AGREED_REJECT validator=Phase2NoCostModel pre=none #e42756cf1e76	-
+
+# 4 vector(s), issue -: AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none
+LEDGER/test_8053	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #8d8b543b4336	-
+LEDGER/test_8080	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #77461b0f3898	-
+LEDGER/test_8545	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #8d2275afbba3	-
+LEDGER/test_8548	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #e2eb088a4537	-
 
 # 3 vector(s), issue -: AGREED_REJECT validator=DisallowedVoters pre=none
-LEDGER/test_5899	AGREED_REJECT validator=DisallowedVoters pre=none #21d666e94abb	-
-LEDGER/test_5903	AGREED_REJECT validator=DisallowedVoters pre=none #a5b9db81cf20	-
-LEDGER/test_5911	AGREED_REJECT validator=DisallowedVoters pre=none #78f4f67b7ffe	-
+LEDGER/test_6059	AGREED_REJECT validator=DisallowedVoters pre=none #c2e0f1220e30	-
+LEDGER/test_6063	AGREED_REJECT validator=DisallowedVoters pre=none #0a7c9c411b94	-
+LEDGER/test_6071	AGREED_REJECT validator=DisallowedVoters pre=none #538c9d1dcf9f	-
+
+# 3 vector(s), issue -: AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none
+LEDGER/test_8059	AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none #916a21e68f31	-
+LEDGER/test_8086	AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none #916a21e68f31	-
+LEDGER/test_8106	AGREED_REJECT validator=ExtraRedeemer+MissingSpendRedeemer+RedeemerIndexOutOfRange pre=none #916a21e68f31	-
+
+# 3 vector(s), issue -: AGREED_REJECT validator=ExtraneousScriptWitness pre=none
+LEDGER/test_7997	AGREED_REJECT validator=ExtraneousScriptWitness pre=none #77dd15ee748c	-
+LEDGER/test_8148	AGREED_REJECT validator=ExtraneousScriptWitness pre=none #7144bf6b2a3e	-
+LEDGER/test_8162	AGREED_REJECT validator=ExtraneousScriptWitness pre=none #2a041574cc45	-
+
+# 3 vector(s), issue -: AGREED_REJECT validator=InsufficientCollateral pre=none
+LEDGER/test_7969	AGREED_REJECT validator=InsufficientCollateral pre=none #719678d1f585	-
+LEDGER/test_7972	AGREED_REJECT validator=InsufficientCollateral pre=none #719678d1f585	-
+LEDGER/test_7975	AGREED_REJECT validator=InsufficientCollateral pre=none #1cfb68ccf144	-
+
+# 3 vector(s), issue -: AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none
+LEDGER/test_8196	AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none #fd0236ff6375	-
+LEDGER/test_8233	AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none #fd0236ff6375	-
+LEDGER/test_8270	AGREED_REJECT validator=InvalidTxHasNothingToEvaluate pre=none #fd0236ff6375	-
+
+# 3 vector(s), issue -: AGREED_REJECT validator=MissingSpendRedeemer pre=none
+LEDGER/test_8044	AGREED_REJECT validator=MissingSpendRedeemer pre=none #ccf5615b3e6d	-
+LEDGER/test_8071	AGREED_REJECT validator=MissingSpendRedeemer pre=none #dca3f84f7e4d	-
+LEDGER/test_8092	AGREED_REJECT validator=MissingSpendRedeemer pre=none #ccf5615b3e6d	-
+
+# 3 vector(s), issue -: AGREED_REJECT validator=NativeScriptFailed pre=none
+LEDGER/test_8041	AGREED_REJECT validator=NativeScriptFailed pre=none #98495b3b1256	-
+LEDGER/test_8308	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
+LEDGER/test_8311	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
 
 # 3 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeMember pre=none
-LEDGER/test_6097	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #245f91bec364	-
-LEDGER/test_6133	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #5e323f755457	-
-LEDGER/test_6134	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #245f91bec364	-
+LEDGER/test_6257	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #8426a44ac348	-
+LEDGER/test_6293	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #35097e7320c1	-
+LEDGER/test_6294	AGREED_REJECT validator=UnelectedCommitteeMember pre=none #8426a44ac348	-
 
 # 3 vector(s), issue -: AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none
-LEDGER/test_5973	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #a397c8ffbc8a	-
-LEDGER/test_5977	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #43cc1e4e82d3	-
-LEDGER/test_5981	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #8d3206dfdc38	-
+LEDGER/test_6133	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #76bbae8e3b29	-
+LEDGER/test_6137	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #398b5874212f	-
+LEDGER/test_6141	AGREED_REJECT validator=ZeroTreasuryWithdrawals pre=none #dfb1915881fc	-
+
+# 2 vector(s), issue -: AGREED_REJECT validator=BadInputsUTxO pre=none
+LEDGER/test_7963	AGREED_REJECT validator=BadInputsUTxO pre=none #80ad42302ae7	-
+LEDGER/test_7966	AGREED_REJECT validator=BadInputsUTxO pre=none #81262c54be37	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none
-LEDGER/test_6128	AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none #7d5c2212de35	-
-LEDGER/test_6131	AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none #3c3e995a44a7	-
+LEDGER/test_6288	AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none #7d5c2212de35	-
+LEDGER/test_6291	AGREED_REJECT validator=CommitteeHasPreviouslyResigned pre=none #3c3e995a44a7	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none
-LEDGER/test_5017	AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none #4f1fbb3a1f24	-
-LEDGER/test_5018	AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none #d012d755bff9	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=ConwayWithdrawalsMissingAccounts+WdrlNotDelegatedToDRep pre=none
-LEDGER/test_4994	AGREED_REJECT validator=ConwayWithdrawalsMissingAccounts+WdrlNotDelegatedToDRep pre=none #7f3886e9049a	-
-LEDGER/test_5002	AGREED_REJECT validator=ConwayWithdrawalsMissingAccounts+WdrlNotDelegatedToDRep pre=none #181322ed3f71	-
+LEDGER/test_5104	AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none #1dcc626f4e67	-
+LEDGER/test_5106	AGREED_REJECT validator=ConwayIncompleteWithdrawals pre=none #b8d3a9e4c95c	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none
-LEDGER/test_5938	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #7f2f45cda52d	-
-LEDGER/test_5941	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #7f2f45cda52d	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=NativeScriptFailed pre=none
-LEDGER/test_7808	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
-LEDGER/test_7811	AGREED_REJECT validator=NativeScriptFailed pre=none #8b6a3af4e119	-
+LEDGER/test_6098	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #dd7775085d92	-
+LEDGER/test_6101	AGREED_REJECT validator=InvalidGuardrailsScriptHash pre=none #dd7775085d92	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=ProposalCantFollow pre=none
-LEDGER/test_5990	AGREED_REJECT validator=ProposalCantFollow pre=none #3c6228790dd6	-
-LEDGER/test_6002	AGREED_REJECT validator=ProposalCantFollow pre=none #7771aa8bbb9c	-
+LEDGER/test_6150	AGREED_REJECT validator=ProposalCantFollow pre=none #dd0692b9ebeb	-
+LEDGER/test_6162	AGREED_REJECT validator=ProposalCantFollow pre=none #86e7eb70ee06	-
+
+# 2 vector(s), issue -: AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none
+LEDGER/test_5130	AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none #d07d5b6811f4	-
+LEDGER/test_5228	AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none #d07d5b6811f4	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeVoters pre=none
-LEDGER/test_6145	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #14743a65fe25	-
-LEDGER/test_6573	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #92aefad5cfc4	-
+LEDGER/test_6305	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #9403ff2e12a2	-
+LEDGER/test_6717	AGREED_REJECT validator=UnelectedCommitteeVoters pre=none #821d4b93c44c	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none
-LEDGER/test_5882	AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none #cc14239275ab	-
-LEDGER/test_6147	AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none #a2ad6876ab72	-
-
-# 2 vector(s), issue -: AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none
-LEDGER/test_8002	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #f416b70ddae2	-
-LEDGER/test_8005	AGREED_REJECT validator=UnspendableUTxONoDatumHash pre=none #720a6d5d1bd1	-
+LEDGER/test_6042	AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none #66adc878c6b3	-
+LEDGER/test_6308	AGREED_REJECT validator=UnelectedCommitteeVoters+VotersDoNotExist pre=none #389525d511f2	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=VotersDoNotExist pre=none
-LEDGER/test_5883	AGREED_REJECT validator=VotersDoNotExist pre=none #4f833bd503c0	-
-LEDGER/test_5884	AGREED_REJECT validator=VotersDoNotExist pre=none #05bd0bb29ca1	-
+LEDGER/test_6043	AGREED_REJECT validator=VotersDoNotExist pre=none #f391a92ca759	-
+LEDGER/test_6044	AGREED_REJECT validator=VotersDoNotExist pre=none #832d0d455826	-
 
 # 2 vector(s), issue -: AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none
-LEDGER/test_6508	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #366d20e3947c	-
-LEDGER/test_6521	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #366d20e3947c	-
+LEDGER/test_6652	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #2c5e32786876	-
+LEDGER/test_6665	AGREED_REJECT validator=WdrlNotDelegatedToDRep pre=none #2c5e32786876	-
 
-# 2 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12
-LEDGER/test_6004	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 #ebfa9a2b2968	-
-LEDGER/test_6008	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 #ebfa9a2b2968	-
+# 1 vector(s), issue -: AGREED_REJECT validator=AuxiliaryDataHashMismatch pre=none
+LEDGER/test_7996	AGREED_REJECT validator=AuxiliaryDataHashMismatch pre=none #c7417c4df1c8	-
+
+# 1 vector(s), issue -: AGREED_REJECT validator=AuxiliaryDataHashWithoutData pre=none
+LEDGER/test_7995	AGREED_REJECT validator=AuxiliaryDataHashWithoutData pre=none #77754ede655c	-
+
+# 1 vector(s), issue -: AGREED_REJECT validator=AuxiliaryDataWithoutHash pre=none
+LEDGER/test_7994	AGREED_REJECT validator=AuxiliaryDataWithoutHash pre=none #99f4d7382b2d	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none
-LEDGER/test_5951	AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none #70b4dd8babf8	-
+LEDGER/test_6111	AGREED_REJECT validator=ConflictingCommitteeUpdate pre=none #c0339aeb871a	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DRepAlreadyRegistered pre=none
-LEDGER/test_6123	AGREED_REJECT validator=DRepAlreadyRegistered pre=none #6b55ea60aeb5	-
+LEDGER/test_6283	AGREED_REJECT validator=DRepAlreadyRegistered pre=none #bb4b8fec3c39	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DRepIncorrectDeposit pre=none
-LEDGER/test_6119	AGREED_REJECT validator=DRepIncorrectDeposit pre=none #9fcd48303440	-
+LEDGER/test_6279	AGREED_REJECT validator=DRepIncorrectDeposit pre=none #9fcd48303440	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DRepIncorrectRefund pre=none
-LEDGER/test_6121	AGREED_REJECT validator=DRepIncorrectRefund pre=none #19698eac1a5c	-
+LEDGER/test_6281	AGREED_REJECT validator=DRepIncorrectRefund pre=none #c2356323858e	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DRepNotRegistered pre=none
-LEDGER/test_6124	AGREED_REJECT validator=DRepNotRegistered pre=none #c145b384de1c	-
+LEDGER/test_6284	AGREED_REJECT validator=DRepNotRegistered pre=none #7ce0abe1cd27	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DRepNotRegistered+ValueNotConserved pre=none
-LEDGER/test_7780	AGREED_REJECT validator=DRepNotRegistered+ValueNotConserved pre=none #2508e65cb688	-
+LEDGER/test_7980	AGREED_REJECT validator=DRepNotRegistered+ValueNotConserved pre=none #e7fa0cdebd38	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DelegateeDRepNotRegistered pre=none
-LEDGER/test_5074	AGREED_REJECT validator=DelegateeDRepNotRegistered pre=none #2a6309606f58	-
+LEDGER/test_5226	AGREED_REJECT validator=DelegateeDRepNotRegistered pre=none #1ed713ba9bb5	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=DelegateePoolNotRegistered pre=none
-LEDGER/test_5064	AGREED_REJECT validator=DelegateePoolNotRegistered pre=none #dc93c5225439	-
+LEDGER/test_5191	AGREED_REJECT validator=DelegateePoolNotRegistered pre=none #8f63c63687d8	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ExpirationEpochTooSmall pre=none
-LEDGER/test_5947	AGREED_REJECT validator=ExpirationEpochTooSmall pre=none #4fe4f23ed2aa	-
+LEDGER/test_6107	AGREED_REJECT validator=ExpirationEpochTooSmall pre=none #428f107cecb1	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=GovActionsDoNotExist pre=none
-LEDGER/test_5895	AGREED_REJECT validator=GovActionsDoNotExist pre=none #0e3da85f0306	-
+LEDGER/test_6055	AGREED_REJECT validator=GovActionsDoNotExist pre=none #ec3c0bcec0e6	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=MissingCertificateWitness pre=none
-LEDGER/test_7795	AGREED_REJECT validator=MissingCertificateWitness pre=none #b04162314352	-
-
-# 1 vector(s), issue -: AGREED_REJECT validator=Phase2NoCostModel pre=none
-LEDGER/test_7843	AGREED_REJECT validator=Phase2NoCostModel pre=none #e42756cf1e76	-
+LEDGER/test_8174	AGREED_REJECT validator=MissingCertificateWitness pre=none #258cbf8617e5	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ProposalDepositIncorrect pre=none
-LEDGER/test_5949	AGREED_REJECT validator=ProposalDepositIncorrect pre=none #e83e5908115a	-
+LEDGER/test_6109	AGREED_REJECT validator=ProposalDepositIncorrect pre=none #e83e5908115a	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ProposalProcedureNetworkIdMismatch+ProposalReturnAccountDoesNotExist pre=none
-LEDGER/test_6042	AGREED_REJECT validator=ProposalProcedureNetworkIdMismatch+ProposalReturnAccountDoesNotExist pre=none #eaa7261e0512	-
+LEDGER/test_6202	AGREED_REJECT validator=ProposalProcedureNetworkIdMismatch+ProposalReturnAccountDoesNotExist pre=none #de5dff91a064	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ProposalReturnAccountDoesNotExist pre=none
-LEDGER/test_5944	AGREED_REJECT validator=ProposalReturnAccountDoesNotExist pre=none #0924c300d17b	-
+LEDGER/test_6104	AGREED_REJECT validator=ProposalReturnAccountDoesNotExist pre=none #cd0eb888ce1b	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=RefScriptsSizeTooBig pre=none
-LEDGER/test_6501	AGREED_REJECT validator=RefScriptsSizeTooBig pre=none #b1f1c59ec4d5	-
+LEDGER/test_6645	AGREED_REJECT validator=RefScriptsSizeTooBig pre=none #ba28e7f0eaae	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none
-LEDGER/test_7872	AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none #bd0b865df9ca	-
+LEDGER/test_8415	AGREED_REJECT validator=ReferenceInputsNotDisjointFromInputs pre=none #5976888775b0	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none
-LEDGER/test_5025	AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none #179b43029ab5	-
+LEDGER/test_5152	AGREED_REJECT validator=StakeDeregistrationRefundMismatch pre=none #aaaf68f66859	-
 
-# 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none
-LEDGER/test_5076	AGREED_REJECT validator=StakeKeyNotRegisteredForDelegation pre=none #a8b8ad40cdda	-
+# 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyAlreadyRegistered pre=none
+LEDGER/test_5109	AGREED_REJECT validator=StakeKeyAlreadyRegistered pre=none #2d67b1e7b8fb	-
+
+# 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyHasNonZeroBalance pre=none
+LEDGER/test_5119	AGREED_REJECT validator=StakeKeyHasNonZeroBalance pre=none #844a04171338	-
+
+# 1 vector(s), issue -: AGREED_REJECT validator=StakeKeyNotRegisteredForDeregistration pre=none
+LEDGER/test_5112	AGREED_REJECT validator=StakeKeyNotRegisteredForDeregistration pre=none #afd5bbf9f307	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=StakeRegistrationDepositMismatch pre=none
-LEDGER/test_5021	AGREED_REJECT validator=StakeRegistrationDepositMismatch pre=none #a2b4bd043d4c	-
+LEDGER/test_5148	AGREED_REJECT validator=StakeRegistrationDepositMismatch pre=none #a2b4bd043d4c	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist pre=none
-LEDGER/test_5967	AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist pre=none #5f07677b6e60	-
+LEDGER/test_6127	AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist pre=none #e6d79335a6a4	-
 
 # 1 vector(s), issue -: AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist+TreasuryWithdrawalsNetworkIdMismatch pre=none
-LEDGER/test_5970	AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist+TreasuryWithdrawalsNetworkIdMismatch pre=none #346ea99b4324	-
+LEDGER/test_6130	AGREED_REJECT validator=TreasuryWithdrawalReturnAccountsDoNotExist+TreasuryWithdrawalsNetworkIdMismatch pre=none #7c2e9f561086	-
+
+# 1 vector(s), issue -: AGREED_REJECT validator=ValueNotConserved pre=none
+LEDGER/test_7929	AGREED_REJECT validator=ValueNotConserved pre=none #e9877c75775d	-
+
+# 1 vector(s), issue -: AGREED_REJECT validator=WrongNetworkInTxBody pre=none
+LEDGER/test_7962	AGREED_REJECT validator=WrongNetworkInTxBody pre=none #f6a7f359e1f0	-
+
+# 1 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=6f652f1b31bb10fc8643782c1004253bfc3dad548635f7f8c658d84c642b59bd
+LEDGER/test_6164	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=6f652f1b31bb10fc8643782c1004253bfc3dad548635f7f8c658d84c642b59bd #8d348ab64bf6	-
+
+# 1 vector(s), issue -: DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=cdd2e247947fea109efdbe156395534b2599df7a94f47ab0774af4767d8e494e
+LEDGER/test_6168	DECODE_REJECT tx-decode=CBOR decoding error: Protocol version 13 exceeds the maximum expected version of 12 sig=cdd2e247947fea109efdbe156395534b2599df7a94f47ab0774af4767d8e494e #aad71c6b4ec0	-
+
+# 1 vector(s), issue -: DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=64432baa5918a71ace08f9a899a863fe1b3582531272484247715c6e391751ef
+LEDGER/test_7998	DECODE_REJECT_RULE_ACCEPTED tx-decode=CBOR decoding error: text .size (0..64): text exceeds 64 bytes sig=64432baa5918a71ace08f9a899a863fe1b3582531272484247715c6e391751ef #e959ab9fb972	-

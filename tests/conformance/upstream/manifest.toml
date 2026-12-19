@@ -11,7 +11,7 @@
 
 [release]
 repo = "michaeljfazio/dugite"
-tag  = "conformance-corpus-v20261128-084556"
+tag  = "conformance-corpus-v20261217-144327"
 
 [area.ouroboros-consensus]
 asset  = "ouroboros-consensus.tar.gz"
@@ -30,7 +30,7 @@ asset  = "plutus.tar.gz"
 target = "plutus"
 
 [area.ledger-rules]
-asset  = "ledger-rules.tar.gz"
+asset  = "ledger-rules.tar.zst"
 target = "ledger-rules"
 
 [area.cardano-base]

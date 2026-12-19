@@ -11,10 +11,10 @@
 #
 # Outputs (full run):
 #   A new dugite GitHub release tagged conformance-corpus-v<TIMESTAMP> with:
-#     <area>.tar.gz × 7 + corpus-manifest.json
+#     <area>.tar.gz × 6 + ledger-rules.tar.zst + corpus-manifest.json
 #
 # Outputs (local run):
-#   target/conformance-corpus/<area>.tar.gz × 7 + corpus-manifest.json
+#   target/conformance-corpus/<area>.tar.gz × 6 + ledger-rules.tar.zst + corpus-manifest.json
 #
 # Environment:
 #   GITHUB_TOKEN  — required for full run (gh release create)
@@ -86,6 +86,17 @@ fi
 
 MANIFEST_AREAS_JSON=""
 
+# Release asset name per area. ledger-rules is a tar of ~10 GB of near-identical
+# ledger states: gzip leaves it past GitHub's 2 GiB asset limit, long-window
+# zstd packs it to tens of MB. Keep in step with the workflow's verify step and
+# tests/conformance/upstream/manifest.toml.
+area_asset() {
+    case "$1" in
+        ledger-rules) echo "$1.tar.zst" ;;
+        *)            echo "$1.tar.gz" ;;
+    esac
+}
+
 run_capture() {
     local area="$1"
     local capture_script="${SCRIPT_DIR}/capture-${area}.sh"
@@ -93,7 +104,9 @@ run_capture() {
     [[ -f "${capture_script}" ]] || die "Missing capture script: ${capture_script}"
 
     local area_work="${WORK_DIR}/${area}"
-    local area_tarball="${TARBALLS_DIR}/${area}.tar.gz"
+    local area_asset
+    area_asset="$(area_asset "${area}")"
+    local area_tarball="${TARBALLS_DIR}/${area_asset}"
 
     mkdir -p "${area_work}"
 
@@ -115,9 +128,9 @@ run_capture() {
         file_count="$(python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d))" <<< "${file_hashes}" 2>/dev/null || echo 0)"
         local is_stub
         is_stub="$(python3 -c "import json,sys; d=json.load(sys.stdin); print('true' if d.get('__stub__') else 'false')" <<< "${file_hashes}" 2>/dev/null || echo false)"
-        area_json="\"${area}\": {\"asset\": \"${area}.tar.gz\", \"file_count\": ${file_count}, \"stub\": ${is_stub}, \"file_hashes\": ${file_hashes}}"
+        area_json="\"${area}\": {\"asset\": \"${area_asset}\", \"file_count\": ${file_count}, \"stub\": ${is_stub}, \"file_hashes\": ${file_hashes}}"
     else
-        area_json="\"${area}\": {\"asset\": \"${area}.tar.gz\", \"file_count\": 0, \"stub\": true}"
+        area_json="\"${area}\": {\"asset\": \"${area_asset}\", \"file_count\": 0, \"stub\": true}"
     fi
 
     if [[ -z "${MANIFEST_AREAS_JSON}" ]]; then
@@ -165,15 +178,19 @@ PYEOF
 )
 
 ### Assets
-$(for a in "${ALL_AREAS[@]}"; do echo "- \`${a}.tar.gz\`"; done)
+$(for a in "${ALL_AREAS[@]}"; do echo "- \`$(area_asset "${a}")\`"; done)
 - \`corpus-manifest.json\`
 "
+
+shopt -s nullglob
+RELEASE_ASSETS=("${TARBALLS_DIR}"/*.tar.gz "${TARBALLS_DIR}"/*.tar.zst)
+shopt -u nullglob
 
 GH_TOKEN="${GITHUB_TOKEN}" gh release create "${RELEASE_TAG}" \
     --repo "${GH_REPO}" \
     --title "Conformance corpus ${RELEASE_TAG}" \
     --notes "${RELEASE_BODY}" \
-    "${TARBALLS_DIR}"/*.tar.gz \
+    "${RELEASE_ASSETS[@]}" \
     "${TARBALLS_DIR}/corpus-manifest.json"
 
 log "GitHub release created: https://github.com/${GH_REPO}/releases/tag/${RELEASE_TAG}"
