@@ -11,7 +11,7 @@
 
 [release]
 repo = "michaeljfazio/dugite"
-tag  = "conformance-corpus-v20261217-144327"
+tag  = "conformance-corpus-v20261219-030855"
 
 [area.ouroboros-consensus]
 asset  = "ouroboros-consensus.tar.gz"
