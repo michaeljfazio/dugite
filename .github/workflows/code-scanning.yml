@@ -25,6 +25,13 @@ jobs:
         with:
           components: clippy
 
+      - name: Install protoc
+        # dugite-rpc's build.rs runs tonic-build -> prost-build -> protoc, so
+        # clippy cannot build the workspace without it (same step as ci.yml).
+        run: |
+          sudo find /etc/apt/sources.list.d -maxdepth 1 -iname '*microsoft*' -print -delete
+          sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
       - name: Cache cargo registry and build
         uses: actions/cache@v6
         with:
@@ -37,12 +44,15 @@ jobs:
             ${{ runner.os }}-clippy-scan-
 
       - name: Install SARIF tools
-        run: cargo install clippy-sarif sarif-fmt || true
+        run: cargo install clippy-sarif --version 0.8.0 --locked
 
+      # Clippy lints do not fail this job (ci.yml's clippy -D warnings is the
+      # lint gate); a build error or a clippy-sarif error does, via pipefail.
       - name: Run Clippy with SARIF output
         run: |
-          cargo clippy --all-targets --message-format=json 2>&1 |
-            clippy-sarif 2>/dev/null > clippy-results.sarif || true
+          set -o pipefail
+          cargo clippy --all-targets --message-format=json |
+            clippy-sarif > clippy-results.sarif
 
       - name: Upload Clippy results to GitHub
         uses: github/codeql-action/upload-sarif@v4
@@ -57,11 +67,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.0
+
+      # The ignore list, with a reason and an owning issue per entry, is
+      # .cargo/audit.toml. This job fails on any vulnerability, and on any
+      # unmaintained, unsound or yanked finding (--deny warnings).
+      - name: Cache cargo-audit binary
+        id: cargo-audit-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cargo/bin/cargo-audit
+          key: ${{ runner.os }}-cargo-audit-0.23.0-rust-1.97.0
+
       - name: Install cargo-audit
-        run: cargo install cargo-audit || true
+        id: install-audit
+        if: steps.cargo-audit-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version 0.23.0 --locked
 
-      - name: Run cargo audit
-        run: cargo audit --json > audit-results.json 2>&1 || true
+      - name: Audit Cargo.lock
+        run: cargo audit --deny warnings
 
-      - name: Display audit results
-        run: cargo audit 2>&1 || true
+      # Runs even when the root audit failed, so one run reports both locks.
+      - name: Audit fuzz/Cargo.lock
+        if: ${{ !cancelled() && steps.install-audit.outcome != 'failure' }}
+        run: cargo audit --deny warnings -f fuzz/Cargo.lock
