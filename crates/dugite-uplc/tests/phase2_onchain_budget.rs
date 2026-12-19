@@ -315,7 +315,14 @@ fn cek_v3_spend_71579b77_flat_evaluates() {
         "script should be UPLC 1.1.0 (Conway)"
     );
     let mut tracker = BudgetTracker::new_counting();
-    let result = evaluate_with_budget(prog.term, &mut tracker, None, SemanticsVariant::LATEST);
+    let caser = dugite_uplc::builtin::semantics::CaserBuiltin::for_program(11, &prog.version);
+    let result = evaluate_with_budget(
+        prog.term,
+        &mut tracker,
+        None,
+        SemanticsVariant::LATEST,
+        caser,
+    );
     match result {
         Ok(_) => {} // Pass
         Err(e) => panic!(

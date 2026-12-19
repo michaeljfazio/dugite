@@ -17,15 +17,6 @@
 # An entry skips the vector in both modes (textual `.uplc` and `flat_*`).
 #
 # Current totals (plutus 1.71.0.0):
-#   Total skipped: 2 / 1009 vectors (4 / 1915 tests)
+#   Total skipped: 0 / 1009 vectors (0 / 1915 tests)
 #
-# Goal: 0.
-
-# `case` on a Data constant (plutus 1.71.0.0, `caseBuiltinData`). Haskell only
-# selects that caser from protocol version 12 (dijkstraPV) for programs that
-# declare version 1.2.0 (`Eval.hs` `defaultCaserBuiltinFor`); below that, and so
-# on every network cardano-node 11.2.x runs, Data is not caseable. dugite has no
-# 1.2.0 / PV12 casing yet, and enabling Data casing without that gate would
-# accept PV11 scripts cardano-node rejects. Remove these when PV12 casing lands.
-term/constant-case/data/data-01
-term/constant-case/data/data-02
+# Goal: 0. ACHIEVED.

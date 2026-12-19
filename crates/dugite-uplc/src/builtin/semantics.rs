@@ -203,16 +203,6 @@ impl SemanticsVariant {
         self.ensurable_byte_string()
     }
 
-    /// Whether the PLC 1.1.0 `case`-on-Constant ("caser builtin") feature is
-    /// available. `true` for D-G (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C,
-    /// where Haskell's `unCaserBuiltin` is `unavailableCaserBuiltin` and a
-    /// `case` whose scrutinee reduces to a plain constant fails with
-    /// `CekCaseBuiltinError`. `case` on a `Constr` scrutinee is unaffected
-    /// by this gate. See issue #824.
-    pub fn case_on_constant_available(self) -> bool {
-        self.ensurable_byte_string()
-    }
-
     /// Whether `constrData`'s tag argument is unlifted as `Word64` (range
     /// `0..=2^64-1`, a genuine evaluation failure outside that range).
     /// `true` for D-G (PV ≥ `VAN_ROSSEM_PV`); `false` for A/B/C, where the
@@ -222,6 +212,79 @@ impl SemanticsVariant {
     /// precisely the same domain as Haskell with no representational gap.
     pub fn constr_data_requires_word64(self) -> bool {
         self.ensurable_byte_string()
+    }
+}
+
+/// The built-in caser: what `case` does when its scrutinee is a constant
+/// rather than a SOP `Constr` value.
+///
+/// Haskell selects it once per script, independently of the builtin
+/// semantics variant, from the major protocol version and the program's
+/// declared Plutus Core version. plutus 1.71.0.0,
+/// `plutus-ledger-api/src/PlutusLedgerApi/Common/Eval.hs` L144-148:
+///
+/// ```haskell
+/// defaultCaserBuiltinFor pv plcVersion
+///   | pv < vanRossemPV = unavailableCaserBuiltin $ getMajorProtocolVersion pv
+///   | pv < dijkstraPV || plcVersion < plcVersion120 = CaserBuiltin caseBuiltinNoData
+///   | otherwise = CaserBuiltin caseBuiltin
+/// ```
+///
+/// `caseBuiltinNoData` and `caseBuiltin` differ only on a `Data` scrutinee
+/// (`plutus-core/src/PlutusCore/Default/Universe.hs` L1026-1054): the first
+/// fails with "Casing on data is not supported", the second delegates to
+/// `caseBuiltinData`. `case` on a `Constr` value never consults the caser.
+/// `Version`'s `Ord` is lexicographic on (major, minor, patch)
+/// (`plutus-core/src/PlutusCore/Version.hs` L53-55).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaserBuiltin {
+    /// `unavailableCaserBuiltin` (PV < `VAN_ROSSEM_PV`): every `case` on a
+    /// constant fails.
+    Unavailable,
+    /// `caseBuiltinNoData`: unit, bool, integer, list and pair are caseable;
+    /// `Data` is not. Every network cardano-node 11.2.x runs (PV 11).
+    NoData,
+    /// `caseBuiltin`: also cases on `Data` (`caseBuiltinData`). Requires
+    /// PV >= `DIJKSTRA_PV` and a program declaring version >= 1.2.0.
+    Full,
+}
+
+impl CaserBuiltin {
+    /// `defaultCaserBuiltinFor pv plcVersion` (see the type's docs).
+    pub fn for_program(
+        major_pv: u32,
+        version: &(
+            num_bigint::BigUint,
+            num_bigint::BigUint,
+            num_bigint::BigUint,
+        ),
+    ) -> Self {
+        if major_pv < VAN_ROSSEM_PV {
+            return CaserBuiltin::Unavailable;
+        }
+        let v120 = (
+            num_bigint::BigUint::from(1u32),
+            num_bigint::BigUint::from(2u32),
+            num_bigint::BigUint::from(0u32),
+        );
+        // Tuple `Ord` is lexicographic, as Haskell's `Ord Version` is.
+        if major_pv < DIJKSTRA_PV || *version < v120 {
+            CaserBuiltin::NoData
+        } else {
+            CaserBuiltin::Full
+        }
+    }
+
+    /// Whether `case` on any constant is available (`false` only for
+    /// `unavailableCaserBuiltin`).
+    pub fn case_on_constant_available(self) -> bool {
+        !matches!(self, CaserBuiltin::Unavailable)
+    }
+
+    /// Whether `case` on a `Data` constant is available (`caseBuiltin`, not
+    /// `caseBuiltinNoData`).
+    pub fn case_on_data_available(self) -> bool {
+        matches!(self, CaserBuiltin::Full)
     }
 }
 
@@ -375,5 +438,111 @@ mod tests {
         assert_eq!(SemanticsVariant::default(), SemanticsVariant::E);
         assert_eq!(SemanticsVariant::LATEST, SemanticsVariant::E);
         assert!(SemanticsVariant::default().cons_byte_string_strict());
+    }
+
+    fn ver(
+        major: u32,
+        minor: u32,
+        patch: u32,
+    ) -> (
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+    ) {
+        (major.into(), minor.into(), patch.into())
+    }
+
+    /// `defaultCaserBuiltinFor` (plutus 1.71.0.0 `Eval.hs` L144-148), every
+    /// branch in both directions of each boundary.
+    #[test]
+    fn caser_for_program_matches_default_caser_builtin_for() {
+        // Below vanRossemPV: unavailable whatever the program version.
+        for pv in [5u32, 9, 10] {
+            for v in [ver(1, 0, 0), ver(1, 1, 0), ver(1, 2, 0), ver(2, 0, 0)] {
+                assert_eq!(CaserBuiltin::for_program(pv, &v), CaserBuiltin::Unavailable);
+            }
+        }
+        // vanRossemPV (Conway PV 11): never Data, even for a 1.2.0 program.
+        for v in [
+            ver(1, 0, 0),
+            ver(1, 1, 0),
+            ver(1, 2, 0),
+            ver(1, 3, 0),
+            ver(2, 0, 0),
+        ] {
+            assert_eq!(CaserBuiltin::for_program(11, &v), CaserBuiltin::NoData);
+        }
+        // dijkstraPV and later: Data only from program version 1.2.0.
+        for pv in [12u32, 13] {
+            assert_eq!(
+                CaserBuiltin::for_program(pv, &ver(1, 0, 0)),
+                CaserBuiltin::NoData
+            );
+            assert_eq!(
+                CaserBuiltin::for_program(pv, &ver(1, 1, 0)),
+                CaserBuiltin::NoData
+            );
+            assert_eq!(
+                CaserBuiltin::for_program(pv, &ver(1, 1, 99)),
+                CaserBuiltin::NoData
+            );
+            assert_eq!(
+                CaserBuiltin::for_program(pv, &ver(0, 9, 9)),
+                CaserBuiltin::NoData
+            );
+            assert_eq!(
+                CaserBuiltin::for_program(pv, &ver(1, 2, 0)),
+                CaserBuiltin::Full
+            );
+            assert_eq!(
+                CaserBuiltin::for_program(pv, &ver(1, 2, 1)),
+                CaserBuiltin::Full
+            );
+            assert_eq!(
+                CaserBuiltin::for_program(pv, &ver(2, 0, 0)),
+                CaserBuiltin::Full
+            );
+        }
+        // Both sides of each boundary, written as (pv, version, expected).
+        // The version comparison is component-wise and numeric
+        // (`Version.hs` L54-56), not textual: 1.10.0 > 1.2.0 and
+        // 1.1.10 < 1.2.0, so neither a string comparison nor a
+        // single-component check passes this table.
+        use CaserBuiltin::{Full, NoData, Unavailable};
+        for (pv, v, want) in [
+            (10, ver(1, 2, 0), Unavailable),
+            (11, ver(1, 2, 0), NoData),
+            (11, ver(1, 1, 0), NoData),
+            (12, ver(1, 1, 0), NoData),
+            (12, ver(1, 2, 0), Full),
+            (12, ver(1, 1, 10), NoData),
+            (12, ver(1, 1, u32::MAX), NoData),
+            (12, ver(1, 10, 0), Full),
+            (12, ver(1, 20, 0), Full),
+            (12, ver(0, 99, 99), NoData),
+            (12, ver(0, u32::MAX, u32::MAX), NoData),
+            (12, ver(2, 0, 0), Full),
+            (12, ver(10, 0, 0), Full),
+            (u32::MAX, ver(1, 2, 0), Full),
+            (u32::MAX, ver(1, 1, 0), NoData),
+            (0, ver(1, 2, 0), Unavailable),
+        ] {
+            assert_eq!(CaserBuiltin::for_program(pv, &v), want, "pv={pv} v={v:?}");
+        }
+        // Components beyond any machine integer (Haskell `Natural`).
+        let huge = num_bigint::BigUint::from(u128::MAX) * 3u8;
+        assert_eq!(
+            CaserBuiltin::for_program(12, &(1u32.into(), huge.clone(), num_bigint::BigUint::ZERO)),
+            Full
+        );
+        assert_eq!(
+            CaserBuiltin::for_program(12, &(1u32.into(), 1u32.into(), huge)),
+            NoData
+        );
+
+        assert!(!CaserBuiltin::Unavailable.case_on_constant_available());
+        assert!(CaserBuiltin::NoData.case_on_constant_available());
+        assert!(!CaserBuiltin::NoData.case_on_data_available());
+        assert!(CaserBuiltin::Full.case_on_data_available());
     }
 }

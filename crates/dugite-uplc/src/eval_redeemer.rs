@@ -387,6 +387,7 @@ pub(crate) fn eval_resolved_redeemer(
     let mut trace_log: Vec<String> = Vec::new();
     let (eval_result, consumed) = run_cek(
         applied_term,
+        &version,
         r.language,
         major_pv,
         resolve_applied_costs(cost_models, r.language, major_pv),
@@ -481,6 +482,11 @@ pub(crate) fn eval_resolved_redeemer(
 /// run under the fallback. Returns the machine result and the budget consumed.
 fn run_cek(
     term: Term,
+    program_version: &(
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+        num_bigint::BigUint,
+    ),
     language: ScriptLanguage,
     major_pv: u32,
     applied: Option<crate::cost_apply::AppliedCosts>,
@@ -498,7 +504,13 @@ fn run_cek(
     // every PV; strict `Word8` range-check for PlutusV3). See
     // [`SemanticsVariant::for_script`].
     let variant = crate::builtin::semantics::SemanticsVariant::for_script(language, major_pv);
-    let result = evaluate_with_budget(term, &mut tracker, Some(trace_log), variant);
+    // The caser (what `case` does on a constant scrutinee) is chosen apart
+    // from the variant, from the protocol version and the program's declared
+    // version: Haskell `toMachineParameters pv plcVersion` passes both to
+    // `defaultCaserBuiltinFor` (plutus 1.71.0.0,
+    // `plutus-ledger-api/src/PlutusLedgerApi/Common/Eval.hs` L134-148).
+    let caser = crate::builtin::semantics::CaserBuiltin::for_program(major_pv, program_version);
+    let result = evaluate_with_budget(term, &mut tracker, Some(trace_log), variant, caser);
     (result, tracker.consumed())
 }
 
@@ -649,6 +661,7 @@ impl PreparedScript {
         let mut logs = Vec::new();
         let (result, consumed) = run_cek(
             self.program.term,
+            &self.program.version,
             self.language,
             self.major_pv,
             Some(self.applied),
