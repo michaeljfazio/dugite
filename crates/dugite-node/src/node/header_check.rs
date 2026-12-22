@@ -6,7 +6,7 @@
 //! judged by and compares the envelope. What is left is the cryptography, a
 //! [`CryptoCheck`], which holds all it needs and can run anywhere.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use dugite_consensus::praos::{BlockIssuerInfo, ConsensusError, OuroborosPraos};
@@ -64,24 +64,82 @@ pub(crate) enum Prepared {
 }
 
 /// The part of a header check that is left after [`prepare`].
+#[derive(Clone)]
 pub(crate) struct CryptoCheck {
     /// The header with the epoch nonce it is judged by.
-    header: BlockHeader,
+    pub(super) header: BlockHeader,
+    era: Era,
     /// The issuer's counter in the parent's state, when it has one.
-    counters: HashMap<Hash28, u64>,
-    issuer: Option<BlockIssuerInfo>,
-    protocol_major: u64,
+    pub(super) counters: HashMap<Hash28, u64>,
+    pub(super) issuer: Option<BlockIssuerInfo>,
+    pub(super) protocol_major: u64,
+}
+
+/// Headers whose opcert signature, KES signature and VRF proof have been verified:
+/// usually every peer sends the same ones. The hash covers every byte of a header,
+/// the era says how they are read, and the epoch nonce is the one other input.
+///
+/// A failure is not kept: a peer can cause any number of them. A header that
+/// passed was signed by a pool for a slot it won, so nobody can fill this at will.
+#[derive(Default)]
+pub(crate) struct KnownProofs(parking_lot::Mutex<(HashSet<ProofKey>, VecDeque<ProofKey>)>);
+
+/// Header hash, era tag, epoch nonce.
+type ProofKey = (Hash32, Era, Hash32);
+
+impl KnownProofs {
+    pub(super) const MOST: usize = 8_192;
+
+    pub(super) fn contains(&self, key: &ProofKey) -> bool {
+        self.0.lock().0.contains(key)
+    }
+
+    pub(super) fn add(&self, key: ProofKey) {
+        let mut known = self.0.lock();
+        let (keys, order) = &mut *known;
+        if !keys.insert(key) {
+            return;
+        }
+        order.push_back(key);
+        if order.len() > Self::MOST {
+            if let Some(oldest) = order.pop_front() {
+                keys.remove(&oldest);
+            }
+        }
+    }
 }
 
 impl CryptoCheck {
-    pub(crate) fn run(&self, consensus: &OuroborosPraos) -> Result<(), ConsensusError> {
+    pub(super) fn proofs(&self) -> ProofKey {
+        (self.header.header_hash, self.era, self.header.epoch_nonce)
+    }
+
+    pub(crate) fn run(
+        &self,
+        consensus: &OuroborosPraos,
+        known: &KnownProofs,
+    ) -> Result<(), ConsensusError> {
+        let proofs = self.proofs();
+        let (counters, issuer) = (&self.counters, self.issuer.as_ref());
+        let protocol_major = Some(self.protocol_major);
+        if known.contains(&proofs) {
+            return consensus.validate_stored_header_again(
+                counters,
+                &self.header,
+                issuer,
+                None,
+                protocol_major,
+            );
+        }
         consensus.validate_stored_header_full(
-            &self.counters,
+            counters,
             &self.header,
-            self.issuer.as_ref(),
+            issuer,
             None,
-            Some(self.protocol_major),
-        )
+            protocol_major,
+        )?;
+        known.add(proofs);
+        Ok(())
     }
 }
 
@@ -189,6 +247,7 @@ pub(crate) fn prepare(
     header.epoch_nonce = parent.epoch_nonce_at(clock, arrived.era, view.extra_entropy, slot);
     Prepared::Check(Box::new(CryptoCheck {
         header,
+        era: arrived.era,
         counters: parent
             .opcert_counter(&pool)
             .map(|n| (pool, n))

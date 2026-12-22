@@ -4,8 +4,9 @@
 //! A peer's session follows the peer's chain with a [`PeerShadow`]: the header
 //! state after each of its headers, started from our own chain's where the two
 //! meet. Each header goes through [`super::header_check::prepare`]; what is left,
-//! the cryptography, goes to one thread through a short queue. A full queue drops
-//! the check, so the work can take one core at most and never delays a session.
+//! the cryptography, runs on the blocking pool, at most [`checks_at_once`] at a
+//! time. The session waits for it, so no header goes unjudged for lack of room and
+//! a peer has one check at a time.
 //!
 //! What it finds is compared with the ledger, which validates every block's
 //! header again before it applies the block:
@@ -25,9 +26,9 @@
 //!
 //! Every header handed over is counted in `..received_total` and in exactly one
 //! of `..accepted_total`, `..refused_total`, `..repeated_total` (another arrival
-//! of a header already judged or in the queue), `..out_of_place_total` and the
-//! `..unmeasured_*_total`, the last two when it was not judged. While a check is
-//! in the queue it is in none of them.
+//! of a header already accepted, accepted again), `..out_of_place_total` and the
+//! `..unmeasured_*_total`, the last two when it was not judged. One whose check has
+//! not ended is in none of them.
 //!
 //! # A peer cannot decide what is known of another's headers
 //!
@@ -41,15 +42,15 @@
 //! them, and forgotten with the last. No session can push out another's.
 
 use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
-use std::sync::mpsc::Receiver;
-use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
-use tracing::{debug, warn};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, error, warn};
 
 use dugite_consensus::praos::{ConsensusError, OuroborosPraos};
 use dugite_consensus::EraHistory;
@@ -64,13 +65,19 @@ use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
 use dugite_storage::ChainDB;
 
 use super::header_check::{
-    extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, Prepared, Wait,
+    extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, KnownProofs,
+    Prepared, Wait,
 };
+use super::header_wait::OWN_CHAIN_STALL;
 use super::invalid_blocks::InvalidBlocks;
 use crate::metrics::NodeMetrics;
 
-/// Checks waiting for the thread.
-pub(super) const QUEUE: usize = 256;
+/// Header checks that run at once: half the cores, so that block apply and the
+/// network have the others.
+fn checks_at_once() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).max(1))
+}
+
 /// Headers of one session whose results are kept until our ledger gets to their
 /// blocks: more than a peer can be ahead of it on an honest chain (`3k/f` slots).
 pub(super) const HELD: usize = 8_192;
@@ -121,7 +128,6 @@ enum Ledger {
 /// What is known of one header. Verdict and ledger come in either order.
 struct Entry {
     slot: SlotNo,
-    /// Neither while the check is in the queue.
     accepted: bool,
     refused: Option<String>,
     ledger: Option<Ledger>,
@@ -186,20 +192,13 @@ impl RefusedEarly {
     }
 }
 
-struct Job {
-    id: HeaderId,
-    slot: SlotNo,
-    peer: SocketAddr,
-    check: Box<CryptoCheck>,
-    consensus: Arc<OuroborosPraos>,
-}
-
 /// What became of one header that arrived.
 enum Outcome {
-    /// Counted by the thread, as accepted or refused.
-    Queued,
+    /// Right as far as [`prepare`] can tell.
+    Check(HeaderId, SlotNo, Box<CryptoCheck>),
+    Accepted,
     Refused,
-    /// The header is known: judged, or in the queue.
+    /// Accepted, as before.
     Repeated,
     /// The header names another predecessor than the one it was sent after.
     OutOfPlace,
@@ -211,14 +210,29 @@ enum Unmeasured {
     NoState,
     /// Our own chain is not far enough to judge it. It is not judged later.
     Wait,
-    QueueFull,
+    /// The check did not come to an end. It ends the session.
+    Unfinished,
     Byron,
     /// From Shelley to Alonzo.
     OlderEra,
     Undecodable,
 }
 
-/// What the sessions, the thread and the ledger share.
+/// How the check of a header ended for the session that brought it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum Checked {
+    /// Judged, or left out for a reason that is counted.
+    Done,
+    /// The check panicked: nobody knows whether the header is right.
+    Failed,
+    /// No other check made room for this one in [`OWN_CHAIN_STALL`].
+    Stalled,
+    Cancelled,
+    Closed,
+}
+
+/// What the sessions, their checks and the ledger share.
 struct Shared {
     own: ArcSwapOption<OwnChain>,
     verdicts: parking_lot::Mutex<Verdicts>,
@@ -226,12 +240,14 @@ struct Shared {
     refused_early: parking_lot::Mutex<RefusedEarly>,
     /// The blocks after the voting deadline up to a block ([`HeaderShadow::count_votes`]).
     votes: parking_lot::Mutex<HashMap<Hash32, u64>>,
+    proofs: KnownProofs,
     metrics: Arc<NodeMetrics>,
 }
 
 pub(crate) struct HeaderShadow {
     shared: Arc<Shared>,
-    queue: OnceLock<SyncSender<Job>>,
+    /// One for each check that runs. A check holds it, never a wait.
+    permits: Arc<Semaphore>,
     /// Marked changed by every [`Self::publish`].
     changed: tokio::sync::watch::Sender<()>,
     slot_times: Option<SlotTimes>,
@@ -312,24 +328,29 @@ impl Shared {
         }
     }
 
-    /// Run the checks of the queue.
-    fn run(&self, jobs: impl Iterator<Item = Job>) {
-        for job in jobs {
-            let refused = job.check.run(&job.consensus).err();
-            let mut verdicts = self.verdicts.lock();
-            let entry = verdicts.get_mut(&job.id);
-            match refused {
-                None => {
-                    if let Some(entry) = entry {
-                        entry.accepted = true;
-                        entry.settle(&job.id, &self.metrics);
-                    }
-                    count(&self.metrics.header_check_accepted_total, 1);
+    /// Keep the verdict on one arrival of a header, which holds the entry.
+    fn record(
+        &self,
+        peer: SocketAddr,
+        slot: SlotNo,
+        id: HeaderId,
+        verdict: Result<(), ConsensusError>,
+    ) -> Outcome {
+        let mut verdicts = self.verdicts.lock();
+        let entry = self.hold(&mut verdicts, id, slot);
+        match verdict {
+            Ok(()) => {
+                let again = std::mem::replace(&mut entry.accepted, true);
+                entry.settle(&id, &self.metrics);
+                if again {
+                    Outcome::Repeated
+                } else {
+                    Outcome::Accepted
                 }
-                Some(e) => {
-                    self.refuse(job.peer, job.slot, &job.id, &e, entry);
-                    count(&self.metrics.header_check_refused_total, 1);
-                }
+            }
+            Err(e) => {
+                self.refuse(peer, slot, &id, &e, entry);
+                Outcome::Refused
             }
         }
     }
@@ -341,7 +362,7 @@ impl Shared {
         slot: SlotNo,
         id: &HeaderId,
         reason: &ConsensusError,
-        entry: Option<&mut Entry>,
+        entry: &mut Entry,
     ) {
         // A peer can send as many of these as it likes.
         debug!(
@@ -351,10 +372,8 @@ impl Shared {
             era = %id.1,
             "Header check (not enforced): would refuse the header: {reason}"
         );
-        if let Some(entry) = entry {
-            entry.refused.get_or_insert_with(|| reason.to_string());
-            entry.settle(id, &self.metrics);
-        }
+        entry.refused.get_or_insert_with(|| reason.to_string());
+        entry.settle(id, &self.metrics);
     }
 }
 
@@ -366,9 +385,10 @@ impl HeaderShadow {
                 verdicts: parking_lot::Mutex::default(),
                 refused_early: parking_lot::Mutex::default(),
                 votes: parking_lot::Mutex::default(),
+                proofs: KnownProofs::default(),
                 metrics,
             }),
-            queue: OnceLock::new(),
+            permits: Arc::new(Semaphore::new(checks_at_once())),
             changed: tokio::sync::watch::Sender::new(()),
             slot_times: None,
             invalid_blocks: InvalidBlocks::default(),
@@ -509,47 +529,56 @@ impl HeaderShadow {
         }
     }
 
-    /// Hand a check to the thread, unless the header is known. One that finds no
-    /// room in the queue leaves nothing behind: another arrival can try again.
-    fn enqueue(&self, job: Job) -> Outcome {
-        let queue = self.queue.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(QUEUE);
-            let shared = Arc::clone(&self.shared);
-            // Not linked to the node: the check enforces nothing. Without its thread
-            // every check counts as dropped.
-            let started = std::thread::Builder::new()
-                .name("header-check".into())
-                .spawn(move || shared.run(rx.into_iter()));
-            if let Err(e) = started {
-                // Its receiver is gone with it: every check counts as dropped.
-                warn!("Header check (not enforced): no thread to run it: {e}");
+    /// Run a check on the blocking pool once there is room for it. No lock is held
+    /// over the wait.
+    ///
+    /// The check keeps its permit until it is over, also when its session has gone.
+    pub(super) async fn run<T: Send + 'static>(
+        &self,
+        check: impl FnOnce() -> T + Send + 'static,
+        cancel: &CancellationToken,
+        closed: impl Future<Output = ()>,
+    ) -> Result<T, Checked> {
+        let permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Checked::Cancelled),
+            permit = Arc::clone(&self.permits).acquire_owned() => permit,
+            _ = closed => return Err(Checked::Closed),
+            _ = tokio::time::sleep(OWN_CHAIN_STALL) => return Err(Checked::Stalled),
+        };
+        let Ok(permit) = permit else {
+            return Err(Checked::Failed);
+        };
+        let check = move || {
+            let _permit = permit;
+            check()
+        };
+        // A test's log is that of its own thread.
+        #[cfg(test)]
+        let check = {
+            let log = tracing::dispatcher::get_default(Clone::clone);
+            move || tracing::dispatcher::with_default(&log, check)
+        };
+        tokio::task::spawn_blocking(check).await.map_err(|e| {
+            if e.is_panic() {
+                error!("The check of a header panicked, its session ends: {e}");
+                Checked::Failed
+            } else {
+                // The runtime shuts down.
+                Checked::Cancelled
             }
-            tx
-        });
-        let (id, slot) = (job.id, job.slot);
-        // Locked over both, or another session could take a check for queued that
-        // is then dropped. Sending does not wait.
-        let mut verdicts = self.shared.verdicts.lock();
-        if let Some(entry) = verdicts.get_mut(&id) {
-            entry.holders += 1;
-            return Outcome::Repeated;
-        }
-        if queue.try_send(job).is_err() {
-            return Outcome::Unmeasured(Unmeasured::QueueFull);
-        }
-        self.shared.hold(&mut verdicts, id, slot);
-        Outcome::Queued
+        })
     }
 
-    /// Leave the checks in the queue until the test runs them.
     #[cfg(test)]
-    pub(super) fn without_thread(&self) -> TestQueue {
-        let (tx, jobs) = std::sync::mpsc::sync_channel(QUEUE);
-        assert!(self.queue.set(tx).is_ok(), "the thread runs already");
-        TestQueue {
-            shared: Arc::clone(&self.shared),
-            jobs,
-        }
+    pub(super) fn permits(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.permits)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_permits(mut self, n: usize) -> Self {
+        self.permits = Arc::new(Semaphore::new(n));
+        self
     }
 
     /// Whether a header in `epoch` on our own chain can be judged.
@@ -569,20 +598,6 @@ impl HeaderShadow {
     #[cfg(test)]
     pub(super) fn kept(&self) -> usize {
         self.shared.verdicts.lock().len()
-    }
-}
-
-#[cfg(test)]
-pub(super) struct TestQueue {
-    shared: Arc<Shared>,
-    jobs: Receiver<Job>,
-}
-
-#[cfg(test)]
-impl TestQueue {
-    /// Run what is in the queue, in the caller's thread.
-    pub(super) fn run(&self) {
-        self.shared.run(self.jobs.try_iter());
     }
 }
 
@@ -765,18 +780,47 @@ impl PeerShadow {
         })
     }
 
-    /// The peer's next header.
-    pub(crate) fn roll_forward(&mut self, arrived: &WireHeader<'_>) {
-        let outcome = self.judge(arrived);
+    /// The peer's next header. Anything but [`Checked::Done`] ends the session, the
+    /// header not judged.
+    pub(crate) async fn roll_forward(
+        &mut self,
+        arrived: &WireHeader<'_>,
+        cancel: &CancellationToken,
+        closed: impl Future<Output = ()>,
+    ) -> Checked {
+        let mut ended = Checked::Done;
+        // The next headers of a chain are judged also when a signature in it is wrong.
+        let mut signed_wrong = false;
+        let outcome = match self.judge(arrived) {
+            Outcome::Check(id, slot, check) => {
+                let shared = Arc::clone(&self.shadow.shared);
+                let consensus = Arc::clone(&self.consensus);
+                let check = move || check.run(&consensus, &shared.proofs);
+                match self.shadow.run(check, cancel, closed).await {
+                    Ok(verdict) => {
+                        let outcome = self.shadow.shared.record(self.peer, slot, id, verdict);
+                        self.hold(id);
+                        signed_wrong = matches!(outcome, Outcome::Refused);
+                        outcome
+                    }
+                    Err(why) => {
+                        ended = why;
+                        Outcome::Unmeasured(Unmeasured::Unfinished)
+                    }
+                }
+            }
+            outcome => outcome,
+        };
         self.at = Point::Specific(arrived.tip.slot, arrived.tip.hash);
         use Unmeasured::*;
         // A chain is followed past a header that is right as far as we can tell.
         let followed = match &outcome {
-            Outcome::Queued | Outcome::Repeated => true,
-            Outcome::Refused | Outcome::OutOfPlace => false,
+            Outcome::Check(..) | Outcome::Accepted | Outcome::Repeated => true,
+            Outcome::Refused => signed_wrong,
+            Outcome::OutOfPlace => false,
             Outcome::Unmeasured(why) => match why {
-                QueueFull | Byron | OlderEra => true,
-                NoState | Wait | Undecodable => false,
+                Byron | OlderEra => true,
+                NoState | Wait | Undecodable | Unfinished => false,
             },
         };
         if !followed {
@@ -785,22 +829,24 @@ impl PeerShadow {
         let m = &self.shadow.shared.metrics;
         count(&m.header_check_received_total, 1);
         let counter = match outcome {
-            Outcome::Queued => return,
+            Outcome::Check(..) | Outcome::Accepted => &m.header_check_accepted_total,
             Outcome::Refused => &m.header_check_refused_total,
             Outcome::Repeated => &m.header_check_repeated_total,
             Outcome::OutOfPlace => &m.header_check_out_of_place_total,
             Outcome::Unmeasured(why) => match why {
                 NoState => &m.header_check_unmeasured_no_state_total,
                 Wait => &m.header_check_unmeasured_wait_total,
-                QueueFull => &m.header_check_unmeasured_queue_full_total,
+                Unfinished => &m.header_check_unmeasured_unfinished_total,
                 Byron => &m.header_check_unmeasured_byron_total,
                 OlderEra => &m.header_check_unmeasured_older_era_total,
                 Undecodable => &m.header_check_unmeasured_undecodable_total,
             },
         };
         count(counter, 1);
+        ended
     }
 
+    /// Everything but the cryptography.
     fn judge(&mut self, arrived: &WireHeader<'_>) -> Outcome {
         use Outcome::Unmeasured as Not;
         let Ok((own, intersection)) = self.meet() else {
@@ -859,7 +905,7 @@ impl PeerShadow {
 
         let Some(header) = header else {
             if let Some(due) = due.filter(|due| *due != Era::Byron) {
-                return self.refuse(slot, id, &wrong_era(slot, due, Era::Byron));
+                return self.refuse(slot, id, wrong_era(slot, due, Era::Byron));
             }
             chain.follow_byron(&own.clock, arrived.tip);
             return Not(Unmeasured::Byron);
@@ -879,20 +925,11 @@ impl PeerShadow {
         let entropy = extra_entropy(&own.clock, &own.views, intersection, parent.mark(), slot);
         let outcome = match prepared {
             Prepared::Wait(why) => return self.wait(slot, why),
-            Prepared::Bad(e) => return self.refuse(slot, id, &e),
+            Prepared::Bad(e) => return self.refuse(slot, id, e),
             Prepared::OlderEra => Not(Unmeasured::OlderEra),
-            Prepared::Check(check) => self.shadow.enqueue(Job {
-                id,
-                slot,
-                peer: self.peer,
-                check,
-                consensus: Arc::clone(&self.consensus),
-            }),
+            Prepared::Check(check) => Outcome::Check(id, slot, check),
         };
         chain.follow(&own.clock, era, entropy, &header);
-        if matches!(outcome, Outcome::Queued | Outcome::Repeated) {
-            self.hold(id);
-        }
         outcome
     }
 
@@ -906,15 +943,11 @@ impl PeerShadow {
         Outcome::Unmeasured(Unmeasured::Wait)
     }
 
-    fn refuse(&mut self, slot: SlotNo, id: HeaderId, reason: &ConsensusError) -> Outcome {
+    fn refuse(&mut self, slot: SlotNo, id: HeaderId, reason: ConsensusError) -> Outcome {
         let shared = &self.shadow.shared;
-        {
-            let mut verdicts = shared.verdicts.lock();
-            let entry = shared.hold(&mut verdicts, id, slot);
-            shared.refuse(self.peer, slot, &id, reason, Some(entry));
-        }
+        let outcome = shared.record(self.peer, slot, id, Err(reason));
         self.hold(id);
-        Outcome::Refused
+        outcome
     }
 
     /// Remember that this session holds the header's entry, and let go of its
@@ -1027,7 +1060,7 @@ mod tests {
                             slot,
                             &id,
                             &ConsensusError::InvalidKesSignature,
-                            Some(&mut *entry),
+                            &mut *entry,
                         ),
                         _ => {
                             entry.ledger = Some(ledger);

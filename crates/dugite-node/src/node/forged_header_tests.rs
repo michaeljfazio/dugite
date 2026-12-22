@@ -1000,3 +1000,74 @@ async fn a_peer_whose_chain_ends_long_ago_is_not_synced_from() {
         genesis.task.abort();
     }
 }
+
+/// A header that finds no room for its check for 300 s ends the session, unjudged,
+/// and the peer is not held to account.
+#[tokio::test(start_paused = true)]
+async fn a_header_nobody_could_check_does_not_go_on() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    // The later ones answer the requests that are out when the session ends.
+    let headers = honest_chain(&h, tip).await.0;
+    let (mut lc, mut failures) = manager(&h, tip.0).await;
+    let permits = h.node.header_shadow.permits();
+    let all = u32::try_from(permits.available_permits()).unwrap();
+    let _held = permits.acquire_many_owned(all).await.unwrap();
+
+    let addr: SocketAddr = "127.0.0.1:39861".parse().unwrap();
+    let start_at = tokio::time::Instant::now();
+    let (server, task, _cancel) = start(&mut lc, addr, tip, headers);
+    task.await.unwrap();
+    assert!(start_at.elapsed() >= super::super::header_wait::OWN_CHAIN_STALL);
+    let ended = failures.try_recv().expect("the session ended").1;
+    let stalled = super::super::sync::ChainSyncClientResult::OwnChainStalled;
+    assert!(
+        matches!(ended, PeerFailureKind::Ended(r) if r == stalled),
+        "the peer is not blamed: {ended:?}"
+    );
+    let m = &h.node.metrics;
+    let read = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(read(&m.header_check_unmeasured_unfinished_total), 1);
+    assert_eq!(read(&m.header_check_received_total), 1);
+    let queued = lc.candidate_chains.read().await;
+    assert!(
+        queued
+            .get(&addr)
+            .is_none_or(|c| c.pending_headers.is_empty()),
+        "nothing is fetched from it"
+    );
+    server.abort();
+}
+
+/// While our own epoch change holds the ledger and the store for seconds, an honest
+/// peer goes on or waits. It is never at fault for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_honest_peer_outlasts_our_own_epoch_change() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let headers = honest_chain(&h, tip).await.0;
+    let (mut lc, mut failures) = manager(&h, tip.0).await;
+    let genesis = start_governor(&h, &mut lc).await;
+    let ledger = h.node.ledger_state.clone().write_owned().await;
+    let store = h.node.chain_db.clone().write_owned().await;
+
+    let addr: SocketAddr = "127.0.0.1:39871".parse().unwrap();
+    let registry = lc.peer_registry.clone();
+    let (server, task, cancel) = start(&mut lc, addr, tip, headers.clone());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(!task.is_finished() && failures.try_recv().is_err());
+    drop((ledger, store));
+    eventually("the whole chain is taken in", || {
+        registry
+            .get(&addr)
+            .is_some_and(|p| p.fragment_snapshot().len() == headers.len())
+    })
+    .await;
+    assert!(failures.try_recv().is_err(), "the peer is not blamed");
+    let refused = &h.node.metrics.header_check_refused_total;
+    assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    server.abort();
+    genesis.task.abort();
+}

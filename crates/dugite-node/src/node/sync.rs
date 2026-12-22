@@ -4238,7 +4238,7 @@ pub(crate) enum ChainSyncClientResult {
     RolledBackPastIntersection,
     /// Not one of Haskell's: a header had to wait for something only we can
     /// supply, and our own chain did not move for
-    /// [`super::header_wait::OWN_CHAIN_STALL`].
+    /// [`super::header_wait::OWN_CHAIN_STALL`], or we could not check it.
     OwnChainStalled,
 }
 
@@ -5959,7 +5959,11 @@ pub(crate) async fn chainsync_client_task(
                         // meanwhile, and this then finds another one than the wait did.
                         // It moves counters only; before it decides anything, both have
                         // to go by the same view of our chain.
-                        shadow.roll_forward(&super::header_shadow::WireHeader {
+                        //
+                        // The session waits for the check, and for room to run it: the
+                        // peer does not answer for that time either.
+                        lop_bucket.pause(std::time::Instant::now());
+                        let checked = shadow.roll_forward(&super::header_shadow::WireHeader {
                             tip: dugite_ledger::state::header_state::HeaderTip {
                                 slot: dugite_primitives::time::SlotNo(slot),
                                 hash: dugite_primitives::hash::Hash32::from_bytes(hash),
@@ -5969,7 +5973,35 @@ pub(crate) async fn chainsync_client_task(
                                 facts.prev_hash,
                             )),
                             wrapped: &header,
-                        });
+                        }, &cancel, channel.closed())
+                        .await;
+                        lop_bucket.resume(std::time::Instant::now());
+                        use super::header_shadow::Checked;
+                        match checked {
+                            Checked::Done => {}
+                            // No header goes on that nobody could check.
+                            Checked::Failed | Checked::Stalled => {
+                                warn!(
+                                    %peer_addr,
+                                    slot,
+                                    why = ?checked,
+                                    "ChainSync: we could not check a header; ending the session, \
+                                     the peer is not at fault"
+                                );
+                                return Ok(ChainSyncClientResult::OwnChainStalled
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+                            Checked::Cancelled => {
+                                return Ok(ChainSyncClientResult::AskedToTerminate
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+                            Checked::Closed => {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} closed the connection while a header \
+                                     waited for its check"
+                                ));
+                            }
+                        }
 
                         // Issue #654 P1.b — eager per-peer header
                         // validation (everything but the VRF, opcert and

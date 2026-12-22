@@ -30,7 +30,9 @@ use dugite_primitives::era::Era;
 use dugite_primitives::time::{EpochNo, SlotNo};
 
 use super::era_tag_tests::try_build_node_with_config;
-use super::header_check::{extra_entropy, prepare, Arrived, Chain, CryptoCheck, Prepared, Wait};
+use super::header_check::{
+    extra_entropy, prepare, Arrived, Chain, CryptoCheck, KnownProofs, Prepared, Wait,
+};
 
 const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
 /// Headers after each epoch boundary that are verified in full, and of the others
@@ -134,11 +136,13 @@ struct Ahead {
 fn run_checks(pending: &mut Vec<Pending>, consensus: &OuroborosPraos) {
     let wrong: Vec<String> = pending
         .par_iter()
-        .filter_map(|p| match (p.check.run(consensus), p.forged) {
-            (Ok(()), false) | (Err(_), true) => None,
-            (Err(e), false) => Some(format!("slot {}: refused: {e}", p.slot)),
-            (Ok(()), true) => Some(format!("slot {}: a forged header is accepted", p.slot)),
-        })
+        .filter_map(
+            |p| match (p.check.run(consensus, &KnownProofs::default()), p.forged) {
+                (Ok(()), false) | (Err(_), true) => None,
+                (Err(e), false) => Some(format!("slot {}: refused: {e}", p.slot)),
+                (Ok(()), true) => Some(format!("slot {}: a forged header is accepted", p.slot)),
+            },
+        )
         .collect();
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     pending.clear();

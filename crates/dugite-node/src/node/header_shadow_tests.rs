@@ -2,7 +2,10 @@
 //! every header that arrives, once, and every disagreement with the ledger,
 //! whatever another peer sends.
 
-use std::sync::atomic::AtomicU64;
+use std::future::pending;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use dugite_consensus::ConsensusError;
 use dugite_ledger::state::header_state::HeaderTip;
@@ -10,10 +13,12 @@ use dugite_primitives::block::{BlockHeader, Point};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
+use tokio_util::sync::CancellationToken;
 
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
-use super::header_shadow::{PeerShadow, WireHeader, HELD, QUEUE};
+use super::header_shadow::{Checked, HeaderShadow, PeerShadow, WireHeader, HELD};
+use super::header_wait::OWN_CHAIN_STALL;
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 use crate::metrics::NodeMetrics;
 
@@ -35,13 +40,22 @@ pub(super) fn header_of(wrapped: &[u8]) -> BlockHeader {
     dugite_serialization::decode_wire_wrapped_block_header(wrapped).expect("a header")
 }
 
-pub(super) fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
+/// The next header of a peer that stays. It is judged when this returns.
+pub(super) async fn send_wire(peer: &mut PeerShadow, arrived: &WireHeader<'_>) {
+    let ended = peer
+        .roll_forward(arrived, &CancellationToken::new(), pending())
+        .await;
+    assert_eq!(ended, Checked::Done);
+}
+
+pub(super) async fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
     let header = header_of(wrapped);
-    peer.roll_forward(&WireHeader {
+    let arrived = WireHeader {
         tip: HeaderTip::from(&header),
         prev_hash: Some(header.prev_hash),
         wrapped,
-    });
+    };
+    send_wire(peer, &arrived).await;
 }
 
 /// The same header with another signature, and so another hash.
@@ -93,7 +107,7 @@ fn outcomes(m: &NodeMetrics) -> [(&'static str, &AtomicU64); 10] {
         ("out of place", &m.header_check_out_of_place_total),
         ("no state", &m.header_check_unmeasured_no_state_total),
         ("wait", &m.header_check_unmeasured_wait_total),
-        ("queue full", &m.header_check_unmeasured_queue_full_total),
+        ("unfinished", &m.header_check_unmeasured_unfinished_total),
         ("byron", &m.header_check_unmeasured_byron_total),
         ("older era", &m.header_check_unmeasured_older_era_total),
         ("undecodable", &m.header_check_unmeasured_undecodable_total),
@@ -101,7 +115,7 @@ fn outcomes(m: &NodeMetrics) -> [(&'static str, &AtomicU64); 10] {
 }
 
 /// The outcomes counted so far that are not 0. Their sum is the number of headers
-/// that arrived, once the queue is empty.
+/// that arrived.
 #[track_caller]
 fn counted(m: &NodeMetrics) -> Vec<(&'static str, u64)> {
     let counted: Vec<_> = outcomes(m)
@@ -130,43 +144,49 @@ fn alarms(m: &NodeMetrics) -> (u64, u64, u64) {
 async fn every_header_that_arrives_is_counted_once() {
     let (h, tip, _) = node().await;
     let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
     let blocks = chain(&h, tip, 2, 3).await;
     let header = |i: usize| blocks[i].1.as_slice();
 
     // Good, forged, again, and out of place.
     let mut peer = session(&h, &at(tip));
-    send(&mut peer, header(0));
-    send(&mut peer, header(2));
+    send(&mut peer, header(0)).await;
+    send(&mut peer, header(2)).await;
     let mut peer = session(&h, &at(tip));
-    send(&mut peer, header(0));
+    send(&mut peer, header(0)).await;
     peer.anchor(&at(tip));
-    send(&mut peer, &sibling(header(0), 1));
+    send(&mut peer, &sibling(header(0), 1)).await;
     // Refused before the cryptography: the wrong era, also Byron's.
     peer.anchor(&at(tip));
-    send(&mut peer, &tagged(header(0), 5));
+    send(&mut peer, &tagged(header(0), 5)).await;
     peer.anchor(&at(tip));
     let first = header_of(header(0));
-    peer.roll_forward(&WireHeader {
-        tip: HeaderTip::from(&first),
-        prev_hash: Some(first.prev_hash),
-        wrapped: &[0x82, 0x00, 0x80],
-    });
+    send_wire(
+        &mut peer,
+        &WireHeader {
+            tip: HeaderTip::from(&first),
+            prev_hash: Some(first.prev_hash),
+            wrapped: &[0x82, 0x00, 0x80],
+        },
+    )
+    .await;
     // Nothing is known after a refusal.
-    send(&mut peer, header(1));
+    send(&mut peer, header(1)).await;
     // Not a header.
     peer.anchor(&at(tip));
-    peer.roll_forward(&WireHeader {
-        tip: HeaderTip::from(&first),
-        prev_hash: Some(first.prev_hash),
-        wrapped: &[0x82, 0x09, 0x80],
-    });
+    send_wire(
+        &mut peer,
+        &WireHeader {
+            tip: HeaderTip::from(&first),
+            prev_hash: Some(first.prev_hash),
+            wrapped: &[0x82, 0x09, 0x80],
+        },
+    )
+    .await;
     // Past the forecast range, and what follows.
     let far = signed_block(&h, CONWAY, tip.0 + 1 + 6 * K, 2, tip.1, |_| {}).await;
     peer.anchor(&at(tip));
-    send(&mut peer, &conway_wire_header(&far));
-    send(&mut peer, header(1));
-    queue.run();
+    send(&mut peer, &conway_wire_header(&far)).await;
+    send(&mut peer, header(1)).await;
     assert_eq!(
         counted(&m),
         [
@@ -182,36 +202,6 @@ async fn every_header_that_arrives_is_counted_once() {
     assert_eq!(alarms(&m), (0, 0, 0));
 }
 
-/// A full queue drops the check, says so, and does not keep another arrival of the
-/// header from being judged.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_check_the_queue_has_no_room_for_is_counted_and_can_come_again() {
-    let (h, tip, _) = node().await;
-    let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
-    let good = chain(&h, tip, 2, 1).await.remove(0).1;
-    let mut hostile = session(&h, &at(tip));
-    for i in 0..QUEUE + 2 {
-        hostile.anchor(&at(tip));
-        send(&mut hostile, &sibling(&good, i));
-    }
-    let mut honest = session(&h, &at(tip));
-    send(&mut honest, &good);
-    assert_eq!(read(&m.header_check_unmeasured_queue_full_total), 3);
-    queue.run();
-    honest.anchor(&at(tip));
-    send(&mut honest, &good);
-    queue.run();
-    assert_eq!(
-        counted(&m),
-        [
-            ("accepted", 1),
-            ("refused", QUEUE as u64),
-            ("queue full", 3)
-        ]
-    );
-}
-
 /// The honest header out of place, or with another tag, in one session does not
 /// touch what is known of it from another: neither an alarm at will, nor a real one
 /// hidden.
@@ -220,27 +210,25 @@ async fn a_peer_cannot_change_the_verdict_on_a_header_of_another() {
     for hostile_first in [true, false] {
         let (mut h, tip, _) = node().await;
         let m = h.node.metrics.clone();
-        let queue = h.node.header_shadow.without_thread();
         let blocks = chain(&h, tip, 2, 2).await;
         let mut honest = session(&h, &at(tip));
         let mut hostile = session(&h, &at(tip));
-        let mut attack = || {
+        let mut attack = async || {
             // The second header first, then each with a tag that is not its own.
-            send(&mut hostile, &blocks[1].1);
+            send(&mut hostile, &blocks[1].1).await;
             for (_, header) in &blocks {
                 hostile.anchor(&at(tip));
-                send(&mut hostile, &tagged(header, 5));
+                send(&mut hostile, &tagged(header, 5)).await;
             }
         };
         if hostile_first {
-            attack();
+            attack().await;
         }
         for (_, header) in &blocks {
-            send(&mut honest, header);
+            send(&mut honest, header).await;
         }
-        queue.run();
         if !hostile_first {
-            attack();
+            attack().await;
         }
         assert_eq!(read(&m.header_check_accepted_total), 2);
 
@@ -265,17 +253,15 @@ async fn a_peer_cannot_change_the_verdict_on_a_header_of_another() {
 async fn junk_pushes_out_only_the_senders_own_results() {
     let (mut h, tip, _) = node().await;
     let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
     let (block, good) = chain(&h, tip, 2, 1).await.remove(0);
     let mut honest = session(&h, &at(tip));
-    send(&mut honest, &good);
-    queue.run();
+    send(&mut honest, &good).await;
 
-    // The wrong tag is refused at once, so that the queue is not what limits it.
+    // The wrong tag is refused before the cryptography.
     let mut hostile = session(&h, &at(tip));
     for i in 0..HELD + 5 {
         hostile.anchor(&at(tip));
-        send(&mut hostile, &tagged(&sibling(&good, i), 5));
+        send(&mut hostile, &tagged(&sibling(&good, i), 5)).await;
     }
     assert_eq!(h.node.header_shadow.kept(), HELD + 1);
     assert_eq!(read(&m.header_check_unconfirmed_total), 5);
@@ -300,21 +286,19 @@ async fn a_full_session_forgets_its_oldest_result_first() {
     for (good_first, confirmed) in [(true, 0), (false, 1)] {
         let (mut h, tip, _) = node().await;
         let m = h.node.metrics.clone();
-        let queue = h.node.header_shadow.without_thread();
         let (block, good) = chain(&h, tip, 2, 1).await.remove(0);
         let mut peer = session(&h, &at(tip));
         if good_first {
-            send(&mut peer, &good);
+            send(&mut peer, &good).await;
         }
         for i in 0..HELD {
             peer.anchor(&at(tip));
-            send(&mut peer, &tagged(&sibling(&good, i), 5));
+            send(&mut peer, &tagged(&sibling(&good, i), 5)).await;
         }
         if !good_first {
             peer.anchor(&at(tip));
-            send(&mut peer, &good);
+            send(&mut peer, &good).await;
         }
-        queue.run();
         assert_eq!(h.node.header_shadow.kept(), HELD);
         h.deliver(&block).await;
         assert_eq!(
@@ -331,13 +315,11 @@ async fn a_full_session_forgets_its_oldest_result_first() {
 async fn a_result_stays_as_long_as_a_session_holds_it() {
     let (mut h, tip, _) = node().await;
     let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
     let (block, good) = chain(&h, tip, 2, 1).await.remove(0);
     let mut first = session(&h, &at(tip));
     let mut second = session(&h, &at(tip));
-    send(&mut first, &good);
-    send(&mut second, &good);
-    queue.run();
+    send(&mut first, &good).await;
+    send(&mut second, &good).await;
     drop(first);
     h.deliver(&block).await;
     assert_eq!(read(&m.header_check_confirmed_total), 1);
@@ -350,7 +332,6 @@ async fn a_result_stays_as_long_as_a_session_holds_it() {
 async fn the_opcert_counter_follows_the_peers_chain() {
     let (h, tip, _) = node().await;
     let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
     let issue = |n: u64| {
         let sigma = super::era_tag_tests::pool_credentials_with_counter(n)
             .0
@@ -384,10 +365,9 @@ async fn the_opcert_counter_follows_the_peers_chain() {
     for (n, accepted) in [(2, 2), (0, 2), (3, 2), (1, 3)] {
         let second = signed_block(&h, CONWAY, slots[1], 3, parent, issue(n)).await;
         let mut peer = session(&h, &at(tip));
-        send(&mut peer, &first);
-        send(&mut peer, &conway_wire_header(&second));
+        send(&mut peer, &first).await;
+        send(&mut peer, &conway_wire_header(&second)).await;
         sessions.push(peer);
-        queue.run();
         assert_eq!(read(&m.header_check_accepted_total), accepted, "issue {n}");
     }
     assert_eq!(
@@ -405,13 +385,11 @@ async fn a_session_from_origin() {
     h.node.consensus.set_strict_verification(true);
     h.node.publish_view_now().await;
     let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
     let blocks = chain(&h, (0, Hash32::ZERO), 1, 4).await;
 
     let mut honest = session(&h, &Point::Origin);
-    send(&mut honest, &blocks[0].1);
-    send(&mut honest, &blocks[1].1);
-    queue.run();
+    send(&mut honest, &blocks[0].1).await;
+    send(&mut honest, &blocks[1].1).await;
     assert_eq!(counted(&m), [("accepted", 2)]);
 
     // The wrong first number, and a first header that names a block.
@@ -420,12 +398,14 @@ async fn a_session_from_origin() {
     send(
         &mut session(&h, &Point::Origin),
         &conway_wire_header(&numbered),
-    );
+    )
+    .await;
     let named = signed_block(&h, CONWAY, slot, 1, Hash32::from_bytes([1; 32]), |_| {}).await;
     send(
         &mut session(&h, &Point::Origin),
         &conway_wire_header(&named),
-    );
+    )
+    .await;
     assert_eq!(
         counted(&m),
         [("accepted", 2), ("refused", 1), ("out of place", 1)]
@@ -433,12 +413,10 @@ async fn a_session_from_origin() {
 
     // The wrong tag, and then the right one.
     let mut liar = session(&h, &Point::Origin);
-    send(&mut liar, &tagged(&blocks[0].1, 5));
-    queue.run();
-    send(&mut liar, &blocks[1].1);
+    send(&mut liar, &tagged(&blocks[0].1, 5)).await;
+    send(&mut liar, &blocks[1].1).await;
     let mut consistent = session(&h, &Point::Origin);
-    send(&mut consistent, &tagged(&blocks[0].1, 5));
-    queue.run();
+    send(&mut consistent, &tagged(&blocks[0].1, 5)).await;
     assert_eq!(read(&m.header_check_unmeasured_no_state_total), 1);
 
     // With our own first blocks the states of both start again from them.
@@ -449,34 +427,14 @@ async fn a_session_from_origin() {
             header_of(&blocks[1].1).slot.0,
             header_of(&blocks[1].1).header_hash,
         )));
-        send(peer, &blocks[2].1);
+        send(peer, &blocks[2].1).await;
     }
-    send(&mut honest, &blocks[2].1);
-    send(&mut honest, &blocks[3].1);
-    queue.run();
+    send(&mut honest, &blocks[2].1).await;
+    send(&mut honest, &blocks[3].1).await;
     assert_eq!(read(&m.header_check_unmeasured_no_state_total), 1);
     assert_eq!(read(&m.header_check_states_compared_total), 2);
     assert_eq!(alarms(&m), (0, 0, 0));
     counted(&m);
-}
-
-/// The ledger can refuse a header while its check is still in the queue.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_ledgers_refusal_can_come_before_the_verdict() {
-    let (h, tip, _) = node().await;
-    let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
-    let good = chain(&h, tip, 2, 1).await.remove(0).1;
-    let mut peer = session(&h, &at(tip));
-    send(&mut peer, &good);
-    h.node.header_shadow.refused_by_ledger(
-        header_of(&good).header_hash,
-        Era::Conway,
-        &ConsensusError::InvalidKesSignature,
-    );
-    assert_eq!(alarms(&m), (0, 0, 0));
-    queue.run();
-    assert_eq!(alarms(&m), (0, 1, 0));
 }
 
 /// While our own chain is empty nothing tells the era of the first epoch, and the
@@ -495,12 +453,12 @@ async fn states_made_with_a_wrong_era_are_dropped_when_ours_is_known() {
     assert!(first + 6 * K < EPOCH_LENGTH && EPOCH_LENGTH < first + 8 * K);
 
     let mut peer = session(&h, &Point::Origin);
-    send(&mut peer, &tagged(&blocks[0].1, 5));
+    send(&mut peer, &tagged(&blocks[0].1, 5)).await;
     h.deliver(&blocks[0].0).await;
     // The peer goes on. No rollback makes its states start again.
-    send(&mut peer, &blocks[1].1);
+    send(&mut peer, &blocks[1].1).await;
     h.deliver(&blocks[1].0).await;
-    send(&mut peer, &blocks[2].1);
+    send(&mut peer, &blocks[2].1).await;
 
     eventually("all judged", || read(&m.header_check_accepted_total) == 3).await;
     assert_eq!(counted(&m), [("accepted", 3)]);
@@ -540,7 +498,7 @@ async fn a_refusal_by_the_ledger_is_compared_on_every_path() {
         let block = h.decode(&cbor).unwrap();
         let hash = *block.hash();
         let mut peer = session(&h, &at(tip));
-        send(&mut peer, &header);
+        send(&mut peer, &header).await;
         eventually("accepted", || read(&m.header_check_accepted_total) == 1).await;
 
         {
@@ -619,7 +577,6 @@ async fn a_refusal_by_the_ledger_is_compared_on_every_path() {
 async fn a_refusal_before_the_header_comes_is_compared() {
     let (h, tip, _) = node().await;
     let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
     let good = chain(&h, tip, 2, 1).await.remove(0).1;
     let forged = sibling(&good, 1);
     for header in [&good, &forged] {
@@ -630,11 +587,9 @@ async fn a_refusal_before_the_header_comes_is_compared() {
         );
     }
     let mut peer = session(&h, &at(tip));
-    send(&mut peer, &good);
+    send(&mut peer, &good).await;
     peer.anchor(&at(tip));
-    send(&mut peer, &forged);
-    assert_eq!(alarms(&m), (0, 0, 0), "control: nothing is judged yet");
-    queue.run();
+    send(&mut peer, &forged).await;
     assert_eq!(counted(&m), [("accepted", 1), ("refused", 1)]);
     assert_eq!(
         alarms(&m),
@@ -690,7 +645,6 @@ impl Log {
 async fn a_refusal_that_decides_nothing_is_not_logged_as_a_warning() {
     let (h, tip, slot) = node().await;
     let m = h.node.metrics.clone();
-    let queue = h.node.header_shadow.without_thread();
     let (log, _guard) = Log::start();
 
     /// Sign the certificate again with the cold key made from `seed`.
@@ -740,8 +694,7 @@ async fn a_refusal_that_decides_nothing_is_not_logged_as_a_warning() {
         let cbor = signed_block(&h, CONWAY, slot, 2, tip.1, edit).await;
         log.take();
         let mut peer = session(&h, &at(tip));
-        send(&mut peer, &conway_wire_header(&cbor));
-        queue.run();
+        send(&mut peer, &conway_wire_header(&cbor)).await;
         assert_eq!(
             read(&m.header_check_refused_total),
             n as u64 + 1,
@@ -791,25 +744,30 @@ async fn byron_headers_are_followed_and_wait_past_twice_k_slots() {
         .collect();
     let slots: Vec<u64> = headers[..6].iter().map(|h| h.slot.0).collect();
     assert_eq!(slots, [0, 2, 2163, 4325, 6480, 8641], "control: the blocks");
-    let send = |peer: &mut PeerShadow, i: usize| {
-        peer.roll_forward(&WireHeader {
+    let send = async |peer: &mut PeerShadow, i: usize| {
+        let arrived = WireHeader {
             tip: HeaderTip::from(&headers[i]),
             prev_hash: Some(headers[i].prev_hash),
             wrapped: &[0x82, 0x00, 0x80],
-        });
+        };
+        send_wire(peer, &arrived).await;
     };
 
     // The first slot that is too far, and the one before it.
     for (slot, outcome) in [(TOO_FAR - 1, "byron"), (TOO_FAR, "wait")] {
         let before = counted(&m);
-        session(&h, &Point::Origin).roll_forward(&WireHeader {
-            tip: HeaderTip {
-                slot: SlotNo(slot),
-                ..HeaderTip::from(&headers[0])
+        send_wire(
+            &mut session(&h, &Point::Origin),
+            &WireHeader {
+                tip: HeaderTip {
+                    slot: SlotNo(slot),
+                    ..HeaderTip::from(&headers[0])
+                },
+                prev_hash: Some(headers[0].prev_hash),
+                wrapped: &[0x82, 0x00, 0x80],
             },
-            prev_hash: Some(headers[0].prev_hash),
-            wrapped: &[0x82, 0x00, 0x80],
-        });
+        )
+        .await;
         let new: Vec<_> = counted(&m)
             .into_iter()
             .filter(|n| !before.contains(n))
@@ -820,7 +778,7 @@ async fn byron_headers_are_followed_and_wait_past_twice_k_slots() {
     // From Origin blocks 0 to 2 are near enough and block 3, at 4325, is not.
     let mut peer = session(&h, &Point::Origin);
     for i in 0..4 {
-        send(&mut peer, i);
+        send(&mut peer, i).await;
     }
     assert_eq!(counted(&m), [("wait", 2), ("byron", 4)]);
 
@@ -833,7 +791,7 @@ async fn byron_headers_are_followed_and_wait_past_twice_k_slots() {
         assert_eq!(h.ledger_tip_point().await, at(own), "control: applied");
         let mut peer = session(&h, &at(own));
         for (next, header) in headers.iter().enumerate().skip(i + 1) {
-            send(&mut peer, next);
+            send(&mut peer, next).await;
             if header.slot.0 >= own.0 + TOO_FAR {
                 wait += 1;
                 break;
@@ -847,7 +805,7 @@ async fn byron_headers_are_followed_and_wait_past_twice_k_slots() {
         );
     }
     // Block 6 does not follow block 4.
-    send(&mut session(&h, &h.ledger_tip_point().await), 6);
+    send(&mut session(&h, &h.ledger_tip_point().await), 6).await;
     assert_eq!(
         counted(&m),
         [("out of place", 1), ("wait", wait), ("byron", byron)]
@@ -878,7 +836,7 @@ async fn headers_of_the_eras_before_babbage_are_followed_and_counted() {
         let cbor = signed_block(&h, ALONZO, slot, 2 + i, prev, |_| {}).await;
         let wrapped = tagged(&conway_wire_header(&cbor), 4);
         prev = header_of(&wrapped).header_hash;
-        send(&mut peer, &wrapped);
+        send(&mut peer, &wrapped).await;
     }
     assert_eq!(counted(&m), [("older era", 3)]);
 }
@@ -894,12 +852,12 @@ async fn every_state_is_compared_or_counted() {
     let blocks = chain(&h, tip, 2, n).await;
     let mut peer = session(&h, &at(tip));
     for (_, header) in &blocks[..n - 1] {
-        send(&mut peer, header);
+        send(&mut peer, header).await;
     }
     for (cbor, _) in &blocks[..n - 1] {
         h.deliver(cbor).await;
     }
-    send(&mut peer, &blocks[n - 1].1);
+    send(&mut peer, &blocks[n - 1].1).await;
     let compared = read(&m.header_check_states_compared_total);
     let skipped = read(&m.header_check_states_skipped_total);
     assert_eq!(compared + skipped, n as u64 - 1);
@@ -946,7 +904,6 @@ async fn after_a_restart_the_views_of_the_epochs_gone_over_are_there() {
     // A node that starts: what it published before is gone.
     let m = h.node.metrics.clone();
     h.node.header_shadow = std::sync::Arc::new(super::header_shadow::HeaderShadow::new(m.clone()));
-    let queue = h.node.header_shadow.without_thread();
     let (_stop, stopped) = tokio::sync::watch::channel(false);
     h.node.replay_ledger_from_storage(stopped).await;
     assert_eq!(
@@ -956,8 +913,7 @@ async fn after_a_restart_the_views_of_the_epochs_gone_over_are_there() {
     );
 
     let mut peer = session(&h, &at(tip));
-    send(&mut peer, &sibling);
-    queue.run();
+    send(&mut peer, &sibling).await;
     assert_eq!(counted(&m), [("accepted", 1)]);
 }
 
@@ -1055,4 +1011,169 @@ async fn a_stored_block_that_cannot_be_read_is_not_missing() {
         !h.is_marked_invalid(&hash).await,
         "nothing is held against the block"
     );
+}
+
+/// More checks at once than there is room for: never more run than that, and every
+/// one is run.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_more_checks_run_at_once_than_there_are_permits() {
+    const CHECKS: usize = 12;
+    let shadow = Arc::new(HeaderShadow::new(Arc::new(NodeMetrics::new())).with_permits(3));
+    let (running, most) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let mut checks = tokio::task::JoinSet::new();
+    for n in 0..CHECKS {
+        let (shadow, running, most) = (shadow.clone(), running.clone(), most.clone());
+        checks.spawn(async move {
+            let check = move || {
+                let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                running.fetch_sub(1, Ordering::SeqCst);
+                n
+            };
+            let never = CancellationToken::new();
+            shadow.run(check, &never, pending()).await.unwrap()
+        });
+    }
+    let mut done = checks.join_all().await;
+    done.sort_unstable();
+    assert_eq!(done, (0..CHECKS).collect::<Vec<_>>());
+    assert_eq!(most.load(Ordering::SeqCst), 3);
+    assert_eq!(shadow.permits().available_permits(), 3);
+}
+
+/// Every session gets its verdict when more of them bring headers than checks can
+/// run, whatever the others send. None waits for room for ever, and none goes on
+/// before its header is judged.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_header_is_judged_when_there_is_little_room() {
+    const PEERS: usize = 10;
+    let (mut h, tip, _) = node().await;
+    let m = h.node.metrics.clone();
+    let shadow = HeaderShadow::new(m.clone()).with_permits(1);
+    h.node.header_shadow = Arc::new(shadow);
+    h.node.publish_view_now().await;
+    let good = chain(&h, tip, 2, 1).await.remove(0).1;
+
+    let permits = h.node.header_shadow.permits();
+    let held = permits.clone().acquire_owned().await.unwrap();
+    let mut sessions = tokio::task::JoinSet::new();
+    for n in 0..PEERS {
+        let mut peer = session(&h, &at(tip));
+        let header = if n % 2 == 0 {
+            good.clone()
+        } else {
+            sibling(&good, n)
+        };
+        sessions.spawn(async move { send(&mut peer, &header).await });
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(counted(&m).is_empty(), "nobody goes on unjudged");
+    drop(held);
+    while let Some(done) = sessions.join_next().await {
+        done.unwrap();
+    }
+    // The entry of the good header goes with the last session that holds it, so an
+    // arrival after that is a first one again.
+    let (accepted, again) = (
+        read(&m.header_check_accepted_total),
+        read(&m.header_check_repeated_total),
+    );
+    assert_eq!(accepted + again, PEERS as u64 / 2);
+    assert_eq!(read(&m.header_check_refused_total), PEERS as u64 / 2);
+    counted(&m);
+    assert_eq!(permits.available_permits(), 1);
+}
+
+/// A check for which there is no room ends with its session or after
+/// [`OWN_CHAIN_STALL`], and one that panics is no verdict. The permit comes back.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_does_not_end_is_not_a_pass() {
+    let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new())).with_permits(1);
+    let never = CancellationToken::new();
+    let panics = || -> u8 { panic!("a defect of ours, wanted by the test") };
+    let got = shadow.run(panics, &never, pending()).await;
+    assert_eq!(got, Err(Checked::Failed));
+    assert_eq!(shadow.run(|| 7, &never, pending()).await, Ok(7));
+
+    let _held = shadow.permits().acquire_owned().await.unwrap();
+    let start = tokio::time::Instant::now();
+    let got = shadow.run(|| 7, &never, pending()).await;
+    assert_eq!(
+        (got, start.elapsed()),
+        (Err(Checked::Stalled), OWN_CHAIN_STALL)
+    );
+    let got = shadow.run(|| 7, &never, async {}).await;
+    assert_eq!(got, Err(Checked::Closed));
+    let cancel = CancellationToken::new();
+    let later = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        cancel.cancel();
+    };
+    let (got, ()) = tokio::join!(shadow.run(|| 7, &cancel, pending()), later);
+    assert_eq!(got, Err(Checked::Cancelled));
+}
+
+/// What the checks cost with 1, 2 and 20 peers that all send the same chain, for
+/// several limits. Prints; decides nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement: run it in release mode, on an idle machine"]
+async fn measure_header_checks() {
+    const HEADERS: usize = 30;
+    const ROUNDS: usize = 40;
+    fn cpu() -> Duration {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) }, 0);
+        let time = |t: libc::timeval| {
+            Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+        };
+        time(usage.ru_utime) + time(usage.ru_stime)
+    }
+    let (mut h, tip, _) = node().await;
+    let headers: Arc<Vec<Vec<u8>>> = Arc::new(
+        chain(&h, tip, 2, HEADERS)
+            .await
+            .into_iter()
+            .map(|(_, header)| header)
+            .collect(),
+    );
+    let cores = std::thread::available_parallelism().unwrap().get();
+    println!("{cores} cores, {HEADERS} headers, {ROUNDS} rounds");
+    for limit in [1, 2, cores / 2, cores] {
+        for peers in [1, 2, 20] {
+            let (mut wall, mut used) = (Duration::ZERO, Duration::ZERO);
+            for _ in 0..ROUNDS {
+                let m = Arc::new(NodeMetrics::new());
+                let shadow = HeaderShadow::new(m.clone()).with_permits(limit.max(1));
+                h.node.header_shadow = Arc::new(shadow);
+                h.node.publish_view_now().await;
+                let all: Vec<_> = (0..peers).map(|_| session(&h, &at(tip))).collect();
+                let (start, before) = (std::time::Instant::now(), cpu());
+                let mut running = tokio::task::JoinSet::new();
+                for mut peer in all {
+                    let headers = headers.clone();
+                    running.spawn(async move {
+                        for header in headers.iter() {
+                            send(&mut peer, header).await;
+                        }
+                        peer
+                    });
+                }
+                let _sessions = running.join_all().await;
+                wall += start.elapsed();
+                used += cpu() - before;
+                let judged =
+                    read(&m.header_check_accepted_total) + read(&m.header_check_repeated_total);
+                assert_eq!(judged as usize, peers * HEADERS);
+            }
+            let arrivals = (peers * HEADERS * ROUNDS) as f64;
+            println!(
+                "limit {limit:2}, {peers:2} peers: {:7.0} headers/s a peer, CPU {:6.1} us an \
+                 arrival, {:6.1} us a header",
+                (HEADERS * ROUNDS) as f64 / wall.as_secs_f64(),
+                used.as_secs_f64() * 1e6 / arrivals,
+                used.as_secs_f64() * 1e6 / (HEADERS * ROUNDS) as f64,
+            );
+        }
+    }
 }

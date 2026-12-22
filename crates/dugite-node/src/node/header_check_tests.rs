@@ -14,8 +14,9 @@ use dugite_primitives::time::{EpochNo, SlotNo};
 use dugite_primitives::value::Lovelace;
 
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
-use super::header_check::{prepare, Arrived, Chain, Prepared, Wait};
+use super::header_check::{prepare, Arrived, Chain, CryptoCheck, KnownProofs, Prepared, Wait};
 use super::header_shadow::{HeaderShadow, PeerShadow, WireHeader};
+use super::header_shadow_tests::send_wire;
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 
 pub(super) const K: u64 = 15;
@@ -63,18 +64,13 @@ pub(super) async fn block(
     h.decode(&cbor).expect("decodes")
 }
 
-/// Judge `block` on top of the node's ledger.
-pub(super) async fn judge(
-    h: &Harness,
-    block: &Block,
-    era: Era,
-    size: u64,
-) -> Result<(), ConsensusError> {
+/// `block` against the node's ledger, up to the cryptography.
+async fn prepared(h: &Harness, block: &Block, era: Era, size: u64) -> Prepared {
     let ls = h.node.ledger_state.read().await;
     let mut views = HeaderViews::default();
     views.update(&ls, EpochNo(0));
     let own = ls.header_history();
-    match prepare(
+    prepare(
         &HeaderClock::of(&ls),
         &views,
         ls.security_param,
@@ -88,8 +84,18 @@ pub(super) async fn judge(
             era,
             size,
         },
-    ) {
-        Prepared::Check(check) => check.run(&h.node.consensus),
+    )
+}
+
+/// Judge `block` on top of the node's ledger.
+pub(super) async fn judge(
+    h: &Harness,
+    block: &Block,
+    era: Era,
+    size: u64,
+) -> Result<(), ConsensusError> {
+    match prepared(h, block, era, size).await {
+        Prepared::Check(check) => check.run(&h.node.consensus, &KnownProofs::default()),
         Prepared::Bad(e) => Err(e),
         Prepared::Wait(w) => panic!("waits: {w:?}"),
         Prepared::OlderEra => panic!("not a Praos header"),
@@ -504,11 +510,15 @@ async fn a_disagreement_with_the_ledger_is_counted_once() {
         if ledger_first {
             h.deliver(&cbor).await;
         }
-        peer.roll_forward(&WireHeader {
-            tip: at,
-            prev_hash: None,
-            wrapped: &header,
-        });
+        send_wire(
+            &mut peer,
+            &WireHeader {
+                tip: at,
+                prev_hash: None,
+                wrapped: &header,
+            },
+        )
+        .await;
         eventually("refused", || read(&m.header_check_refused_total) == 1).await;
         if !ledger_first {
             assert_eq!(read(&m.header_check_false_refusals_total), 0);
@@ -533,11 +543,15 @@ async fn a_disagreement_with_the_ledger_is_counted_once() {
         "127.0.0.1:1".parse().unwrap(),
     );
     peer.anchor(&h.ledger_tip_point().await);
-    peer.roll_forward(&WireHeader {
-        tip: at,
-        prev_hash: None,
-        wrapped: &header,
-    });
+    send_wire(
+        &mut peer,
+        &WireHeader {
+            tip: at,
+            prev_hash: None,
+            wrapped: &header,
+        },
+    )
+    .await;
     eventually("accepted", || read(&m.header_check_accepted_total) == 1).await;
     // Not for what the header is: our clock, or our tip.
     h.node.header_shadow.refused_by_ledger(
@@ -576,29 +590,41 @@ async fn a_wrong_tag_does_not_raise_an_alarm_for_the_right_one() {
     let point = h.ledger_tip_point().await;
     let mut liar = session(&h.node.header_shadow, &point);
     let mut honest = session(&h.node.header_shadow, &point);
-    honest.roll_forward(&WireHeader {
-        tip: at,
-        prev_hash: None,
-        wrapped: &header,
-    });
+    send_wire(
+        &mut honest,
+        &WireHeader {
+            tip: at,
+            prev_hash: None,
+            wrapped: &header,
+        },
+    )
+    .await;
     assert_eq!((header[0], header[1]), (0x82, 6));
     header[1] = 5;
-    liar.roll_forward(&WireHeader {
-        tip: at,
-        prev_hash: None,
-        wrapped: &header,
-    });
+    send_wire(
+        &mut liar,
+        &WireHeader {
+            tip: at,
+            prev_hash: None,
+            wrapped: &header,
+        },
+    )
+    .await;
     assert_eq!(read(&m.header_check_refused_total), 1);
     h.deliver(&cbor).await;
     assert_eq!(h.ledger_tip_point().await.slot().unwrap().0, slot);
     eventually("accepted", || read(&m.header_check_accepted_total) == 1).await;
     // Again, now that our chain has the block.
     let mut late = session(&h.node.header_shadow, &point);
-    late.roll_forward(&WireHeader {
-        tip: at,
-        prev_hash: None,
-        wrapped: &header,
-    });
+    send_wire(
+        &mut late,
+        &WireHeader {
+            tip: at,
+            prev_hash: None,
+            wrapped: &header,
+        },
+    )
+    .await;
     assert_eq!(read(&m.header_check_refused_total), 2);
     assert_eq!(read(&m.header_check_false_refusals_total), 0);
 }
@@ -629,17 +655,18 @@ async fn a_session_keeps_the_state_over_rollbacks_and_our_own_blocks() {
         &h.node.consensus,
         "127.0.0.1:1".parse().unwrap(),
     );
-    let send = |peer: &mut PeerShadow, i: usize| {
-        peer.roll_forward(&WireHeader {
+    let send = async |peer: &mut PeerShadow, i: usize| {
+        let arrived = WireHeader {
             tip: chain[i].0,
             prev_hash: None,
             wrapped: &chain[i].1,
-        });
+        };
+        send_wire(peer, &arrived).await;
     };
     let at = |i: usize| Point::Specific(chain[i].0.slot, chain[i].0.hash);
     peer.anchor(&h.ledger_tip_point().await);
     for i in 0..3 {
-        send(&mut peer, i);
+        send(&mut peer, i).await;
     }
     eventually("three accepted", || {
         read(&m.header_check_accepted_total) == 3
@@ -648,11 +675,11 @@ async fn a_session_keeps_the_state_over_rollbacks_and_our_own_blocks() {
 
     // Back to a header we do not have, then on from there.
     peer.anchor(&at(0));
-    send(&mut peer, 1);
+    send(&mut peer, 1).await;
     h.deliver(&chain[0].2).await;
     h.deliver(&chain[1].2).await;
     let before = read(&m.header_check_states_compared_total);
-    send(&mut peer, 2);
+    send(&mut peer, 2).await;
     assert!(read(&m.header_check_states_compared_total) >= before + 2);
 
     // A new session at each point we have.
@@ -663,7 +690,7 @@ async fn a_session_keeps_the_state_over_rollbacks_and_our_own_blocks() {
             "127.0.0.1:2".parse().unwrap(),
         );
         other.anchor(&at(i));
-        send(&mut other, i + 1);
+        send(&mut other, i + 1).await;
     }
     assert_eq!(read(&m.header_check_unmeasured_no_state_total), 0);
     assert_eq!(read(&m.header_check_refused_total), 0);
@@ -674,7 +701,97 @@ async fn a_session_keeps_the_state_over_rollbacks_and_our_own_blocks() {
         chain[1].0.slot,
         Hash32::from_bytes([3; 32]),
     ));
-    send(&mut peer, 2);
+    send(&mut peer, 2).await;
     assert_eq!(read(&m.header_check_unmeasured_no_state_total), 1);
     assert_eq!(read(&m.header_check_refused_total), 0);
+}
+
+/// Of a header whose signatures and proof are known, everything the chain decides is
+/// judged again. What is known is of this header with this epoch nonce only, and a
+/// failure is not kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn known_proofs_excuse_nothing_else() {
+    let (h, tip, slot) = node().await;
+    let check = async |edit: fn(&mut BlockHeader)| {
+        let b = block(&h, tip.1, slot, edit).await;
+        match prepared(&h, &b, Era::Conway, 900).await {
+            Prepared::Check(check) => check,
+            _ => panic!("only the cryptography is left"),
+        }
+    };
+    let good = check(|_| {}).await;
+    let known = KnownProofs::default();
+    let engine = &h.node.consensus;
+    for _ in 0..2 {
+        good.run(engine, &known).expect("control");
+        assert!(known.contains(&good.proofs()));
+    }
+
+    type Edit = fn(&mut CryptoCheck);
+    let edits: [(&str, Edit); 5] = [
+        ("a higher opcert counter", |c| {
+            let pool = dugite_primitives::hash::blake2b_224(&c.header.issuer_vkey);
+            c.counters.insert(pool, 5);
+        }),
+        ("no such pool", |c| {
+            c.issuer = None;
+            c.counters.clear();
+        }),
+        ("another VRF key", |c| {
+            c.issuer.as_mut().unwrap().vrf_keyhash = Hash32::from_bytes([1; 32]);
+        }),
+        ("no stake", |c| c.issuer.as_mut().unwrap().pool_stake = 0),
+        ("a newer protocol", |c| c.protocol_major = 99),
+    ];
+    for (what, edit) in edits {
+        let mut other = good.clone();
+        edit(&mut other);
+        assert_eq!(other.proofs(), good.proofs(), "control: known");
+        let again = other.run(engine, &known).expect_err(what);
+        let first = other.run(engine, &KnownProofs::default()).expect_err(what);
+        assert_eq!(again.to_string(), first.to_string(), "{what}");
+    }
+    let mut short = engine.clone();
+    short.max_kes_evolutions = 0;
+    let expired = good.run(&short, &known);
+    assert!(
+        matches!(expired, Err(ConsensusError::KesExpired { .. })),
+        "{expired:?}"
+    );
+
+    let mut nonce = good.clone();
+    nonce.header.epoch_nonce = Hash32::from_bytes([9; 32]);
+    let opcert = check(|hd| hd.operational_cert.sigma[0] ^= 1).await;
+    // The helper signs last, so this one is changed afterwards, as is its hash.
+    let mut kes = good.clone();
+    kes.header.kes_signature[0] ^= 1;
+    kes.header.header_hash = Hash32::from_bytes([8; 32]);
+    let proof = check(|hd| hd.vrf_result.proof[0] ^= 1).await;
+    for (what, wrong) in [
+        ("the epoch nonce", *nonce),
+        ("the opcert signature", *opcert),
+        ("the KES signature", *kes),
+        ("the VRF proof", *proof),
+    ] {
+        for _ in 0..2 {
+            wrong.run(engine, &known).expect_err(what);
+            assert!(!known.contains(&wrong.proofs()), "{what}");
+        }
+    }
+}
+
+#[test]
+fn only_the_newest_proofs_are_kept() {
+    let key = |n: usize| {
+        let mut hash = [0; 32];
+        hash[..8].copy_from_slice(&(n as u64).to_be_bytes());
+        (Hash32::from_bytes(hash), Era::Conway, Hash32::ZERO)
+    };
+    let known = KnownProofs::default();
+    for n in 0..=KnownProofs::MOST {
+        known.add(key(n));
+        known.add(key(n));
+    }
+    assert!(!known.contains(&key(0)));
+    assert!(known.contains(&key(1)) && known.contains(&key(KnownProofs::MOST)));
 }
