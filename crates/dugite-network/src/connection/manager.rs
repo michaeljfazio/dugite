@@ -219,7 +219,7 @@ impl ConnectionManager {
     ///
     /// Enforces:
     /// - Global inbound limit (`max_inbound`)
-    /// - Per-IP inbound limit (`per_ip_rate_limit`)
+    /// - Per-IP inbound limit (`per_ip_rate_limit`; 0 disables it)
     ///
     /// A-001 / A-002 (security audit 2026-05-19): this function was previously
     /// never called from the actual N2N accept loop. It is now the single gate
@@ -259,11 +259,12 @@ impl ConnectionManager {
             return Err(crate::error::ConnectionError::MaxConnectionsReached);
         }
 
-        // Check per-IP limit.
+        // Check per-IP limit; 0 disables it.
         let src_ip = addr.ip();
         let mut per_ip = self.per_ip_count.lock().await;
         let ip_count = per_ip.get(&src_ip).copied().unwrap_or(0);
-        if ip_count >= self.config.per_ip_rate_limit {
+        let limit = self.config.per_ip_rate_limit;
+        if limit != 0 && ip_count >= limit {
             return Err(crate::error::ConnectionError::RateLimited(addr));
         }
         *per_ip.entry(src_ip).or_insert(0) += 1;
@@ -726,5 +727,29 @@ mod tests {
                 "all connections should be accepted when rate limit is disabled"
             );
         }
+    }
+
+    /// With a limit of 0 only the global limit binds, through both checks in the
+    /// order in which the accept loop makes them.
+    #[tokio::test]
+    async fn per_ip_limit_zero_leaves_only_the_global_limit() {
+        const MAX_INBOUND: u16 = 20;
+        let cm = ConnectionManager::new(ConnectionManagerConfig {
+            per_ip_rate_limit: 0,
+            max_inbound: usize::from(MAX_INBOUND),
+            ..Default::default()
+        });
+        for port in 0..MAX_INBOUND {
+            let addr = test_addr(10_000 + port);
+            assert!(cm.check_and_record_inbound_ip(addr.ip()).await);
+            let accepted = cm.accept_inbound(addr).await;
+            assert!(accepted.is_ok(), "connection {port}: {accepted:?}");
+        }
+        let addr = test_addr(10_000 + MAX_INBOUND);
+        assert!(cm.check_and_record_inbound_ip(addr.ip()).await);
+        assert!(matches!(
+            cm.accept_inbound(addr).await,
+            Err(crate::error::ConnectionError::MaxConnectionsReached)
+        ));
     }
 }
