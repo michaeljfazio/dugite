@@ -802,7 +802,7 @@ proptest! {
             .iter()
             .filter(|(cred, _)| {
                 // Member = delegated to pool, not an owner, not the operator account
-                state.certs.delegations.get(cred).copied() == Some(pool_id)
+                state.certs.delegations.get(*cred).copied() == Some(pool_id)
                     && !owner_set.contains(cred)
                     && **cred != op_key
             })
