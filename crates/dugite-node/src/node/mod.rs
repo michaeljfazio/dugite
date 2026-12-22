@@ -1661,7 +1661,7 @@ pub struct Node {
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
     /// Stored blocks every start would refuse, not yet removed from the store
     /// ([`Self::drop_refused_blocks`]).
-    refused_blocks: parking_lot::Mutex<Vec<dugite_primitives::hash::Hash32>>,
+    refused_blocks: parking_lot::Mutex<refused::Refused>,
     /// The next pass over the stored blocks is the one a start asks for.
     start_reselection: std::sync::atomic::AtomicBool,
     /// What [`Self::drop_refused_blocks`] has removed since this node started.
@@ -4060,7 +4060,7 @@ impl Node {
             #[cfg(test)]
             panic_for_test,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
-            refused_blocks: parking_lot::Mutex::new(Vec::new()),
+            refused_blocks: parking_lot::Mutex::new(refused::Refused::default()),
             start_reselection: std::sync::atomic::AtomicBool::new(false),
             refused_removed: parking_lot::Mutex::new(refused::Removed::default()),
             #[cfg(test)]
@@ -8671,7 +8671,7 @@ impl Node {
                 .await;
         } else if stored_body_bound_to_header(block, cbor) {
             if verdict {
-                self.record_refused(hash);
+                self.record_refused(hash).await;
             }
             self.abandon_failed_fork(hash, reason, parent).await;
         } else {
@@ -9263,7 +9263,11 @@ impl Node {
             // A start goes through every stored chain here, and may halt on a later one.
             // Not while the node runs: the removal rewrites the whole log and halts if
             // it cannot, and peers decide how often a block is refused. There a refused
-            // block is marked in memory and goes with the ordinary collection.
+            // block is marked in memory, and its fork is collected 60 s after it was cut.
+            // Killed before that, the next start may refuse the block again, and its
+            // settle step removes it. It can go back to the chain without the block: it
+            // began at a snapshot on the refused fork, so at or below the point where the
+            // two branch off, and the ledger reaches back to there.
             if at_start {
                 self.drop_refused_blocks().await;
                 // Not settled: the pass asked for later belongs to the start too.
@@ -9682,7 +9686,7 @@ impl Node {
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 refused::say_if_the_node_is_too_old(&reason, &fork_block);
                                 if refused::by_the_header_rules(&reason) {
-                                    self.record_refused(fork_block.header.header_hash);
+                                    self.record_refused(fork_block.header.header_hash).await;
                                 }
                                 self.abandon_failed_fork(
                                     fork_block.header.header_hash,

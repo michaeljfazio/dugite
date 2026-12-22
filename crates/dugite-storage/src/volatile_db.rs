@@ -5149,6 +5149,122 @@ mod tests {
         }
     }
 
+    /// `has_invalid_ancestor_off_selection` stops at a block that the index by number
+    /// names. So whatever changed the selection, the index may name selected blocks only.
+    /// It may lack one: a boundary block that is cut again takes the number with it.
+    #[test]
+    fn the_index_by_number_names_selected_blocks_only_after_every_cut() {
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        // 1 - 2 - EB (a boundary block, number 2 too) - 3 - 4 - 5, and two forks: F3 - F4
+        // - F5 - F6 on EB, E3 - E4 on 2.
+        let scene = || {
+            let mut db = VolatileDB::new(Durability::NoImmutableStore);
+            db.add_block(h(1), 10, 1, Hash32::ZERO, vec![1]);
+            db.add_block(h(2), 20, 2, h(1), vec![1]);
+            db.add_block(h(0xEB), 21, 2, h(2), vec![1]);
+            db.add_block(h(3), 30, 3, h(0xEB), vec![1]);
+            db.add_block(h(4), 40, 4, h(3), vec![1]);
+            db.add_block(h(5), 50, 5, h(4), vec![1]);
+            let mut prev = h(0xEB);
+            for n in 3..=6u8 {
+                db.add_block_gated(
+                    h(0xF0 + n),
+                    u64::from(n) * 10 + 1,
+                    n.into(),
+                    prev,
+                    vec![1],
+                    false,
+                );
+                prev = h(0xF0 + n);
+            }
+            db.add_block_gated(h(0xE3), 32, 3, h(2), vec![1], false);
+            db.add_block_gated(h(0xE4), 42, 4, h(0xE3), vec![1], false);
+            db
+        };
+        type Cut = (&'static str, fn(&mut VolatileDB));
+        fn of(n: u8) -> Hash32 {
+            Hash32::from_bytes([n; 32])
+        }
+        let cuts: [Cut; 16] = [
+            ("nothing", |_| ()),
+            ("back to 4", |db| {
+                drop(db.rollback_to_point(40, Some(&of(4))))
+            }),
+            ("back to EB", |db| {
+                drop(db.rollback_to_point(21, Some(&of(0xEB))))
+            }),
+            ("back to 2", |db| {
+                drop(db.rollback_to_point(20, Some(&of(2))))
+            }),
+            ("back to before 1", |db| drop(db.rollback_to_point(5, None))),
+            ("depth 4", |db| {
+                assert_eq!(db.truncate_selection_to_depth(4), 2)
+            }),
+            ("depth 2", |db| {
+                assert_eq!(db.truncate_selection_to_depth(2), 4)
+            }),
+            ("switch to F6", |db| {
+                assert!(db.switch_chain(&of(0xF6), None, 100, false).is_some());
+            }),
+            ("switch to E4", |db| {
+                assert!(db.switch_chain(&of(0xE4), None, 100, false).is_some());
+            }),
+            ("switch, back to 2, and 3 of the fork", |db| {
+                assert!(db.switch_chain(&of(0xF6), None, 100, false).is_some());
+                db.rollback_to_point(20, Some(&of(2)));
+                db.extend_selection_with(&of(0xE3));
+            }),
+            ("5 removed", |db| db.remove_block(&of(5))),
+            ("4 and 5 removed", |db| {
+                db.remove_blocks_by_hashes(&[of(4), of(5)]).unwrap();
+            }),
+            ("1 and 2 flushed", |db| {
+                db.remove_flushed_blocks(&[of(1), of(2)])
+            }),
+            ("removed up to slot 21", |db| {
+                drop(db.remove_blocks_up_to_slot(21))
+            }),
+            ("pruned to 3", |db| {
+                drop(db.rollback_and_prune(30, Some(&of(3))))
+            }),
+            ("back to EB and collected", |db| {
+                db.rollback_to_point(21, Some(&of(0xEB)));
+                db.expire_gc_schedule_for_test();
+                assert_eq!(db.gc_orphaned_blocks(None), 3);
+            }),
+        ];
+        let mut asked = [0; 2];
+        for (name, cut) in cuts {
+            let mut db = scene();
+            cut(&mut db);
+            for (no, at) in &db.block_no_index {
+                assert!(db.selected_chain.contains(at), "{name}: stale at {no}");
+            }
+            // The same answer as from the whole selection.
+            for block in db.blocks.keys() {
+                for bad in db.blocks.keys().filter(|b| !db.selected_chain.contains(b)) {
+                    let mut at = db.blocks[block].prev_hash;
+                    let expected = loop {
+                        if at == *bad {
+                            break true;
+                        }
+                        match db.blocks.get(&at) {
+                            Some(b) if !db.selected_chain.contains(&at) => at = b.prev_hash,
+                            _ => break false,
+                        }
+                    };
+                    asked[usize::from(expected)] += 1;
+                    assert_eq!(
+                        db.has_invalid_ancestor_off_selection(block, &HashSet::from([*bad])),
+                        expected,
+                        "{name}: {block}, {bad} is invalid"
+                    );
+                }
+            }
+        }
+        assert!(asked.iter().all(|n| *n > 20), "control: {asked:?}");
+    }
+
     /// `keep_out_of_gc` takes rolled-back blocks out of the fork-GC schedule.
     #[test]
     fn keep_out_of_gc_unschedules_rolled_back_blocks() {
