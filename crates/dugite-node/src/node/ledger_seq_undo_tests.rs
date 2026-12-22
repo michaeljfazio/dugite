@@ -19,7 +19,7 @@ const PV: u64 = 10;
 
 /// Anchor the seq on `tip` with no deltas, as after a bulk advance of the
 /// ledger that skipped the re-anchor: it cannot reconstruct any other tip.
-async fn anchor_seq_at(h: &Harness, tip: (u64, dugite_primitives::hash::Hash32)) {
+pub(super) async fn anchor_seq_at(h: &Harness, tip: (u64, dugite_primitives::hash::Hash32)) {
     let mut anchor = h.node.ledger_state.read().await.clone_without_utxos();
     anchor.tip.point = point(tip);
     h.node.ledger_seq.write().await.reset_anchor(anchor);

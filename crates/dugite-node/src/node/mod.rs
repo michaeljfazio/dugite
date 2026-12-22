@@ -67,7 +67,8 @@ use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig}
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_storage::background::SnapshotScheduler;
-use dugite_storage::{ChainDB, ChainSelHandle};
+use dugite_storage::chain_db::ChainDBError;
+use dugite_storage::{ChainDB, ChainSelHandle, StorageFailure};
 
 use crate::config::NodeConfig;
 use crate::genesis::{
@@ -1928,6 +1929,26 @@ pub(crate) fn should_build_overlay_context(
     has_genesis_delegates: bool,
 ) -> bool {
     era.uses_tpraos() && pv_major < 7 && forecast_d_numerator > 0 && has_genesis_delegates
+}
+
+/// See [`Node::halt_if_unreadable`]. The first reason to halt is kept.
+fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &StorageFailure) {
+    let remedy = format!(
+        "Restart the node: an error that has passed by then (such as too many open files) does \
+         not come back, and damaged blocks at the end of the last chunk are cut off and fetched \
+         again. The start does not check the blocks of the chunks before it, so if the node \
+         stops on chunk {:05} again, that chunk is damaged on disk: re-create the database with \
+         `dugite-node mithril-import`.",
+        failure.chunk
+    );
+    halt.send_if_modified(|halt| {
+        let first = halt.is_none();
+        if first {
+            error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
+            *halt = Some(format!("{failure}. {remedy}"));
+        }
+        first
+    });
 }
 
 // ─── Node impl: new() ────────────────────────────────────────────────────────
@@ -4127,6 +4148,9 @@ impl Node {
                     Ok(Some(n)) if n.0 .0 <= imm_slot => n,
                     Ok(_) => break,
                     Err(e) => {
+                        if self.halt_if_unreadable(&e) {
+                            return;
+                        }
                         error!(
                             after_slot = cur_slot,
                             "ImmutableDB catch-up: cannot read the next block: {e}"
@@ -4487,6 +4511,7 @@ impl Node {
                 }
             });
         }
+        self.halt_on_storage_failure().await;
         // Let the pooled Phase-2 deferral flush observe shutdown between chunks
         // (cancel-aware flush; see `flush_pending_phase2`).
         self.shutdown_rx_for_flush = Some(shutdown_rx.clone());
@@ -7907,6 +7932,35 @@ impl Node {
             .send_replace(Some(format!("{reason} {remedy}")));
     }
 
+    /// Stop the node if `error` is a stored block that cannot be read. Returns
+    /// whether it was.
+    ///
+    /// cardano-node shuts down on every `ImmutableDB.UnexpectedFailure`, a
+    /// file-system error included (`Node/RethrowPolicy.hs`): the read would fail
+    /// again, and leaving the block out would serve a chain with a hole in it.
+    /// A cursor that is not on the stored chain is not such a failure.
+    pub(crate) fn halt_if_unreadable(&self, error: &ChainDBError) -> bool {
+        let Some(failure) = error.storage_failure() else {
+            return false;
+        };
+        halt_for_storage_failure(&self.ledger_halt, failure);
+        true
+    }
+
+    /// Stop the node at the first stored block that any reader cannot read: a
+    /// peer's or a client's server, a query, or the node itself.
+    pub(crate) async fn halt_on_storage_failure(&self) {
+        let mut failure = self.chain_db.read().await.storage_failure();
+        let halt = self.ledger_halt.clone();
+        tokio::spawn(async move {
+            if let Ok(failure) = failure.wait_for(|f| f.is_some()).await {
+                if let Some(failure) = failure.as_ref() {
+                    halt_for_storage_failure(&halt, failure);
+                }
+            }
+        });
+    }
+
     /// Halt the node when the ledger is behind the ChainDB tip and does not move
     /// for `timeout` of consecutive watchdog ticks (#1332).
     ///
@@ -10617,6 +10671,12 @@ impl Node {
                     Ok(n) => n,
                     Err(e) => {
                         warn!(error = %e, "background-maintenance: flush to immutable failed");
+                        // The blocks moved before the failure left the VolatileDB,
+                        // so what follows a flush is due for them. The next run
+                        // continues at the block that failed.
+                        if let ChainDBError::PartlyFlushed { moved, .. } = e {
+                            total_flushed += moved;
+                        }
                         0
                     }
                 }

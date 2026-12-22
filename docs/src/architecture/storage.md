@@ -34,7 +34,9 @@ Properties:
 - **Secondary indexes** — slot-to-offset and hash-to-slot mappings for efficient lookups
 - **The chunk being written is part of the chain** — every appended block is visible to every
   lookup (by hash, slot, point or range) at once, in chain order. A lookup that cannot read a chunk
-  is an error, never a skipped block, and the ChainSync and BlockFetch servers end the session on it
+  is an error, never a skipped block: the ChainSync and BlockFetch servers end the session on it, and
+  the node stops, as cardano-node does
+  (see [Stored blocks cannot be read](../reference/troubleshooting.md#stored-blocks-cannot-be-read))
 - **Memory-mapped block index** — on-disk open-addressing hash table (`hash_index.dat`) provides 3-5x faster lookups than in-memory HashMap while using near-zero RSS
 
 ### Crash Recovery & Integrity

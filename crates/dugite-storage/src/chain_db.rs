@@ -16,7 +16,7 @@ use thiserror::Error;
 use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
-use crate::immutable_db::ImmutableDB;
+use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 
 // ---------------------------------------------------------------------------
@@ -45,6 +45,22 @@ pub enum ChainDBError {
         hash: String,
         tip: String,
     },
+    /// A flush moved `moved` blocks to the ImmutableDB and then failed.
+    #[error("{source} (after {moved} blocks were moved to the ImmutableDB)")]
+    PartlyFlushed {
+        moved: u64,
+        source: Box<ChainDBError>,
+    },
+}
+
+impl ChainDBError {
+    /// The stored blocks that could not be read, if that is what went wrong.
+    pub fn storage_failure(&self) -> Option<&StorageFailure> {
+        match self {
+            Self::Immutable(ImmutableDBError::UnreadableChunk(failure)) => Some(failure),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1567,8 +1583,15 @@ impl ChainDB {
             // `prune_unreachable_from` at open time.
             self.volatile.remove_flushed_blocks(&moved);
         }
-        result?;
-        Ok(moved.len() as u64)
+        let moved = moved.len() as u64;
+        match result {
+            Ok(()) => Ok(moved),
+            Err(e) if moved == 0 => Err(e.into()),
+            Err(e) => Err(ChainDBError::PartlyFlushed {
+                moved,
+                source: Box::new(e.into()),
+            }),
+        }
     }
 
     /// Flush up to `max_blocks` finalized blocks from VolatileDB to ImmutableDB.
@@ -1718,6 +1741,12 @@ impl ChainDB {
     /// Whether this ChainDB has immutable chunk files.
     pub fn has_immutable(&self) -> bool {
         self.immutable.total_blocks() > 0
+    }
+
+    /// The first stored blocks that a lookup could not read. The node must stop:
+    /// see [`StorageFailure`].
+    pub fn storage_failure(&self) -> tokio::sync::watch::Receiver<Option<StorageFailure>> {
+        self.immutable.storage_failure()
     }
 
     /// Get the ImmutableDB directory path.
@@ -2542,6 +2571,27 @@ mod tests {
 
         // Immutable blocks should still be accessible
         assert!(db.immutable.has_block(&imm_hash));
+    }
+
+    /// The last indexed block and the ImmutableDB tip are the same block in
+    /// every database this code can make, so the test has to part them. The
+    /// answer must then be an error, not the oldest volatile block.
+    #[test]
+    fn the_last_indexed_block_leads_to_the_volatile_chain_only_if_it_is_the_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 5).unwrap();
+        build_chain(&mut db, 12);
+        assert!(db.flush_to_immutable().unwrap() > 0);
+        let (slot, hash, _) = db.immutable_tip.unwrap();
+        let next = db.get_next_block_after_point(slot, &hash).unwrap();
+        assert!(next.is_some_and(|n| n.0 > slot), "control: the seam");
+        db.immutable.set_tip_hash_for_test(make_hash(99));
+        let err = db.get_next_block_after_point(slot, &hash).unwrap_err();
+        assert!(
+            matches!(err, ChainDBError::NotTheImmutableTip { .. }),
+            "{err}"
+        );
+        assert!(err.storage_failure().is_none());
     }
 
     #[test]

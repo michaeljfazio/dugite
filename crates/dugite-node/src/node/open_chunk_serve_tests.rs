@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
+use dugite_ledger::LedgerState;
 use dugite_network::codec::Point as WirePoint;
 use dugite_network::error::ProtocolError;
 use dugite_network::mux::{Direction, MuxChannel};
@@ -24,8 +25,10 @@ use dugite_network::protocol::blockfetch::{self, server::BlockFetchServer, Block
 use dugite_network::protocol::chainsync::server::{extract_header_for_chainsync, ChainSyncServer};
 use dugite_network::protocol::chainsync::{self, ChainSyncMessage};
 use dugite_network::protocol::local_chainsync::server::LocalChainSyncServer;
+use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
 use dugite_storage::ChainDB;
 use tokio::sync::{broadcast, mpsc, RwLock};
 use tokio_util::bytes::Bytes;
@@ -50,6 +53,16 @@ type Stored = (u64, Hash32, Vec<u8>);
 /// them. `chunk_k` is the k the ChainDB takes its chunk size from: a chunk has
 /// `10 * chunk_k` slots. `gap` is the least distance between two blocks, in slots.
 async fn node_with_a_chain(chunk_k: usize, gap: u64) -> (Harness, Vec<Stored>) {
+    let (h, chain, _) = node_with_a_chain_and_its_first_ledger(chunk_k, gap).await;
+    (h, chain)
+}
+
+/// [`node_with_a_chain`] and the ledger state after its first block, of which
+/// there is a snapshot too.
+async fn node_with_a_chain_and_its_first_ledger(
+    chunk_k: usize,
+    gap: u64,
+) -> (Harness, Vec<Stored>, LedgerState) {
     let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
     h.node.volatile_retain_override = Some(2);
     let path = h.dir.path().join("chain-db-open-chunk");
@@ -60,6 +73,8 @@ async fn node_with_a_chain(chunk_k: usize, gap: u64) -> (Harness, Vec<Stored>) {
     )
     .expect("open ChainDB");
     let mut points = vec![h.bootstrap(Era::Conway, PV).await];
+    h.node.save_ledger_snapshot().await;
+    let first_ledger = h.node.ledger_state.read().await.clone();
     for n in 2..=LEN {
         let (slot, prev) = points[points.len() - 1];
         points.push(super::startup_replay_tests::extend(&mut h, slot + gap, n, prev).await);
@@ -78,7 +93,50 @@ async fn node_with_a_chain(chunk_k: usize, gap: u64) -> (Harness, Vec<Stored>) {
             chain.push((slot, hash, cbor));
         }
     }
-    (h, chain)
+    (h, chain, first_ledger)
+}
+
+/// Damage a finished chunk in the middle of `chain`, which was made with a
+/// `chunk_k` of 2: change a byte of its first block. Returns the chunk and the
+/// position of that block.
+async fn damage_a_block(h: &Harness, chain: &[Stored]) -> (u64, usize) {
+    let chunk = chain[6].0 / 20;
+    let first = chain.iter().position(|b| b.0 / 20 == chunk).unwrap();
+    assert!(first > 0, "control: blocks before the chunk");
+    assert!(
+        chunk < chain[LEN as usize - 3].0 / 20,
+        "control: the chunk is finished"
+    );
+    let dir = {
+        let db = h.node.chain_db.read().await;
+        db.immutable_dir().unwrap().to_path_buf()
+    };
+    let path = dir.join(format!("{chunk:05}.chunk"));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[100] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    (chunk, first)
+}
+
+/// Wait for the node to halt; the reason names the chunk, the slot, the cause
+/// and what to do.
+async fn assert_halts_on(h: &Harness, chunk: u64, slot: u64) {
+    let mut halt = h.node.ledger_halt.subscribe();
+    let reason = tokio::time::timeout(Duration::from_secs(30), halt.wait_for(|r| r.is_some()))
+        .await
+        .expect("the node halts")
+        .unwrap()
+        .clone()
+        .unwrap();
+    for part in [
+        format!("chunk {chunk:05}"),
+        format!("slot {slot} "),
+        "CRC32 mismatch".into(),
+        "Restart the node".into(),
+        "mithril-import".into(),
+    ] {
+        assert!(reason.contains(&part), "no {part:?} in: {reason}");
+    }
 }
 
 type Channel = (
@@ -147,7 +205,8 @@ async fn follow(
         .expect("a ChainSync message");
         match message {
             ChainSyncMessage::MsgRollForward { header, .. } => served.push(header),
-            ChainSyncMessage::MsgAwaitReply => {
+            // At the tip, or not a point of this chain: nothing more to serve.
+            ChainSyncMessage::MsgAwaitReply | ChainSyncMessage::MsgIntersectNotFound { .. } => {
                 server.abort();
                 break None;
             }
@@ -294,4 +353,153 @@ async fn a_server_ends_the_session_rather_than_skip_blocks() {
     let (blocks, ended) = fetch(h.node.chain_db.clone(), &chain[0], &chain[chain.len() - 1]).await;
     assert!(blocks.len() <= before, "no block after the unreadable ones");
     assert!(matches!(ended, Some(Err(_))), "BlockFetch: {ended:?}");
+}
+
+/// A damaged block found while serving a peer or a client stops the node, as in
+/// cardano-node, and the stop leaves no clean marker. A point or a range the
+/// node does not have is not damage.
+#[tokio::test(flavor = "multi_thread")]
+async fn damage_found_while_serving_halts_the_node_an_unknown_point_does_not() {
+    for server in ["ChainSync", "LocalChainSync", "BlockFetch"] {
+        let (h, chain) = node_with_a_chain(2, 5).await;
+        h.node.halt_on_storage_failure().await;
+        let marker = {
+            let db = h.node.chain_db.read().await;
+            db.immutable_dir().unwrap().join("clean")
+        };
+        let unknown: Stored = (chain[4].0, Hash32::from_bytes([0xEE; 32]), Vec::new());
+        let last = &chain[chain.len() - 1];
+        let serve = |unknown_too: bool| {
+            let db = h.node.chain_db.clone();
+            let (chain, unknown) = (&chain, &unknown);
+            async move {
+                let wire = match server {
+                    "ChainSync" => Wire::N2n,
+                    "LocalChainSync" => Wire::N2c,
+                    _ => {
+                        if unknown_too {
+                            fetch(db.clone(), unknown, last).await;
+                            fetch(db.clone(), &chain[0], unknown).await;
+                        }
+                        fetch(db, &chain[0], last).await;
+                        return;
+                    }
+                };
+                if unknown_too {
+                    let point = WirePoint::Specific(unknown.0, *unknown.1.as_bytes());
+                    follow(db.clone(), wire, point).await;
+                }
+                follow(db, wire, WirePoint::Origin).await;
+            }
+        };
+        serve(true).await;
+        h.node.flush_chain_db_for_shutdown().await;
+        assert!(marker.exists(), "{server}: control: a clean stop");
+        std::fs::remove_file(&marker).unwrap();
+        assert!(h.node.ledger_halted().is_none(), "{server}: no damage yet");
+
+        let (chunk, first) = damage_a_block(&h, &chain).await;
+        serve(false).await;
+        assert_halts_on(&h, chunk, chain[first].0).await;
+        h.node.flush_chain_db_for_shutdown().await;
+        assert!(!marker.exists(), "{server}: no clean marker");
+    }
+}
+
+/// The node's own walks over the stored chain halt on a damaged block as well,
+/// where they used to warn and read it again on the next event: the catch-up at
+/// startup, the advance to a rollback target, and the replay after a rollback
+/// to a snapshot. No reader but the walk itself reports the damage here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_walk_over_the_stored_chain_halts_on_a_damaged_block() {
+    let point = |b: &Stored| Point::Specific(SlotNo(b.0), b.1);
+    for walk in ["catch-up", "gap bridge", "rollback replay"] {
+        let (h, chain, first_ledger) = node_with_a_chain_and_its_first_ledger(2, 5).await;
+        let (chunk, first) = damage_a_block(&h, &chain).await;
+        if walk == "rollback replay" {
+            // Anchored off the chain, so the rollback needs the snapshot.
+            let nowhere = (chain[0].0 + 1, Hash32::from_bytes([0x77; 32]));
+            super::ledger_seq_undo_tests::anchor_seq_at(&h, nowhere).await;
+        } else {
+            *h.node.ledger_state.write().await = first_ledger;
+        }
+        match walk {
+            "catch-up" => {
+                let (_tx, rx) = tokio::sync::watch::channel(false);
+                h.node.settle_chain_db_with_ledger(&rx).await;
+            }
+            "gap bridge" => {
+                let target = point(&chain[chain.len() - 1]);
+                assert!(!h.node.handle_ledger_rollback(&target).await);
+            }
+            _ => {
+                let target = point(&chain[chain.len() - 2]);
+                assert!(!h.node.handle_ledger_rollback(&target).await);
+            }
+        }
+        assert_eq!(
+            h.ledger_tip_point().await,
+            point(&chain[first - 1]),
+            "{walk}: the ledger is at the last block before the damage"
+        );
+        assert!(h.node.ledger_halted().is_some(), "{walk}");
+        assert_halts_on(&h, chunk, chain[first].0).await;
+    }
+}
+
+/// `run` itself watches for damage: it returns the reason as an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_returns_the_storage_failure() {
+    let (mut h, chain) = node_with_a_chain(2, 5).await;
+    let (chunk, first) = damage_a_block(&h, &chain).await;
+    let read = h.node.chain_db.read().await.get_block(&chain[first].1);
+    assert!(read.unwrap().is_none());
+    assert!(h.node.ledger_halted().is_none(), "nothing watches yet");
+    let run = tokio::time::timeout(Duration::from_secs(60), h.node.run());
+    let err = run.await.expect("the node stops").expect_err("on an error");
+    assert!(
+        err.to_string().contains(&format!("chunk {chunk:05}")),
+        "{err}"
+    );
+}
+
+/// A flush that fails part-way has still moved blocks: the chain fragment must
+/// start at the new ImmutableDB tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flush_that_fails_part_way_is_followed_by_the_usual_upkeep() {
+    let mut h = Harness::new_with(PV, 2, dugite_storage::StorageConfig::default()).await;
+    let path = h.dir.path().join("chain-db-open-chunk");
+    let config = dugite_storage::StorageConfig::default();
+    *h.node.chain_db.write().await =
+        ChainDB::open_with_config(&path, &config.immutable, 2).expect("open ChainDB");
+    h.node.volatile_retain_override = Some(1_000);
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let first_chunk = tip.0 / 20;
+    for n in 2..=LEN {
+        tip = super::startup_replay_tests::extend(&mut h, tip.0 + 5, n, tip.1).await;
+    }
+    h.node.volatile_retain_override = Some(2);
+    // The first chunk cannot be finished: its primary index cannot be written.
+    let primary = path.join(format!("immutable/{first_chunk:05}.primary"));
+    std::fs::create_dir(&primary).unwrap();
+    h.node.run_background_maintenance().await;
+    let immutable_tip = {
+        let db = h.node.chain_db.read().await;
+        db.get_immutable_tip_point().expect("some blocks moved")
+    };
+    assert_eq!(immutable_tip.slot().unwrap().0 / 20, first_chunk);
+    assert_eq!(
+        *h.node.chain_fragment.read().await.anchor(),
+        immutable_tip,
+        "the fragment follows the blocks that moved"
+    );
+    assert!(
+        h.node.ledger_halted().is_none(),
+        "a failed write is retried"
+    );
+
+    std::fs::remove_dir(&primary).unwrap();
+    h.node.run_background_maintenance().await;
+    let db = h.node.chain_db.read().await;
+    assert_eq!(db.volatile_block_count(), 2, "the rest moved");
 }

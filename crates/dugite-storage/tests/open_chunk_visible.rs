@@ -16,6 +16,7 @@ use std::sync::{Arc, RwLock};
 
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
+use dugite_storage::chain_db::ChainDBError;
 use dugite_storage::{ChainDB, ImmutableConfig};
 
 /// One block of the test chain.
@@ -315,6 +316,10 @@ fn an_unreadable_chunk_is_an_error_not_a_hole() {
                 .is_err(),
             "{what}: a range over the chunk"
         );
+        assert!(
+            db.count_selected_blocks_in_slot_range(0, 1_000).is_err(),
+            "{what}: a count over the chunk"
+        );
         // What does not need the chunk is still served.
         assert_eq!(
             db.get_next_block_after_slot(SlotNo(b39.slot))
@@ -461,7 +466,11 @@ fn a_flush_that_failed_half_way_leaves_each_block_in_one_store() {
     let primary = dir.path().join("immutable/00000.primary");
     std::fs::create_dir(&primary).unwrap();
     for attempt in 1..=2 {
-        assert!(db.flush_to_immutable_batch_retain(10, 50).is_err());
+        let err = db.flush_to_immutable_batch_retain(10, 50).unwrap_err();
+        match err {
+            ChainDBError::PartlyFlushed { moved, .. } => assert_eq!((attempt, moved), (1, 19)),
+            _ => assert_eq!(attempt, 2, "{err}"),
+        }
         assert_whole_chain_visible(&db, &chain, &format!("failed flush {attempt}"));
         assert_eq!(db.volatile_block_count(), 21);
         assert_eq!(
@@ -473,4 +482,146 @@ fn a_flush_that_failed_half_way_leaves_each_block_in_one_store() {
     assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 11);
     assert_eq!(db.volatile_block_count(), 10);
     assert_whole_chain_visible(&db, &chain, "after the next flush");
+}
+
+/// A block of the chunk being written that an earlier session stored is read
+/// from the file, and checked like any other.
+#[test]
+fn a_damaged_block_in_a_reopened_open_chunk_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain: Vec<B> = (1..=40).map(|n| main_block(n, n * 2)).collect();
+    {
+        let mut db = open(dir.path(), 10);
+        add_all(&mut db, hash(0), &chain[..30]);
+        assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 20);
+        db.persist().unwrap();
+    }
+    let mut db = open(dir.path(), 10);
+    add_all(&mut db, chain[29].hash, &chain[30..]);
+    assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 10);
+    let path = dir.path().join("immutable/00000.chunk");
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The last byte of block 5.
+    let end: usize = chain[..5].iter().map(|b| b.cbor.len()).sum();
+    bytes[end - 1] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+
+    let failure = db.storage_failure();
+    assert!(db
+        .get_next_block_after_point(SlotNo(chain[2].slot), &chain[2].hash)
+        .unwrap()
+        .is_some());
+    assert!(failure.borrow().is_none(), "control: block 4 is whole");
+    let err = db
+        .get_next_block_after_point(SlotNo(chain[3].slot), &chain[3].hash)
+        .unwrap_err();
+    assert!(err.to_string().contains("CRC32"), "{err}");
+    let failure = failure.borrow().clone().expect("a storage failure");
+    assert_eq!(Some(&failure), err.storage_failure());
+    let slot = chain[4].slot;
+    assert_eq!(
+        (failure.chunk, failure.first_slot, failure.last_slot),
+        (0, slot, slot)
+    );
+}
+
+type Read = fn(&ChainDB, &[B]);
+
+/// Whatever reader meets the damage, it is noted, and the clean-shutdown marker
+/// is not written: the next start must not trust the files.
+#[test]
+fn every_reader_notes_damage_and_no_clean_marker_follows() {
+    let reads: [(&str, Read); 7] = [
+        ("hash", |db, c| {
+            assert!(db.get_block(&c[24].hash).unwrap().is_none())
+        }),
+        ("slot of a hash", |db, c| {
+            assert!(db.canonical_point_slot(&c[24].hash).is_none())
+        }),
+        ("point", |db, c| {
+            assert!(db
+                .get_next_block_after_point(SlotNo(c[18].slot), &c[18].hash)
+                .is_err())
+        }),
+        ("slot", |db, _| {
+            assert!(db.get_next_block_after_slot(SlotNo(110)).is_err())
+        }),
+        ("range", |db, _| {
+            assert!(db
+                .get_blocks_in_slot_range(SlotNo(110), SlotNo(120))
+                .is_err())
+        }),
+        ("count", |db, _| {
+            assert!(db.count_selected_blocks_in_slot_range(110, 120).is_err())
+        }),
+        ("intersection points", |db, _| {
+            db.get_immutable_historical_points(5);
+        }),
+    ];
+    for (what, read) in reads {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path(), 10);
+        let chain: Vec<B> = (1..=70).map(|n| main_block(n, n * 5)).collect();
+        add_all(&mut db, hash(0), &chain);
+        assert_eq!(db.flush_to_immutable_batch_retain(10, 60).unwrap(), 60);
+        let marker = dir.path().join("immutable/clean");
+
+        // Neither a hash nor a point that is not stored is damage.
+        let unknown = hash(1_000);
+        assert!(db.get_block(&unknown).unwrap().is_none());
+        assert!(db.canonical_point_slot(&unknown).is_none());
+        db.get_next_block_after_point(SlotNo(110), &unknown)
+            .unwrap();
+        db.get_next_block_after_point(SlotNo(111), &chain[21].hash)
+            .unwrap_err();
+        assert!(db.storage_failure().borrow().is_none(), "{what}: control");
+        db.persist().unwrap();
+        assert!(marker.exists(), "{what}: control: a clean stop");
+        std::fs::remove_file(&marker).unwrap();
+
+        for ext in ["secondary", "chunk"] {
+            std::fs::remove_file(dir.path().join(format!("immutable/00001.{ext}"))).unwrap();
+        }
+        read(&db, &chain);
+        let failure = db.storage_failure().borrow().clone();
+        assert_eq!(failure.map(|f| f.chunk), Some(1), "{what}");
+        db.persist().unwrap();
+        assert!(!marker.exists(), "{what}: no clean marker");
+    }
+}
+
+/// A chunk whose blocks are not in slot order cannot be searched by slot. It
+/// opens, as it always did, and is an error to read from.
+#[test]
+fn a_chunk_out_of_slot_order_is_an_error_to_read_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain: Vec<B> = (1..=70).map(|n| main_block(n, n * 5)).collect();
+    {
+        let mut db = open(dir.path(), 10);
+        add_all(&mut db, hash(0), &chain);
+        assert_eq!(db.flush_to_immutable_batch_retain(10, 60).unwrap(), 60);
+        db.persist().unwrap();
+    }
+    // Swap the slots of the 3rd and the 4th block of chunk 1.
+    let path = dir.path().join("immutable/00001.secondary");
+    let mut index = std::fs::read(&path).unwrap();
+    let slot = |i: usize| i * 56 + 48..i * 56 + 56;
+    let third = index[slot(2)].to_vec();
+    index.copy_within(slot(3), slot(2).start);
+    index[slot(3)].copy_from_slice(&third);
+    std::fs::write(&path, index).unwrap();
+
+    let db = open(dir.path(), 10);
+    let err = db.get_next_block_after_slot(SlotNo(120)).unwrap_err();
+    assert!(err.to_string().contains("not in slot order"), "{err}");
+    assert_eq!(err.storage_failure().map(|f| f.chunk), Some(1));
+    // The chunks around it are still served.
+    for i in [3, 45] {
+        assert_eq!(
+            db.get_next_block_after_slot(SlotNo(chain[i].slot))
+                .unwrap()
+                .map(got),
+            Some(want(&chain[i + 1]))
+        );
+    }
 }

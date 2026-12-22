@@ -907,7 +907,9 @@ impl Node {
                 Ok(Some(n)) => n,
                 Ok(None) => break,
                 Err(e) => {
-                    warn!("Gap-bridge: ChainDB read error: {e}");
+                    if !self.halt_if_unreadable(&e) {
+                        warn!("Gap-bridge: ChainDB read error: {e}");
+                    }
                     break;
                 }
             };
@@ -1463,7 +1465,9 @@ impl Node {
                                 }
                                 Ok(None) => break,
                                 Err(e) => {
-                                    warn!("Failed to read block during replay: {e}");
+                                    if !self.halt_if_unreadable(&e) {
+                                        warn!("Failed to read block during replay: {e}");
+                                    }
                                     break;
                                 }
                             }
