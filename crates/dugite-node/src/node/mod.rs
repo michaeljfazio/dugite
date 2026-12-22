@@ -9263,11 +9263,13 @@ impl Node {
             // A start goes through every stored chain here, and may halt on a later one.
             // Not while the node runs: the removal rewrites the whole log and halts if
             // it cannot, and peers decide how often a block is refused. There a refused
-            // block is marked in memory, and its fork is collected 60 s after it was cut.
-            // Killed before that, the next start may refuse the block again, and its
+            // block is marked in memory, and its fork is collected at the first flush after
+            // 60 s. Killed before that, the next start may refuse the block again, and its
             // settle step removes it. It can go back to the chain without the block: it
-            // began at a snapshot on the refused fork, so at or below the point where the
-            // two branch off, and the ledger reaches back to there.
+            // began at a snapshot on the refused fork, or from genesis, so at or below the
+            // point where the two branch off, and the ledger reaches back to there. A
+            // second refused fork that branches off below that snapshot can still cost
+            // one halt, which removes its block first.
             if at_start {
                 self.drop_refused_blocks().await;
                 // Not settled: the pass asked for later belongs to the start too.
@@ -9275,6 +9277,8 @@ impl Node {
                 self.start_reselection
                     .store(!settled, std::sync::atomic::Ordering::Relaxed);
             }
+        } else {
+            self.unsettled_selections = 0;
         }
     }
 
