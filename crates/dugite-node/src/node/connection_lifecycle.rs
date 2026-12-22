@@ -5369,6 +5369,11 @@ impl TxValidator for NoOpTxValidator {
 
 #[cfg(test)]
 impl ConnectionLifecycleManager {
+    /// The peer manager that the protocol tasks write to.
+    pub(super) fn peer_manager_for_servers(&self) -> Arc<RwLock<NodePeerManager>> {
+        self.peer_manager_for_servers.clone()
+    }
+
     /// Create a minimal `ConnectionLifecycleManager` for use in unit tests.
     ///
     /// All channels and shared state are stubbed out with fresh, disconnected
