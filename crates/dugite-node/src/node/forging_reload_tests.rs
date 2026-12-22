@@ -16,7 +16,7 @@ use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 
-use super::empty_topology_tests::{counted_clock, with_hang_guard};
+use super::empty_topology_tests::{counted_clock, only_sighup_test, with_hang_guard};
 use super::era_tag_tests::{pool_credentials, Harness};
 use super::forging_control::{CredentialPaths, ForgingUpdate};
 use super::opcert_startup_tests::{cbor_bytes, text_envelope};
@@ -532,6 +532,7 @@ async fn stepped_clock(h: &Harness, first: u64) -> (super::forge_clock::WallCloc
 /// start checks the current slot at once, before the clock moves.
 #[test]
 fn sighup_starts_and_stops_a_running_producer() {
+    let _one = only_sighup_test();
     with_hang_guard("sighup_forging", || async {
         // Registered first, so a SIGHUP sent before `Node::run`'s own handler
         // listens does not end the test process.

@@ -36,7 +36,7 @@ use dugite_primitives::time::{BlockNo, SlotNo};
 use dugite_primitives::transaction::Relay;
 use dugite_primitives::value::Lovelace;
 
-use super::empty_topology_tests::{counted_clock, with_hang_guard};
+use super::empty_topology_tests::{counted_clock, only_sighup_test, with_hang_guard};
 use super::era_tag_tests::Harness;
 use super::networking::{ConnectionDirection, NodePeerManager};
 use crate::genesis_peer_state::{FragAnchor, FragEntry, PeerStateRegistry};
@@ -1701,6 +1701,7 @@ fn the_ignored_snapshot_notices_are_cardano_nodes() {
 /// reload ran.
 #[test]
 fn a_sighup_in_genesis_mode_discards_bootstrap_peers() {
+    let _one = only_sighup_test();
     with_hang_guard("sighup_genesis_discard", || async {
         // Registered first, so a SIGHUP sent before `Node::run`'s own
         // handler listens does not end the test process.
@@ -1801,6 +1802,7 @@ fn local_roots_topology(
 /// adds a new public root, which shows that it ran.
 #[test]
 fn a_sighup_rederives_the_association_mode() {
+    let _one = only_sighup_test();
     with_hang_guard("sighup_association_mode", || async {
         use super::networking::AssociationMode;
         // Registered first, so a SIGHUP sent before `Node::run`'s own
