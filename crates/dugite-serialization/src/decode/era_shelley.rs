@@ -1046,20 +1046,15 @@ pub(crate) fn read_pool_metadata(
         r.read_null()?;
         return Ok(None);
     }
-    // [url, hash(32)]
+    // [url, bytes]
     // Haskell `PoolMetadata`: `decodeRecordNamed "PoolMetadata" (const 2)` (definite or
     // indefinite).
     let indef = r.read_record_header("pool_metadata", 2)?;
     // `Url` is text only (`BaseTypes.hs:679-686`), with the `Url` length bound.
     let url = crate::decode::helpers::read_url_text(r, "pool_metadata url")?;
-    let hash = {
-        let bytes = r.read_bytes_cow()?;
-        // Pool metadata hash can be 32 bytes
-        let mut buf = [0u8; 32];
-        let len = bytes.len().min(32);
-        buf[..len].copy_from_slice(&bytes[..len]);
-        Hash32::from_bytes(buf)
-    };
+    // `pmHash :: ByteArray` (`State/StakePool.hs` L330-333): any length decodes. The POOL rule
+    // bounds it.
+    let hash = r.read_bytes_vec()?;
     r.close_record(indef)?;
     Ok(Some(PoolMetadata { url, hash }))
 }

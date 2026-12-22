@@ -3665,7 +3665,7 @@ fn test_pool_registration_stores_metadata() {
         relays: vec![],
         pool_metadata: Some(PoolMetadata {
             url: "https://example.com/pool.json".to_string(),
-            hash: Hash32::from_bytes([99u8; 32]),
+            hash: vec![99u8; 32],
         }),
     };
 
