@@ -227,6 +227,15 @@ pub fn select_intersection_points(window: &[Point], k: u64) -> Vec<Point> {
 /// A block on its way to the ImmutableDB: `(slot, hash, block_no, cbor)`.
 type BlockToMove = (u64, Hash32, u64, Vec<u8>);
 
+/// The answer of [`ChainDB::count_blocks_back_from`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlocksBack {
+    pub blocks: u64,
+    /// The store has the chain back to before the slot, or to its beginning.
+    /// Otherwise there may be more blocks.
+    pub complete: bool,
+}
+
 /// Block storage coordinator: ImmutableDB (on-disk) + VolatileDB (in-memory).
 ///
 /// Blocks are first stored in the VolatileDB. When they are deeper than k
@@ -1023,6 +1032,40 @@ impl ChainDB {
             + self
                 .immutable
                 .count_blocks_in_slot_range(from_slot, to_slot)?)
+    }
+
+    /// The blocks from `from_slot` on along the chain that ends with the block `tip`,
+    /// which need not be our selected chain. `None` when that block is not stored.
+    ///
+    /// No block body is read except that of the first immutable block. A Byron
+    /// boundary block counts as a block.
+    pub fn count_blocks_back_from(
+        &self,
+        tip: &BlockHeaderHash,
+        from_slot: u64,
+    ) -> Result<Option<BlocksBack>, ChainDBError> {
+        let mut blocks = 0;
+        let mut at = *tip;
+        while let Some((slot, _, parent)) = self.get_volatile_block_link(&at) {
+            if slot.0 < from_slot {
+                return Ok(Some(BlocksBack {
+                    blocks,
+                    complete: true,
+                }));
+            }
+            blocks += 1;
+            at = parent;
+        }
+        let Some(slot) = self.immutable.slot_of(&at)? else {
+            let complete = at == Hash32::ZERO || self.genesis_parents().contains(&at);
+            return Ok((blocks > 0).then_some(BlocksBack { blocks, complete }));
+        };
+        blocks += self.immutable.count_blocks_in_slot_range(from_slot, slot)? as u64;
+        let first = self.immutable.get_block_at_or_after_slot(0)?;
+        Ok(Some(BlocksBack {
+            blocks,
+            complete: first.is_some_and(|(first, ..)| first < from_slot),
+        }))
     }
 
     pub fn get_volatile_chain_headers(&self) -> Vec<dugite_primitives::block::BlockHeader> {
@@ -2139,6 +2182,68 @@ mod tests {
 
         let blocks = db.get_blocks_in_slot_range(SlotNo(2), SlotNo(4)).unwrap();
         assert_eq!(blocks.len(), 3);
+    }
+
+    /// The count along a chain does not care which chain is selected, nor which of
+    /// its blocks are immutable. It says when the store begins too late.
+    #[test]
+    fn blocks_are_counted_back_along_a_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        let k = DEFAULT_SECURITY_PARAM_K as u64;
+        let hash = |i: u64, fork: u8| {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&i.to_be_bytes());
+            bytes[31] = fork;
+            Hash32::from_bytes(bytes)
+        };
+        // Blocks 1..=k + 10 at slots 10, 20, ...; the first names a block we do not
+        // have. A fork leaves at block k + 5 and has 3 blocks of its own.
+        let add = |db: &mut ChainDB, i: u64, fork: u8, slot: u64, parent: Hash32| {
+            let body = format!("block{i}/{fork}").into_bytes();
+            db.add_block(hash(i, fork), SlotNo(slot), BlockNo(i), parent, body)
+                .unwrap();
+        };
+        for i in 1..=(k + 10) {
+            add(
+                &mut db,
+                i,
+                0,
+                i * 10,
+                if i == 1 { hash(0, 9) } else { hash(i - 1, 0) },
+            );
+        }
+        for i in (k + 6)..=(k + 8) {
+            let parent = if i == k + 6 {
+                hash(k + 5, 0)
+            } else {
+                hash(i - 1, 1)
+            };
+            add(&mut db, i, 1, i * 10 + 5, parent);
+        }
+        let count = |db: &ChainDB, tip, from| {
+            let c = db.count_blocks_back_from(&tip, from).unwrap()?;
+            Some((c.blocks, c.complete))
+        };
+        for flushed in [false, true] {
+            if flushed {
+                assert_eq!(db.flush_to_immutable().unwrap(), 10);
+            }
+            let tip = hash(k + 10, 0);
+            // From slot 50: blocks 5..=k + 10. A deadline on a block counts it.
+            assert_eq!(count(&db, tip, 50), Some((k + 6, true)), "{flushed}");
+            assert_eq!(count(&db, tip, 51), Some((k + 5, true)), "{flushed}");
+            // Inside the volatile part, and after the tip.
+            assert_eq!(count(&db, tip, (k + 1) * 10), Some((10, true)));
+            assert_eq!(count(&db, tip, (k + 11) * 10), Some((0, true)));
+            // The chain of the fork: its 3 blocks, and k + 1 before them.
+            assert_eq!(count(&db, hash(k + 8, 1), 50), Some((k + 4, true)));
+            // The store has nothing before the slot: a lower bound.
+            assert_eq!(count(&db, tip, 10), Some((k + 10, false)), "{flushed}");
+            assert_eq!(count(&db, hash(1, 7), 50), None);
+        }
+        // A block of the immutable part itself.
+        assert_eq!(count(&db, hash(8, 0), 50), Some((4, true)));
     }
 
     /// The count spans the immutable/volatile split: from a slot inside the immutable part it

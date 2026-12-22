@@ -17,7 +17,7 @@ mod test_log;
 mod tip_era_tests;
 pub mod volatile_db;
 
-pub use chain_db::{ChainDB, ChangingChainDb};
+pub use chain_db::{BlocksBack, ChainDB, ChangingChainDb};
 pub use chain_sel_queue::{
     AddBlockResult, ChainSelHandle, ChainSelMessage, FailedSwitch, InvalidBlockCache, InvalidCause,
 };
