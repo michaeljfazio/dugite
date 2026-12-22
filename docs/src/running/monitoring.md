@@ -284,6 +284,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_header_check_states_compared_total` | Header states of peer chains compared with the ledger's for the same block |
 | `dugite_header_check_states_skipped_total` | Header states of peer chains that were not compared, because the ledger was more than k blocks past them |
 | `dugite_header_check_state_mismatches_total` | Header states of peer chains that differ from the ledger's. Must stay 0 |
+| `dugite_chainsync_own_chain_stalled_total` | ChainSync sessions ended, without blaming the peer, because our own chain did not move for 300 s while one of the peer's headers waited for it |
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
 | `dugite_leader_checks_total` | Total VRF leader checks performed |
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |

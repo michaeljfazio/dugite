@@ -5404,6 +5404,10 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
+        let header_shadow = Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
+            NodeMetrics::new(),
+        )));
+        header_shadow.publish(&ledger_state);
 
         // chain_db was moved into block_provider; open a separate one for the
         // lifecycle manager's own reference.
@@ -5424,9 +5428,7 @@ impl ConnectionLifecycleManager {
             ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
-            Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
-                NodeMetrics::new(),
-            ))),
+            header_shadow,
             432_000,
             2160,
             (1, 20),
@@ -5486,6 +5488,10 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
+        let header_shadow = Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
+            NodeMetrics::new(),
+        )));
+        header_shadow.publish(&ledger_state);
 
         let tmp2 = tempfile::tempdir().expect("tempdir2");
         let chain_db2 = dugite_storage::ChainDB::open(tmp2.path()).expect("ChainDB::open2 in test");
@@ -5504,9 +5510,7 @@ impl ConnectionLifecycleManager {
             ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
-            Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
-                NodeMetrics::new(),
-            ))),
+            header_shadow,
             432_000,
             2160,
             (1, 20),

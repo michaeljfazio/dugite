@@ -4223,6 +4223,10 @@ pub(crate) enum ChainSyncClientResult {
     NoMoreIntersection,
     /// The peer rolled back to before the intersection.
     RolledBackPastIntersection,
+    /// Not one of Haskell's: a header had to wait for something only we can
+    /// supply, and our own chain did not move for
+    /// [`super::header_wait::OWN_CHAIN_STALL`].
+    OwnChainStalled,
 }
 
 impl ChainSyncClientResult {
@@ -4241,7 +4245,7 @@ impl ChainSyncClientResult {
     /// `Node/ExitPolicy.hs` L25-37.
     pub(crate) fn repromote_delay(self) -> std::time::Duration {
         std::time::Duration::from_secs(match self {
-            Self::ForkTooDeep | Self::NoMoreIntersection => 120,
+            Self::ForkTooDeep | Self::NoMoreIntersection | Self::OwnChainStalled => 120,
             Self::RolledBackPastIntersection => 180,
             Self::AskedToTerminate => 10,
         })
@@ -5579,6 +5583,8 @@ pub(crate) async fn chainsync_client_task(
                         tip_hash,
                         tip_block_number,
                     } => {
+                        // `recordHeaderArrival`.
+                        let arrived = chrono::Utc::now();
                         outstanding = outstanding.saturating_sub(1);
                         awaiting_since = None;
                         if at_tip {
@@ -5697,161 +5703,225 @@ pub(crate) async fn chainsync_client_task(
                             ));
                         }
 
-                        // Issue #654 — eager forecast-horizon check (Phase 1 of #652).
-                        // If the header's slot lies beyond the ledger's current
-                        // forecast window (`tip + 1 + stability_window`), park on
-                        // the tip-advance watch channel and retry. Mirrors the
-                        // wake-on-tip-advance design in #652 C4.
-                        //
-                        // Defense in depth: this is purely additive; body apply
-                        // continues to re-validate every header against the live
-                        // ledger state. The eager check just gives us earlier
-                        // detection of an adversarial peer sending headers from
-                        // far enough in the future that we couldn't possibly
-                        // validate them, without burning CPU on each one.
-                        //
-                        // Byron headers are gated too, at Byron's own horizon of 2k
-                        // slots past the tip (Haskell's Byron `ledgerViewForecastAt`,
-                        // `Byron/Ledger/Ledger.hs:320-323`). They used to skip the
-                        // gate, so Byron intake was unbounded by the ledger.
-                        {
-                            // Haskell parity (Client.hs `pauseBucket`, Site D):
-                            // pause the LoP bucket for the entire forecast-
-                            // horizon wait — the peer is not responsible for
-                            // our ledger lagging behind its header. The
-                            // loop-top reconcile re-pauses afterwards if the
-                            // wire-level throttle is engaged.
-                            lop_bucket.pause(std::time::Instant::now());
-                            let our_changes = ledger_tip_rx.clone();
-                            let park = forecast_park_with_window(
-                                &peer_addr,
-                                slot,
-                                &ledger_view,
-                                &mut ledger_tip_rx,
+                        // The header waits until its slot has begun and our chain reaches
+                        // far enough to judge it (`checkTime`). The peer does not answer for
+                        // that time, so the Limit on Patience is paused (`pauseBucket`); the
+                        // loop-top reconcile pauses it again if the wire-level throttle is on.
+                        lop_bucket.pause(std::time::Instant::now());
+                        let our_changes = ledger_tip_rx.clone();
+                        let wait = async {
+                            let gate = super::header_wait::wait_for_header(
+                                &mut shadow,
+                                peer_addr,
+                                dugite_primitives::time::SlotNo(slot),
+                                arrived,
+                                chrono::Utc::now,
                                 &cancel,
-                                Some(&gsm_snapshot_rx),
-                                // #767/#sync-eval: highest peer-reported tip →
-                                // detect Praos bulk sync (behind the network) and
-                                // use the patient timeout, so a transient apply
-                                // stall does not churn the whole peer set.
-                                metrics.max_advertised_peer_tip_untrusted(),
-                                // Byron headers are bounded by 2k slots (Haskell's Byron
-                                // forecast); every other era by 3k/f.
-                                is_byron_wrapped_header(&header).then_some(security_param),
+                                channel.closed(),
+                            )
+                            .await;
+                            // The shadow check stops following a peer at a header it would
+                            // refuse, and that ends no session yet. From then on the forecast
+                            // range is taken from our own tip.
+                            if gate == super::header_wait::Gate::NoState {
+                                forecast_park_with_window(
+                                    &peer_addr,
+                                    slot,
+                                    &ledger_view,
+                                    &mut ledger_tip_rx,
+                                    &cancel,
+                                    Some(&gsm_snapshot_rx),
+                                    // #767/#sync-eval: highest peer-reported tip →
+                                    // detect Praos bulk sync (behind the network) and
+                                    // use the patient timeout, so a transient apply
+                                    // stall does not churn the whole peer set.
+                                    metrics.max_advertised_peer_tip_untrusted(),
+                                    // Byron headers are bounded by 2k slots (Haskell's Byron
+                                    // forecast); every other era by 3k/f.
+                                    is_byron_wrapped_header(&header).then_some(security_param),
+                                )
+                                .await?;
+                            }
+                            anyhow::Ok(gate)
+                        };
+                        // The wait can be dropped where it stands: it reads nothing from
+                        // the channel, and the bucket is resumed right below however it
+                        // ends.
+                        let parked = tokio::select! {
+                            biased;
+                            () = our_chain.no_longer_intersects(our_changes) => None,
+                            gate = wait => Some(gate),
+                        };
+                        lop_bucket.resume(std::time::Instant::now());
+                        // The last change of our chain can have ended the wait too.
+                        let parked = match parked {
+                            Some(result) if our_chain.intersects().await => Some(result),
+                            _ => None,
+                        };
+                        if parked.is_none() && !cancel.is_cancelled() {
+                            // `NoLongerIntersects` (`Client.hs` L1500-1515): the
+                            // header is dropped, the replies on their way are
+                            // collected, and the peer is asked again.
+                            info!(
+                                %peer_addr,
+                                slot,
+                                outstanding,
+                                "ChainSync: the peer's chain left ours before our last \
+                                 k blocks; looking for a new intersection",
                             );
-                            // The wait can be dropped where it stands: it reads
-                            // nothing from the channel, and the bucket is resumed
-                            // right below however it ends.
-                            let parked = tokio::select! {
+                            // The candidate stands still until then, and holds
+                            // the Limit on Eagerness: the peer's patience runs.
+                            let mut patience = Patience {
+                                bucket: &mut lop_bucket,
+                                gsm: gsm_snapshot_rx.clone(),
+                                params: lop_params,
+                                peer_addr,
+                            };
+                            tokio::select! {
                                 biased;
-                                () = our_chain.no_longer_intersects(our_changes) => None,
-                                result = park => Some(result),
+                                _ = cancel.cancelled() => {
+                                    return Ok(ChainSyncClientResult::AskedToTerminate
+                                        .with_outstanding(outstanding, awaiting_since));
+                                }
+                                drained = drain_pipeline(
+                                    channel,
+                                    peer_addr,
+                                    &mut outstanding,
+                                    &mut awaiting_since,
+                                    Some((&mut patience, &on_await_reply)),
+                                ) => drained?,
                             };
-                            lop_bucket.resume(std::time::Instant::now());
-                            // The last change of our chain can have ended the wait too.
-                            let parked = match parked {
-                                Some(result) if our_chain.intersects().await => Some(result),
-                                _ => None,
+                            let found = patience
+                                .hold(find_intersection(
+                                    channel,
+                                    peer_addr,
+                                    &chain_db,
+                                    security_param,
+                                    0,
+                                    &metrics,
+                                ))
+                                .await??;
+                            let Some(found) = found else {
+                                return Ok(ChainSyncClientResult::NoMoreIntersection
+                                    .with_outstanding(0, None));
                             };
-                            if parked.is_none() && !cancel.is_cancelled() {
-                                // `NoLongerIntersects` (`Client.hs` L1500-1515): the
-                                // header is dropped, the replies on their way are
-                                // collected, and the peer is asked again.
-                                info!(
+                            // From here on the session is one from this point.
+                            intersection = found.point;
+                            let (tip_slot, tip_hash) = slot_and_hash(&intersection);
+                            {
+                                let mut chains = candidate_chains.write().await;
+                                let Some(entry) = chains.get_mut(&peer_addr) else {
+                                    return Err(anyhow::anyhow!(
+                                        "ChainSync: the connection to {peer_addr} was closed"
+                                    ));
+                                };
+                                *entry = CandidateChainState {
+                                    intersected: true,
+                                    tip_slot,
+                                    tip_hash,
+                                    ..Default::default()
+                                };
+                            }
+                            peer_state.set_anchor(fragment_anchor_at(&intersection));
+                            our_chain.start_again();
+                            if let Some(ref csj) = csj {
+                                csj.update_jump_info(
+                                    &peer_addr,
+                                    peer_state.fragment_snapshot(),
+                                );
+                            }
+                            seed_peer_headers(
+                                &mut peer_headers,
+                                &chain_db,
+                                &found.ours,
+                                byron_epoch_length,
+                            )
+                            .await;
+                            shadow.anchor(&from_codec_point(&intersection));
+                            initial_rollback = true;
+                            throttled = false;
+                            channel
+                                .send(cs_encode(&ChainSyncMessage::MsgRequestNext))
+                                .await
+                                .map_err(|e| {
+                                    anyhow::anyhow!("ChainSync request send failed: {e}")
+                                })?;
+                            outstanding = 1;
+                            continue;
+                        }
+                        // The wait also ends when we are asked to stop. The header may
+                        // then still be out of range.
+                        let (Some(gate), false) = (parked, cancel.is_cancelled()) else {
+                            return Ok(ChainSyncClientResult::AskedToTerminate
+                                .with_outstanding(outstanding, awaiting_since));
+                        };
+                        use super::header_wait::Gate;
+                        let due = match gate? {
+                            Gate::Ready { due } => due,
+                            Gate::NoState => None,
+                            Gate::TooEarly { by } => {
+                                let secs = by.as_seconds_f64();
+                                warn!(
                                     %peer_addr,
                                     slot,
-                                    outstanding,
-                                    "ChainSync: the peer's chain left ours before our last \
-                                     k blocks; looking for a new intersection",
+                                    early_secs = secs,
+                                    "ChainSync: a header arrived before its slot begins: the \
+                                     peer's clock is fast, or OUR clock is slow"
                                 );
-                                // The candidate stands still until then, and holds
-                                // the Limit on Eagerness: the peer's patience runs.
-                                let mut patience = Patience {
-                                    bucket: &mut lop_bucket,
-                                    gsm: gsm_snapshot_rx.clone(),
-                                    params: lop_params,
-                                    peer_addr,
-                                };
-                                tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => {
-                                        return Ok(ChainSyncClientResult::AskedToTerminate
-                                            .with_outstanding(outstanding, awaiting_since));
-                                    }
-                                    drained = drain_pipeline(
-                                        channel,
-                                        peer_addr,
-                                        &mut outstanding,
-                                        &mut awaiting_since,
-                                        Some((&mut patience, &on_await_reply)),
-                                    ) => drained?,
-                                };
-                                let found = patience
-                                    .hold(find_intersection(
-                                        channel,
-                                        peer_addr,
-                                        &chain_db,
-                                        security_param,
-                                        0,
-                                        &metrics,
-                                    ))
-                                    .await??;
-                                let Some(found) = found else {
-                                    return Ok(ChainSyncClientResult::NoMoreIntersection
-                                        .with_outstanding(0, None));
-                                };
-                                // From here on the session is one from this point.
-                                intersection = found.point;
-                                let (tip_slot, tip_hash) = slot_and_hash(&intersection);
-                                {
-                                    let mut chains = candidate_chains.write().await;
-                                    let Some(entry) = chains.get_mut(&peer_addr) else {
-                                        return Err(anyhow::anyhow!(
-                                            "ChainSync: the connection to {peer_addr} was closed"
-                                        ));
-                                    };
-                                    *entry = CandidateChainState {
-                                        intersected: true,
-                                        tip_slot,
-                                        tip_hash,
-                                        ..Default::default()
-                                    };
-                                }
-                                peer_state.set_anchor(fragment_anchor_at(&intersection));
-                                our_chain.start_again();
-                                if let Some(ref csj) = csj {
-                                    csj.update_jump_info(
-                                        &peer_addr,
-                                        peer_state.fragment_snapshot(),
-                                    );
-                                }
-                                seed_peer_headers(
-                                    &mut peer_headers,
-                                    &chain_db,
-                                    &found.ours,
-                                    byron_epoch_length,
-                                )
-                                .await;
-                                shadow.anchor(&from_codec_point(&intersection));
-                                initial_rollback = true;
-                                throttled = false;
-                                channel
-                                    .send(cs_encode(&ChainSyncMessage::MsgRequestNext))
-                                    .await
-                                    .map_err(|e| {
-                                        anyhow::anyhow!("ChainSync request send failed: {e}")
-                                    })?;
-                                outstanding = 1;
-                                continue;
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} sent the header of slot {slot} {secs} s \
+                                     before the slot begins by our clock; disconnecting"
+                                ));
                             }
-                            if let Some(result) = parked {
-                                result?;
+                            Gate::TooSparse => {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} sent the header of slot {slot}, past \
+                                     the forecast range, on a chain that is no better than ours \
+                                     before it; disconnecting"
+                                ));
                             }
-                            // The park also ends when we are asked to stop. The
-                            // header may then still be out of range.
-                            if cancel.is_cancelled() {
+                            Gate::Stalled => {
+                                warn!(
+                                    %peer_addr,
+                                    slot,
+                                    "ChainSync: our own chain did not move while a header waited \
+                                     for it; ending the session, the peer is not at fault"
+                                );
+                                metrics
+                                    .chainsync_own_chain_stalled_total
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return Ok(ChainSyncClientResult::OwnChainStalled
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+                            Gate::Cancelled => {
                                 return Ok(ChainSyncClientResult::AskedToTerminate
                                     .with_outstanding(outstanding, awaiting_since));
+                            }
+                            Gate::Closed => {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} closed the connection while a header \
+                                     waited for our own chain"
+                                ));
+                            }
+                        };
+
+                        // The era tag is not part of the header's hash, so nothing else here
+                        // would notice a wrong one (`HardForkEnvelopeErrWrongEra`,
+                        // `HardFork/Combinator/Ledger.hs` L395-403). Nothing is remembered of
+                        // the hash: the honest header has the same.
+                        if let (Some(due), Some((tagged, _))) =
+                            (due, super::header_shadow::era_and_size(&header))
+                        {
+                            if tagged != due {
+                                let e = super::header_check::wrong_era(
+                                    dugite_primitives::time::SlotNo(slot),
+                                    due,
+                                    tagged,
+                                );
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} sent a header with the wrong era tag: \
+                                     {e}; disconnecting"
+                                ));
                             }
                         }
 

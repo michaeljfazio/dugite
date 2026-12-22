@@ -52,6 +52,7 @@ use arc_swap::ArcSwapOption;
 use tracing::{debug, warn};
 
 use dugite_consensus::praos::{ConsensusError, OuroborosPraos};
+use dugite_consensus::EraHistory;
 use dugite_ledger::state::header_state::{
     HeaderClock, HeaderHistory, HeaderMark, HeaderTip, HeaderViews, ViewLookup,
 };
@@ -59,7 +60,7 @@ use dugite_ledger::LedgerState;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
-use dugite_primitives::time::{EpochNo, SlotNo};
+use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
 
 use super::header_check::{
     extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, Prepared, Wait,
@@ -224,6 +225,15 @@ struct Shared {
 pub(crate) struct HeaderShadow {
     shared: Arc<Shared>,
     queue: OnceLock<SyncSender<Job>>,
+    /// Marked changed by every [`Self::publish`].
+    changed: tokio::sync::watch::Sender<()>,
+    slot_times: Option<SlotTimes>,
+}
+
+/// What gives a slot its time.
+pub(crate) struct SlotTimes {
+    pub era_history: Arc<tokio::sync::RwLock<EraHistory>>,
+    pub system_start: SystemStart,
 }
 
 fn count(counter: &AtomicU64, by: usize) {
@@ -335,7 +345,20 @@ impl HeaderShadow {
                 metrics,
             }),
             queue: OnceLock::new(),
+            changed: tokio::sync::watch::Sender::new(()),
+            slot_times: None,
         }
+    }
+
+    /// Without the times no header is held to our clock: only a node without a
+    /// Shelley genesis, and tests.
+    pub(crate) fn with_slot_times(mut self, times: Option<SlotTimes>) -> Self {
+        self.slot_times = times;
+        self
+    }
+
+    pub(crate) fn slot_times(&self) -> Option<&SlotTimes> {
+        self.slot_times.as_ref()
     }
 
     /// Our ledger has a new tip, after a block or a rollback. Called with the
@@ -377,6 +400,7 @@ impl HeaderShadow {
             views,
         });
         self.shared.own.store(Some(Arc::clone(&own)));
+        self.changed.send_replace(());
         let mut verdicts = self.shared.verdicts.lock();
         if verdicts.is_empty() {
             return;
@@ -462,6 +486,12 @@ impl HeaderShadow {
         own.is_some_and(|own| own.era_of(EpochNo(epoch)).is_some())
     }
 
+    /// Tell the sessions of a change without one.
+    #[cfg(test)]
+    pub(super) fn touch(&self) {
+        self.changed.send_replace(());
+    }
+
     /// The number of headers whose results are kept.
     #[cfg(test)]
     pub(super) fn kept(&self) -> usize {
@@ -504,6 +534,27 @@ pub(crate) struct PeerShadow {
     held: VecDeque<HeaderId>,
 }
 
+/// Why it is not known where a peer's chain stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unplaced {
+    /// Our ledger has shown nothing yet.
+    NoOwnChain,
+    /// The header state at the peer's last point is not known.
+    NoState,
+}
+
+/// Where a peer's next header stands, against our own chain as it is now.
+pub(crate) struct Standing {
+    /// The last block the two chains share. `None` for Origin.
+    pub intersection: Option<SlotNo>,
+    /// The era the slot is in, or why it is not known yet. The inner `None`: our
+    /// own chain is empty.
+    pub era: Result<Option<Era>, Wait>,
+    /// The two tips. The peer's is the header before this one.
+    pub ours: Option<HeaderTip>,
+    pub theirs: Option<HeaderTip>,
+}
+
 /// A header off the wire.
 pub(crate) struct WireHeader<'a> {
     pub tip: HeaderTip,
@@ -514,7 +565,7 @@ pub(crate) struct WireHeader<'a> {
 
 /// `[era, #6.24(header)]`: the era, and the length of the header, which is 0 for
 /// Byron's other wrapper. `None` when it is not a header's.
-fn era_and_size(wrapped: &[u8]) -> Option<(Era, u64)> {
+pub(crate) fn era_and_size(wrapped: &[u8]) -> Option<(Era, u64)> {
     let mut d = minicbor::Decoder::new(wrapped);
     d.array().ok()?;
     let era = match d.u64().ok()? {
@@ -581,6 +632,54 @@ impl PeerShadow {
         }
     }
 
+    /// Changes of our own chain, as far as [`Self::standing`] shows it.
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.shadow.changed.subscribe()
+    }
+
+    pub(crate) fn shadow(&self) -> &HeaderShadow {
+        &self.shadow
+    }
+
+    /// Our own chain as it is now, and where the peer's leaves it
+    /// (`intersectsWithCurrentChain`).
+    fn meet(&mut self) -> Result<(Arc<OwnChain>, HeaderMark), Unplaced> {
+        let own = self
+            .shadow
+            .shared
+            .own
+            .load_full()
+            .ok_or(Unplaced::NoOwnChain)?;
+        self.check_assumed(&own);
+        if self.chain.is_none() {
+            self.start_again(&own);
+        }
+        let intersection = self
+            .chain
+            .as_ref()
+            .and_then(|c| c.intersection(&own.history))
+            .ok_or(Unplaced::NoState)?;
+        self.compare(&own, intersection);
+        Ok((own, intersection))
+    }
+
+    /// Where a next header at `slot` would stand.
+    pub(crate) fn standing(&mut self, slot: SlotNo) -> Result<Standing, Unplaced> {
+        let (own, intersection) = self.meet()?;
+        let parent = self.chain.as_ref().ok_or(Unplaced::NoState)?.current();
+        let from = Chain {
+            intersection,
+            parent,
+        };
+        Ok(Standing {
+            intersection: intersection.tip.map(|t| t.slot),
+            era: slot_view(&own.clock, &own.views, own.security_param, &from, slot)
+                .map(|(_, era)| era),
+            ours: own.history.current().tip(),
+            theirs: parent.tip(),
+        })
+    }
+
     /// The peer's next header.
     pub(crate) fn roll_forward(&mut self, arrived: &WireHeader<'_>) {
         let outcome = self.judge(arrived);
@@ -619,21 +718,9 @@ impl PeerShadow {
 
     fn judge(&mut self, arrived: &WireHeader<'_>) -> Outcome {
         use Outcome::Unmeasured as Not;
-        let Some(own) = self.shadow.shared.own.load_full() else {
+        let Ok((own, intersection)) = self.meet() else {
             return Not(Unmeasured::NoState);
         };
-        self.check_assumed(&own);
-        if self.chain.is_none() {
-            self.start_again(&own);
-        }
-        let Some(intersection) = self
-            .chain
-            .as_ref()
-            .and_then(|c| c.intersection(&own.history))
-        else {
-            return Not(Unmeasured::NoState);
-        };
-        self.compare(&own, intersection);
 
         let Some((era, size)) = era_and_size(arrived.wrapped) else {
             return Not(Unmeasured::Undecodable);

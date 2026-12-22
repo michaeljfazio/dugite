@@ -30,8 +30,10 @@ pub(crate) mod startup_sighup;
 #[cfg(unix)]
 pub(crate) mod startup_stop;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
+mod early_header;
 mod header_check;
 pub(crate) mod header_shadow;
+mod header_wait;
 pub(crate) mod ledger_view;
 pub(crate) mod linked_task;
 pub(crate) mod n2c_query;
@@ -4058,7 +4060,19 @@ impl Node {
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
-            header_shadow: Arc::new(header_shadow::HeaderShadow::new(node_metrics.clone())),
+            header_shadow: Arc::new(
+                header_shadow::HeaderShadow::new(node_metrics.clone()).with_slot_times(
+                    shelley_genesis
+                        .as_ref()
+                        .and_then(|g| chrono::DateTime::parse_from_rfc3339(&g.system_start).ok())
+                        .map(|t| header_shadow::SlotTimes {
+                            era_history: Arc::clone(&era_history),
+                            system_start: dugite_primitives::time::SystemStart {
+                                utc_time: t.with_timezone(&chrono::Utc),
+                            },
+                        }),
+                ),
+            ),
             #[cfg(test)]
             volatile_retain_override: None,
             ledger_seq,
@@ -15167,6 +15181,8 @@ mod header_check_tests;
 mod header_envelope_tests;
 #[cfg(test)]
 mod header_shadow_tests;
+#[cfg(test)]
+mod header_wait_tests;
 #[cfg(test)]
 mod idle_inbound_tests;
 #[cfg(test)]

@@ -193,6 +193,51 @@ async fn serve(
     }
 }
 
+type Session = (
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<ClientProtocolOutcome>,
+    CancellationToken,
+);
+
+/// Connect to a server on `headers`.
+fn start(
+    lc: &mut ConnectionLifecycleManager,
+    addr: SocketAddr,
+    tip: (u64, Hash32),
+    headers: Served,
+) -> Session {
+    let (egress_tx, egress_rx) = mpsc::channel(1024);
+    let (ingress_tx, ingress_rx) = mpsc::channel(1024);
+    let channel = MuxChannel::new(
+        2,
+        Direction::InitiatorDir,
+        egress_tx,
+        ingress_rx,
+        64 * 1024,
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let server = tokio::spawn(serve(egress_rx, ingress_tx, tip, headers));
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+    (server, task, cancel)
+}
+
+/// The per-peer tasks on the node's own state.
+async fn manager(h: &Harness, tip_slot: u64) -> ConnectionLifecycleManager {
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let view =
+        super::super::ledger_view::LedgerView::from_state(&*h.node.ledger_state.read().await);
+    lc.chain_db = h.node.chain_db.clone();
+    lc.security_param = view.stability_window_3kf / 6;
+    lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(view));
+    lc.ledger_tip_slot_tx.send_replace(tip_slot);
+    lc.consensus_seed = Arc::new(h.node.consensus.clone());
+    lc.header_shadow = h.node.header_shadow.clone();
+    lc.byron_epoch_length = h.node.byron_epoch_length;
+    lc.active_slots_coeff = (1, 2);
+    lc
+}
+
 /// Poll `done` until it holds, for at most 60 s.
 async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -247,19 +292,8 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
         "{refused:?}"
     );
 
-    // The node's own state behind the per-peer tasks.
-    let mut lc = ConnectionLifecycleManager::new_for_test();
-    let view =
-        super::super::ledger_view::LedgerView::from_state(&*h.node.ledger_state.read().await);
-    assert_eq!(view.stability_window_3kf, WINDOW);
-    lc.chain_db = h.node.chain_db.clone();
-    lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(view));
-    lc.ledger_tip_slot_tx.send_replace(tip.0);
-    lc.consensus_seed = Arc::new(h.node.consensus.clone());
-    lc.header_shadow = h.node.header_shadow.clone();
-    lc.byron_epoch_length = h.node.byron_epoch_length;
-    lc.security_param = K;
-    lc.active_slots_coeff = (1, 2);
+    let mut lc = manager(&h, tip.0).await;
+    assert_eq!(lc.security_param, K);
 
     // The Genesis governor on the same registry and ChainDB, in Syncing.
     let marker = h.dir.path().join("caught_up.marker");
@@ -312,20 +346,7 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     let mut sessions = Vec::new();
     let mut fragments = HashMap::new();
     for (addr, headers) in [(honest_addr, &honest), (forger_addr, &forged)] {
-        let (egress_tx, egress_rx) = mpsc::channel(1024);
-        let (ingress_tx, ingress_rx) = mpsc::channel(1024);
-        let channel = MuxChannel::new(
-            2,
-            Direction::InitiatorDir,
-            egress_tx,
-            ingress_rx,
-            64 * 1024,
-            Arc::new(AtomicUsize::new(0)),
-        );
-        let server = tokio::spawn(serve(egress_rx, ingress_tx, tip, headers.clone()));
-        let cancel = CancellationToken::new();
-        let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
-        sessions.push((server, task, cancel));
+        sessions.push(start(&mut lc, addr, tip, headers.clone()));
         let registry = lc.peer_registry.clone();
         eventually("the peer registers", || match registry.get(&addr) {
             Some(state) => {
@@ -461,4 +482,146 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
         (honest.len() + forged.len()) as u64,
         "both sessions have ended"
     );
+}
+
+/// How the session of a peer with this one header goes: `Ok` when the header enters
+/// the peer's candidate, `Err` when the session fails without it.
+async fn offer(
+    h: &Harness,
+    tip: (u64, Hash32),
+    port: u16,
+    (slot, hash, wrapped): (u64, [u8; 32], Vec<u8>),
+) -> Result<(), ()> {
+    let mut lc = manager(h, tip.0).await;
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let (server, task, cancel) = start(&mut lc, addr, tip, vec![(slot, hash, wrapped)]);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let taken = loop {
+        let taken = lc
+            .candidate_chains
+            .read()
+            .await
+            .get(&addr)
+            .is_some_and(|c| c.pending_headers.iter().any(|p| p.hash == hash));
+        if taken {
+            break Ok(());
+        }
+        if task.is_finished() {
+            break Err(());
+        }
+        assert!(std::time::Instant::now() < deadline, "neither");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    cancel.cancel();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), task).await;
+    let outcome = outcome.expect("it ends when asked").expect("no panic");
+    if taken.is_err() {
+        assert!(matches!(outcome, ClientProtocolOutcome::Failed(_)));
+    }
+    server.abort();
+    taken
+}
+
+/// The first header the pool wins at or after `from`, on `tip`: the block, and the
+/// header as an honest peer sends it, with the wire's era tag `tag`.
+async fn won(
+    h: &Harness,
+    era: (Era, u64, u8),
+    from: u64,
+    tip: (u64, Hash32),
+    tag: u8,
+) -> (Vec<u8>, (u64, [u8; 32], Vec<u8>)) {
+    for slot in from.. {
+        let mut won = false;
+        let cbor = signed_block(h, era, slot, 2, tip.1, |hd| {
+            won = wins(&hd.vrf_result.output);
+        })
+        .await;
+        if won {
+            let header = with_tag(&served(h, &cbor), tag);
+            return (cbor, header);
+        }
+    }
+    unreachable!()
+}
+
+/// The same header, and so the same hash, in the wrapper of another era.
+fn with_tag(header: &(u64, [u8; 32], Vec<u8>), tag: u8) -> (u64, [u8; 32], Vec<u8>) {
+    let mut other = header.clone();
+    other.2[1] = tag;
+    other
+}
+
+const WIRE_BABBAGE: u8 = 5;
+const WIRE_CONWAY: u8 = 6;
+
+/// A header under the tag of another era ends the session, inside an era and on
+/// both sides of its boundary. Nothing is held against its hash, which is the
+/// honest header's too: that one is taken from the next peer, and its block is
+/// adopted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_with_the_tag_of_another_era_ends_the_session() {
+    let babbage = (Era::Babbage, 8, 6);
+    let conway_at_8 = (Era::Conway, 8, 7);
+    let epoch = super::super::era_tag_tests::EPOCH_LENGTH;
+    // (era of our tip, whether Conway begins with epoch 1, the honest block, from
+    // slot, its tag, wrong tags)
+    for (ours, fork, block, from, tag, wrong) in [
+        (CONWAY, false, CONWAY, 0, WIRE_CONWAY, [WIRE_BABBAGE, 7]),
+        (babbage, false, babbage, 0, WIRE_BABBAGE, [WIRE_CONWAY, 7]),
+        // The last epoch of Babbage, and the first of Conway.
+        (babbage, true, babbage, 80, WIRE_BABBAGE, [WIRE_CONWAY, 7]),
+        (
+            babbage,
+            true,
+            conway_at_8,
+            epoch,
+            WIRE_CONWAY,
+            [WIRE_BABBAGE, 7],
+        ),
+    ] {
+        let case = format!("{:?} from {from}, fork {fork}", block.0);
+        let mut h = Harness::new_with(ours.1, K, dugite_storage::StorageConfig::default()).await;
+        h.node.consensus.set_strict_verification(true);
+        if fork {
+            let triggers = [(Era::Conway, 1)].into_iter().collect();
+            let mut ls = h.node.ledger_state.write().await;
+            ls.set_hard_fork_triggers(triggers);
+        }
+        let tip = h.bootstrap(ours.0, ours.1).await;
+        let (cbor, honest) = won(&h, block, from.max(tip.0 + 1), tip, tag).await;
+        for (i, other) in wrong.into_iter().enumerate() {
+            let relabelled = with_tag(&honest, other);
+            let end = offer(&h, tip, 40_001 + i as u16, relabelled).await;
+            assert_eq!(end, Err(()), "{case}: tag {other}");
+        }
+        assert_eq!(offer(&h, tip, 40_010, honest).await, Ok(()), "{case}");
+        let block = h.deliver(&cbor).await;
+        assert!(!h.is_marked_invalid(block.hash()).await, "{case}");
+        assert_eq!(
+            h.ledger_tip_point().await,
+            Point::Specific(block.slot(), *block.hash()),
+            "{case}: the honest block is adopted"
+        );
+    }
+}
+
+/// A header more than 2 s before its slot ends the session, and is no candidate.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_from_the_future_ends_the_session() {
+    // The network has run for 40 s.
+    let start = chrono::Utc::now() - chrono::Duration::seconds(40);
+    let mut h = Harness::new_with_genesis(
+        CONWAY.1,
+        K,
+        dugite_storage::StorageConfig::default(),
+        |genesis| genesis.replace("2020-01-01T00:00:00Z", &start.to_rfc3339()),
+    )
+    .await;
+    let tip = h.bootstrap(CONWAY.0, CONWAY.1).await;
+    assert!(tip.0 < 30, "control: in the past");
+    let (_, past) = won(&h, CONWAY, tip.0 + 1, tip, WIRE_CONWAY).await;
+    assert_eq!(offer(&h, tip, 40_001, past).await, Ok(()), "control");
+    let (_, future) = won(&h, CONWAY, 75, tip, WIRE_CONWAY).await;
+    assert_eq!(offer(&h, tip, 40_002, future).await, Err(()));
 }
