@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::bearer::Bearer;
 use crate::error::MuxError;
@@ -120,6 +121,12 @@ impl MuxHandle {
     }
 }
 
+/// How long the mux of a responder that has written nothing yet outlives the
+/// end of the peer's stream. Haskell's bearer waits as long before it reports
+/// the end, "to give the mux protocols time to perform a clean up and exit"
+/// (network-mux 1.2.0.0 `Bearer/Socket.hs` L448-455).
+const END_OF_STREAM_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Ouroboros multiplexer. Owns the bearer and coordinates ingress/egress tasks.
 ///
 /// Subscribe protocol channels before calling `run()`. Once running, the mux
@@ -142,6 +149,8 @@ pub struct Mux<B: Bearer> {
     /// `MuxHandle::resubscribe()` can atomically swap the sender after hot
     /// protocol tasks exit.
     handle_senders: HashMap<(u16, Direction), (SwappableSender, usize, Arc<AtomicUsize>)>,
+    /// See [`Mux::first_write`].
+    first_write: CancellationToken,
 }
 
 impl<B: Bearer> Mux<B> {
@@ -159,7 +168,17 @@ impl<B: Bearer> Mux<B> {
             egress_rx: Some(egress_rx),
             ingress_routes: HashMap::new(),
             handle_senders: HashMap::new(),
+            first_write: CancellationToken::new(),
         }
+    }
+
+    /// Cancelled once the first batch has been written to the bearer.
+    ///
+    /// [`MuxChannel::send`] only queues a message, and ending the mux drops
+    /// what is queued. A responder that is about to close the connection waits
+    /// for this so that its handshake reply, the first thing it writes, is sent.
+    pub fn first_write(&self) -> CancellationToken {
+        self.first_write.clone()
     }
 
     /// Take the re-subscription handle for use by the lifecycle manager.
@@ -271,6 +290,8 @@ impl<B: Bearer> Mux<B> {
 
         // Spawn a dedicated WRITER task — owns the write half exclusively
         let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+        let first_write = self.first_write.clone();
+        let written = self.first_write.clone();
         let writer_handle = tokio::spawn(async move {
             while let Some(data) = write_rx.recv().await {
                 tracing::debug!(
@@ -286,6 +307,7 @@ impl<B: Bearer> Mux<B> {
                     tracing::debug!("mux: bearer flush error: {e}");
                     return;
                 }
+                first_write.cancel();
             }
         });
 
@@ -388,27 +410,38 @@ impl<B: Bearer> Mux<B> {
         // error, or bearer close) tears the connection down; the guard aborts
         // the survivors — including the reader blocked on `read_exact` — so no
         // task and no socket FD is leaked.
-        let result = tokio::select! {
+        let (result, end_of_stream) = tokio::select! {
             result = &mut egress_handle => {
                 match result {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(e),
-                    Err(_join_err) => Err(MuxError::ChannelClosed),
+                    Ok(Ok(())) => (Ok(()), false),
+                    Ok(Err(e)) => (Err(e), false),
+                    Err(_join_err) => (Err(MuxError::ChannelClosed), false),
                 }
             }
             result = &mut ingress_handle => {
                 match result {
-                    Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(e),
-                    Err(_join_err) => Err(MuxError::ChannelClosed),
+                    Ok(Ok(())) => (Ok(()), true),
+                    Ok(Err(e)) => (Err(e), false),
+                    Err(_join_err) => (Err(MuxError::ChannelClosed), false),
                 }
             }
             // The bearer I/O halves live in these tasks; if either exits (socket
             // closed, write error) the mux is done — return and let the guard
             // abort the rest.
-            _ = &mut reader_handle => Ok(()),
-            _ = &mut writer_handle => Ok(()),
+            _ = &mut reader_handle => (Ok(()), true),
+            _ = &mut writer_handle => (Ok(()), false),
         };
+        // A peer may close its sending side right after its proposal and still
+        // read our answer.
+        if end_of_stream && !self.is_initiator {
+            let _ = tokio::time::timeout(END_OF_STREAM_GRACE, async {
+                tokio::select! {
+                    () = written.cancelled() => {}
+                    _ = &mut writer_handle => {}
+                }
+            })
+            .await;
+        }
         result
     }
 
@@ -428,7 +461,6 @@ mod tests {
     use crate::protocol::keepalive::server::KeepAliveServer;
     use crate::protocol::PROTOCOL_N2N_KEEPALIVE;
     use std::time::Duration;
-    use tokio_util::sync::CancellationToken;
 
     /// Build a mock bearer pre-loaded with raw SDU data for ingress testing.
     fn build_mock_bearer_with_sdus(sdus: Vec<(u16, Direction, Vec<u8>)>) -> MockBearer {

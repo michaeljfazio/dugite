@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream, UnixStream};
 
 use super::empty_topology_tests::{counted_clock, with_hang_guard};
 use super::era_tag_tests::Harness;
-use super::peer_connection::{PeerConnection, PeerConnectionError};
+use super::peer_connection::{AnsweredQueries, AnsweredQuery, PeerConnection, PeerConnectionError};
 use crate::config::NodeConfig;
 use crate::topology::Topology;
 
@@ -30,6 +30,7 @@ const REFUSE_REFUSED: &[u8] = &[0x82, 0x02, 0x83, 0x02];
 const QUERY_REPLY: &[u8] = &[0x82, 0x03];
 
 const HANDSHAKE: u16 = 0;
+const CHAINSYNC: u16 = 2;
 const LOCAL_TX_MONITOR: u16 = 9;
 
 fn n2n_data(magic: u32, query: bool) -> Vec<u8> {
@@ -100,6 +101,14 @@ type Accepted = Result<PeerConnection, PeerConnectionError>;
 /// Propose `msg` to `PeerConnection::accept` over TCP, and return its reply and
 /// its result.
 async fn propose(msg: &[u8]) -> (TcpStream, std::io::Result<Vec<u8>>, Accepted) {
+    propose_then(msg, |accepted| accepted).await
+}
+
+/// As [`propose`], doing `then` with the result at once.
+async fn propose_then<R>(
+    msg: &[u8],
+    then: impl FnOnce(Accepted) -> R,
+) -> (TcpStream, std::io::Result<Vec<u8>>, R) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let ((stream, reply), accepted) = tokio::join!(
@@ -111,7 +120,7 @@ async fn propose(msg: &[u8]) -> (TcpStream, std::io::Result<Vec<u8>>, Accepted) 
         },
         async {
             let (stream, peer) = listener.accept().await.unwrap();
-            PeerConnection::accept(stream, peer, u64::from(MAGIC), false, false).await
+            then(PeerConnection::accept(stream, peer, u64::from(MAGIC), false, false).await)
         }
     );
     (stream, reply, accepted)
@@ -157,6 +166,64 @@ async fn a_version_query_is_answered_before_the_close() {
     let (_, reply, accepted) = propose(&proposal(&[(14, n2n_data(MAGIC, true))])).await;
     assert_reply(reply, QUERY_REPLY);
     assert!(accepted.is_err(), "no protocols run on a query");
+}
+
+/// A connection whose version query `accept` has answered, and its peer.
+async fn answered_query() -> (TcpStream, AnsweredQuery) {
+    let (stream, reply, accepted) = propose(&proposal(&[(14, n2n_data(MAGIC, true))])).await;
+    assert_reply(reply, QUERY_REPLY);
+    match accepted {
+        Err(PeerConnectionError::Queried(_, query)) => (stream, query),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("protocols run on a query"),
+    }
+}
+
+/// `handshake_QUERY_SHUTDOWN_DELAY` (ouroboros-network 2.1.1.0
+/// `Protocol/Handshake.hs` L282-283).
+#[tokio::test]
+async fn a_querier_has_20_seconds_to_close() {
+    let (mut stream, query) = answered_query().await;
+    tokio::time::pause();
+    let start = tokio::time::Instant::now();
+    query.close().await;
+    assert_eq!(start.elapsed().as_secs(), 20);
+    tokio::time::resume();
+    assert!(!open_after(&mut stream, Duration::from_secs(5)).await);
+}
+
+#[tokio::test]
+async fn the_wait_ends_when_the_querier_closes() {
+    let (stream, query) = answered_query().await;
+    drop(stream);
+    tokio::time::timeout(Duration::from_secs(10), query.close())
+        .await
+        .expect("still waiting for a peer that has closed");
+}
+
+/// More than any ingress queue holds: queued, it would end the mux.
+#[tokio::test]
+async fn what_a_querier_still_sends_is_not_queued() {
+    let (mut stream, query) = answered_query().await;
+    AnsweredQueries::new().leave_open(query);
+    send(&mut stream, CHAINSYNC, &vec![0; 5 * 1024 * 1024]).await;
+    assert!(open_after(&mut stream, Duration::from_millis(500)).await);
+}
+
+#[tokio::test]
+async fn a_query_past_the_cap_is_closed_at_once() {
+    let queries = AnsweredQueries::with_capacity(1);
+    let (mut first, query) = answered_query().await;
+    queries.leave_open(query);
+    let query = proposal(&[(14, n2n_data(MAGIC, true))]);
+    let (mut second, reply, ()) = propose_then(&query, |accepted| match accepted {
+        Err(PeerConnectionError::Queried(_, query)) => queries.leave_open(query),
+        _ => panic!("not a query"),
+    })
+    .await;
+    assert_reply(reply, QUERY_REPLY);
+    assert!(!open_after(&mut second, Duration::from_secs(5)).await);
+    assert!(open_after(&mut first, Duration::from_millis(100)).await);
 }
 
 /// A peer that closes its sending side with its proposal still reads the

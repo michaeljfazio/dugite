@@ -212,6 +212,14 @@ pub enum HandshakeError {
     },
     /// Failed to decode a handshake CBOR message.
     DecodeError(String),
+    /// The version data of the greatest common version does not decode
+    /// (`HandshakeDecodeError` in Haskell).
+    UndecodableVersionData {
+        /// The greatest common version.
+        version: u16,
+        /// Why its data does not decode.
+        reason: String,
+    },
     /// Remote peer explicitly refused the handshake.
     Refused {
         /// The protocol version that was refused.
@@ -225,6 +233,19 @@ pub enum HandshakeError {
     Mux(MuxError),
 }
 
+impl HandshakeError {
+    /// Whether a handshake server that returns this has answered the peer with
+    /// `MsgRefuse`.
+    pub fn refused_the_peer(&self) -> bool {
+        matches!(
+            self,
+            Self::NetworkMagicMismatch { .. }
+                | Self::VersionMismatch { .. }
+                | Self::UndecodableVersionData { .. }
+        )
+    }
+}
+
 impl fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -235,6 +256,9 @@ impl fmt::Display for HandshakeError {
                 write!(f, "no common version: ours={ours:?}, theirs={theirs:?}")
             }
             Self::DecodeError(msg) => write!(f, "handshake decode error: {msg}"),
+            Self::UndecodableVersionData { version, reason } => {
+                write!(f, "undecodable version data (v{version}): {reason}")
+            }
             Self::Refused { version, reason } => {
                 write!(f, "handshake refused (v{version}): {reason}")
             }

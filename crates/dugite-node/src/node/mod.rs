@@ -50,7 +50,7 @@ use crate::node::connection_lifecycle::{
     CandidateChainState, ConnectError, ConnectResult, ConnectionLifecycleManager, FetchedBlock,
     LifecycleError, PeerFailureKind,
 };
-use crate::node::peer_connection::PeerConnection;
+use crate::node::peer_connection::{PeerConnection, PeerConnectionError};
 
 use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::praos::BlockIssuerInfo;
@@ -4823,6 +4823,7 @@ impl Node {
         //   - LocalTxSubmission (protocol 6, responder)
         //   - LocalStateQuery (protocol 7, responder)
         //   - LocalTxMonitor (protocol 9, responder)
+        let answered_queries = peer_connection::AnsweredQueries::new();
         {
             let n2c_socket_path = self.socket_path.clone();
             let n2c_shutdown_rx = shutdown_rx.clone();
@@ -4906,6 +4907,7 @@ impl Node {
             // semantics.
             let n2c_max_connections = self.config.max_n2c_connections.max(1);
             let n2c_semaphore = Arc::new(Semaphore::new(n2c_max_connections));
+            let n2c_answered_queries = answered_queries.clone();
 
             // Clone the validator so the spawn move closure doesn't consume
             // it — the RPC startup block below needs the same Arc (#672 M3).
@@ -4968,6 +4970,7 @@ impl Node {
                                     let ann_rx = n2c_block_ann_tx.subscribe();
                                     let rb_rx = n2c_rollback_ann_tx.subscribe();
                                     let magic = n2c_network_magic;
+                                    let queries = n2c_answered_queries.clone();
 
                                     let handle = tokio::spawn(async move {
                                         // permit is held for the duration of the connection
@@ -4976,7 +4979,7 @@ impl Node {
                                         let _permit = permit;
                                         if let Err(e) = Self::handle_n2c_connection(
                                             stream, magic, qh, bp, mp, tv, ledger, ann_rx,
-                                            rb_rx, metrics.clone(),
+                                            rb_rx, metrics.clone(), queries,
                                         )
                                         .await
                                         {
@@ -5983,6 +5986,7 @@ impl Node {
                                     let ps = n2n_peer_sharing;
                                     let tx = n2n_inbound_tx.clone();
                                     let cm = n2n_conn_mgr.clone();
+                                    let queries = answered_queries.clone();
 
                                     // G2: outer timeout guards against a peer
                                     // that holds the TCP stream open while
@@ -6007,6 +6011,11 @@ impl Node {
                                                     start.elapsed().as_secs_f64() * 1000.0;
                                                 let _ =
                                                     tx.send(Ok((peer_addr, conn, rtt_ms))).await;
+                                            }
+                                            // The slot and the per-IP entry go
+                                            // free now, not when the peer closes.
+                                            Ok(Err(PeerConnectionError::Queried(_, query))) => {
+                                                queries.leave_open(query);
                                             }
                                             Ok(Err(e)) => {
                                                 let _ = tx
@@ -10863,11 +10872,13 @@ impl Node {
         announcement_rx: tokio::sync::broadcast::Receiver<dugite_network::BlockAnnouncement>,
         rollback_rx: tokio::sync::broadcast::Receiver<RollbackAnnouncement>,
         metrics: Arc<crate::metrics::NodeMetrics>,
+        answered_queries: peer_connection::AnsweredQueries,
     ) -> Result<()> {
         use dugite_network::protocol;
 
         let bearer = dugite_network::UnixBearer::new(stream);
         let mut mux = dugite_network::Mux::new(bearer, false); // we are responder
+        let replied = mux.first_write();
 
         // Subscribe protocol channels (responder direction for all)
         let mut hs_ch = mux.subscribe(
@@ -10897,19 +10908,37 @@ impl Node {
         );
 
         // Start the mux tasks (egress/ingress)
-        let mux_handle = tokio::spawn(async move { mux.run().await });
+        let mux_ended = tokio_util::sync::CancellationToken::new();
+        let mux_handle = tokio::spawn({
+            let mux_ended = mux_ended.clone();
+            async move {
+                let result = mux.run().await;
+                mux_ended.cancel();
+                result
+            }
+        });
 
         // Run N2C handshake as server
         let our_data = dugite_network::N2CVersionData::new(network_magic);
         let hs_result =
             dugite_network::handshake::run_n2c_handshake_server(&mut hs_ch, &our_data).await;
         let n2c_version = match hs_result {
+            Ok(r) if r.query => {
+                debug!("N2C version query answered");
+                peer_connection::reply_written(&replied, &mux_ended).await;
+                answered_queries
+                    .leave_open(peer_connection::AnsweredQuery::new(mux_handle, mux_ended));
+                return Ok(());
+            }
             Ok(r) => {
                 debug!(version = r.version, "N2C handshake accepted");
                 r.version
             }
             Err(e) => {
                 debug!("N2C handshake failed: {e}");
+                if e.refused_the_peer() {
+                    peer_connection::reply_written(&replied, &mux_ended).await;
+                }
                 mux_handle.abort();
                 return Ok(());
             }
