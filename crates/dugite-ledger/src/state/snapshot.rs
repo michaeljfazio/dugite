@@ -753,6 +753,10 @@ impl LedgerState {
     /// was multiple GB and contributed materially to the post-replay OOM
     /// that killed dugite-node on 32 GB hosts.
     pub fn save_snapshot(&self, path: &Path) -> Result<(), LedgerError> {
+        // After a failure of the store the ledger can hold part of a block.
+        if let Some(failure) = self.utxo.utxo_set.store().and_then(|s| s.failure()) {
+            return Err(LedgerError::UtxoError(failure.to_string()));
+        }
         // Build the serde-friendly snapshot view (Arc::clone for the big
         // shared maps, HashMap::clone for the rest) and delegate to the
         // off-lock-friendly writer. Issue #649 (`save_ledger_snapshot` on
@@ -1057,6 +1061,9 @@ impl LedgerState {
     /// (see [`crate::utxo::UtxoSet::store_is_paired`]): a label is a claim
     /// that the store holds the UTxO set at that tip, and a later start or
     /// rollback trusts it.
+    ///
+    /// On an error no ledger snapshot may be written either, and the store
+    /// takes no further use (see [`crate::utxo_store::UtxoStore`]).
     pub fn save_utxo_snapshot(&mut self) -> Result<(), LedgerError> {
         let label = utxo_snapshot_label(&self.tip.point);
         let name = utxo_store_snapshot_name(self.tip.point.slot().map(|s| s.0).unwrap_or(0));

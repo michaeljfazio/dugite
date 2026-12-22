@@ -280,7 +280,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_snapshot_enqueued_total` | Ledger snapshots enqueued |
 | `dugite_snapshot_skipped_busy_total` | Snapshots skipped because the worker was busy |
 | `dugite_snapshot_failed_total` | Snapshot attempts that failed |
-| `dugite_utxo_flush_failed_total` | UTxO store flush failures |
+| `dugite_utxo_flush_failed_total` | UTxO store snapshots that failed; the node stops at the first |
 | `dugite_validation_errors_total{error="..."}` | Transaction validation errors, broken down by error type |
 | `dugite_protocol_errors_total{error="..."}` | Protocol-level errors by type (e.g. handshake failures, connection errors) |
 | `dugite_config_reload_total{result="..."}` | SIGHUP-triggered config reloads by result |

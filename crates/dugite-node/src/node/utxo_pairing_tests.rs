@@ -23,7 +23,7 @@ use super::startup_replay_tests::{
 
 const PV: u64 = 10;
 
-fn lsm() -> dugite_storage::StorageConfig {
+pub(super) fn lsm() -> dugite_storage::StorageConfig {
     let mut storage = dugite_storage::StorageConfig::default();
     storage.utxo.backend = dugite_storage::UtxoBackend::Lsm;
     storage.utxo.memtable_size_mb = 16;
@@ -151,7 +151,7 @@ async fn sorted_utxo(node: &super::Node) -> Vec<(TransactionInput, TransactionOu
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Variant {
+pub(super) enum Variant {
     /// ledger snapshot + LSM snapshot taken together, then N blocks, crash.
     Paired,
     /// The store snapshot re-saved under the pre-PR name "ledger" and label "utxo".
@@ -164,7 +164,7 @@ enum Variant {
     NoLsmSnapshot,
 }
 
-struct Crash {
+pub(super) struct Crash {
     pub image: tempfile::TempDir,
     pub hashes: Vec<Hash32>,
     pub final_tip: Point,
@@ -174,7 +174,7 @@ struct Crash {
 
 /// Build a chain, snapshot, then apply `n` chained spends live and take a
 /// crash image (no shutdown snapshot).
-async fn crash_n_ahead(
+pub(super) async fn crash_n_ahead(
     storage: dugite_storage::StorageConfig,
     n: usize,
     variant: Variant,
@@ -247,7 +247,7 @@ async fn crash_n_ahead(
     }
 }
 
-struct Outcome {
+pub(super) struct Outcome {
     pub tip: Point,
     pub chain_tip: Point,
     pub invalid: usize,
@@ -256,7 +256,7 @@ struct Outcome {
     pub paired: bool,
 }
 
-async fn restart_and_replay(c: &Crash) -> Outcome {
+pub(super) async fn restart_and_replay(c: &Crash) -> Outcome {
     let mut node = build_node(c.image.path(), c.storage.clone());
     let (peer_tx, mut peer_rx) = mpsc::channel(64);
     node.peer_failure_tx = Some(peer_tx);

@@ -134,7 +134,7 @@ mod tests {
             (Key::from([4, 5, 6]), Some(Value::from([30, 40]))),
         ];
 
-        let result = write_sstable(&path, &entries, 4096, 10).unwrap();
+        let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert_eq!(result.page_count, 1);
 
         let reader = SsTableReader::open(&path, 4096);
@@ -156,7 +156,7 @@ mod tests {
             entries.push((key, Some(value)));
         }
 
-        let result = write_sstable(&path, &entries, 4096, 10).unwrap();
+        let result = write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
         assert!(result.page_count > 1);
 
         let reader = SsTableReader::open(&path, 4096);
@@ -180,7 +180,7 @@ mod tests {
             (Key::from([3]), Some(Value::from(vec![30u8; 100]))),
         ];
 
-        write_sstable(&path, &entries, 4096, 10).unwrap();
+        write_sstable(&path, entries.iter().map(|(k, v)| (k, v)), 4096, 10).unwrap();
 
         let reader = SsTableReader::open(&path, 4096);
         let pages = reader.read_all_pages().unwrap();

@@ -28,7 +28,7 @@ pub use state::{
 };
 pub use utxo::{CompositeUtxoView, UtxoLookup, UtxoSet};
 pub use utxo_diff::{DiffSeq, UtxoDiff};
-pub use utxo_store::UtxoStore;
+pub use utxo_store::{UtxoStore, UtxoStoreFailure};
 pub use validation::{
     evaluate_native_script, validate_transaction, validate_transaction_with_pools, ValidationError,
 };

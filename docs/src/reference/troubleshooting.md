@@ -227,6 +227,31 @@ systemd unit; the units in `deploy/` set 65536) and restart. Otherwise:
 `its blocks are not in slot order` means that the database was written by a very
 old dugite version. Re-create it.
 
+### The UTxO store cannot be read or written
+
+**Log:**
+
+```
+UTXO STORE HALT: UTxO store snapshot failed: I/O error: No space left on device
+(os error 28). The disk that holds the database is full: free some space and
+restart the node. ... Shutting down.
+```
+
+The on-disk UTxO set could not be read, written or saved. The node shuts down, as
+cardano-node does on a file-system error, and saves nothing more. Remove the cause
+the message names (disk space, or the limit on open files) and restart: the start
+uses the last snapshot pair and applies the blocks after it again.
+
+**Databases of older versions.** Before this check existed, a node went on after a
+failed flush with a UTxO set that lacked the latest changes, and saved it with its
+next snapshot. Such a database starts normally and later refuses valid blocks or
+accepts spent outputs. If an older version logged one of these lines and kept
+running, re-import with `dugite-node mithril-import` or replay from genesis:
+
+- `Failed to save UTxO store snapshot`, `Failed to save the UTxO store snapshot` or
+  `LSM flush failed during snapshot` (`dugite_utxo_flush_failed_total` above 0)
+- `Chunk-file replay task panicked`
+
 ### Ledger tip is below the ImmutableDB tip
 
 **Log (WARN, at startup after replay):**

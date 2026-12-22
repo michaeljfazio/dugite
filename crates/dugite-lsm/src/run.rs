@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::bloom::BloomFilter;
 use crate::cache::{BlockCache, CacheKey};
 use crate::error::Result;
+use crate::fault::{point, Step};
 use crate::fence::FenceIndex;
 use crate::key::Key;
 use crate::sstable::reader::SsTableReader;
@@ -36,9 +37,7 @@ pub struct Run {
 
 #[allow(dead_code)]
 impl Run {
-    /// Write a new sorted run from the given entries.
-    ///
-    /// Creates three files: `run-{id:06}.data`, `.bloom`, `.index`.
+    /// Write a new sorted run from a slice of entries. See [`Run::write_from`].
     pub fn write(
         dir: &Path,
         id: u64,
@@ -46,16 +45,35 @@ impl Run {
         page_size: usize,
         bloom_bits_per_key: usize,
     ) -> Result<Self> {
+        let entries = entries.iter().map(|(k, v)| (k, v));
+        Self::write_from(dir, id, entries, page_size, bloom_bits_per_key)
+    }
+
+    /// Write a new sorted run from the given entries.
+    ///
+    /// Creates three files: `run-{id:06}.data`, `.bloom`, `.index`. On an
+    /// error some of them may exist: the caller removes them with
+    /// [`Run::delete_files`].
+    pub fn write_from<'a>(
+        dir: &Path,
+        id: u64,
+        entries: impl ExactSizeIterator<Item = (&'a Key, &'a Option<Value>)>,
+        page_size: usize,
+        bloom_bits_per_key: usize,
+    ) -> Result<Self> {
         let data_path = run_data_path(dir, id);
         let bloom_path = run_bloom_path(dir, id);
         let index_path = run_index_path(dir, id);
 
+        point(Step::RunData)?;
         let result = write_sstable(&data_path, entries, page_size, bloom_bits_per_key)?;
 
         // Write bloom filter
+        point(Step::RunBloom)?;
         fs::write(&bloom_path, result.bloom.to_bytes())?;
 
         // Write fence index
+        point(Step::RunIndex)?;
         fs::write(&index_path, result.fence.to_bytes()?)?;
 
         let reader = SsTableReader::open(&data_path, page_size);
@@ -234,24 +252,21 @@ impl Run {
     }
 
     /// fsync the run's files and their directory, so the run is durable
-    /// before a manifest that names it is saved. Files that do not exist
-    /// (a compaction that merged to nothing writes no run) are skipped.
+    /// before a manifest that names it is saved.
     pub fn sync_files(dir: &Path, id: u64) -> Result<()> {
+        point(Step::RunSync)?;
         for path in [
             run_data_path(dir, id),
             run_bloom_path(dir, id),
             run_index_path(dir, id),
         ] {
-            match fs::File::open(&path) {
-                Ok(f) => f.sync_all()?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            fs::File::open(&path)?.sync_all()?;
         }
         sync_dir(dir)
     }
 
-    /// Delete the run files from disk.
+    /// Delete the run files from disk, as far as possible: a file that stays
+    /// is one no manifest names, and the next open removes it.
     pub fn delete_files(dir: &Path, id: u64) -> Result<()> {
         let _ = fs::remove_file(run_data_path(dir, id));
         let _ = fs::remove_file(run_bloom_path(dir, id));

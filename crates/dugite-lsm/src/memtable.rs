@@ -87,8 +87,14 @@ impl MemTable {
         std::mem::take(&mut self.entries).into_iter().collect()
     }
 
+    /// Remove all entries.
+    pub fn clear(&mut self) {
+        self.approx_bytes = 0;
+        self.entries.clear();
+    }
+
     /// Iterate over entries in sorted key order. Includes tombstones.
-    pub fn iter(&self) -> impl Iterator<Item = (&Key, &Option<Value>)> {
+    pub fn iter(&self) -> impl ExactSizeIterator<Item = (&Key, &Option<Value>)> {
         self.entries.iter()
     }
 

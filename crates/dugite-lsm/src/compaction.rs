@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::cache::BlockCache;
-use crate::error::Result;
+use crate::error::{Error, Result};
+use crate::fault::{point, Step};
 use crate::key::Key;
 use crate::level::Level;
 use crate::merge::merge_entries;
@@ -37,18 +37,29 @@ pub fn find_compaction_level(levels: &[Level], size_ratio: usize) -> Option<usiz
     None
 }
 
-/// Parameters for a compaction operation.
+/// Parameters for a compaction operation. The tree's state is only read: the
+/// caller takes over the result once it is durable.
 pub struct CompactParams<'a> {
     pub active_dir: &'a Path,
-    pub levels: &'a mut Vec<Level>,
-    pub runs: &'a mut HashMap<u64, Run>,
-    pub next_run_id: &'a mut u64,
+    pub levels: &'a [Level],
+    pub runs: &'a HashMap<u64, Run>,
+    /// The id of the merged run.
+    pub new_id: u64,
     pub page_size: usize,
     pub bloom_bits_per_key: usize,
-    pub cache: &'a mut BlockCache,
     /// T: the runs a tiered level holds before it is merged down, and the
     /// size ratio between adjacent levels.
     pub size_ratio: usize,
+}
+
+/// What a compaction produced.
+pub struct Compaction {
+    /// The levels with the merged run in place of the consumed ones.
+    pub levels: Vec<Level>,
+    /// The runs that were merged.
+    pub consumed: Vec<u64>,
+    /// The merged run, or `None` when no entry was left.
+    pub new_run: Option<Run>,
 }
 
 /// Perform a compaction at the given level.
@@ -57,22 +68,28 @@ pub struct CompactParams<'a> {
 /// at `level_idx + 1`. If the target level is the last level and already has
 /// a run, that run is included in the merge (levelling behavior).
 ///
-/// Returns the IDs of runs that were consumed and the ID of the new merged
-/// run. The consumed runs' files are NOT deleted: the caller must save a
-/// manifest that no longer names them (and fsync it) first, then delete them
-/// with [`Run::delete_files`].
-pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result<(Vec<u64>, u64)> {
+/// Nothing of the tree is changed, whether this succeeds or fails; a failure
+/// can leave files of the new run, which the caller deletes. The consumed runs'
+/// files are NOT deleted: the caller must save a manifest that no longer names
+/// them (and fsync it) first, then delete them with [`Run::delete_files`].
+pub fn compact_level(params: &CompactParams<'_>, level_idx: usize) -> Result<Compaction> {
     let CompactParams {
         active_dir,
         levels,
         runs,
-        next_run_id,
+        new_id,
         page_size,
         bloom_bits_per_key,
-        cache,
         size_ratio,
-    } = params;
-    let params_size_ratio = (*size_ratio).max(1);
+    } = *params;
+    let params_size_ratio = size_ratio.max(1);
+    let mut levels = levels.to_vec();
+    // A run the levels name and the tree does not hold: merging without it
+    // would drop its keys for good.
+    let run_of = |id: u64| {
+        runs.get(&id)
+            .ok_or_else(|| Error::Manifest(format!("run {id} is named by a level but not open")))
+    };
 
     // Ensure the target level exists
     let target_level = level_idx + 1;
@@ -95,14 +112,11 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
         // Without this the tree never grows past two levels, and the base is
         // rewritten every T flushes: each store snapshot (a flush) then pins
         // a base generation of its own.
-        let entries = |ids: &[u64]| -> usize {
-            ids.iter()
-                .filter_map(|id| runs.get(id))
-                .map(|r| r.entry_count)
-                .sum()
+        let entries = |ids: &[u64]| -> Result<usize> {
+            ids.iter().map(|&id| Ok(run_of(id)?.entry_count)).sum()
         };
-        let incoming = entries(&levels[level_idx].run_ids);
-        let base = entries(&levels[target_level].run_ids);
+        let incoming = entries(&levels[level_idx].run_ids)?;
+        let base = entries(&levels[target_level].run_ids)?;
         if base > incoming.saturating_mul(params_size_ratio) {
             levels.insert(target_level, Level::new(target_level));
             for (i, level) in levels.iter_mut().enumerate() {
@@ -123,21 +137,17 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
 
     // Target level runs first (oldest, lowest sequence)
     for (seq, &run_id) in target_run_ids.iter().enumerate() {
-        if let Some(run) = runs.get(&run_id) {
-            let entries = run.scan_all()?;
-            merge_inputs.push((seq, entries));
-            consumed_ids.push(run_id);
-        }
+        point(Step::CompactionRead)?;
+        merge_inputs.push((seq, run_of(run_id)?.scan_all()?));
+        consumed_ids.push(run_id);
     }
 
     // Source level runs (newer, higher sequence)
     let base_seq = target_run_ids.len();
     for (seq, &run_id) in source_run_ids.iter().enumerate() {
-        if let Some(run) = runs.get(&run_id) {
-            let entries = run.scan_all()?;
-            merge_inputs.push((base_seq + seq, entries));
-            consumed_ids.push(run_id);
-        }
+        point(Step::CompactionRead)?;
+        merge_inputs.push((base_seq + seq, run_of(run_id)?.scan_all()?));
+        consumed_ids.push(run_id);
     }
 
     // Determine if we should drop tombstones (only at the last level with no
@@ -148,9 +158,6 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
     let merged = merge_entries(merge_inputs, drop_tombstones);
 
     // Write merged run
-    let new_id = **next_run_id;
-    **next_run_id += 1;
-
     let new_run = if merged.is_empty() {
         // Nothing to write — compaction eliminated all entries
         None
@@ -159,8 +166,8 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
             active_dir,
             new_id,
             &merged,
-            *page_size,
-            *bloom_bits_per_key,
+            page_size,
+            bloom_bits_per_key,
         )?)
     };
 
@@ -173,21 +180,11 @@ pub fn compact_level(params: &mut CompactParams<'_>, level_idx: usize) -> Result
         levels[target_level].add_run(new_id);
     }
 
-    // Drop the consumed runs from memory. Their FILES stay on disk: the
-    // manifest on disk still names them, and the caller deletes them only
-    // after saving a manifest that no longer does. Deleting them here left a
-    // crash window with a manifest naming runs that no longer existed.
-    for &id in &consumed_ids {
-        runs.remove(&id);
-        cache.invalidate_run(id);
-    }
-
-    // Insert new run
-    if let Some(run) = new_run {
-        runs.insert(new_id, run);
-    }
-
-    Ok((consumed_ids, new_id))
+    Ok(Compaction {
+        levels,
+        consumed: consumed_ids,
+        new_run,
+    })
 }
 
 #[cfg(test)]
@@ -216,7 +213,6 @@ mod tests {
         let mut runs = HashMap::new();
         let mut levels = vec![Level::new(0)];
         let mut next_run_id = 0u64;
-        let mut cache = BlockCache::new(100);
 
         // Create 4 runs at level 0
         for i in 0u8..4 {
@@ -233,25 +229,25 @@ mod tests {
         assert_eq!(levels[0].num_runs(), 4);
 
         // Compact level 0
-        let mut params = CompactParams {
+        let params = CompactParams {
             active_dir: &active_dir,
-            levels: &mut levels,
-            runs: &mut runs,
-            next_run_id: &mut next_run_id,
+            levels: &levels,
+            runs: &runs,
+            new_id: next_run_id,
             page_size: 4096,
             bloom_bits_per_key: 10,
-            cache: &mut cache,
             size_ratio: 4,
         };
 
-        let (consumed, new_id) = compact_level(&mut params, 0).unwrap();
+        let done = compact_level(&params, 0).unwrap();
 
-        assert_eq!(consumed.len(), 4);
-        assert!(levels[0].is_empty());
-        assert_eq!(levels[1].num_runs(), 1);
+        assert_eq!(done.consumed.len(), 4);
+        assert!(done.levels[0].is_empty());
+        assert_eq!(done.levels[1].run_ids, [next_run_id]);
 
         // Verify the merged run contains all entries
-        let merged_run = runs.get(&new_id).unwrap();
+        let merged_run = done.new_run.unwrap();
+        assert_eq!(merged_run.id, next_run_id);
         assert_eq!(merged_run.entry_count, 8); // 4 runs * 2 entries
     }
 }

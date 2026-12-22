@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 use parking_lot::Mutex;
 
 use crate::cache::BlockCache;
-use crate::compaction::{compact_level, find_compaction_level, CompactParams};
+use crate::compaction::{compact_level, find_compaction_level, CompactParams, Compaction};
 use crate::config::LsmConfig;
 use crate::error::{Error, Result};
+use crate::fault::{point, Step};
 use crate::key::Key;
 use crate::level::Level;
 use crate::memtable::MemTable;
@@ -61,6 +62,9 @@ fn snap_crash_point(_point: SnapCrash) -> Result<()> {
 
 /// Manifest file name.
 const MANIFEST_FILE: &str = "MANIFEST";
+
+/// What a new manifest is written to before it is renamed into place.
+const MANIFEST_TMP_FILE: &str = "MANIFEST.tmp";
 
 /// Present while an `open_snapshot` restore is in progress.
 const RESTORE_MARKER_FILE: &str = "RESTORE-IN-PROGRESS";
@@ -117,6 +121,10 @@ pub struct LsmTree {
     /// Opened with [`LsmTree::open_snapshot_read_only`]: every write is refused
     /// and nothing under the store directory is created or changed.
     read_only: bool,
+    /// An in-place restore has begun and has not finished: the memtable, the
+    /// runs and the WAL are of neither state. Every read and write fails with
+    /// [`Error::RestoreInProgress`] until a restore succeeds.
+    restoring: bool,
     /// Test-only: simulate a process crash at this point of a compaction.
     #[cfg(test)]
     crash_at: Option<CrashPoint>,
@@ -199,6 +207,7 @@ impl LsmTree {
             cache,
             _lock: Some(lock),
             read_only: false,
+            restoring: false,
             #[cfg(test)]
             crash_at: None,
         };
@@ -325,6 +334,7 @@ impl LsmTree {
             cache,
             _lock: Some(lock),
             read_only: false,
+            restoring: false,
             #[cfg(test)]
             crash_at: None,
         };
@@ -414,6 +424,7 @@ impl LsmTree {
             cache,
             _lock: lock,
             read_only: true,
+            restoring: false,
             #[cfg(test)]
             crash_at: None,
         })
@@ -421,10 +432,25 @@ impl LsmTree {
 
     fn check_writable(&self) -> Result<()> {
         if self.read_only {
-            Err(Error::ReadOnly)
-        } else {
-            Ok(())
+            return Err(Error::ReadOnly);
         }
+        self.check_state()
+    }
+
+    /// Fail while the tree holds no state that could be read or saved.
+    fn check_state(&self) -> Result<()> {
+        if self.restoring {
+            return Err(Error::RestoreInProgress);
+        }
+        Ok(())
+    }
+
+    /// The open run `run_id`, which a level names. Not having it is an error:
+    /// going on without it would answer as if its keys did not exist.
+    fn run(&self, run_id: u64) -> Result<&Run> {
+        self.runs.get(&run_id).ok_or_else(|| {
+            Error::Manifest(format!("run {run_id} is named by a level but not open"))
+        })
     }
 
     /// Look up a key. Returns `Some(value)` if found, `None` if not found.
@@ -432,6 +458,8 @@ impl LsmTree {
     /// Search order: memtable → levels (newest to oldest). The first match
     /// wins. A tombstone in the memtable or a newer run shadows older values.
     pub fn get(&self, key: &Key) -> Result<Option<Value>> {
+        self.check_state()?;
+
         // Check memtable first
         if let Some(entry) = self.memtable.get(key) {
             return Ok(entry.clone()); // None = tombstone (key deleted)
@@ -443,12 +471,10 @@ impl LsmTree {
         for level in &self.levels {
             // Within a level, check runs from newest (last) to oldest (first)
             for &run_id in level.run_ids.iter().rev() {
-                if let Some(run) = self.runs.get(&run_id) {
-                    match run.get_with_cache_insert(key, &mut cache)? {
-                        Some(Some(value)) => return Ok(Some(value)),
-                        Some(None) => return Ok(None), // tombstone
-                        None => continue,
-                    }
+                match self.run(run_id)?.get_with_cache_insert(key, &mut cache)? {
+                    Some(Some(value)) => return Ok(Some(value)),
+                    Some(None) => return Ok(None), // tombstone
+                    None => continue,
                 }
             }
         }
@@ -458,37 +484,30 @@ impl LsmTree {
 
     /// Insert a key-value pair.
     ///
-    /// The write is logged to the WAL first, then applied to the memtable.
-    /// If the memtable exceeds the configured size, it is flushed to disk.
+    /// A memtable that has reached the configured size is flushed to disk
+    /// first. The write is then logged to the WAL and applied to the memtable.
+    /// On an error the write has not happened.
     pub fn insert(&mut self, key: &Key, value: &Value) -> Result<()> {
         self.check_writable()?;
+        self.flush_if_full()?;
         // WAL first (crash safety)
         self.wal.log_insert(key, value)?;
 
         // Apply to memtable
         self.memtable.insert(key.clone(), value.clone());
-
-        // Check if memtable needs flushing
-        if self.memtable.approx_bytes() >= self.config.memtable_size {
-            self.flush_memtable()?;
-        }
-
         Ok(())
     }
 
     /// Delete a key (write a tombstone).
     ///
     /// The tombstone is logged to the WAL and applied to the memtable.
-    /// Tombstones are cleaned up during compaction at the last level.
+    /// Tombstones are cleaned up during compaction at the last level. As with
+    /// [`LsmTree::insert`], on an error the delete has not happened.
     pub fn delete(&mut self, key: &Key) -> Result<()> {
         self.check_writable()?;
+        self.flush_if_full()?;
         self.wal.log_delete(key)?;
         self.memtable.delete(key.clone());
-
-        if self.memtable.approx_bytes() >= self.config.memtable_size {
-            self.flush_memtable()?;
-        }
-
         Ok(())
     }
 
@@ -501,6 +520,8 @@ impl LsmTree {
     /// all sources. For the UTxO use case, ranges are rare (full scans at
     /// epoch boundaries) so this is acceptable.
     pub fn range(&self, from: &Key, to: &Key) -> Result<RangeIter> {
+        self.check_state()?;
+
         // Collect entries from memtable
         let mut all_entries: crate::merge::MergeInputs = Vec::new();
 
@@ -515,13 +536,10 @@ impl LsmTree {
         // Add run entries from oldest to newest (lower seq = older)
         for level in self.levels.iter().rev() {
             for &run_id in &level.run_ids {
-                if let Some(run) = self.runs.get(&run_id) {
-                    // A run that cannot be read is an error: skipping it would
-                    // answer as if its keys did not exist.
-                    let entries = run.scan_range(from, to)?;
-                    all_entries.push((seq, entries));
-                    seq += 1;
-                }
+                // A run that cannot be read is an error: skipping it would
+                // answer as if its keys did not exist.
+                all_entries.push((seq, self.run(run_id)?.scan_range(from, to)?));
+                seq += 1;
             }
         }
 
@@ -544,7 +562,8 @@ impl LsmTree {
         })
     }
 
-    /// Save a persistent snapshot of the current tree state.
+    /// Save a persistent snapshot of the current tree state. On an error the
+    /// tree is unchanged, and so is an older snapshot of that name.
     pub fn save_snapshot(&mut self, name: &str, label: &str) -> Result<()> {
         self.check_writable()?;
         // Flush memtable first to ensure all data is on disk
@@ -601,6 +620,11 @@ impl LsmTree {
     /// memtable's ops, and a repeated restore completes it. Nothing here is
     /// fsynced, so a power loss can still lose or reorder these writes.
     ///
+    /// The snapshot is validated first, and an error there has changed
+    /// nothing. After an error in a later step the tree is of neither state:
+    /// every read and write fails with [`Error::RestoreInProgress`] until a
+    /// repeated restore succeeds or the tree is opened again.
+    ///
     /// Steps:
     ///   1. Discard the memtable.
     ///   2. Link the snapshot's run files into active/, replacing (by rename)
@@ -613,8 +637,13 @@ impl LsmTree {
     /// `next_run_id` never moves back, so a run written later cannot reuse
     /// the id of a run file that still exists somewhere.
     pub fn restore_from_snapshot(&mut self, name: &str) -> Result<()> {
-        self.check_writable()?;
+        // Allowed while an earlier restore is unfinished: this completes it.
+        if self.read_only {
+            return Err(Error::ReadOnly);
+        }
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
+        validate_snapshot(&snapshots_dir, name, self.config.page_size)?;
+        self.restoring = true;
 
         // Discard the memtable — snapshot state is authoritative.
         self.memtable = MemTable::new();
@@ -642,6 +671,7 @@ impl LsmTree {
                 levels.push(Level::new(levels.len()));
             }
             levels[level_num].add_run(run_id);
+            point(Step::RestoreOpen)?;
             let run = Run::open(&self.active_dir, run_id, self.config.page_size)?;
             runs.insert(run_id, run);
         }
@@ -662,6 +692,7 @@ impl LsmTree {
         // Invalidate the block cache — entries from the old state are stale.
         *self.cache.lock() = BlockCache::new(self.config.cache_capacity());
 
+        self.restoring = false;
         Ok(())
     }
 
@@ -678,9 +709,11 @@ impl LsmTree {
 
     /// Apply a batch of inserts and deletes atomically.
     ///
+    /// On an error nothing of the batch has been applied.
+    ///
     /// Writes a single WAL entry per batch (or no WAL entry when WAL is
     /// disabled), applies all operations to the memtable, and checks the
-    /// flush threshold exactly once.  Compared with N individual `insert` /
+    /// flush threshold exactly once, before anything is written.  Compared with N individual `insert` /
     /// `delete` calls this eliminates N-1 redundant WAL flushes and N-1
     /// redundant flush-threshold checks — the dominant overhead during block
     /// replay.
@@ -695,6 +728,8 @@ impl LsmTree {
     /// is safer against any future optimisation that reorders within a batch.
     pub fn apply_batch(&mut self, inserts: &[(Key, Value)], deletes: &[Key]) -> Result<()> {
         self.check_writable()?;
+        self.flush_if_full()?;
+
         // --- WAL logging ------------------------------------------------
         // Serialise all inserts + deletes into one contiguous buffer and
         // flush once (WAL::log_batch).  This eliminates the per-entry
@@ -716,11 +751,6 @@ impl LsmTree {
             self.memtable.delete(key.clone());
         }
 
-        // --- Flush threshold (checked once per batch) -------------------
-        if self.memtable.approx_bytes() >= self.config.memtable_size {
-            self.flush_memtable()?;
-        }
-
         Ok(())
     }
 
@@ -736,7 +766,8 @@ impl LsmTree {
         self.wal.set_enabled(enabled);
     }
 
-    /// Flush the memtable to disk as a new sorted run.
+    /// Flush the memtable to disk as a new sorted run. On an error the tree
+    /// holds what it held before, and the flush can be repeated.
     pub fn flush(&mut self) -> Result<()> {
         self.check_writable()?;
         if !self.memtable.is_empty() {
@@ -745,73 +776,95 @@ impl LsmTree {
         Ok(())
     }
 
+    /// Flush before a write when the memtable has reached its size, so that a
+    /// flush that fails refuses a write that has not been applied yet.
+    fn flush_if_full(&mut self) -> Result<()> {
+        if self.memtable.approx_bytes() >= self.config.memtable_size {
+            self.flush_memtable()?;
+        }
+        Ok(())
+    }
+
     /// Internal: flush the memtable to a new run and trigger compaction if needed.
+    ///
+    /// The memtable is the only copy of its entries that reads can see, and
+    /// with the WAL disabled the only copy at all. It is emptied once the run
+    /// is named by a durable manifest, and the WAL after that: a crash before
+    /// the manifest replays the WAL over the previous runs, and a failure
+    /// leaves both as they were.
     fn flush_memtable(&mut self) -> Result<()> {
-        let entries = self.memtable.drain();
-        if entries.is_empty() {
+        if self.memtable.is_empty() {
             return Ok(());
         }
 
-        // Write a new run
         let run_id = self.next_run_id;
-        self.next_run_id += 1;
-
-        let run = Run::write(
+        let run = match Run::write_from(
             &self.active_dir,
             run_id,
-            &entries,
+            self.memtable.iter(),
             self.config.page_size,
             self.config.bloom_filter_bits_per_key,
-        )?;
-
-        // Add to level 0
-        self.levels[0].add_run(run_id);
-        self.runs.insert(run_id, run);
-
-        // The run is durable, then named by a durable manifest, and only then
-        // is the WAL (the other copy of these ops) cleared: a crash before the
-        // manifest replays the WAL over the previous runs, instead of losing
-        // the ops with a run no manifest names.
-        if self.config.fsync {
-            Run::sync_files(&self.active_dir, run_id)?;
-        }
+        ) {
+            Ok(run) => run,
+            Err(e) => {
+                self.discard_run(run_id);
+                return Err(e);
+            }
+        };
         #[cfg(test)]
         if self.crash_at == Some(CrashPoint::FlushBeforeManifest) {
             return Err(Error::Manifest("injected crash".to_string()));
         }
-        self.save_manifest()?;
+
+        let mut levels = self.levels.clone();
+        levels[0].add_run(run_id);
+        self.commit(levels, Some(run), &[], run_id)?;
         #[cfg(test)]
         if self.crash_at == Some(CrashPoint::FlushAfterManifest) {
             return Err(Error::Manifest("injected crash".to_string()));
         }
+        self.memtable.clear();
         self.wal.clear()?;
 
         // Check for compaction
-        self.maybe_compact()?;
-
-        Ok(())
+        self.maybe_compact()
     }
 
-    /// Run compaction if any level exceeds its threshold.
+    /// Delete what was written of a run after an error, which is the one to
+    /// report. A file that stays is not named by a manifest: the next run with
+    /// this id overwrites it, or the next open deletes it.
+    fn discard_run(&self, run_id: u64) {
+        if let Err(e) = Run::delete_files(&self.active_dir, run_id) {
+            tracing::warn!("Failed to delete the files of unfinished run {run_id}: {e}");
+        }
+    }
+
+    /// Run compaction if any level exceeds its threshold. A failure leaves the
+    /// tree at the levels of the last compaction that was completed.
     fn maybe_compact(&mut self) -> Result<()> {
         // Keep compacting until no level exceeds its threshold
         while let Some(level_idx) = find_compaction_level(&self.levels, self.config.size_ratio) {
-            let mut cache = self.cache.lock();
-            let mut params = CompactParams {
+            let new_id = self.next_run_id;
+            let params = CompactParams {
                 active_dir: &self.active_dir,
-                levels: &mut self.levels,
-                runs: &mut self.runs,
-                next_run_id: &mut self.next_run_id,
+                levels: &self.levels,
+                runs: &self.runs,
+                new_id,
                 page_size: self.config.page_size,
                 bloom_bits_per_key: self.config.bloom_filter_bits_per_key,
-                cache: &mut cache,
                 size_ratio: self.config.size_ratio,
             };
-            let (consumed, new_id) = compact_level(&mut params, level_idx)?;
-            drop(cache);
-            if self.config.fsync {
-                Run::sync_files(&self.active_dir, new_id)?;
-            }
+            let Compaction {
+                levels,
+                consumed,
+                new_run,
+            } = match compact_level(&params, level_idx) {
+                Ok(done) => done,
+                Err(e) => {
+                    self.discard_run(new_id);
+                    return Err(e);
+                }
+            };
 
             #[cfg(test)]
             if self.crash_at == Some(CrashPoint::AfterCompaction) {
@@ -822,7 +875,7 @@ impl LsmTree {
             // runs BEFORE deleting their files: a crash in between leaves
             // orphan files (removed at the next open), never a manifest that
             // names a missing run (#1301).
-            self.save_manifest()?;
+            self.commit(levels, new_run, &consumed, new_id)?;
 
             #[cfg(test)]
             if self.crash_at == Some(CrashPoint::AfterManifest) {
@@ -836,37 +889,93 @@ impl LsmTree {
         Ok(())
     }
 
+    /// Make `levels` the state of the tree, on disk first and then in memory.
+    /// `new_run`, with the id `new_id`, is written but not yet synced;
+    /// `consumed` are the runs the new levels no longer name.
+    ///
+    /// On an error before the new manifest is in place the tree is unchanged
+    /// and the new run's files are deleted. When the rename itself fails the
+    /// tree is unchanged too, but the files stay and `new_id` is not used
+    /// again, in case the manifest on disk names it after all. When only the
+    /// sync of the rename fails, memory follows the manifest that is in place,
+    /// and the error keeps the caller from deleting what the old one needs.
+    fn commit(
+        &mut self,
+        levels: Vec<Level>,
+        new_run: Option<Run>,
+        consumed: &[u64],
+        new_id: u64,
+    ) -> Result<()> {
+        let staged = match &new_run {
+            Some(_) if self.config.fsync => Run::sync_files(&self.active_dir, new_id),
+            _ => Ok(()),
+        }
+        .and_then(|()| self.stage_manifest(&levels, new_id + 1));
+        if let Err(e) = staged {
+            self.discard_run(new_id);
+            return Err(e);
+        }
+        self.next_run_id = new_id + 1;
+        self.publish_manifest()?;
+
+        self.levels = levels;
+        let mut cache = self.cache.lock();
+        for id in consumed {
+            self.runs.remove(id);
+            cache.invalidate_run(*id);
+        }
+        drop(cache);
+        if let Some(run) = new_run {
+            self.runs.insert(new_id, run);
+        }
+        self.sync_manifest()
+    }
+
     /// Save the manifest (level structure + run IDs + next_run_id).
     fn save_manifest(&self) -> Result<()> {
+        self.stage_manifest(&self.levels, self.next_run_id)?;
+        self.publish_manifest()?;
+        self.sync_manifest()
+    }
+
+    /// Write a manifest under its temporary name, durable before the rename.
+    fn stage_manifest(&self, levels: &[Level], next_run_id: u64) -> Result<()> {
+        use std::io::Write;
         let metadata = SnapshotMetadata {
             label: "manifest".to_string(),
-            runs: self
-                .levels
+            runs: levels
                 .iter()
                 .flat_map(|l| l.run_ids.iter().map(move |&id| (l.number, id)))
                 .collect(),
-            next_run_id: self.next_run_id,
+            next_run_id,
         };
-
         let bytes = metadata.to_bytes()?;
-        let tmp_path = self.db_path.join(format!("{MANIFEST_FILE}.tmp"));
-        let manifest_path = self.db_path.join(MANIFEST_FILE);
-
-        // Durable before the rename, and the rename durable before the caller
-        // deletes anything the old manifest named.
-        {
-            use std::io::Write;
-            let mut f = fs::File::create(&tmp_path)?;
-            f.write_all(&bytes)?;
-            if self.config.fsync {
-                f.sync_all()?;
-            }
+        point(Step::ManifestWrite)?;
+        let mut f = fs::File::create(self.db_path.join(MANIFEST_TMP_FILE))?;
+        f.write_all(&bytes)?;
+        if self.config.fsync {
+            f.sync_all()?;
         }
-        fs::rename(&tmp_path, &manifest_path)?;
+        Ok(())
+    }
+
+    /// Rename the staged manifest into place.
+    fn publish_manifest(&self) -> Result<()> {
+        point(Step::ManifestRename)?;
+        fs::rename(
+            self.db_path.join(MANIFEST_TMP_FILE),
+            self.db_path.join(MANIFEST_FILE),
+        )?;
+        Ok(())
+    }
+
+    /// Make the rename durable, before the caller deletes anything the old
+    /// manifest named.
+    fn sync_manifest(&self) -> Result<()> {
+        point(Step::ManifestDirSync)?;
         if self.config.fsync {
             sync_dir(&self.db_path)?;
         }
-
         Ok(())
     }
 }
@@ -2620,6 +2729,375 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ── a file system call that fails ────────────────────────────────────
+
+    type Contents = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
+    /// Everything the tree holds, by a scan, checked against single lookups.
+    fn contents(tree: &LsmTree) -> Contents {
+        let all: Contents = tree
+            .range(&Key::from([0u8]), &Key::from([0xffu8; 8]))
+            .unwrap()
+            .map(|(k, v)| (k.as_ref().to_vec(), v.as_ref().to_vec()))
+            .collect();
+        for (k, v) in &all {
+            let got = tree.get(&Key::from(k.clone())).unwrap();
+            assert_eq!(got.as_ref().map(|v| v.as_ref()), Some(v.as_slice()));
+        }
+        all
+    }
+
+    /// A tree one flush short of a compaction, and what it holds: three runs
+    /// and a full memtable that adds, overwrites and deletes keys of them.
+    /// The WAL of that memtable is spread over many segments, and one key is
+    /// written in all of them.
+    fn tree_before_a_flush(db: &Path, wal_enabled: bool) -> (LsmTree, Contents) {
+        let config = LsmConfig {
+            memtable_size: 20 * 32,
+            wal_segment_size: 64,
+            wal_enabled,
+            ..LsmConfig::default()
+        };
+        let mut tree = LsmTree::open(db, config).unwrap();
+        flush_batches(&mut tree, 0..3);
+        assert_eq!(tree.runs.len(), 3, "control: three runs, none merged yet");
+        let mut model = contents(&tree);
+        assert_eq!(model.len(), 60);
+        // No flush until the memtable is over its size.
+        let full = std::mem::replace(&mut tree.config.memtable_size, usize::MAX);
+        for i in 0u8..10 {
+            let (gone, new) = (Key::from([1, i]), Key::from([3, i]));
+            let (new_value, hot_value) = (Value::from(vec![3; 60]), Value::from([i]));
+            tree.apply_batch(
+                &[
+                    (new.clone(), new_value.clone()),
+                    (Key::from([0, 0]), hot_value),
+                ],
+                std::slice::from_ref(&gone),
+            )
+            .unwrap();
+            model.remove(gone.as_ref());
+            model.insert(new.as_ref().to_vec(), new_value.as_ref().to_vec());
+            model.insert(vec![0, 0], vec![i]);
+        }
+        tree.config.memtable_size = full;
+        assert_eq!(tree.runs.len(), 3, "control: the memtable was not flushed");
+        assert!(tree.memtable.approx_bytes() >= tree.config.memtable_size);
+        assert_eq!(contents(&tree), model);
+        (tree, model)
+    }
+
+    /// The files a flush writes cannot be created. The running store still
+    /// holds every key, a write after the failure is taken, and the next flush
+    /// writes both. Before the fix the first of them emptied the memtable:
+    /// deleted keys were back, overwritten ones had their old values, new ones
+    /// were gone, and the next successful flush made that durable.
+    #[test]
+    fn test_a_flush_that_cannot_create_its_files_loses_nothing() {
+        for obstacle in ["data", "bloom", "index", "MANIFEST.tmp"] {
+            for wal_enabled in [true, false] {
+                let label = format!("{obstacle}, WAL {wal_enabled}");
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("db");
+                let (mut tree, mut model) = tree_before_a_flush(&db, wal_enabled);
+                // A directory where the file should go: creating it fails for
+                // every user, root included.
+                let path = match obstacle {
+                    "MANIFEST.tmp" => db.join(obstacle),
+                    ext => db.join(format!("active/run-{:06}.{ext}", tree.next_run_id)),
+                };
+                fs::create_dir(&path).unwrap();
+                assert!(tree.flush().is_err(), "{label}: control: the flush fails");
+                assert_eq!(contents(&tree), model, "{label}: the running store");
+                assert!(tree.save_snapshot("s", "l").is_err(), "{label}");
+                assert_eq!(contents(&tree), model, "{label}: after the snapshot");
+
+                fs::remove_dir(&path).unwrap();
+                tree.config.memtable_size = usize::MAX;
+                tree.insert(&Key::from([9, 9]), &Value::from([9])).unwrap();
+                model.insert(vec![9, 9], vec![9]);
+                tree.flush().unwrap();
+                assert_eq!(contents(&tree), model, "{label}: after the next flush");
+                drop(tree);
+                let tree = LsmTree::open(&db, quiet_config()).unwrap();
+                assert_eq!(contents(&tree), model, "{label}: reopened");
+            }
+        }
+    }
+
+    /// The run files in `active/` are those of the runs the tree holds.
+    fn assert_no_stray_run(tree: &LsmTree, label: &str) {
+        let mut on_disk: std::collections::BTreeMap<u64, usize> = Default::default();
+        for e in fs::read_dir(&tree.active_dir).unwrap() {
+            let name = e.unwrap().file_name();
+            if let Some(id) = run_file_id(name.to_str().unwrap()) {
+                *on_disk.entry(id).or_default() += 1;
+            }
+        }
+        let held = tree.runs.keys().map(|&id| (id, 3)).collect();
+        assert_eq!(on_disk, held, "{label}: run files");
+        let mut named: Vec<u64> = tree.levels.iter().flat_map(|l| l.run_ids.clone()).collect();
+        named.sort_unstable();
+        assert_eq!(named, on_disk.into_keys().collect::<Vec<_>>(), "{label}");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Op {
+        Flush,
+        Insert,
+        Delete,
+        Batch,
+        Snapshot,
+    }
+
+    impl Op {
+        fn run(self, tree: &mut LsmTree) -> Result<()> {
+            match self {
+                Op::Flush => tree.flush(),
+                Op::Insert => tree.insert(&Key::from([8, 1]), &Value::from([8])),
+                Op::Delete => tree.delete(&Key::from([2, 2])),
+                Op::Batch => tree.apply_batch(
+                    &[(Key::from([8, 1]), Value::from([8]))],
+                    &[Key::from([2, 2])],
+                ),
+                Op::Snapshot => tree.save_snapshot("s", "new"),
+            }
+        }
+
+        fn apply_to(self, model: &mut Contents) {
+            if matches!(self, Op::Insert | Op::Batch) {
+                model.insert(vec![8, 1], vec![8]);
+            }
+            if matches!(self, Op::Delete | Op::Batch) {
+                model.remove([2, 2].as_slice()).unwrap();
+            }
+        }
+    }
+
+    /// Every file system call of every writing operation fails in turn, each
+    /// time it is made. After each failure: the call returned an error, the
+    /// running store holds exactly what it held before the call, so does a
+    /// store opened from the files as they are now, an older snapshot of the
+    /// same name is whole, and the operation succeeds when repeated.
+    #[test]
+    fn test_a_failure_at_any_step_leaves_the_store_as_it_was() {
+        let steps = [
+            Step::RunData,
+            Step::RunBloom,
+            Step::RunIndex,
+            Step::RunSync,
+            Step::CompactionRead,
+            Step::ManifestWrite,
+            Step::ManifestRename,
+            Step::ManifestDirSync,
+            Step::WalAppend,
+            Step::WalDelete,
+            Step::WalOpen,
+            Step::SnapshotLink,
+            Step::SnapshotMeta,
+            Step::SnapshotRename,
+        ];
+        let mut failures: std::collections::BTreeMap<String, usize> = Default::default();
+        for op in [Op::Flush, Op::Insert, Op::Delete, Op::Batch, Op::Snapshot] {
+            for step in steps {
+                for wal_enabled in [true, false] {
+                    for skip in 0.. {
+                        let label = format!("{op:?}, {step:?} after {skip}, WAL {wal_enabled}");
+                        let dir = tempfile::tempdir().unwrap();
+                        let db = dir.path().join("db");
+                        let (mut tree, mut model) = tree_before_a_flush(&db, wal_enabled);
+                        // An older snapshot "s" of the three runs only.
+                        let old = {
+                            let copy = dir.path().join("old");
+                            copy_dir(&db, &copy);
+                            fs::remove_dir_all(copy.join("wal")).ok();
+                            let mut t = LsmTree::open(&copy, quiet_config()).unwrap();
+                            t.save_snapshot("s", "old").unwrap();
+                            copy_dir(&copy.join("snapshots"), &db.join("snapshots"));
+                            contents(&t)
+                        };
+                        assert_ne!(old, model);
+
+                        crate::fault::arm(step, skip);
+                        let result = op.run(&mut tree);
+                        if crate::fault::disarm() == 0 {
+                            result.unwrap();
+                            break;
+                        }
+                        *failures.entry(format!("{op:?} {step:?}")).or_default() += 1;
+                        assert!(result.is_err(), "{label}: the failure is reported");
+                        assert_eq!(contents(&tree), model, "{label}: the running store");
+
+                        let copy = dir.path().join("copy");
+                        copy_dir(&db, &copy);
+                        let reopened = LsmTree::open(&copy, quiet_config()).unwrap();
+                        if wal_enabled {
+                            assert_eq!(contents(&reopened), model, "{label}: reopened");
+                        }
+                        assert_no_stray_run(&reopened, &label);
+                        drop(reopened);
+                        assert_eq!(snapshot::list_snapshots(&copy.join("snapshots")), ["s"]);
+                        let restored = LsmTree::open_snapshot(&copy, "s").unwrap();
+                        assert_eq!(contents(&restored), old, "{label}: the old snapshot");
+
+                        op.run(&mut tree).unwrap();
+                        op.apply_to(&mut model);
+                        assert_eq!(contents(&tree), model, "{label}: repeated");
+                        // The step can lie past the flush: then this is one more.
+                        tree.flush().unwrap();
+                        tree.save_snapshot("s", "new").unwrap();
+                        assert_eq!(contents(&tree), model, "{label}: flushed");
+                        drop(tree);
+                        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+                        assert_eq!(contents(&tree), model, "{label}: reopened at the end");
+                        assert_no_stray_run(&tree, &label);
+                        drop(tree);
+                        let tree = LsmTree::open_snapshot(&db, "s").unwrap();
+                        assert_eq!(contents(&tree), model, "{label}: the new snapshot");
+                    }
+                }
+            }
+        }
+        // Each operation reached the steps it has, flush and compaction both.
+        for op in ["Flush", "Insert", "Delete", "Batch", "Snapshot"] {
+            for (step, at_least) in [
+                ("RunData", 4),
+                ("RunBloom", 4),
+                ("RunIndex", 4),
+                ("RunSync", 4),
+                ("CompactionRead", 8),
+                ("ManifestWrite", 4),
+                ("ManifestRename", 4),
+                ("ManifestDirSync", 4),
+                ("WalDelete", 5),
+                ("WalOpen", 1),
+            ] {
+                let n = failures.get(&format!("{op} {step}")).copied();
+                assert!(n >= Some(at_least), "{op} {step}: {n:?} failures");
+            }
+        }
+        for op in ["Insert", "Delete", "Batch"] {
+            assert!(failures.contains_key(&format!("{op} WalAppend")), "{op}");
+        }
+        for step in ["SnapshotLink", "SnapshotMeta", "SnapshotRename"] {
+            assert!(failures.contains_key(&format!("Snapshot {step}")), "{step}");
+        }
+    }
+
+    /// A failure before the new manifest is in place takes back all the flush
+    /// had done: the next one uses the same run id, and no file is left.
+    #[test]
+    fn test_a_failed_flush_leaves_no_half_registered_run() {
+        for step in [
+            Step::RunData,
+            Step::RunBloom,
+            Step::RunIndex,
+            Step::RunSync,
+            Step::ManifestWrite,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut tree, _) = tree_before_a_flush(&dir.path().join("db"), true);
+            let next = tree.next_run_id;
+            crate::fault::arm(step, 0);
+            assert!(tree.flush().is_err());
+            assert_eq!(crate::fault::disarm(), 1, "{step:?}");
+            assert_eq!(tree.next_run_id, next, "{step:?}");
+            assert_no_stray_run(&tree, &format!("{step:?}"));
+        }
+    }
+
+    /// An in-place restore that fails has either changed nothing, or the tree
+    /// answers nothing until a repeated restore has succeeded.
+    #[test]
+    fn test_a_failed_in_place_restore_is_repeated_or_refuses_every_use() {
+        let mut refused = 0;
+        for step in [
+            Step::SnapshotLink,
+            Step::RestoreOpen,
+            Step::WalDelete,
+            Step::WalOpen,
+            Step::ManifestWrite,
+            Step::ManifestRename,
+            Step::ManifestDirSync,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let (mut tree, model) = tree_before_a_flush(&db, true);
+            tree.save_snapshot("s", "l").unwrap();
+            // Later state: the snapshot's runs are merged away or outnumbered.
+            tree.config.memtable_size = usize::MAX;
+            flush_batches(&mut tree, 4..9);
+            tree.insert(&Key::from([0, 1]), &Value::from([77])).unwrap();
+            assert_ne!(contents(&tree), model);
+
+            crate::fault::arm(step, 0);
+            let result = tree.restore_from_snapshot("s");
+            assert!(
+                crate::fault::disarm() > 0,
+                "{step:?}: control: it was reached"
+            );
+            assert!(result.is_err(), "{step:?}");
+            let (k, v) = (Key::from([1]), Value::from([1]));
+            for r in [
+                tree.get(&k).map(drop),
+                tree.range(&k, &k).map(drop),
+                tree.insert(&k, &v),
+                tree.delete(&k),
+                tree.apply_batch(&[(k.clone(), v.clone())], &[]),
+                tree.flush(),
+                tree.save_snapshot("t", "l"),
+            ] {
+                assert!(
+                    matches!(r, Err(Error::RestoreInProgress)),
+                    "{step:?}: {r:?}"
+                );
+                refused += 1;
+            }
+            // What a restart finds, too, can be restored.
+            let copy = dir.path().join("copy");
+            copy_dir(&db, &copy);
+            let mut reopened = LsmTree::open(&copy, quiet_config()).unwrap();
+            reopened.restore_from_snapshot("s").unwrap();
+            assert_eq!(contents(&reopened), model, "{step:?}: after a restart");
+
+            tree.restore_from_snapshot("s").unwrap();
+            assert_eq!(contents(&tree), model, "{step:?}: repeated");
+            tree.insert(&Key::from([9, 9]), &Value::from([9])).unwrap();
+            drop(tree);
+            let tree = LsmTree::open(&db, quiet_config()).unwrap();
+            assert_eq!(contents(&tree).len(), model.len() + 1, "{step:?}");
+        }
+        assert_eq!(refused, 7 * 7);
+
+        // A snapshot that lacks a file is refused before anything is changed.
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (mut tree, _) = tree_before_a_flush(&db, true);
+        tree.save_snapshot("s", "l").unwrap();
+        tree.insert(&Key::from([9, 9]), &Value::from([9])).unwrap();
+        let before = contents(&tree);
+        let id = tree.levels.iter().flat_map(|l| &l.run_ids).copied().next();
+        let snap = db.join("snapshots").join("s");
+        fs::remove_file(crate::run::run_bloom_path(&snap, id.unwrap())).unwrap();
+        assert!(tree.restore_from_snapshot("s").is_err());
+        assert_eq!(contents(&tree), before);
+    }
+
+    /// The snapshot of a run whose file is gone is an error, never a snapshot
+    /// that lacks the file and looks complete.
+    #[test]
+    fn test_a_snapshot_of_a_missing_run_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+        flush_batches(&mut tree, 0..2);
+        let id = *tree.runs.keys().next().unwrap();
+        fs::remove_file(crate::run::run_index_path(&tree.active_dir, id)).unwrap();
+        assert!(tree.save_snapshot("s", "l").is_err());
+        assert!(tree.list_snapshots().is_empty());
+        assert_eq!(fs::read_dir(db.join("snapshots")).unwrap().count(), 0);
     }
 }
 

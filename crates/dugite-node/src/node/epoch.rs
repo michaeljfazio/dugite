@@ -466,15 +466,14 @@ pub(crate) fn link_latest_snapshot(
 /// [`dugite_ledger::LedgerState::save_utxo_snapshot`]), and point
 /// `ledger-snapshot.bin` at it. Synchronous: for the replay paths, which
 /// hold the ledger and have no snapshot worker. Nothing is pruned.
+///
+/// When the store snapshot fails, nothing is written, and the store's failure
+/// has stopped the node (see [`Node::halt_on_store_failure`]).
 pub(crate) fn save_snapshot_files(
     ls: &mut dugite_ledger::LedgerState,
     database_path: &std::path::Path,
 ) -> Result<PathBuf, String> {
-    if let Err(e) = ls.save_utxo_snapshot() {
-        // The ledger file is still written: without its store snapshot it
-        // is not a start point, and the store is at least flushed.
-        error!("Failed to save the UTxO store snapshot: {e}");
-    }
+    ls.save_utxo_snapshot().map_err(|e| e.to_string())?;
     let slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
     let path = super::start_point::ledger_snapshot_path(database_path, ls.epoch.0, slot);
     ls.save_snapshot(&path)
@@ -545,7 +544,9 @@ impl Node {
             // pipeline (live-apply wedge). Mirror the #653 pattern at
             // apply_block_with_delta.
             if let Err(e) = tokio::task::block_in_place(|| ls.save_utxo_snapshot()) {
-                error!("Failed to save UTxO store snapshot: {e}");
+                error!("No ledger snapshot saved: {e}");
+                self.metrics.inc_utxo_flush_failed();
+                return;
             }
 
             let slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
@@ -628,7 +629,8 @@ impl Node {
     ///   capacity check failed. Caller must NOT record the snapshot
     ///   as taken; the scheduler retries on the next block. Mirrors
     ///   cardano-node's `SnapshotDelayRange` delay-gate skip.
-    /// - `Closed` — worker shutdown has begun; do not retry.
+    /// - `Closed` — worker shutdown has begun, or the UTxO store failed,
+    ///   which stops the node; do not retry.
     pub async fn try_snapshot_async(&self) -> super::snapshot_worker::SnapshotEnqueue {
         use super::snapshot_worker::{has_capacity, SnapshotEnqueue, SnapshotRequest};
 
@@ -674,12 +676,11 @@ impl Node {
             // pipeline (live-apply wedge). Mirror the #653 pattern at
             // apply_block_with_delta.
             if let Err(e) = tokio::task::block_in_place(|| ls.save_utxo_snapshot()) {
-                error!(error = %e, "LSM flush failed during snapshot");
+                // No ledger snapshot without the store snapshot it pairs
+                // with. The store's failure has already halted the node.
+                error!("No ledger snapshot saved: {e}");
                 self.metrics.inc_utxo_flush_failed();
-                // Proceed: in-memory utxo_set may be empty (LSM
-                // backend) so the view is structurally valid; the LSM
-                // SST on disk is the UTxO ground truth and may be
-                // stale by one save cycle.
+                return SnapshotEnqueue::Closed;
             }
             SnapshotRequest {
                 view: dugite_ledger::LedgerStateSnapshot::from(&*ls),
