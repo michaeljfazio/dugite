@@ -1922,6 +1922,7 @@ impl Node {
     ) -> ChunkReplayCounts {
         let ledger_state = self.ledger_state.clone();
         let database_path = self.database_path.clone();
+        let halt = self.ledger_halt.subscribe();
         let replay_dir = replay_dir.to_path_buf();
         let bel = self.byron_epoch_length;
         let metrics = self.metrics.clone();
@@ -2158,7 +2159,11 @@ impl Node {
             {
                 let mut ls = ledger_state.blocking_write();
                 info!("Post-replay: saving ledger and UTxO store snapshots");
-                if let Err(e) = super::epoch::save_snapshot_files(&mut ls, &database_path) {
+                // Not borrowed any longer: a failure in the save sets it.
+                let halted = halt.borrow().clone();
+                if let Some(reason) = halted {
+                    warn!("No snapshot after the replay, the node is halting: {reason}");
+                } else if let Err(e) = super::epoch::save_snapshot_files(&mut ls, &database_path) {
                     error!("Failed to save ledger snapshot after replay: {e}");
                 }
             }
@@ -2378,6 +2383,12 @@ impl Node {
         loop {
             // Check shutdown every 1000 blocks
             if replayed.is_multiple_of(1000) && replayed > 0 && *shutdown_rx.borrow() {
+                // A halt stops the replay through the same signal, and can come
+                // from a reader beside it. Nothing is saved after one.
+                if let Some(reason) = self.ledger_halted() {
+                    warn!(replayed, "Replay stopped, the node is halting: {reason}");
+                    break;
+                }
                 info!(
                     replayed,
                     current_slot, "Shutdown requested during LSM replay, saving snapshot"
@@ -2830,7 +2841,9 @@ impl Node {
         // Save final snapshot after replay (write lock to flush UTxO store — no WAL)
         {
             let mut ls = self.ledger_state.write().await;
-            if let Err(e) = super::epoch::save_snapshot_files(&mut ls, &self.database_path) {
+            if let Some(reason) = self.ledger_halted() {
+                warn!("No snapshot after the replay, the node is halting: {reason}");
+            } else if let Err(e) = super::epoch::save_snapshot_files(&mut ls, &self.database_path) {
                 error!("Failed to save ledger snapshot after replay: {e}");
             }
 

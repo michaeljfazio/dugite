@@ -1345,10 +1345,21 @@ mod tests {
         let snaps = dir.join("utxo-store").join("snapshots");
         std::fs::create_dir_all(snaps.join("slot-15.staging")).unwrap();
         std::fs::create_dir_all(snaps.join("slot-45.staging")).unwrap();
+        // A snapshot that was replaced, by a save that stopped before it was
+        // deleted: it holds the run files of its state on disk.
+        std::fs::create_dir_all(snaps.join("slot-15.replaced.staging")).unwrap();
+        std::fs::create_dir_all(snaps.join("ledger.replaced.staging")).unwrap();
+        std::fs::create_dir_all(snaps.join("slot-45.replaced.staging")).unwrap();
         prune_snapshots(dir, Some(30), 1);
         assert_eq!(
             store_snapshots(dir),
-            vec!["slot-30", "slot-40", "slot-45.staging", "slot-50"],
+            vec![
+                "slot-30",
+                "slot-40",
+                "slot-45.replaced.staging",
+                "slot-45.staging",
+                "slot-50"
+            ],
         );
         assert!(!ledger_file(dir, 1, 20).exists());
         assert!(ledger_file(dir, 1, 30).exists());

@@ -330,8 +330,8 @@ const FETCHED_BLOCKS_CHANNEL_CAP: usize = 4096;
 /// dropping GSM events via try_send in the ChainSync task.
 const GSM_EVENT_CHANNEL_CAP: usize = 4096;
 
-/// #760: hard deadline (seconds) for the main run loop to BREAK after a
-/// shutdown signal, after which an independent watchdog force-exits the
+/// #760: hard deadline for the main run loop to BREAK after a shutdown signal or
+/// a halt, after which an independent watchdog force-exits the
 /// process. Bounds the SIGTERM-to-exit latency so a sync wedge (e.g. the
 /// genesis CSJ-far-ahead loop) can never leave the node un-stoppable: a
 /// wedged node once ignored SIGTERM for 1h42m, forcing a SIGKILL that risks
@@ -339,7 +339,44 @@ const GSM_EVENT_CHANNEL_CAP: usize = 4096;
 /// broken (i.e. never reached the already-bounded post-loop drain), so a
 /// healthy slow drain is never killed. Override via
 /// `DUGITE_SHUTDOWN_DEADLINE_SECS`. A SECOND signal forces immediate exit.
-const SHUTDOWN_LOOP_BREAK_DEADLINE_SECS: u64 = 90;
+const SHUTDOWN_LOOP_BREAK_DEADLINE: Duration = Duration::from_secs(90);
+
+/// Sets the flag when it is dropped.
+struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// End the process when the run loop has not broken `deadline` after `shutdown`
+/// was set, by a signal or by a halt.
+///
+/// Independent of the run loop, so a wedged one that holds the ledger or
+/// ChainDB lock (e.g. genesis CSJ-far-ahead, #760) cannot starve it: such a loop
+/// never reaches the bounded drain after it, and an operator would have to
+/// SIGKILL the node. It does not touch the ledger or the ChainDB: recovery uses
+/// the last periodic snapshot. A loop that broke in time is left to its drain,
+/// which has its own time limits.
+async fn exit_if_loop_is_stuck(
+    mut shutdown: watch::Receiver<bool>,
+    loop_broken: Arc<std::sync::atomic::AtomicBool>,
+    deadline: Duration,
+) {
+    if shutdown.wait_for(|stop| *stop).await.is_err() {
+        return;
+    }
+    tokio::time::sleep(deadline).await;
+    if !loop_broken.load(std::sync::atomic::Ordering::Acquire) {
+        error!(
+            deadline_secs = deadline.as_secs(),
+            "run loop did not break within the shutdown deadline (sync wedge?) — forcing exit \
+             to avoid an un-stoppable node; recovery uses the last periodic snapshot"
+        );
+        std::process::exit(1);
+    }
+}
 
 /// Bind the N2N listener with `SO_REUSEADDR` + `SO_REUSEPORT` (Unix) so
 /// outbound connections from this node can share the listen port via
@@ -3004,6 +3041,8 @@ impl Node {
             }
         }
 
+        let ledger_halt = watch::channel(None).0;
+
         // Wire up on-disk UTxO store if LSM backend is configured
         if matches!(
             args.storage_config.utxo.backend,
@@ -3124,6 +3163,9 @@ impl Node {
             }
             match opened {
                 Ok(mut store) => {
+                    // Before anything uses it: attaching, restoring and
+                    // scanning it below can fail as well.
+                    Self::halt_on_store_failure(&mut store, &ledger_halt);
                     info!(
                         path = %utxo_path.display(),
                         memtable_mb = utxo_cfg.memtable_size_mb,
@@ -3309,9 +3351,6 @@ impl Node {
         let initial_tip_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(initial_tip_slot);
 
-        // Before the store is used by anything but this function.
-        let ledger_halt = watch::channel(None).0;
-        Self::halt_on_store_failure(&mut ledger, &ledger_halt);
         let ledger_state = Arc::new(RwLock::new(ledger));
 
         let mut consensus = if let Some(ref genesis) = shelley_genesis {
@@ -4475,7 +4514,7 @@ impl Node {
             .await;
         match (ran, self.ledger_halted()) {
             (Ok(result), _) => result,
-            (Err(_), Some(reason)) => Err(anyhow::anyhow!(reason)),
+            (Err(_), Some(reason)) => Err(anyhow::anyhow!("{reason}")),
             (Err(panic), None) => std::panic::resume_unwind(panic),
         }
     }
@@ -4592,10 +4631,21 @@ impl Node {
         // from "loop broke, draining cleanly" (the post-loop block has its own
         // bounded 30s/120s timeouts — leave it alone).
         let loop_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _run_ended = SetOnDrop(loop_broken.clone());
+        // #760: whatever starts the shutdown, a signal or a halt, the run loop
+        // has to break within the deadline.
+        let shutdown_deadline = std::env::var("DUGITE_SHUTDOWN_DEADLINE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(SHUTDOWN_LOOP_BREAK_DEADLINE, Duration::from_secs);
+        tokio::spawn(exit_if_loop_is_stuck(
+            shutdown_rx.clone(),
+            loop_broken.clone(),
+            shutdown_deadline,
+        ));
         #[cfg(unix)]
         {
             let shutdown_tx_clone = shutdown_tx.clone();
-            let loop_broken_wd = loop_broken.clone();
             tokio::spawn(async move {
                 // Startup-time panic is acceptable — if we can't register signal
                 // handlers, the node cannot shut down gracefully.
@@ -4611,24 +4661,8 @@ impl Node {
                 }
                 shutdown_tx_clone.send(true).ok();
 
-                // #760: bounded shutdown watchdog, fully independent of the run
-                // loop (so a wedged run loop holding ledger/chain_db locks
-                // cannot starve it). Race the loop-break deadline against a
-                // SECOND signal:
-                //   - second SIGINT/SIGTERM  -> immediate forced exit (operator
-                //     escape hatch, matches cardano-node muscle memory),
-                //   - deadline elapses && the loop has NOT broken -> the run
-                //     loop is wedged (e.g. genesis CSJ-far-ahead, #760) and will
-                //     never reach the bounded post-loop drain, so force-exit
-                //     rather than leave an un-stoppable node that an operator
-                //     would have to SIGKILL (risking DB corruption).
-                // It deliberately does NOT touch ledger_state/chain_db: it relies
-                // on the last periodic atomic snapshot for recovery, so it is
-                // safe even when those locks are held by the wedge.
-                let deadline_secs = std::env::var("DUGITE_SHUTDOWN_DEADLINE_SECS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(SHUTDOWN_LOOP_BREAK_DEADLINE_SECS);
+                // A second signal within the deadline exits at once (operator
+                // escape hatch, matches cardano-node muscle memory).
                 tokio::select! {
                     _ = signal::ctrl_c() => {
                         error!("second shutdown signal (SIGINT) — forcing immediate exit");
@@ -4638,19 +4672,7 @@ impl Node {
                         error!("second shutdown signal (SIGTERM) — forcing immediate exit");
                         std::process::exit(143);
                     }
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(deadline_secs)) => {
-                        if !loop_broken_wd.load(std::sync::atomic::Ordering::Acquire) {
-                            error!(
-                                deadline_secs,
-                                "run loop did not break within the shutdown deadline \
-                                 (sync wedge?) — forcing exit to avoid an un-stoppable \
-                                 node; recovery uses the last periodic snapshot (#760)"
-                            );
-                            std::process::exit(1);
-                        }
-                        // Loop broke in time; the post-loop drain owns the rest
-                        // (its own bounded 30s/120s force-exits). Watchdog done.
-                    }
+                    _ = tokio::time::sleep(shutdown_deadline) => {}
                 }
             });
         }
@@ -7625,7 +7647,11 @@ impl Node {
         )
         .await;
         match save_result {
-            Ok(()) => info!("Shutdown complete"),
+            // The save itself can fail, on a full disk for one: not a clean stop.
+            Ok(()) => match self.ledger_halted() {
+                Some(reason) => return Err(anyhow::anyhow!("{reason}")),
+                None => info!("Shutdown complete"),
+            },
             Err(_) => {
                 error!(
                     "Final shutdown snapshot timed out after 120s, forcing exit \
@@ -7994,13 +8020,11 @@ impl Node {
     /// ouroboros-consensus `Node/RethrowPolicy.hs`, and in a background thread
     /// it reaches the main thread through `forkLinkedThread`.
     fn halt_on_store_failure(
-        ledger: &mut dugite_ledger::LedgerState,
+        store: &mut dugite_ledger::UtxoStore,
         halt: &watch::Sender<Option<String>>,
     ) {
-        if let Some(store) = ledger.utxo.utxo_set.store_mut() {
-            let halt = halt.clone();
-            store.on_failure(move |failure| halt_for_store_failure(&halt, failure));
-        }
+        let halt = halt.clone();
+        store.on_failure(move |failure| halt_for_store_failure(&halt, failure));
     }
 
     /// Halt the node when the ledger is behind the ChainDB tip and does not move

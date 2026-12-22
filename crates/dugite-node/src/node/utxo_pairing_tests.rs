@@ -52,7 +52,7 @@ pub(super) fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
     }
 }
 
-fn spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Transaction {
+pub(super) fn spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Transaction {
     let fee = 400_000;
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
     tx.era = Era::Conway;
@@ -83,7 +83,7 @@ async fn extend(h: &mut Harness, from_slot: u64, block_no: u64, prev: Hash32) ->
 }
 
 /// Forge + deliver a block carrying `tx` on `tip`; returns (slot, hash).
-async fn deliver_tx(
+pub(super) async fn deliver_tx(
     h: &mut Harness,
     tip: (u64, Hash32),
     block_no: u64,
@@ -130,7 +130,7 @@ async fn deliver_tx(
     panic!("pool never elected");
 }
 
-fn copy_image(src: &std::path::Path, dst: &std::path::Path) {
+pub(super) fn copy_image(src: &std::path::Path, dst: &std::path::Path) {
     for entry in std::fs::read_dir(src).expect("read dir") {
         let entry = entry.expect("entry");
         let to = dst.join(entry.file_name());
