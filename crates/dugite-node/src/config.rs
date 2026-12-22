@@ -1789,9 +1789,9 @@ mod tests {
     }
 
     /// In each shipped configuration, which is an envelope, and in the example of
-    /// one with another host.
+    /// one with another host. `MetricsHost` comes first there too.
     #[test]
-    fn the_prometheus_host_of_an_envelope_counts() {
+    fn the_prometheus_host_and_metrics_host_of_an_envelope_count() {
         for network in ["mainnet", "preprod", "preview"] {
             let path = Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("../../config/{network}/config.json"));
@@ -1807,6 +1807,9 @@ mod tests {
             assert_eq!(read(&text), "127.0.0.1");
             let other = text.replace("suffix 127.0.0.1 12798", "suffix 10.0.0.4 12798");
             assert_eq!(read(&other), "10.0.0.4", "{network}");
+            let mut own: serde_json::Value = serde_json::from_str(&other).unwrap();
+            own["Configuration"]["MetricsHost"] = "10.0.0.5".into();
+            assert_eq!(read(&own.to_string()), "10.0.0.5", "{network}");
         }
     }
 
