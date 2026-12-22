@@ -156,6 +156,33 @@ impl CsjRegistry {
         })
     }
 
+    /// Whether a client panicked while it changed the state all clients share.
+    /// Every use of it panics from then on, so the node has to stop.
+    pub fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
+    }
+
+    /// A client panics while it changes the shared state. Like a real one it
+    /// unregisters as it unwinds.
+    #[cfg(test)]
+    #[allow(dead_code)] // the node's tests use it, those of the library do not
+    pub(crate) fn poison_for_test(self: &Arc<Self>) {
+        struct Client(Arc<CsjRegistry>, SocketAddr, Arc<tokio::sync::Notify>);
+        impl Drop for Client {
+            fn drop(&mut self) {
+                self.0.unregister(&self.1, &self.2);
+            }
+        }
+        let addr = "127.0.0.1:1".parse().unwrap();
+        let notify = self.register(addr, false, WithOrigin::Origin);
+        let client = Client(self.clone(), addr, notify);
+        let ended = std::thread::spawn(move || {
+            let _inner = client.0.inner.lock();
+            panic!("test: a client");
+        });
+        assert!(ended.join().is_err());
+    }
+
     /// Whether CSJ is active at all.
     #[allow(dead_code)] // consulted by the genesis fetch-mode gate (future T10 PeersOrder)
     pub fn is_enabled(&self) -> bool {
@@ -250,7 +277,11 @@ impl CsjRegistry {
         if !self.enabled {
             return;
         }
-        let mut inner = self.inner.lock().expect("csj lock");
+        // Called as a client unwinds: a second panic would abort the process
+        // before the node can stop in order (see `is_poisoned`).
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
         if inner
             .peers
             .get(addr)

@@ -6675,6 +6675,7 @@ impl Node {
             let status_era_history = self.era_history.clone();
             let status_snapshot_rx = self.gsm_snapshot_rx.clone();
             let status_csj = self.csj.clone();
+            let status_registry = self.peer_registry.clone();
             let status_min_blp = self.gsm_min_active_blp;
             let status_shutdown = shutdown_rx.clone();
             tasks.spawn("sync status", &shutdown_rx, async move {
@@ -6687,6 +6688,15 @@ impl Node {
                         _ = interval.tick() => {}
                         _ = shutdown.changed() => { break; }
                     }
+
+                    // Else every ChainSync client panics from now on, one connection
+                    // after the other, and the node runs on without peers.
+                    assert!(
+                        !status_registry.is_poisoned()
+                            && !status_csj.as_ref().is_some_and(|csj| csj.is_poisoned()),
+                        "a ChainSync client panicked while it changed the state that all \
+                         clients share"
+                    );
 
                     let active_blp = {
                         // HAA satisfaction as the count the GSM's `>= min` gate
@@ -11438,14 +11448,16 @@ impl Node {
 
         // Start the mux tasks (egress/ingress)
         let mux_ended = tokio_util::sync::CancellationToken::new();
-        let mux_handle = tokio::spawn({
+        // Closes the socket also if this task panics or is aborted before the guard
+        // below has it.
+        let mux_handle = peer_connection::MuxAbortGuard::new(tokio::spawn({
             let mux_ended = mux_ended.clone();
             async move {
                 let result = mux.run().await;
                 mux_ended.cancel();
                 result
             }
-        });
+        }));
 
         // Run N2C handshake as server
         let our_data = dugite_network::N2CVersionData::new(network_magic);
@@ -11455,8 +11467,10 @@ impl Node {
             Ok(r) if r.query => {
                 debug!("N2C version query answered");
                 peer_connection::reply_written(&replied, &mux_ended).await;
-                answered_queries
-                    .leave_open(peer_connection::AnsweredQuery::new(mux_handle, mux_ended));
+                answered_queries.leave_open(peer_connection::AnsweredQuery::new(
+                    mux_handle.disarm(),
+                    mux_ended,
+                ));
                 return Ok(());
             }
             Ok(r) => {
@@ -11468,13 +11482,14 @@ impl Node {
                 if e.refused_the_peer() {
                     peer_connection::reply_written(&replied, &mux_ended).await;
                 }
-                mux_handle.abort();
                 return Ok(());
             }
         };
 
         // Spawn protocol tasks — each runs until the client disconnects
         // or an error occurs. The mux handle keeps the transport alive.
+        // A panic in one is an end like any other: it closes this connection
+        // (the select below).
 
         // LocalChainSync server
         let lcs_bp = block_provider.clone();
@@ -11674,6 +11689,7 @@ impl Node {
                 }
             }
         }
+        let mux_handle = mux_handle.disarm();
         let _n2c_guard = N2cAbortGuard(vec![
             lcs_task.abort_handle(),
             lts_task.abort_handle(),

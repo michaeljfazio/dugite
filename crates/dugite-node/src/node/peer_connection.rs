@@ -141,15 +141,15 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Wrap the handle immediately after `tokio::spawn` and call [`Self::disarm`]
 /// only once the connection is fully established and ownership moves into
 /// `PeerConnection`.
-struct MuxAbortGuard(Option<JoinHandle<Result<(), MuxError>>>);
+pub(crate) struct MuxAbortGuard(Option<JoinHandle<Result<(), MuxError>>>);
 
 impl MuxAbortGuard {
-    fn new(handle: JoinHandle<Result<(), MuxError>>) -> Self {
+    pub(crate) fn new(handle: JoinHandle<Result<(), MuxError>>) -> Self {
         Self(Some(handle))
     }
 
     /// Take the handle back, cancelling the abort-on-drop behaviour.
-    fn disarm(mut self) -> JoinHandle<Result<(), MuxError>> {
+    pub(crate) fn disarm(mut self) -> JoinHandle<Result<(), MuxError>> {
         self.0.take().expect("guard disarmed exactly once")
     }
 }
@@ -158,6 +158,23 @@ impl Drop for MuxAbortGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.0.take() {
             handle.abort();
+        }
+    }
+}
+
+/// Closes the connection when the task that holds it panics. A responder's
+/// supervisor that is gone would leave the peer with a protocol that never
+/// answers.
+struct CloseOnPanic {
+    cancel: CancellationToken,
+    mux_abort: tokio::task::AbortHandle,
+}
+
+impl Drop for CloseOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.cancel.cancel();
+            self.mux_abort.abort();
         }
     }
 }
@@ -1301,7 +1318,12 @@ impl PeerConnection {
         remote_use: Arc<watch::Sender<RemoteUse>>,
     ) -> JoinHandle<()> {
         let mut any_started = remote_use.subscribe();
+        let close_on_panic = CloseOnPanic {
+            cancel: conn_cancel.clone(),
+            mux_abort: mux_abort.clone(),
+        };
         tokio::spawn(async move {
+            let _close_on_panic = close_on_panic;
             let mut channel = initial_channel;
             let mut window_start = Instant::now();
             let mut restarts_in_window: u32 = 0;
@@ -2033,6 +2055,35 @@ mod tests {
             [1, 0, 0, 1, 0],
             "chainsync, blockfetch, txsubmission, keepalive, peersharing"
         );
+    }
+
+    /// A panic in the task of a responder closes the connection; an end does not.
+    #[tokio::test]
+    async fn a_responder_task_that_panics_closes_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer, conn) = tokio::join!(
+            PeerConnection::connect(addr, MAGIC, false, false, None, None),
+            async {
+                let (stream, peer) = listener.accept().await.unwrap();
+                PeerConnection::accept(stream, peer, MAGIC, false, false).await
+            }
+        );
+        let (_peer, conn) = (peer.unwrap(), conn.unwrap());
+        for panics in [false, true] {
+            let guard = CloseOnPanic {
+                cancel: conn.cancel.clone(),
+                mux_abort: conn.mux_handle.abort_handle(),
+            };
+            let task = tokio::spawn(async move {
+                let _guard = guard;
+                assert!(!panics, "test: a responder's task");
+            });
+            assert_eq!(task.await.is_err(), panics);
+            settle().await;
+            assert_eq!(conn.is_alive(), !panics);
+            assert_eq!(conn.cancel.is_cancelled(), panics);
+        }
     }
 
     /// #924: a failed inbound handshake must CLOSE the socket.

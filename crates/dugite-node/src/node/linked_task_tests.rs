@@ -128,6 +128,38 @@ fn a_panic_in_the_block_runner_stops_the_node() {
     });
 }
 
+/// The whole node: a ChainSync client that panics while it changes what all
+/// clients share stops the node. Its own clean-up, which uses the same lock as
+/// it unwinds, does not abort the process first.
+#[test]
+fn a_poisoned_lock_of_the_chainsync_clients_stops_the_node() {
+    for jumping in [false, true] {
+        with_hang_guard("shared_lock_poisoned", move || async move {
+            let (mut h, target) = node_without_peers(|_| {}).await;
+            let csj = jumping.then(|| crate::csj::CsjRegistry::new(true, 1));
+            h.node.csj = csj.clone();
+            let registry = h.node.peer_registry.clone();
+            let run = async {
+                tokio::time::timeout(Duration::from_secs(60), h.node.run())
+                    .await
+                    .expect("the node runs on")
+            };
+            let (ended, ()) = tokio::join!(run, async {
+                once_up(|| UnixStream::connect(&target.socket)).await;
+                match csj {
+                    Some(csj) => csj.poison_for_test(),
+                    None => registry.poison_for_test(),
+                }
+            });
+            assert_eq!(
+                ended.unwrap_err().to_string(),
+                "the task 'sync status' panicked: a ChainSync client panicked while it \
+                 changed the state that all clients share"
+            );
+        });
+    }
+}
+
 /// The whole node, with one place for a connection of each kind: a panic in the
 /// task of a connection closes that connection, frees its place, and nothing else.
 #[test]

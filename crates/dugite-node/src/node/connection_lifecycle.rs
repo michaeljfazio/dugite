@@ -2943,6 +2943,8 @@ impl ConnectionLifecycleManager {
                 // and sends it to the main run loop for PeerManager EWMA + gauge updates.
                 let ka_rtt_tx = keepalive_rtt_tx;
                 let fwd_addr = addr;
+                // Not watched: without it KeepAlive runs on and only the samples
+                // of this peer are lost.
                 tokio::spawn(async move {
                     while let Some(rtt_ms) = rtt_rx.recv().await {
                         let _ = ka_rtt_tx.try_send((fwd_addr, rtt_ms));
