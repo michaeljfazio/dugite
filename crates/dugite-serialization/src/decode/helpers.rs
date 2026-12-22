@@ -398,8 +398,8 @@ pub(crate) fn mark_witness_set_key(
 /// Read a witness-set script field of a Plutus language that `era` does not have.
 ///
 /// The Alonzo and Babbage witness sets know keys 6 and 7 whatever the era's own languages are
-/// (`txWitnessField`, `Alonzo/TxWits.hs` L689-690, cardano-ledger 8af7a3a915). Below decoder
-/// version 9 their list is a plain `decodeList` (`scriptDecoder`, L776-782), and the language
+/// (`txWitnessField`, `Alonzo/TxWits.hs` L691-692, cardano-ledger 8af7a3a915). Below decoder
+/// version 9 their list is a plain `decodeList` (`scriptDecoder`, L771-779), and the language
 /// is checked per element (`mkPlutusScript` in `decodePlutusScript`, `Alonzo/Scripts.hs`
 /// L700-702), so an empty list is taken and any element is refused.
 pub(crate) fn read_no_plutus_scripts(
