@@ -197,7 +197,7 @@ async fn startup_replay_refuses_a_stored_block_with_an_inflated_number() {
 
 const PREPROD_MAGIC: u64 = 1;
 
-fn preprod_byron_era() -> Vec<Vec<u8>> {
+pub(super) fn preprod_byron_era() -> Vec<Vec<u8>> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
     std::fs::read_to_string(&p)
@@ -236,7 +236,7 @@ fn genesis_ledger(network: &str, magic: u64) -> dugite_ledger::LedgerState {
     super::Node::init_fresh_ledger(&params, &params, None, &config, &utxos, Some(&genesis))
 }
 
-async fn preprod_harness() -> Harness {
+pub(super) async fn preprod_harness() -> Harness {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     h.node.byron_epoch_length = 21_600;
     *h.node.ledger_state.write().await = genesis_ledger("preprod", PREPROD_MAGIC);

@@ -3,28 +3,52 @@
 //! Parses the JSON
 //! `{"checkpoints":[{"blockNo":N,"hash":hex},...]}` into a
 //! `block_number → header-hash` map, optionally pinned by a Blake2b-256
-//! hash of the raw file bytes (`CheckpointsFileHash`). Duplicate block
-//! numbers are a parse error (cardano-node `Cardano.Node.Protocol.Checkpoints`).
+//! hash of the raw file bytes (`CheckpointsFileHash`). Like cardano-node
+//! 11.2.4 (`Cardano.Node.Protocol.Checkpoints`), an unreadable file, a hash
+//! mismatch, a malformed file and a duplicate block number all stop startup.
 //!
-//! The resulting map is installed on `OuroborosPraos` with `set_checkpoints`.
-//!
-//! cardano-node REJECTS a header whose block number is checkpointed and whose hash differs
-//! (`validateIfCheckpoint`, called from `validateEnvelope`, ouroboros-consensus 5.5.0.0
-//! `Ouroboros.Consensus.HeaderValidation`). dugite does NOT do that on the sync path:
-//! `Praos::validate_header`, the one function that reads the map, has no production caller,
-//! and the `validate_header_full*` family the sync path runs never consults it. The file is
-//! loaded, its hash pinned, and the map installed, but nothing is enforced; startup says so
-//! ([`NOT_ENFORCED_WARNING`]; the test is `tests/checkpoints_warning.rs`).
+//! The map is installed on `OuroborosPraos` with `set_checkpoints` and enforced
+//! by `OuroborosPraos::validate_if_checkpoint`: a header whose block number is
+//! checkpointed and whose hash differs is refused.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use dugite_primitives::hash::Hash32;
 
-/// What the node logs at startup when a checkpoints file is configured.
-pub const NOT_ENFORCED_WARNING: &str =
-    "checkpoints file loaded but checkpoints are not enforced: a chain whose block at a \
-     checkpointed height has a different hash is not rejected";
+/// The checkpoints a node config names: `file` (`CheckpointsFile`, relative to
+/// `config_dir`) pinned by `file_hash` (`CheckpointsFileHash`). No file, no
+/// checkpoints. A `file_hash` that is not a hash is an error even without a file,
+/// because cardano-node fails to parse such a config (`POM.hs` `parseCheckpoints`).
+pub fn load_configured(
+    config_dir: &Path,
+    file: Option<&str>,
+    file_hash: Option<&str>,
+) -> Result<HashMap<u64, Hash32>, String> {
+    if let Some(h) = file_hash {
+        parse_hash(h).map_err(|e| format!("CheckpointsFileHash: {e}"))?;
+    }
+    let Some(file) = file else {
+        return Ok(HashMap::new());
+    };
+    let path = config_dir.join(file);
+    let checkpoints = load_checkpoints(&path, file_hash)?;
+    tracing::info!(
+        path = %path.display(),
+        count = checkpoints.len(),
+        "Loaded lightweight checkpoints"
+    );
+    Ok(checkpoints)
+}
+
+/// Exactly 64 hex digits, in either case, nothing around them.
+fn parse_hash(text: &str) -> Result<Hash32, String> {
+    let bytes = hex::decode(text).map_err(|e| format!("hash `{text}` is not valid hex: {e}"))?;
+    let bytes: [u8; 32] = bytes
+        .try_into()
+        .map_err(|b: Vec<u8>| format!("hash `{text}` must be 32 bytes, got {}", b.len()))?;
+    Ok(Hash32::from_bytes(bytes))
+}
 
 /// Load and validate a checkpoints file.
 ///
@@ -37,13 +61,14 @@ pub fn load_checkpoints(
         .map_err(|e| format!("failed to read checkpoints file {}: {e}", path.display()))?;
 
     if let Some(expected) = expected_file_hash {
+        let expected = parse_hash(expected).map_err(|e| format!("CheckpointsFileHash: {e}"))?;
         let actual = dugite_primitives::hash::blake2b_256(&bytes);
-        let actual_hex = actual.to_hex();
-        let expected = expected.trim().to_lowercase();
-        if actual_hex != expected {
+        if actual != expected {
             return Err(format!(
-                "checkpoints file hash mismatch for {}: expected {expected}, got {actual_hex}",
-                path.display()
+                "checkpoints file hash mismatch for {}: expected {}, got {}",
+                path.display(),
+                expected.to_hex(),
+                actual.to_hex()
             ));
         }
     }
@@ -55,7 +80,7 @@ pub fn load_checkpoints(
         .and_then(|v| v.as_array())
         .ok_or_else(|| "checkpoints file missing `checkpoints` array".to_string())?;
 
-    let mut map = HashMap::new();
+    let mut map = HashMap::with_capacity(arr.len());
     for entry in arr {
         let block_no = entry
             .get("blockNo")
@@ -65,25 +90,11 @@ pub fn load_checkpoints(
             .get("hash")
             .and_then(|v| v.as_str())
             .ok_or_else(|| "checkpoint entry missing string `hash`".to_string())?;
-        let hash_bytes = hex::decode(hash_hex.trim())
-            .map_err(|e| format!("checkpoint hash `{hash_hex}` is not valid hex: {e}"))?;
-        if hash_bytes.len() != 32 {
-            return Err(format!(
-                "checkpoint hash `{hash_hex}` must be 32 bytes, got {}",
-                hash_bytes.len()
-            ));
-        }
-        let mut h = [0u8; 32];
-        h.copy_from_slice(&hash_bytes);
-        if map.insert(block_no, Hash32::from_bytes(h)).is_some() {
+        let hash = parse_hash(hash_hex).map_err(|e| format!("checkpoint {block_no}: {e}"))?;
+        if map.insert(block_no, hash).is_some() {
             return Err(format!("duplicate checkpoint for block number {block_no}"));
         }
     }
-    tracing::warn!(
-        path = %path.display(),
-        checkpoints = map.len(),
-        "{NOT_ENFORCED_WARNING}"
-    );
     Ok(map)
 }
 
@@ -165,5 +176,35 @@ mod tests {
         assert!(load_checkpoints(&p, None)
             .unwrap_err()
             .contains("must be 32 bytes"));
+    }
+
+    /// The cases in which cardano-node refuses to start, through the entry point
+    /// startup uses.
+    #[test]
+    fn a_configured_file_is_resolved_and_pinned_as_cardano_node_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = "Ab".repeat(32);
+        let p = write(
+            dir.path(),
+            "cp.json",
+            &format!(r#"{{"checkpoints":[{{"blockNo":7,"hash":"{hash}"}}]}}"#),
+        );
+        let pin = dugite_primitives::hash::blake2b_256(&std::fs::read(&p).unwrap()).to_hex();
+        let load = |file: Option<&str>, pin: Option<&str>| load_configured(dir.path(), file, pin);
+
+        assert!(load(None, None).unwrap().is_empty());
+        let map = load(Some("cp.json"), Some(&pin)).unwrap();
+        assert_eq!(map[&7], Hash32::from_bytes([0xab; 32]));
+        assert!(load(Some("cp.json"), Some(&pin.to_uppercase())).is_ok());
+
+        let refused = |file: Option<&str>, pin: Option<&str>, why: &str| {
+            let e = load(file, pin).unwrap_err();
+            assert!(e.contains(why), "expected `{why}`, got: {e}");
+        };
+        refused(Some("absent.json"), None, "failed to read");
+        refused(Some("cp.json"), Some(&"ab".repeat(32)), "hash mismatch");
+        refused(Some("cp.json"), Some("abcd"), "must be 32 bytes");
+        refused(Some("cp.json"), Some(&format!(" {pin}")), "not valid hex");
+        refused(None, Some("zz"), "not valid hex");
     }
 }

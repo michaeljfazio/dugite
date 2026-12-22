@@ -173,6 +173,152 @@ fn mainnet_and_preview_ship_the_release_checkpoints_and_preprod_none() {
     );
 }
 
+/// Every shipped checkpoint, through the loader startup uses.
+fn shipped_checkpoints(
+    net: &str,
+) -> std::collections::HashMap<u64, dugite_primitives::hash::Hash32> {
+    let dir = config_dir().join(net);
+    let config = NodeConfig::load(&dir.join("config.json")).unwrap();
+    dugite_node::checkpoints::load_configured(
+        &dir,
+        config.checkpoints_file.as_deref(),
+        config.checkpoints_file_hash.as_deref(),
+    )
+    .unwrap()
+}
+
+/// The shipped checkpoints load whole: mainnet's every 2000 blocks from 2000 to 5,534,000,
+/// preview's the 401 consecutive blocks from 3,788,847, preprod's none. The eleven preview
+/// hashes are what Koios (`block_info`, read 2026-12-22) gives for those block heights.
+#[test]
+fn every_shipped_checkpoint_is_loaded_under_its_block_number() {
+    let sorted = |net| {
+        let mut numbers: Vec<u64> = shipped_checkpoints(net).into_keys().collect();
+        numbers.sort_unstable();
+        numbers
+    };
+    assert_eq!(
+        sorted("mainnet"),
+        (1..=2767).map(|i| i * 2000).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        sorted("preview"),
+        (3_788_847..=3_789_247).collect::<Vec<_>>()
+    );
+    assert!(sorted("preprod").is_empty());
+
+    let preview = shipped_checkpoints("preview");
+    for (height, hash) in [
+        (
+            3788847,
+            "3e065fa887f09f5d1275f7d2c42b3a92d74e53535244aff5dd500f8968e3ee5e",
+        ),
+        (
+            3788887,
+            "793d6f86df88a8c5cdf55e3ed20a14db7f6d03bf327f2d760012c8003d39f2b9",
+        ),
+        (
+            3788927,
+            "02755ba76a471e80c4cf0ae218521a339193b1d5c3063dcae50fed6b4d2c9796",
+        ),
+        (
+            3788967,
+            "00e3e417c189ca054032c996be68968711e7c0159e324cdae31fb4d771c7c891",
+        ),
+        (
+            3789007,
+            "c7f1749a425606fc765e0980cbac26a144599c351fdcb2a7eba89075d1e2b1ff",
+        ),
+        (
+            3789047,
+            "39609dbc269189fac98c89d22836fb64f4d4aae2d5d871b52d10f8114bb8046e",
+        ),
+        (
+            3789087,
+            "95b7e407f5c43e181050df4a7829e3ef9b0b46478821e3ba44244275641f92d6",
+        ),
+        (
+            3789127,
+            "b80df7c5b8398c1c27aee87cf5eaeac8bef288ddd580a21c2a66f755eba25c3d",
+        ),
+        (
+            3789167,
+            "572f7bb59ff24a78302f0bb7ea8a1d5f96aa30a539c72352840ef5c027690e70",
+        ),
+        (
+            3789207,
+            "8d1f11dac83651fa4c1e1dbb5e9b1362d9d2afb0b3c715850d495b180c6037cb",
+        ),
+        (
+            3789247,
+            "a7aa4f7d36b135abdbaa1a381604681f1a02803921c6bd0dec4f44b3b062635f",
+        ),
+    ] {
+        assert_eq!(preview[&height].to_hex(), hash, "preview block {height}");
+    }
+}
+
+/// Every block of a real mainnet ImmutableDB (EBBs included) whose number is checkpointed has
+/// the checkpointed hash, with the number and hash dugite's decoder gives it: what the node
+/// compares. Needs a database, so it is run by hand:
+/// `DUGITE_MAINNET_IMMUTABLE=<db>/immutable cargo nextest run -p dugite-node --run-ignored only
+/// --no-capture mainnet_checkpoints_agree_with_a_real_immutable_db`.
+#[test]
+#[ignore = "needs a mainnet ImmutableDB in DUGITE_MAINNET_IMMUTABLE"]
+fn mainnet_checkpoints_agree_with_a_real_immutable_db() {
+    let dir = std::env::var("DUGITE_MAINNET_IMMUTABLE").expect("DUGITE_MAINNET_IMMUTABLE");
+    let checkpoints = shipped_checkpoints("mainnet");
+    let mut chunks: Vec<PathBuf> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "chunk"))
+        .collect();
+    chunks.sort();
+    let (mut blocks, mut last, mut wrong) = (0u64, 0u64, Vec::new());
+    let mut compared = BTreeSet::new();
+    for chunk in chunks {
+        let bytes = std::fs::read(&chunk).unwrap();
+        let mut at = 0;
+        while at < bytes.len() {
+            let mut d = minicbor::Decoder::new(&bytes[at..]);
+            // A database copied while in use can end in a partial block.
+            if d.skip().is_err() {
+                println!("{}: stopped at offset {at}", chunk.display());
+                break;
+            }
+            let end = at + d.position();
+            let block = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+                &bytes[at..end],
+                21_600,
+            )
+            .unwrap();
+            at = end;
+            blocks += 1;
+            last = block.block_number().0;
+            if let Some(want) = checkpoints.get(&last) {
+                compared.insert(last);
+                if want != block.hash() {
+                    wrong.push((last, block.is_byron_ebb(), block.hash().to_hex()));
+                }
+            }
+        }
+    }
+    println!(
+        "{blocks} blocks up to number {last}: {} checkpoints compared",
+        compared.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "blocks that contradict a checkpoint: {wrong:?}"
+    );
+    assert_eq!(
+        compared.len() as u64,
+        last / 2000,
+        "every checkpoint in range was compared"
+    );
+    assert!(!compared.is_empty());
+}
+
 /// The Helm chart carries cardano-node's configs as files, and renders them. Its copies are
 /// the shipped configs, byte for byte, so the chart is pinned to the release through them.
 #[test]
