@@ -8211,6 +8211,30 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         culprit: WrongEraCulprit<'_>,
     ) {
+        self.unstore_block(bad_hash, parent).await;
+        self.rollback_ledger_logged(parent, "caller").await;
+        let peer = match culprit {
+            WrongEraCulprit::Peer(peer) => Some(peer),
+            // Blame the peer that served THESE bytes, not whoever served the
+            // honest copy of the same hash.
+            WrongEraCulprit::StoredBytes(bytes) => {
+                self.stored_block_peers.lock().take(&bad_hash, bytes)
+            }
+            WrongEraCulprit::Reported => None,
+        };
+        if let Some(peer) = peer {
+            self.report_peer_fault(peer);
+        }
+    }
+
+    /// Roll the store's selected chain back to `parent`, then remove the block
+    /// stored under `bad_hash` durably. The rollback comes first: removing a
+    /// block does not move the store's tip, which would go on naming it (#1785).
+    async fn unstore_block(
+        &self,
+        bad_hash: dugite_primitives::hash::Hash32,
+        parent: &dugite_primitives::block::Point,
+    ) {
         {
             let mut db = self.chain_db.write().await;
             if let Err(e) = db.rollback_to_point(parent) {
@@ -8230,19 +8254,6 @@ impl Node {
                 );
                 db.remove_volatile_block(&bad_hash);
             }
-        }
-        self.rollback_ledger_logged(parent, "caller").await;
-        let peer = match culprit {
-            WrongEraCulprit::Peer(peer) => Some(peer),
-            // Blame the peer that served THESE bytes, not whoever served the
-            // honest copy of the same hash.
-            WrongEraCulprit::StoredBytes(bytes) => {
-                self.stored_block_peers.lock().take(&bad_hash, bytes)
-            }
-            WrongEraCulprit::Reported => None,
-        };
-        if let Some(peer) = peer {
-            self.report_peer_fault(peer);
         }
     }
 
@@ -13548,6 +13559,7 @@ impl Node {
                     };
                     // Issue #653 — relief-worker scheduling.
                     self.ensure_failed_apply_is_undoable(&ls).await;
+                    let parent = ls.tip.point.clone();
                     let apply_result = tokio::task::block_in_place(|| {
                         ls.apply_block_with_delta(&block, BlockValidationMode::ValidateAll)
                     });
@@ -13635,13 +13647,15 @@ impl Node {
                             // The refused block leaves the chain store BEFORE the window wait:
                             // the eviction does not depend on it, and until it is gone the
                             // ledger reads at the parent while the store still holds the
-                            // refused block. The block is no longer stored after this; the
-                            // store's tip still names it until #1785 (`remove_block` does not
-                            // recompute the tip) is fixed.
-                            {
-                                let mut db = self.chain_db.write().await;
-                                db.remove_volatile_block(&block.header.header_hash);
-                            }
+                            // refused block. As in Haskell, it is recorded as invalid and the
+                            // selected chain is the parent's again (`ChainSel.hs`,
+                            // `validateCandidate`).
+                            self.mark_block_invalid(
+                                block.header.header_hash,
+                                "forged block refused by the ledger",
+                            )
+                            .await;
+                            self.unstore_block(block.header.header_hash, &parent).await;
                             self.evict_forged_block_txs(&bad_tx_hashes).await;
 
                             return;

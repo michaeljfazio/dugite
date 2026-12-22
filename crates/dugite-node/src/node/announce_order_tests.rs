@@ -203,6 +203,10 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         *h.node.mempool_phase2_basis.lock().unwrap() = Some(
             dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params),
         );
+        // The refused block is undone from the LedgerSeq, so it must know the stake and the
+        // parameters given to the ledger directly: without them the node leads no later slot.
+        let anchor = ls.clone_without_utxos();
+        h.node.ledger_seq.write().await.reset_anchor(anchor);
     }
     let failing = signed_failing_mint(&sk, input(0x6a), input(0x6b), &cost_models);
     let other = signed_spend(&sk, input(0x6c), 10_000_000);
@@ -222,11 +226,12 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
     for slot in parent.0 + 1..EPOCH_LENGTH - 1 {
         let mut f = forge_at(&mut h.node, slot);
         if stalls!(f, 1000) {
-            stalled = Some(f);
+            stalled = Some((slot, f));
             break;
         }
     }
-    let mut forge = stalled.expect("a slot the pool leads: the refused block reaches the eviction");
+    let (refused_slot, mut forge) =
+        stalled.expect("a slot the pool leads: the refused block reaches the eviction");
     assert!(
         ledger.try_read().is_ok(),
         "the eviction waits for the pool's state with the ledger's write guard RELEASED"
@@ -235,11 +240,14 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         pool.contains(&failing_h) && pool.contains(&other_h),
         "the eviction waits for the state"
     );
-    // The refused block is no longer stored, though the eviction still waits: the ledger reads at
-    // the parent, and the store holds no block the ledger refused. (The store's TIP still names
-    // the refused block until #1785, `remove_block` not recomputing it, is fixed, so the check
-    // is on what is stored: the block count is what it was before the forge, and the hash is not
-    // read from the tip.)
+    // The refused block is no longer stored nor selected, though the eviction still waits: the
+    // ledger reads at the parent, and so does the store.
+    let parent_point = Point::Specific(SlotNo(parent.0), parent.1);
+    assert_eq!(
+        h_chain_db.read().await.get_tip().point,
+        parent_point,
+        "the store's tip is the parent, not the refused block"
+    );
     assert_eq!(
         h_chain_db.read().await.volatile_block_count(),
         stored_before,
@@ -252,11 +260,49 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         "every tx of the refused block was evicted"
     );
     nothing_announced(&mut rx, "a forged block the ledger refused");
+    drop(forge);
     assert_eq!(
         ledger.read().await.tip.point,
-        Point::Specific(SlotNo(parent.0), parent.1),
+        parent_point,
         "the ledger is where it was"
     );
+    // Every other tip the node serves or forges on is the parent too.
+    assert_eq!(h_chain_db.read().await.get_tip().point, parent_point);
+    let invalid = h.node.chain_sel_handle.as_ref().expect("chain selection");
+    let invalid = invalid.invalid_cache.read().await.hash_set();
+    assert_eq!(
+        invalid.len(),
+        1,
+        "the refused block is recorded as invalid (`ChainSel.hs`, `cdbInvalid`)"
+    );
+    assert!(
+        h.node
+            .chain_fragment
+            .read()
+            .await
+            .headers()
+            .iter()
+            .all(|header| !invalid.contains(&header.header_hash)),
+        "ChainSync's fragment does not hold the refused block"
+    );
+
+    // The next block this node forges extends the parent.
+    let mut next = None;
+    for slot in refused_slot + 1..EPOCH_LENGTH - 1 {
+        forge_at(&mut h.node, slot).await;
+        let tip = ledger.read().await.tip.point.clone();
+        if tip != parent_point {
+            next = Some(tip);
+            break;
+        }
+    }
+    let next = next.expect("the node leads a later slot and its block is adopted");
+    let ann = rx.try_recv().expect("and announces it");
+    assert_eq!(next.hash().unwrap().as_bytes(), &ann.hash);
+    let db = h_chain_db.read().await;
+    assert_eq!(db.get_tip().point, next);
+    let (_, _, prev) = db.get_volatile_block_link(next.hash().unwrap()).unwrap();
+    assert_eq!(prev, parent.1, "the new block's parent");
 }
 
 /// A forged block that applies is announced only after the ledger applied it, before the

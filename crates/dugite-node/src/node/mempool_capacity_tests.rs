@@ -887,6 +887,64 @@ async fn a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime() 
     );
 }
 
+/// A chain of pooled txs survives a rollback that keeps its root's input unspent: the pool is
+/// revalidated in order, each tx against the ledger plus the txs kept before it
+/// (`revalidateTxsFor`, ouroboros-consensus `Mempool/Impl/Common.hs`), not each on its own
+/// against the ledger's UTxO, which holds none of the chain's intermediate outputs (#1725).
+/// Through the node's own slow-path rollback; a tx no ledger supports is pooled with the chain,
+/// and its eviction shows that the revalidation ran.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chain_of_three_pooled_txs_survives_a_rollback() {
+    use super::startup_replay_tests::{extend, output_to, signed_spend, spender};
+
+    let mut h =
+        super::era_tag_tests::Harness::new_with(10, 40, dugite_storage::StorageConfig::default())
+            .await;
+    let a = h.bootstrap(Era::Conway, 10).await;
+    let sk = spender();
+    let root_input = txin(1, 0x51);
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(root_input.clone(), output_to(&sk, 10_000_000));
+    h.node.save_ledger_snapshot().await;
+    let x1 = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let _x2 = extend(&mut h, x1.0 + 1, 3, x1.1).await;
+    // As in `a_slow_path_rollback_with_a_pooled_tx_revalidates_it_off_the_runtime`: the seq
+    // cannot serve the rollback, so the snapshot slow path runs, which revalidates the pool.
+    {
+        let mut anchor = h.node.ledger_state.read().await.clone_without_utxos();
+        anchor.tip.point =
+            super::body_binding_tests::point((a.0 + 500, Hash32::from_bytes([0x77; 32])));
+        h.node.ledger_seq.write().await.reset_anchor(anchor);
+    }
+
+    let first_output = |tx: &Transaction| TransactionInput {
+        transaction_id: tx.hash,
+        index: 0,
+    };
+    let root = signed_spend(&sk, root_input.clone(), 10_000_000);
+    let child = signed_spend(&sk, first_output(&root), 9_600_000);
+    let grandchild = signed_spend(&sk, first_output(&child), 9_200_000);
+    let unsupported = signed_spend(&sk, txin(2, 0x51), 10_000_000);
+    let chain = vec![root.hash, child.hash, grandchild.hash];
+    let gone = unsupported.hash;
+    for tx in [root, child, unsupported, grandchild] {
+        h.node.mempool.add_tx(tx.hash, tx, 300).expect("pooled");
+    }
+
+    let to = super::body_binding_tests::point(x1);
+    assert!(h.node.handle_ledger_rollback(&to).await);
+    let ls = h.node.ledger_state.read().await;
+    assert_eq!(ls.tip.point, to);
+    assert!(ls.utxo.utxo_set.contains(&root_input), "still unspent");
+    assert!(!h.node.mempool.contains(&gone), "the pass ran");
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), chain);
+}
+
 /// N2N admits a tx whose `sizeTxF` is exactly `maxTxSize` (its wire length is one more) and
 /// refuses one over it: the bound is the mempool measure's `MaxTxSizeUTxO` on `sizeTxF`, not a
 /// wire length. Mainnet's `maxTxSize` (16 384), so the tx is a real full-size one.
