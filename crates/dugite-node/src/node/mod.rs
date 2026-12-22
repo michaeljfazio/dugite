@@ -4053,6 +4053,17 @@ impl Node {
             .map(|o| o.effective_snapshot_min_interval_bulk_sync_secs())
             .unwrap_or(1800.0);
 
+        let system_start = shelley_genesis
+            .as_ref()
+            .map(|g| g.system_start_time())
+            .transpose()?;
+        if system_start.is_none() {
+            warn!(
+                "No Shelley genesis is configured: slots have no time, and a header that \
+                 arrives before its slot begins is not refused"
+            );
+        }
+
         Ok(Node {
             config: args.config,
             topology: args.topology,
@@ -4062,15 +4073,10 @@ impl Node {
             ledger_tip_slot_tx,
             header_shadow: Arc::new(
                 header_shadow::HeaderShadow::new(node_metrics.clone()).with_slot_times(
-                    shelley_genesis
-                        .as_ref()
-                        .and_then(|g| chrono::DateTime::parse_from_rfc3339(&g.system_start).ok())
-                        .map(|t| header_shadow::SlotTimes {
-                            era_history: Arc::clone(&era_history),
-                            system_start: dugite_primitives::time::SystemStart {
-                                utc_time: t.with_timezone(&chrono::Utc),
-                            },
-                        }),
+                    system_start.map(|utc_time| header_shadow::SlotTimes {
+                        era_history: Arc::clone(&era_history),
+                        system_start: dugite_primitives::time::SystemStart { utc_time },
+                    }),
                 ),
             ),
             #[cfg(test)]
