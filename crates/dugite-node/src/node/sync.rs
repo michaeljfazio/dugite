@@ -4267,33 +4267,67 @@ pub(crate) fn classify_intersect_response(msg: &ChainSyncMessage) -> IntersectOu
     }
 }
 
-/// Budget for the post-cancel ChainSync pipeline drain (#910).
-///
-/// Must stay comfortably under `PeerConnection::PROTOCOL_SHUTDOWN_TIMEOUT`
-/// (5 s — dugite's `spsDeactivateTimeout`) so a drain that cannot complete
-/// still lets the task exit normally and report the failure, rather than being
-/// abort-killed mid-drain by the deactivation timeout.
-pub(crate) const CHAINSYNC_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How a ChainSync client that did not fail ended: Haskell's
+/// `ChainSyncClientResult` (ouroboros-consensus 5.5.0.0
+/// `MiniProtocol/ChainSync/Client.hs`). The peer did nothing wrong, and keeps
+/// its connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChainSyncClientResult {
+    /// We were asked to stop.
+    AskedToTerminate,
+    /// No intersection in the last k blocks of our chain.
+    ForkTooDeep,
+    /// There was one, and there is none any more.
+    NoMoreIntersection,
+    /// The peer rolled back to before the intersection.
+    RolledBackPastIntersection,
+}
 
-/// Drain budget when the last server message was `MsgAwaitReply` (#910).
-///
-/// In that state the protocol is at `StMustReply`: the one outstanding request
-/// is parked until the peer mints its next block, tens of seconds away. No
-/// budget we can afford would complete that drain — `demote_to_warm` holds the
-/// global peer-manager write lock across it — so fail fast and let the demotion
-/// escalate to a TCP close. The window is still non-zero so a block that is
-/// already arriving is picked up.
-pub(crate) const CHAINSYNC_DRAIN_TIMEOUT_AT_TIP: std::time::Duration =
-    std::time::Duration::from_millis(250);
+impl ChainSyncClientResult {
+    /// How long the peer is not promoted again: ouroboros-consensus 5.5.0.0
+    /// `Node/ExitPolicy.hs` L25-37.
+    pub(crate) fn repromote_delay(self) -> std::time::Duration {
+        std::time::Duration::from_secs(match self {
+            Self::ForkTooDeep | Self::NoMoreIntersection => 120,
+            Self::RolledBackPastIntersection => 180,
+            Self::AskedToTerminate => 10,
+        })
+    }
 
-/// Drain budget for a cancellation observed in state `at_tip`.
-pub(crate) fn chainsync_drain_budget(at_tip: bool) -> std::time::Duration {
-    if at_tip {
-        CHAINSYNC_DRAIN_TIMEOUT_AT_TIP
-    } else {
-        CHAINSYNC_DRAIN_TIMEOUT
+    /// End the client here, with `outstanding` requests unanswered. The first
+    /// of them was answered `MsgAwaitReply` at `awaiting_since`, if it was.
+    pub(crate) fn with_outstanding(
+        self,
+        outstanding: usize,
+        awaiting_since: Option<tokio::time::Instant>,
+    ) -> ChainSyncEnd {
+        ChainSyncEnd {
+            result: self,
+            outstanding,
+            awaiting_since,
+        }
     }
 }
+
+/// Where [`chainsync_client_task`] ended without a failure. Its caller collects
+/// the outstanding replies and sends `MsgDone` ([`drain_pipeline_and_terminate`]),
+/// so a client can end at any point where it is not in the middle of an
+/// exchange other than `MsgRequestNext`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub(crate) struct ChainSyncEnd {
+    pub(crate) result: ChainSyncClientResult,
+    /// Requests that the server has still to answer.
+    pub(crate) outstanding: usize,
+    /// When it said that the first of them has to wait for a new block.
+    pub(crate) awaiting_since: Option<tokio::time::Instant>,
+}
+
+/// How long a server has for its next message, unless it said that it is at its
+/// tip: `shortWait`, the `StNext StCanAwait` limit of `timeLimitsChainSync`
+/// (cardano-diffusion 1.4.1.0 `Codec/TimeLimits.hs`).
+pub(crate) const CHAINSYNC_CAN_AWAIT_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
 
 /// How deep the ChainSync pipeline may run, given the currently-known gap
 /// between our candidate tip and the peer's reported tip (#910).
@@ -4324,14 +4358,6 @@ pub(crate) fn pipeline_target_depth(gap_blocks: u64, high_mark: usize) -> usize 
     gap_blocks.min(high_mark as u64).max(1) as usize
 }
 
-/// End ChainSync where nothing is outstanding.
-async fn send_chainsync_done(channel: &mut MuxChannel) -> Result<()> {
-    channel
-        .send(cs_encode(&ChainSyncMessage::MsgDone))
-        .await
-        .map_err(|e| anyhow::anyhow!("ChainSync MsgDone send failed: {e}"))
-}
-
 /// Drain every outstanding pipelined ChainSync response, then send `MsgDone`
 /// (#910).
 ///
@@ -4348,24 +4374,44 @@ async fn send_chainsync_done(channel: &mut MuxChannel) -> Result<()> {
 /// impossible for a fresh ChainSync instance to receive a frame belonging to
 /// the prior instance.
 ///
-/// Dugite's analogue: this drain runs in the client task's cancellation arm,
-/// and `demote_to_warm` only reuses (resubscribes) the mux when the drain
-/// reported success — otherwise it falls back to a full TCP close, mirroring
-/// Haskell's `Mux.stop` escalation on `spsDeactivateTimeout`.
+/// Dugite's analogue: the client's task drains before it reports a clean end,
+/// and a failed drain is a failed client, which ends the connection.
 ///
 /// `MsgAwaitReply` does NOT consume a pipelined request (the server still owes
 /// the eventual `MsgRollForward`/`MsgRollBackward`), so it is discarded without
 /// decrementing — the same accounting the main loop uses.
+///
+/// # Time limits
+///
+/// `terminateAfterDrain` runs inside the client, so each reply is still held to
+/// the limits of `StNext`: 10 s, and 601-911 s once the server has said
+/// `MsgAwaitReply`. A server that exceeds them has failed. (Haskell has no limit
+/// after `MsgAwaitReply` for a trustable peer.) When the governor asked for the
+/// end, the 300 s of `deactivatePeerConnection` apply on top.
 ///
 /// Returns the number of frames discarded.
 pub(crate) async fn drain_pipeline_and_terminate(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     mut outstanding: usize,
-    budget: std::time::Duration,
+    awaiting_since: Option<tokio::time::Instant>,
 ) -> Result<usize, anyhow::Error> {
+    use dugite_network::protocol::chainsync::server::{
+        CHAINSYNC_MUST_REPLY_TIMEOUT_MAX, CHAINSYNC_MUST_REPLY_TIMEOUT_MIN,
+    };
+    let must_reply_by = |since: tokio::time::Instant| {
+        since
+            + rand::Rng::random_range(
+                &mut rand::rng(),
+                CHAINSYNC_MUST_REPLY_TIMEOUT_MIN..=CHAINSYNC_MUST_REPLY_TIMEOUT_MAX,
+            )
+    };
     let mut discarded = 0usize;
-    let deadline = tokio::time::Instant::now() + budget;
+    let mut awaiting = awaiting_since.is_some();
+    let short = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
+    // The client does not hold the server to these limits while it streams, so
+    // the longer one may have passed already.
+    let mut deadline = awaiting_since.map_or(short, |since| must_reply_by(since).max(short));
 
     while outstanding > 0 {
         let data = tokio::time::timeout_at(deadline, channel.recv())
@@ -4383,19 +4429,14 @@ pub(crate) async fn drain_pipeline_and_terminate(
         match msg {
             ChainSyncMessage::MsgRollForward { .. } | ChainSyncMessage::MsgRollBackward { .. } => {
                 outstanding -= 1;
+                awaiting = false;
+                deadline = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
             }
             // Server has no block yet; it still owes us the reply for this
-            // request, so the depth is unchanged.
-            ChainSyncMessage::MsgAwaitReply => {}
-            // Server terminated first — the protocol is already at StDone for
-            // both sides, so there is nothing left to drain and nothing to send.
-            ChainSyncMessage::MsgDone => {
-                debug!(
-                    %peer_addr,
-                    discarded,
-                    "ChainSync drain: server sent MsgDone first"
-                );
-                return Ok(discarded);
+            // request, so the depth is unchanged. It may say so once.
+            ChainSyncMessage::MsgAwaitReply if !awaiting => {
+                awaiting = true;
+                deadline = must_reply_by(tokio::time::Instant::now());
             }
             other => {
                 return Err(anyhow::anyhow!(
@@ -4707,7 +4748,7 @@ enum JumperExit {
     /// re-stream from the frontier — the gap headers died with the old
     /// dynamo anyway.
     StreamReintersect,
-    /// Disengaged or cancelled — the task is done.
+    /// Asked to stop. No request is outstanding.
     Done,
 }
 
@@ -4739,6 +4780,10 @@ async fn run_csj_jumper_loop(
     // on the mainnet CSJ soak, 2026-06-11 11:29).
     let mut cursor_jumped = false;
     loop {
+        // Haskell reads the control message before each step (`nextStep`).
+        if cancel.is_cancelled() {
+            return Ok(JumperExit::Done);
+        }
         match csj.next_instruction(&peer_addr) {
             CsjInstruction::RunNormally | CsjInstruction::Restart => {
                 // Became dynamo/objector (or a disengaged peer that now runs
@@ -4775,14 +4820,12 @@ async fn run_csj_jumper_loop(
                         channel.send(find).await.map_err(|e| {
                             anyhow::anyhow!("CSJ jump MsgFindIntersect send failed: {e}")
                         })?;
-                        // Await exactly one intersect response (cancellable).
-                        let data = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Ok(JumperExit::Done),
-                            r = channel.recv() => r.map_err(|e| {
-                                anyhow::anyhow!("CSJ jump recv failed: {e}")
-                            })?,
-                        };
+                        // Await exactly one intersect response. Asked to stop,
+                        // the client still collects it: the server has agency.
+                        let data = channel
+                            .recv()
+                            .await
+                            .map_err(|e| anyhow::anyhow!("CSJ jump recv failed: {e}"))?;
                         match cs_decode(&data)
                             .map_err(|e| anyhow::anyhow!("CSJ jump decode failed: {e}"))?
                         {
@@ -4832,6 +4875,35 @@ async fn run_csj_jumper_loop(
     }
 }
 
+/// Whether an intersection is one Haskell's client would not have found.
+///
+/// Haskell offers only the last k blocks of our chain (`Client.hs` L1056-1064:
+/// "If not, we could never switch to this candidate chain anyway") and ends the
+/// protocol on `MsgIntersectNotFound`, in every mode. dugite offers older
+/// points too, so it applies the bound to the point found.
+///
+/// `recovering` is a state cardano-node does not have, since it opens no
+/// connection before its ledger is on its chain: the ledger tip is behind the
+/// immutable tip, or not on the stored chain. The ledger then needs a peer that
+/// has blocks we do not, from wherever they meet. A peer whose own tip is on
+/// our chain has none, and is held to the bound here too: followed, its
+/// candidate would hold the Limit on Eagerness at our immutable tip.
+async fn intersection_too_deep(
+    chain_db: &Arc<RwLock<dugite_storage::ChainDB>>,
+    in_window: bool,
+    recovering: bool,
+    peer_tip_hash: [u8; 32],
+) -> bool {
+    if in_window {
+        return false;
+    }
+    !recovering
+        || chain_db
+            .read()
+            .await
+            .is_on_chain(&dugite_primitives::hash::Hash32::from_bytes(peer_tip_hash))
+}
+
 /// Re-intersect a freshly-promoted CSJ dynamo/objector at the frontier
 /// (#735).
 ///
@@ -4846,19 +4918,19 @@ async fn run_csj_jumper_loop(
 ///
 /// Known points: selected tip → Haskell `mkOffsets` points over the k window
 /// (see `dugite_storage::chain_db::mk_offsets`) → immutable tip.
-/// A promoted peer served (or agreed to) our chain's headers, so a
-/// `MsgIntersectNotFound` here means it rolled back off our chain —
-/// disconnect.
+/// `Ok(None)`: no intersection within k (`NoMoreIntersection`, Haskell's
+/// `Jumping.Restart`, `Client.hs` L1284-1290). dugite also offers the immutable
+/// tip, so the intersection found is held to [`intersection_too_deep`].
 async fn reintersect_promoted_peer(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     chain_db: &Arc<RwLock<dugite_storage::ChainDB>>,
     peer_state: &crate::genesis_peer_state::PeerChainState,
     security_param: u64,
-    cancel: &CancellationToken,
+    recovering: bool,
 ) -> Result<Option<CodecPoint>> {
     let mut points: Vec<CodecPoint> = Vec::new();
-    {
+    let window = {
         let db = chain_db.read().await;
         if let Some((slot, hash, _bn)) = db.get_tip_info() {
             points.push(CodecPoint::Specific(slot.0, *hash.as_bytes()));
@@ -4878,7 +4950,8 @@ async fn reintersect_promoted_peer(
                 points.push(cp);
             }
         }
-    }
+        window
+    };
     if points.is_empty() {
         points.push(CodecPoint::Origin);
     }
@@ -4889,15 +4962,27 @@ async fn reintersect_promoted_peer(
         .send(find)
         .await
         .map_err(|e| anyhow::anyhow!("CSJ reintersect MsgFindIntersect send failed: {e}"))?;
-    let data = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(None),
-        r = channel.recv() => r.map_err(|e| {
-            anyhow::anyhow!("CSJ reintersect recv failed: {e}")
-        })?,
-    };
+    let data = channel
+        .recv()
+        .await
+        .map_err(|e| anyhow::anyhow!("CSJ reintersect recv failed: {e}"))?;
     match cs_decode(&data).map_err(|e| anyhow::anyhow!("CSJ reintersect decode failed: {e}"))? {
-        ChainSyncMessage::MsgIntersectFound { point, .. } => {
+        ChainSyncMessage::MsgIntersectFound {
+            point, tip_hash, ..
+        } => {
+            let found = from_codec_point(&point);
+            if found != Point::Origin
+                && intersection_too_deep(chain_db, window.contains(&found), recovering, tip_hash)
+                    .await
+            {
+                info!(
+                    %peer_addr,
+                    intersection = %found,
+                    security_param,
+                    "CSJ: promoted peer has no intersection within k of our tip any more"
+                );
+                return Ok(None);
+            }
             info!(
                 %peer_addr,
                 point = ?point,
@@ -4911,9 +4996,10 @@ async fn reintersect_promoted_peer(
             });
             Ok(Some(point))
         }
-        ChainSyncMessage::MsgIntersectNotFound { .. } => Err(anyhow::anyhow!(
-            "CSJ: promoted peer {peer_addr} no longer intersects our chain — disconnecting"
-        )),
+        ChainSyncMessage::MsgIntersectNotFound { .. } => {
+            info!(%peer_addr, "CSJ: promoted peer no longer intersects our chain");
+            Ok(None)
+        }
         other => Err(anyhow::anyhow!(
             "CSJ: {peer_addr} unexpected reintersect response: {other:?}"
         )),
@@ -4932,11 +5018,12 @@ async fn reintersect_promoted_peer(
 /// # Lifecycle
 ///
 /// Called by `ConnectionLifecycleManager::make_chainsync_task()` when a peer
-/// is promoted to Hot. Runs until the cancellation token is triggered (peer
-/// demotion/disconnect), a protocol error occurs, or the bearer closes.
+/// is promoted to Hot. Runs until it is asked to stop (`cancel`), it gives up on
+/// the peer, a protocol error occurs, or the bearer closes. The first two are
+/// [`ChainSyncEnd`]s, from which the caller ends the protocol.
 ///
-/// On exit (regardless of reason), the peer's candidate chain entry is
-/// removed from the shared map.
+/// When it returns the peer is out of the Genesis peer registry and of CSJ. The
+/// caller removes its candidate chain.
 ///
 /// # Protocol Flow
 ///
@@ -4949,8 +5036,8 @@ async fn reintersect_promoted_peer(
 ///    the shared `candidate_chains` map. For `MsgRollBackward`, trim headers
 ///    after the rollback point.
 #[allow(clippy::too_many_arguments)]
-pub async fn chainsync_client_task(
-    mut channel: MuxChannel,
+pub(crate) async fn chainsync_client_task(
+    channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
     chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
@@ -5005,19 +5092,7 @@ pub async fn chainsync_client_task(
     // ChainSync Jumping coordinator — `None` in praos mode or when
     // `EnableCSJ=false` (Haskell `noJumping`: every peer streams normally).
     csj: Option<Arc<crate::csj::CsjRegistry>>,
-    // The Limit on Eagerness is on (Genesis mode with `EnableLoEAndGDD`). A
-    // peer whose intersection is below our k window then ends its ChainSync
-    // even when its tip is on our chain, as Haskell's client does for every
-    // such peer; see the k-window check below.
-    loe_enabled: bool,
-    // #910 — set to `true` exactly when this session ended with the pipelined
-    // responses drained to zero and `MsgDone` sent (or the server having sent
-    // `MsgDone` first), i.e. when the mux's ChainSync instance is genuinely
-    // idle. `demote_to_warm` reuses (resubscribes) the bearer ONLY then;
-    // otherwise it escalates to a full TCP close, mirroring Haskell's
-    // `Mux.stop` on `spsDeactivateTimeout`.
-    drain_ok: Arc<std::sync::atomic::AtomicBool>,
-) -> Result<()> {
+) -> Result<ChainSyncEnd> {
     // Register this peer's shared chain state for the lifetime of the task.
     // The anchor starts at Origin (no intersection yet): csLatestSlot=None
     // keeps the peer out of GDD density comparisons (Gate 0) while
@@ -5219,7 +5294,7 @@ pub async fn chainsync_client_task(
     // Attempt 1: use the known_points we built above.
     let codec_points: Vec<CodecPoint> = known_points.iter().map(to_codec_point).collect();
     let (mut intersection, mut peer_tip) =
-        try_find_intersect(&mut channel, peer_addr, &codec_points, &metrics).await?;
+        try_find_intersect(channel, peer_addr, &codec_points, &metrics).await?;
 
     // Retry with progressively deeper ImmutableDB points if not found.
     if intersection.is_none() {
@@ -5251,7 +5326,7 @@ pub async fn chainsync_client_task(
             retry_points.push(CodecPoint::Origin);
 
             let (found, tip) =
-                try_find_intersect(&mut channel, peer_addr, &retry_points, &metrics).await?;
+                try_find_intersect(channel, peer_addr, &retry_points, &metrics).await?;
             peer_tip = tip;
             if let Some(found) = found {
                 intersection = Some(found);
@@ -5268,86 +5343,33 @@ pub async fn chainsync_client_task(
         }
     }
 
-    // Fork deeper than our k window, found through one of dugite's deeper
-    // anchors.
+    // Haskell's `ForkTooDeep` (`Client.hs` L1079-1081), in every mode: no
+    // intersection in the last k blocks of our chain. See
+    // `intersection_too_deep`. The ledger tip counts as in the window: a peer
+    // that shares it can be followed from there.
     //
-    // Haskell offers only the k window (Client.hs L1056-1064: "if an
-    // intersection is found for one of these points, it was an intersection
-    // within the last @k@ blocks of our current chain. If not, we could never
-    // switch to this candidate chain anyway"). A peer that shares none of those
-    // points answers `MsgIntersectNotFound`, and the client terminates with
-    // `ForkTooDeep` (L1079-1081, L2205-2211). dugite also offers the immutable
-    // tip and older ImmutableDB anchors (#552), so such a peer can intersect
-    // below the window instead. That is one of two cases:
-    //   * the peer's chain is a prefix of ours (its tip is on our chain): it is
-    //     behind us, and the #552 behaviour keeps following it, except with the
-    //     Limit on Eagerness on (below);
-    //   * otherwise its chain forked below our oldest rollback point, which no
-    //     chain switch can reach: Haskell's `ForkTooDeep`, so end ChainSync the
-    //     same way as the genesis-only case below.
-    // With the LoE on, the peer behind us ends its ChainSync too, as in
-    // Haskell. Its candidate would be a fragment that never reaches our
-    // immutable tip, and the Genesis governor counts such a candidate as empty
-    // at the immutable tip (`sharedCandidatePrefix`, Genesis/Governor.hs
-    // L305-311), relying on the ChainSync client to end any peer with no
-    // intersection in our window (Note [CSJ truncates the candidate
-    // fragments], L336-340). Kept, it would hold the LoE at the immutable tip
-    // for as long as it keeps sending, and no block past immutable tip + k
-    // would be selected. In Praos mode there is no LoE, and #552 stands.
-    // The check applies only when the window was offered in the normal order
-    // (not in the `chain_diverged` / #927 states, which offer other anchors).
-    if let Some(CodecPoint::Specific(slot, hash)) = intersection.as_ref() {
-        let found = Point::Specific(
-            dugite_primitives::time::SlotNo(*slot),
-            dugite_primitives::hash::Hash32::from_bytes(*hash),
-        );
+    // #552 kept following such a peer in Praos mode when its tip was on our
+    // chain. It gained nothing when the intersection was below our immutable
+    // tip: the rollback to it, which opens every session, ended the connection
+    // with a failure counted.
+    let recovering = chain_diverged || ledger_behind_immutable;
+    if let Some(found) = intersection.as_ref().map(from_codec_point) {
         let in_window = intersection_window.contains(&found) || found == ledger_tip;
-        if !in_window && !chain_diverged && !ledger_behind_immutable {
-            let peer_tip_on_our_chain = chain_db
-                .read()
-                .await
-                .is_on_chain(&dugite_primitives::hash::Hash32::from_bytes(peer_tip.hash));
-            if !peer_tip_on_our_chain || loe_enabled {
-                let oldest_rollback_point =
-                    intersection_window.last().cloned().unwrap_or(Point::Origin);
-                if peer_tip_on_our_chain {
-                    info!(
-                        %peer_addr,
-                        intersection = %found,
-                        %oldest_rollback_point,
-                        local_tip = %chain_tip,
-                        peer_tip_slot = peer_tip.slot,
-                        peer_tip_block_number = peer_tip.block_number,
-                        security_param,
-                        "ChainSync intersection is below our k window and the peer is behind \
-                         it, with the Limit on Eagerness on — no intersection within k, ending \
-                         ChainSync, demoting for backoff (Haskell ForkTooDeep)"
-                    );
-                } else {
-                    info!(
-                        %peer_addr,
-                        intersection = %found,
-                        %oldest_rollback_point,
-                        local_tip = %chain_tip,
-                        peer_tip_slot = peer_tip.slot,
-                        peer_tip_block_number = peer_tip.block_number,
-                        security_param,
-                        "ChainSync intersection is below our k window and the peer's tip is \
-                         not on our chain — fork deeper than k, ending ChainSync, demoting \
-                         for backoff (Haskell ForkTooDeep)"
-                    );
-                }
-                send_chainsync_done(&mut channel).await?;
-                return Err(anyhow::Error::new(
-                    super::connection_lifecycle::PeerUnsuitable {
-                        reason: format!(
-                            "peer {peer_addr} ChainSync fork deeper than k={security_param} \
-                             (intersection {found} below oldest rollback point \
-                             {oldest_rollback_point})"
-                        ),
-                    },
-                ));
-            }
+        if found != Point::Origin
+            && intersection_too_deep(&chain_db, in_window, recovering, peer_tip.hash).await
+        {
+            info!(
+                %peer_addr,
+                intersection = %found,
+                oldest_rollback_point = %intersection_window.last().cloned().unwrap_or(Point::Origin),
+                local_tip = %chain_tip,
+                peer_tip_slot = peer_tip.slot,
+                peer_tip_block_number = peer_tip.block_number,
+                security_param,
+                recovering,
+                "ChainSync: no intersection within k of our tip (ForkTooDeep)"
+            );
+            return Ok(ChainSyncClientResult::ForkTooDeep.with_outstanding(0, None));
         }
     }
 
@@ -5385,7 +5407,7 @@ pub async fn chainsync_client_task(
     // deepest retry set, which ends in `Origin` — is the SAME outcome as an
     // Origin intersection: the peer can only serve us from genesis. Dugite used
     // to log "syncing from Origin" and stream anyway, which wastes a round trip
-    // and, worse, only surfaces as `PeerUnsuitable` if the peer actually
+    // and, worse, only surfaces as this verdict if the peer actually
     // delivers a genesis-region header first. In the observed preprod flap the
     // peer hung up before that, so the ChainSync task died via the bearer
     // instead of the classified path and NO backoff was recorded — the peer was
@@ -5398,44 +5420,18 @@ pub async fn chainsync_client_task(
             db.get_tip_info().map(|(_, _, bn)| bn.0).unwrap_or(0)
         };
         if local_block_no > security_param {
-            // EXPECTED on public networks: the peer shares no history with us
-            // above genesis (it is far behind our immutable tip or on a disjoint
-            // chain), so ChainSync cannot make progress and we end it. This is
-            // the dugite equivalent of Haskell's
-            // `ChainSyncClientResult::ForkTooDeep`, which cardano-node traces at
-            // `Notice` (not `Warning`) — see Consensus tracer + ExitPolicy
-            // (RepromoteDelay 120). We log at INFO and return a `PeerUnsuitable`
-            // marker so `classify_chainsync_failure` maps this to
-            // `PeerFailureKind::Unsuitable` (quiet) instead of a generic fault.
-            //
-            // Chain selection cannot operate across an Origin anchor, so nothing
-            // of this peer's chain is registered. As in Haskell only our clients
-            // stop: the peer may be syncing from us on this connection, and it
-            // is promoted again on it after the delay (see
-            // `ConnectionLifecycleManager::settle_clean_ends`).
+            // Expected on public networks: the peer shares no history with us
+            // above genesis, so it is far behind or on another chain. Chain
+            // selection cannot operate across an Origin anchor.
             info!(
                 %peer_addr,
                 local_ledger_tip = %ledger_tip,
                 local_block_no,
                 security_param,
-                "ChainSync intersection only at genesis (peer far behind our \
-                 immutable tip / disjoint chain) — ending ChainSync, demoting \
-                 for backoff (Haskell ForkTooDeep equivalent)"
+                found_intersection = intersection.is_some(),
+                "ChainSync: the peer shares no block with us above genesis (ForkTooDeep)"
             );
-            let outcome = if intersection.is_none() {
-                "no intersection found"
-            } else {
-                "intersection only at genesis"
-            };
-            send_chainsync_done(&mut channel).await?;
-            return Err(anyhow::Error::new(
-                super::connection_lifecycle::PeerUnsuitable {
-                    reason: format!(
-                        "peer {peer_addr} ChainSync {outcome} \
-                         (block_no={local_block_no} > k={security_param})"
-                    ),
-                },
-            ));
+            return Ok(ChainSyncClientResult::ForkTooDeep.with_outstanding(0, None));
         }
         info!(
             %peer_addr,
@@ -5521,9 +5517,9 @@ pub async fn chainsync_client_task(
 
         // Jumper loop. Returns Stream/StreamReintersect when the peer became
         // a streaming role (dynamo/objector → fall through to the pipeline),
-        // Done when the peer disengaged or was cancelled, Err to disconnect.
+        // Done when it was asked to stop, Err to disconnect.
         let jumper_exit = run_csj_jumper_loop(
-            &mut channel,
+            channel,
             peer_addr,
             csj,
             &csj_notify,
@@ -5533,33 +5529,25 @@ pub async fn chainsync_client_task(
         )
         .await?;
         match jumper_exit {
+            // `_csj_guard` unregisters on this return (→ backfill/re-elect).
             JumperExit::Done => {
-                // Disengaged or cancelled — the task is done (a disengaged
-                // jumper that should run normal ChainSync re-enters via
-                // reconnection; dugite keeps the per-peer task simple).
-                let mut chains = candidate_chains.write().await;
-                chains.remove(&peer_addr);
-                // `_csj_guard` unregisters on this return (→ backfill/re-elect).
-                return Ok(());
+                return Ok(ChainSyncClientResult::AskedToTerminate.with_outstanding(0, None));
             }
             JumperExit::StreamReintersect => {
                 // Promoted dynamo/objector: re-anchor the session at the
                 // frontier so it streams the gap headers itself and
                 // BlockFetch only ever sees contiguous ranges (#735).
                 let found = reintersect_promoted_peer(
-                    &mut channel,
+                    channel,
                     peer_addr,
                     &chain_db,
                     &peer_state,
                     security_param,
-                    &cancel,
+                    recovering,
                 )
                 .await?;
                 let Some(point) = found else {
-                    // Cancelled mid-handshake.
-                    let mut chains = candidate_chains.write().await;
-                    chains.remove(&peer_addr);
-                    return Ok(());
+                    return Ok(ChainSyncClientResult::NoMoreIntersection.with_outstanding(0, None));
                 };
                 // Refresh the pre-jump intersection bookkeeping so the GSM
                 // registration below and the candidate entry reflect the
@@ -5614,6 +5602,8 @@ pub async fn chainsync_client_task(
     let low_mark: usize = high_mark * 2 / 3; // refill at ~67%
     let mut outstanding: usize = 0;
     let mut at_tip = false;
+    // When the server answered the first outstanding request `MsgAwaitReply`.
+    let mut awaiting_since: Option<tokio::time::Instant> = None;
     let mut headers_received: u64 = 0;
     // Recent headers this peer sent, for the block-number continuity check.
     let mut peer_headers = PeerHeaderChain::new();
@@ -5759,42 +5749,7 @@ pub async fn chainsync_client_task(
             biased;
 
             _ = cancel.cancelled() => {
-                // #910: Haskell's pipelined ChainSync client can only send
-                // `MsgDone` at pipeline depth Z, so `drainThePipe` collects and
-                // discards every outstanding response first. Do the same:
-                // otherwise the residue of this session is still in flight when
-                // `demote_to_warm` resubscribes the mux, and the NEXT session
-                // reads prior-session frames as the reply to its
-                // `MsgFindIntersect`.
-                //
-                // On failure we leave `drain_ok` false, which makes
-                // `demote_to_warm` fall back to a full TCP close instead of
-                // reusing the bearer — dugite's analogue of Haskell escalating
-                // to `Mux.stop` when `spsDeactivateTimeout` expires.
-                let budget = chainsync_drain_budget(at_tip);
-                match drain_pipeline_and_terminate(&mut channel, peer_addr, outstanding, budget)
-                    .await
-                {
-                    Ok(discarded) => {
-                        drain_ok.store(true, std::sync::atomic::Ordering::Release);
-                        debug!(
-                            %peer_addr,
-                            outstanding,
-                            discarded,
-                            "ChainSync task cancelled — pipeline drained, MsgDone sent"
-                        );
-                    }
-                    Err(e) => {
-                        warn!(
-                            %peer_addr,
-                            outstanding,
-                            error = %e,
-                            "ChainSync task cancelled — pipeline drain failed; \
-                             the mux must not be reused for a new session"
-                        );
-                    }
-                }
-                break;
+                return Ok(ChainSyncClientResult::AskedToTerminate.with_outstanding(outstanding, awaiting_since));
             }
 
             // ── Limit on Patience exhausted ─────────────────────────────
@@ -5907,6 +5862,7 @@ pub async fn chainsync_client_task(
                         tip_block_number,
                     } => {
                         outstanding = outstanding.saturating_sub(1);
+                        awaiting_since = None;
                         if at_tip {
                             at_tip = false;
                         }
@@ -6036,6 +5992,12 @@ pub async fn chainsync_client_task(
                             .await;
                             lop_bucket.resume(std::time::Instant::now());
                             park_result?;
+                            // The park also ends when we are asked to stop. The
+                            // header may then still be out of range.
+                            if cancel.is_cancelled() {
+                                return Ok(ChainSyncClientResult::AskedToTerminate
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
                         }
 
                         // Issue #654 P1.b — eager per-peer header
@@ -6298,6 +6260,7 @@ pub async fn chainsync_client_task(
                         tip_block_number,
                     } => {
                         outstanding = outstanding.saturating_sub(1);
+                        awaiting_since = None;
                         // #910: refresh the peer's tip for `pipeline_target_depth`.
                         // The rollback point's block number is not on the wire, so
                         // `client_block_no` keeps its previous value — an
@@ -6530,7 +6493,7 @@ pub async fn chainsync_client_task(
                                     peer_behind,
                                     genuine_divergence,
                                     "MsgRollBackward to point older than our \
-                                     ImmutableDB tip — disconnecting peer. \
+                                     ImmutableDB tip — ending ChainSync. \
                                      Counted as a divergence witness only for a \
                                      mid-stream rollback from an up-to-date peer \
                                      (#699)."
@@ -6549,19 +6512,22 @@ pub async fn chainsync_client_task(
                                         immutable_slot,
                                     );
                                 }
-                                return Err(anyhow::anyhow!(
-                                    "Peer {peer_addr} requested rollback to slot \
-                                     {rollback_slot} (older than our ImmutableDB \
-                                     tip at slot {immutable_slot}; peer tip \
-                                     {tip_slot}, is_initial={is_initial} — {})",
-                                    if genuine_divergence {
-                                        "divergent chain"
-                                    } else if peer_behind {
-                                        "peer is behind us"
-                                    } else {
-                                        "stale initial intersection (we advanced)"
-                                    }
-                                ));
+                                // The rollback to the agreed intersection, which
+                                // our immutable tip has passed: Haskell's client
+                                // looks for a new intersection
+                                // (`NoLongerIntersects`); dugite does when the
+                                // peer is promoted again. Any other point is
+                                // before the intersection, or before all we can
+                                // roll back to.
+                                let agreed = is_initial
+                                    && rollback_hash.map(|h| (rollback_slot, h))
+                                        == agreed_intersection;
+                                let result = if agreed {
+                                    ChainSyncClientResult::NoMoreIntersection
+                                } else {
+                                    ChainSyncClientResult::RolledBackPastIntersection
+                                };
+                                return Ok(result.with_outstanding(outstanding, awaiting_since));
                             }
 
                             if initial_rollback {
@@ -6601,17 +6567,13 @@ pub async fn chainsync_client_task(
                                             chain_tip_slot,
                                             rollback_slot,
                                             "MsgRollBackward exceeds k-block limit — \
-                                             disconnecting peer (matches Haskell \
-                                             terminateAfterDrain RolledBackPastIntersection)"
+                                             ending ChainSync \
+                                             (RolledBackPastIntersection)"
                                         );
-                                        // Return an error to drop this connection.
-                                        // The PeerManager will record the failure and
-                                        // apply a reputation penalty.
-                                        return Err(anyhow::anyhow!(
-                                            "Peer {peer_addr} requested rollback of \
-                                             {depth_slots} slots (> {threshold_slots} \
-                                             threshold, k={security_param})"
-                                        ));
+                                        return Ok(
+                                            ChainSyncClientResult::RolledBackPastIntersection
+                                                .with_outstanding(outstanding, awaiting_since),
+                                        );
                                     }
                                 }
                             }
@@ -6762,6 +6724,7 @@ pub async fn chainsync_client_task(
                         // PAUSED while awaiting — an at-tip peer consumes no
                         // patience (Haskell onMsgAwaitReply: idlingStart >>
                         // lbPause).
+                        awaiting_since.get_or_insert_with(tokio::time::Instant::now);
                         peer_state.on_await_reply();
                         lop_bucket.pause(std::time::Instant::now());
 
@@ -6826,11 +6789,6 @@ pub async fn chainsync_client_task(
                         }
                     }
 
-                    ChainSyncMessage::MsgDone => {
-                        info!(%peer_addr, "ChainSync server sent MsgDone");
-                        break;
-                    }
-
                     other => {
                         // B1: State machine violation — a pipelined ChainSync client
                         // MUST NOT silently skip unexpected messages.  Doing so
@@ -6852,25 +6810,6 @@ pub async fn chainsync_client_task(
             }
         }
     }
-
-    // ═══════════════════════════════════════════════════════════════════════
-    // Phase 4: Cleanup — remove this peer's candidate chain on exit
-    // ═══════════════════════════════════════════════════════════════════════
-
-    {
-        let mut chains = candidate_chains.write().await;
-        chains.remove(&peer_addr);
-    }
-    // CSJ unregister (→ backfill dynamo / re-elect objector) is handled by
-    // `_csj_guard` on drop, covering this happy return AND every `?` error.
-
-    info!(
-        %peer_addr,
-        headers_received,
-        "ChainSync task exiting",
-    );
-
-    Ok(())
 }
 
 #[cfg(test)]
@@ -7704,16 +7643,10 @@ mod chainsync_task_tests {
         );
         let peer_state = crate::genesis_peer_state::PeerStateRegistry::new()
             .register(test_addr(), crate::genesis_peer_state::FragAnchor::Origin);
-        let found = reintersect_promoted_peer(
-            &mut channel,
-            test_addr(),
-            &chain_db,
-            &peer_state,
-            40,
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap();
+        let found =
+            reintersect_promoted_peer(&mut channel, test_addr(), &chain_db, &peer_state, 40, false)
+                .await
+                .unwrap();
         assert_eq!(found, Some(CodecPoint::Specific(60, *h(60).as_bytes())));
 
         let (_, _, frame) = egress_rx.recv().await.unwrap();
@@ -7741,10 +7674,12 @@ mod chainsync_task_tests {
     /// A promoted peer that shares no block within k of our tip any more is
     /// Haskell's `NoMoreIntersection`, not a failure: it answers
     /// `MsgIntersectNotFound`, or finds the immutable tip, which dugite offers
-    /// too, below the window.
+    /// too, below the window. While our ledger recovers, one that has blocks we
+    /// do not is followed from there.
     #[tokio::test]
     async fn csj_reintersect_ends_without_an_intersection_within_k() {
         let (_dir, chain_db) = window_test_chain();
+        let ours = *window_test_hash(30).as_bytes();
         let immutable = CodecPoint::Specific(10, *window_test_hash(10).as_bytes());
         let found = |tip_hash| ChainSyncMessage::MsgIntersectFound {
             point: immutable.clone(),
@@ -7757,7 +7692,12 @@ mod chainsync_task_tests {
             tip_hash: [9; 32],
             tip_block_number: 120,
         };
-        for reply in [not_found, found([9; 32])] {
+        for (reply, recovering, expected) in [
+            (not_found, false, None),
+            (found([9; 32]), false, None),
+            (found(ours), true, None),
+            (found([9; 32]), true, Some(immutable.clone())),
+        ] {
             let (mut channel, _egress) = preload_chainsync_channel_with_egress(vec![enc(&reply)]);
             let peer_state = crate::genesis_peer_state::PeerStateRegistry::new()
                 .register(test_addr(), crate::genesis_peer_state::FragAnchor::Origin);
@@ -7767,11 +7707,11 @@ mod chainsync_task_tests {
                 &chain_db,
                 &peer_state,
                 40,
-                &CancellationToken::new(),
+                recovering,
             )
             .await
             .expect("the peer did not fail");
-            assert_eq!(point, None, "{reply:?}");
+            assert_eq!(point, expected, "{reply:?} {recovering}");
         }
     }
 
@@ -7936,10 +7876,9 @@ mod chainsync_task_tests {
             roll_forward_frame(),
             roll_forward_frame(),
         ]);
-        let discarded =
-            drain_pipeline_and_terminate(&mut ch, test_addr(), 3, CHAINSYNC_DRAIN_TIMEOUT)
-                .await
-                .expect("drain must succeed when every response is available");
+        let discarded = drain_pipeline_and_terminate(&mut ch, test_addr(), 3, None)
+            .await
+            .expect("drain must succeed when every response is available");
         assert_eq!(discarded, 3);
         assert_sent_only_msg_done(&mut egress);
     }
@@ -7955,24 +7894,95 @@ mod chainsync_task_tests {
             enc(&ChainSyncMessage::MsgAwaitReply),
             roll_forward_frame(),
         ]);
-        let discarded =
-            drain_pipeline_and_terminate(&mut ch, test_addr(), 1, CHAINSYNC_DRAIN_TIMEOUT)
-                .await
-                .expect("AwaitReply then the roll must satisfy one outstanding request");
+        let discarded = drain_pipeline_and_terminate(&mut ch, test_addr(), 1, None)
+            .await
+            .expect("AwaitReply then the roll must satisfy one outstanding request");
         assert_eq!(discarded, 2, "both frames are discarded");
         assert_sent_only_msg_done(&mut egress);
     }
 
-    /// A server that terminates first leaves nothing to drain and nothing to
-    /// send — the instance is already at `StDone`.
+    /// The server may not end the protocol: `MsgDone` is the client's. Haskell's
+    /// codec does not decode it in `StNext`.
     #[tokio::test]
-    async fn drain_stops_when_the_server_sends_done_first() {
+    async fn drain_rejects_a_done_from_the_server() {
         let mut ch = preload_chainsync_channel(vec![enc(&ChainSyncMessage::MsgDone)]);
-        let discarded =
-            drain_pipeline_and_terminate(&mut ch, test_addr(), 5, CHAINSYNC_DRAIN_TIMEOUT)
-                .await
-                .expect("server MsgDone ends the drain cleanly");
-        assert_eq!(discarded, 1);
+        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 5, None)
+            .await
+            .expect_err("MsgDone has client agency");
+        assert!(err.to_string().contains("unexpected message"));
+    }
+
+    /// Run a drain of `outstanding` against a server that sends `frames`, each
+    /// after its wait. Returns when the drain ended and whether it succeeded.
+    async fn drain_from(
+        outstanding: usize,
+        awaiting_since: Option<tokio::time::Instant>,
+        frames: Vec<(u64, Vec<u8>)>,
+    ) -> (std::time::Duration, bool) {
+        use dugite_network::{Direction, MuxChannel};
+        let (egress_tx, _egress_rx) = tokio::sync::mpsc::channel(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(8);
+        let mut ch = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            65_536,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let server = async {
+            for (after, frame) in frames {
+                tokio::time::sleep(std::time::Duration::from_secs(after)).await;
+                let _ = ingress_tx.send(tokio_util::bytes::Bytes::from(frame)).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let start = tokio::time::Instant::now();
+        tokio::select! {
+            r = drain_pipeline_and_terminate(&mut ch, test_addr(), outstanding, awaiting_since) => {
+                (start.elapsed(), r.is_ok())
+            }
+            _ = server => unreachable!(),
+        }
+    }
+
+    /// `terminateAfterDrain` runs under the time limits of `StNext`: 10 s for
+    /// each reply, and 601-911 s after `MsgAwaitReply`. A silent server does not
+    /// hold its hot place longer.
+    #[tokio::test(start_paused = true)]
+    async fn drain_holds_the_server_to_the_time_limits_of_the_protocol() {
+        let await_reply = || enc(&ChainSyncMessage::MsgAwaitReply);
+        let secs = |d: std::time::Duration| d.as_secs();
+        // Silent from the start, and after a reply.
+        let (took, ok) = drain_from(3, None, vec![]).await;
+        assert!(!ok && secs(took) == 10, "{took:?}");
+        let (took, ok) = drain_from(3, None, vec![(9, roll_forward_frame())]).await;
+        assert!(!ok && secs(took) == 19, "{took:?}");
+        // Each reply has its own 10 s.
+        let replies = vec![(9, roll_forward_frame()), (9, roll_forward_frame())];
+        let (took, ok) = drain_from(2, None, replies).await;
+        assert!(ok && secs(took) == 18, "{took:?}");
+        // At its tip it has until its next block.
+        let block = vec![(1, await_reply()), (590, roll_forward_frame())];
+        let (took, ok) = drain_from(1, None, block).await;
+        assert!(ok && secs(took) == 591, "{took:?}");
+        let (took, ok) = drain_from(1, None, vec![(0, await_reply())]).await;
+        assert!(!ok && (601..=911).contains(&secs(took)), "{took:?}");
+        // It cannot start that wait again.
+        let twice = vec![(1, await_reply()), (500, await_reply())];
+        let (took, ok) = drain_from(1, None, twice).await;
+        assert!(!ok && secs(took) == 501, "{took:?}");
+        // It said so before the drain: the time since then counts.
+        let since = tokio::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_secs(500)).await;
+        let (took, ok) = drain_from(1, Some(since), vec![]).await;
+        assert!(!ok && (101..=411).contains(&secs(took)), "{took:?}");
+        let (took, ok) = drain_from(1, Some(since), vec![]).await;
+        assert!(!ok && (10..=411).contains(&secs(took)), "{took:?}");
+        // A second request after the block starts at 10 s.
+        let since = tokio::time::Instant::now();
+        let (took, ok) = drain_from(2, Some(since), vec![(20, roll_forward_frame())]).await;
+        assert!(!ok && secs(took) == 30, "{took:?}");
     }
 
     /// Nothing outstanding → straight to `MsgDone`, no reads at all. (The
@@ -7980,28 +7990,11 @@ mod chainsync_task_tests {
     #[tokio::test]
     async fn drain_with_empty_pipeline_sends_done_immediately() {
         let (mut ch, mut egress) = preload_chainsync_channel_with_egress(vec![]);
-        let discarded =
-            drain_pipeline_and_terminate(&mut ch, test_addr(), 0, CHAINSYNC_DRAIN_TIMEOUT)
-                .await
-                .expect("an already-empty pipeline drains trivially");
+        let discarded = drain_pipeline_and_terminate(&mut ch, test_addr(), 0, None)
+            .await
+            .expect("an already-empty pipeline drains trivially");
         assert_eq!(discarded, 0);
         assert_sent_only_msg_done(&mut egress);
-    }
-
-    /// At the tip the single outstanding request is parked in `StMustReply`
-    /// until the peer mints its next block, so waiting the full budget would
-    /// hold the peer-manager write lock for seconds on every at-tip demotion.
-    /// The at-tip budget must be short enough not to stall the connection
-    /// manager, and still non-zero.
-    #[test]
-    fn drain_budget_is_short_at_tip_and_generous_during_bulk_sync() {
-        assert_eq!(chainsync_drain_budget(false), CHAINSYNC_DRAIN_TIMEOUT);
-        assert_eq!(chainsync_drain_budget(true), CHAINSYNC_DRAIN_TIMEOUT_AT_TIP);
-        assert!(CHAINSYNC_DRAIN_TIMEOUT_AT_TIP < CHAINSYNC_DRAIN_TIMEOUT);
-        assert!(!CHAINSYNC_DRAIN_TIMEOUT_AT_TIP.is_zero());
-        // Both must stay under PeerConnection::PROTOCOL_SHUTDOWN_TIMEOUT (5 s)
-        // so the task always exits normally rather than being abort-killed.
-        assert!(CHAINSYNC_DRAIN_TIMEOUT < std::time::Duration::from_secs(5));
     }
 
     /// A drain that cannot complete must FAIL rather than silently leaving
@@ -8011,7 +8004,7 @@ mod chainsync_task_tests {
     async fn drain_fails_when_responses_are_missing() {
         // One response available, two outstanding: the channel then closes.
         let mut ch = preload_chainsync_channel(vec![roll_forward_frame()]);
-        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 2, CHAINSYNC_DRAIN_TIMEOUT)
+        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 2, None)
             .await
             .expect_err("an incomplete drain must not report success");
         let msg = err.to_string();
@@ -8025,7 +8018,7 @@ mod chainsync_task_tests {
     #[tokio::test]
     async fn drain_rejects_a_client_agency_message() {
         let mut ch = preload_chainsync_channel(vec![enc(&ChainSyncMessage::MsgRequestNext)]);
-        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 1, CHAINSYNC_DRAIN_TIMEOUT)
+        let err = drain_pipeline_and_terminate(&mut ch, test_addr(), 1, None)
             .await
             .expect_err("MsgRequestNext has client agency and is never a response");
         assert!(err.to_string().contains("unexpected message"));

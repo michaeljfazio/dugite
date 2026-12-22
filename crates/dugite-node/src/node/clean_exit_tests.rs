@@ -124,7 +124,6 @@ impl Us {
             Arc::new(RwLock::new(ledger)),
             registry.clone(),
             K,
-            false,
         );
         Self {
             lc,

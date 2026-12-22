@@ -6329,7 +6329,6 @@ impl Node {
         }
         // With the LoE on, ChainSync ends a peer with no intersection in our k
         // window, as Haskell's client does (see `chainsync_client_task`).
-        lifecycle.set_loe_enabled(loe_gdd_enabled);
         self.connection_lifecycle = Some(lifecycle);
         self.fetched_blocks_rx = Some(fetched_blocks_rx);
         self.peer_failure_tx = Some(peer_failure_tx);

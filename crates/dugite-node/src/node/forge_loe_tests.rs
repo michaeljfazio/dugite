@@ -1398,14 +1398,13 @@ async fn syncing_a_peer_behind_our_k_window_is_not_a_gsm_loe_candidate() {
         ahead,
         crate::genesis_peer_state::FragAnchor::Point(our_tip_slot, *our_tip_hash.as_bytes()),
     );
-    // The lagging peer, through the real ChainSync client, LoE on: its chain
+    // The lagging peer, through the real ChainSync client: its chain
     // is ours up to the immutable tip.
     let (mut lc, mut failures) = super::connection_lifecycle::tests::lifecycle_on(
         Arc::clone(&h.node.chain_db),
         Arc::clone(&h.node.ledger_state),
         actor.registry.clone(),
         K,
-        true,
     );
     let behind: std::net::SocketAddr = "198.51.100.22:3001".parse().unwrap();
     let lagging: Vec<(u64, [u8; 32])> = ours
@@ -1508,7 +1507,9 @@ async fn syncing_a_peer_behind_our_k_window_is_not_a_gsm_loe_candidate() {
     );
     assert_eq!(
         outcome,
-        super::connection_lifecycle::tests::IntersectionOutcome::Unsuitable,
+        super::connection_lifecycle::tests::IntersectionOutcome::Ended(
+            super::sync::ChainSyncClientResult::ForkTooDeep
+        ),
         "the lagging peer's ChainSync ended (Haskell ForkTooDeep)"
     );
     session.end().await;
