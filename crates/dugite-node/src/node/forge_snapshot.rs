@@ -598,7 +598,7 @@ pub(super) mod tests {
         }
     }
 
-    fn slot_config() -> dugite_ledger::plutus::SlotConfig {
+    pub(in crate::node) fn slot_config() -> dugite_ledger::plutus::SlotConfig {
         dugite_ledger::plutus::SlotConfig {
             zero_time: 0,
             zero_slot: 0,

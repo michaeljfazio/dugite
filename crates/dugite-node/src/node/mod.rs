@@ -14168,6 +14168,8 @@ mod era_tag_tests;
 #[cfg(test)]
 mod forge_clock_tests;
 #[cfg(test)]
+mod forge_cost_tests;
+#[cfg(test)]
 mod forge_era_tests;
 #[cfg(test)]
 mod forge_fork_replay_tests;
