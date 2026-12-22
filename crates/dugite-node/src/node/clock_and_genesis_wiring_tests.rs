@@ -8,13 +8,17 @@
 //!   (`Node.hs` L549-564), so a relay sees a clock rewound beyond the tolerance
 //!   as fatal too.
 
+use dugite_primitives::block::Point;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::{BlockNo, SlotNo};
 
 use super::era_tag_tests::Harness;
+use super::startup_replay_tests::extend;
 use crate::config::NodeConfig;
 
 /// Preprod's Byron genesis hash (the parent of its epoch-0 EBB).
-const PREPROD_BYRON_GENESIS_HASH: &str =
+pub(super) const PREPROD_BYRON_GENESIS_HASH: &str =
     "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937";
 
 /// A real `Node::new` with `ByronGenesisHash` in its configuration opens the
@@ -41,6 +45,78 @@ async fn the_node_opens_its_chain_db_with_the_configured_byron_genesis_hash() {
         vec![Hash32::from_hex(PREPROD_BYRON_GENESIS_HASH).unwrap()],
         "the configured Byron genesis hash is the ChainDB's genesis parent"
     );
+}
+
+/// A Byron chain: with the genesis hash of each shipped network configured, a
+/// block that names it as its parent is selected from an empty store, and one
+/// that names another hash is not. (Real preprod blocks, applied by the ledger:
+/// `the_whole_preprod_byron_era_passes_through_the_node_with_the_check_on`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_block_of_each_shipped_network_is_selected() {
+    for network in ["mainnet", "preprod", "preview"] {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config")
+            .join(network)
+            .join("byron-genesis.json");
+        let (_, genesis) = crate::genesis::ByronGenesis::load_with_hash(&file).unwrap();
+        let h = Harness::new_with_byron_genesis(10, genesis).await;
+        let other = Hash32::from_bytes([0x99; 32]);
+        for (parent, hash, selected) in [(other, [1; 32], false), (genesis, [2; 32], true)] {
+            let hash = Hash32::from_bytes(hash);
+            let mut db = h.node.chain_db.write().await;
+            db.add_block(hash, SlotNo(0), BlockNo(0), parent, vec![0x80])
+                .unwrap();
+            let tip = if selected {
+                Point::Specific(SlotNo(0), hash)
+            } else {
+                Point::Origin
+            };
+            assert_eq!(db.get_tip().point, tip, "{network}");
+        }
+    }
+}
+
+/// A network that starts in a later era, as a devnet does: its first block has no
+/// previous hash, also where a Byron genesis is configured. From an empty store
+/// the node selects and applies it, a peer's and its own, and the chain on top
+/// of it is copied to the ImmutableDB.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_that_starts_after_byron_starts_from_an_empty_store() {
+    for byron_genesis in [None, Some(PREPROD_BYRON_GENESIS_HASH)] {
+        for own in [false, true] {
+            let mut h = match byron_genesis {
+                Some(hash) => {
+                    Harness::new_with_byron_genesis(10, Hash32::from_hex(hash).unwrap()).await
+                }
+                None => Harness::new(10).await,
+            };
+            assert_eq!(h.chain_db_tip_point().await, Point::Origin);
+            let mut tip = if own {
+                h.enable_forging().await;
+                h.forge_first_block_in(1, 200).await.expect("a first block")
+            } else {
+                h.bootstrap(Era::Conway, 10).await
+            };
+            let first = Point::Specific(SlotNo(tip.0), tip.1);
+            assert_eq!(h.ledger_tip_point().await, first);
+            assert_eq!(h.chain_db_tip_point().await, first);
+            let stored = h.node.chain_db.read().await.get_block(&tip.1).unwrap();
+            let block = h.decode(&stored.expect("stored")).unwrap();
+            assert_eq!(*block.prev_hash(), Hash32::ZERO, "no previous hash");
+
+            let mut third = tip;
+            for position in 2..=5 {
+                tip = extend(&mut h, tip.0 + 1, position, tip.1).await;
+                if position == 3 {
+                    third = tip;
+                }
+            }
+            let mut db = h.node.chain_db.write().await;
+            assert_eq!(db.flush_to_immutable_batch_retain(2, u64::MAX).unwrap(), 3);
+            let third = Point::Specific(SlotNo(third.0), third.1);
+            assert_eq!(db.get_immutable_tip().point, third);
+        }
+    }
 }
 
 /// The slot clock's select arm has no guard. A source scan, because the arm

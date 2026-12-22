@@ -516,7 +516,7 @@ impl ChainDB {
         }
 
         self.refresh_loe_view();
-        let allow_extend = self.loe_allows_extension(&hash, &prev_hash);
+        let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
         let extended_tip =
             self.volatile
                 .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, allow_extend);
@@ -538,7 +538,7 @@ impl ChainDB {
             return Ok(false);
         }
         self.refresh_loe_view();
-        let allow_extend = self.loe_allows_extension(&hash, &prev_hash);
+        let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
         let extended = self.volatile.add_block_with_view_gated(
             hash,
             slot.0,
@@ -586,6 +586,28 @@ impl ChainDB {
                 crate::loe_trim::loe_verdict_for_candidate(&self.volatile, candidate_tip, view)
             }
             _ => crate::loe_trim::LoeVerdict::Allowed,
+        }
+    }
+
+    /// Whether a new block may become the tip of the selected chain.
+    fn may_be_selected_after(&self, hash: &BlockHeaderHash, prev: &BlockHeaderHash) -> bool {
+        self.follows_the_selection(hash, prev) && self.loe_allows_extension(hash, prev)
+    }
+
+    /// Whether the block follows the end of the current chain. With no volatile
+    /// block selected that is the ImmutableDB's tip, or genesis when that is
+    /// empty: any other block is stored and not selected, as in cardano-node,
+    /// where a block neither fits after the current chain nor is reachable from
+    /// it (`constructPreferableCandidates`, `ChainSel.hs`). A peer can send one:
+    /// a child of an old immutable block, or of a block that was refused.
+    fn follows_the_selection(&self, hash: &BlockHeaderHash, prev: &BlockHeaderHash) -> bool {
+        if self.volatile.selected_chain_len() > 0 {
+            // The VolatileDB compares with the last selected block.
+            return true;
+        }
+        match self.immutable_tip {
+            Some((_, tip, _)) => *prev == tip,
+            None => self.volatile.is_genesis_parent(hash, prev),
         }
     }
 
@@ -666,8 +688,9 @@ impl ChainDB {
                 trace!(hash = %hash.to_hex(), slot = slot.0, "ChainDB: block already exists, skipping");
                 continue;
             }
+            let allow_extend = self.follows_the_selection(&hash, &prev_hash);
             self.volatile
-                .add_block(hash, slot.0, block_no.0, prev_hash, cbor);
+                .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, allow_extend);
         }
         Ok(())
     }
@@ -4034,8 +4057,9 @@ mod tests {
                 let mut prev = first_parent;
                 for n in 2..=8u8 {
                     let (slot, number) = (SlotNo(n.into()), BlockNo(n.into()));
-                    db.add_block(make_hash(n), slot, number, prev, vec![0x55, n])
-                        .unwrap();
+                    // Past `ChainDB::add_block`, which selects no such chain.
+                    db.volatile
+                        .add_block(make_hash(n), slot.0, number.0, prev, vec![0x55, n]);
                     prev = make_hash(n);
                 }
                 let before = blocks_in(&db);
@@ -4053,6 +4077,40 @@ mod tests {
                         assert_eq!(blocks_in(&db), before, "nothing has moved");
                     }
                 }
+            }
+        }
+    }
+
+    /// Whichever way a block is stored, with no volatile block it is selected
+    /// only on top of the ImmutableDB.
+    #[test]
+    fn every_way_to_store_a_block_asks_for_its_parent() {
+        let block = crate::praos_fixtures::numbered(3);
+        let decoded = dugite_serialization::decode_block_minimal(&block.cbor).unwrap();
+        let view = dugite_consensus::SelectView::of_block(&decoded);
+        for (parent, selected) in [(make_hash(1), 1), (make_hash(99), 0)] {
+            for way in 0..3 {
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = ChainDB::open(dir.path()).unwrap();
+                db.put_blocks_batch(&[(SlotNo(1), &make_hash(1), BlockNo(2), b"one", false)])
+                    .unwrap();
+                let (hash, slot, no) = (block.hash, SlotNo(block.slot), BlockNo(3));
+                let (cbor, view) = (block.cbor.clone(), view.clone());
+                match way {
+                    0 => db
+                        .add_block(hash, slot, no, parent, cbor)
+                        .map(drop)
+                        .unwrap(),
+                    1 => db
+                        .add_block_with_view(hash, slot, no, parent, cbor, view)
+                        .map(drop)
+                        .unwrap(),
+                    _ => db
+                        .add_blocks_batch(vec![(hash, slot, no, parent, cbor)])
+                        .unwrap(),
+                }
+                assert!(db.has_block(&hash));
+                assert_eq!(db.volatile_selected_chain_count(), selected, "way {way}");
             }
         }
     }

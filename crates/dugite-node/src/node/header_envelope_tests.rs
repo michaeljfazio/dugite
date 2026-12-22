@@ -490,7 +490,13 @@ async fn a_tpraos_header_is_judged_by_its_own_declared_major() {
     ))
     .expect("the Mary vector");
     let cbor = hex::decode(hex_str.trim()).expect("hex");
-    let mut h = Harness::new(PV).await;
+    // Its parent stands in for genesis: a block that follows nothing we have is
+    // stored but not selected, and only a selected one is applied.
+    let parent = dugite_serialization::decode_block_minimal(&cbor)
+        .expect("decodes")
+        .header
+        .prev_hash;
+    let mut h = Harness::new_with_byron_genesis(PV, parent).await;
     // A real mid-chain Mary block offered to a fresh node (ledger at `Origin`)
     // fails the envelope's block-number check first (`validateEnvelope` runs
     // `UnexpectedBlockNo` before anything else, so the order is Haskell's).

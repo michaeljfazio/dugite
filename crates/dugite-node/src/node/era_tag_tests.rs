@@ -296,6 +296,19 @@ impl Harness {
         Self::new_with_genesis_magic(pv_major, security_param, storage, |g| g, magic).await
     }
 
+    /// As [`Self::new`], on a chain whose first block names `genesis` as its
+    /// parent: a Byron chain, configured with its Byron genesis hash.
+    pub(super) async fn new_with_byron_genesis(pv_major: u64, genesis: Hash32) -> Self {
+        let config = NodeConfig {
+            shelley_genesis_file: Some("shelley-genesis.json".into()),
+            network_magic: Some(42),
+            byron_genesis_hash: Some(genesis.to_hex()),
+            ..NodeConfig::default()
+        };
+        let storage = dugite_storage::StorageConfig::default();
+        Self::new_with_config(pv_major, 40, storage, |g| g, |_| config).await
+    }
+
     /// Both of the above: genesis `edit` and network `magic`.
     pub(super) async fn new_with_genesis_magic(
         pv_major: u64,
