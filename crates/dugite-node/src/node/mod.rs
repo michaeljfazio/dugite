@@ -29,6 +29,7 @@ pub(crate) mod startup_sighup;
 mod header_check;
 pub(crate) mod header_shadow;
 pub(crate) mod ledger_view;
+pub(crate) mod linked_task;
 pub(crate) mod n2c_query;
 pub(crate) mod networking;
 #[allow(dead_code)]
@@ -43,6 +44,7 @@ pub(crate) mod sync;
 pub mod tip_broadcast;
 
 use anyhow::Result;
+use futures::FutureExt;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1606,6 +1608,11 @@ pub struct Node {
     /// be read (see [`Node::halt_if_unreadable`]). The run loop shuts down on it
     /// and `run` returns the reason as an error.
     ledger_halt: watch::Sender<Option<String>>,
+    /// Starts the long-running tasks; the end of one sets `ledger_halt`.
+    linked_tasks: linked_task::LinkedTasks,
+    /// Test hook: makes the block runner or a connection task panic.
+    #[cfg(test)]
+    pub(crate) panic_for_test: Arc<linked_task::PanicForTest>,
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
     stored_block_peers: parking_lot::Mutex<StoredBlockPeers>,
@@ -2027,6 +2034,26 @@ pub(crate) fn should_build_overlay_context(
     has_genesis_delegates: bool,
 ) -> bool {
     era.uses_tpraos() && pv_major < 7 && forecast_d_numerator > 0 && has_genesis_delegates
+}
+
+/// One in the gauge of node-to-client connections, for as long as it lives.
+struct ActiveN2cConnection(Arc<crate::metrics::NodeMetrics>);
+
+impl ActiveN2cConnection {
+    fn new(metrics: Arc<crate::metrics::NodeMetrics>) -> Self {
+        metrics
+            .n2c_connections_active
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(metrics)
+    }
+}
+
+impl Drop for ActiveN2cConnection {
+    fn drop(&mut self) {
+        self.0
+            .n2c_connections_active
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Halt the node for `reason`. The first reason is kept, as a later one is mostly
@@ -3898,14 +3925,29 @@ impl Node {
 
         // ── Phase 1: Initialize ChainSelHandle ──────────────────────────────
         //
-        // Create the chain-selection queue.  The runner future is NOT yet
-        // spawned here — `Node::new()` is sync, so we store it and spawn in
-        // `run()` instead.  The handle is stored so the sync loop and forge
-        // path can submit blocks without holding any other locks.
+        // Create the chain-selection queue.  The handle is stored so the sync
+        // loop and forge path can submit blocks without holding any other locks.
         let (chain_sel_handle, chain_sel_runner) = ChainSelHandle::new(Arc::clone(&chain_db));
         // Spawn the runner.  `new()` is called from within a tokio runtime
         // (from main() which is `#[tokio::main]`), so `tokio::spawn` is safe.
-        tokio::spawn(chain_sel_runner);
+        // It ends by itself only when every handle is gone, and the node with them.
+        let linked_tasks = linked_task::LinkedTasks::new(ledger_halt.clone());
+        #[cfg(test)]
+        let panic_for_test = Arc::new(linked_task::PanicForTest::default());
+        #[cfg(test)]
+        let chain_sel_runner = {
+            let (panics, chain_db) = (panic_for_test.clone(), chain_db.clone());
+            async move {
+                tokio::select! {
+                    () = chain_sel_runner => {}
+                    () = panics.block_runner.notified() => {
+                        let _db = chain_db.write().await;
+                        panic!("test: the block runner");
+                    }
+                }
+            }
+        };
+        linked_tasks.spawn_may_end("block runner", chain_sel_runner);
 
         // Issue #747: extract bulk-sync snapshot rate limit from config BEFORE
         // args.config is moved into the Node struct literal below.
@@ -3949,6 +3991,9 @@ impl Node {
             peer_failure_rx: None,
             peer_failure_tx: None,
             ledger_halt,
+            linked_tasks,
+            #[cfg(test)]
+            panic_for_test,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
             refused_blocks: parking_lot::Mutex::new(Vec::new()),
             refused_removed: parking_lot::Mutex::new(refused::Removed::default()),
@@ -4659,6 +4704,7 @@ impl Node {
         // mpsc `try_send` and continues. Mirrors cardano-node's
         // `ledgerDbTaskWatcher`. The worker exits when `snapshot_tx` is
         // dropped at shutdown.
+        let tasks = self.linked_tasks.clone();
         {
             let max_snapshots = self.snapshot_policy.max_snapshots;
             let (tx, handle) = snapshot_worker::spawn_snapshot_worker(
@@ -4667,13 +4713,18 @@ impl Node {
                 self.metrics.clone(),
             );
             self.snapshot_tx = Some(tx);
-            self.snapshot_worker_handle = Some(handle);
+            // It ends when `snapshot_tx` is dropped.
+            self.snapshot_worker_handle =
+                Some(tasks.spawn_may_end("snapshot worker", async move {
+                    linked_task::joined(handle).await;
+                }));
         }
 
         // Setup shutdown signal (SIGINT + SIGTERM) early so the node can be
         // gracefully stopped during replay (which can take 30+ minutes).
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        // A ledger halt (`halt_ledger`) shuts the node down like a signal.
+        // A halt shuts the node down like a signal. Not a linked task: a halt is
+        // all that one could set, and this only waits and sends.
         {
             let mut halt_rx = self.ledger_halt.subscribe();
             let halt_shutdown_tx = shutdown_tx.clone();
@@ -4707,9 +4758,9 @@ impl Node {
         #[cfg(unix)]
         {
             let shutdown_tx_clone = shutdown_tx.clone();
-            tokio::spawn(async move {
-                // Startup-time panic is acceptable — if we can't register signal
-                // handlers, the node cannot shut down gracefully.
+            tasks.spawn("signal handler", &shutdown_rx, async move {
+                // A panic here halts the node: without the handlers it could not
+                // be shut down gracefully.
                 let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
                     .expect("failed to register SIGTERM handler");
                 tokio::select! {
@@ -4740,7 +4791,7 @@ impl Node {
         #[cfg(not(unix))]
         {
             let shutdown_tx_clone = shutdown_tx.clone();
-            tokio::spawn(async move {
+            tasks.spawn("signal handler", &shutdown_rx, async move {
                 signal::ctrl_c().await.ok();
                 info!("Shutdown signal received");
                 shutdown_tx_clone.send(true).ok();
@@ -4769,12 +4820,14 @@ impl Node {
                         )
                     })?;
                 // Bind succeeded — spawn the accept loop as a background task.
-                tokio::spawn(async move {
+                tasks.spawn("metrics server", &shutdown_rx, async move {
                     crate::metrics::run_metrics_server(listener, metrics, metrics_shutdown_rx)
                         .await;
                 });
             } else {
-                tokio::spawn(async move {
+                // The one end that is fine: without --require-metrics a node that
+                // cannot bind the port runs on without metrics.
+                tasks.spawn_may_end("metrics server", async move {
                     if let Err(e) = crate::metrics::start_metrics_server(
                         &host,
                         port,
@@ -5024,7 +5077,7 @@ impl Node {
             let metrics = self.metrics.clone();
             let disk_shutdown_rx = shutdown_rx.clone();
             let ingestion_paused = self.ingestion_paused.clone();
-            tokio::spawn(async move {
+            tasks.spawn("disk monitor", &shutdown_rx, async move {
                 crate::disk_monitor::start_disk_monitor(
                     db_path,
                     metrics,
@@ -5140,7 +5193,9 @@ impl Node {
             // Clone the validator so the spawn move closure doesn't consume
             // it — the RPC startup block below needs the same Arc (#672 M3).
             let n2c_tx_validator_for_spawn = n2c_tx_validator.clone();
-            tokio::spawn(async move {
+            #[cfg(test)]
+            let panic_for_test = self.panic_for_test.clone();
+            tasks.spawn("node-to-client server", &shutdown_rx, async move {
                 let n2c_tx_validator = n2c_tx_validator_for_spawn;
                 let mut shutdown = n2c_shutdown_rx;
                 // Track spawned connection handlers so we can abort them on
@@ -5186,9 +5241,7 @@ impl Node {
                                     conn_metrics
                                         .n2c_connections_total
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    conn_metrics
-                                        .n2c_connections_active
-                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let active = ActiveN2cConnection::new(conn_metrics.clone());
 
                                     let qh = n2c_query_handler.clone();
                                     let bp = n2c_block_provider.clone();
@@ -5200,23 +5253,27 @@ impl Node {
                                     let rb_rx = n2c_rollback_ann_tx.subscribe();
                                     let magic = n2c_network_magic;
                                     let queries = n2c_answered_queries.clone();
+                                    #[cfg(test)]
+                                    let panics = panic_for_test.clone();
 
                                     let handle = tokio::spawn(async move {
                                         // permit is held for the duration of the connection
                                         // and released (dropping the OwnedSemaphorePermit)
                                         // when the task exits.
+                                        // The same for the count of active ones,
+                                        // also when the task panics or is aborted.
                                         let _permit = permit;
+                                        let _active = active;
+                                        #[cfg(test)]
+                                        panics.in_connection();
                                         if let Err(e) = Self::handle_n2c_connection(
                                             stream, magic, qh, bp, mp, tv, ledger, ann_rx,
-                                            rb_rx, metrics.clone(), queries,
+                                            rb_rx, metrics, queries,
                                         )
                                         .await
                                         {
                                             debug!("N2C connection ended: {e}");
                                         }
-                                        metrics
-                                            .n2c_connections_active
-                                            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                                     });
                                     conn_handles.push(handle);
 
@@ -5290,7 +5347,7 @@ impl Node {
         // `caffeinate -dimsu` to prevent App Nap from suspending the process.
         {
             let mut heartbeat_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            tasks.spawn("freeze watchdog", &shutdown_rx, async move {
                 let mut interval = tokio::time::interval(HEARTBEAT_TICK);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 let mut last_tick = std::time::Instant::now();
@@ -5339,7 +5396,7 @@ impl Node {
             let watchdog_metrics = self.metrics.clone();
             let watchdog_shutdown_tx = shutdown_tx.clone();
             let mut watchdog_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            tasks.spawn("apply watchdog", &shutdown_rx, async move {
                 use std::sync::atomic::Ordering;
                 let mut interval = tokio::time::interval(APPLY_STALL_CHECK_INTERVAL);
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -5549,7 +5606,7 @@ impl Node {
                 let re_peers = detailed_peers.clone();
                 let re_groups = self.topology.local_roots.clone();
                 let mut re_shutdown = shutdown_rx.clone();
-                tokio::spawn(async move {
+                tasks.spawn("DNS re-resolution", &shutdown_rx, async move {
                     let resolver: Box<dyn DnsResolver> = match HickoryDnsResolver::new() {
                         Ok(r) => Box::new(r),
                         Err(_) => Box::new(NoopDnsResolver),
@@ -5696,7 +5753,9 @@ impl Node {
                 Some(startup) => startup.finish().await,
                 None => None,
             };
-            tokio::spawn(async move {
+            // It may end: a node that cannot listen for SIGHUP says so and runs on,
+            // it only reloads nothing.
+            tasks.spawn_may_end("SIGHUP handler", async move {
                 let (mut hup, mut held) = match from_startup {
                     Some(listener) => listener,
                     None => match signal::unix::signal(signal::unix::SignalKind::hangup()) {
@@ -5968,11 +6027,14 @@ impl Node {
                 .tip_broadcaster
                 .clone()
                 .expect("tip_broadcaster initialised by the fallback above");
-            let _tip_forwarder = crate::rpc_adapter::spawn_tip_forwarder(
+            let tip_forwarder = crate::rpc_adapter::spawn_tip_forwarder(
                 broadcaster,
                 tip_publisher,
                 shutdown_rx.clone(),
             );
+            tasks.spawn("gRPC tip feed", &shutdown_rx, async move {
+                linked_task::joined(tip_forwarder).await;
+            });
             let mempool_feed = dugite_rpc::MempoolFeed::new(self.mempool.tx_events());
             let rpc_shutdown_rx = shutdown_rx.clone();
             let rpc_cfg_arc = Arc::new(rpc_cfg);
@@ -5991,11 +6053,13 @@ impl Node {
                         local_addr = %handle.local_addr,
                         "dugite-rpc: UTxO RPC server bound and accepting connections",
                     );
-                    // We deliberately drop the handle here — the server
-                    // task is rooted by tokio's task tree and shuts down
-                    // cooperatively when shutdown_rx fires. M1.B may
-                    // promote this to a Node field if graceful
-                    // drain-on-error becomes useful.
+                    // The server shuts down when shutdown_rx fires; nothing
+                    // here waits for that.
+                    tasks.spawn("gRPC server", &shutdown_rx, async move {
+                        if let Some(Err(e)) = linked_task::joined(handle.join).await {
+                            error!("gRPC server failed: {e}");
+                        }
+                    });
                 }
                 Err(e) => {
                     error!(
@@ -6117,7 +6181,9 @@ impl Node {
             ));
 
             let n2n_inbound_tx = inbound_accept_tx.clone();
-            tokio::spawn(async move {
+            #[cfg(test)]
+            let panic_for_test = self.panic_for_test.clone();
+            tasks.spawn("node-to-node server", &shutdown_rx, async move {
                 let mut shutdown = n2n_shutdown_rx;
                 let mut accept_failures = crate::accept::AcceptFailures::new("N2N");
                 // Per-IP rate limiting (G1 sliding-window + A-002 concurrent-count)
@@ -6236,6 +6302,8 @@ impl Node {
                                     let tx = n2n_inbound_tx.clone();
                                     let cm = n2n_conn_mgr.clone();
                                     let queries = answered_queries.clone();
+                                    #[cfg(test)]
+                                    let panics = panic_for_test.clone();
 
                                     // G2: outer timeout guards against a peer
                                     // that holds the TCP stream open while
@@ -6246,39 +6314,48 @@ impl Node {
                                         // `permit` is held for the lifetime of this task.
                                         // Dropping it at end of scope releases the semaphore slot.
                                         let _permit = permit;
-                                        let start = std::time::Instant::now();
-                                        let result = tokio::time::timeout(
-                                            N2N_INBOUND_TASK_TIMEOUT,
-                                            PeerConnection::accept(
-                                                stream, peer_addr, magic, false, ps,
-                                            ),
-                                        )
-                                        .await;
-                                        match result {
-                                            Ok(Ok(conn)) => {
-                                                let rtt_ms =
-                                                    start.elapsed().as_secs_f64() * 1000.0;
-                                                let _ =
-                                                    tx.send(Ok((peer_addr, conn, rtt_ms))).await;
+                                        let handshake = async {
+                                            #[cfg(test)]
+                                            panics.in_connection();
+                                            let start = std::time::Instant::now();
+                                            let result = tokio::time::timeout(
+                                                N2N_INBOUND_TASK_TIMEOUT,
+                                                PeerConnection::accept(
+                                                    stream, peer_addr, magic, false, ps,
+                                                ),
+                                            )
+                                            .await;
+                                            match result {
+                                                Ok(Ok(conn)) => {
+                                                    let rtt_ms =
+                                                        start.elapsed().as_secs_f64() * 1000.0;
+                                                    let _ =
+                                                        tx.send(Ok((peer_addr, conn, rtt_ms))).await;
+                                                }
+                                                // The slot and the per-IP entry go
+                                                // free now, not when the peer closes.
+                                                Ok(Err(PeerConnectionError::Queried(_, query))) => {
+                                                    queries.leave_open(query);
+                                                }
+                                                Ok(Err(e)) => {
+                                                    let _ = tx
+                                                        .send(Err((peer_addr, e.to_string())))
+                                                        .await;
+                                                }
+                                                Err(_elapsed) => {
+                                                    warn!(
+                                                        %peer_addr,
+                                                        timeout_secs = N2N_INBOUND_TASK_TIMEOUT.as_secs(),
+                                                        "N2N inbound handshake timed out"
+                                                    );
+                                                }
                                             }
-                                            // The slot and the per-IP entry go
-                                            // free now, not when the peer closes.
-                                            Ok(Err(PeerConnectionError::Queried(_, query))) => {
-                                                queries.leave_open(query);
-                                            }
-                                            Ok(Err(e)) => {
-                                                let _ = tx
-                                                    .send(Err((peer_addr, e.to_string())))
-                                                    .await;
-                                            }
-                                            Err(_elapsed) => {
-                                                warn!(
-                                                    %peer_addr,
-                                                    timeout_secs = N2N_INBOUND_TASK_TIMEOUT.as_secs(),
-                                                    "N2N inbound handshake timed out"
-                                                );
-                                            }
-                                        }
+                                        };
+                                        // A panic (the hook has logged it) ends this
+                                        // connection only, and still frees its place.
+                                        let _ = std::panic::AssertUnwindSafe(handshake)
+                                            .catch_unwind()
+                                            .await;
                                         // Decrement per-IP counter on task exit.
                                         cm.remove_connection(&peer_addr).await;
                                     });
@@ -6312,7 +6389,7 @@ impl Node {
                 self.config.target_number_of_root_peers,
                 self.config.sync_target_number_of_root_peers,
             );
-            tokio::spawn(async move {
+            tasks.spawn("ledger peer discovery", &shutdown_rx, async move {
                 // Check every 5 minutes for new ledger peers
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
                 interval.tick().await; // skip first immediate tick
@@ -6550,7 +6627,7 @@ impl Node {
                      (PreSyncing/Syncing/CaughtUp) and density-based peer disconnection."
                 );
             }
-            tokio::spawn(async move {
+            tasks.spawn("GSM", &shutdown_rx, async move {
                 let mut shutdown = gsm_actor_shutdown;
                 tokio::select! {
                     _ = crate::gsm::run_gsm_actor(
@@ -6600,7 +6677,7 @@ impl Node {
             let status_csj = self.csj.clone();
             let status_min_blp = self.gsm_min_active_blp;
             let status_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            tasks.spawn("sync status", &shutdown_rx, async move {
                 let mut interval = tokio::time::interval(Duration::from_secs(1));
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 interval.tick().await; // skip first immediate tick
@@ -7639,6 +7716,9 @@ impl Node {
         // force-exit while the bounded post-loop drain (below) runs its own
         // 30s/120s timeouts. (Release pairs with the watchdog's Acquire load.)
         loop_broken.store(true, std::sync::atomic::Ordering::Release);
+        // The slot clock can end the loop without a signal or a halt. From here on
+        // the background tasks end as the node goes, which is no failure of theirs.
+        let _ = shutdown_tx.send(true);
 
         // Shut down all peer connections in parallel with a global timeout.
         // Each connection's shutdown() stops hot/warm protocols (up to 5s each)
@@ -8078,7 +8158,9 @@ impl Node {
     pub(crate) async fn halt_on_storage_failure(&self) {
         let mut failure = self.chain_db.read().await.storage_failure();
         let halt = self.ledger_halt.clone();
-        tokio::spawn(async move {
+        // It ends once it has halted the node.
+        let tasks = &self.linked_tasks;
+        tasks.spawn_may_end("storage watchdog", async move {
             if let Ok(failure) = failure.wait_for(|f| f.is_some()).await {
                 if let Some(failure) = failure.as_ref() {
                     halt_for_storage_failure(&halt, failure);
@@ -8124,7 +8206,9 @@ impl Node {
         let gsm = self.gsm_snapshot_rx.clone();
         let fragment = self.chain_fragment.clone();
         let needed = ledger_behind_ticks_needed(interval, timeout);
-        tokio::spawn(async move {
+        // It ends once it has halted the node.
+        let tasks = &self.linked_tasks;
+        tasks.spawn_may_end("ledger watchdog", async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut state = LedgerBehindTicks::default();
@@ -8297,6 +8381,13 @@ impl Node {
     pub(crate) async fn flush_chain_db_for_shutdown(&self) {
         let retain = self.flush_lag_retain().await;
         let mut db = self.chain_db.write().await;
+        // The task may have been changing the ChainDB. Nothing is written from it,
+        // and without the clean marker the next start checks what is on disk, as
+        // after a crash.
+        if self.linked_tasks.panicked() {
+            warn!("Not flushing the ChainDB: a task of the node panicked");
+            return;
+        }
         // `flush_k_deep_on_shutdown` is the k-deep flush from the ChainDB tip, on
         // the ChainDB's k, which is consensus's k (see `Node::new`); the retain
         // form keeps k blocks under the ledger tip instead.
@@ -14744,6 +14835,8 @@ mod ledger_anchor_tests;
 mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
+#[cfg(test)]
+mod linked_task_tests;
 #[cfg(test)]
 mod local_root_duplex_tests;
 #[cfg(test)]
