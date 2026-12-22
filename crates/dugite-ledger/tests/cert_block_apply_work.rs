@@ -37,17 +37,26 @@ static ALLOCATOR: Counting = Counting;
 /// Bytes allocated per tx of `kind`: a block of five less a block of one, over the four more, so
 /// that what a block allocates once is not in it. A block with the kind's first tx goes first,
 /// for the copies that a cloned ledger makes on its first change.
+///
+/// Each block's count is the smallest of three, each on its own clone of the ledger. The witness
+/// checks run on rayon's global pool, which the process's first block starts. Its threads
+/// allocate about 4 KiB each as they come up, on a loaded machine still while the next block is
+/// counted, and a dozen of them outweigh the four txs. Each starts once, so they cannot weigh on
+/// all three counts; what applying a block costs is in every one.
 fn bytes_per_tx(ls: &LedgerState, kind: Kind) -> usize {
-    let mut ls = ls.clone();
-    apply(&mut ls, vec![kind.1(0)]).unwrap_or_else(|e| panic!("{}: {e}", kind.0));
-    let mut block = |submitters: std::ops::Range<u32>| {
-        let txs = submitters.map(kind.1).collect();
-        let before = BYTES.load(Ordering::Relaxed);
-        apply(&mut ls, txs).unwrap_or_else(|e| panic!("{}: {e}", kind.0));
-        BYTES.load(Ordering::Relaxed) - before
-    };
-    let one = block(1..2);
-    let five = block(2..7);
+    let (mut one, mut five) = (usize::MAX, usize::MAX);
+    for _ in 0..3 {
+        let mut ls = ls.clone();
+        apply(&mut ls, vec![kind.1(0)]).unwrap_or_else(|e| panic!("{}: {e}", kind.0));
+        let mut block = |submitters: std::ops::Range<u32>| {
+            let txs = submitters.map(kind.1).collect();
+            let before = BYTES.load(Ordering::Relaxed);
+            apply(&mut ls, txs).unwrap_or_else(|e| panic!("{}: {e}", kind.0));
+            BYTES.load(Ordering::Relaxed) - before
+        };
+        one = one.min(block(1..2));
+        five = five.min(block(2..7));
+    }
     five.saturating_sub(one) / 4
 }
 
