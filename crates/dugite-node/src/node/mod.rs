@@ -15360,7 +15360,7 @@ mod tests {
             "Network": "Testnet",
             "NetworkMagic": 2,
             "ByronGenesisFile": "preview-byron-genesis.json",
-            "ByronGenesisHash": "81cf23542e33d64c541699926c2b5e6e9c286583f0c8a3fb5f22ea7b352dd174",
+            "ByronGenesisHash": "83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761",
             "ShelleyGenesisFile": "preview-shelley-genesis.json",
             "ShelleyGenesisHash": "363498d1024f84bb39d3fa9593ce391483cb40d479b87233f868d6e57c3a400d"
         }"#;
@@ -15368,7 +15368,7 @@ mod tests {
         let config: NodeConfig = serde_json::from_str(json).unwrap();
         assert_eq!(
             config.byron_genesis_hash.as_deref(),
-            Some("81cf23542e33d64c541699926c2b5e6e9c286583f0c8a3fb5f22ea7b352dd174")
+            Some("83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761")
         );
         assert_eq!(
             config.shelley_genesis_hash.as_deref(),
