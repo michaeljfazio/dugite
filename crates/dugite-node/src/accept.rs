@@ -44,13 +44,35 @@ impl LogLimit {
 }
 
 /// Whether `accept` failed because of the one connection it was to return. The
-/// next call then returns the next connection.
+/// next call then returns the next connection. A remote party can cause such an
+/// error at will, so one that is missing here lets it hold up all others.
 fn is_of_one_connection(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
-    matches!(
-        error.kind(),
-        ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted
-    )
+    use std::io::ErrorKind::{
+        ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted, InvalidInput,
+    };
+    match error.raw_os_error() {
+        // macOS: if the remote party has reset the connection, `accept` can succeed
+        // without an address. mio makes this error of it. EINVAL has the same kind,
+        // but a code: the socket does not listen, and that lasts.
+        None if error.kind() == InvalidInput => true,
+        // accept(2) on Linux passes on the network errors that wait on the new
+        // connection, and says to treat them like EAGAIN.
+        #[cfg(target_os = "linux")]
+        Some(
+            libc::ENETDOWN
+            | libc::EPROTO
+            | libc::ENOPROTOOPT
+            | libc::EHOSTDOWN
+            | libc::ENONET
+            | libc::EHOSTUNREACH
+            | libc::EOPNOTSUPP
+            | libc::ENETUNREACH,
+        ) => true,
+        _ => matches!(
+            error.kind(),
+            ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted
+        ),
+    }
 }
 
 /// The failures of one accept loop.
@@ -109,8 +131,78 @@ mod tests {
     fn only_an_error_of_one_connection_is_passed_over_without_a_pause() {
         let is = |code| is_of_one_connection(&std::io::Error::from_raw_os_error(code));
         assert!(is(libc::ECONNABORTED) && is(libc::ECONNRESET) && is(libc::EINTR));
-        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+        for code in [
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+            libc::ENOMEM,
+            libc::EINVAL,
+            // No error has this code.
+            9999,
+        ] {
             assert!(!is(code), "{code}");
+        }
+        #[cfg(target_os = "linux")]
+        for code in [
+            libc::ENETDOWN,
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::EHOSTDOWN,
+            libc::ENONET,
+            libc::EHOSTUNREACH,
+            libc::EOPNOTSUPP,
+            libc::ENETUNREACH,
+        ] {
+            assert!(is(code), "{code}");
+        }
+        let without_code = |kind: std::io::ErrorKind| is_of_one_connection(&kind.into());
+        assert!(without_code(std::io::ErrorKind::InvalidInput));
+        assert!(!without_code(std::io::ErrorKind::Other));
+    }
+
+    /// A client that resets its connection before it is accepted must not hold up
+    /// the next one.
+    #[tokio::test]
+    async fn a_connection_reset_before_accept_does_not_delay_the_next_one() {
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = match tokio::net::TcpListener::bind(address).await {
+                Ok(listener) => listener,
+                // A Linux host can be without IPv6.
+                Err(e) if cfg!(target_os = "linux") && address.starts_with('[') => {
+                    eprintln!("not tested with {address}: {e}");
+                    continue;
+                }
+                Err(e) => panic!("{address}: {e}"),
+            };
+            let server = listener.local_addr().unwrap();
+            for _ in 0..5 {
+                let client = std::net::TcpStream::connect(server).unwrap();
+                let socket = socket2::SockRef::from(&client);
+                socket.set_linger(Some(Duration::ZERO)).unwrap();
+            }
+            // The resets have to arrive before `accept`.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let client = std::net::TcpStream::connect(server).unwrap();
+            let client = client.local_addr().unwrap();
+
+            let (start, mut failed) = (Instant::now(), 0);
+            let mut failures = AcceptFailures::new("test");
+            loop {
+                match failures.pause_before(listener.accept()).await {
+                    Ok((_, peer)) if peer == client => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        failed += 1;
+                        failures.note(&e);
+                    }
+                }
+            }
+            let waited = start.elapsed();
+            assert!(waited < ACCEPT_PAUSE / 2, "{address}: {waited:?}");
+            // Without a failure this shows nothing. Only macOS with IPv6 has them.
+            if cfg!(target_os = "macos") && address.starts_with('[') {
+                assert!(failed > 0, "{address}: no `accept` failed");
+            }
         }
     }
 
