@@ -3315,10 +3315,13 @@ impl QueryCmd {
                 testnet_magic,
                 stake_pool_id,
             } => {
+                let wanted = stake_pool_id
+                    .map(|id| super::credential::resolve_pool_id(None, None, None, Some(&id)))
+                    .transpose()?;
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
                 let result = client
-                    .query_stake_snapshot()
+                    .query_stake_snapshots_for_pools(wanted.as_slice())
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query stake snapshot: {e}"))?;
 
@@ -3370,23 +3373,13 @@ impl QueryCmd {
                 println!("Total Go Stake:   {} ADA", total_go / 1_000_000);
                 println!("Pools: {}", pools.len());
 
-                // Filter by pool ID if provided
-                let filtered: Vec<_> = if let Some(ref pool_id) = stake_pool_id {
-                    pools
-                        .iter()
-                        .filter(|(id, _, _, _)| id.contains(pool_id))
-                        .collect()
-                } else {
-                    pools.iter().collect()
-                };
-
-                if !filtered.is_empty() {
+                if !pools.is_empty() {
                     println!(
                         "\n{:<58} {:>16} {:>16} {:>16}",
                         "Pool ID", "Mark (ADA)", "Set (ADA)", "Go (ADA)"
                     );
                     println!("{}", "-".repeat(108));
-                    for (id, mark, set, go) in &filtered {
+                    for (id, mark, set, go) in &pools {
                         println!(
                             "{id:<58} {:>16} {:>16} {:>16}",
                             mark / 1_000_000,

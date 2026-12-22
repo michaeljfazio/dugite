@@ -594,6 +594,7 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
     let one = "11".repeat(28);
     let two = "22".repeat(28);
     let (one, two) = (one.as_str(), two.as_str());
+    let bech32 = "pool1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zdqn7r6";
     let id = "--stake-pool-id";
     for (args, query) in [
         (
@@ -606,6 +607,14 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
         ),
         (vec!["pool-state", "--all-stake-pools"], "821380".into()),
         (vec!["stake-snapshot"], "821480".into()),
+        (
+            vec!["stake-snapshot", id, one],
+            format!("821481d9010281581c{one}"),
+        ),
+        (
+            vec!["stake-snapshot", id, bech32],
+            format!("821481d9010281581c{one}"),
+        ),
         (
             vec!["spo-stake-distribution", "--spo-key-hash", one],
             format!("82181ed9010281581c{one}"),
