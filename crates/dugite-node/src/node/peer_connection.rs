@@ -33,6 +33,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -408,6 +409,36 @@ pub struct PeerConnection {
     /// Server protocol tasks (ChainSync, BlockFetch, TxSubmission2, KeepAlive, PeerSharing responders).
     /// Always populated — server protocols run on all connections so remote peers can pull blocks.
     server_tasks: Vec<(&'static str, JoinHandle<()>, CancellationToken)>,
+
+    /// What the peer does with the connection.
+    remote_use: Arc<watch::Sender<RemoteUse>>,
+
+    /// Our governor has taken this connection: we dialled it, or promoted the
+    /// peer to hot on it (`acquireOutboundConnection` in Haskell). It is then
+    /// the governor's to give up, whether or not the peer uses it.
+    in_our_use: bool,
+}
+
+/// What the peer does with a connection, as the inbound governor counts it
+/// (ouroboros-network 2.1.1.0 `InboundGovernor.hs` `inboundGovernorMuxTracer`):
+/// a responder runs from its start, on the first bytes the peer sends, to its
+/// clean end.
+struct RemoteUse {
+    running: usize,
+    /// How many times the peer has started a responder.
+    starts: u64,
+    /// Since when `running` is 0 (`RemoteIdle`, the initial state).
+    idle_since: tokio::time::Instant,
+}
+
+impl RemoteUse {
+    fn new() -> Arc<watch::Sender<Self>> {
+        Arc::new(watch::Sender::new(Self {
+            running: 0,
+            starts: 0,
+            idle_since: tokio::time::Instant::now(),
+        }))
+    }
 }
 
 impl Drop for PeerConnection {
@@ -481,10 +512,27 @@ pub type ServerProtocolTaskFn = Arc<
 ///
 /// Legitimate Hot->Warm->Hot churn runs at roughly one demotion per tens of
 /// seconds. A peer that can make us re-arm a route hundreds of times a second
-/// is spamming `MsgDone`, and each re-arm allocates a fresh ingress channel.
-/// Upstream needs no such guard because its re-arm is lazy (`StartOnDemand`
-/// costs nothing until a byte arrives); dugite's spawns a task, so it does.
+/// is spamming `MsgDone`. Upstream has no such guard.
 const SERVER_RESTART_BURST: u32 = 64;
+
+/// How long after its end the KeepAlive responder does not start with another
+/// one, only on its own data.
+///
+/// The inbound governor hears of the end from the mux and then arms KeepAlive
+/// again (`MiniProtocolTerminated`, ouroboros-network 2.1.1.0
+/// `InboundGovernor.hs` L465-470). Meanwhile the mux starts the responders for
+/// which data has come (`EventStartOnDemand`, network-mux 1.2.0.0 `Mux.hs`
+/// L750-763), without KeepAlive. That matters whenever a cardano-node gives us
+/// up: it ends all its clients in one transaction (`closePeerConnection`,
+/// `PeerStateActions.hs` L1057-1061), and one that was never used, such as
+/// PeerSharing, starts our responder with its `MsgDone`. KeepAlive would start
+/// too, with no client behind it, and fail the connection after 97 s.
+///
+/// Our responders are tasks of their own, with no queue that orders the two
+/// events, so this is a time. The messages leave the peer together: a second
+/// covers a retransmission of the later one. It is below the 5 s after which an
+/// unused connection is closed.
+const KEEPALIVE_REARM_DELAY: Duration = Duration::from_secs(1);
 
 /// Window over which [`SERVER_RESTART_BURST`] is measured.
 const SERVER_RESTART_WINDOW: Duration = Duration::from_secs(10);
@@ -691,6 +739,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: true,
         })
     }
 
@@ -893,6 +943,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: false,
         })
     }
 
@@ -1150,9 +1202,8 @@ impl PeerConnection {
     /// and an orphaned ingress queue eventually overruns and kills the mux
     /// anyway.
     ///
-    /// Re-arming uses [`MuxHandle::resubscribe`], the same mechanism already
-    /// used for initiator-side Hot->Warm recovery; only the responder half was
-    /// missing.
+    /// The responder gets its channel back for the next run, with what the peer
+    /// has sent meanwhile ([`MuxChannel::lend`]).
     pub fn start_server_protocols(
         &mut self,
         chainsync_server_fn: ServerProtocolTaskFn,
@@ -1194,6 +1245,9 @@ impl PeerConnection {
             ),
         ];
 
+        // The peer's idle time counts from when it can be served.
+        self.remote_use
+            .send_modify(|remote| remote.idle_since = tokio::time::Instant::now());
         for (label, protocol_id, factory, channel) in specs {
             let channel = channel.ok_or(PeerConnectionError::ChannelUnavailable(label))?;
             let task_token = self.server_cancel.child_token();
@@ -1202,11 +1256,11 @@ impl PeerConnection {
                 protocol_id,
                 factory,
                 channel,
-                self.mux_resubscribe.clone(),
                 task_token.clone(),
                 self.cancel.clone(),
                 self.mux_handle.abort_handle(),
                 self.addr,
+                Arc::clone(&self.remote_use),
             );
             self.server_tasks.push((label, handle, task_token));
         }
@@ -1236,19 +1290,66 @@ impl PeerConnection {
         protocol_id: u16,
         factory: ServerProtocolTaskFn,
         initial_channel: MuxChannel,
-        mux_resubscribe: MuxHandle,
         task_token: CancellationToken,
         conn_cancel: CancellationToken,
         mux_abort: tokio::task::AbortHandle,
         addr: SocketAddr,
+        remote_use: Arc<watch::Sender<RemoteUse>>,
     ) -> JoinHandle<()> {
+        let mut any_started = remote_use.subscribe();
         tokio::spawn(async move {
             let mut channel = initial_channel;
             let mut window_start = Instant::now();
             let mut restarts_in_window: u32 = 0;
+            // When KeepAlive starts with the others again.
+            let mut rearmed_at = None;
 
             loop {
-                match (factory)(channel, task_token.clone()).await {
+                // Responders start on demand (cardano-diffusion 1.4.1.0
+                // `NodeToNode.hs` L268-335): on the peer's first bytes, and
+                // KeepAlive, a `StartOnDemandAny`, also when any other one
+                // starts. A time limit on the peer's first message therefore
+                // does not run while the peer runs nothing.
+                let on_any = protocol_id == PROTOCOL_N2N_KEEPALIVE;
+                let by_peer = tokio::select! {
+                    biased;
+                    _ = task_token.cancelled() => return,
+                    data = channel.wait_for_data() => {
+                        if let Err(e) = data {
+                            debug!(%addr, protocol = label, error = %e, "connection closed");
+                            conn_cancel.cancel();
+                            mux_abort.abort();
+                            return;
+                        }
+                        true
+                    }
+                    () = async {
+                        let seen = match rearmed_at {
+                            // None, even if another responder has started
+                            // before this task first runs.
+                            None => 0,
+                            Some(at) => {
+                                tokio::time::sleep_until(at).await;
+                                any_started.borrow_and_update().starts
+                            }
+                        };
+                        let _ = any_started.wait_for(|remote| remote.starts != seen).await;
+                    }, if on_any => false,
+                };
+                remote_use.send_modify(|remote| {
+                    remote.running += 1;
+                    remote.starts += u64::from(by_peer);
+                });
+                let (lent, mut returned) = channel.lend();
+                let outcome = (factory)(lent, task_token.clone()).await;
+                remote_use.send_modify(|remote| {
+                    remote.running -= 1;
+                    if remote.running == 0 {
+                        remote.idle_since = tokio::time::Instant::now();
+                    }
+                });
+                rearmed_at = Some(tokio::time::Instant::now() + KEEPALIVE_REARM_DELAY);
+                match outcome {
                     ServerProtocolOutcome::Cancelled => {
                         debug!(%addr, protocol = label, "server protocol cancelled");
                         return;
@@ -1293,25 +1394,21 @@ impl PeerConnection {
                             return;
                         }
 
-                        // Between the responder returning and the swap below,
-                        // frames for this route land on the dropped receiver
-                        // and are discarded. The window is a few microseconds
-                        // and the peer has just said it is done with this
-                        // mini-protocol, so it cannot legitimately be sending;
-                        // upstream's `StartOnDemand` re-arm has the same shape.
-                        match mux_resubscribe.resubscribe(protocol_id, Direction::ResponderDir) {
-                            Some(fresh) => {
+                        // What the peer has sent after its `MsgDone` starts
+                        // the next run.
+                        match returned.try_recv() {
+                            Ok(same) => {
                                 debug!(
                                     %addr,
                                     protocol = label,
                                     "responder re-armed after client MsgDone \
                                      (InboundGovernor TrResponderRestarted)"
                                 );
-                                channel = fresh;
+                                channel = same;
                             }
-                            None => {
-                                // The route is not registered, so it cannot be
-                                // re-armed and would be silent from here on.
+                            Err(_) => {
+                                // The responder has kept the channel, so the
+                                // route would be silent from here on.
                                 // Silence is the one outcome that is never
                                 // acceptable: kill the connection instead.
                                 warn!(
@@ -1400,6 +1497,25 @@ impl PeerConnection {
         // Abort the mux task (drops the bearer, closing the TCP connection).
         self.mux_handle.abort();
         let _ = (&mut self.mux_handle).await;
+    }
+
+    /// Our governor takes this connection.
+    pub fn take_into_use(&mut self) {
+        self.in_our_use = true;
+    }
+
+    /// Whether neither side uses this connection, and the peer has not for
+    /// `idle_timeout`.
+    pub fn unused_for(&self, idle_timeout: Duration) -> bool {
+        let remote = self.remote_use.borrow();
+        !self.in_our_use && remote.running == 0 && remote.idle_since.elapsed() >= idle_timeout
+    }
+
+    /// How many responders run, and how many the peer has started.
+    #[cfg(test)]
+    pub fn responders(&self) -> (usize, u64) {
+        let remote = self.remote_use.borrow();
+        (remote.running, remote.starts)
     }
 
     /// Check if the underlying mux is still running.
@@ -1563,6 +1679,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: direction == PeerConnectionDirection::Outbound,
         }
     }
 
@@ -1630,6 +1748,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: true,
         }
     }
 
@@ -1699,6 +1819,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: false,
         }
     }
 
@@ -1793,6 +1915,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: direction == PeerConnectionDirection::Outbound,
         }
     }
 }
@@ -1830,6 +1954,73 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const MAGIC: u64 = 764_824_073;
+
+    /// Let every task that can run do so. The runtime has one thread.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A responder that counts its starts and then waits.
+    fn counting_responder(starts: &Arc<std::sync::atomic::AtomicUsize>) -> ServerProtocolTaskFn {
+        let starts = Arc::clone(starts);
+        Arc::new(move |_channel, cancel: CancellationToken| {
+            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                cancel.cancelled().await;
+                ServerProtocolOutcome::Cancelled
+            }) as Pin<Box<dyn Future<Output = ServerProtocolOutcome> + Send>>
+        })
+    }
+
+    /// Responders start when the peer first uses them. KeepAlive is
+    /// `StartOnDemandAny` (cardano-diffusion 1.4.1.0 `NodeToNode.hs` L320): it
+    /// starts with the first of any of them, and its 97 s limit counts from
+    /// there, so a connection on which the peer runs nothing does not run into
+    /// it.
+    #[tokio::test]
+    async fn responders_start_when_the_peer_first_uses_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer, conn) = tokio::join!(
+            PeerConnection::connect(addr, MAGIC, false, false, None, None),
+            async {
+                let (stream, peer) = listener.accept().await.unwrap();
+                PeerConnection::accept(stream, peer, MAGIC, false, false).await
+            }
+        );
+        let (peer, mut conn) = (peer.unwrap(), conn.unwrap());
+        let counts: [Arc<std::sync::atomic::AtomicUsize>; 5] = Default::default();
+        let [cs, bf, tx, ka, ps] = counts.each_ref().map(counting_responder);
+        conn.start_server_protocols(cs, bf, tx, ka, ps).unwrap();
+        let starts = || {
+            counts
+                .each_ref()
+                .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+        };
+
+        settle().await;
+        assert_eq!(starts(), [0; 5], "started before the peer sent anything");
+
+        let chainsync = peer.chainsync_client_channel.as_ref().unwrap();
+        chainsync.send(vec![0x81, 0x00]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while starts()[0] == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("chainsync starts");
+        settle().await;
+        assert_eq!(
+            starts(),
+            [1, 0, 0, 1, 0],
+            "chainsync, blockfetch, txsubmission, keepalive, peersharing"
+        );
+    }
 
     /// #924: a failed inbound handshake must CLOSE the socket.
     ///

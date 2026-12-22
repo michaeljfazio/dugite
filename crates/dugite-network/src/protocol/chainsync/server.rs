@@ -157,6 +157,11 @@ pub const CHAINSYNC_MUST_REPLY_TIMEOUT_MIN: Duration = Duration::from_secs(601);
 /// [`CHAINSYNC_MUST_REPLY_TIMEOUT_MIN`]).  Issue #701.
 pub const CHAINSYNC_MUST_REPLY_TIMEOUT_MAX: Duration = Duration::from_secs(911);
 
+/// How long a client has to send its next request: `defaultChainSyncIdleTimeout`
+/// (cardano-diffusion 1.4.1.0 `Diffusion/Configuration.hs` L80-81), the `StIdle`
+/// limit of `timeLimitsChainSync`.
+const CHAINSYNC_IDLE_TIME_LIMIT: Duration = Duration::from_secs(3373);
+
 /// Encode the `MsgRollForward` payload for N2N ChainSync: extract just the
 /// block header and HFC-wrap it.  Wraps [`extract_header_for_chainsync`]'s
 /// `String` error into a [`ProtocolError::CborDecode`] to match the
@@ -187,9 +192,7 @@ impl ChainSyncServer {
     /// `[601 s, 911 s]` to match Haskell's `ouroboros-network` ChainSync
     /// codec timeout policy.
     pub fn new() -> Self {
-        Self {
-            core: ServeCore::new(n2n_payload_encoder, "ChainSync"),
-        }
+        Self::with_core(ServeCore::new(n2n_payload_encoder, "ChainSync"))
     }
 
     /// Test/explicit-timeout constructor.  Production code should call
@@ -197,9 +200,16 @@ impl ChainSyncServer {
     /// pin the timeout to a known small value.
     #[doc(hidden)]
     pub fn new_with_timeout(must_reply_timeout: Duration) -> Self {
-        Self {
-            core: ServeCore::new_with_timeout(must_reply_timeout, n2n_payload_encoder, "ChainSync"),
-        }
+        Self::with_core(ServeCore::new_with_timeout(
+            must_reply_timeout,
+            n2n_payload_encoder,
+            "ChainSync",
+        ))
+    }
+
+    fn with_core(mut core: ServeCore) -> Self {
+        core.idle_time_limit = Some(CHAINSYNC_IDLE_TIME_LIMIT);
+        Self { core }
     }
 
     /// Configured `StMustReply` timeout (exposed for diagnostics / tests).
@@ -536,6 +546,30 @@ mod tests {
         let done = encode_message(&ChainSyncMessage::MsgDone);
         ingress_tx.send(Bytes::from(done)).await.unwrap();
         handle.await.unwrap().unwrap();
+    }
+
+    /// `timeLimitsChainSync` (cardano-diffusion 1.4.1.0
+    /// `ChainSync/Codec/TimeLimits.hs` L62-66) gives a client 3373 s
+    /// (`defaultChainSyncIdleTimeout`) to send its next request.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_client_is_given_3373_seconds() {
+        let (mut channel, _egress_rx, _ingress_tx) = make_test_channel();
+        let provider = MockBlockProvider { blocks: vec![] };
+        let (ann_tx, _) = broadcast::channel(16);
+        let (rb_tx, _) = broadcast::channel(16);
+        let mut server = ChainSyncServer::new();
+        let run = server.run(
+            &mut channel,
+            &provider,
+            ann_tx.subscribe(),
+            rb_tx.subscribe(),
+        );
+        let start = tokio::time::Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(10_000), run)
+            .await
+            .expect("the responder waits forever");
+        assert!(end.is_err());
+        assert_eq!(start.elapsed().as_secs(), 3373);
     }
 
     /// A Byron EBB shares its absolute slot with the first main block of the

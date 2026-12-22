@@ -61,15 +61,13 @@ const RESERVED_PROTOCOL_ID: u16 = 1;
 /// This timeout applies ONLY to in-progress SDU reads — NOT to idle waits.
 /// Matching Haskell's two-phase bearer read design:
 ///
-/// - **Phase 1 (header):** block indefinitely waiting for the next SDU header.
-///   The Haskell mux (`Bearer/Socket.hs`) calls `recvAtMost True msHeaderLength`
-///   with NO timeout, allowing mini-protocols to have arbitrarily long idle
-///   periods (e.g., ChainSync waiting at tip, KeepAlive intervals).
+/// - **Phase 1:** wait for the first bytes of the next SDU with no timeout
+///   (`recvAtMost WaitingOnNextHeader`), so mini-protocols can have long idle
+///   periods.
 ///
-/// - **Phase 2 (payload):** once a header arrives, the payload MUST follow
-///   within `sduTimeout` (30 seconds). This enforces a minimum transfer rate
-///   of ~17 kbps (max SDU = 65543 bytes × 8 bits / 30s ≈ 17 kbps), matching
-///   the Haskell spec comment in `ConnectionHandler.hs`.
+/// - **Phase 2:** the rest of the SDU, header and payload, must follow within
+///   `sduTimeout` (`withSDUTimeout (recvRem h0)`, network-mux 1.2.0.0
+///   `Bearer/Socket.hs` L398-401).
 ///
 /// The mux relies on KeepAlive (10-second pings) for TCP liveness detection,
 /// NOT on SDU read timeouts. An idle connection is perfectly valid — it just
@@ -120,16 +118,11 @@ impl IngressTask {
             > + Send,
     {
         loop {
-            // Phase 1: Wait indefinitely for the 8-byte SDU header.
-            //
-            // Matching Haskell's `Bearer/Socket.hs`: the first recv has NO
-            // timeout, blocking until the remote peer sends the next SDU.
-            // This is correct because idle connections are valid — mini-protocols
-            // can have arbitrarily long pauses (ChainSync at tip waiting for
-            // blocks, KeepAlive 10-second intervals, etc.). The mux never
-            // spontaneously closes an idle connection; liveness is handled by
-            // the KeepAlive protocol and OS-level TCP keepalive.
-            let header_bytes = match read_fn(HEADER_SIZE).await {
+            // Phase 1: wait for the first byte of the next SDU, with no
+            // timeout. An idle connection is valid here (ChainSync at the tip,
+            // the time between two pings): the time limits of the
+            // mini-protocols and the idle timeout of the connection decide.
+            let mut header_bytes = match read_fn(1).await {
                 Ok(bytes) => bytes,
                 Err(BearerError::ConnectionReset) => {
                     tracing::debug!("mux ingress: bearer connection reset (clean EOF)");
@@ -140,6 +133,16 @@ impl IngressTask {
                     return Err(MuxError::Bearer(e));
                 }
             };
+
+            // Phase 2: the rest of the SDU must follow within `sduTimeout`
+            // (30 s), header and payload together.
+            let deadline = tokio::time::Instant::now() + SDU_READ_TIMEOUT;
+            header_bytes.extend(
+                tokio::time::timeout_at(deadline, read_fn(HEADER_SIZE - 1))
+                    .await
+                    .map_err(|_| MuxError::SduReadTimeout)?
+                    .map_err(MuxError::Bearer)?,
+            );
 
             let header = decode_header(header_bytes[..8].try_into().expect("read exact 8 bytes"));
 
@@ -155,13 +158,8 @@ impl IngressTask {
                 });
             }
 
-            // Phase 2: Read the payload with sduTimeout (30s).
-            //
-            // Once the header has arrived, the payload MUST follow within
-            // 30 seconds. This enforces a minimum transfer rate and detects
-            // stalled mid-SDU transfers (e.g., half-open TCP connections).
             let payload = if header.payload_length > 0 {
-                tokio::time::timeout(SDU_READ_TIMEOUT, read_fn(header.payload_length as usize))
+                tokio::time::timeout_at(deadline, read_fn(header.payload_length as usize))
                     .await
                     .map_err(|_| MuxError::SduReadTimeout)?
                     .map_err(MuxError::Bearer)?
@@ -821,29 +819,21 @@ mod tests {
 
         let task = IngressTask::new(routes);
 
-        // First call returns a valid header (8 bytes), second call (payload) never resolves.
-        let call_count = Arc::new(AtomicUsize::new(0));
-        let call_count_clone = call_count.clone();
-
+        // The bearer has a header for a payload of 100 bytes, and then stalls.
+        let mut wire = crate::mux::segment::encode_header(&crate::mux::segment::SduHeader {
+            timestamp: 0,
+            protocol_id: 2,
+            direction: Direction::InitiatorDir,
+            payload_length: 100,
+        })
+        .to_vec();
         let result = task
             .run(move |n: usize| {
-                let count = call_count_clone.clone();
+                let data = (n <= wire.len()).then(|| wire.drain(..n).collect::<Vec<u8>>());
                 Box::pin(async move {
-                    let c = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    if c == 0 {
-                        // First call: return a valid SDU header for protocol 2,
-                        // InitiatorDir, with payload_length=100
-                        assert_eq!(n, 8);
-                        let header = crate::mux::segment::SduHeader {
-                            timestamp: 0,
-                            protocol_id: 2,
-                            direction: Direction::InitiatorDir,
-                            payload_length: 100,
-                        };
-                        Ok(crate::mux::segment::encode_header(&header).to_vec())
-                    } else {
-                        // Second call (payload): never resolves — stalled transfer
-                        std::future::pending::<Result<Vec<u8>, BearerError>>().await
+                    match data {
+                        Some(data) => Ok(data),
+                        None => std::future::pending().await,
                     }
                 })
             })
@@ -854,5 +844,31 @@ mod tests {
             matches!(result, Err(MuxError::SduReadTimeout)),
             "expected SduReadTimeout on stalled payload, got: {result:?}"
         );
+    }
+
+    /// A header must be complete 30 s after its first byte: `withSDUTimeout
+    /// (recvRem h0)` (network-mux 1.2.0.0 `Bearer/Socket.hs` L398-401).
+    #[tokio::test]
+    async fn a_header_begun_and_never_finished_is_given_30_seconds() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (peer, accepted) = tokio::join!(
+            tokio::net::TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let mut peer = peer.unwrap();
+        let mut mux =
+            crate::mux::Mux::new(crate::TcpBearer::new(accepted.unwrap().0).unwrap(), false);
+        let _channel = mux.subscribe(2, Direction::ResponderDir, 65536);
+        let mux = tokio::spawn(mux.run());
+        peer.write_all(&[0, 0, 0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(600), mux)
+            .await
+            .expect("the mux waits forever for the rest of the header");
+        assert!(end.unwrap().is_err());
+        assert!((29..=31).contains(&start.elapsed().as_secs()));
     }
 }

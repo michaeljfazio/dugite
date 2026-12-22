@@ -23,6 +23,27 @@ pub mod local_state_query;
 
 // All protocol modules are now implemented.
 
+/// Receive the peer's next message, which has to be complete within `limit`.
+///
+/// Haskell runs every N2N responder with a time limit for each state in which
+/// the peer has the turn (`runPeerWithLimits`, `ProtocolTimeLimits`); a state
+/// that is `waitForever` there uses [`MuxChannel::recv`](crate::MuxChannel::recv).
+pub(crate) async fn recv_within(
+    channel: &mut crate::mux::channel::MuxChannel,
+    protocol: &'static str,
+    state: &'static str,
+    limit: std::time::Duration,
+) -> Result<Vec<u8>, crate::error::ProtocolError> {
+    match tokio::time::timeout(limit, channel.recv()).await {
+        Ok(message) => message.map_err(Into::into),
+        Err(_) => Err(crate::error::ProtocolError::ExceededTimeLimit {
+            protocol,
+            state,
+            limit,
+        }),
+    }
+}
+
 // ─── Shared HFC helpers ───
 
 /// CBOR tag number for embedded CBOR (RFC 7049 §2.4.4.1 / RFC 8949 §3.4.5.1).

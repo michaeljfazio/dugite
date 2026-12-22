@@ -7,7 +7,7 @@
 
 use socket2::{SockRef, Socket, TcpKeepalive};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 use super::Bearer;
@@ -292,14 +292,18 @@ impl Bearer for TcpBearer {
     ) {
         let (read_half, write_half) = self.stream.into_split();
         (
-            Box::new(TcpBearerReader(read_half)),
+            Box::new(TcpBearerReader(BufReader::with_capacity(
+                TCP_READ_BUFFER_SIZE,
+                read_half,
+            ))),
             Box::new(TcpBearerWriter(write_half)),
         )
     }
 }
 
-/// Read half of a split TCP bearer.
-struct TcpBearerReader(tokio::net::tcp::OwnedReadHalf);
+/// Read half of a split TCP bearer. Buffered: the mux reads a frame in three
+/// parts, the first of one byte.
+struct TcpBearerReader(BufReader<tokio::net::tcp::OwnedReadHalf>);
 
 #[async_trait::async_trait]
 impl super::BearerReader for TcpBearerReader {
