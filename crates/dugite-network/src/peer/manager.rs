@@ -232,8 +232,9 @@ impl PeerInfo {
     }
 
     /// `EstablishedPeers.delete` forgets when the peer may be activated and
-    /// asked for addresses.
+    /// asked for addresses. Whether it shares is agreed on per connection.
     fn left_established(&mut self) {
+        self.peer_sharing = false;
         self.next_activate_after = None;
         self.next_peer_share = None;
         self.deactivating = false;
@@ -394,6 +395,14 @@ impl PeerManager {
     /// A peer is being asked for addresses.
     pub fn peer_share_requested(&mut self, addr: &SocketAddr) {
         self.set_peer_share_time(addr, PEER_SHARE_RETRY_TIME);
+    }
+
+    /// The connection to an established peer can be used to ask it for
+    /// addresses (`peerConnToPeerSharing`).
+    pub fn peer_shares(&mut self, addr: &SocketAddr) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            peer.peer_sharing = true;
+        }
     }
 
     /// A peer that was asked for addresses did not answer, or wrongly.

@@ -242,10 +242,10 @@ The `DiffusionMode` config field controls how the node participates in the netwo
 
 ### Peer Sharing
 
-The PeerSharing mini-protocol enables gossip-based peer discovery. The node answers peers that ask for addresses, if both sides have it enabled: they agree on it in the handshake. A peer that asks without that agreement is disconnected. The node does not ask for addresses itself yet.
+The PeerSharing mini-protocol enables gossip-based peer discovery. The node exchanges addresses of known routable peers with the peers that have it enabled too: the two sides agree on it in the handshake, and without that agreement the node does not ask a peer, and disconnects one that asks.
 
 Peer sharing behaviour is auto-configured by default:
-- **Relays** — Peer sharing is enabled, and the node serves peer addresses.
+- **Relays** — Peer sharing is enabled, allowing the node to both request and serve peer addresses.
 - **Block producers** — Peer sharing is disabled (when `--shelley-kes-key` is provided) to avoid leaking the BP's network position.
 
 Override with the `PeerSharing` config field (`true`/`false`) if needed.
