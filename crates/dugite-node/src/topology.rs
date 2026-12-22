@@ -28,21 +28,23 @@ pub const GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS: &str =
      snapshot file (field 'peerSnapshotFile' in topology configuration) to facilitate this \
      process.";
 
-/// Network topology configuration (compatible with cardano-node P2P format)
+/// Network topology configuration: cardano-node's P2P format, the only one
+/// cardano-node 11.2.4 reads.
 ///
-/// Supports the full cardano-node 10.x+ topology format including:
+/// `localRoots` and `publicRoots` are required, though either may be empty
+/// (`networkTopologyFromJSON`, ouroboros-network 2.1.1.0
+/// `orphan-instances/Ouroboros/Network/OrphanInstances.hs` L206-217). Unknown
+/// keys are ignored, so the pre-P2P `Producers` list is not read, and a file
+/// that has only that list is refused for its missing `localRoots`.
+///
 /// - Bootstrap peers (trusted peers for initial sync)
 /// - Local root peer groups (with hotValency, warmValency, trustable, behindFirewall)
 /// - Public roots (fallback peers before ledger-based discovery)
 /// - useLedgerAfterSlot (transition from public roots to ledger peers)
 /// - peerSnapshotFile (big ledger peer snapshot for Genesis bootstrap)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Topology {
-    /// Legacy format: block-producing peers
-    #[serde(default, alias = "Producers")]
-    pub producers: Vec<TopologyProducer>,
-
     /// Bootstrap peers for initial network discovery (cardano-node 10.x+).
     /// These are trusted peers from founding organizations used only during sync.
     /// Set to null/empty to disable bootstrap peers.
@@ -52,13 +54,11 @@ pub struct Topology {
     /// P2P topology format: local root peer groups.
     /// Peers the node should always keep as hot or warm (e.g., your block producer,
     /// peer arrangements with other stake pool operators).
-    #[serde(default)]
     pub local_roots: Vec<LocalRootGroup>,
 
     /// Public roots for P2P discovery.
     /// Publicly known nodes (e.g., IOG relays) serving as fallback peers
     /// before the node syncs to the configured slot.
-    #[serde(default)]
     pub public_roots: Vec<PublicRoot>,
 
     /// Enable use of ledger for peer discovery after this slot.
@@ -69,15 +69,6 @@ pub struct Topology {
     /// Path to big ledger peer snapshot file for Genesis bootstrap.
     #[serde(default)]
     pub peer_snapshot_file: Option<String>,
-}
-
-/// Legacy topology producer entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TopologyProducer {
-    pub addr: String,
-    pub port: u16,
-    #[serde(default)]
-    pub valency: u16,
 }
 
 /// A local root peer group with full P2P configuration.
@@ -91,7 +82,7 @@ pub struct LocalRootGroup {
     pub access_points: Vec<AccessPoint>,
 
     /// Whether these peers can be shared via the peer sharing protocol
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_false")]
     pub advertise: bool,
 
     /// Target number of active (hot) connections in this group.
@@ -112,7 +103,7 @@ pub struct LocalRootGroup {
     /// Whether these peers are trusted for sync.
     /// Trustable peers are preferred during initial sync and the node
     /// will disconnect from non-trusted peers when syncing from outdated state.
-    #[serde(default, alias = "trust_able")]
+    #[serde(default, alias = "trust_able", deserialize_with = "null_is_false")]
     pub trustable: bool,
 
     /// Whether these peers are behind a firewall.
@@ -139,12 +130,20 @@ pub struct AccessPoint {
 #[serde(rename_all = "camelCase")]
 pub struct PublicRoot {
     pub access_points: Vec<AccessPoint>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_is_false")]
     pub advertise: bool,
 }
 
 fn default_valency() -> u16 {
     1
+}
+
+/// aeson's `.:? key .!= False`: an absent key (`serde(default)`) and `null` are
+/// both `false` (`OrphanInstances.hs` L121, L151 for `advertise`;
+/// cardano-diffusion 1.4.1.0 `Cardano/Network/OrphanInstances.hs` L105 for
+/// `trustable`).
+fn null_is_false<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
 }
 
 impl LocalRootGroup {
@@ -197,24 +196,27 @@ pub enum TopologyPeerSource {
     LocalRoot,
     /// From publicRoots — fallback peers
     PublicRoot,
-    /// Legacy producers list
-    Producer,
 }
 
 impl Topology {
+    /// Read a topology file as cardano-node 11.2.4 does (`readTopologyFile`,
+    /// `Configuration/TopologyP2P.hs` L52-63): a file that cannot be read, does
+    /// not parse, or has no trustable peer source is an error. At startup that is
+    /// fatal (`readTopologyFileOrError`, L145-151); on SIGHUP the topology in
+    /// force stays.
     pub fn load(path: &Path) -> Result<Self> {
-        if path.exists() {
-            let content = std::fs::read_to_string(path)
-                .with_context(|| format!("Failed to read topology: {}", path.display()))?;
-            let topology: Self = serde_json::from_str(&content)
-                .with_context(|| format!("Failed to parse topology: {}", path.display()))?;
-            topology
-                .validate_trusted_peer_configuration()
-                .with_context(|| format!("Invalid topology: {}", path.display()))?;
-            Ok(topology)
-        } else {
-            Ok(Self::default())
-        }
+        let content = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read topology: {}", path.display()))?;
+        let topology: Self = serde_json::from_str(&content).with_context(|| {
+            format!(
+                "Failed to parse topology (expecting the P2P topology format): {}",
+                path.display()
+            )
+        })?;
+        topology
+            .validate_trusted_peer_configuration()
+            .with_context(|| format!("Invalid topology: {}", path.display()))?;
+        Ok(topology)
     }
 
     /// cardano-node's `isValidTrustedPeerConfiguration` (cardano-diffusion
@@ -232,10 +234,7 @@ impl Topology {
         let valid = match &self.bootstrap_peers {
             None => true,
             Some(bps) if !bps.is_empty() => true,
-            Some(_) => self
-                .local_roots
-                .iter()
-                .any(|g| g.trustable && !g.access_points.is_empty()),
+            Some(_) => self.has_trustable_local_root(),
         };
         if valid {
             Ok(())
@@ -250,11 +249,7 @@ impl Topology {
 
     /// Get all peer addresses from the topology (flat list for backwards compatibility)
     pub fn all_peers(&self) -> Vec<(String, u16)> {
-        let mut peers: Vec<(String, u16)> = self
-            .producers
-            .iter()
-            .map(|p| (p.addr.clone(), p.port))
-            .collect();
+        let mut peers: Vec<(String, u16)> = Vec::new();
 
         // Bootstrap peers (cardano-node 10.x+ format)
         if let Some(ref bps) = self.bootstrap_peers {
@@ -282,18 +277,6 @@ impl Topology {
     /// This is used by the peer manager to properly categorize peers.
     pub fn detailed_peers(&self) -> Vec<TopologyPeer> {
         let mut peers = Vec::new();
-
-        // Legacy producers
-        for p in &self.producers {
-            peers.push(TopologyPeer {
-                address: p.addr.clone(),
-                port: p.port,
-                source: TopologyPeerSource::Producer,
-                trustable: false,
-                advertise: false,
-                _behind_firewall: false,
-            });
-        }
 
         // Bootstrap peers — always trusted for sync
         if let Some(ref bps) = self.bootstrap_peers {
@@ -401,36 +384,17 @@ impl Topology {
 
     /// Whether any trustable peers are configured (bootstrap or trustable local roots)
     pub fn has_trustable_peers(&self) -> bool {
-        if self.has_bootstrap_peers() {
-            return true;
-        }
-        self.local_roots.iter().any(|g| g.trustable)
+        self.has_bootstrap_peers() || self.has_trustable_local_root()
     }
-}
 
-impl Default for Topology {
-    fn default() -> Self {
-        Topology {
-            producers: vec![],
-            bootstrap_peers: Some(vec![
-                AccessPoint {
-                    address: "backbone.cardano.iog.io".to_string(),
-                    port: 3001,
-                },
-                AccessPoint {
-                    address: "backbone.mainnet.cardanofoundation.org".to_string(),
-                    port: 3001,
-                },
-                AccessPoint {
-                    address: "backbone.mainnet.emurgornd.com".to_string(),
-                    port: 3001,
-                },
-            ]),
-            local_roots: vec![],
-            public_roots: vec![],
-            use_ledger_after_slot: Some(177724800),
-            peer_snapshot_file: None,
-        }
+    /// Whether some `trustable` local-root group has an access point:
+    /// `anyTrustable` in cardano-node's `isValidTrustedPeerConfiguration`
+    /// (cardano-diffusion 1.4.1.0 `Cardano/Network/Diffusion/Topology.hs`
+    /// L29-40). A trustable group without access points does not count.
+    fn has_trustable_local_root(&self) -> bool {
+        self.local_roots
+            .iter()
+            .any(|g| g.trustable && !g.access_points.is_empty())
     }
 }
 
@@ -439,22 +403,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_topology() {
-        let topo = Topology::default();
-        assert!(topo.has_bootstrap_peers());
-        let peers = topo.all_peers();
-        assert_eq!(peers.len(), 3);
-        assert_eq!(peers[0].0, "backbone.cardano.iog.io");
-    }
-
-    #[test]
     fn test_all_peers() {
         let topo = Topology {
-            producers: vec![TopologyProducer {
-                addr: "127.0.0.1".to_string(),
-                port: 3001,
-                valency: 1,
-            }],
             bootstrap_peers: Some(vec![AccessPoint {
                 address: "bootstrap.example.com".to_string(),
                 port: 3001,
@@ -478,13 +428,12 @@ mod tests {
         };
 
         let peers = topo.all_peers();
-        assert_eq!(peers.len(), 3);
+        assert_eq!(peers.len(), 2);
     }
 
     #[test]
     fn test_detailed_peers() {
         let topo = Topology {
-            producers: vec![],
             bootstrap_peers: Some(vec![AccessPoint {
                 address: "bootstrap.example.com".to_string(),
                 port: 3001,
@@ -795,6 +744,82 @@ mod tests {
             assert!(topo.detailed_peers().is_empty(), "{json}");
             assert!(topo.bootstrap_peers.is_none(), "{json}");
         }
+    }
+
+    /// cardano-node refuses to start without its topology file
+    /// (`handleIOExceptionsLiftWith handler $ BS.readFile`, `TopologyP2P.hs` L58).
+    /// dugite used to run on mainnet's bootstrap peers instead, whatever the
+    /// network.
+    #[test]
+    fn a_missing_topology_file_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("topology.json");
+        let err = Topology::load(&path).expect_err("no such file");
+        assert!(
+            format!("{err:#}").contains("Failed to read topology"),
+            "{err:#}"
+        );
+    }
+
+    /// `localRoots` and `publicRoots` are `.:` in `networkTopologyFromJSON`
+    /// (`OrphanInstances.hs` L213-214): absent and `null` are both errors. So is
+    /// a file in the pre-P2P format, which has neither; next to both keys a
+    /// `Producers` list is an unknown key, and ignored.
+    #[test]
+    fn a_topology_without_both_root_lists_is_refused() {
+        for (json, key) in [
+            ("{}", "localRoots"),
+            (r#"{ "publicRoots": [] }"#, "localRoots"),
+            (r#"{ "localRoots": [] }"#, "publicRoots"),
+            (r#"{ "localRoots": null, "publicRoots": [] }"#, "null"),
+            (r#"{ "localRoots": [], "publicRoots": null }"#, "null"),
+            (
+                r#"{ "Producers": [{ "addr": "10.0.0.1", "port": 3001, "valency": 1 }] }"#,
+                "localRoots",
+            ),
+        ] {
+            let err = load_json(json).expect_err(json);
+            assert!(format!("{err:#}").contains(key), "{json}: {err:#}");
+        }
+        let topo = load_json(
+            r#"{ "Producers": [{ "addr": "10.0.0.1", "port": 3001, "valency": 1 }],
+                 "localRoots": [], "publicRoots": [] }"#,
+        )
+        .expect("an unknown key is ignored");
+        assert!(topo.all_peers().is_empty());
+        assert!(topo.detailed_peers().is_empty());
+    }
+
+    /// `.:? "advertise" .!= DoNotAdvertisePeer` and
+    /// `.:? "trustable" .!= IsNotTrustable`: `null` reads as absent.
+    #[test]
+    fn a_null_advertise_or_trustable_is_false() {
+        let topo = load_json(
+            r#"{ "localRoots": [{ "accessPoints": [{ "address": "10.0.0.1", "port": 3001 }],
+                                  "advertise": null, "trustable": null, "valency": 1 }],
+                 "publicRoots": [{ "accessPoints": [], "advertise": null }] }"#,
+        )
+        .expect("null flags parse");
+        assert!(!topo.local_roots[0].advertise);
+        assert!(!topo.local_roots[0].trustable);
+        assert!(!topo.public_roots[0].advertise);
+    }
+
+    /// A trustable group counts only with an access point, as in
+    /// `isValidTrustedPeerConfiguration`.
+    #[test]
+    fn a_trustable_group_without_access_points_is_no_trustable_peer() {
+        let with = |access_points: &str| {
+            load_json(&format!(
+                r#"{{ "publicRoots": [],
+                     "localRoots": [{{ "accessPoints": {access_points}, "valency": 1,
+                                      "trustable": true }}] }}"#
+            ))
+            .expect("valid")
+            .has_trustable_peers()
+        };
+        assert!(!with("[]"));
+        assert!(with(r#"[{ "address": "10.0.0.1", "port": 3001 }]"#));
     }
 
     /// `bootstrapPeers: []` (`UseBootstrapPeers []`) with no trustable local-root
