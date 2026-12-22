@@ -843,9 +843,10 @@ MsgDone         = [2]
 
 ; Peer address encoding (SockAddr)
 peerAddress = [0, ipv4:word32, port:word16]
-            ; IPv4: single u32 in network byte order, then port as word16
+            ; IPv4: single u32 with the first octet lowest
+            ; (1.2.3.4 = 0x04030201), then port as word16
             / [1, word32, word32, word32, word32, port:word16]
-            ; IPv6: four u32s (network byte order), then port as word16
+            ; IPv6: four u32s, first octets highest, then port as word16
 ```
 
 **Protocol error condition:** If the server replies with more addresses than

@@ -136,12 +136,21 @@ pub fn decode_message(data: &[u8]) -> Result<PeerSharingMessage, String> {
 }
 
 /// Encode a socket address as CBOR: `[0, ipv4, port]` or `[1, w0, w1, w2, w3, port]`.
+///
+/// `ipv4` is Haskell's `HostAddress` as it stands in memory
+/// (`encodeRemoteAddress`, ouroboros-network 2.1.1.0 `PeerSharing/Codec.hs`
+/// L29-43): the address in network byte order, read as a word of the host. The
+/// peers run on little-endian machines, where the first octet is the lowest
+/// byte: `1.2.3.4` = `0x04030201`. We write and read that order on every
+/// platform, and not the order of our own host, because it is what the peers
+/// use. The IPv6 words are plain numbers.
 fn encode_address(enc: &mut Encoder<&mut Vec<u8>>, addr: &SocketAddr) {
     match addr.ip() {
         IpAddr::V4(ip) => {
             enc.array(3).expect("infallible");
             enc.u8(0).expect("infallible"); // IPv4 tag
-            enc.u32(u32::from(ip)).expect("infallible");
+            enc.u32(u32::from_le_bytes(ip.octets()))
+                .expect("infallible");
             enc.u16(addr.port()).expect("infallible");
         }
         IpAddr::V6(ip) => {
@@ -171,7 +180,7 @@ fn decode_address(dec: &mut Decoder<'_>) -> Result<SocketAddr, String> {
             // IPv4: u32 + port
             let ip_u32 = dec.u32().map_err(|e| e.to_string())?;
             let port = dec.u16().map_err(|e| e.to_string())?;
-            let ip = Ipv4Addr::from(ip_u32);
+            let ip = Ipv4Addr::from(ip_u32.to_le_bytes());
             Ok(SocketAddr::new(IpAddr::V4(ip), port))
         }
         1 => {
