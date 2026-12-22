@@ -331,6 +331,41 @@ mod tests {
         assert_eq!(decoded, msg);
     }
 
+    /// The bytes cardano-node writes for `1.2.3.4:3001` and
+    /// `[2001:db8::1]:3001` (`encodeRemoteAddress`, ouroboros-network 2.1.1.0
+    /// `PeerSharing/Codec.hs` L29-43). An IPv4 address is the raw `HostAddress`
+    /// word, whose first octet is the lowest byte on a little-endian host; the
+    /// IPv6 words are the same on every host.
+    #[test]
+    fn msg_share_peers_has_the_bytes_of_cardano_node() {
+        #[rustfmt::skip]
+        let wire = [
+            0x82, 0x01, 0x82,
+            0x83, 0x00, 0x1a, 0x04, 0x03, 0x02, 0x01, 0x19, 0x0b, 0xb9,
+            0x86, 0x01, 0x1a, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x01, 0x19, 0x0b, 0xb9,
+        ];
+        let msg = PeerSharingMessage::MsgSharePeers(vec![
+            "1.2.3.4:3001".parse().unwrap(),
+            "[2001:db8::1]:3001".parse().unwrap(),
+        ]);
+        assert_eq!(decode_message(&wire).unwrap(), msg);
+        assert_eq!(encode_message(&msg), wire);
+    }
+
+    /// `127.0.0.1` from cardano-node is the word `0x0100007f`. Read the other
+    /// way round it is `1.0.0.127`, which the address filter lets through.
+    #[test]
+    fn a_loopback_address_from_cardano_node_is_not_routable() {
+        let wire = [
+            0x82, 0x01, 0x81, 0x83, 0x00, 0x1a, 0x01, 0x00, 0x00, 0x7f, 0x19, 0x0b, 0xb9,
+        ];
+        let PeerSharingMessage::MsgSharePeers(peers) = decode_message(&wire).unwrap() else {
+            panic!("not MsgSharePeers");
+        };
+        assert_eq!(peers, ["127.0.0.1:3001".parse().unwrap()]);
+        assert!(!is_routable(&peers[0].ip()));
+    }
+
     #[test]
     fn msg_done_roundtrip() {
         let encoded = encode_message(&PeerSharingMessage::MsgDone);
