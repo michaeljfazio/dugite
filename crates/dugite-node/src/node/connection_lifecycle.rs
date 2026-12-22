@@ -1611,7 +1611,7 @@ pub struct ConnectionLifecycleManager {
     /// Matches Haskell's `PeerSharingRegistry` /
     /// `PeerSharingController.requestQueue` pattern from
     /// `ouroboros-network/lib/Ouroboros/Network/PeerSharing.hs`.
-    peersharing_request_txs: HashMap<SocketAddr, mpsc::Sender<u8>>,
+    peersharing_request_txs: HashMap<ConnectionId, mpsc::Sender<u8>>,
 
     /// Global count of PeerSharing requests currently in-flight across ALL peers.
     ///
@@ -1950,10 +1950,10 @@ impl ConnectionLifecycleManager {
 
         // Start the PeerSharing client task for this warm connection.
         // The channel is taken from `conn` here; subsequent requests arrive
-        // via `peersharing_request_txs[addr]` in `dispatch_peersharing_request`.
+        // via `peersharing_request_txs[cid]` in `dispatch_peersharing_request`.
         let cancel = conn.cancel_token().clone();
         if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
-            self.peersharing_request_txs.insert(addr, ps_tx);
+            self.peersharing_request_txs.insert(cid, ps_tx);
         }
 
         self.connections.insert(cid, conn);
@@ -2127,7 +2127,7 @@ impl ConnectionLifecycleManager {
         // Start the PeerSharing client task.
         let cancel = conn.cancel_token().clone();
         if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
-            self.peersharing_request_txs.insert(addr, ps_tx);
+            self.peersharing_request_txs.insert(cid, ps_tx);
         }
 
         self.connections.insert(cid, conn);
@@ -2346,7 +2346,7 @@ impl ConnectionLifecycleManager {
                 .collect();
             let mut closing: Vec<PeerConnection> = Vec::with_capacity(cids.len());
             for close_cid in &cids {
-                if let Some(conn) = self.connections.remove(close_cid) {
+                if let Some(conn) = self.take_connection(close_cid) {
                     closing.push(conn);
                 }
             }
@@ -2427,7 +2427,7 @@ impl ConnectionLifecycleManager {
         // keeps the lock hold to the fast map removal + pm state update.
         let mut closing: Vec<PeerConnection> = Vec::with_capacity(cids.len());
         for cid in &cids {
-            if let Some(conn) = self.connections.remove(cid) {
+            if let Some(conn) = self.take_connection(cid) {
                 closing.push(conn);
             }
         }
@@ -2439,9 +2439,6 @@ impl ConnectionLifecycleManager {
             chains.remove(&addr);
         }
 
-        // Remove the PeerSharing client request channel — dropping it signals
-        // the client task to exit its loop cleanly (recv returns None).
-        self.peersharing_request_txs.remove(&addr);
         // #910: the bearer is gone, so the drain flag has nothing to authorise.
         self.chainsync_drain_ok.remove(&addr);
 
@@ -2487,7 +2484,7 @@ impl ConnectionLifecycleManager {
                         .copied()
                         .collect();
                     for cid in cids {
-                        if let Some(mut conn) = self.connections.remove(&cid) {
+                        if let Some(mut conn) = self.take_connection(&cid) {
                             conn.shutdown().await;
                         }
                     }
@@ -2534,7 +2531,7 @@ impl ConnectionLifecycleManager {
                 // #870: offload the shutdown awaits off the held pm write lock.
                 let mut closing: Vec<PeerConnection> = Vec::with_capacity(cids.len());
                 for cid in cids {
-                    if let Some(conn) = self.connections.remove(&cid) {
+                    if let Some(conn) = self.take_connection(&cid) {
                         closing.push(conn);
                     }
                 }
@@ -2588,7 +2585,7 @@ impl ConnectionLifecycleManager {
                 if let Err(e) = self.demote_to_cold(cid.remote, peer_manager).await {
                     warn!(%cid, "closing an idle connection: {e}");
                 }
-            } else if let Some(conn) = self.connections.remove(&cid) {
+            } else if let Some(conn) = self.take_connection(&cid) {
                 // The peer has another connection, and stays.
                 Self::spawn_shutdown(vec![conn]);
             }
@@ -2642,7 +2639,7 @@ impl ConnectionLifecycleManager {
         for cid in dead_cids {
             let addr = cid.remote;
 
-            if let Some(mut conn) = self.connections.remove(&cid) {
+            if let Some(mut conn) = self.take_connection(&cid) {
                 // Best-effort shutdown (mux is already dead, but clean up tasks).
                 conn.shutdown().await;
             }
@@ -2656,8 +2653,6 @@ impl ConnectionLifecycleManager {
                     let mut chains = self.candidate_chains.write().await;
                     chains.remove(&addr);
                 }
-                // Remove the PeerSharing client channel so the client task exits.
-                self.peersharing_request_txs.remove(&addr);
                 // #910: the bearer is gone, so the drain flag has nothing to
                 // authorise.
                 self.chainsync_drain_ok.remove(&addr);
@@ -2728,6 +2723,13 @@ impl ConnectionLifecycleManager {
         self.connections.keys().any(|c| c.remote == remote)
     }
 
+    /// Remove a connection, and its PeerSharing client with it: dropping the
+    /// request channel ends the client's task.
+    fn take_connection(&mut self, cid: &ConnectionId) -> Option<PeerConnection> {
+        self.peersharing_request_txs.remove(cid);
+        self.connections.remove(cid)
+    }
+
     /// Find the [`ConnectionId`] of an outbound connection to `remote`, if any.
     fn find_outbound_cid(&self, remote: SocketAddr) -> Option<ConnectionId> {
         self.connections
@@ -2760,6 +2762,7 @@ impl ConnectionLifecycleManager {
     /// Used during shutdown to parallelize connection teardown without
     /// holding `&mut self` for the duration of each `shutdown().await`.
     pub fn drain_connections(&mut self) -> Vec<PeerConnection> {
+        self.peersharing_request_txs.clear();
         self.connections.drain().map(|(_, conn)| conn).collect()
     }
 
@@ -2975,7 +2978,12 @@ impl ConnectionLifecycleManager {
             return;
         }
 
-        let Some(tx) = self.peersharing_request_txs.get(&addr) else {
+        // Each connection to the peer has its own client.
+        let Some((_, tx)) = self
+            .peersharing_request_txs
+            .iter()
+            .find(|(cid, tx)| cid.remote == addr && !tx.is_closed())
+        else {
             debug!(%addr, "PeerSharing: no client task for peer, skipping");
             return;
         };
@@ -4789,7 +4797,7 @@ impl ConnectionLifecycleManager {
         // Simultaneous-open: same ConnectionId already present. Inbound wins
         // (Haskell `Overwritten` transition). Shut the displaced connection
         // down before inserting the new one.
-        if let Some(mut displaced) = self.connections.remove(&cid) {
+        if let Some(mut displaced) = self.take_connection(&cid) {
             warn!(
                 %cid,
                 "simultaneous open detected — inbound wins, displacing existing connection"
@@ -4836,7 +4844,7 @@ impl ConnectionLifecycleManager {
         // from `take_peersharing_client_channel` and are silently skipped.
         let cancel = conn.cancel_token().clone();
         if let Some(ps_tx) = self.start_peersharing_client(addr, &mut conn, cancel) {
-            self.peersharing_request_txs.insert(addr, ps_tx);
+            self.peersharing_request_txs.insert(cid, ps_tx);
         }
 
         self.connections.insert(cid, conn);
