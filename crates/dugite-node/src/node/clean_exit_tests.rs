@@ -10,7 +10,7 @@
 //! the node's own tasks against a remote over a real duplex TCP connection.
 
 use super::connection_lifecycle::tests::{
-    has_candidate, lifecycle_on, use_up_the_deactivate_timeout,
+    has_candidate, lifecycle_on, rollbacks_counted, use_up_the_deactivate_timeout,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::networking::{NodePeerManager, PeerManagerConfig};
@@ -59,6 +59,7 @@ struct Us {
     lc: ConnectionLifecycleManager,
     failures: tokio::sync::mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     pm: NodePeerManager,
+    chain: Arc<RwLock<dugite_storage::ChainDB>>,
     _db: tempfile::TempDir,
 }
 
@@ -90,8 +91,9 @@ impl Us {
             point: dugite_primitives::block::Point::Specific(SlotNo(len), hash(len)),
             block_number: BlockNo(len),
         };
+        let chain = Arc::new(RwLock::new(db));
         let (lc, failures) = lifecycle_on(
-            Arc::new(RwLock::new(db)),
+            chain.clone(),
             Arc::new(RwLock::new(ledger)),
             crate::genesis_peer_state::PeerStateRegistry::new(),
             K,
@@ -101,6 +103,7 @@ impl Us {
             lc,
             failures,
             pm: NodePeerManager::new(PeerManagerConfig::default()),
+            chain,
             _db: dir,
         }
     }
@@ -320,6 +323,7 @@ async fn a_node_syncing_from_us_goes_on_while_our_client_gives_up() {
         sync.send(encode_message(&find)).await.unwrap();
         let found = decode_message(&recv(&mut sync).await).unwrap();
         assert!(matches!(found, ChainSyncMessage::MsgIntersectFound { .. }));
+        assert_eq!(first_rollback(&mut sync).await, Point::Origin);
         assert_eq!(next_header(&mut sync).await, 1);
 
         // Its own chain is still at genesis.
@@ -371,21 +375,102 @@ async fn protocols_that_do_not_stop_cleanly_end_the_connection() {
     }
 }
 
+async fn request_next(sync: &mut MuxChannel) -> ChainSyncMessage {
+    sync.send(encode_message(&ChainSyncMessage::MsgRequestNext))
+        .await
+        .unwrap();
+    decode_message(&recv(sync).await).unwrap()
+}
+
 /// The number in the next header that our server sends.
 async fn next_header(sync: &mut MuxChannel) -> u64 {
-    loop {
-        sync.send(encode_message(&ChainSyncMessage::MsgRequestNext))
-            .await
-            .unwrap();
-        match decode_message(&recv(sync).await).unwrap() {
-            ChainSyncMessage::MsgRollForward { header, .. } => {
-                return u64::from(*header.last().unwrap());
-            }
-            // To the intersection, before the first header.
-            ChainSyncMessage::MsgRollBackward { .. } => {}
-            other => panic!("expected a header, got {other:?}"),
+    match request_next(sync).await {
+        ChainSyncMessage::MsgRollForward { header, .. } => u64::from(*header.last().unwrap()),
+        other => panic!("expected a header, got {other:?}"),
+    }
+}
+
+/// Where our server rolls a client back to before its first header.
+async fn first_rollback(sync: &mut MuxChannel) -> Point {
+    match request_next(sync).await {
+        ChainSyncMessage::MsgRollBackward { point, .. } => point,
+        other => panic!("expected MsgRollBackward, got {other:?}"),
+    }
+}
+
+/// From the node's own ChainDB, wherever in it the intersection is. Blocks up
+/// to 60 are in the ImmutableDB.
+#[tokio::test(flavor = "multi_thread")]
+async fn our_server_starts_with_a_rollback_to_the_intersection() {
+    for n in [0, 5, 60, 90, OUR_LEN] {
+        let mut us = Us::new();
+        {
+            let mut db = us.chain.write().await;
+            db.flush_to_immutable_batch_retain(K, 60).unwrap();
+            // Lookups by slot do not see the chunk that is being written (#1966).
+            // This call goes away with that defect.
+            db.persist().unwrap();
+            assert_eq!(db.get_immutable_tip().block_number, BlockNo(60));
+        }
+        let (_, mut remote) = us.hot_peer(Opened::ByThem).await;
+        let mut sync = remote.conn.chainsync_client_channel.take().unwrap();
+        let point = match n {
+            0 => Point::Origin,
+            _ => Point::Specific(n, *hash(n).as_bytes()),
+        };
+        let find = ChainSyncMessage::MsgFindIntersect(vec![point.clone()]);
+        sync.send(encode_message(&find)).await.unwrap();
+        let found = decode_message(&recv(&mut sync).await).unwrap();
+        assert!(matches!(found, ChainSyncMessage::MsgIntersectFound { .. }));
+        assert_eq!(first_rollback(&mut sync).await, point);
+        if n < OUR_LEN {
+            assert_eq!(next_header(&mut sync).await, n + 1);
+        } else {
+            let reply = request_next(&mut sync).await;
+            assert!(
+                matches!(reply, ChainSyncMessage::MsgAwaitReply),
+                "{reply:?}"
+            );
         }
     }
+}
+
+/// Our own client takes the first rollback as part of the intersection: no
+/// failure, and not one of the rollbacks that are counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn our_client_does_not_count_the_first_rollback() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    remote.expect_find_intersect().await;
+    let point = Point::Specific(OUR_LEN, *hash(OUR_LEN).as_bytes());
+    let (tip_slot, tip_hash) = (OUR_LEN, *hash(OUR_LEN).as_bytes());
+    let tip_block_number = OUR_LEN;
+    remote
+        .send_chainsync(ChainSyncMessage::MsgIntersectFound {
+            point: point.clone(),
+            tip_slot,
+            tip_hash,
+            tip_block_number,
+        })
+        .await;
+    for counted in [0, 1] {
+        let msg = decode_message(&recv(&mut remote.chainsync).await).unwrap();
+        assert!(matches!(msg, ChainSyncMessage::MsgRequestNext), "{msg:?}");
+        assert_eq!(rollbacks_counted(&us.lc), 0);
+        remote
+            .send_chainsync(ChainSyncMessage::MsgRollBackward {
+                point: point.clone(),
+                tip_slot,
+                tip_hash,
+                tip_block_number,
+            })
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(rollbacks_counted(&us.lc), counted);
+    }
+    assert!(has_candidate(&us.lc, addr).await);
+    assert!(us.failures.try_recv().is_err());
+    assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 0);
 }
 
 /// Within k blocks of genesis a peer that has only genesis is followed: we can

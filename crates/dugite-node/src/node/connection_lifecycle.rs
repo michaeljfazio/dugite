@@ -7802,6 +7802,12 @@ pub(crate) mod tests {
         lc.candidate_chains.read().await.contains_key(&addr)
     }
 
+    /// Rollbacks counted after a peer's first one.
+    pub(crate) fn rollbacks_counted(lc: &ConnectionLifecycleManager) -> u64 {
+        let count = &lc.metrics.chainsync_rollback_messages;
+        count.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(crate) fn lifecycle_on(
         chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
         ledger_state: Arc<RwLock<dugite_ledger::LedgerState>>,

@@ -245,7 +245,7 @@ impl Default for ChainSyncServer {
 #[cfg(test)]
 mod tests {
     use super::super::serve_core::test_support::{
-        ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
+        expect_rollback, ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
     };
     use super::*;
     use crate::{BlockLookupError, ServedBlock};
@@ -513,6 +513,8 @@ mod tests {
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         // Request next — should get the header for the block at slot 10.
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
         ingress_tx.send(Bytes::from(req)).await.unwrap();
@@ -617,6 +619,8 @@ mod tests {
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Specific(99, [0x01; 32])).await;
+
         // Serve order must be: EBB@100, main@100, next@101.
         for (name, hdr) in [("ebb", &hdr_ebb), ("main", &hdr_main), ("next", &hdr_next)] {
             let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -672,6 +676,8 @@ mod tests {
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Serve all 3 blocks via MsgRequestNext.
         for _ in 0..3 {
@@ -754,6 +760,7 @@ mod tests {
         let ann_rx = ann_tx.subscribe();
         let rb_rx = rb_tx.subscribe();
 
+        let blocks_ref = provider.blocks.clone();
         let mut server = ChainSyncServer::new();
 
         let handle =
@@ -763,6 +770,8 @@ mod tests {
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Serve the only block.
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -786,6 +795,7 @@ mod tests {
 
         // Now broadcast a rollback to origin (slot 0).
         // The server is in StMustReply — it must respond with MsgRollBackward.
+        blocks_ref.lock().unwrap().clear();
         rb_tx
             .send(RollbackAnnouncement {
                 slot: 0,
@@ -841,6 +851,8 @@ mod tests {
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Serve only block at slot 10 (cursor now at slot 10).
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -937,6 +949,8 @@ mod tests {
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap();
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         for _ in 0..4 {
             let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -1070,6 +1084,8 @@ mod tests {
             decode_message(&resp).unwrap(),
             ChainSyncMessage::MsgIntersectFound { .. }
         ));
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Step 2 — request next, no block yet → expect MsgAwaitReply.
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -1242,6 +1258,8 @@ mod tests {
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Specific(10, [0x01; 32])).await;
+
         // Next block should be at slot 20 (not slot 10 again).
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
         ingress_tx.send(Bytes::from(req)).await.unwrap();
@@ -1321,6 +1339,8 @@ mod tests {
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap();
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Request next — serve block at slot 100.
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
@@ -1506,6 +1526,12 @@ mod tests {
             let at = Point::Specific(10 * u64::from(n), [n; 32]);
             self.ask(ChainSyncMessage::MsgFindIntersect(vec![at])).await
         }
+
+        /// The first request after an intersection is answered with this.
+        async fn is_rolled_back_to(&mut self, n: u8) {
+            let to = Point::Specific(10 * u64::from(n), [n; 32]);
+            expect_rollback(&self.ingress, &mut self.egress, to).await;
+        }
     }
 
     /// Cuts queued while the peer was warm are older than its intersection. One
@@ -1516,6 +1542,7 @@ mod tests {
         peer.rollbacks.send(cut_to(1, &[2])).unwrap();
         let found = peer.intersect(2).await;
         assert!(matches!(found, ChainSyncMessage::MsgIntersectFound { .. }));
+        peer.is_rolled_back_to(2).await;
         let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
         assert!(
             matches!(next, ChainSyncMessage::MsgRollForward { .. }),
@@ -1528,6 +1555,7 @@ mod tests {
     async fn a_failed_intersection_keeps_the_queued_cuts() {
         let mut peer = Peer::new(3, |_| None);
         peer.intersect(3).await;
+        peer.is_rolled_back_to(3).await;
         peer.rollbacks.send(cut_to(2, &[3])).unwrap();
         let found = peer.intersect(9).await;
         assert!(matches!(
@@ -1549,6 +1577,7 @@ mod tests {
     async fn a_lagging_queue_is_judged_by_the_store_and_what_is_left_of_it() {
         let mut peer = Peer::new(3, |_| None);
         peer.intersect(3).await;
+        peer.is_rolled_back_to(3).await;
         let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
         assert!(matches!(next, ChainSyncMessage::MsgAwaitReply));
         // One runtime thread: the server sees the queue only after all are in it.
@@ -1577,6 +1606,7 @@ mod tests {
             }))
         });
         peer.intersect(3).await;
+        peer.is_rolled_back_to(3).await;
         let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
         assert!(
             matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
@@ -1606,6 +1636,7 @@ mod tests {
                 }))
             });
             peer.intersect(3).await;
+            peer.is_rolled_back_to(3).await;
             if cut {
                 let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
                 assert!(
@@ -1785,6 +1816,8 @@ mod tests {
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
         ingress_tx.send(Bytes::from(req)).await.unwrap();
         let (_, _, resp) = egress_rx.recv().await.unwrap(); // MsgRollForward
@@ -1856,6 +1889,8 @@ mod tests {
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         // First MsgRequestNext: server drains the stale announcement for
         // block 0, then serves block 0 via the direct path.  The drain
         // prevents the stale announcement from re-waking the server on the
@@ -1924,6 +1959,8 @@ mod tests {
         let find = encode_message(&ChainSyncMessage::MsgFindIntersect(vec![Point::Origin]));
         ingress_tx.send(Bytes::from(find)).await.unwrap();
         let _ = egress_rx.recv().await.unwrap(); // MsgIntersectFound
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         let req = encode_message(&ChainSyncMessage::MsgRequestNext);
         ingress_tx.send(Bytes::from(req)).await.unwrap();

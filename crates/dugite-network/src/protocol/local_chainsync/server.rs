@@ -118,7 +118,7 @@ impl Default for LocalChainSyncServer {
 mod tests {
     use super::*;
     use crate::protocol::chainsync::serve_core::test_support::{
-        ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
+        expect_rollback, ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
     };
     use crate::protocol::chainsync::server::{BlockAnnouncement, RollbackAnnouncement};
     use crate::protocol::chainsync::{
@@ -173,7 +173,7 @@ mod tests {
     /// Helper: spawn server, returning the join handle.
     fn spawn_server(
         mut channel: MuxChannel,
-        provider: MockBlockProvider,
+        provider: impl BlockProvider + 'static,
         ann_rx: broadcast::Receiver<BlockAnnouncement>,
         rb_rx: broadcast::Receiver<RollbackAnnouncement>,
     ) -> tokio::task::JoinHandle<Result<(), ProtocolError>> {
@@ -459,6 +459,8 @@ mod tests {
         .await;
         let _ = recv_msg(&mut egress_rx).await; // MsgIntersectFound
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Specific(10, [0x01; 32])).await;
+
         // RequestNext should serve block at slot 20 (next after cursor slot 10).
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let msg = recv_msg(&mut egress_rx).await;
@@ -500,6 +502,8 @@ mod tests {
         )
         .await;
         let _ = recv_msg(&mut egress_rx).await;
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Serve all 3 blocks in order.
         let expected_cbor = [
@@ -544,6 +548,8 @@ mod tests {
         .await;
         let _ = recv_msg(&mut egress_rx).await;
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let msg = recv_msg(&mut egress_rx).await;
         match msg {
@@ -583,6 +589,8 @@ mod tests {
         )
         .await;
         let _ = recv_msg(&mut egress_rx).await;
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let msg = recv_msg(&mut egress_rx).await;
@@ -624,6 +632,8 @@ mod tests {
         )
         .await;
         let _ = recv_msg(&mut egress_rx).await;
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Serve the only block.
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
@@ -759,6 +769,8 @@ mod tests {
         .await;
         let _ = recv_msg(&mut egress_rx).await;
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         // Serve the initial block.
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let _ = recv_msg(&mut egress_rx).await;
@@ -805,13 +817,12 @@ mod tests {
         let (ann_tx, _) = broadcast::channel(16);
         let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![
-                (10, [0x01; 32], make_block_cbor(&[0x10])),
-                (20, [0x02; 32], make_block_cbor(&[0x20])),
-                (30, [0x03; 32], make_block_cbor(&[0x30])),
-            ],
-        };
+        let provider = MutableMockBlockProvider::new(vec![
+            (10, [0x01; 32], make_block_cbor(&[0x10])),
+            (20, [0x02; 32], make_block_cbor(&[0x20])),
+            (30, [0x03; 32], make_block_cbor(&[0x30])),
+        ]);
+        let blocks = provider.blocks.clone();
 
         let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
 
@@ -823,6 +834,8 @@ mod tests {
         .await;
         let _ = recv_msg(&mut egress_rx).await;
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         for _ in 0..3 {
             send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
             let msg = recv_msg(&mut egress_rx).await;
@@ -830,6 +843,7 @@ mod tests {
         }
 
         // Cursor is now at slot 30. Rollback to slot 10.
+        blocks.lock().unwrap().truncate(1);
         rb_tx
             .send(RollbackAnnouncement {
                 slot: 10,
@@ -859,9 +873,9 @@ mod tests {
         let (ann_tx, _) = broadcast::channel(16);
         let (rb_tx, _) = broadcast::channel(16);
 
-        let provider = MockBlockProvider {
-            blocks: vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))],
-        };
+        let provider =
+            MutableMockBlockProvider::new(vec![(10, [0x01; 32], make_block_cbor(&[0xAA]))]);
+        let blocks = provider.blocks.clone();
 
         let handle = spawn_server(channel, provider, ann_tx.subscribe(), rb_tx.subscribe());
 
@@ -872,11 +886,14 @@ mod tests {
         .await;
         let _ = recv_msg(&mut egress_rx).await;
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         // Serve the block (cursor at slot 10).
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let _ = recv_msg(&mut egress_rx).await;
 
         // Rollback to origin.
+        blocks.lock().unwrap().clear();
         rb_tx
             .send(RollbackAnnouncement {
                 slot: 0,
@@ -926,6 +943,8 @@ mod tests {
         )
         .await;
         let _ = recv_msg(&mut egress_rx).await;
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         // Only serve 1 block (cursor at slot 10).
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
@@ -1034,6 +1053,8 @@ mod tests {
         .await;
         let _ = recv_msg(&mut egress_rx).await;
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         for _ in 0..4 {
             let msg = recv_msg_after(&ingress_tx, &mut egress_rx).await;
             assert!(matches!(msg, ChainSyncMessage::MsgRollForward { .. }));
@@ -1115,6 +1136,8 @@ mod tests {
         .await;
         let _ = recv_msg(&mut egress_rx).await; // MsgIntersectFound
 
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
+
         // First MsgRequestNext must serve the slot-0 block, not skip it.
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let msg = recv_msg(&mut egress_rx).await;
@@ -1176,6 +1199,8 @@ mod tests {
         )
         .await;
         let _ = recv_msg(&mut egress_rx).await;
+
+        expect_rollback(&ingress_tx, &mut egress_rx, Point::Origin).await;
 
         send_msg(&ingress_tx, &ChainSyncMessage::MsgRequestNext).await;
         let msg = recv_msg(&mut egress_rx).await;

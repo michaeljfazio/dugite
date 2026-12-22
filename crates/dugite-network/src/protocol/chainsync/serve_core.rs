@@ -750,9 +750,29 @@ impl ServeCore {
 /// the shared [`ServeCore`].
 #[cfg(test)]
 pub(crate) mod test_support {
+    use crate::codec::Point;
+    use crate::mux::Direction;
+    use crate::protocol::chainsync::{decode_message, encode_message, ChainSyncMessage};
     use crate::{BlockLookupError, BlockProvider, ServedBlock, TipInfo};
+    use bytes::Bytes;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
+
+    /// The first reply after an intersection is a rollback to it.
+    pub(crate) async fn expect_rollback(
+        to_server: &mpsc::Sender<Bytes>,
+        from_server: &mut mpsc::Receiver<(u16, Direction, Bytes)>,
+        to: Point,
+    ) {
+        let request = encode_message(&ChainSyncMessage::MsgRequestNext);
+        to_server.send(Bytes::from(request)).await.unwrap();
+        let (_, _, reply) = from_server.recv().await.unwrap();
+        match decode_message(&reply).unwrap() {
+            ChainSyncMessage::MsgRollBackward { point, .. } => assert_eq!(point, to),
+            other => panic!("expected MsgRollBackward to {to:?}, got {other:?}"),
+        }
+    }
 
     /// Flat block store with no fork tracking — every stored block is
     /// considered on-chain.  Matches the assumption of most ChainSync tests,
