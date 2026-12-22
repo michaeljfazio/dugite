@@ -5867,6 +5867,40 @@ mod tests {
         }
     }
 
+    /// The POOL rule runs only for a transaction that passed phase 2 (`Conway/Rules/Ledger.hs`
+    /// L376-437: CERTS is inside the `Phase2Valid` branch), and it does not stop at its first
+    /// failure: a long metadata hash and a low cost are both reported.
+    #[test]
+    fn a_long_pool_metadata_hash_is_judged_with_the_cost_and_only_if_phase_2_passed() {
+        use dugite_primitives::transaction::PoolMetadata;
+        let (utxo_set, mut tx) = make_pool_registration_tx(0, 1);
+        let Some(Certificate::PoolRegistration(pool)) = tx.body.certificates.last_mut() else {
+            panic!("the helper registers a pool");
+        };
+        pool.cost = Lovelace(1);
+        pool.pool_metadata = Some(PoolMetadata {
+            url: "https://p.example".to_string(),
+            hash: vec![0xab; 33],
+        });
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 10;
+        for (is_valid, reported) in [(true, 1), (false, 0)] {
+            tx.is_valid = is_valid;
+            let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .err()
+                .unwrap_or_default();
+            let count = |f: fn(&ValidationError) -> bool| errors.iter().filter(|e| f(e)).count();
+            assert_eq!(
+                (
+                    count(|e| matches!(e, ValidationError::PoolMedataHashTooBig { .. })),
+                    count(|e| matches!(e, ValidationError::StakePoolCostTooLow { .. })),
+                ),
+                (reported, reported),
+                "is_valid {is_valid}: {errors:?}"
+            );
+        }
+    }
+
     /// Phase-1 failures of `tx` on a ledger configured for `network`.
     fn errors_on_network(
         tx: &Transaction,

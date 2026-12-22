@@ -46,7 +46,7 @@
 //!   [5] reward_account: bytes(29)
 //!   [6] owners:         tag(258)? array([bytes(28)])
 //!   [7] relays:         array([relay])
-//!   [8] metadata:       null | array(2)[url, hash32]
+//!   [8] metadata:       null | array(2)[url, bytes]
 //!   [9] (optional)      extra field — skipped
 //! ]
 //! ```
@@ -60,7 +60,7 @@ use crate::haskell_snapshot::cbor_utils::{
 use crate::haskell_snapshot::types::{
     HaskellRelay, HaskellSnapShot, HaskellSnapShotPool, HaskellSnapShots,
 };
-use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::hash::Hash28;
 use std::collections::HashMap;
 
 /// Maximum number of pool owners we accept on snapshot decode (#554 cap).
@@ -373,7 +373,7 @@ fn decode_snapshot_new(
 ///   [5] reward_account: bytes(29)
 ///   [6] owners:         tag(258)? array([bytes(28)])
 ///   [7] relays:         array([relay])
-///   [8] metadata:       null | array(2)[url, hash32]
+///   [8] metadata:       null | array(2)[url, bytes]
 ///   [9] (optional)      extra field — skipped
 /// ]
 /// ```
@@ -479,7 +479,7 @@ fn decode_legacy_snapshot_pool(
     let (relays, n) = super::cbor_utils::decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
 
-    // [8] metadata: null | array(2)[url, hash32]
+    // [8] metadata: null | array(2)[url, bytes]
     let (metadata, n) = decode_optional_pool_metadata(&data[off..])?;
     off += n;
 
@@ -715,14 +715,14 @@ fn decode_relay(data: &[u8]) -> Result<(HaskellRelay, usize), SerializationError
 
 // ── Shared helpers ─────────────────────────────────────────────────────────────
 
-/// Decode pool metadata: `null` or `array(2) [url_text, hash32]`.
+/// Decode pool metadata: `null` or `array(2) [url_text, bytes]` (`pmHash :: ByteArray`).
 ///
 /// Unlike the more general `decode_optional_anchor` in certstate.rs, pool
 /// metadata in snapshot pool params is always either CBOR null or a plain
 /// `array(2)` — there is no `StrictMaybe` wrapping here.
-fn decode_optional_pool_metadata(
+pub(super) fn decode_optional_pool_metadata(
     data: &[u8],
-) -> Result<(Option<(String, Hash32)>, usize), SerializationError> {
+) -> Result<(Option<super::certstate::UrlAndBytes>, usize), SerializationError> {
     // Check for CBOR null (0xf6)
     let (is_null, n) = decode_null(data)?;
     if is_null {
@@ -740,8 +740,8 @@ fn decode_optional_pool_metadata(
 
     let (url, n) = decode_text(&data[off..])?;
     off += n;
-    let (hash, n) = decode_hash32(&data[off..])?;
+    let (hash, n) = decode_bytes(&data[off..])?;
     off += n;
 
-    Ok((Some((url.to_string(), hash)), off))
+    Ok((Some((url.to_string(), hash.to_vec())), off))
 }

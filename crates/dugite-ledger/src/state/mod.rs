@@ -1487,8 +1487,8 @@ pub struct PoolRegistration {
     pub relays: Vec<Relay>,
     /// Pool metadata URL
     pub metadata_url: Option<String>,
-    /// Pool metadata hash
-    pub metadata_hash: Option<Hash32>,
+    /// Pool metadata hash, the bytes as registered (`pmHash :: ByteArray`, any length)
+    pub metadata_hash: Option<Vec<u8>>,
 }
 
 /// Haskell `computeDRepExpiry`: `(current + drepActivity) - numDormantEpochs`,
@@ -4134,7 +4134,7 @@ fn convert_pool_registration(
         .collect();
 
     let (metadata_url, metadata_hash) = match &pool.metadata {
-        Some((url, hash)) => (Some(url.clone()), Some(*hash)),
+        Some((url, hash)) => (Some(url.clone()), Some(hash.clone())),
         None => (None, None),
     };
 
@@ -4201,7 +4201,7 @@ fn convert_stake_snapshot(
                 }
                 if reg.metadata_url.is_none() {
                     reg.metadata_url = live.metadata_url.clone();
-                    reg.metadata_hash = live.metadata_hash;
+                    reg.metadata_hash = live.metadata_hash.clone();
                 }
             }
         }
@@ -4275,7 +4275,7 @@ fn convert_snapshot_pool_registration(
         .collect();
 
     let (metadata_url, metadata_hash) = match &pool.metadata {
-        Some((url, hash)) => (Some(url.clone()), Some(*hash)),
+        Some((url, hash)) => (Some(url.clone()), Some(hash.clone())),
         None => (None, None),
     };
 

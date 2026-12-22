@@ -187,7 +187,7 @@ pub fn populated_ledger_state() -> LedgerState {
         owners: vec![h28(0x13)],
         relays: Vec::new(),
         metadata_url: Some("https://example.invalid/pool.json".to_string()),
-        metadata_hash: Some(h32(0x14)),
+        metadata_hash: Some(vec![0x14; 32]),
     };
     let pool2 = PoolRegistration {
         pool_id: h28(0x1c),

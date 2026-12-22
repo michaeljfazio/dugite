@@ -15,6 +15,9 @@
 //!
 //! And for version 49 -> 50 (`PulsingSnapshot.drep_state`, the DRep registrations as of the
 //! freeze, in place of their expiries alone).
+//!
+//! And for version 50 -> 51 (`PoolRegistration.metadata_hash`, the registered bytes in place
+//! of 32 bytes padded with zeros).
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -100,18 +103,54 @@ fn older_payload(payload: &[u8], field: &[u8], with: &[u8], published_hash: &str
     assert_eq!(at.len(), 1, "the field is written exactly once");
     let mut old = payload.to_vec();
     old.splice(at[0]..at[0] + field.len(), with.iter().copied());
-    let hash: String = dugite_primitives::hash::blake2b_256(&old)
+    assert_published(&old, published_hash);
+    old
+}
+
+fn assert_published(payload: &[u8], published_hash: &str) {
+    let hash: String = dugite_primitives::hash::blake2b_256(payload)
         .as_bytes()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
     assert_eq!(hash, published_hash, "the published layout hash");
+}
+
+/// The canonical fixture as version 50 wrote it: every pool metadata hash as a `Hash32`.
+fn v50_payload() -> Vec<u8> {
+    use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let hash = state
+        .certs
+        .pool_params
+        .values()
+        .find_map(|p| p.metadata_hash.clone())
+        .expect("the fixture has a pool with metadata");
+    let then = dugite_primitives::hash::Hash32::from_bytes(hash[..].try_into().unwrap());
+    let now = bincode::serialize(&hash).unwrap();
+    let then = bincode::serialize(&then).unwrap();
+    let payload = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
+    let mut old = Vec::new();
+    let mut at = 0;
+    while at < payload.len() {
+        if payload[at..].starts_with(&now) {
+            old.extend_from_slice(&then);
+            at += now.len();
+        } else {
+            old.push(payload[at]);
+            at += 1;
+        }
+    }
+    assert_published(
+        &old,
+        "a56026941711227469c05728c816bbd3609496167fa0d16b43c120e022921331",
+    );
     old
 }
 
-/// The canonical fixture as version 49 wrote it: the frozen DReps' expiries alone.
+/// As version 49 wrote it: the frozen DReps' expiries alone.
 fn v49_payload() -> Vec<u8> {
-    use dugite_ledger::state::snapshot_format::{DRepRegistrationWire, LedgerStateSnapshot};
+    use dugite_ledger::state::snapshot_format::DRepRegistrationWire;
     use std::collections::BTreeMap;
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let dreps = &state.gov.governance.pulsing_snapshot().unwrap().drep_state;
@@ -120,7 +159,7 @@ fn v49_payload() -> Vec<u8> {
         dreps.iter().map(|(k, d)| (*k, d.into())).collect();
     let then: BTreeMap<_, _> = dreps.iter().map(|(k, d)| (*k, d.drep_expiry)).collect();
     older_payload(
-        &bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap(),
+        &v50_payload(),
         &bincode::serialize(&now).unwrap(),
         &bincode::serialize(&then).unwrap(),
         "40b6c97c34b96c7c98c3e7aa68d52085032104c0938d91ca95915c8393653f80",
@@ -143,11 +182,37 @@ fn v48_payload() -> Vec<u8> {
 #[test]
 fn a_version_48_snapshot_is_refused_quarantined_and_replayed() {
     refused_quarantined_and_replayed(48, v48_payload());
+    assert!(load_as_current(&v48_payload()).is_err());
 }
 
 #[test]
 fn a_version_49_snapshot_is_refused_quarantined_and_replayed() {
     refused_quarantined_and_replayed(49, v49_payload());
+    assert!(load_as_current(&v49_payload()).is_err());
+}
+
+#[test]
+fn a_version_50_snapshot_is_refused_quarantined_and_replayed() {
+    refused_quarantined_and_replayed(50, v50_payload());
+
+    // Only the version byte refuses this one. A `Hash32` is written as 64 hex characters, which
+    // a byte string takes too, so with the byte forged the payload loads with a wrong hash.
+    let misread = load_as_current(&v50_payload()).expect("nothing but the version byte refuses");
+    let hashes: Vec<_> = misread
+        .certs
+        .pool_params
+        .values()
+        .filter_map(|p| p.metadata_hash.clone())
+        .collect();
+    assert_eq!(hashes, [b"14".repeat(32)]);
+}
+
+/// Loads `payload` with the version byte forged to the current version.
+fn load_as_current(payload: &[u8]) -> Result<LedgerState, dugite_ledger::state::LedgerError> {
+    let dir = tempfile::tempdir().unwrap();
+    let forged = dir.path().join("forged.bin");
+    std::fs::write(&forged, framed(LedgerState::snapshot_version(), payload)).unwrap();
+    LedgerState::load_snapshot(&forged)
 }
 
 fn refused_quarantined_and_replayed(version: u8, old: Vec<u8>) {
@@ -167,11 +232,6 @@ fn refused_quarantined_and_replayed(version: u8, old: Vec<u8>) {
         std::fs::read(quarantined(&path, version)).unwrap(),
         framed(version, &old)
     );
-
-    // With the version byte forged it does not decode either.
-    let forged = dir.path().join("forged.bin");
-    std::fs::write(&forged, framed(LedgerState::snapshot_version(), &old)).unwrap();
-    assert!(LedgerState::load_snapshot(&forged).is_err());
 }
 
 /// Positive control: the same framing around a payload of the CURRENT layout loads, so the

@@ -1738,7 +1738,7 @@ fn serialize_stake_snapshot(
                 "relays": relays,
                 "metadata": reg.metadata_url.as_ref().map(|url| serde_json::json!({
                     "url": url,
-                    "hash": reg.metadata_hash.as_ref().map(|h| hex::encode(h.as_bytes())),
+                    "hash": reg.metadata_hash.as_ref().map(hex::encode),
                 })),
             });
 

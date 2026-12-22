@@ -398,8 +398,8 @@ fn decode_stake_pool_state(
     let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
 
-    // [7] metadata: null | array(2) [url, hash32]
-    let (metadata, n) = decode_optional_anchor(&data[off..])?;
+    // [7] metadata: null | array(2) [url, bytes]
+    let (metadata, n) = decode_optional_pool_metadata(&data[off..])?;
     off += n;
 
     // [8] deposit: uint
@@ -558,7 +558,7 @@ fn decode_legacy_pool_state_array9(
     let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
 
-    let (metadata, n) = decode_optional_anchor(&data[off..])?;
+    let (metadata, n) = decode_optional_pool_metadata(&data[off..])?;
     off += n;
 
     let (deposit, n) = decode_uint(&data[off..])?;
@@ -653,8 +653,8 @@ fn decode_pool_params_array9(
     let (relays, n) = decode_seq(&data[off..], MAX_POOL_RELAYS, decode_relay)?;
     off += n;
 
-    // [8] metadata: null | array(2) [url, hash32]
-    let (metadata, n) = decode_optional_anchor(&data[off..])?;
+    // [8] metadata: null | array(2) [url, bytes]
+    let (metadata, n) = decode_optional_pool_metadata(&data[off..])?;
     off += n;
 
     Ok((
@@ -1011,6 +1011,23 @@ pub(super) fn decode_drep(data: &[u8]) -> Result<(HaskellDRep, usize), Serializa
 fn decode_optional_anchor(
     data: &[u8],
 ) -> Result<(Option<(String, Hash32)>, usize), SerializationError> {
+    decode_optional_url_and(data, decode_hash32)
+}
+
+/// `PoolMetadata`: the URL and the hash's bytes.
+pub(super) type UrlAndBytes = (String, Vec<u8>);
+
+/// Pool metadata: as [`decode_optional_anchor`], but `pmHash :: ByteArray` has any length.
+fn decode_optional_pool_metadata(
+    data: &[u8],
+) -> Result<(Option<UrlAndBytes>, usize), SerializationError> {
+    decode_optional_url_and(data, |d| decode_bytes(d).map(|(b, n)| (b.to_vec(), n)))
+}
+
+fn decode_optional_url_and<T>(
+    data: &[u8],
+    decode_hash: impl Fn(&[u8]) -> Result<(T, usize), SerializationError>,
+) -> Result<(Option<(String, T)>, usize), SerializationError> {
     // Check for CBOR null first.
     let (is_null, n) = decode_null(data)?;
     if is_null {
@@ -1037,7 +1054,7 @@ fn decode_optional_anchor(
             }
             let (url, n) = decode_text(&data[off..])?;
             off += n;
-            let (hash, n) = decode_hash32(&data[off..])?;
+            let (hash, n) = decode_hash(&data[off..])?;
             off += n;
             Ok((Some((url.to_string(), hash)), off))
         }
@@ -1045,7 +1062,7 @@ fn decode_optional_anchor(
             // Plain anchor: array(2) [url, hash] (used for pool metadata)
             let (url, n) = decode_text(&data[off..])?;
             off += n;
-            let (hash, n) = decode_hash32(&data[off..])?;
+            let (hash, n) = decode_hash(&data[off..])?;
             off += n;
             Ok((Some((url.to_string(), hash)), off))
         }
@@ -1122,6 +1139,30 @@ mod tests {
         }
         v.extend(tail());
         v
+    }
+
+    /// `pmHash :: ByteArray`: a pool whose metadata hash is not 32 bytes long is imported as it
+    /// is, where a governance anchor still holds exactly 32.
+    #[test]
+    fn a_pool_metadata_hash_of_any_length_is_imported() {
+        for len in [0usize, 20, 31, 32, 33, 64] {
+            let hash = vec![0xab; len];
+            let mut wire = vec![0x82, 0x61, b'u'];
+            wire.extend(crate::cbor::encode_bytes(&hash));
+            let (md, n) = super::decode_optional_pool_metadata(&wire)
+                .unwrap_or_else(|e| panic!("{len} bytes: {e}"));
+            let want = (Some(("u".to_string(), hash)), wire.len());
+            assert_eq!((md, n), want);
+            // The mark, set and go snapshots have a decoder of their own.
+            let in_snapshot = super::super::snapshots::decode_optional_pool_metadata(&wire)
+                .unwrap_or_else(|e| panic!("{len} bytes in a stake snapshot: {e}"));
+            assert_eq!(in_snapshot, want);
+            assert_eq!(
+                super::decode_optional_anchor(&wire).is_ok(),
+                len == 32,
+                "{len} bytes as an anchor"
+            );
+        }
     }
 
     /// cardano-node 11.2.x writes `StakePoolState` as `array(11)` with `spsBlsKey` after
