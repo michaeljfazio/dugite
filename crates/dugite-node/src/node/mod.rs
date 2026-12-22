@@ -1024,11 +1024,38 @@ pub(crate) fn stored_body_bound_to_header(
 /// done for a store with no labelled snapshot at all (written before labels
 /// existed); a labelled store that pairs with no ledger snapshot, or a failed
 /// restore, is an error: the store's contents cannot be placed on the chain.
-fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
-    if ledger.tip.point == Point::Origin {
-        return Ok(());
-    }
-    match ledger.restore_utxo_store_to_ledger_snapshot() {
+///
+/// The pair is restored BEFORE the store is attached, which reads every entry:
+/// what a crash left in the live state must not keep the node from starting
+/// when that state is thrown away.
+fn attach_utxo_store_at_open(
+    ledger: &mut LedgerState,
+    mut store: dugite_ledger::UtxoStore,
+) -> Result<()> {
+    let at_origin = ledger.tip.point == Point::Origin;
+    let restored = if at_origin {
+        Ok(false)
+    } else {
+        ledger.restore_utxo_store_before_attach(&mut store)
+    };
+    let outcome = match restored {
+        Ok(restored) => {
+            ledger
+                .attach_utxo_store(store)
+                .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
+            if at_origin {
+                return Ok(());
+            }
+            if restored {
+                ledger.utxo.utxo_set.set_store_paired(true);
+                Ok(dugite_ledger::state::UtxoStoreRestore::Restored)
+            } else {
+                ledger.restore_utxo_store_to_ledger_snapshot()
+            }
+        }
+        Err(e) => Err(e),
+    };
+    match outcome {
         Ok(dugite_ledger::state::UtxoStoreRestore::Restored) => {
             info!(
                 utxos = ledger.utxo.utxo_set.len(),
@@ -2745,7 +2772,7 @@ impl Node {
         // existed: no ledger snapshot can be proven to pair with it, so the
         // newest one on the selected chain is used with the store as it is,
         // and the replay re-applies the VolatileDB without validation (see
-        // `restore_utxo_store_at_open`). Once it reaches the ChainDB tip the
+        // `attach_utxo_store_at_open`). Once it reaches the ChainDB tip the
         // next snapshot is labelled, and from then on starts are paired.
         let unlabelled_store = lsm
             && store_schema_current
@@ -2813,6 +2840,8 @@ impl Node {
                 &genesis_config,
             );
         };
+        // The probe below is the first to read the store.
+        let ledger_halt = watch::channel(None).0;
         let mut started: Option<LedgerState> = None;
         // Set once the store fails the size probe: every snapshot that reads
         // the store shares that one store, so none after it can use it either
@@ -2828,6 +2857,7 @@ impl Node {
                         &store_dir,
                         &args.storage_config.utxo,
                         candidate.slot,
+                        &ledger_halt,
                     );
                     if let StoreProbe::Damaged(e) = &probe {
                         // A damaged tree is repaired from the store snapshot
@@ -2851,6 +2881,7 @@ impl Node {
                                     &store_dir,
                                     &args.storage_config.utxo,
                                     candidate.slot,
+                                    &ledger_halt,
                                 );
                             }
                             Err(PairedRestoreFailure::Locked(e)) => {
@@ -3041,8 +3072,6 @@ impl Node {
             }
         }
 
-        let ledger_halt = watch::channel(None).0;
-
         // Wire up on-disk UTxO store if LSM backend is configured
         if matches!(
             args.storage_config.utxo.backend,
@@ -3219,12 +3248,11 @@ impl Node {
                     // which a preview replay caught as `InvalidPrevGovActionId`.
                     // See `utxo_store_is_usable` and its use at the ledger-choice
                     // site above.
-                    ledger
-                        .attach_utxo_store(store)
-                        .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
-                    // Before anything is derived from the store (the stake
-                    // rebuild below, the replay).
-                    restore_utxo_store_at_open(&mut ledger)?;
+                    //
+                    // The ledger is chosen by now: this puts the store at its
+                    // tip, before anything is derived from the store (the
+                    // stake rebuild below, the replay).
+                    attach_utxo_store_at_open(&mut ledger, store)?;
                 }
                 Err(e) => {
                     // An LSM-mode ledger snapshot carries no UTxOs: they are
@@ -12027,6 +12055,7 @@ impl Node {
         utxo_path: &std::path::Path,
         utxo_cfg: &dugite_storage::UtxoConfig,
         snapshot_slot: u64,
+        ledger_halt: &watch::Sender<Option<String>>,
     ) -> StoreProbe {
         // A synced preview testnet has ~3M UTxOs, mainnet ~15M. Below slot 10M
         // a small store is legitimate, so nothing is required of it.
@@ -12054,6 +12083,7 @@ impl Node {
             utxo_cfg.bloom_filter_bits_per_key,
         ) {
             Ok(mut store) => {
+                Self::halt_on_store_failure(&mut store, ledger_halt);
                 let count = store.count_entries();
                 if count < min_expected {
                     warn!(

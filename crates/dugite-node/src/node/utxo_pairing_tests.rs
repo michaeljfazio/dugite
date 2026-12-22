@@ -53,11 +53,23 @@ pub(super) fn out(sk: &PaymentSigningKey, coin: u64) -> TransactionOutput {
 }
 
 pub(super) fn spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Transaction {
-    let fee = 400_000;
+    spend_into(sk, input, coin, 400_000, OutputDatum::None)
+}
+
+/// As [`spend`], with another fee and a datum in the output.
+fn spend_into(
+    sk: &PaymentSigningKey,
+    input: TransactionInput,
+    coin: u64,
+    fee: u64,
+    datum: OutputDatum,
+) -> Transaction {
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
     tx.era = Era::Conway;
     tx.body.inputs = vec![input];
-    tx.body.outputs = vec![out(sk, coin - fee)];
+    let mut output = out(sk, coin - fee);
+    output.datum = datum;
+    tx.body.outputs = vec![output];
     tx.body.fee = Lovelace(fee);
     let raw = dugite_serialization::encode_transaction_body(&tx.body);
     tx.hash = blake2b_256(&raw);
@@ -143,7 +155,7 @@ pub(super) fn copy_image(src: &std::path::Path, dst: &std::path::Path) {
     }
 }
 
-async fn sorted_utxo(node: &super::Node) -> Vec<(TransactionInput, TransactionOutput)> {
+pub(super) async fn sorted_utxo(node: &super::Node) -> Vec<(TransactionInput, TransactionOutput)> {
     let ls = node.ledger_state.read().await;
     let mut v = ls.utxo.utxo_set.iter();
     v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -179,6 +191,16 @@ pub(super) async fn crash_n_ahead(
     n: usize,
     variant: Variant,
 ) -> Crash {
+    crash_n_ahead_with(storage, n, variant, OutputDatum::None).await
+}
+
+/// As [`crash_n_ahead`], with `datum` in the output of the last block.
+pub(super) async fn crash_n_ahead_with(
+    storage: dugite_storage::StorageConfig,
+    n: usize,
+    variant: Variant,
+    datum: OutputDatum,
+) -> Crash {
     std::env::set_var("DUGITE_VOLATILE_RETAIN", "2");
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
     let mut tip = h.bootstrap(Era::Conway, PV).await;
@@ -213,8 +235,12 @@ pub(super) async fn crash_n_ahead(
     let mut coin = 100_000_000u64;
     let mut hashes = Vec::new();
     for i in 1..=n {
-        let tx = spend(&sk, input.clone(), coin);
-        coin -= 400_000;
+        let tx = if i == n && datum != OutputDatum::None {
+            spend_into(&sk, input.clone(), coin, 800_000, datum.clone())
+        } else {
+            spend(&sk, input.clone(), coin)
+        };
+        coin -= tx.body.fee.0;
         input = TransactionInput {
             transaction_id: tx.hash,
             index: 0,
@@ -331,7 +357,7 @@ async fn after_block(h: &mut Harness, i: usize, variant: Variant) {
     }
 }
 
-fn assert_recovered(c: &Crash, o: &Outcome) {
+pub(super) fn assert_recovered(c: &Crash, o: &Outcome) {
     assert_eq!(o.invalid, 0, "honest blocks cached invalid");
     assert_eq!(o.peer_reports, 0, "peers reported");
     assert_eq!(o.tip, c.final_tip, "ledger must reach the pre-crash tip");
@@ -408,7 +434,7 @@ async fn unlabelled_store_starts_from_a_shallow_snapshot() {
     }
 }
 
-async fn store_paired(node: &crate::node::Node) -> bool {
+pub(super) async fn store_paired(node: &crate::node::Node) -> bool {
     node.ledger_state
         .read()
         .await

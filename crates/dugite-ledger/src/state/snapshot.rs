@@ -1144,6 +1144,30 @@ impl LedgerState {
         Ok(UtxoStoreRestore::Restored)
     }
 
+    /// Put `store`, which is not attached yet, back to the snapshot saved at
+    /// this ledger's tip. `false`, with nothing changed, when it has none or
+    /// this ledger brings its own UTxOs.
+    ///
+    /// Nothing has read the store's live state by then, and nothing has to:
+    /// the restore throws it away, whatever a crash left in it. Attaching reads
+    /// all of it. A caller that got `true` marks the attached store paired.
+    pub fn restore_utxo_store_before_attach(
+        &self,
+        store: &mut crate::utxo_store::UtxoStore,
+    ) -> Result<bool, LedgerError> {
+        if self.utxo.utxo_set.has_store() || !self.utxo.utxo_set.is_empty() {
+            return Ok(false);
+        }
+        let want = utxo_snapshot_label(&self.tip.point);
+        let Some(name) = paired_utxo_snapshot(store, &want) else {
+            return Ok(false);
+        };
+        store.restore_from_snapshot(&name).map_err(|e| {
+            LedgerError::EpochTransition(format!("Failed to restore UTxO store snapshot: {e}"))
+        })?;
+        Ok(true)
+    }
+
     /// Replace this state with `snapshot` (a ledger snapshot loaded from
     /// disk) and put the attached UTxO store at the snapshot's tip.
     ///
@@ -1925,7 +1949,7 @@ pub const UTXO_SNAPSHOT_REPLACED_SUFFIX: &str = dugite_lsm::SNAPSHOT_REPLACED_SU
 
 /// The single store snapshot a node wrote before snapshots were named by
 /// slot. Unlabelled when written before labels existed; then it cannot be
-/// placed on the chain (see `restore_utxo_store_at_open` in dugite-node).
+/// placed on the chain (see `attach_utxo_store_at_open` in dugite-node).
 pub const LEGACY_UTXO_SNAPSHOT: &str = "ledger";
 /// The one before it, kept by an earlier development build.
 pub const LEGACY_UTXO_SNAPSHOT_PREV: &str = "ledger-prev";

@@ -114,7 +114,7 @@ impl Candidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StorePairing {
     /// In-memory backend, or an LSM store that has no labelled snapshot at
-    /// all (written before labels existed; see `restore_utxo_store_at_open`).
+    /// all (written before labels existed; see `attach_utxo_store_at_open`).
     NotNeeded,
     /// LSM backend: an LSM-mode ledger snapshot is usable only with the
     /// store snapshot saved at its tip, labelled with that exact tip.

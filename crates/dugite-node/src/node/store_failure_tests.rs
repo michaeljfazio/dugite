@@ -11,7 +11,8 @@ use dugite_primitives::transaction::TransactionInput;
 use super::empty_topology_tests::{counted_clock, with_hang_guard};
 use super::era_tag_tests::{build_node, Harness};
 use super::utxo_pairing_tests::{
-    crash_n_ahead, deliver_tx, key, lsm, out, restart_and_replay, spend, Variant,
+    assert_recovered, crash_n_ahead, crash_n_ahead_with, deliver_tx, key, lsm, out,
+    restart_and_replay, sorted_utxo, spend, Variant,
 };
 
 const PV: u64 = 10;
@@ -407,53 +408,148 @@ fn a_failed_snapshot_at_shutdown_is_not_a_clean_stop() {
     });
 }
 
-/// The store fails while `Node::new` still builds the index from it, here on a
-/// value that does not decode. The reason and the remedy are logged there too,
-/// and the store is left as it is: every start says the same.
+fn store_of(image: &Path) -> dugite_lsm::LsmTree {
+    let config = dugite_lsm::LsmConfig::default();
+    dugite_lsm::LsmTree::open(image.join("db").join("utxo-store"), config).unwrap()
+}
+
+/// An entry whose value does not decode.
+fn undecodable() -> (dugite_lsm::Key, dugite_lsm::Value) {
+    let mut key = Hash32::from_bytes([2; 32]).as_bytes().to_vec();
+    key.extend([0; 4]);
+    (key.into(), vec![0xDE_u8, 0xAD].into())
+}
+
+/// A copy to start from: the lock of an earlier start may be held for a moment.
+fn copy_of(image: &Path) -> tempfile::TempDir {
+    let to = tempfile::tempdir().unwrap();
+    super::utxo_pairing_tests::copy_image(image, to.path());
+    to
+}
+
+/// The start of a node on `image` fails, and says why and what to do.
+fn assert_start_names_the_remedy(image: &Path) {
+    let image = copy_of(image);
+    let (logs, _guard) = super::forge_clock_tests::capture_logs();
+    let started = std::panic::AssertUnwindSafe(|| build_node(image.path(), lsm()));
+    assert!(std::panic::catch_unwind(started).is_err());
+    let halts = logs.lines_with("UTXO STORE HALT");
+    assert_eq!(halts.len(), 1, "{halts:?}");
+    assert!(halts[0].contains("does not decode"), "{halts:?}");
+    assert!(halts[0].contains("mithril-import"), "{halts:?}");
+}
+
+/// The snapshot the start restores holds a value that does not decode, so the
+/// store fails while `Node::new` builds the index from it. The reason and the
+/// remedy are logged there too. (Only the snapshot: what is in the live state
+/// is thrown away, see
+/// [`what_a_crash_left_in_the_live_store_does_not_stop_the_start`].)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failure_while_the_store_is_opened_names_the_remedy() {
     let _serial = super::forge_clock_tests::one_log_test_at_a_time().await;
     // Three blocks after the snapshot: a start only uses one that is k = 2 deep.
     let crash = crash_n_ahead(lsm(), 3, Variant::Paired).await;
-    let copy = |from: &Path| {
-        let to = tempfile::tempdir().unwrap();
-        super::utxo_pairing_tests::copy_image(from, to.path());
-        to
-    };
-    let sound = copy(crash.image.path());
+    let sound = copy_of(crash.image.path());
     let node = build_node(sound.path(), lsm());
     let tip = node.ledger_state.read().await.tip.point.clone();
     assert_ne!(tip, Point::Origin, "control: it starts from the snapshot");
     drop(node);
 
-    let store_of = |image: &Path| image.join("db").join("utxo-store");
+    let (key, garbage) = undecodable();
     {
-        let config = dugite_lsm::LsmConfig::default();
-        let mut tree = dugite_lsm::LsmTree::open(store_of(crash.image.path()), config).unwrap();
-        let mut bad = Hash32::from_bytes([2; 32]).as_bytes().to_vec();
-        bad.extend([0; 4]);
-        let garbage = dugite_lsm::Value::from(&[0xDE_u8, 0xAD][..]);
-        tree.insert(&dugite_lsm::Key::from(&bad[..]), &garbage)
-            .unwrap();
+        let mut tree = store_of(crash.image.path());
+        tree.insert(&key, &garbage).unwrap();
         let names = tree.list_snapshots();
         assert!(!names.is_empty(), "control: a store snapshot");
         for name in names {
             let label = tree.snapshot_label(&name).unwrap();
             tree.save_snapshot(&name, &label).unwrap();
         }
+        tree.delete(&key).unwrap();
     }
-    let mut image = crash.image;
-    for start in 1..=2 {
-        // A copy: the lock of the start before may still be held for a moment.
-        image = copy(image.path());
-        let (logs, _guard) = super::forge_clock_tests::capture_logs();
-        let started = std::panic::AssertUnwindSafe(|| build_node(image.path(), lsm()));
-        assert!(std::panic::catch_unwind(started).is_err(), "start {start}");
-        let halts = logs.lines_with("UTXO STORE HALT");
-        assert_eq!(halts.len(), 1, "start {start}: {halts:?}");
-        assert!(halts[0].contains("does not decode"), "{halts:?}");
-        assert!(halts[0].contains("mithril-import"), "{halts:?}");
+    assert_start_names_the_remedy(crash.image.path());
+}
+
+/// The size probe reads a store without labels before the ledger is chosen. A
+/// value there that does not decode is named in the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_in_the_size_probe_names_the_remedy() {
+    let _serial = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let crash = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let (key, garbage) = undecodable();
+    store_of(crash.image.path()).insert(&key, &garbage).unwrap();
+    let _probe = super::tests_store_probe::LoweredProbe::to(0);
+    assert_start_names_the_remedy(crash.image.path());
+}
+
+/// A start restores the snapshot saved with the ledger snapshot before it reads
+/// the store. What a crash left in the live state, in the log or in a run, is
+/// not in the way: the node starts at the snapshot and catches up from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_crash_left_in_the_live_store_does_not_stop_the_start() {
+    let mut crash = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let sound = copy_of(crash.image.path());
+    let node = build_node(sound.path(), lsm());
+    let tip = node.ledger_state.read().await.tip.point.clone();
+    assert_ne!(tip, Point::Origin, "control: it starts from the snapshot");
+    let at_the_snapshot = sorted_utxo(&node).await;
+    assert_ne!(at_the_snapshot, crash.live_utxo, "control");
+    drop(node);
+
+    let (key, garbage) = undecodable();
+    let image = copy_of(crash.image.path());
+    for in_a_run in [false, true] {
+        crash.image = copy_of(image.path());
+        {
+            let mut tree = store_of(crash.image.path());
+            tree.insert(&key, &garbage).unwrap();
+            if in_a_run {
+                tree.flush().unwrap();
+            }
+        }
+        let opened = copy_of(crash.image.path());
+        let left = store_of(opened.path());
+        assert_eq!(left.get(&key).unwrap(), Some(garbage.clone()), "control");
+
+        let started = copy_of(crash.image.path());
+        let node = build_node(started.path(), lsm());
+        assert_eq!(node.ledger_state.read().await.tip.point, tip);
+        assert_eq!(sorted_utxo(&node).await, at_the_snapshot, "run {in_a_run}");
+        assert_eq!(node.ledger_halted(), None);
+        assert!(super::utxo_pairing_tests::store_paired(&node).await);
+        drop(node);
+        assert_recovered(&crash, &restart_and_replay(&crash).await);
     }
+}
+
+/// A block creates an output that takes 6 KB in the block and more than 64 KiB
+/// in the store, and the node is killed. The log gives the output back whole,
+/// and the next start succeeds. (The log used to give back the start of it,
+/// and every later start failed on it.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_after_a_block_with_a_large_output_does_not_stop_the_start() {
+    use dugite_primitives::transaction::{OutputDatum, PlutusData};
+    let data = PlutusData::List(vec![PlutusData::List(vec![]); 5_500]);
+    let raw_cbor = Some(dugite_serialization::encode_plutus_data(&data));
+    let datum = OutputDatum::InlineDatum { data, raw_cbor };
+    let crash = crash_n_ahead_with(lsm(), 3, Variant::Paired, datum.clone()).await;
+    let mut utxo = crash.live_utxo.iter();
+    let (created, _) = utxo
+        .find(|(_, o)| o.datum == datum)
+        .expect("control: the block created it");
+
+    // What the killed node left, as the next start opens it.
+    let opened = copy_of(crash.image.path());
+    let left = store_of(opened.path());
+    let mut key = created.transaction_id.as_bytes().to_vec();
+    key.extend(created.index.to_be_bytes());
+    let stored = left.get(&key.into()).unwrap().expect("in the log");
+    drop(left);
+
+    let outcome = restart_and_replay(&crash).await;
+    assert_recovered(&crash, &outcome);
+    println!("the output takes {} bytes in the store", stored.len());
+    assert!(stored.len() >= 65_536, "{} bytes in the log", stored.len());
 }
 
 const STUCK_CHILD: &str = "DUGITE_TEST_STUCK_CHILD";
