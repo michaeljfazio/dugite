@@ -156,19 +156,25 @@ pub fn build_auxiliary_data(
     }
     #[cfg(test)]
     WORKER_SPAWNS.with(|n| n.set(n.get() + 1));
-    let files = files.to_vec();
-    let worker = std::thread::Builder::new()
-        .name("tx-metadata".into())
-        .stack_size(METADATA_STACK_BYTES)
-        .spawn(move || {
-            read_tx_metadata(schema, &files)
-                .map(|md| auxiliary_data_cbor(&md))
-                .map_err(|e| format!("{e:#}"))
-        })?;
-    match worker.join() {
-        Ok(result) => result.map_err(anyhow::Error::msg),
-        Err(panic) => std::panic::resume_unwind(panic),
-    }
+    with_nesting_stack(|| {
+        read_tx_metadata(schema, files)
+            .map(|md| auxiliary_data_cbor(&md))
+            .map_err(|e| anyhow::anyhow!("{e:#}"))
+    })?
+}
+
+/// Run `f` on a thread whose stack holds [`MAX_JSON_DEPTH`] levels of nesting.
+pub(super) fn with_nesting_stack<T: Send>(f: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let worker = std::thread::Builder::new()
+            .name("nested-input".into())
+            .stack_size(METADATA_STACK_BYTES)
+            .spawn_scoped(scope, f)?;
+        Ok(match worker.join() {
+            Ok(result) => result,
+            Err(panic) => std::panic::resume_unwind(panic),
+        })
+    })
 }
 
 #[cfg(test)]
@@ -321,7 +327,7 @@ fn encode_int(out: &mut Vec<u8>, n: i128) {
 }
 
 /// A CBOR head in its shortest form.
-fn head(out: &mut Vec<u8>, major: u8, val: u64) {
+pub(super) fn head(out: &mut Vec<u8>, major: u8, val: u64) {
     let m = major << 5;
     if val < 24 {
         out.push(m | val as u8);
@@ -482,7 +488,7 @@ fn top_level_label(key: &str) -> Option<u64> {
 }
 
 /// `pUnsigned`: one or more digits, with no redundant leading zero.
-fn is_unsigned_decimal(s: &str) -> bool {
+pub(super) fn is_unsigned_decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'))
 }
 
@@ -528,7 +534,7 @@ fn no_schema_key(k: &str) -> Metadatum {
 
 /// Base16 with no uppercase `A`-`F`, as both the no-schema value rule and
 /// `pBytes` require.
-fn lowercase_hex(s: &str) -> Option<Vec<u8>> {
+pub(super) fn lowercase_hex(s: &str) -> Option<Vec<u8>> {
     if s.bytes().any(|b| (b'A'..=b'F').contains(&b)) {
         return None;
     }
@@ -615,18 +621,18 @@ fn detailed_map_pair(kv: &Json) -> Result<(Metadatum, Metadatum), String> {
 // ─── JSON numbers ──────────────────────────────────────────────────────────
 
 /// A JSON number literal split into its decimal digits.
-struct Decimal {
-    negative: bool,
+pub(super) struct Decimal {
+    pub(super) negative: bool,
     /// Significant digits, with no leading or trailing zeros; empty for zero.
-    digits: String,
+    pub(super) digits: String,
     /// The value is `digits * 10^exp10`.
-    exp10: i64,
+    pub(super) exp10: i64,
     /// aeson's unnormalised exponent: the literal exponent minus the number
     /// of fraction digits.
     raw_exp10: i64,
 }
 
-fn split_decimal(lit: &str) -> Decimal {
+pub(super) fn split_decimal(lit: &str) -> Decimal {
     let negative = lit.starts_with('-');
     let body = lit.trim_start_matches('-');
     let (mantissa, exp) = match body.find(['e', 'E']) {

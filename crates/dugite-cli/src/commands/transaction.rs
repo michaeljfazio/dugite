@@ -1,4 +1,4 @@
-use super::key_file;
+use super::{key_file, script_data};
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -291,17 +291,23 @@ enum TxSubcommand {
         #[arg(long)]
         script_file: PathBuf,
     },
-    /// Hash script data (datum, redeemers, and language views)
+    /// Print the hash of a datum
+    #[command(group = clap::ArgGroup::new("script_data").required(true))]
     HashScriptData {
-        /// Datum file
-        #[arg(long)]
-        datum_file: Option<PathBuf>,
-        /// Redeemer file
-        #[arg(long)]
-        redeemer_file: Option<PathBuf>,
-        /// Script data file (JSON)
-        #[arg(long)]
+        /// File with the script data in CBOR; the hash is taken over its bytes
+        #[arg(long, value_name = "CBOR_FILE", group = "script_data")]
+        script_data_cbor_file: Option<PathBuf>,
+        /// File with the script data in JSON, in the detailed schema: `{"int": 42}`
+        #[arg(long, value_name = "JSON_FILE", group = "script_data")]
         script_data_file: Option<PathBuf>,
+        /// The script data as JSON without a schema: `42`
+        #[arg(
+            long,
+            value_name = "JSON_VALUE",
+            group = "script_data",
+            allow_hyphen_values = true
+        )]
+        script_data_value: Option<String>,
     },
 }
 
@@ -3249,79 +3255,17 @@ impl TransactionCmd {
                 Ok(())
             }
             TxSubcommand::HashScriptData {
-                datum_file,
-                redeemer_file,
+                script_data_cbor_file,
                 script_data_file,
+                script_data_value,
             } => {
-                // cardano-cli hash-script-data computes:
-                // script_data_hash = blake2b_256(redeemers_cbor || datums_cbor || language_views_cbor)
-                let mut redeemers_cbor = Vec::new();
-                let mut datums_cbor = Vec::new();
-
-                // If a script_data_file is provided, it overrides datum_file and redeemer_file
-                if let Some(ref data_file) = script_data_file {
-                    let content = std::fs::read_to_string(data_file)?;
-                    let json: serde_json::Value = serde_json::from_str(&content)?;
-
-                    // Parse script data file - can be an array of values or a JSON object
-                    if let Some(arr) = json.as_array() {
-                        for item in arr {
-                            let data = parse_plutus_data_json(item)?;
-                            let encoded = encode_plutus_data_to_cbor(&data);
-                            datums_cbor.extend_from_slice(&encoded);
-                        }
-                    } else if let Some(obj) = json.as_object() {
-                        // If it's an object with 'datum' and 'redeemer' fields
-                        if let Some(datum_val) = obj.get("datum") {
-                            let data = parse_plutus_data_json(datum_val)?;
-                            datums_cbor.extend_from_slice(&encode_plutus_data_to_cbor(&data));
-                        }
-                        if let Some(redeemer_val) = obj.get("redeemer") {
-                            let data = parse_plutus_data_json(redeemer_val)?;
-                            redeemers_cbor.extend_from_slice(&encode_plutus_data_to_cbor(&data));
-                        }
-                    }
-                } else {
-                    // Individual files
-                    if let Some(ref d_file) = datum_file {
-                        let content = std::fs::read_to_string(d_file)?;
-                        let json: serde_json::Value = serde_json::from_str(&content)?;
-                        let data = parse_plutus_data_json(&json)?;
-                        datums_cbor.extend_from_slice(&encode_plutus_data_to_cbor(&data));
-                    }
-                    if let Some(ref r_file) = redeemer_file {
-                        let content = std::fs::read_to_string(r_file)?;
-                        let json: serde_json::Value = serde_json::from_str(&content)?;
-                        let data = parse_plutus_data_json(&json)?;
-                        redeemers_cbor.extend_from_slice(&encode_plutus_data_to_cbor(&data));
-                    }
-                }
-
-                // Wrap in arrays and add language views
-                let mut redeemers_array = Vec::new();
-                {
-                    let mut enc = minicbor::Encoder::new(&mut redeemers_array);
-                    enc.array(redeemers_cbor.len() as u64).ok();
-                }
-                redeemers_array.extend_from_slice(&redeemers_cbor);
-
-                let mut datums_array = Vec::new();
-                {
-                    let mut enc = minicbor::Encoder::new(&mut datums_array);
-                    enc.array(datums_cbor.len() as u64).ok();
-                }
-                datums_array.extend_from_slice(&datums_cbor);
-
-                // Language views: empty map for offline computation
-                let language_views = vec![0xa0];
-
-                let mut preimage = Vec::new();
-                preimage.extend_from_slice(&redeemers_array);
-                preimage.extend_from_slice(&datums_array);
-                preimage.extend_from_slice(&language_views);
-
-                let hash = dugite_primitives::hash::blake2b_256(&preimage);
-                println!("{}", hex::encode(hash.as_bytes()));
+                let cbor = match (script_data_cbor_file, script_data_file, script_data_value) {
+                    (Some(path), None, None) => script_data::from_cbor_file(&path)?,
+                    (None, Some(path), None) => script_data::from_json_file(&path)?,
+                    (None, None, Some(value)) => script_data::from_value(&value)?,
+                    _ => bail!("give the script data in one way"),
+                };
+                println!("{}", dugite_primitives::hash::blake2b_256(&cbor).to_hex());
                 Ok(())
             }
         }

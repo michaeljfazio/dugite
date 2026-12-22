@@ -18,6 +18,7 @@ pub(crate) mod op_cert_counter;
 pub mod ping;
 pub(crate) mod pool_args;
 pub mod query;
+mod script_data;
 pub(crate) mod secret_file;
 pub mod stake_address;
 pub(crate) mod stake_address_info;

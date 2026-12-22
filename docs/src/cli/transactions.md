@@ -285,20 +285,20 @@ dugite-cli transaction policyid --script-file policy.script
 
 ## Hash Script Data
 
-Compute the script-data hash (datum + redeemers + language views) used in a
-transaction's `scriptDataHash` field:
+Print the hash of a datum, the value that a script output carries when it names
+its datum by hash:
 
 ```bash
-dugite-cli transaction hash-script-data \
-  --datum-file datum.json \
-  --redeemer-file redeemer.json
+dugite-cli transaction hash-script-data --script-data-file datum.json
 ```
+
+Exactly one of these is required:
 
 | Argument | Description |
 |----------|-------------|
-| `--datum-file` | Datum JSON file (optional) |
-| `--redeemer-file` | Redeemer JSON file (optional) |
-| `--script-data-file` | Script data JSON file (optional) |
+| `--script-data-file` | JSON file in the detailed schema: `{"int": 42}` |
+| `--script-data-value` | JSON without a schema: `42` is a number, `{"int": 42}` is a map |
+| `--script-data-cbor-file` | CBOR file; the hash is taken over its bytes as they are |
 
 ## Complete Workflow
 
