@@ -158,6 +158,38 @@ fn no_workflow_floats_to_stable() {
     );
 }
 
+/// The release image is built by `Dockerfile`, which no `dtolnay` ref covers.
+#[test]
+fn the_dockerfile_builds_on_the_pinned_toolchain() {
+    let root = repo_root();
+    let channel = pinned_channel(&root);
+    let path = root.join("Dockerfile");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let versions = dockerfile_rust_versions(&text);
+    assert_eq!(
+        versions,
+        [channel.clone()],
+        "Dockerfile must have one `FROM rust:<version>-...` builder, on the \
+         {channel} that rust-toolchain.toml pins"
+    );
+}
+
+/// The version of every `FROM rust:<version>[-variant][@digest]` line.
+fn dockerfile_rust_versions(text: &str) -> Vec<String> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            if !words.next()?.eq_ignore_ascii_case("FROM") {
+                return None;
+            }
+            let image = words.find(|w| !w.starts_with("--"))?;
+            let tag = image.strip_prefix("rust:")?;
+            Some(tag.split(['-', '@']).next().unwrap_or(tag).to_string())
+        })
+        .collect()
+}
+
 #[test]
 fn documented_exceptions_are_real_workflows() {
     let root = repo_root();
