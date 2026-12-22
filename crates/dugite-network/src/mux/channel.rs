@@ -16,7 +16,7 @@
 use bytes::Bytes;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::codec::try_decode_cbor_boundary;
 use crate::error::MuxError;
@@ -49,6 +49,26 @@ pub struct MuxChannel {
     /// the ingress task an accurate measure of queue pressure and preventing false
     /// `IngressQueueOverrun` disconnections under burst traffic.
     bytes_in_flight: Arc<AtomicUsize>,
+    /// Where this channel goes when it is dropped, see [`Self::lend`].
+    owner: Option<oneshot::Sender<MuxChannel>>,
+}
+
+/// Returns a lent channel to its owner.
+impl Drop for MuxChannel {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            let _ = owner.send(Self {
+                protocol_id: self.protocol_id,
+                direction: self.direction,
+                egress_tx: self.egress_tx.clone(),
+                ingress_rx: std::mem::replace(&mut self.ingress_rx, mpsc::channel(1).1),
+                reassembly_buf: std::mem::take(&mut self.reassembly_buf),
+                ingress_limit: self.ingress_limit,
+                bytes_in_flight: Arc::clone(&self.bytes_in_flight),
+                owner: None,
+            });
+        }
+    }
 }
 
 impl MuxChannel {
@@ -77,7 +97,18 @@ impl MuxChannel {
             reassembly_buf: Vec::new(),
             ingress_limit,
             bytes_in_flight,
+            owner: None,
         }
+    }
+
+    /// The channel for one run of a mini-protocol, and where to get it back
+    /// once the run has dropped it. What the run has not read is still in it,
+    /// also what came with its last message, for the next run
+    /// (`pushBackIngressQueue`, network-mux 1.2.0.0 `Mux.hs` L390-394).
+    pub fn lend(mut self) -> (Self, oneshot::Receiver<Self>) {
+        let (owner, returned) = oneshot::channel();
+        self.owner = Some(owner);
+        (self, returned)
     }
 
     /// Send a complete CBOR message through the multiplexer.
@@ -289,6 +320,39 @@ mod tests {
 
         let msg2 = channel.recv().await.unwrap();
         assert_eq!(msg2, vec![0x81, 0x02]);
+    }
+
+    /// What one run leaves, read and unread, is there for the next.
+    #[tokio::test]
+    async fn a_lent_channel_comes_back_with_what_was_left() {
+        let (egress_tx, _egress_rx) = mpsc::channel(32);
+        let (ingress_tx, ingress_rx) = mpsc::channel(32);
+        let in_flight = Arc::new(AtomicUsize::new(5));
+        let mut channel = MuxChannel::new(
+            2,
+            Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            65536,
+            Arc::clone(&in_flight),
+        );
+        ingress_tx
+            .send(Bytes::from(vec![0x81, 0x01, 0x81]))
+            .await
+            .unwrap();
+        ingress_tx
+            .send(Bytes::from(vec![0x02, 0x03]))
+            .await
+            .unwrap();
+        for message in [&[0x81, 0x01][..], &[0x81, 0x02], &[0x03]] {
+            let (mut lent, mut returned) = channel.lend();
+            assert!(returned.try_recv().is_err(), "still lent");
+            assert_eq!(lent.recv().await.unwrap(), message);
+            drop(lent);
+            channel = returned.try_recv().unwrap();
+        }
+        assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+        assert!(channel.try_recv().unwrap().is_none());
     }
 
     #[tokio::test]

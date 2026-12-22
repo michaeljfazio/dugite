@@ -650,6 +650,19 @@ async fn a_peer_ends_a_protocol_and_starts_it_again() {
     assert!(matches!(net.end(20).await, End::Idle(1..=4)));
 }
 
+/// What a peer sends right after the end of a mini-protocol, in the same frame,
+/// belongs to the next run of it.
+#[tokio::test]
+async fn a_peer_starts_a_protocol_again_in_the_frame_that_ends_it() {
+    let mut net = accepted(true).await;
+    let mut keepalive = net.remote.keepalive_client_channel.take().unwrap();
+    let again = [&PING[..], &KEEPALIVE_DONE, &PING].concat();
+    keepalive.send(again).await.unwrap();
+    assert_eq!(recv(&mut keepalive).await, PONG);
+    assert_eq!(recv(&mut keepalive).await, PONG);
+    net.responders(1, 2).await;
+}
+
 /// A chain without a block.
 struct NoBlocks;
 
