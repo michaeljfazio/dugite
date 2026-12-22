@@ -503,3 +503,28 @@ async fn a_flush_that_fails_part_way_is_followed_by_the_usual_upkeep() {
     let db = h.node.chain_db.read().await;
     assert_eq!(db.volatile_block_count(), 2, "the rest moved");
 }
+
+/// Out of file descriptors is the one cause for which the operator must do
+/// something else than restart: the message names the limit, and no import.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_halt_names_the_open_files_limit_when_that_is_the_cause() {
+    for (code, limit) in [
+        (libc::EMFILE, true),
+        (libc::ENFILE, true),
+        (libc::EIO, false),
+    ] {
+        let (halt, reason) = tokio::sync::watch::channel(None);
+        let failure = dugite_storage::StorageFailure {
+            chunk: 7,
+            first_slot: 1,
+            last_slot: 2,
+            reason: std::io::Error::from_raw_os_error(code).to_string(),
+            os_error: Some(code),
+        };
+        super::halt_for_storage_failure(&halt, &failure);
+        let reason = reason.borrow().clone().expect("a reason");
+        assert_eq!(reason.contains("`ulimit -n`"), limit, "{reason}");
+        assert_eq!(reason.contains("LimitNOFILE"), limit, "{reason}");
+        assert_eq!(reason.contains("mithril-import"), !limit, "{reason}");
+    }
+}

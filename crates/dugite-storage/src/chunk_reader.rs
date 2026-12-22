@@ -16,29 +16,45 @@
 //! Both backends expose the same [`ChunkReader`] trait so the rest of
 //! `ImmutableDB` is backend-agnostic.
 
+use std::io;
 use std::path::Path;
 
 /// Read a contiguous byte range from a chunk file.
 ///
 /// Implementors must handle the case where `offset + len` exceeds the
-/// file size by returning `None` (not panicking).
+/// file size by returning an error (not panicking).
 pub(crate) trait ChunkReader {
     /// Read `len` bytes starting at `offset` from the file at `path`.
     ///
-    /// Returns `None` on any I/O error or if the range is out of bounds.
-    fn read_range(&self, path: &Path, offset: u64, len: usize) -> Option<Vec<u8>>;
+    /// The error is the file system's own, and final: the node stops on it. So a
+    /// call that a signal interrupted must be repeated, not reported. An empty
+    /// range, or one that is out of bounds, is an error too.
+    fn read_range(&self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>>;
 
     /// Read multiple contiguous ranges from one file.
     ///
     /// The default implementation calls [`read_range`](Self::read_range)
     /// in a loop.  Backends that support batched I/O (e.g. io_uring) can
     /// override this for better throughput.
-    fn read_ranges(&self, path: &Path, ranges: &[(u64, usize)]) -> Vec<Option<Vec<u8>>> {
+    fn read_ranges(&self, path: &Path, ranges: &[(u64, usize)]) -> Vec<io::Result<Vec<u8>>> {
         ranges
             .iter()
             .map(|&(off, len)| self.read_range(path, off, len))
             .collect()
     }
+}
+
+fn no_such_range() -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, "the file has no such range")
+}
+
+/// One error for each range of a file that cannot be opened.
+fn for_each_range(e: &io::Error, ranges: &[(u64, usize)]) -> Vec<io::Result<Vec<u8>>> {
+    let copy = |_: &_| match e.raw_os_error() {
+        Some(code) => Err(io::Error::from_raw_os_error(code)),
+        None => Err(e.kind().into()),
+    };
+    ranges.iter().map(copy).collect()
 }
 
 // -----------------------------------------------------------------------
@@ -105,18 +121,18 @@ mod backend {
 
         /// Obtain (or insert) a cached `Mmap` for `path`.
         ///
-        /// Returns `None` if the file cannot be opened or mapped.
-        fn get_or_insert(&self, path: &Path) -> Option<MmapEntry> {
+        /// The file is closed before this returns: a mapping needs no descriptor.
+        /// `File::open` repeats an interrupted call; `mmap` cannot be interrupted.
+        fn get_or_insert(&self, path: &Path) -> io::Result<MmapEntry> {
             // Fast path: cache hit under a shared read lock.
-            {
-                let guard = self.cache.read().ok()?;
+            if let Ok(guard) = self.cache.read() {
                 if let Some(entry) = guard.get(path) {
-                    return Some(Arc::clone(entry));
+                    return Ok(Arc::clone(entry));
                 }
             }
 
             // Slow path: cache miss — open+mmap the file, then insert.
-            let file = fs::File::open(path).ok()?;
+            let file = fs::File::open(path)?;
 
             // SAFETY: The mmap is safe because:
             // 1. File is opened read-only
@@ -124,7 +140,7 @@ mod backend {
             // 3. Files are never truncated or replaced while node is running
             // 4. The Mmap lifetime is managed by Arc and kept alive by the cache
             // 5. Chunk file format ensures fixed size, no growth during mmap
-            let mmap = unsafe { Mmap::map(&file).ok()? };
+            let mmap = unsafe { Mmap::map(&file)? };
             let entry: MmapEntry = Arc::new(mmap);
 
             // Acquire the write lock and insert.  A concurrent thread may have
@@ -136,45 +152,35 @@ mod backend {
                     .or_insert_with(|| Arc::clone(&entry));
             }
 
-            Some(entry)
+            Ok(entry)
+        }
+    }
+
+    fn copy_range(mmap: &Mmap, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let start = offset as usize;
+        match start.checked_add(len) {
+            Some(end) if start < end && end <= mmap.len() => Ok(mmap[start..end].to_vec()),
+            _ => Err(no_such_range()),
         }
     }
 
     impl ChunkReader for MmapChunkReader {
-        fn read_range(&self, path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
-            let mmap = self.get_or_insert(path)?;
-
-            let start = offset as usize;
-            let end = start.checked_add(len)?;
-            if end > mmap.len() || start >= end {
-                return None;
-            }
-
-            Some(mmap[start..end].to_vec())
+        fn read_range(&self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            copy_range(&*self.get_or_insert(path)?, offset, len)
         }
 
-        fn read_ranges(&self, path: &Path, ranges: &[(u64, usize)]) -> Vec<Option<Vec<u8>>> {
+        fn read_ranges(&self, path: &Path, ranges: &[(u64, usize)]) -> Vec<io::Result<Vec<u8>>> {
             if ranges.is_empty() {
                 return Vec::new();
             }
-
             // Fetch (or reuse) the cached mmap — open+map at most once per path.
-            let mmap = match self.get_or_insert(path) {
-                Some(m) => m,
-                None => return ranges.iter().map(|_| None).collect(),
-            };
-
-            ranges
-                .iter()
-                .map(|&(off, len)| {
-                    let start = off as usize;
-                    let end = start.checked_add(len)?;
-                    if end > mmap.len() || start >= end {
-                        return None;
-                    }
-                    Some(mmap[start..end].to_vec())
-                })
-                .collect()
+            match self.get_or_insert(path) {
+                Ok(mmap) => ranges
+                    .iter()
+                    .map(|&(off, len)| copy_range(&mmap, off, len))
+                    .collect(),
+                Err(e) => for_each_range(&e, ranges),
+            }
         }
     }
 
@@ -194,6 +200,7 @@ mod backend {
 mod backend {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::FileExt;
     use std::os::unix::io::AsRawFd;
 
     /// Chunk reader backed by Linux `io_uring`.
@@ -205,103 +212,95 @@ mod backend {
     pub(crate) struct IoUringChunkReader;
 
     impl ChunkReader for IoUringChunkReader {
-        fn read_range(&self, path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
-            // Zero-length read is an empty range — return None to match mmap backend.
-            if len == 0 {
-                return None;
-            }
-            let file = fs::File::open(path).ok()?;
-            let fd = io_uring::types::Fd(file.as_raw_fd());
-            let mut buf = vec![0u8; len];
-
-            let mut ring = io_uring::IoUring::new(1).ok()?;
-
-            let read_op = io_uring::opcode::Read::new(fd, buf.as_mut_ptr(), len as u32)
-                .offset(offset)
-                .build()
-                .user_data(0);
-
-            // SAFETY: The SQE (Submission Queue Entry) references `buf`:
-            // 1. `buf` is allocated before the submission
-            // 2. `buf` outlives the io_uring submission (we wait for completion)
-            // 3. The buffer pointer is valid for the duration of the operation
-            unsafe {
-                ring.submission().push(&read_op).ok()?;
-            }
-            ring.submit_and_wait(1).ok()?;
-
-            let cqe = ring.completion().next()?;
-            let bytes_read = cqe.result();
-            if bytes_read < 0 || (bytes_read as usize) < len {
-                // Short read or error — fall back to None.
-                return None;
-            }
-
-            Some(buf)
+        fn read_range(&self, path: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            self.read_ranges(path, &[(offset, len)])
+                .pop()
+                .unwrap_or_else(|| Err(no_such_range()))
         }
 
-        fn read_ranges(&self, path: &Path, ranges: &[(u64, usize)]) -> Vec<Option<Vec<u8>>> {
+        fn read_ranges(&self, path: &Path, ranges: &[(u64, usize)]) -> Vec<io::Result<Vec<u8>>> {
             if ranges.is_empty() {
                 return Vec::new();
             }
-
             let file = match fs::File::open(path) {
                 Ok(f) => f,
-                Err(_) => return ranges.iter().map(|_| None).collect(),
+                Err(e) => return for_each_range(&e, ranges),
             };
-            let fd = io_uring::types::Fd(file.as_raw_fd());
-
-            // We need at least as many entries as ranges.
-            let ring_size = (ranges.len() as u32).next_power_of_two().max(2);
-            let mut ring = match io_uring::IoUring::new(ring_size) {
-                Ok(r) => r,
-                Err(_) => return ranges.iter().map(|_| None).collect(),
-            };
-
-            // Allocate all buffers up-front so pointers remain stable.
-            let mut bufs: Vec<Vec<u8>> = ranges.iter().map(|&(_, len)| vec![0u8; len]).collect();
-
-            // Submit all reads.
-            {
-                let mut sq = ring.submission();
-                for (i, (buf, &(off, len))) in bufs.iter_mut().zip(ranges.iter()).enumerate() {
-                    let read_op = io_uring::opcode::Read::new(fd, buf.as_mut_ptr(), len as u32)
-                        .offset(off)
-                        .build()
-                        .user_data(i as u64);
-
-                    // SAFETY: bufs outlive the ring submission:
-                    // 1. `bufs` is allocated before the submission loop
-                    // 2. `bufs` is dropped only after all completions are processed
-                    // 3. Buffer pointers are stable for the duration of the operation
-                    unsafe {
-                        if sq.push(&read_op).is_err() {
-                            // SQ full — shouldn't happen since we sized it.
-                            break;
-                        }
+            let mut read = read_with_ring(&file, ranges);
+            ranges
+                .iter()
+                .enumerate()
+                .map(|(i, &(offset, len))| {
+                    if len == 0 {
+                        return Err(no_such_range());
                     }
-                }
-            }
-
-            if ring.submit_and_wait(ranges.len()).is_err() {
-                return ranges.iter().map(|_| None).collect();
-            }
-
-            // Collect results.
-            let mut results: Vec<Option<Vec<u8>>> = bufs.into_iter().map(Some).collect();
-
-            for cqe in ring.completion() {
-                let idx = cqe.user_data() as usize;
-                let expected_len = ranges.get(idx).map_or(0, |&(_, l)| l);
-                if cqe.result() < 0 || (cqe.result() as usize) < expected_len {
-                    if let Some(slot) = results.get_mut(idx) {
-                        *slot = None;
+                    if let Some(buf) = read.get_mut(i).and_then(Option::take) {
+                        return Ok(buf);
                     }
-                }
-            }
-
-            results
+                    // No ring, or a short or interrupted read: none of them says
+                    // anything about the block. A plain read does, and it
+                    // repeats interrupted calls.
+                    let mut buf = vec![0u8; len];
+                    file.read_exact_at(&mut buf, offset)?;
+                    Ok(buf)
+                })
+                .collect()
         }
+    }
+
+    /// The ranges that one submission delivers whole; `None` for the others.
+    fn read_with_ring(file: &fs::File, ranges: &[(u64, usize)]) -> Vec<Option<Vec<u8>>> {
+        let fd = io_uring::types::Fd(file.as_raw_fd());
+        // We need at least as many entries as ranges.
+        let ring_size = (ranges.len() as u32).next_power_of_two().max(2);
+        let Ok(mut ring) = io_uring::IoUring::new(ring_size) else {
+            return Vec::new();
+        };
+
+        // Allocate all buffers up-front so pointers remain stable.
+        let mut bufs: Vec<Vec<u8>> = ranges.iter().map(|&(_, len)| vec![0u8; len]).collect();
+        let mut submitted = 0;
+        {
+            let mut sq = ring.submission();
+            for (i, (buf, &(off, len))) in bufs.iter_mut().zip(ranges.iter()).enumerate() {
+                let read_op = io_uring::opcode::Read::new(fd, buf.as_mut_ptr(), len as u32)
+                    .offset(off)
+                    .build()
+                    .user_data(i as u64);
+
+                // SAFETY: `file` and `bufs` outlive the operation: this function
+                // returns only after every submitted read has completed, or
+                // leaks the buffers.
+                if unsafe { sq.push(&read_op) }.is_err() {
+                    // SQ full — shouldn't happen since we sized it.
+                    break;
+                }
+                submitted += 1;
+            }
+        }
+        // A signal ends the wait early, with or without an error, while the
+        // kernel still writes into the buffers: wait again.
+        while ring.completion().len() < submitted {
+            match ring.submit_and_wait(submitted) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => {
+                    std::mem::forget(bufs);
+                    return Vec::new();
+                }
+            }
+        }
+
+        let mut read: Vec<Option<Vec<u8>>> = ranges.iter().map(|_| None).collect();
+        for cqe in ring.completion() {
+            let i = cqe.user_data() as usize;
+            if let (Some(buf), Some(slot)) = (bufs.get_mut(i), read.get_mut(i)) {
+                if usize::try_from(cqe.result()).is_ok_and(|n| n == buf.len()) {
+                    *slot = Some(std::mem::take(buf));
+                }
+            }
+        }
+        read
     }
 
     /// Return the platform-appropriate chunk reader.
@@ -350,9 +349,9 @@ mod tests {
 
         let reader = default_reader();
         // Completely out of bounds
-        assert!(reader.read_range(&path, 100, 10).is_none());
+        assert!(reader.read_range(&path, 100, 10).is_err());
         // Partially out of bounds
-        assert!(reader.read_range(&path, 3, 10).is_none());
+        assert!(reader.read_range(&path, 3, 10).is_err());
     }
 
     #[test]
@@ -360,7 +359,7 @@ mod tests {
         let reader = default_reader();
         assert!(reader
             .read_range(Path::new("/nonexistent/path"), 0, 10)
-            .is_none());
+            .is_err());
     }
 
     #[test]
@@ -376,7 +375,7 @@ mod tests {
         // Note: start == end means the range is empty, our reader returns None
         // since start >= end check catches this.
         let result = reader.read_range(&path, 0, 0);
-        assert!(result.is_none());
+        assert!(result.is_err());
     }
 
     #[test]
@@ -390,9 +389,9 @@ mod tests {
         let reader = default_reader();
         let results = reader.read_ranges(&path, &[(0, 3), (3, 3), (6, 3)]);
         assert_eq!(results.len(), 3);
-        assert_eq!(results[0].as_deref(), Some(b"aaa".as_slice()));
-        assert_eq!(results[1].as_deref(), Some(b"bbb".as_slice()));
-        assert_eq!(results[2].as_deref(), Some(b"ccc".as_slice()));
+        assert_eq!(results[0].as_deref().ok(), Some(b"aaa".as_slice()));
+        assert_eq!(results[1].as_deref().ok(), Some(b"bbb".as_slice()));
+        assert_eq!(results[2].as_deref().ok(), Some(b"ccc".as_slice()));
     }
 
     #[test]
@@ -406,9 +405,9 @@ mod tests {
         let reader = default_reader();
         let results = reader.read_ranges(&path, &[(0, 3), (100, 5), (3, 3)]);
         assert_eq!(results.len(), 3);
-        assert_eq!(results[0].as_deref(), Some(b"abc".as_slice()));
-        assert!(results[1].is_none());
-        assert_eq!(results[2].as_deref(), Some(b"def".as_slice()));
+        assert_eq!(results[0].as_deref().ok(), Some(b"abc".as_slice()));
+        assert!(results[1].is_err());
+        assert_eq!(results[2].as_deref().ok(), Some(b"def".as_slice()));
     }
 
     #[test]
@@ -522,8 +521,8 @@ mod tests {
 
         // Prime via batch path.
         let batch = reader.read_ranges(&path, &[(0, 3), (3, 3)]);
-        assert_eq!(batch[0].as_deref(), Some(b"123".as_slice()));
-        assert_eq!(batch[1].as_deref(), Some(b"456".as_slice()));
+        assert_eq!(batch[0].as_deref().ok(), Some(b"123".as_slice()));
+        assert_eq!(batch[1].as_deref().ok(), Some(b"456".as_slice()));
         assert_eq!(reader.cache_len(), 1);
 
         // Single read should reuse the cache entry populated by read_ranges.

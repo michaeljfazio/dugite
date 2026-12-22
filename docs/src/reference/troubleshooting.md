@@ -212,9 +212,12 @@ not match its checksum. It shuts down, as cardano-node does. Going on would mean
 serving a chain with a hole in it. Asking for a block the node does not have
 never causes this.
 
-1. **Restart the node.** A passing error, such as too many open files, does not
-   come back (raise the limit if that was the cause). Damaged blocks at the end
-   of the last chunk are cut off at the start and fetched from peers again.
+If the cause is `Too many open files`, the block is probably fine. Raise the limit
+on open files (`ulimit -n` in the shell that starts the node, `LimitNOFILE=` in a
+systemd unit; the units in `deploy/` set 65536) and restart. Otherwise:
+
+1. **Restart the node.** A passing error does not come back. Damaged blocks at the
+   end of the last chunk are cut off at the start and fetched from peers again.
 2. **If it stops on the same chunk again, the chunk is damaged on disk.** Unlike
    cardano-node, which validates every chunk after such a stop and cuts the chain
    at the damage, dugite does not check the blocks of the chunks before the last

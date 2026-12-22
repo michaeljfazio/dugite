@@ -1933,14 +1933,21 @@ pub(crate) fn should_build_overlay_context(
 
 /// See [`Node::halt_if_unreadable`]. The first reason to halt is kept.
 fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &StorageFailure) {
-    let remedy = format!(
-        "Restart the node: an error that has passed by then (such as too many open files) does \
-         not come back, and damaged blocks at the end of the last chunk are cut off and fetched \
-         again. The start does not check the blocks of the chunks before it, so if the node \
-         stops on chunk {:05} again, that chunk is damaged on disk: re-create the database with \
-         `dugite-node mithril-import`.",
-        failure.chunk
-    );
+    let remedy = if failure.out_of_file_descriptors() {
+        "The stored block is probably fine: no file descriptor was left to read it with. Raise \
+         the limit on open files (`ulimit -n` in the shell that starts the node, `LimitNOFILE=` \
+         in a systemd unit) and restart the node."
+            .to_string()
+    } else {
+        format!(
+            "Restart the node: an error that has passed by then does not come back, and damaged \
+             blocks at the end of the last chunk are cut off and fetched again. The start does \
+             not check the blocks of the chunks before it, so if the node stops on chunk {:05} \
+             again, that chunk is damaged on disk: re-create the database with \
+             `dugite-node mithril-import`.",
+            failure.chunk
+        )
+    };
     halt.send_if_modified(|halt| {
         let first = halt.is_none();
         if first {

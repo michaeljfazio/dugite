@@ -105,6 +105,15 @@ pub struct StorageFailure {
     pub first_slot: u64,
     pub last_slot: u64,
     pub reason: String,
+    /// The file system's error number, if it reported one.
+    pub os_error: Option<i32>,
+}
+
+impl StorageFailure {
+    /// Whether the process or the system has no file descriptor left.
+    pub fn out_of_file_descriptors(&self) -> bool {
+        matches!(self.os_error, Some(libc::EMFILE | libc::ENFILE))
+    }
 }
 
 /// Clean-shutdown marker file name (issue #928).
@@ -148,12 +157,13 @@ struct ChunkMeta {
 }
 
 impl ChunkMeta {
-    fn unreadable(&self, reason: String) -> ImmutableDBError {
+    fn unreadable(&self, reason: String, os_error: Option<i32>) -> ImmutableDBError {
         ImmutableDBError::UnreadableChunk(StorageFailure {
             chunk: self.chunk_num,
             first_slot: self.first_slot,
             last_slot: self.last_slot,
             reason,
+            os_error,
         })
     }
 }
@@ -1535,10 +1545,13 @@ impl ImmutableDB {
         let loc = self.block_index.lookup(hash)?;
         let secondary_path = self.dir.join(format!("{:05}.secondary", loc.chunk_num));
         let secondary_data = self
-            .noting_failure(
-                fs::read(&secondary_path)
-                    .map_err(|e| self.unreadable(loc.chunk_num, format!(".secondary file: {e}"))),
-            )
+            .noting_failure(fs::read(&secondary_path).map_err(|e| {
+                self.unreadable(
+                    loc.chunk_num,
+                    format!(".secondary file: {e}"),
+                    e.raw_os_error(),
+                )
+            }))
             .ok()?;
 
         let mut pos = 0;
@@ -1642,7 +1655,7 @@ impl ImmutableDB {
     fn chunk_index(&self, meta: &ChunkMeta) -> Result<ChunkIndex<'_>, ImmutableDBError> {
         let chunk_num = meta.chunk_num;
         if !meta.ordered {
-            return Err(meta.unreadable("its blocks are not in slot order".into()));
+            return Err(meta.unreadable("its blocks are not in slot order".into(), None));
         }
         let (entries, data_end) = match self.active_chunk.as_ref() {
             Some(active) if active.chunk_num == chunk_num => (
@@ -1650,8 +1663,9 @@ impl ImmutableDB {
                 active.current_offset,
             ),
             _ => {
-                let unreadable =
-                    |ext: &str, e: std::io::Error| meta.unreadable(format!(".{ext} file: {e}"));
+                let unreadable = |ext: &str, e: std::io::Error| {
+                    meta.unreadable(format!(".{ext} file: {e}"), e.raw_os_error())
+                };
                 let path = |ext: &str| self.dir.join(format!("{chunk_num:05}.{ext}"));
                 let data = fs::read(path("secondary")).map_err(|e| unreadable("secondary", e))?;
                 let end = fs::metadata(path("chunk")).map_err(|e| unreadable("chunk", e))?;
@@ -1667,10 +1681,13 @@ impl ImmutableDB {
         // An index that ends below the chunk's last block has lost entries.
         let last = index.len().checked_sub(1).map(|i| index.slot(i));
         if last != Some(meta.last_slot) {
-            return Err(meta.unreadable(format!(
-                "its index ends at slot {last:?}, its last block is at slot {}",
-                meta.last_slot
-            )));
+            return Err(meta.unreadable(
+                format!(
+                    "its index ends at slot {last:?}, its last block is at slot {}",
+                    meta.last_slot
+                ),
+                None,
+            ));
         }
         Ok(index)
     }
@@ -1819,9 +1836,8 @@ impl ImmutableDB {
                 .map(|i| self.byte_range(&index.location(i)))
                 .collect::<Result<Vec<_>, _>>()?;
             let chunk_path = self.dir.join(format!("{:05}.chunk", meta.chunk_num));
-            let mut blocks = reader.read_ranges(&chunk_path, &ranges).into_iter();
-            for ((slot, hash), range) in points.into_iter().zip(ranges) {
-                let bytes = blocks.next().flatten();
+            let blocks = reader.read_ranges(&chunk_path, &ranges);
+            for (((slot, hash), range), bytes) in points.into_iter().zip(ranges).zip(blocks) {
                 let cbor = self.verified(&hash, meta.chunk_num, range, bytes);
                 result.push(cbor.map_err(|e| at_slot(e, slot))?);
             }
@@ -2767,18 +2783,20 @@ impl ImmutableDB {
                     "a block starts at offset {} and ends at {}",
                     loc.block_offset, loc.block_end
                 ),
+                None,
             )),
         }
     }
 
     /// The error for something in chunk `chunk` that cannot be read.
-    fn unreadable(&self, chunk: u64, reason: String) -> ImmutableDBError {
+    fn unreadable(&self, chunk: u64, reason: String, os_error: Option<i32>) -> ImmutableDBError {
         let meta = self.chunks.iter().rev().find(|c| c.chunk_num == chunk);
         ImmutableDBError::UnreadableChunk(StorageFailure {
             chunk,
             first_slot: meta.map_or(0, |c| c.first_slot),
             last_slot: meta.map_or(0, |c| c.last_slot),
             reason,
+            os_error,
         })
     }
 
@@ -2789,18 +2807,13 @@ impl ImmutableDB {
         hash: &Hash32,
         chunk: u64,
         (offset, len): (u64, usize),
-        bytes: Option<Vec<u8>>,
+        bytes: std::io::Result<Vec<u8>>,
     ) -> Result<Vec<u8>, ImmutableDBError> {
-        let cbor = bytes.ok_or_else(|| {
-            // The readers do not say why; the file itself often does.
-            let path = self.dir.join(format!("{chunk:05}.chunk"));
-            let why = match fs::File::open(path).and_then(|f| f.metadata()) {
-                Ok(m) => format!("the file has {} bytes", m.len()),
-                Err(e) => e.to_string(),
-            };
+        let cbor = bytes.map_err(|e| {
             self.unreadable(
                 chunk,
-                format!("no block of {len} bytes at offset {offset} of the .chunk file: {why}"),
+                format!("{len} bytes at offset {offset} of the .chunk file: {e}"),
+                e.raw_os_error(),
             )
         })?;
         if let Some(&expected) = self.checksums.get(hash) {
@@ -2809,6 +2822,7 @@ impl ImmutableDB {
                 return Err(self.unreadable(
                     chunk,
                     format!("CRC32 mismatch at offset {offset}: expected {expected}, got {actual}"),
+                    None,
                 ));
             }
         }
