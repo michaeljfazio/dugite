@@ -97,6 +97,7 @@ minicbor_025 = { package = "minicbor", version = "0.25", default-features = fals
 [dev-dependencies]
 proptest = { workspace = true }
 serde_json = { workspace = true }
+tempfile = { workspace = true }
 
 [features]
 # Enables the cross-validation tests in `tests/cross_validate_*.rs`. The

@@ -223,7 +223,8 @@ jobs:
           echo "All verification checks passed."
 
       # ────────────────────────────────────────────────────────────────
-      # Adopt the new corpus by opening a PR that bumps manifest.toml.
+      # Adopt the new corpus by opening a PR that bumps manifest.toml (the
+      # release tag and the SHA-256 pinned for every asset).
       #
       # Regenerating a corpus is useless if nothing ever points at it: this
       # workflow ran weekly and published releases that `manifest.toml` never
@@ -256,20 +257,10 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
 
-          # Only the tag line inside the [release] table.
-          python3 - "$MANIFEST" "$NEW_TAG" <<'PYEOF'
-          import re, sys
-          path, tag = sys.argv[1], sys.argv[2]
-          src = open(path).read()
-          out, done = [], False
-          for line in src.splitlines(keepends=True):
-              if not done and re.match(r'^tag\s*=', line):
-                  out.append(f'tag  = "{tag}"\n'); done = True
-              else:
-                  out.append(line)
-          assert done, "no tag= line found in manifest.toml"
-          open(path, "w").write("".join(out))
-          PYEOF
+          # The tag and every asset digest, hashed from the files this run
+          # uploaded to the release.
+          python3 scripts/pin-conformance-manifest.py "$MANIFEST" "$NEW_TAG" \
+            "target/conformance-corpus/${NEW_TAG}"
 
           git add "$MANIFEST" tests/conformance/upstream/sources.toml
           git commit -m "chore(conformance): adopt corpus ${NEW_TAG}
@@ -284,7 +275,7 @@ jobs:
 
           gh pr create --repo "$GH_REPO" \
             --title "chore(conformance): adopt corpus ${NEW_TAG}" \
-            --body "Bumps \`manifest.toml\` \`[release].tag\` from \`${current}\` to \`${NEW_TAG}\`.
+            --body "Bumps \`manifest.toml\` \`[release].tag\` from \`${current}\` to \`${NEW_TAG}\`, with the digests of its assets.
 
           Opened automatically after a successful corpus regeneration so the
           pinned corpus cannot silently drift from the generated one.
@@ -292,4 +283,7 @@ jobs:
           **Do not merge until CI is green.** Upstream can tighten a conformance
           expectation in a way that needs a matching dugite change in the same
           commit." \
-            --head "$branch" --base main
+            --head "$branch" --base main || {
+            echo "::error::The adoption branch ${branch} is pushed but no PR was opened. Open it by hand: https://github.com/${GH_REPO}/compare/main...${branch}?expand=1 -- or let this step do it: Settings > Actions > General > 'Allow GitHub Actions to create and approve pull requests' (an owner decision)."
+            exit 1
+          }

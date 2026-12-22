@@ -4,17 +4,15 @@
 # the IntersectMBO/plutus reference corpus. Every entry below is a known
 # gap in dugite-uplc's UPLC implementation, NOT a flake.
 #
-# **The end-state of this file is empty.** Every PR that fixes a gap
-# should remove the corresponding lines. `crates/dugite-uplc/build.rs`
-# fails the build if this file references a test directory that does
-# not exist in the downloaded corpus, so stale entries cannot silently
-# hide a passing fix.
+# **The end-state of this file is empty.** A skipped case is still run, and
+# its test FAILS when it passes, so every PR that fixes a gap has to remove
+# the corresponding lines. The build also fails on an entry that matches no
+# test in the downloaded corpus.
 #
-# Format: one path per line, relative to
-# `crates/dugite-uplc/tests/conformance/`, forward slashes. Lines
-# starting with `#` are comments.
-#
-# An entry skips the vector in both modes (textual `.uplc` and `flat_*`).
+# Format: one entry per line, a directory relative to the corpus root with
+# forward slashes, optionally followed by `textual` or `flat` to skip only
+# that mode. Without a mode the entry skips both, and both must still fail.
+# `#` starts a comment.
 #
 # Current totals (plutus 1.71.0.0):
 #   Total skipped: 0 / 1009 vectors (0 / 1915 tests)
