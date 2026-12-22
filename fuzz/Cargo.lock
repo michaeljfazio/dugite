@@ -886,6 +886,7 @@ dependencies = [
  "byteorder",
  "crc32fast",
  "fs2",
+ "imbl",
  "parking_lot",
  "thiserror",
  "tracing",

@@ -40,6 +40,7 @@ pub(crate) mod key;
 pub(crate) mod level;
 pub(crate) mod memtable;
 pub(crate) mod merge;
+pub(crate) mod read_view;
 pub(crate) mod run;
 pub(crate) mod session_lock;
 pub(crate) mod snapshot;
@@ -54,8 +55,9 @@ pub(crate) mod wal;
 pub use config::LsmConfig;
 pub use error::Error;
 pub use key::Key;
+pub use read_view::{RangeIter, ReadView};
 pub use session_lock::SessionLock;
-pub use tree::{LsmTree, RangeIter};
+pub use tree::LsmTree;
 pub use value::Value;
 
 /// Fail with [`Error::DatabaseLocked`] when a live session holds the tree at

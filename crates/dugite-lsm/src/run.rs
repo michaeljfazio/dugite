@@ -76,7 +76,7 @@ impl Run {
         point(Step::RunIndex)?;
         fs::write(&index_path, result.fence.to_bytes()?)?;
 
-        let reader = SsTableReader::open(&data_path, page_size);
+        let reader = SsTableReader::open(&data_path, page_size)?;
 
         Ok(Run {
             id,
@@ -108,7 +108,7 @@ impl Run {
         let index_data = fs::read(&index_path)?;
         let fence = FenceIndex::from_bytes(&index_data)?;
 
-        let reader = SsTableReader::open(&data_path, page_size);
+        let reader = SsTableReader::open(&data_path, page_size)?;
         let file_len = fs::metadata(&data_path)?.len();
         let page_count = (file_len / page_size as u64) as usize;
 
@@ -267,9 +267,10 @@ impl Run {
         sync_dir(dir)
     }
 
-    /// The run read from `dir` instead, where its files are the same files.
+    /// The run in `dir`, where its files are the same files: it goes on reading
+    /// the one it has open.
     pub fn moved_to(mut self, dir: &Path) -> Self {
-        self.reader = SsTableReader::open(&run_data_path(dir, self.id), self.page_size);
+        self.reader.set_path(run_data_path(dir, self.id));
         self
     }
 

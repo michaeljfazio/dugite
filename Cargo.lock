@@ -1632,6 +1632,7 @@ dependencies = [
  "crc32fast",
  "criterion",
  "fs2",
+ "imbl",
  "parking_lot",
  "proptest",
  "tempfile",

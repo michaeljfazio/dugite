@@ -23,7 +23,7 @@
 //! Entries within a page are sorted by key for binary search.
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Write};
 
 use crate::error::{Error, Result};
 use crate::key::Key;
@@ -126,10 +126,10 @@ impl Page {
         }
 
         // Decode entries from the data region
-        let mut data_cursor = Cursor::new(data_region);
+        let mut data = data_region;
         let mut entries = Vec::with_capacity(entry_count);
         for _ in 0..entry_count {
-            let (key, value) = decode_entry(&mut data_cursor)?;
+            let (key, value) = decode_entry(&mut data)?;
             entries.push((key, value));
         }
 
@@ -164,23 +164,26 @@ fn encode_entry<W: Write>(w: &mut W, key: &Key, value: &Option<Value>) -> Result
     Ok(())
 }
 
-/// Decode a single entry from a reader.
-fn decode_entry<R: Read>(r: &mut R) -> Result<(Key, Option<Value>)> {
-    let key_len = r.read_u16::<LittleEndian>()? as usize;
-    let mut key_buf = vec![0u8; key_len];
-    r.read_exact(&mut key_buf)?;
-
-    let tag = r.read_u8()?;
-    let value = if tag == TAG_VALUE {
-        let value_len = r.read_u32::<LittleEndian>()? as usize;
-        let mut value_buf = vec![0u8; value_len];
-        r.read_exact(&mut value_buf)?;
-        Some(Value::new(value_buf))
+/// Decode the entry at the front of `data`, and move past it.
+fn decode_entry(data: &mut &[u8]) -> Result<(Key, Option<Value>)> {
+    let key_len = data.read_u16::<LittleEndian>()? as usize;
+    let key = Key::from(take(data, key_len)?);
+    let value = if data.read_u8()? == TAG_VALUE {
+        let value_len = data.read_u32::<LittleEndian>()? as usize;
+        Some(Value::from(take(data, value_len)?))
     } else {
         None
     };
+    Ok((key, value))
+}
 
-    Ok((Key::new(key_buf), value))
+/// The first `len` bytes of `data`, and move past them.
+fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8]> {
+    let (head, rest) = data
+        .split_at_checked(len)
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::UnexpectedEof))?;
+    *data = rest;
+    Ok(head)
 }
 
 #[cfg(test)]

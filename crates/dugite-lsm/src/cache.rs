@@ -35,11 +35,12 @@ pub struct BlockCache {
 
 #[allow(dead_code)]
 impl BlockCache {
-    /// Create a new cache with the given capacity (number of pages).
+    /// Create a new cache with the given capacity (number of pages). Nothing is
+    /// allocated until a page is cached.
     pub fn new(capacity: usize) -> Self {
         BlockCache {
-            map: HashMap::with_capacity(capacity),
-            keys: Vec::with_capacity(capacity),
+            map: HashMap::new(),
+            keys: Vec::new(),
             hand: 0,
             capacity,
         }

@@ -1,4 +1,4 @@
-//! In-memory sorted write buffer backed by a BTreeMap.
+//! In-memory sorted write buffer backed by a persistent ordered map.
 //!
 //! All writes (inserts and deletes) go to the memtable first. When the
 //! approximate byte size exceeds the configured threshold, the memtable is
@@ -8,15 +8,19 @@
 //! compaction at the last level to ensure deleted keys are properly removed
 //! from older runs.
 
-use std::collections::BTreeMap;
+use imbl::OrdMap;
 
 use crate::key::Key;
 use crate::value::Value;
 
 /// Sorted in-memory write buffer.
+///
+/// A clone shares the entries with the original in O(1); a later write to either
+/// copies only the nodes on its path. With no clone alive, writes are in place.
+#[derive(Clone)]
 pub struct MemTable {
     /// Sorted map of key → optional value (None = tombstone).
-    entries: BTreeMap<Key, Option<Value>>,
+    entries: OrdMap<Key, Option<Value>>,
     /// Approximate size in bytes of all keys and values.
     approx_bytes: usize,
 }
@@ -26,7 +30,7 @@ impl MemTable {
     /// Create a new empty memtable.
     pub fn new() -> Self {
         MemTable {
-            entries: BTreeMap::new(),
+            entries: OrdMap::new(),
             approx_bytes: 0,
         }
     }
