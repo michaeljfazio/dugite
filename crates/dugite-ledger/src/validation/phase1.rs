@@ -939,7 +939,7 @@ pub(super) fn dijkstra_batch_balance(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
     params: &ProtocolParameters,
-    registered_pools: Option<&HashSet<Hash28>>,
+    registered_pools: Option<&dyn super::Contains<Hash28>>,
 ) -> DijkstraBatchBalance {
     use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
     use dugite_primitives::value::{AssetName, Lovelace};
@@ -1873,7 +1873,7 @@ pub(super) fn run_phase1_rules(
     params: &ProtocolParameters,
     current_slot: u64,
     tx_size: u64,
-    registered_pools: Option<&std::collections::HashSet<Hash28>>,
+    registered_pools: Option<&dyn super::Contains<Hash28>>,
     current_epoch: Option<u64>,
     node_network: Option<dugite_primitives::network::NetworkId>,
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,

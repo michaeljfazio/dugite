@@ -20,6 +20,7 @@ mod input_set;
 pub mod mir;
 mod phase1;
 pub mod ppup;
+mod registered;
 pub(crate) mod scripts;
 pub(crate) mod size_check;
 pub mod withdrawals;
@@ -83,7 +84,9 @@ use std::cell::Cell;
 use tracing::{debug, trace, warn};
 
 use crate::plutus::{evaluate_plutus_scripts, SlotConfig};
+use crate::state::{PoolRegistration, ProposalState};
 use crate::utxo::UtxoLookup;
+pub use registered::{Contains, Registered};
 
 // ---------------------------------------------------------------------------
 // Per-thread phase-2 skip gate
@@ -283,7 +286,7 @@ pub fn reapply_tx_for_mempool_with_phase2(
 /// `return_addr` is stored as raw bytes (`Vec<u8>`) to mirror the on-chain
 /// `ProposalProcedure.return_addr` shape from `dugite-primitives`. Callers
 /// performing the address-credential check must decode it themselves.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ActiveProposal {
     /// The governance action being proposed.
     pub gov_action: GovAction,
@@ -296,6 +299,18 @@ pub struct ActiveProposal {
     pub expires_after_epoch: EpochNo,
     /// The epoch in which the proposal was submitted.
     pub proposed_in_epoch: EpochNo,
+}
+
+impl From<&ProposalState> for ActiveProposal {
+    fn from(state: &ProposalState) -> Self {
+        ActiveProposal {
+            gov_action: state.procedure.gov_action.clone(),
+            return_addr: state.procedure.return_addr.clone(),
+            deposit: state.procedure.deposit,
+            expires_after_epoch: state.expires_epoch,
+            proposed_in_epoch: state.proposed_epoch,
+        }
+    }
 }
 
 /// The last *enacted* governance action id for each lineal governance purpose —
@@ -419,10 +434,19 @@ pub struct VrfKeyRegistry {
     /// `psVRFKeyHashes` — occurrence count per VRF key hash. Membership, not
     /// the count, decides the predicate; the count decides when POOLREAP
     /// finally releases a key.
-    pub occurrences: HashMap<Hash32, u64>,
-    /// `psStakePools`' pool → its CURRENT VRF key, for the exemption above.
-    /// A pool absent here is registering for the first time.
+    pub occurrences: ImblMap<Hash32, u64>,
+    /// Pool → its CURRENT VRF key, for the exemption above: pools that are not in `pools`.
     pub pool_current_vrf: HashMap<Hash28, Hash32>,
+    /// `psStakePools`, the ledger's own map.
+    pub pools: Arc<HashMap<Hash28, PoolRegistration>>,
+}
+
+impl VrfKeyRegistry {
+    /// The CURRENT VRF key of `pool`; `None` if it is registering for the first time.
+    pub fn current_vrf(&self, pool: &Hash28) -> Option<Hash32> {
+        let registered = self.pools.get(pool).map(|p| p.vrf_keyhash);
+        registered.or_else(|| self.pool_current_vrf.get(pool).copied())
+    }
 }
 
 /// `Clone` is cheap by construction: every heavyweight field is an [`Arc`] or
@@ -430,7 +454,7 @@ pub struct VrfKeyRegistry {
 /// Post-block mempool revalidation (#996) needs one context per transaction.
 #[derive(Default, Clone)]
 pub struct ValidationContext {
-    pub registered_pools: Option<Arc<HashSet<Hash28>>>,
+    pub registered_pools: Option<Registered<Hash28>>,
     pub current_treasury: Option<u64>,
     /// Reward account balances for validation (pre-block snapshot).
     ///
@@ -447,7 +471,7 @@ pub struct ValidationContext {
     /// credential and a script credential with the same 28-byte hash are
     /// treated as distinct DReps, matching the Haskell `KeyHashObj` /
     /// `ScriptHashObj` discrimination.
-    pub registered_dreps: Option<Arc<HashSet<Hash32>>>,
+    pub registered_dreps: Option<Registered<Hash32>>,
     /// Per-DRep stored deposit amount, keyed identically to
     /// [`Self::registered_dreps`]. Required by the
     /// `ConwayDRepIncorrectRefund` predicate (Conway GOVCERT rule): an
@@ -504,7 +528,7 @@ pub struct ValidationContext {
     pub constitution_script_hash: Option<Option<Hash28>>,
     /// DRep vote delegations — keys are stake credential hashes of accounts
     /// that have delegated to any DRep (including AlwaysAbstain / AlwaysNoConfidence).
-    pub vote_delegations: Option<Arc<HashSet<Hash32>>>,
+    pub vote_delegations: Option<Registered<Hash32>>,
     /// Map of currently active on-chain governance proposals, keyed by
     /// `GovActionId`.  When supplied, the validator uses this map to look up
     /// the [`ActiveProposal`] record for each `(voter, gov_action_id)` vote
@@ -659,10 +683,10 @@ impl ValidationContext {
     // `Arc` internally.  They exist so the many call-sites in test code and
     // n2c handlers that build ad-hoc validation contexts from owned data do
     // not need to materialise Arcs themselves.  The hot path
-    // (per-tx validation inside `state::apply::apply_block`) MUST use the
-    // matching `with_X_arc` variants below, which take a pre-built `Arc`
-    // so that per-tx context construction is O(1) reference-count bumps
-    // instead of O(N) hash-table allocations + copies.
+    // (per-tx validation inside `state::apply::apply_block`) MUST NOT build
+    // one from a ledger registry: `state::tx_context::TxContexts` shares the
+    // ledger's own maps, so that per-tx context construction is O(1)
+    // reference-count bumps instead of O(N) hash-table allocations + copies.
     //
     // Background: dugite previously rebuilt every registry set/map from
     // scratch and deep-cloned `reward_accounts` (already `Arc<HashMap>` on
@@ -673,12 +697,7 @@ impl ValidationContext {
     // dominating block apply throughput.
 
     pub fn with_pools(mut self, pools: HashSet<Hash28>) -> Self {
-        self.registered_pools = Some(Arc::new(pools));
-        self
-    }
-
-    pub fn with_pools_arc(mut self, pools: Arc<HashSet<Hash28>>) -> Self {
-        self.registered_pools = Some(pools);
+        self.registered_pools = Some(Registered::keys_of(pools));
         self
     }
 
@@ -714,12 +733,7 @@ impl ValidationContext {
     }
 
     pub fn with_dreps(mut self, dreps: HashSet<Hash32>) -> Self {
-        self.registered_dreps = Some(Arc::new(dreps));
-        self
-    }
-
-    pub fn with_dreps_arc(mut self, dreps: Arc<HashSet<Hash32>>) -> Self {
-        self.registered_dreps = Some(dreps);
+        self.registered_dreps = Some(Registered::keys_of(dreps));
         self
     }
 
@@ -821,12 +835,7 @@ impl ValidationContext {
     }
 
     pub fn with_vote_delegations(mut self, delegations: HashSet<Hash32>) -> Self {
-        self.vote_delegations = Some(Arc::new(delegations));
-        self
-    }
-
-    pub fn with_vote_delegations_arc(mut self, delegations: Arc<HashSet<Hash32>>) -> Self {
-        self.vote_delegations = Some(delegations);
+        self.vote_delegations = Some(Registered::keys_of(delegations));
         self
     }
 
@@ -1030,11 +1039,11 @@ impl ValidationContext {
         committee_members: HashSet<Hash32>,
         committee_resigned: HashSet<Hash32>,
     ) -> Self {
-        self.registered_pools = Some(Arc::new(pools));
+        self.registered_pools = Some(Registered::keys_of(pools));
         self.current_treasury = Some(treasury);
         self.reward_accounts = Some(accounts.into_iter().collect());
         self.current_epoch = Some(epoch);
-        self.registered_dreps = Some(Arc::new(dreps));
+        self.registered_dreps = Some(Registered::keys_of(dreps));
         self.registered_vrf_keys = Some(Arc::new(vrf_keys));
         self.node_network = Some(network);
         self.committee_members = Some(Arc::new(committee_members));
@@ -3292,7 +3301,7 @@ pub fn validate_transaction_with_context(
         None
     };
     let original = PreBatchState {
-        registered_pools: pre_batch.registered_pools.as_deref(),
+        registered_pools: registered::view(&pre_batch.registered_pools),
         reward_accounts: pre_batch.reward_accounts.as_ref(),
     };
     let context: &ValidationContext = post_sub.as_ref().unwrap_or(&pre_batch);
@@ -3303,18 +3312,18 @@ pub fn validate_transaction_with_context(
         current_slot,
         tx_size,
         slot_config,
-        context.registered_pools.as_deref(),
+        registered::view(&context.registered_pools),
         context.current_treasury,
         context.reward_accounts.as_ref(),
         context.current_epoch,
-        context.registered_dreps.as_deref(),
+        registered::view(&context.registered_dreps),
         context.registered_vrf_keys.as_deref(),
         context.node_network,
         context.committee_members.as_deref(),
         context.committee_resigned.as_deref(),
         context.stake_key_deposits.as_ref(),
         context.constitution_script_hash,
-        context.vote_delegations.as_deref(),
+        registered::view(&context.vote_delegations),
         Some(&original),
     );
 
@@ -3405,7 +3414,7 @@ pub fn validate_transaction_with_context(
     // `cardano-ledger-conway:Cardano.Ledger.Conway.Rules.GovCert`.
     // ------------------------------------------------------------------
     let mut extra_errors_pre: Vec<ValidationError> = Vec::new();
-    if let Some(dreps) = context.registered_dreps.as_deref() {
+    if let Some(dreps) = registered::view(&context.registered_dreps) {
         // Left-to-right over the EVOLVING registry (Conway/Rules/Certs.hs
         // L242-246): a `RegDRep` earlier in this tx stores ITS deposit, which
         // a later `UnregDRep` of the same credential must refund. That
@@ -4373,18 +4382,18 @@ pub fn validate_transaction_with_pools(
         current_slot,
         tx_size,
         slot_config,
-        registered_pools,
+        registered_pools.map(|s| s as &dyn Contains<_>),
         current_treasury,
         reward_accounts,
         current_epoch,
-        registered_dreps,
+        registered_dreps.map(|s| s as &dyn Contains<_>),
         registered_vrf_keys,
         node_network,
         committee_members,
         committee_resigned,
         stake_key_deposits,
         constitution_script_hash,
-        vote_delegations,
+        vote_delegations.map(|s| s as &dyn Contains<_>),
         None,
     )
 }
@@ -4392,7 +4401,7 @@ pub fn validate_transaction_with_pools(
 /// The registries as they stood BEFORE a Dijkstra batch's sub-transactions, for
 /// the checks Haskell runs against the original state (#1523).
 pub(crate) struct PreBatchState<'a> {
-    pub registered_pools: Option<&'a HashSet<Hash28>>,
+    pub registered_pools: Option<&'a dyn Contains<Hash28>>,
     pub reward_accounts: Option<&'a ImblMap<Hash32, Lovelace>>,
 }
 
@@ -4404,18 +4413,18 @@ fn validate_transaction_with_pools_impl(
     current_slot: u64,
     tx_size: u64,
     slot_config: Option<&SlotConfig>,
-    registered_pools: Option<&HashSet<Hash28>>,
+    registered_pools: Option<&dyn Contains<Hash28>>,
     current_treasury: Option<u64>,
     reward_accounts: Option<&ImblMap<Hash32, Lovelace>>,
     current_epoch: Option<u64>,
-    registered_dreps: Option<&HashSet<Hash32>>,
+    registered_dreps: Option<&dyn Contains<Hash32>>,
     registered_vrf_keys: Option<&VrfKeyRegistry>,
     node_network: Option<dugite_primitives::network::NetworkId>,
     committee_members: Option<&HashSet<Hash32>>,
     committee_resigned: Option<&HashSet<Hash32>>,
     stake_key_deposits: Option<&ImblMap<Hash32, u64>>,
     constitution_script_hash: Option<Option<Hash28>>,
-    vote_delegations: Option<&HashSet<Hash32>>,
+    vote_delegations: Option<&dyn Contains<Hash32>>,
     pre_batch: Option<&PreBatchState<'_>>,
 ) -> Result<(), Vec<ValidationError>> {
     trace!(
@@ -5200,10 +5209,9 @@ fn validate_transaction_with_pools_impl(
                     let vrf = pool_params.vrf_keyhash;
                     // The exemption is "this is ALREADY my key", taken from
                     // `psStakePools`, NOT "some entry names me". A pool absent
-                    // from `pool_current_vrf` is registering for the first time
-                    // and gets no exemption at all.
-                    let keeps_own_key =
-                        registry.pool_current_vrf.get(&pool_params.operator) == Some(&vrf);
+                    // from it is registering for the first time and gets no
+                    // exemption at all.
+                    let keeps_own_key = registry.current_vrf(&pool_params.operator) == Some(vrf);
                     if !keeps_own_key && registry.occurrences.contains_key(&vrf) {
                         errors.push(ValidationError::VrfKeyHashAlreadyRegistered {
                             vrf_keyhash: vrf.to_hex(),
