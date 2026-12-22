@@ -1,0 +1,37 @@
+name: Docker image
+
+# The release image is the one artifact release.yml builds that nothing else
+# built before a tag (#1871). Build it, without pushing, whenever what it is
+# built from changes. Not a required check.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - rust-toolchain.toml
+      - .github/workflows/docker-image.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build image (linux/amd64, no push)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false

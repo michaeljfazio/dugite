@@ -1,5 +1,7 @@
 # ---- Build stage ----
-FROM rust:1.95-bookworm AS builder
+# Keep the version equal to rust-toolchain.toml; xtask's toolchain_pin_coverage
+# test enforces it. The digest is the multi-arch index of that tag.
+FROM rust:1.97.0-bookworm@sha256:8fa55b2f3ddf97471ab6a767bfa3f37e6bad0986ba823e75fea57e2a2a5c3073 AS builder
 
 # protobuf-compiler provides the protoc binary; libprotobuf-dev provides the
 # well-known type .proto files (google/protobuf/*.proto) under /usr/include,

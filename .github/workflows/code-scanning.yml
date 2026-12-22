@@ -48,11 +48,11 @@ jobs:
 
       # Clippy lints do not fail this job (ci.yml's clippy -D warnings is the
       # lint gate); a build error or a clippy-sarif error does, via pipefail.
+      - name: Prove a lint reaches the SARIF output
+        run: scripts/ci/clippy-sarif-canary.sh "$RUNNER_TEMP/clippy-canary"
+
       - name: Run Clippy with SARIF output
-        run: |
-          set -o pipefail
-          cargo clippy --all-targets --message-format=json |
-            clippy-sarif > clippy-results.sarif
+        run: scripts/ci/clippy-sarif.sh clippy-results.sarif
 
       - name: Upload Clippy results to GitHub
         uses: github/codeql-action/upload-sarif@v4
@@ -72,7 +72,9 @@ jobs:
 
       # The ignore list, with a reason and an owning issue per entry, is
       # .cargo/audit.toml. This job fails on any vulnerability, and on any
-      # unmaintained, unsound or yanked finding (--deny warnings).
+      # unmaintained, unsound or yanked finding (--deny warnings), on a notice
+      # advisory, and when the yanked check could not run
+      # (scripts/ci/cargo-audit-strict.sh).
       - name: Cache cargo-audit binary
         id: cargo-audit-cache
         uses: actions/cache@v6
@@ -86,9 +88,9 @@ jobs:
         run: cargo install cargo-audit --version 0.23.0 --locked
 
       - name: Audit Cargo.lock
-        run: cargo audit --deny warnings
+        run: scripts/ci/cargo-audit-strict.sh Cargo.lock
 
       # Runs even when the root audit failed, so one run reports both locks.
       - name: Audit fuzz/Cargo.lock
         if: ${{ !cancelled() && steps.install-audit.outcome != 'failure' }}
-        run: cargo audit --deny warnings -f fuzz/Cargo.lock
+        run: scripts/ci/cargo-audit-strict.sh fuzz/Cargo.lock
