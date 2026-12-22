@@ -488,7 +488,11 @@ mod tests {
 
     /// Drive one MsgRequestRange against `provider` and collect the served
     /// block bodies (empty when the server answers MsgNoBlocks).
-    async fn collect_range(provider: MockBlockProvider, from: Point, to: Point) -> Vec<Vec<u8>> {
+    async fn collect_range(
+        provider: impl BlockProvider + 'static,
+        from: Point,
+        to: Point,
+    ) -> Vec<Vec<u8>> {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
         let handle =
             tokio::spawn(async move { BlockFetchServer::run(&mut channel, &provider).await });
@@ -983,6 +987,76 @@ mod tests {
         let client_done = encode_message(&BlockFetchMessage::MsgClientDone);
         ingress_tx.send(Bytes::from(client_done)).await.unwrap();
         handle.await.unwrap().unwrap();
+    }
+
+    /// A node that switched from one chain to another: it still has the blocks of
+    /// the old one.
+    struct SwitchedProvider {
+        chain: MockBlockProvider,
+        left: MockBlockProvider,
+        /// Whether the switch has happened. It has once the server read a block.
+        switched: std::sync::atomic::AtomicBool,
+    }
+
+    impl BlockProvider for SwitchedProvider {
+        fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+            self.chain
+                .get_block(hash)
+                .or_else(|| self.left.get_block(hash))
+        }
+        fn has_block(&self, hash: &[u8; 32]) -> bool {
+            self.chain.has_block(hash) || self.left.has_block(hash)
+        }
+        fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
+            let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
+            if switched { &self.chain } else { &self.left }.has_block(hash)
+        }
+        fn get_tip(&self) -> TipInfo {
+            self.chain.get_tip()
+        }
+        fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+            self.switched
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.chain.get_next_block_after_slot(after_slot)
+        }
+    }
+
+    /// We switched to another chain after announcing one end of the range. What
+    /// we have between the two slots now is not what the client asked for:
+    /// cardano-node never sends it (`ChainDB.stream` follows the parents back from
+    /// the end of the range), and its client ends the connection over it.
+    #[tokio::test]
+    async fn a_range_with_an_end_off_our_chain_is_not_served() {
+        let blocks = |range: std::ops::RangeInclusive<u8>, first: u8| MockBlockProvider {
+            blocks: range
+                .map(|n| {
+                    let hash = [first + n; 32];
+                    (u64::from(n) * 10, hash, make_storage_block(7, &[n]))
+                })
+                .collect(),
+        };
+        // Our chain has blocks 1 to 5, the one we left 1 to 5 of its own.
+        let on = |n: u8| Point::Specific(u64::from(n) * 10, [n; 32]);
+        let off = |n: u8| Point::Specific(u64::from(n) * 10, [100 + n; 32]);
+        for switched in [true, false] {
+            for (from, to) in [
+                (on(1), off(2)),
+                (on(1), off(5)),
+                (off(1), on(5)),
+                (off(5), on(5)),
+                (off(1), off(5)),
+                (off(3), off(3)),
+            ] {
+                let provider = SwitchedProvider {
+                    chain: blocks(1..=5, 0),
+                    left: blocks(1..=5, 100),
+                    switched: switched.into(),
+                };
+                let case = format!("{from:?} to {to:?}, switched {switched}");
+                let served = collect_range(provider, from, to).await;
+                assert_eq!(served, Vec::<Vec<u8>>::new(), "{case}");
+            }
+        }
     }
 
     /// Verify that a single-block range (from == to) returns exactly one MsgBlock.

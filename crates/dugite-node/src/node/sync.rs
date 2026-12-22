@@ -10894,6 +10894,38 @@ mod header_continuity_tests {
         }
     }
 
+    /// BlockFetch puts headers in one range only if each is the parent of the
+    /// next: the peer sends every block in between too, and a block that is
+    /// already stored has no pending header. Byron headers name their parent.
+    #[test]
+    fn a_stored_byron_block_ends_the_fetch_range() {
+        use crate::node::connection_lifecycle::select_fetch_runs;
+        let pending: Vec<PendingHeader> = preprod_byron_era()
+            .iter()
+            .map(|b| {
+                let header_cbor = wrap_byron_header(b);
+                let (body_size, prev_hash) = extract_header_fetch_info(&header_cbor);
+                PendingHeader {
+                    slot: 0,
+                    hash: extract_hash_from_header(&header_cbor),
+                    header_cbor,
+                    body_size,
+                    prev_hash,
+                }
+            })
+            .collect();
+        let lengths = |pending: &[PendingHeader]| -> Vec<usize> {
+            select_fetch_runs(pending, |_| false, &std::collections::HashSet::new())
+                .iter()
+                .map(Vec::len)
+                .collect()
+        };
+        assert_eq!(lengths(&pending), [46], "boundary block and main blocks");
+        let mut sparse = pending;
+        sparse.remove(20);
+        assert_eq!(lengths(&sparse), [20, 25]);
+    }
+
     fn unexpected(r: Result<(), dugite_consensus::ConsensusError>) -> (u64, u64) {
         match r {
             Err(dugite_consensus::ConsensusError::UnexpectedBlockNo { expected, actual }) => {

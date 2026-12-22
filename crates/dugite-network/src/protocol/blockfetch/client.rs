@@ -291,6 +291,27 @@ mod tests {
         assert_eq!(count, 0);
     }
 
+    /// A range has at least one block, so a peer that starts a batch and sends
+    /// none is at fault. One that has not got the range says `MsgNoBlocks`.
+    #[tokio::test]
+    async fn a_batch_without_blocks_is_an_error() {
+        let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
+        for msg in [
+            BlockFetchMessage::MsgStartBatch,
+            BlockFetchMessage::MsgBatchDone,
+        ] {
+            ingress_tx
+                .send(Bytes::from(encode_message(&msg)))
+                .await
+                .unwrap();
+        }
+        let result = BlockFetchClient::recv_batch(&mut channel, |_| Ok(())).await;
+        assert!(
+            matches!(result, Err(ProtocolError::StateViolation { .. })),
+            "{result:?}"
+        );
+    }
+
     /// Request pipelining: a caller keeps a bounded window of range requests
     /// in flight (`send_range_request`) and drains the responses in FIFO order
     /// (`recv_batch`), refilling the window after each batch. The Nth batch

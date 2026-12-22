@@ -7824,6 +7824,14 @@ pub(crate) mod tests {
         (lc, failure_rx)
     }
 
+    /// Give the blocks that the BlockFetch workers download to the test.
+    pub(crate) fn set_fetched_blocks_tx(
+        lc: &mut ConnectionLifecycleManager,
+        tx: mpsc::Sender<FetchedBlock>,
+    ) {
+        lc.fetched_blocks_tx = tx;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_intersection_scenario_with(
         loe_enabled: bool,
