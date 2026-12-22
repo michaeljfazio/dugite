@@ -11,9 +11,17 @@
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use dugite_network::MuxChannel;
+use dugite_network::peer::governor::GovernorAction;
+use dugite_network::protocol::chainsync::server::ChainSyncServer;
+use dugite_network::protocol::{
+    PROTOCOL_N2N_KEEPALIVE as KEEPALIVE, PROTOCOL_N2N_PEERSHARING as PEERSHARING,
+};
+use dugite_network::{BlockProvider, MuxChannel, TipInfo};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{broadcast, mpsc};
 
 use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleManager};
+use super::handshake_reply_tests::{frame, n2n_data, proposal, propose_then, MAGIC};
 use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::{PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn};
 use crate::config::{AcceptedConnectionsLimit, NodeConfig};
@@ -23,6 +31,14 @@ const PONG: [u8; 3] = [0x82, 0x01, 0x07];
 const KEEPALIVE_DONE: [u8; 2] = [0x81, 0x02];
 const REQUEST_NEXT: [u8; 2] = [0x81, 0x00];
 const AWAIT_REPLY: [u8; 2] = [0x81, 0x01];
+const FIND_INTERSECT: [u8; 3] = [0x82, 0x04, 0x80];
+const CHAINSYNC_DONE: [u8; 2] = [0x81, 0x07];
+const BLOCKFETCH_DONE: [u8; 2] = [0x81, 0x01];
+const TXSUBMISSION_INIT: [u8; 2] = [0x81, 0x06];
+const TXSUBMISSION_DONE: [u8; 2] = [0x81, 0x04];
+const PEERSHARING_DONE: [u8; 2] = [0x81, 0x02];
+/// `MsgShareRequest` for the 8 peers we always ask for.
+const SHARE_REQUEST: [u8; 3] = [0x82, 0x00, 0x08];
 
 /// Longer than the idle timeout and the governor tick that enforces it.
 const QUIET: Duration = Duration::from_secs(10);
@@ -175,27 +191,114 @@ fn protocol_idle_timeout_is_configurable() {
 }
 
 /// Our node, with a connection that a peer opened to it.
-struct Accepted {
+struct Accepted<Remote = PeerConnection> {
     lc: ConnectionLifecycleManager,
     pm: NodePeerManager,
     peer: SocketAddr,
-    remote: PeerConnection,
+    remote: Remote,
 }
 
-async fn accepted(initiator_only: bool) -> Accepted {
-    const MAGIC: u64 = 764_824_073;
-    let mut lc = ConnectionLifecycleManager::new_for_test();
-    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+/// What becomes of a connection.
+#[derive(Debug, PartialEq)]
+enum End {
+    /// We close it, for being idle.
+    Idle(u64),
+    /// It fails.
+    Dead(u64),
+    Open,
+}
+
+/// Let `time` pass on the test clock and every task do what is due. The clock
+/// is ours, the sockets are real.
+async fn pass(time: Duration) {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+    for _ in 0..4 {
+        std::thread::sleep(Duration::from_micros(250));
+        for _ in 0..70 {
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+impl<Remote> Accepted<Remote> {
+    /// Wait until `running` responders run and the peer has started `started`.
+    #[track_caller]
+    fn responders(
+        &self,
+        running: usize,
+        started: u64,
+    ) -> impl std::future::Future<Output = ()> + '_ {
+        let at = std::panic::Location::caller();
+        async move {
+            let start = Instant::now();
+            while self.lc.responders(&self.peer) != (running, started) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(20),
+                    "{at}: (running, started) is {:?}, not {:?}",
+                    self.lc.responders(&self.peer),
+                    (running, started)
+                );
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    }
+
+    /// What becomes of the connection within `limit` seconds in which the peer
+    /// sends nothing.
+    async fn end(&mut self, limit: u64) -> End {
+        for secs in 1..=limit {
+            pass(Duration::from_secs(1)).await;
+            self.lc.close_idle_connections(&mut self.pm).await;
+            if !self.lc.has_connection(&self.peer) {
+                return End::Idle(secs);
+            }
+            self.lc.cleanup_dead_connections(&mut self.pm).await;
+            if !self.lc.has_connection(&self.peer) {
+                return End::Dead(secs);
+            }
+        }
+        End::Open
+    }
+
+    /// `secs` in which the peer only pings us, as cardano-node does.
+    async fn pinged_for(&mut self, secs: u64, keepalive: &mut MuxChannel) {
+        for _ in 0..secs / 10 {
+            assert_eq!(self.end(10).await, End::Open);
+            ping(keepalive).await;
+        }
+    }
+}
+
+/// Both ends of a new connection, and the address of the one that opened it.
+async fn connection(initiator_only: bool) -> (PeerConnection, SocketAddr, PeerConnection) {
+    let magic = u64::from(MAGIC);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (remote, (peer, conn)) = tokio::join!(
-        PeerConnection::connect(addr, MAGIC, initiator_only, true, None, None),
+        PeerConnection::connect(addr, magic, initiator_only, true, None, None),
         async {
             let (stream, peer) = listener.accept().await.unwrap();
-            let conn = PeerConnection::accept(stream, peer, MAGIC, false, true).await;
+            let conn = PeerConnection::accept(stream, peer, magic, false, true).await;
             (peer, conn.unwrap())
         }
     );
+    (remote.unwrap(), peer, conn)
+}
+
+async fn accepted(initiator_only: bool) -> Accepted {
+    let (remote, peer, conn) = connection(initiator_only).await;
+    registered(remote, peer, conn).await
+}
+
+async fn registered<Remote>(
+    remote: Remote,
+    peer: SocketAddr,
+    conn: PeerConnection,
+) -> Accepted<Remote> {
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
     lc.register_inbound_connection(peer, conn, 1.0, &mut pm)
         .await
         .unwrap();
@@ -203,8 +306,18 @@ async fn accepted(initiator_only: bool) -> Accepted {
         lc,
         pm,
         peer,
-        remote: remote.unwrap(),
+        remote,
     }
+}
+
+/// A responder that does nothing until it is cancelled.
+fn parked() -> ServerProtocolTaskFn {
+    std::sync::Arc::new(|_channel, cancel| {
+        Box::pin(async move {
+            cancel.cancelled().await;
+            ServerProtocolOutcome::Cancelled
+        })
+    })
 }
 
 /// Seconds of test clock until the remote end sees the connection closed, up
@@ -236,7 +349,7 @@ async fn a_message_begun_and_never_finished_is_given_97_seconds() {
         };
         // The head of a CBOR array of two.
         channel.expect(protocol).send(vec![0x82]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        net.responders(2, 1).await;
         tokio::time::pause();
         let closed = closed_after(&net.remote, 600).await;
         assert!(
@@ -260,9 +373,9 @@ async fn ending_keepalive_ends_its_time_limit_as_in_cardano_node() {
     ping(&mut keepalive).await;
     let blockfetch = net.remote.blockfetch_client_channel.take().unwrap();
     blockfetch.send(vec![0x82]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    net.responders(2, 2).await;
     keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    net.responders(1, 2).await;
 
     tokio::time::pause();
     for _ in 0..6 {
@@ -274,13 +387,26 @@ async fn ending_keepalive_ends_its_time_limit_as_in_cardano_node() {
 
     let txsubmission = net.remote.txsubmission_client_channel.take().unwrap();
     txsubmission.send(vec![0x82]).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    net.responders(3, 3).await;
     tokio::time::pause();
     let closed = closed_after(&net.remote, 600).await;
     assert!(
         closed.is_some_and(|secs| (90..=110).contains(&secs)),
         "closed after {closed:?} s"
     );
+}
+
+fn neighbour(peer: SocketAddr) -> LocalRootGroupInfo {
+    LocalRootGroupInfo {
+        name: "neighbour".into(),
+        addrs: vec![peer],
+        hot_valency: 1,
+        warm_valency: 1,
+        diffusion_mode: None,
+        behind_firewall: false,
+        advertise: false,
+        trustable: true,
+    }
 }
 
 /// Whether the sweep leaves a silent inbound peer's connection open.
@@ -293,16 +419,7 @@ async fn stays(local_root: bool, initiator_only: bool, promoted: bool) -> bool {
     } = accepted(initiator_only).await;
     lc.set_idle_timeout(Duration::ZERO);
     if local_root {
-        pm.add_local_root_group(LocalRootGroupInfo {
-            name: "neighbour".into(),
-            addrs: vec![peer],
-            hot_valency: 1,
-            warm_valency: 1,
-            diffusion_mode: None,
-            behind_firewall: false,
-            advertise: false,
-            trustable: true,
-        });
+        pm.add_local_root_group(neighbour(peer));
     }
     if promoted {
         lc.promote_to_hot(peer, &mut pm).await.unwrap();
@@ -346,14 +463,6 @@ async fn a_dialled_connection_on_which_the_peer_runs_nothing_stays() {
         }
     );
     let mut remote = accepted.unwrap();
-    let parked = || -> ServerProtocolTaskFn {
-        std::sync::Arc::new(|_channel, cancel| {
-            Box::pin(async move {
-                cancel.cancelled().await;
-                ServerProtocolOutcome::Cancelled
-            })
-        })
-    };
     remote
         .start_server_protocols(
             parked(),
@@ -366,17 +475,9 @@ async fn a_dialled_connection_on_which_the_peer_runs_nothing_stays() {
     lc.register_warm_connection(addr, dialled.unwrap(), 1.0, &mut pm)
         .unwrap();
 
-    // An hour, in steps short enough for the pings to be answered: the clock
-    // is ours, the sockets are real.
-    tokio::time::pause();
+    // An hour, in steps short enough for the pings to be answered.
     for step in 1..=720 {
-        tokio::time::advance(Duration::from_secs(5)).await;
-        for _ in 0..4 {
-            std::thread::sleep(Duration::from_micros(250));
-            for _ in 0..70 {
-                tokio::task::yield_now().await;
-            }
-        }
+        pass(Duration::from_secs(5)).await;
         lc.close_idle_connections(&mut pm).await;
         assert!(
             lc.has_connection(&addr) && remote.is_alive(),
@@ -386,4 +487,270 @@ async fn a_dialled_connection_on_which_the_peer_runs_nothing_stays() {
     }
     lc.cleanup_dead_connections(&mut pm).await;
     assert!(lc.has_connection(&addr), "our end is dead");
+}
+
+/// A peer that is a plain socket and answers our pings.
+struct RawPeer {
+    /// Bytes for one write each.
+    write: mpsc::UnboundedSender<Vec<u8>>,
+    /// The other frames from us.
+    received: mpsc::UnboundedReceiver<(u16, Vec<u8>)>,
+}
+
+/// As [`accepted`], for a peer that writes its frames itself. The connection is
+/// duplex; `ours` makes the peer a local root.
+async fn accepted_raw(ours: bool) -> Accepted<RawPeer> {
+    let msg = proposal(&[(14, n2n_data(MAGIC, false))]);
+    let (stream, _, conn) = propose_then(&msg, |accepted| accepted).await;
+    let peer = stream.local_addr().unwrap();
+    let (mut reader, mut writer) = stream.into_split();
+    let (write, mut to_write) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (forward, received) = mpsc::unbounded_channel();
+    let answers = write.clone();
+    tokio::spawn(async move {
+        while let Some(bytes) = to_write.recv().await {
+            if writer.write_all(&bytes).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let mut header = [0; 8];
+        while reader.read_exact(&mut header).await.is_ok() {
+            let protocol = u16::from_be_bytes([header[4], header[5]]);
+            let mut payload = vec![0; usize::from(u16::from_be_bytes([header[6], header[7]]))];
+            if reader.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            if protocol == KEEPALIVE {
+                // `MsgKeepAliveResponse` with the cookie of the `MsgKeepAlive`.
+                payload[1] = 0x01;
+                let _ = answers.send(frame(protocol | 0x8000, &payload));
+            } else {
+                let _ = forward.send((protocol, payload));
+            }
+        }
+    });
+    let mut net = registered(RawPeer { write, received }, peer, conn.unwrap()).await;
+    if ours {
+        net.pm.add_local_root_group(neighbour(peer));
+    }
+    net
+}
+
+/// cardano-node gives a warm peer up by ending KeepAlive and PeerSharing in one
+/// transaction (`closePeerConnection`, ouroboros-network 2.1.1.0
+/// `PeerStateActions.hs` L1057-1061), so a PeerSharing client that has never
+/// asked for peers sends `MsgDone` as its first message. That starts our
+/// PeerSharing responder, for a moment, but not KeepAlive again: the peer runs
+/// no client for it, and its 97 s would fail a good connection. The second
+/// message may come later than the first, if it has to be sent again.
+#[tokio::test]
+async fn a_peer_that_ends_keepalive_and_peersharing_at_once() {
+    let keepalive = frame(KEEPALIVE, &KEEPALIVE_DONE);
+    let peersharing = frame(PEERSHARING, &PEERSHARING_DONE);
+    for (order, first, later) in [
+        (
+            "KeepAlive first",
+            [&keepalive[..], &peersharing].concat(),
+            None,
+        ),
+        (
+            "PeerSharing first",
+            [&peersharing[..], &keepalive].concat(),
+            None,
+        ),
+        ("PeerSharing later", keepalive.clone(), Some(&peersharing)),
+    ] {
+        for ours in [false, true] {
+            let mut net = accepted_raw(ours).await;
+            net.remote.write.send(frame(KEEPALIVE, &PING)).unwrap();
+            let pong = tokio::time::timeout(Duration::from_secs(20), net.remote.received.recv());
+            let pong = pong.await.expect("a pong in time");
+            assert_eq!(pong, Some((KEEPALIVE | 0x8000, PONG.to_vec())));
+
+            net.remote.write.send(first.clone()).unwrap();
+            if let Some(later) = later {
+                net.responders(0, 1).await;
+                pass(Duration::from_millis(300)).await;
+                net.remote.write.send(later.clone()).unwrap();
+            }
+            net.responders(0, 2).await;
+            let end = net.end(300).await;
+            if ours {
+                assert_eq!(end, End::Open, "{order}: a connection of ours");
+            } else {
+                assert!(matches!(end, End::Idle(5..=7)), "{order}: {end:?}");
+            }
+        }
+    }
+}
+
+/// A peer that gives us up in two steps, as cardano-node's governor does. While
+/// we are warm to it, it runs only KeepAlive. (TxSubmission2 stands for what a
+/// hot peer runs: our ChainSync server reads the ChainDB, which takes a runtime
+/// with more than one thread, and the test clock takes one with one.)
+#[tokio::test]
+async fn a_peer_goes_from_hot_to_warm_to_cold() {
+    let mut net = accepted(true).await;
+    let mut keepalive = net.remote.keepalive_client_channel.take().unwrap();
+    let chainsync = net.remote.chainsync_client_channel.take().unwrap();
+    let mut txsubmission = net.remote.txsubmission_client_channel.take().unwrap();
+    let blockfetch = net.remote.blockfetch_client_channel.take().unwrap();
+    let peersharing = net.remote.peersharing_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    txsubmission.send(TXSUBMISSION_INIT.to_vec()).await.unwrap();
+    recv(&mut txsubmission).await;
+    net.responders(2, 2).await;
+    net.pinged_for(60, &mut keepalive).await;
+
+    // To warm. It has asked for no header and no block of ours.
+    chainsync.send(CHAINSYNC_DONE.to_vec()).await.unwrap();
+    blockfetch.send(BLOCKFETCH_DONE.to_vec()).await.unwrap();
+    txsubmission.send(TXSUBMISSION_DONE.to_vec()).await.unwrap();
+    net.responders(1, 4).await;
+    net.pinged_for(300, &mut keepalive).await;
+
+    // To cold.
+    keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
+    peersharing.send(PEERSHARING_DONE.to_vec()).await.unwrap();
+    net.responders(0, 5).await;
+    let end = net.end(300).await;
+    assert!(matches!(end, End::Idle(5..=7)), "{end:?}");
+}
+
+/// A peer may start again what it has ended; the idle time counts from the last
+/// end.
+#[tokio::test]
+async fn a_peer_ends_a_protocol_and_starts_it_again() {
+    let mut net = accepted(true).await;
+    let mut keepalive = net.remote.keepalive_client_channel.take().unwrap();
+    for started in [1, 2, 3] {
+        ping(&mut keepalive).await;
+        net.responders(1, started).await;
+        net.pinged_for(20, &mut keepalive).await;
+        keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
+        net.responders(0, started).await;
+        assert_eq!(net.end(3).await, End::Open);
+    }
+
+    let mut txsubmission = net.remote.txsubmission_client_channel.take().unwrap();
+    for started in [4, 5] {
+        txsubmission.send(TXSUBMISSION_INIT.to_vec()).await.unwrap();
+        recv(&mut txsubmission).await;
+        // KeepAlive starts with it.
+        net.responders(2, started).await;
+        assert_eq!(net.end(20).await, End::Open);
+        txsubmission.send(TXSUBMISSION_DONE.to_vec()).await.unwrap();
+        net.responders(1, started).await;
+        keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
+        net.responders(0, started).await;
+        assert_eq!(net.end(3).await, End::Open);
+    }
+    assert!(matches!(net.end(20).await, End::Idle(1..=4)));
+}
+
+/// A chain without a block.
+struct NoBlocks;
+
+impl BlockProvider for NoBlocks {
+    fn get_block(&self, _: &[u8; 32]) -> Option<Vec<u8>> {
+        None
+    }
+    fn has_block(&self, _: &[u8; 32]) -> bool {
+        false
+    }
+    fn get_tip(&self) -> TipInfo {
+        TipInfo {
+            slot: 0,
+            hash: [0; 32],
+            block_number: 0,
+        }
+    }
+    fn get_next_block_after_slot(&self, _: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        None
+    }
+    fn get_block_at_or_after_slot(&self, _: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        None
+    }
+}
+
+/// A peer that waits for our next header and never pings is given 97 s, as by
+/// cardano-node: KeepAlive starts with ChainSync. The server waits 601 s or more
+/// for a block.
+#[tokio::test]
+async fn a_peer_that_runs_only_chainsync_is_given_97_seconds() {
+    let (mut remote, peer, mut conn) = connection(true).await;
+    let (blocks, _) = broadcast::channel(1);
+    let (rollbacks, _) = broadcast::channel(1);
+    let chainsync: ServerProtocolTaskFn = std::sync::Arc::new(move |mut channel, _cancel| {
+        let (blocks, rollbacks) = (blocks.subscribe(), rollbacks.subscribe());
+        Box::pin(async move {
+            let mut server = ChainSyncServer::new();
+            match server.run(&mut channel, &NoBlocks, blocks, rollbacks).await {
+                Ok(()) => ServerProtocolOutcome::ClientDone,
+                Err(e) => ServerProtocolOutcome::Failed(e.to_string()),
+            }
+        })
+    });
+    conn.start_server_protocols(
+        chainsync,
+        parked(),
+        parked(),
+        keepalive_server_task(peer),
+        parked(),
+    )
+    .unwrap();
+
+    let mut sync = remote.chainsync_client_channel.take().unwrap();
+    sync.send(FIND_INTERSECT.to_vec()).await.unwrap();
+    recv(&mut sync).await;
+    sync.send(REQUEST_NEXT.to_vec()).await.unwrap();
+    // The rollback to genesis comes first.
+    if recv(&mut sync).await != AWAIT_REPLY {
+        sync.send(REQUEST_NEXT.to_vec()).await.unwrap();
+        assert_eq!(recv(&mut sync).await, AWAIT_REPLY);
+    }
+    tokio::time::pause();
+    let closed = closed_after(&remote, 600).await;
+    assert!(
+        closed.is_some_and(|secs| (90..=110).contains(&secs)),
+        "closed after {closed:?} s"
+    );
+}
+
+/// The end of one of a peer's two connections, by either sweep, leaves the peer
+/// and what we run on the other one.
+#[tokio::test]
+async fn the_end_of_one_of_two_connections_to_a_peer() {
+    for idle in [true, false] {
+        let mut net = accepted(false).await;
+        let (mut second, _, conn) = connection(false).await;
+        net.lc
+            .register_inbound_connection(net.peer, conn, 1.0, &mut net.pm)
+            .await
+            .unwrap();
+        assert_eq!(net.lc.connection_count(), 2);
+        let mut keepalive = net.remote.keepalive_client_channel.take().unwrap();
+        ping(&mut keepalive).await;
+
+        if idle {
+            net.lc.set_idle_timeout(Duration::ZERO);
+            net.lc.close_idle_connections(&mut net.pm).await;
+        } else {
+            second.shutdown().await;
+            let start = Instant::now();
+            while net.lc.connection_count() == 2 && start.elapsed() < Duration::from_secs(20) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                net.lc.cleanup_dead_connections(&mut net.pm).await;
+            }
+        }
+        assert_eq!(net.lc.connection_count(), 1);
+        ping(&mut keepalive).await;
+
+        let share = GovernorAction::PeerShareRequest(net.peer);
+        net.lc.handle_governor_action(share, &mut net.pm).await;
+        let mut asked = net.remote.peersharing_server_channel.take().unwrap();
+        assert_eq!(recv(&mut asked).await, SHARE_REQUEST, "idle: {idle}");
+    }
 }

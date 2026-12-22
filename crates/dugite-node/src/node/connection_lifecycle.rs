@@ -2689,6 +2689,16 @@ impl ConnectionLifecycleManager {
         self.has_any_to(*addr)
     }
 
+    /// How many responders run for the peer, and how many it has started.
+    #[cfg(test)]
+    pub(crate) fn responders(&self, addr: &SocketAddr) -> (usize, u64) {
+        self.connections
+            .iter()
+            .filter(|(cid, _)| cid.remote == *addr)
+            .map(|(_, conn)| conn.responders())
+            .fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1))
+    }
+
     /// Number of currently-ESTABLISHED inbound connections (#865).
     ///
     /// The accept-side semaphore + ConnectionManager slot bound only concurrent

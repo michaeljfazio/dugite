@@ -1487,6 +1487,13 @@ impl PeerConnection {
         !self.in_our_use && remote.running == 0 && remote.idle_since.elapsed() >= idle_timeout
     }
 
+    /// How many responders run, and how many the peer has started.
+    #[cfg(test)]
+    pub fn responders(&self) -> (usize, u64) {
+        let remote = self.remote_use.borrow();
+        (remote.running, remote.starts)
+    }
+
     /// Check if the underlying mux is still running.
     ///
     /// Returns `false` if the mux task has completed (connection is dead).
@@ -1926,6 +1933,13 @@ mod tests {
 
     const MAGIC: u64 = 764_824_073;
 
+    /// Let every task that can run do so. The runtime has one thread.
+    async fn settle() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     /// A responder that counts its starts and then waits.
     fn counting_responder(starts: &Arc<std::sync::atomic::AtomicUsize>) -> ServerProtocolTaskFn {
         let starts = Arc::clone(starts);
@@ -1943,7 +1957,7 @@ mod tests {
     /// starts with the first of any of them, and its 97 s limit counts from
     /// there, so a connection on which the peer runs nothing does not run into
     /// it.
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test]
     async fn responders_start_when_the_peer_first_uses_the_connection() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1964,12 +1978,19 @@ mod tests {
                 .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
         };
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        settle().await;
         assert_eq!(starts(), [0; 5], "started before the peer sent anything");
 
         let chainsync = peer.chainsync_client_channel.as_ref().unwrap();
         chainsync.send(vec![0x81, 0x00]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while starts()[0] == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("chainsync starts");
+        settle().await;
         assert_eq!(
             starts(),
             [1, 0, 0, 1, 0],

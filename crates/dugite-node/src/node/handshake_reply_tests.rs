@@ -19,7 +19,7 @@ use crate::config::NodeConfig;
 use crate::topology::Topology;
 
 const PV: u64 = 10;
-const MAGIC: u32 = 764_824_073;
+pub(super) const MAGIC: u32 = 764_824_073;
 
 /// The first bytes of a reply: `MsgAcceptVersion`, `MsgRefuse` with each of its
 /// three reasons, `MsgQueryReply`.
@@ -33,7 +33,7 @@ const HANDSHAKE: u16 = 0;
 const CHAINSYNC: u16 = 2;
 const LOCAL_TX_MONITOR: u16 = 9;
 
-fn n2n_data(magic: u32, query: bool) -> Vec<u8> {
+pub(super) fn n2n_data(magic: u32, query: bool) -> Vec<u8> {
     let mut data = vec![0x84, 0x1a];
     data.extend(magic.to_be_bytes());
     data.extend([0xf4, 0x00, if query { 0xf5 } else { 0xf4 }]);
@@ -48,7 +48,7 @@ fn n2c_data(magic: u32, query: bool) -> Vec<u8> {
 }
 
 /// `MsgProposeVersions` with these versions, as on the wire.
-fn proposal(versions: &[(u16, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn proposal(versions: &[(u16, Vec<u8>)]) -> Vec<u8> {
     let mut msg = vec![0x82, 0x00, 0xa0 | versions.len() as u8];
     for (version, data) in versions {
         msg.push(0x19);
@@ -58,13 +58,19 @@ fn proposal(versions: &[(u16, Vec<u8>)]) -> Vec<u8> {
     msg
 }
 
+/// One mux frame. The top bit of `protocol` is the sender's direction.
+pub(super) fn frame(protocol: u16, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0; 4];
+    frame.extend(protocol.to_be_bytes());
+    frame.extend((payload.len() as u16).to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
 /// Send `message` as the initiator.
 async fn send<S: AsyncWrite + Unpin>(stream: &mut S, protocol: u16, message: &[u8]) {
     for payload in message.chunks(12_288) {
-        let mut frame = vec![0; 4];
-        frame.extend(protocol.to_be_bytes());
-        frame.extend((payload.len() as u16).to_be_bytes());
-        frame.extend(payload);
+        let frame = frame(protocol, payload);
         stream.write_all(&frame).await.expect("an open connection");
     }
 }
@@ -96,7 +102,7 @@ async fn open_after<S: AsyncRead + Unpin>(stream: &mut S, time: Duration) -> boo
         .is_err()
 }
 
-type Accepted = Result<PeerConnection, PeerConnectionError>;
+pub(super) type Accepted = Result<PeerConnection, PeerConnectionError>;
 
 /// Propose `msg` to `PeerConnection::accept` over TCP, and return its reply and
 /// its result.
@@ -105,7 +111,7 @@ async fn propose(msg: &[u8]) -> (TcpStream, std::io::Result<Vec<u8>>, Accepted) 
 }
 
 /// As [`propose`], doing `then` with the result at once.
-async fn propose_then<R>(
+pub(super) async fn propose_then<R>(
     msg: &[u8],
     then: impl FnOnce(Accepted) -> R,
 ) -> (TcpStream, std::io::Result<Vec<u8>>, R) {
