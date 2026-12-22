@@ -394,6 +394,10 @@ jobs:
         # independent of whatever cardano-cli happens to ship this week.
         run: ./scripts/validation/cli-surface-parity-selftest.sh
 
+      - name: Test the validation scripts' comparers
+        # Stubs and small fixtures only: no node, chain or oracle.
+        run: pipx run pytest==9.0.3 -q scripts/validation/tests
+
       - name: Download cardano-cli release (pinned to the version this project targets for parity)
         run: |
           set -euo pipefail

@@ -4,7 +4,7 @@
     scripts/validation/diff-cstreamer-dumps.py \
         --dugite  reports/mainnet-exactness/dugite \
         --cstreamer reports/mainnet-exactness/cstreamer \
-        [--json report.json] [--max-examples N]
+        [--from-epoch N] [--to-epoch N] [--json report.json] [--max-examples N]
 
 Both sides dump at the SAME instant — the first block of the new epoch, after
 every boundary transition has been applied, labelled with the NEW epoch.
@@ -36,12 +36,10 @@ ERA AWARENESS
 Eras carry different ledger information, so a field's absence is only
 meaningful relative to its era:
 
-  * cardano-streamer emits NOTHING for Byron epochs — `buildSnapshotJson`
-    returns `Nothing` there, because `ChainAccountState` (treasury/reserves) is
-    introduced BY the Shelley translation. Byron epochs are reported
-    ORACLE-SILENT, never divergent. Back-projecting a Shelley shape onto Byron
-    is modelling, not reporting — that is what disqualified Koios, whose Byron
-    rows satisfy the Shelley-only supply invariant.
+  * Upstream cardano-streamer emits NOTHING for Byron epochs, because
+    `ChainAccountState` (treasury/reserves) is introduced BY the Shelley
+    translation; our fork dumps them in a shape of their own. With an oracle that
+    does not, ask for the range it covers (`--from-epoch 208` on mainnet).
   * `conwayGov` is null before Conway.
   * `instantaneousRewards` is Shelley-Babbage only (always empty in Conway+).
   * `epochNonce` is null for Byron and for the neutral nonce.
@@ -50,12 +48,42 @@ A field expected in its era and MISSING on one side is a hard failure, not a
 skip. Null on both is counted VACUOUS and reported separately — two
 implementations agreeing that there is nothing to say is not evidence.
 
+UNMEASURED
+----------
+A field, an epoch or an era that neither side writes compares as equal by
+default, so what the comparison needs is required BY NAME, and whatever is
+missing is reported as UNMEASURED:
+
+  * `ORACLE_REQUIRED`: Conway sections the oracle may not write yet, and every
+    key inside them.
+  * `required_keys(era)`: every key both sides have always written in that era.
+    One is unmeasured when it is absent, null or of the wrong type on BOTH sides;
+    on one side only, that is a schema gap or a divergence.
+  * `snapshotEraName`. Without it nothing says which keys the epoch must have.
+  * Every epoch of the range, on both sides. The range is everything either side
+    dumped unless `--from-epoch`/`--to-epoch` ask for another one.
+
+Something unmeasured is never counted as a match, and a run with anything
+unmeasured never exits 0.
+
 EXIT CODES
 ----------
-  0  every compared leaf matched, and the comparison was non-vacuous
+  0  every compared leaf matched, nothing was unmeasured, and the comparison was
+     non-vacuous
   1  at least one leaf diverged
-  2  a schema gap: a key expected in its era was absent on one side
+  2  nothing diverged, and all that is missing is a whole `ORACLE_REQUIRED`
+     section: the standing state until the oracle is extended
   3  the comparison was vacuous (nothing was actually compared)
+  4  the comparison is incomplete in any other way: a schema gap (a key expected
+     in its era was absent on one side), a required key, an epoch or an era name
+     missing. Takes precedence over 1, 2 and 3.
+  5  the comparer itself failed (a usage error, an input it refuses, an exception);
+     there is no result, and the `--json` report of an earlier run is gone
+
+The two sides must hold one file per epoch: a second one is refused (5), because
+nothing says which of them is the stale one.
+
+A caller must treat any code it does not know as a failure.
 """
 
 from __future__ import annotations
@@ -64,6 +92,7 @@ import argparse
 import json
 import os
 import sys
+import traceback
 from collections import defaultdict
 import hashlib
 from math import gcd
@@ -143,6 +172,156 @@ def era_applicable(top_key: str, era: str) -> bool:
     return True
 
 
+# Conway sections that must be compared, and what each one is. `finishDRepPulser`
+# forces the pulser to completion on the oracle's side and dugite completes it at
+# the boundary, so both are the COMPLETED state although the dump is taken at the
+# first block of the epoch.
+ORACLE_REQUIRED = {
+    "conwayGov.vState": "VState (per-DRep expiry, anchor, deposit, delegators; "
+                        "numDormantEpochs)",
+    "conwayGov.pulsingSnapshot": "frozen DRep pulser inputs (psProposals, "
+                                 "psDRepState, psPoolDistr)",
+    "conwayGov.ratifyState": "completed RatifyState",
+}
+
+# The keys of each section. A name ending in `[]` is a map whose every entry must hold
+# the keys listed for it. A DRep's `anchor` is not listed: upstream omits it for `SNothing`.
+DREP_KEYS = {"expiry": "int", "deposit": "int", "delegators": "list"}
+REQUIRED_KEYS = {
+    "conwayGov.vState": {"dreps[]": DREP_KEYS, "numDormantEpochs": "int"},
+    "conwayGov.pulsingSnapshot": {
+        "psProposals": "list", "psDRepState[]": DREP_KEYS, "psPoolDistr": "map"},
+    "conwayGov.ratifyState": {
+        "enactedGovActions": "list", "expiredGovActions": "list",
+        "ratificationDelayed": "bool", "ensWithdrawals": "map"},
+}
+
+# The containers of those sections whose size the verdict states.
+COUNTED = (("vState", "dreps"), ("pulsingSnapshot", "psProposals"),
+           ("pulsingSnapshot", "psDRepState"), ("pulsingSnapshot", "psPoolDistr"),
+           ("ratifyState", "enactedGovActions"), ("ratifyState", "expiredGovActions"),
+           ("ratifyState", "ensWithdrawals"))
+
+
+def required_keys(era: str) -> dict:
+    """Every key both writers always write in `era`, with its type.
+
+    dugite: `epoch_snapshot` in `crates/dugite-node/src/main.rs`. cardano-streamer:
+    `extractByronSnapshotData`, `extractSnapshotData` and `extractConwayGovData` in
+    `Run.hs`. A nested dict is an object with those keys. A `?` marks a key that both
+    may leave null: the neutral nonce, no committee, and `rupdApplied`, which
+    `compare_epoch` allows in one epoch only.
+    """
+    keys = {"epoch": "int", "snapshotEraName": "str"}
+    if era == "Byron":
+        return keys | {
+            "utxo": {"count": "int", "balance": "int"},
+            "byronDelegation": {"count": "int"},
+            "byronProtocolParams": {"scriptVersion": "int", "maxBlockSize": "int",
+                                    "maxTxSize": "int", "txFeePolicy": "map"},
+            "byronUpdateEpoch": "int",
+            "lastSlot": "int",
+        }
+    snapshot = {"name": "str", "stake": "map", "delegations": "map", "poolParams": "map"}
+    keys |= {
+        "epochNonce": "str?",
+        "protocolParams": {
+            "rho": "map", "tau": "map", "d": "map", "a0": "map", "nOpt": "int",
+            "minPoolCost": "int", "protocolVersion": {"major": "int", "minor": "int"}},
+        "commonProtocolParams": dict.fromkeys(
+            ("minFeeA", "minFeeB", "maxBlockBodySize", "maxTxSize", "maxBlockHeaderSize",
+             "keyDeposit", "poolDeposit", "eMax"), "int"),
+        **dict.fromkeys(("totalStake", "activeStake", "expectedBlocks", "treasury",
+                         "reserves", "totalPools", "epochFees"), "int"),
+        "eta": "map",
+        "rupdNext": {"totalDistributed": "int"},
+        "rupdApplied": "map?",
+        "poolDistribution": "list",
+        "deposits": dict.fromkeys(("stakeKey", "pool", "dRep", "proposal", "total"), "int"),
+        "snapshots": {"mark": snapshot | {"blocks": "map"}, "set": snapshot,
+                      "go": snapshot | {"blocks": "map"}},
+    }
+    if era_applicable("instantaneousRewards", era):
+        keys["instantaneousRewards"] = {"iRReserves": "map", "iRTreasury": "map",
+                                        "deltaReserves": "int", "deltaTreasury": "int"}
+    if era_applicable("eraProtocolParams", era):
+        params = {
+            "costModels": "map", "executionUnitPrices": "map", "maxTxExUnits": "map",
+            "maxBlockExUnits": "map", "maxValueSize": "int", "collateralPercentage": "int",
+            "maxCollateralInputs": "int"}
+        if era_index(era) >= era_index("Babbage"):
+            params["coinsPerUTxOByte"] = "int"
+        if era_index(era) >= era_index("Conway"):
+            params |= {
+                "poolVotingThresholds": "map", "dRepVotingThresholds": "map",
+                "minFeeRefScriptCostPerByte": "map",
+                **dict.fromkeys(("committeeMinSize", "committeeMaxTermLength",
+                                 "govActionLifetime", "govActionDeposit", "dRepDeposit",
+                                 "dRepActivity"), "int")}
+        keys["eraProtocolParams"] = params
+    if era_applicable("conwayGov", era):
+        keys["conwayGov"] = {
+            "drepDistr": "map", "committee": "map?", "constitution": "map",
+            "committeeState": {"csCommitteeCreds": "map"},
+            "nextEnactState": {
+                "committee": "map?", "constitution": "map", "curPParams": "map",
+                "prevPParams": "map", "prevGovActionIds": "map"}}
+    return keys
+
+
+def usable(value, kind) -> bool:
+    """Is `value`, as `summarise` leaves it, one of type `kind`?"""
+    if isinstance(kind, dict) or kind == "map":
+        return isinstance(value, dict)
+    if value is None:
+        return kind.endswith("?")
+    kind = kind.removesuffix("?")
+    if kind == "map":
+        return isinstance(value, dict)
+    if kind == "list":
+        # `summarise` turns a long list into a digest record.
+        return isinstance(value, list) or isinstance(value, dict) and "__digest__" in value
+    if kind == "bool":
+        return isinstance(value, bool)
+    if kind == "str":
+        return isinstance(value, str)
+    return isinstance(value, int) and not isinstance(value, bool) \
+        or isinstance(value, float) and value.is_integer()
+
+
+def both_lack(keys: dict, a: dict, b: dict, at: str = "") -> list[str]:
+    """Paths of the `keys` that neither side holds in a usable form."""
+    out = []
+    for key, kind in keys.items():
+        x, y = a.get(key, _MISSING), b.get(key, _MISSING)
+        if not usable(x, kind) and not usable(y, kind):
+            out.append(at + key)
+        elif isinstance(kind, dict) and isinstance(x, dict) and isinstance(y, dict):
+            out += both_lack(kind, x, y, f"{at}{key}.")
+    return out
+
+
+def oracle_lacks(gov: dict) -> list[str]:
+    """Concrete paths of everything the oracle's three sections lack."""
+    out = []
+    for section, keys in REQUIRED_KEYS.items():
+        value = gov.get(section.split(".")[1])
+        if not isinstance(value, dict):
+            out.append(section)
+            continue
+        for key, kind in keys.items():
+            name = key.removesuffix("[]")
+            entries = value.get(name, _MISSING)
+            if not usable(entries, kind):
+                out.append(f"{section}.{name}")
+            elif key.endswith("[]"):
+                out += [f"{section}.{name}[{entry}].{leaf}"
+                        for entry, fields in entries.items() for leaf, leaf_kind in kind.items()
+                        if not isinstance(fields, dict)
+                        or not usable(fields.get(leaf, _MISSING), leaf_kind)]
+    return out
+
+
 # Leaf paths deliberately not compared, each with a stated reason. Anything NOT
 # listed here IS compared — there is no silent skip.
 #
@@ -161,6 +340,9 @@ EXCLUDED_SUFFIXES = {
 
 
 LARGE_MAP_THRESHOLD = 500
+
+_MISSING = object()
+
 
 def _fold_numbers(v):
     """Render an integral float as an int, recursively.
@@ -238,6 +420,37 @@ def digest_of_map(m: dict) -> dict:
 # comparison is digest-to-digest rather than silently skipped.
 DIGESTABLE_KEYS = {"stake", "delegations"}
 
+# Credential SETS dugite may emit pre-digested, as `digest_of_map` of `{key: 1}`.
+DIGESTABLE_SETS = {"delegators"}
+
+# Maps that are walked entry by entry whatever their size, so that a difference
+# names the DRep and the field. Their keys are collapsed in the summary.
+KEYED_MAPS = {"dreps", "psDRepState", "psPoolDistr", "ensWithdrawals"}
+
+
+def is_data_absence(path: str) -> bool:
+    """Is a one-sided key at `path` a difference in the DATA, not in the schema?
+
+    True for an entry of a keyed map, and for a DRep's `anchor`, which upstream
+    omits for `SNothing`. Reporting these as schema gaps would file a DRep that
+    one node does not have under "the dump does not write this field".
+    """
+    shape = collapse_path(path)
+    return shape.endswith("[]") and shape[:-2].rsplit(".", 1)[-1] in KEYED_MAPS \
+        or shape.endswith(("dreps[].anchor", "psDRepState[].anchor"))
+
+
+def digest_of_set(keys: list) -> dict:
+    """Must stay identical to `credential_set_json` in `main.rs`."""
+    if len(set(keys)) != len(keys):
+        raise ValueError("a credential set holds a duplicate")
+    return digest_of_map({k: 1 for k in keys})
+
+
+def is_digestable_set(key, v) -> bool:
+    return (key in DIGESTABLE_SETS and isinstance(v, list)
+            and all(isinstance(x, str) for x in v))
+
 
 def summarise(obj, key=None):
     """Reduce one epoch's tree so two of them fit in memory at once.
@@ -253,6 +466,8 @@ def summarise(obj, key=None):
     `--drill <path> --drill-epoch <n>` to enumerate that, on demand and for one
     epoch at a time.
     """
+    if is_digestable_set(key, obj):
+        return digest_of_set(obj)
     if isinstance(obj, dict):
         # Canonicalise relays HERE, before any digesting: poolParams is a large
         # map and gets hashed, so a wrapper difference inside it would be baked
@@ -273,7 +488,7 @@ def summarise(obj, key=None):
             isinstance(v, (int, str)) and not isinstance(v, bool) for v in obj.values()
         ):
             return digest_of_map(obj)
-        if len(obj) > LARGE_MAP_THRESHOLD:
+        if len(obj) > LARGE_MAP_THRESHOLD and key not in KEYED_MAPS:
             vals = list(obj.values())
             total = sum(vals) if all(isinstance(v, (int, float)) and not isinstance(v, bool)
                                      for v in vals) else None
@@ -318,16 +533,13 @@ class Result:
         self.diff = defaultdict(list)        # path -> [(epoch, a, b)]
         self.absent_one = defaultdict(list)  # path -> [(epoch, missing_side)]
         self.vacuous = defaultdict(int)
-        self.oracle_silent: list[int] = []
-        self.unpaired_dugite: list[int] = []
-        self.unpaired_cstreamer: list[int] = []
+        self.unmeasured = defaultdict(list)  # required path -> [epoch]
+        self.not_dumped = {"dugite": [], "cstreamer": []}  # epochs of the range
+        self.entries = {}  # container of a Conway section -> entries the oracle holds
 
     @property
     def comparisons(self) -> int:
         return sum(self.match.values()) + sum(len(v) for v in self.diff.values())
-
-
-_MISSING = object()
 
 
 # A pool relay is the same ledger datum on both sides, written two ways:
@@ -437,13 +649,20 @@ def _is_empty(v) -> bool:
     return v is _MISSING or v is None or v == {} or v == []
 
 
-def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
-    """Compare two JSON subtrees leaf-by-leaf."""
+def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str,
+         lacking: frozenset = frozenset()) -> None:
+    """Compare two JSON subtrees leaf-by-leaf.
+
+    `lacking` holds the required paths the oracle did not write in this epoch.
+    `compare_epoch` has already recorded them as unmeasured.
+    """
     if path.rsplit(".", 1)[-1] in EXCLUDED_SUFFIXES:
         return
 
     a_missing, b_missing = a is _MISSING, b is _MISSING
     if a_missing and b_missing:
+        return
+    if path in lacking:
         return
 
     # An era-inapplicable key that is EMPTY on both sides says the same thing
@@ -464,6 +683,11 @@ def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
     if (a_missing or b_missing) and not era_applicable(top, era):
         return
 
+    if (a_missing or b_missing) and is_data_absence(path):
+        res.diff[collapse_path(path)].append((
+            epoch, "<absent>" if a_missing else a, "<absent>" if b_missing else b))
+        return
+
     if a_missing or b_missing:
         res.absent_one[collapse_path(path)].append(
             (epoch, "dugite" if a_missing else "cstreamer")
@@ -474,15 +698,22 @@ def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
         res.vacuous[collapse_path(path)] += 1
         return
 
+    # Two empty containers hold no leaf, so without this row the path would vanish
+    # from the report instead of showing that nothing was compared.
+    if a in ({}, []) and b in ({}, []) and type(a) is type(b):
+        res.vacuous[collapse_path(path)] += 1
+        return
+
     if isinstance(a, dict) and isinstance(b, dict):
         # Rationals are leaves, not sub-objects.
         if set(a.keys()) == {"numerator", "denominator"} or \
            set(b.keys()) == {"numerator", "denominator"}:
             pass
         else:
+            keyed = path.rsplit(".", 1)[-1] in KEYED_MAPS
             for k in sorted(set(a) | set(b)):
-                walk(res, epoch, era, f"{path}.{k}",
-                     a.get(k, _MISSING), b.get(k, _MISSING), top)
+                walk(res, epoch, era, f"{path}[{k}]" if keyed else f"{path}.{k}",
+                     a.get(k, _MISSING), b.get(k, _MISSING), top, lacking)
             return
 
     if isinstance(a, list) and isinstance(b, list):
@@ -498,10 +729,10 @@ def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
             bm = {e.get("poolId"): e for e in b}
             for pid in sorted(set(am) | set(bm)):
                 walk(res, epoch, era, f"{path}[{pid}]",
-                     am.get(pid, _MISSING), bm.get(pid, _MISSING), top)
+                     am.get(pid, _MISSING), bm.get(pid, _MISSING), top, lacking)
             return
         for idx, (x, y) in enumerate(zip(a, b)):
-            walk(res, epoch, era, f"{path}[{idx}]", x, y, top)
+            walk(res, epoch, era, f"{path}[{idx}]", x, y, top, lacking)
         return
 
     key = collapse_path(path)
@@ -511,13 +742,43 @@ def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
         res.diff[key].append((epoch, a, b))
 
 
-def compare_epoch(res: Result, epoch: int, dug: dict, cst: dict) -> None:
+def compare_epoch(res: Result, epoch: int, dug: dict, cst: dict,
+                  first_shelley_based=lambda: False) -> None:
+    """Compare one epoch. `first_shelley_based()` says whether the chain's first
+    Shelley-based era starts with it: the only epoch no reward update leads into."""
     # Era comes from the ORACLE where available: it decides applicability, and
     # using dugite's own value would let a wrong era on dugite's side switch off
     # the very fields that would have exposed it.
-    era = cst.get("snapshotEraName") or dug.get("snapshotEraName") or "Shelley"
+    era = cst.get("snapshotEraName") or dug.get("snapshotEraName")
+    lacking = []
+    if era not in ERA_ORDER:
+        # Which keys this epoch must have cannot be known.
+        res.unmeasured["snapshotEraName"].append(epoch)
+        era = "Shelley"
+    else:
+        lacking = both_lack(required_keys(era), dug, cst)
+        if era != "Byron" and dug.get("rupdApplied", 0) is None \
+                and cst.get("rupdApplied", 0) is None and not first_shelley_based():
+            lacking.append("rupdApplied")
+        if era_applicable("conwayGov", era):
+            gov = cst.get("conwayGov")
+            gov = gov if isinstance(gov, dict) else {}
+            lacking += oracle_lacks(gov)
+            for section, name in COUNTED:
+                held = gov.get(section)
+                held = held.get(name) if isinstance(held, dict) else None
+                size = held.get("__count__", len(held)) if isinstance(held, dict) \
+                    else len(held) if isinstance(held, list) else 0
+                res.entries[name] = res.entries.get(name, 0) + size
+        for shape in sorted({collapse_path(p) for p in lacking}):
+            res.unmeasured[shape].append(epoch)
+    lacking = frozenset(lacking)
     for k in sorted(set(dug) | set(cst)):
-        walk(res, epoch, era, k, dug.get(k, _MISSING), cst.get(k, _MISSING), k)
+        walk(res, epoch, era, k, dug.get(k, _MISSING), cst.get(k, _MISSING), k, lacking)
+
+
+class InputError(Exception):
+    """The dumps cannot be compared as they are."""
 
 
 def index_dir(path: str, split_slot: bool) -> dict[int, str]:
@@ -534,8 +795,25 @@ def index_dir(path: str, split_slot: bool) -> dict[int, str]:
         stem = fn[:-5].split("-")[0] if split_slot else fn[:-5]
         if not stem.isdigit():
             continue
-        out[int(stem)] = os.path.join(path, fn)
+        epoch, full = int(stem), os.path.join(path, fn)
+        if epoch in out:
+            raise InputError(f"two files for epoch {epoch}: {out[epoch]} and {full}")
+        out[epoch] = full
     return out
+
+
+def follows_byron(epoch: int, *sides: dict[int, str]) -> bool:
+    """Does the chain's first Shelley-based era start at `epoch`?
+
+    It does at epoch 0, or if every dump of the epoch before is a Byron one. Without
+    such a dump nothing shows it, and the answer is no.
+    """
+    eras = []
+    for files in sides:
+        if epoch - 1 in files:
+            with open(files[epoch - 1]) as fh:
+                eras.append(json.load(fh).get("snapshotEraName"))
+    return epoch == 0 or bool(eras) and set(eras) == {"Byron"}
 
 
 def load_summary(path: str):
@@ -549,40 +827,45 @@ def load_summary(path: str):
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)
     ap.add_argument("--dugite", required=True)
     ap.add_argument("--cstreamer", required=True)
     ap.add_argument("--json", help="write a machine-readable report here")
     ap.add_argument("--max-examples", type=int, default=6)
     ap.add_argument("--progress", action="store_true",
                     help="print each epoch as it is compared")
+    ap.add_argument("--from-epoch", type=int,
+                    help="first epoch to compare (default: the first either side dumped)")
+    ap.add_argument("--to-epoch", type=int,
+                    help="last epoch to compare (default: the last either side dumped)")
     args = ap.parse_args()
 
     dug_files = index_dir(args.dugite, split_slot=False)
     cst_files = index_dir(args.cstreamer, split_slot=True)
     res = Result()
 
-    for epoch in sorted(set(dug_files) | set(cst_files)):
+    dumped = set(dug_files) | set(cst_files)
+    first = args.from_epoch if args.from_epoch is not None else min(dumped, default=0)
+    last = args.to_epoch if args.to_epoch is not None else max(dumped, default=-1)
+    epochs = range(first, last + 1)
+    for epoch in epochs:
         dpath, cpath = dug_files.get(epoch), cst_files.get(epoch)
-        if dpath is not None and cpath is None:
-            # Byron is EXPECTED to be oracle-silent: cardano-streamer refuses to
-            # dump it because the Shelley pots do not exist there. Read only the
-            # era rather than the whole file — a Byron epoch can still be large.
-            with open(dpath) as fh:
-                era = json.load(fh).get("snapshotEraName", "")
-            (res.oracle_silent if era == "Byron" else res.unpaired_dugite).append(epoch)
-            continue
-        if cpath is not None and dpath is None:
-            res.unpaired_cstreamer.append(epoch)
+        if dpath is None:
+            res.not_dumped["dugite"].append(epoch)
+        if cpath is None:
+            res.not_dumped["cstreamer"].append(epoch)
+        if dpath is None or cpath is None:
             continue
         if args.progress:
             print(f"  comparing epoch {epoch} …", file=sys.stderr, flush=True)
         d = load_summary(dpath)
         c = load_summary(cpath)
-        compare_epoch(res, epoch, d, c)
+        compare_epoch(res, epoch, d, c,
+                      lambda e=epoch: follows_byron(e, dug_files, cst_files))
         del d, c
 
-    paired = sorted(set(dug_files) & set(cst_files))
+    paired = [e for e in epochs if e in dug_files and e in cst_files]
+    outside = len(dumped - set(epochs))
     print("=" * 74)
     print("dugite vs cardano-streamer — per-epoch ledger-state comparison")
     print("=" * 74)
@@ -590,18 +873,17 @@ def main() -> int:
     print(f"cstreamer epochs      : {len(cst_files)}")
     print(f"paired and compared   : {len(paired)}"
           + (f"  (epochs {paired[0]}..{paired[-1]})" if paired else ""))
-    print(f"Byron (oracle-silent) : {len(res.oracle_silent)}"
-          "  [expected — no Shelley pots in Byron]")
+    print(f"range                 : {first}..{last}"
+          + (f"  ({outside} dumped epochs outside it, as requested)" if outside else ""))
     print(f"LEAF COMPARISONS MADE : {res.comparisons}")
     print()
 
-    if res.unpaired_dugite:
-        print(f"!! {len(res.unpaired_dugite)} NON-Byron epochs dugite dumped and "
-              f"cstreamer did not: {res.unpaired_dugite[:10]}")
-    if res.unpaired_cstreamer:
-        print(f"!! {len(res.unpaired_cstreamer)} epochs cstreamer dumped and "
-              f"dugite did not: {res.unpaired_cstreamer[:10]}")
-    if res.unpaired_dugite or res.unpaired_cstreamer:
+    missing_epochs = {side: es for side, es in res.not_dumped.items() if es}
+    for side, es in missing_epochs.items():
+        print(f"UNMEASURED — {len(es)} epochs of the range {side} did not dump: "
+              f"{es[:10]}{' …' if len(es) > 10 else ''}")
+    if missing_epochs:
+        print("  (ask for a shorter range with --from-epoch / --to-epoch if that is right)")
         print()
 
     all_paths = sorted(set(res.match) | set(res.diff)
@@ -616,17 +898,27 @@ def main() -> int:
               f"{res.vacuous.get(p, 0):>6}{len(res.absent_one.get(p, [])):>6}")
     print()
 
-    rc = 0
+    # A standing gap (2) must not look like a new one (4).
+    new_unmeasured = sorted(set(res.unmeasured) - set(ORACLE_REQUIRED))
+    rc = 4 if missing_epochs or new_unmeasured else 0
 
     real_gaps = {p: v for p, v in res.absent_one.items() if v}
     if real_gaps:
-        rc = 2
+        rc = 4
         print("SCHEMA GAPS — a key expected in its era was absent on one side:")
         for p, entries in sorted(real_gaps.items()):
             eps = sorted({e for e, _ in entries})
             sides = sorted({s for _, s in entries})
             print(f"  {p}: missing from {'/'.join(sides)}, "
                   f"{len(eps)} epochs, first={eps[0]}")
+        print()
+
+    if res.unmeasured:
+        print("UNMEASURED — absent, null or of the wrong type in the epochs counted, "
+              "so no match says anything about them:")
+        for p, epochs in sorted(res.unmeasured.items()):
+            print(f"  {ORACLE_REQUIRED.get(p, p)}: unmeasured "
+                  f"({p}, {len(epochs)} epochs, first={min(epochs)})")
         print()
 
     real_diffs = {p: v for p, v in res.diff.items() if v}
@@ -656,12 +948,19 @@ def main() -> int:
         print(f"EARLIEST DIVERGENT EPOCH: {earliest}")
         print()
 
+    # After the divergences: a divergence is a finding and must not be hidden behind
+    # a gap that stands until the oracle is extended.
+    if res.unmeasured:
+        rc = rc or 2
+
     if res.comparisons == 0:
         print("VACUOUS: nothing was compared. A green result here would mean nothing.")
-        rc = 3
+        rc = 4 if rc == 4 else 3
     elif rc == 0:
+        counts = ", ".join(f"{name} {n}" for name, n in res.entries.items())
         print(f"PASS — {res.comparisons} leaf comparisons across {len(paired)} epochs, "
-              "0 divergent, 0 schema gaps.")
+              "0 divergent, 0 schema gaps."
+              + (f" Conway entries over all epochs: {counts}." if counts else ""))
 
     def has_leaf_evidence(parent: str) -> bool:
         """Did any leaf UNDER `parent` actually get compared?
@@ -690,15 +989,17 @@ def main() -> int:
                 "dugite_epochs": len(dug_files),
                 "cstreamer_epochs": len(cst_files),
                 "paired": len(paired),
-                "byron_oracle_silent": len(res.oracle_silent),
+                "from_epoch": first,
+                "to_epoch": last,
                 "leaf_comparisons": res.comparisons,
                 "match": dict(res.match),
                 "diff": {p: [{"epoch": e, "dugite": a, "cstreamer": b}
                              for e, a, b in v] for p, v in real_diffs.items()},
                 "vacuous": dict(res.vacuous),
                 "absent_one_side": {p: v for p, v in real_gaps.items()},
-                "unpaired_dugite_non_byron": res.unpaired_dugite,
-                "unpaired_cstreamer": res.unpaired_cstreamer,
+                "unmeasured": dict(res.unmeasured),
+                "unmeasured_epochs": res.not_dumped,
+                "conway_entries": res.entries,
                 "exit_code": rc,
             }, fh, indent=2, default=str)
         print(f"\nreport written to {args.json}")
@@ -706,5 +1007,35 @@ def main() -> int:
     return rc
 
 
+def remove_old_report(argv: list[str]) -> None:
+    """Delete the `--json` file, so that a run that fails leaves no earlier verdict."""
+    if {"-h", "--help"} & set(argv):
+        return
+    ap = argparse.ArgumentParser(allow_abbrev=False, add_help=False)
+    ap.add_argument("--json")
+    report = ap.parse_known_args(argv)[0].json
+    if report and os.path.lexists(report):
+        os.remove(report)
+
+
+def run() -> int:
+    """`main`, with a failure of the comparer itself kept apart from its verdicts.
+
+    Python exits 1 on an exception and argparse 2 on a usage error, which here would
+    read as "diverged" and "only the standing sections are unmeasured".
+    """
+    try:
+        remove_old_report(sys.argv[1:])
+        return main()
+    except SystemExit as e:
+        return 5 if e.code else 0
+    except InputError as e:
+        print(f"ERROR {e}", file=sys.stderr)
+        return 5
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+        return 5
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run())

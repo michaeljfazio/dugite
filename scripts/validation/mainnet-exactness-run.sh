@@ -54,9 +54,15 @@ export CARDANO_NODE_SOCKET_PATH=${CARDANO_NODE_SOCKET_PATH:-/tmp/cn.sock}
 
 log() { echo "[$(date -u +%H:%M:%S)] $*"; }
 
+# A failure of the run itself. The comparer's codes are 0 to 5, and its 1 means
+# DIVERGENT, so this must not be one of them.
+fail() { log "ERROR $*"; log "run exit=6: FAILED before a comparison, there is no result"; exit 6; }
+
+# The verdict of an earlier run must not outlive this one.
+rm -f "$OUT/report.json" || fail "cannot remove the old $OUT/report.json"
+
 if [ -z "$CSTREAMER" ] || [ ! -x "$CSTREAMER" ]; then
-  log "ERROR no cstreamer binary found — build it with 'cabal build cstreamer'"
-  exit 1
+  fail "no cstreamer binary found — build it with 'cabal build cstreamer'"
 fi
 # Print WHICH binary, how old it is, and its HASH. A stale or swapped binary is
 # the failure mode this comparison is most likely to hit twice, and it is
@@ -116,8 +122,7 @@ if [ -n "$pid" ]; then
   done
   # kill's exit 0 does NOT prove death — verify.
   if kill -0 "$pid" 2>/dev/null; then
-    log "ERROR cardano-node still alive after 120s; refusing to proceed"
-    exit 1
+    fail "cardano-node still alive after 120s; refusing to proceed"
   fi
   log "cardano-node stopped"
 else
@@ -141,8 +146,8 @@ if [ "${SKIP_CLONE:-0}" = "1" ]; then
   log "SKIP_CLONE=1 — reusing $DUGITE_DB as-is"
 else
   log "cloning $CN_DB -> $DUGITE_DB"
-  bash "$WT/scripts/validation/clone-cn-immutable-for-dugite.sh" "$CN_DB" "$DUGITE_DB" || {
-    log "ERROR clone failed"; exit 1; }
+  bash "$WT/scripts/validation/clone-cn-immutable-for-dugite.sh" "$CN_DB" "$DUGITE_DB" \
+    || fail "clone failed"
 fi
 
 # ── 4. dugite replay ─────────────────────────────────────────────────────
@@ -156,12 +161,22 @@ if [ "${SKIP_DUGITE:-0}" = "1" ]; then
 else
   log "running dugite dump-snapshot"
   DUGITE_DUMP_DIGEST=1 DB="$DUGITE_DB" OUT="$OUT/dugite" \
-    bash "$WT/scripts/validation/dugite-mainnet-dump.sh" || {
-    log "ERROR dugite dump failed"; exit 1; }
+    bash "$WT/scripts/validation/dugite-mainnet-dump.sh" \
+    || fail "dugite dump failed"
 fi
 
 # ── 5. cardano-streamer replay ───────────────────────────────────────────
-mkdir -p "$OUT/cstreamer"
+#
+# Never merge a new run into an old one: the epochs this run does not reach would keep
+# the old binary's dumps. Moved, not deleted, because they take hours to make.
+if [ -d "$OUT/cstreamer" ]; then
+  aside="$OUT/cstreamer.pre-$(date -u +%Y%m%dT%H%M%SZ)"
+  log "moving existing $OUT/cstreamer aside to $aside"
+  # `mv` into an existing directory would nest the two runs instead.
+  { [ ! -e "$aside" ] && mv "$OUT/cstreamer" "$aside"; } \
+    || fail "cannot move the old $OUT/cstreamer aside"
+fi
+mkdir -p "$OUT/cstreamer" || fail "cannot create $OUT/cstreamer"
 # `--validate re` REAPPLIES blocks: the same ledger state transition without
 # re-verifying signatures and scripts. For a ledger-state comparison that is
 # equivalent — every block here is already on mainnet and therefore valid, and
@@ -212,17 +227,36 @@ trap - EXIT
 python3 "$WT/scripts/validation/reduce-cstreamer-dumps.py" "$OUT/cstreamer" --all --quiet
 n=$(ls "$OUT/cstreamer" 2>/dev/null | wc -l | tr -d ' ')
 log "cstreamer exited rc=$rc, wrote $n epoch files"
-if [ "$n" -eq 0 ]; then
-  log "ERROR cstreamer produced no output — the diff would be vacuous, not clean"
-  exit 1
-fi
+# An oracle that stopped early leaves well-formed dumps for the epochs it reached.
+[ "$rc" -eq 0 ] || fail "cstreamer failed (rc=$rc); its $n dumps are not a complete oracle"
+[ "$n" -gt 0 ] || fail "cstreamer produced no output — the diff would be vacuous, not clean"
 
 # ── 6. diff ──────────────────────────────────────────────────────────────
+#
+# FROM_EPOCH / TO_EPOCH compare a shorter range than the two sides dumped. Without
+# them an epoch that only one side dumped makes the comparison incomplete.
 log "diffing"
+range=()
+[ -n "${FROM_EPOCH:-}" ] && range+=(--from-epoch "$FROM_EPOCH")
+[ -n "${TO_EPOCH:-}" ] && range+=(--to-epoch "$TO_EPOCH")
 python3 "$WT/scripts/validation/diff-cstreamer-dumps.py" \
   --dugite "$OUT/dugite" \
   --cstreamer "$OUT/cstreamer" \
-  --json "$OUT/report.json"
+  --json "$OUT/report.json" ${range[@]+"${range[@]}"}
 drc=$?
-log "diff exit=$drc  (0 clean / 1 divergent / 2 schema gap / 3 VACUOUS)"
+# Python exits 2 if it cannot open the comparer and 1 if it cannot parse it. Every real
+# verdict comes with a report.
+if [ "$drc" -le 4 ] && [ ! -f "$OUT/report.json" ]; then
+  fail "the comparer exited $drc without writing a report"
+fi
+case $drc in
+  0) verdict="PASS" ;;
+  1) verdict="DIVERGENT" ;;
+  2) verdict="UNMEASURED: only the sections the oracle does not write yet; not a clean result" ;;
+  3) verdict="VACUOUS: nothing was compared" ;;
+  4) verdict="INCOMPLETE: a NEW gap, see $OUT/report.json" ;;
+  5) verdict="FAILED: the comparer itself failed, there is no result" ;;
+  *) verdict="UNKNOWN code: there is no result" ;;
+esac
+log "diff exit=$drc: $verdict"
 exit $drc

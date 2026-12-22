@@ -61,7 +61,10 @@ def reduce_obj(obj) -> bool:
     changed = False
     if isinstance(obj, dict):
         for k, v in list(obj.items()):
-            if (
+            if _diff.is_digestable_set(k, v):
+                obj[k] = _diff.digest_of_set(v)
+                changed = True
+            elif (
                 k in DIGESTABLE
                 and isinstance(v, dict)
                 and "__digest__" not in v
