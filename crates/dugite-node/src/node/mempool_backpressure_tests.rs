@@ -21,7 +21,7 @@ use super::mempool_capacity_tests::{
     fixture, ledger_with_funds, params, tx_bytes, txin, Fixture, Shape, CONWAY, MAX_TX_UNITS,
 };
 
-const TAG_ACCEPT_TX: u64 = 1;
+pub(super) const TAG_ACCEPT_TX: u64 = 1;
 const TAG_REJECT_TX: u64 = 2;
 
 fn cheap() -> Shape {
@@ -65,7 +65,7 @@ fn tx_id(bytes: &[u8]) -> dugite_primitives::hash::Hash32 {
 }
 
 /// `MsgSubmitTx [0, [era, #6.24(tx)]]`.
-fn submit_msg(era: u16, tx: &[u8]) -> Vec<u8> {
+pub(super) fn submit_msg(era: u16, tx: &[u8]) -> Vec<u8> {
     let mut e = minicbor::Encoder::new(Vec::new());
     e.array(2).unwrap().u64(0).unwrap();
     e.array(2).unwrap().u16(era).unwrap();
@@ -76,16 +76,18 @@ fn submit_msg(era: u16, tx: &[u8]) -> Vec<u8> {
     e.into_writer()
 }
 
-fn reply_tag(reply: &[u8]) -> u64 {
+pub(super) fn reply_tag(reply: &[u8]) -> u64 {
     let mut d = minicbor::Decoder::new(reply);
     d.array().unwrap();
     d.u64().unwrap()
 }
 
-type Egress = tokio::sync::mpsc::Receiver<(u16, Direction, Bytes)>;
-type Ingress = tokio::sync::mpsc::Sender<Bytes>;
+pub(super) type Egress = tokio::sync::mpsc::Receiver<(u16, Direction, Bytes)>;
+pub(super) type Ingress = tokio::sync::mpsc::Sender<Bytes>;
 
-fn channel(protocol: u16) -> (dugite_network::mux::channel::MuxChannel, Egress, Ingress) {
+pub(super) fn channel(
+    protocol: u16,
+) -> (dugite_network::mux::channel::MuxChannel, Egress, Ingress) {
     let (egress_tx, egress_rx) = tokio::sync::mpsc::channel(8);
     let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(8);
     let channel = dugite_network::mux::channel::MuxChannel::new(
