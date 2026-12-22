@@ -38,15 +38,17 @@ use crate::volatile_db::VolatileDB;
 use dugite_consensus::loe::LoeState;
 use dugite_primitives::hash::Hash32;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Pre-indexed view of a published [`LoeState`] for O(1) membership checks.
 ///
-/// Rebuilt only when the published `Arc<LoeState>` pointer changes (the
-/// governor republishes at most ~1/s).
+/// Rebuilt only when another `Arc<LoeState>` is published (the governor
+/// republishes at most ~1/s).
 #[derive(Debug)]
 pub struct LoeView {
-    /// Identity of the `Arc<LoeState>` this view was built from.
-    pub source_ptr: usize,
+    /// The published value this view was built from. Held, so that a later
+    /// value cannot be allocated at the same address and pass for it.
+    source: Arc<LoeState>,
     /// Disabled → selection is unconstrained.
     pub disabled: bool,
     /// All fragment member hashes INCLUDING the anchor hash (when concrete).
@@ -59,46 +61,31 @@ pub struct LoeView {
 }
 
 impl LoeView {
-    /// Build a view from a published state. `source_ptr` is the
-    /// `Arc::as_ptr` of the published value, used for cache invalidation.
-    pub fn build(state: &LoeState, source_ptr: usize) -> Self {
-        match state {
-            LoeState::Disabled => LoeView {
-                source_ptr,
-                disabled: true,
-                members: HashSet::new(),
-                tip_hash: None,
-                k: u64::MAX,
-            },
-            LoeState::SelectionTip { k } => {
-                // Degenerate zero-peer state: the governor anchors the LoE at
-                // the selection tip it observed. Consumers treat it like an
-                // empty fragment anchored there; the anchor is unknown here
-                // (no point captured), so behave as "tip = Origin": every
-                // candidate contains it, k-allowance from the walk exit.
-                LoeView {
-                    source_ptr,
-                    disabled: false,
-                    members: HashSet::new(),
-                    tip_hash: None,
-                    k: *k,
-                }
-            }
+    /// Build the view of a published state.
+    pub fn build(source: Arc<LoeState>) -> Self {
+        let (disabled, members, tip_hash, k) = match &*source {
+            LoeState::Disabled => (true, HashSet::new(), None, u64::MAX),
             LoeState::Fragment { anchor, entries, k } => {
                 let mut members: HashSet<[u8; 32]> = entries.iter().map(|p| p.hash).collect();
                 if let Some(a) = anchor {
                     members.insert(a.hash);
                 }
                 let tip_hash = entries.last().map(|p| p.hash).or(anchor.map(|a| a.hash));
-                LoeView {
-                    source_ptr,
-                    disabled: false,
-                    members,
-                    tip_hash,
-                    k: *k,
-                }
+                (false, members, tip_hash, *k)
             }
+        };
+        LoeView {
+            source,
+            disabled,
+            members,
+            tip_hash,
+            k,
         }
+    }
+
+    /// Whether this is the view of `source`.
+    pub fn is_view_of(&self, source: &Arc<LoeState>) -> bool {
+        Arc::ptr_eq(&self.source, source)
     }
 
     fn is_member(&self, hash: &Hash32) -> bool {
@@ -147,7 +134,7 @@ pub fn loe_verdict_for_candidate(
         return LoeVerdict::Allowed;
     }
 
-    // Tip = Origin (or zero-peer SelectionTip view): every candidate contains
+    // Tip = Origin: every candidate contains
     // it; only the k-allowance applies, counted from the walk exit (anchor).
     let tip_is_origin = view.tip_hash.is_none();
 

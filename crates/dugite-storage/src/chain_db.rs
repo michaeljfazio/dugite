@@ -558,14 +558,12 @@ impl ChainDB {
             return;
         };
         let current = handle.load_full();
-        let ptr = std::sync::Arc::as_ptr(&current) as usize;
-        let stale = self
+        if !self
             .loe_view
             .as_ref()
-            .map(|v| v.source_ptr != ptr)
-            .unwrap_or(true);
-        if stale {
-            self.loe_view = Some(crate::loe_trim::LoeView::build(&current, ptr));
+            .is_some_and(|v| v.is_view_of(&current))
+        {
+            self.loe_view = Some(crate::loe_trim::LoeView::build(current));
         }
     }
 

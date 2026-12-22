@@ -831,7 +831,7 @@ async fn a_fork_switch_that_leaves_the_ledger_off_the_chain_db_tip_stops_forging
 
 /// The real GSM actor (`gsm::run_gsm_actor`) on a harness node's ChainDB,
 /// era history and LoE slot, as `Node::run` spawns it, with its peer registry.
-/// The SyncStatus events the emitter sends every 10 s are sent by
+/// The SyncStatus events the emitter sends every second are sent by
 /// [`GsmActor::status`], one at a time.
 pub(super) struct GsmActor {
     pub(super) registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
@@ -871,7 +871,7 @@ impl GsmActor {
         });
         let (action_tx, action_rx) = tokio::sync::mpsc::channel(64);
         let loe_out = Arc::clone(&h.node.loe_out);
-        let before = Arc::as_ptr(&loe_out.load_full());
+        let before = loe_out.load_full();
         let task = tokio::spawn(crate::gsm::run_gsm_actor(
             config,
             true,
@@ -879,6 +879,7 @@ impl GsmActor {
             Arc::clone(&h.node.chain_db),
             Arc::clone(&h.node.era_history),
             Arc::clone(&loe_out),
+            Arc::clone(&h.node.reselect),
             Some(200_000),
             event_rx,
             snapshot_tx,
@@ -893,18 +894,37 @@ impl GsmActor {
             task,
             _dir: dir,
         };
-        actor.wait_for_publication(before).await;
+        actor.wait_for_publication(&before).await;
         actor
     }
 
-    async fn wait_for_publication(&self, before: *const LoeState) {
+    async fn wait_for_publication(&self, before: &Arc<LoeState>) {
         let waited = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-            while Arc::as_ptr(&self.loe_out.load_full()) == before {
+            while Arc::ptr_eq(&self.loe_out.load_full(), before) {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
         })
         .await;
         assert!(waited.is_ok(), "the GSM actor published no LoE in 30 s");
+    }
+
+    /// Wait until the actor has taken every event sent and published what
+    /// follows from them. It publishes the LoE, then the state: the state of
+    /// one run is out once a later run has published its LoE.
+    pub(super) async fn settle(&self) {
+        while self.event_tx.capacity() < self.event_tx.max_capacity() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        for _ in 0..2 {
+            let before = self.loe_out.load_full();
+            self.event_tx
+                .send(crate::gsm::GsmEvent::PeerActive {
+                    addr: "198.51.100.1:3001".parse().unwrap(),
+                })
+                .await
+                .expect("actor running");
+            self.wait_for_publication(&before).await;
+        }
     }
 
     /// Send the SyncStatus the emitter sends for `active_blp_count` and the
@@ -923,17 +943,17 @@ impl GsmActor {
             .get_tip_info()
             .map(|(_, _, bn)| bn.0)
             .unwrap_or(0);
-        let before = Arc::as_ptr(&self.loe_out.load_full());
         self.event_tx
             .send(crate::gsm::GsmEvent::SyncStatus {
                 active_blp_count,
                 selection_block_no,
+                selection_hash: None,
                 // A producer forging now has a fresh tip.
                 tip_age_secs: 0,
             })
             .await
             .expect("actor running");
-        self.wait_for_publication(before).await;
+        self.settle().await;
         self.snapshot_rx.borrow().state
     }
 }
@@ -1031,6 +1051,107 @@ async fn syncing_a_peer_on_our_chain_puts_our_selection_on_the_gsm_loe() {
         .await
         .expect("the producer forges");
     assert!(matches!(f, Forged::Adopted { .. }), "{f:?}");
+}
+
+/// Syncing, through the real GSM actor: the peers' chain changes from one block
+/// to another of the SAME slot, ours. The LoE fragment's head hash changed, so
+/// chain selection is re-triggered (`Genesis/Governor.hs` L180-184) and the
+/// block it deferred is selected and applied, without another block.
+///
+/// Before: the reprocess was keyed on the LoE tip's slot, and the block waited.
+#[tokio::test(flavor = "multi_thread")]
+async fn syncing_a_new_loe_head_at_the_same_slot_reprocesses_the_deferred_block() {
+    use crate::genesis_peer_state::{FragAnchor, FragEntry};
+    let (mut h, tip) = producer().await;
+    h.node.forging.replace(None).await;
+    let a1_point = h.ledger_tip_point().await;
+    let a1 = tip_hash(&a1_point);
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, PV, tip + 1, tip + 1 + 6 * K, 2, a1)
+        .await;
+
+    let actor = GsmActor::spawn(&h, K, 1).await;
+    let register = |n: u8, hash: [u8; 32]| {
+        let addr: std::net::SocketAddr = format!("198.51.100.{n}:3001").parse().unwrap();
+        let st = actor
+            .registry
+            .register(addr, FragAnchor::Point(tip, *a1.as_bytes()));
+        st.on_roll_forward(FragEntry {
+            slot,
+            hash,
+            block_no: 1,
+        });
+        addr
+    };
+    let other = register(7, [0xF2; 32]);
+    assert_eq!(
+        actor.status(&h, 1).await,
+        crate::gsm::GenesisSyncState::Syncing
+    );
+    let block = h.deliver(&cbor).await;
+    assert_eq!(
+        h.ledger_tip_point().await,
+        a1_point,
+        "off the LoE: deferred"
+    );
+    assert!(h.node.reselect.take(), "for the first LoE head");
+    h.node.reprocess_stored_blocks().await;
+    assert_eq!(h.ledger_tip_point().await, a1_point, "still off the LoE");
+
+    actor.registry.deregister(&other);
+    register(8, *block.hash().as_bytes());
+    actor.settle().await;
+    assert!(
+        h.node.reselect.take(),
+        "the LoE head is another block of slot {slot}"
+    );
+    h.node.reprocess_stored_blocks().await;
+    let want = Point::Specific(SlotNo(slot), *block.hash());
+    assert_eq!(h.ledger_tip_point().await, want);
+    assert_eq!(h.chain_db_tip_point().await, want);
+}
+
+/// Entering CaughtUp, through the real GSM actor: the LoE is disabled before
+/// the reprocess it triggers (`Genesis/Governor.hs` L172-174), which selects
+/// the blocks deferred so far, however many.
+///
+/// Before: the reprocess could run under Syncing's LoE, and nothing ran it
+/// again.
+#[tokio::test(flavor = "multi_thread")]
+async fn entering_caught_up_reprocesses_the_deferred_blocks_with_the_loe_off() {
+    let (mut h, tip) = producer().await;
+    h.node.forging.replace(None).await;
+    let a1 = tip_hash(&h.ledger_tip_point().await);
+    let actor = GsmActor::spawn(&h, K, 1).await;
+    // k = 3 past Origin: blocks 2 and 3 are adopted, 4 to 6 deferred.
+    let blocks = deliver_chain(&mut h, tip + 1, a1, 2..=6).await;
+    let point = |i: usize| Point::Specific(SlotNo(blocks[i].0), blocks[i].1);
+    assert_eq!(h.ledger_tip_point().await, point(1), "PreSyncing");
+
+    // One idle peer that has sent no header past our block 1.
+    actor
+        .registry
+        .register(
+            "198.51.100.9:3001".parse().unwrap(),
+            crate::genesis_peer_state::FragAnchor::Point(tip, *a1.as_bytes()),
+        )
+        .on_await_reply();
+    assert_eq!(
+        actor.status(&h, 1).await,
+        crate::gsm::GenesisSyncState::Syncing
+    );
+    assert!(h.node.reselect.take(), "the LoE head is block 1 now");
+    h.node.reprocess_stored_blocks().await;
+    assert_eq!(h.ledger_tip_point().await, point(2), "k past block 1");
+
+    assert_eq!(
+        actor.status(&h, 1).await,
+        crate::gsm::GenesisSyncState::CaughtUp
+    );
+    assert!(h.node.reselect.take(), "on entering CaughtUp");
+    h.node.reprocess_stored_blocks().await;
+    assert_eq!(h.ledger_tip_point().await, point(4));
+    assert_eq!(h.chain_db_tip_point().await, point(4));
 }
 
 // ── The switch replay validates the forged block fully ──────────────────────

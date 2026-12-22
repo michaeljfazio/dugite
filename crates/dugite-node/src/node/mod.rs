@@ -1628,6 +1628,9 @@ pub struct Node {
     /// chain selection (`LoeState::Disabled` in praos mode = identity).
     #[allow(dead_code)] // consumed by chain selection in the trimToLoE task (T5)
     pub(crate) loe_out: Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
+    /// Requests for another chain-selection pass over the stored blocks
+    /// (Haskell `triggerChainSelectionAsync`), served by the main loop.
+    pub(crate) reselect: Arc<crate::gsm::ReselectSignal>,
 
     /// Limit on Patience (capacity, rate) handed to every ChainSync task;
     /// `None` in praos mode or with `EnableLoP=false`.
@@ -1822,6 +1825,30 @@ enum ForkSwitchOutcome {
     Aborted,
 }
 
+/// Age in seconds of a selection whose tip is at `tip_slot` (`None` = Origin),
+/// as Haskell's `realDurationUntilTooOld` counts it (`Node/GSM.hs` L484-502):
+/// from the slot's onset, or from the system start for Origin (L490-491).
+/// `u64::MAX`, too old for any limit, for a slot past the era history's horizon
+/// (`PastHorizon -> Already`, L496) or with no system start to count from.
+async fn selection_age_secs(
+    era_history: &RwLock<dugite_consensus::EraHistory>,
+    system_start: Option<&dugite_primitives::time::SystemStart>,
+    tip_slot: Option<dugite_primitives::time::SlotNo>,
+) -> u64 {
+    let Some(start) = system_start else {
+        return u64::MAX;
+    };
+    let onset = match tip_slot {
+        None => start.utc_time,
+        Some(slot) => match era_history.read().await.slot_to_wallclock(slot, start) {
+            Ok(onset) => onset,
+            Err(_) => return u64::MAX,
+        },
+    };
+    // A tip in the future has age 0.
+    (chrono::Utc::now() - onset).num_seconds().max(0) as u64
+}
+
 /// Pre-built channel handles for spawning the GSM actor in `Node::run()`.
 ///
 /// Created in `Node::new()` and consumed (`.take()`) in `run()`. This avoids
@@ -1837,6 +1864,8 @@ pub(crate) struct GsmActorParts {
     pub registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
     /// LoE publication target (shared with chain selection).
     pub loe_out: Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
+    /// Where the governor asks for a chain-selection pass.
+    pub reselect: Arc<crate::gsm::ReselectSignal>,
 }
 
 // ─── BFT overlay gate (#985) ─────────────────────────────────────────────────
@@ -3486,21 +3515,13 @@ impl Node {
                 .clone()
                 .unwrap_or_default(),
         );
-        // Stability window in seconds (sgen × slot_length_secs).  Used to
-        // decide whether a no-marker tip is "recent" enough to skip
-        // PreSyncing and start directly in Syncing (issue #757: Mithril
-        // snapshot bootstrap stalls k blocks short of live tip because
-        // PreSyncing LoE caps selection at k and BLPs never arrive in time).
-        let syncing_startup_threshold_secs = (genesis_params.sgen_slots as u128
-            * genesis_params.slot_length.as_micros() as u128
-            / 1_000_000) as u64;
         let gsm_config = crate::gsm::GsmConfig {
             min_active_blp: genesis_params.min_big_ledger_peers,
             gdd_rate_limit_ms: (genesis_params.options.effective_gdd_rate_limit_secs() * 1000.0)
                 .max(1.0) as u64,
             security_param_k: genesis_params.security_param_k,
             marker_path: args.database_path.join("caught_up.marker"),
-            syncing_startup_threshold_secs,
+            loe_and_gdd_enabled: genesis_params.options.enable_loe_and_gdd,
             ..Default::default()
         };
         // LoE/GDD master switch (LowLevelGenesisOptions.EnableLoEAndGDD,
@@ -3586,57 +3607,24 @@ impl Node {
         // G12: increased from 1024 to 4096 to absorb rapid peer churn events.
         let (gsm_event_tx, gsm_event_rx) = tokio::sync::mpsc::channel(GSM_EVENT_CHANNEL_CAP);
         let peer_registry = crate::genesis_peer_state::PeerStateRegistry::new();
-        // Compute the initial snapshot so consumers have the right state
-        // before the actor has even started.
-        //
-        // For the no-marker Syncing path (issue #757): estimate the tip age
-        // from the tip slot and shelley genesis system_start, using the same
-        // threshold as the GSM actor so the initial snapshot is consistent.
-        let initial_gsm_state = if genesis_enabled {
-            if gsm_config.marker_path.exists() {
-                crate::gsm::GenesisSyncState::CaughtUp
-            } else {
-                // Estimate tip age: system_start + tip_slot × slot_length_ms.
-                let tip_age_secs: Option<u64> = shelley_genesis.as_ref().and_then(|sg| {
-                    chrono::DateTime::parse_from_rfc3339(&sg.system_start)
-                        .ok()
-                        .map(|t| {
-                            let tip_wallclock_ms = t.timestamp_millis().max(0) as u64
-                                + initial_tip_slot * sg.slot_length.as_millis();
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_millis() as u64;
-                            now_ms.saturating_sub(tip_wallclock_ms) / 1000
-                        })
-                });
-                let recent = matches!(
-                    tip_age_secs,
-                    Some(age) if gsm_config.syncing_startup_threshold_secs > 0
-                        && age < gsm_config.syncing_startup_threshold_secs
-                );
-                // MUST mirror GenesisStateMachine::new()'s no-marker branch so the
-                // seed snapshot's state matches the GSM actor's internal state.
-                if recent {
-                    crate::gsm::GenesisSyncState::Syncing
-                } else {
-                    crate::gsm::GenesisSyncState::PreSyncing
-                }
+        // The state until `run` decides the one the GSM starts in
+        // (`initializationGsmState` asks the ledger tip's age, and the startup
+        // replay has not run yet): the most restrictive one, or CaughtUp in
+        // Praos mode, which has no GSM.
+        let initial_snapshot = if genesis_enabled {
+            crate::gsm::GsmSnapshot {
+                state: crate::gsm::GenesisSyncState::PreSyncing,
+                loe_slot: Some(0),
             }
         } else {
-            crate::gsm::GenesisSyncState::CaughtUp
-        };
-        let initial_loe = match initial_gsm_state {
-            crate::gsm::GenesisSyncState::PreSyncing => Some(0),
-            crate::gsm::GenesisSyncState::Syncing => Some(0),
-            crate::gsm::GenesisSyncState::CaughtUp => None,
-        };
-        let initial_snapshot = crate::gsm::GsmSnapshot {
-            state: initial_gsm_state,
-            loe_slot: initial_loe,
+            crate::gsm::GsmSnapshot {
+                state: crate::gsm::GenesisSyncState::CaughtUp,
+                loe_slot: None,
+            }
         };
         let (gsm_snapshot_tx, gsm_snapshot_rx) = tokio::sync::watch::channel(initial_snapshot);
         let (gdd_action_tx, gdd_action_rx) = tokio::sync::mpsc::channel(64);
+        let reselect = Arc::new(crate::gsm::ReselectSignal::default());
         let gsm_actor_parts = Some(GsmActorParts {
             config: gsm_config,
             enabled: genesis_enabled,
@@ -3646,6 +3634,7 @@ impl Node {
             action_rx: gdd_action_rx,
             registry: peer_registry.clone(),
             loe_out: loe_out.clone(),
+            reselect: reselect.clone(),
         });
 
         // Build and configure metrics before assembling the node struct so we
@@ -3840,6 +3829,7 @@ impl Node {
             consensus_mode: args.consensus_mode,
             peer_registry,
             loe_out,
+            reselect,
             lop_params,
             historicity_cutoff_secs,
             csj,
@@ -6245,16 +6235,6 @@ impl Node {
         // `bfcMaxConcurrencyBulkSync = 1`).
 
         // ─── GSM (Genesis State Machine) ─────────────────────────────────
-        if genesis_enabled {
-            let gsm_state = self.gsm_snapshot_rx.borrow().state;
-            info!(
-                state = %gsm_state,
-                "Genesis mode enabled — note: Genesis-specific peer selection is not yet \
-                 implemented. The GSM provides basic state tracking \
-                 (PreSyncing/Syncing/CaughtUp) and density-based peer disconnection."
-            );
-        }
-
         // Spawn GSM actor task and SyncStatus emitter; route GDD actions to
         // the main loop (full teardown needs `self.connection_lifecycle`).
         let mut gdd_action_rx: Option<tokio::sync::mpsc::Receiver<crate::gsm::GddAction>> = None;
@@ -6264,24 +6244,45 @@ impl Node {
             let gsm_actor_shutdown = shutdown_rx.clone();
             let gsm_chain_db = self.chain_db.clone();
             let gsm_era_history = self.era_history.clone();
-            // Live tip age at spawn time — the durationUntilTooOld input for
-            // the startup marker-staleness check (Haskell
-            // initializationGsmState).
+            let system_start = self
+                .shelley_genesis
+                .as_ref()
+                .and_then(|g| chrono::DateTime::parse_from_rfc3339(&g.system_start).ok())
+                .map(|t| dugite_primitives::time::SystemStart {
+                    utc_time: t.with_timezone(&chrono::Utc),
+                });
+            // `initializationGsmState` (`Node/GSM.hs` L181-207): decided and
+            // published here, before anything below reads the state, so that a
+            // marker with a tip too old never shows as CaughtUp. A stale
+            // marker is gone after this, so the actor decides the same.
             let gsm_initial_tip_age = {
-                let tip_slot_time_ms = self
-                    .metrics
-                    .tip_slot_time_ms
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                if tip_slot_time_ms == 0 {
-                    None // tip slot time unknown — trust the marker
-                } else {
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    Some(now_ms.saturating_sub(tip_slot_time_ms) / 1000)
-                }
+                let tip = self.chain_db.read().await.get_tip_info();
+                Some(
+                    selection_age_secs(
+                        &self.era_history,
+                        system_start.as_ref(),
+                        tip.map(|(slot, _, _)| slot),
+                    )
+                    .await,
+                )
             };
+            let initial_state = crate::gsm::initialization_gsm_state(
+                &parts.config,
+                parts.enabled,
+                gsm_initial_tip_age,
+            );
+            parts.snapshot_tx.send_replace(crate::gsm::GsmSnapshot {
+                state: initial_state,
+                loe_slot: (initial_state != crate::gsm::GenesisSyncState::CaughtUp).then_some(0),
+            });
+            if genesis_enabled {
+                info!(
+                    state = %initial_state,
+                    "Genesis mode enabled — note: Genesis-specific peer selection is not yet \
+                     implemented. The GSM provides basic state tracking \
+                     (PreSyncing/Syncing/CaughtUp) and density-based peer disconnection."
+                );
+            }
             tokio::spawn(async move {
                 let mut shutdown = gsm_actor_shutdown;
                 tokio::select! {
@@ -6292,6 +6293,7 @@ impl Node {
                         gsm_chain_db,
                         gsm_era_history,
                         parts.loe_out,
+                        parts.reselect,
                         gsm_initial_tip_age,
                         parts.event_rx,
                         parts.snapshot_tx,
@@ -6311,11 +6313,14 @@ impl Node {
             //    (audit gdd-03/gsm-05).
             gdd_action_rx = Some(parts.action_rx);
 
-            // 3. Spawn SyncStatus emitter — every 10 seconds, gathers the
-            //    GSM transition inputs and sends a SyncStatus event:
+            // 3. Spawn SyncStatus emitter — every second, gathers the GSM
+            //    transition inputs and sends a SyncStatus event. Haskell's GSM
+            //    blocks in STM on these (`blockUntilCaughtUp`, `isHaaSatisfied`,
+            //    `Node/GSM.hs` L377-437) and moves as soon as they change:
             //    - HAA: ACTIVE (hot) big-ledger peer count;
-            //    - the selection tip block number (candidate-vs-selection);
-            //    - the LIVE tip age (now − tip slot wallclock), computed
+            //    - the selection tip, block number and hash
+            //      (candidate-vs-selection, and which selection it is);
+            //    - that same tip's LIVE age (now − slot wallclock), computed
             //      here each tick rather than read from a scrape-refreshed
             //      gauge (audit gsm-11: a stalled chain must still regress
             //      CaughtUp → PreSyncing without a Prometheus scraper).
@@ -6323,12 +6328,14 @@ impl Node {
             let status_pm = peer_manager.clone();
             let status_metrics = self.metrics.clone();
             let status_chain_db = self.chain_db.clone();
+            let status_era_history = self.era_history.clone();
             let status_snapshot_rx = self.gsm_snapshot_rx.clone();
             let status_csj = self.csj.clone();
             let status_min_blp = self.gsm_min_active_blp;
             let status_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
-                let mut interval = tokio::time::interval(Duration::from_secs(10));
+                let mut interval = tokio::time::interval(Duration::from_secs(1));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 interval.tick().await; // skip first immediate tick
                 let mut shutdown = status_shutdown;
                 loop {
@@ -6344,26 +6351,18 @@ impl Node {
                         // else consumes it.
                         status_pm.read().await.gsm_active_blp_signal(status_min_blp)
                     };
-                    let selection_block_no = {
-                        let db = status_chain_db.read().await;
-                        db.get_tip_info().map(|(_, _, bn)| bn.0).unwrap_or(0)
-                    };
-                    let tip_slot_time_ms = status_metrics
-                        .tip_slot_time_ms
-                        .load(std::sync::atomic::Ordering::Relaxed);
-                    let now_ms = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let tip_age_secs = if tip_slot_time_ms == 0 {
-                        u64::MAX // no block applied yet — maximally stale
-                    } else {
-                        now_ms.saturating_sub(tip_slot_time_ms) / 1000
-                    };
+                    let tip = status_chain_db.read().await.get_tip_info();
+                    let tip_age_secs = selection_age_secs(
+                        &status_era_history,
+                        system_start.as_ref(),
+                        tip.map(|(slot, _, _)| slot),
+                    )
+                    .await;
 
                     let event = crate::gsm::GsmEvent::SyncStatus {
                         active_blp_count: active_blp,
-                        selection_block_no,
+                        selection_block_no: tip.map_or(0, |(_, _, bn)| bn.0),
+                        selection_hash: tip.map(|(_, hash, _)| *hash.as_bytes()),
                         tip_age_secs,
                     };
                     if let Err(e) = status_event_tx.try_send(event) {
@@ -6513,13 +6512,11 @@ impl Node {
         maintenance_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         maintenance_ticker.tick().await; // skip first immediate tick
 
-        // LoE-advance watcher: when the governor publishes a new LoE (its
-        // tip slot changes in the GsmSnapshot), re-run chain selection so
-        // blocks whose adoption was deferred by trimToLoE get re-evaluated
-        // (Haskell triggerChainSelectionAsync / ChainSelReprocessLoEBlocks).
-        let mut loe_watch_rx = self.gsm_snapshot_rx.clone();
-        let mut last_seen_loe_slot = loe_watch_rx.borrow().loe_slot;
-        let mut last_seen_gsm_state = loe_watch_rx.borrow().state;
+        // GSM state watcher, for the peer-selection targets.
+        let mut gsm_watch_rx = self.gsm_snapshot_rx.clone();
+        let mut last_seen_gsm_state = gsm_watch_rx.borrow().state;
+        // Requests to run chain selection over the stored blocks again.
+        let reselect = self.reselect.clone();
 
         // Which target set the governor is currently running (true = sync
         // targets). Haskell `getPeerSelectionTargets` keys the switch on the
@@ -6610,6 +6607,17 @@ impl Node {
                     if let Some(Ok(slot)) = wake {
                         self.on_clock_wake(Ok(slot)).await;
                     }
+                }
+
+                // ── Reprocess the stored blocks ─────────────────────────
+                // Haskell queues `ChainSelReprocessLoEBlocks` with the blocks
+                // and serves both in order. Before the fetched-block arm: this
+                // `biased` select would never reach it while blocks keep
+                // coming, and blocks the LoE deferred would wait with it.
+                // Requests are coalesced and the governor makes at most one per
+                // evaluation (rate-limited), so it cannot starve the blocks.
+                _ = reselect.requested() => {
+                    self.reprocess_stored_blocks().await;
                 }
 
                 // ── Process fetched blocks from BlockFetch workers ───────
@@ -7252,9 +7260,9 @@ impl Node {
                     self.update_peer_metrics(&pm);
                 }
 
-                // ── LoE advance → reprocess deferred blocks ─────────────
-                Ok(()) = loe_watch_rx.changed(), if genesis_enabled => {
-                    let snap = *loe_watch_rx.borrow_and_update();
+                // ── GSM state change → peer-selection targets ───────────
+                Ok(()) = gsm_watch_rx.changed(), if genesis_enabled => {
+                    let snap = *gsm_watch_rx.borrow_and_update();
                     // Genesis sync-vs-deadline peer-selection targets
                     // (Haskell getPeerSelectionTargets: GenesisMode+TooOld →
                     // syncTargets, else deadlineTargets — audit gsm-09/16).
@@ -7341,33 +7349,6 @@ impl Node {
                                     }
                                     self.update_peer_metrics(&pm);
                                 }
-                            }
-                        }
-                    }
-                    if loe_gdd_enabled && snap.loe_slot != last_seen_loe_slot {
-                        last_seen_loe_slot = snap.loe_slot;
-                        let handle = self.chain_sel_handle.clone();
-                        if let Some(handle) = handle {
-                            if let Some(dugite_storage::AddBlockResult::TriggeredFork {
-                                intersection_hash,
-                                intersection_slot,
-                                rollback,
-                                apply,
-                            }) = handle.reprocess_loe().await
-                            {
-                                info!(
-                                    intersection_slot = intersection_slot.0,
-                                    apply_count = apply.len(),
-                                    "LoE advance unlocked a deferred candidate — switching"
-                                );
-                                let _ = self
-                                    .apply_fork_switch_plan(
-                                        intersection_hash,
-                                        intersection_slot,
-                                        rollback,
-                                        apply,
-                                    )
-                                    .await;
                             }
                         }
                     }
@@ -8580,6 +8561,32 @@ impl Node {
         }
     }
 
+    /// Run chain selection over every stored block again and move the ledger to
+    /// what it selects (Haskell `ChainSelReprocessLoEBlocks`,
+    /// `Storage/ChainDB/Impl/ChainSel.hs` L377-418), under the LoE published
+    /// now.
+    pub(crate) async fn reprocess_stored_blocks(&mut self) {
+        let Some(handle) = self.chain_sel_handle.clone() else {
+            return;
+        };
+        if let Some(dugite_storage::AddBlockResult::TriggeredFork {
+            intersection_hash,
+            intersection_slot,
+            rollback,
+            apply,
+        }) = handle.reprocess_loe().await
+        {
+            info!(
+                intersection_slot = intersection_slot.0,
+                apply_count = apply.len(),
+                "Reprocessing the stored blocks selected a better chain — switching"
+            );
+            let _ = self
+                .apply_fork_switch_plan(intersection_hash, intersection_slot, rollback, apply)
+                .await;
+        }
+    }
+
     /// Outcome of [`Node::apply_fork_switch_plan`].
     /// Execute a `TriggeredFork` chain-switch plan: roll the ledger back to
     /// the intersection and replay the new fork's blocks (full validation).
@@ -8664,7 +8671,7 @@ impl Node {
         // Set where a rejected block abandons the replay.
         let mut abandoned = false;
         // A halted ledger takes no further switch, from either caller (an
-        // arriving block, or the run-loop LoE arm), while the node shuts down.
+        // arriving block, or `reprocess_stored_blocks`), while the node shuts down.
         if self.ledger_halted().is_some() {
             return (ForkSwitchOutcome::Aborted, false);
         }
@@ -8674,7 +8681,7 @@ impl Node {
         // which can include blocks whose deferred Plutus is still pending. This
         // is the SOLE ledger-rollback path that can orphan a pending block: it
         // is reached both inline (an arriving block triggers the fork) and from
-        // the run-loop LoE arm (a GDD/LoE advance unlocks a candidate). In
+        // `reprocess_stored_blocks` (an LoE change unlocks a candidate). In
         // GENESIS mode especially, LoE/GDD makes such switches reachable while
         // the deferral window is non-empty — the Praos "fork-in-window is
         // structurally impossible" argument (deferred blocks ~3k deep, below the
@@ -14199,6 +14206,8 @@ mod genesis_stake_seed_tests;
 mod genesis_startup_tests;
 #[cfg(test)]
 mod genesis_supply_restore_tests;
+#[cfg(test)]
+mod gsm_startup_tests;
 #[cfg(test)]
 mod haa_local_roots_tests;
 #[cfg(test)]
