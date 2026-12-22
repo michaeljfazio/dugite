@@ -620,6 +620,16 @@ impl Node {
         super::epoch::reconcile_era_history(&mut eh, self.network_magic, &mut ls);
     }
 
+    /// The same for a caller that holds the ledger and has just applied blocks to it.
+    /// It runs BEFORE the ledger is published: the publish wakes the headers that wait
+    /// for our chain, and those read the era history.
+    pub(crate) async fn record_era_transition(&self, ls: &mut dugite_ledger::LedgerState) {
+        if ls.pending_era_transition.is_some() {
+            let mut eh = self.era_history.write().await;
+            super::epoch::reconcile_era_history(&mut eh, self.network_magic, ls);
+        }
+    }
+
     /// Mark an unpaired UTxO store paired once it and the ledger have both
     /// reached the ChainDB tip.
     ///
@@ -1123,6 +1133,7 @@ impl Node {
                 // No delta was pushed: the window no longer ends at this state.
                 seq_anchored = false;
             }
+            self.record_era_transition(&mut ls).await;
             if ls.epoch != epoch {
                 // Only a ledger in this epoch can give the header check its view.
                 self.header_shadow.publish(&ls);

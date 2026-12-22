@@ -9774,17 +9774,9 @@ impl Node {
                                 });
                                 match apply_result {
                                     Ok(delta) => {
+                                        self.record_era_transition(&mut ls).await;
                                         // Publish view post-apply (#651 P2 / #652 P0).
                                         self.publish_ledger_view(&ls);
-                                        // Propagate era transitions discovered during fork replay.
-                                        if ls.pending_era_transition.is_some() {
-                                            let mut eh = self.era_history.write().await;
-                                            epoch::reconcile_era_history(
-                                                &mut eh,
-                                                self.network_magic,
-                                                &mut ls,
-                                            );
-                                        }
                                         delta
                                     }
                                     Err(e) => {
@@ -10752,6 +10744,7 @@ impl Node {
                     // metrics, era history watchers) get a current view at
                     // boundary blocks.
                     let is_era_transition = ls.pending_era_transition.is_some();
+                    self.record_era_transition(&mut ls).await;
                     if at_tip || is_era_transition {
                         self.publish_ledger_view(&ls);
                         // Refresh the heavy governance gauges + utxo_count
@@ -10808,11 +10801,6 @@ impl Node {
                             .store(ls.epochs.treasury.0, std::sync::atomic::Ordering::Relaxed);
                         self.header_shadow.publish(&ls);
                         self.set_ledger_tip_watch(local_tip);
-                    }
-                    // Consume pending era transition and propagate to the HFC state machine.
-                    if ls.pending_era_transition.is_some() {
-                        let mut eh = self.era_history.write().await;
-                        epoch::reconcile_era_history(&mut eh, self.network_magic, &mut ls);
                     }
                     (delta, items)
                 }
@@ -14321,7 +14309,7 @@ impl Node {
                 // and propagating blocks that contain invalid transactions.
                 // Fix A (forge path): collect delta so LedgerSeq tracks own-
                 // forged blocks too, enabling seq-based rollback on the next fork.
-                let (forged_delta, forged_era_transition) = {
+                let forged_delta = {
                     let mut ls = self.ledger_state.write().await;
                     // #733: per-block apply horizon snapshot at the pre-block
                     // ledger tip (one-shot). Our own forged block must pass
@@ -14343,6 +14331,13 @@ impl Node {
                     });
                     match apply_result {
                         Ok(delta) => {
+                            // An era transition enacted by this block is
+                            // recorded here, as every other apply path does
+                            // (#1240): left pending, a block producer that
+                            // forges the boundary block itself would keep
+                            // answering slot/epoch queries from the old era
+                            // history until a peer block happened to apply.
+                            self.record_era_transition(&mut ls).await;
                             // Publish view post-apply (#651 P2 / #652 P0).
                             self.publish_ledger_view(&ls);
                             // Refresh governance gauges (incl. treasury /
@@ -14359,13 +14354,7 @@ impl Node {
                             // topology).
                             self.metrics
                                 .set_governance_snapshot(&governance_snapshot_from_ledger(&ls));
-                            // An era transition enacted by this block is
-                            // consumed here, as every other apply path does
-                            // (#1240): left pending, a block producer that
-                            // forges the boundary block itself would keep
-                            // answering slot/epoch queries from the old era
-                            // history until a peer block happened to apply.
-                            (delta, ls.pending_era_transition.take())
+                            delta
                         }
                         Err(e) => {
                             // Undo the partial apply before anything else sees it.
@@ -14443,11 +14432,6 @@ impl Node {
                 {
                     let mut seq = self.ledger_seq.write().await;
                     seq.push(forged_delta);
-                }
-                if forged_era_transition.is_some() {
-                    // #1311 with #1314: every apply path brings the era history up to
-                    // the ledger the same way.
-                    self.reconcile_era_history_with_ledger().await;
                 }
 
                 // Update chain fragment with the new forged block header.
