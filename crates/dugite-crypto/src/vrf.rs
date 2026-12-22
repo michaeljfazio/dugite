@@ -24,8 +24,7 @@ impl From<Reject> for VrfError {
     fn from(reject: Reject) -> Self {
         match reject {
             Reject::PublicKey => VrfError::InvalidPublicKey,
-            Reject::Gamma => VrfError::InvalidProof("Gamma is not a valid point".into()),
-            Reject::Announcement => VrfError::InvalidProof("U or V is not a valid point".into()),
+            Reject::Gamma => VrfError::InvalidProof("Gamma is not a canonical curve point".into()),
             Reject::Response => VrfError::InvalidProof("response is not canonical".into()),
             Reject::Equation => VrfError::VerificationFailed,
         }

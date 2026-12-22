@@ -36,7 +36,7 @@
 //! `Scalar::sub` is the function of RUSTSEC-2024-0344: before 4.1.3 LLVM could turn
 //! its masked add of `L` into a branch on the borrow. 4.1.3 hides the mask behind a
 //! volatile read. Nothing on the proving path uses a `vartime_*` function; those
-//! appear only in [`verify`], where every input is public.
+//! appear only in `announcements` (verification), where every input is public.
 //!
 //! Secrets are held in `Zeroizing` and the SHA-512 states are wiped on drop (`sha2`'s
 //! `zeroize` feature). Stack copies made inside dalek (radix-16 digits) are not
@@ -69,7 +69,6 @@ pub(crate) enum Suite {
 pub(crate) enum Reject {
     PublicKey,
     Gamma,
-    Announcement,
     Response,
     Equation,
 }
@@ -169,14 +168,38 @@ pub(crate) fn prove(suite: Suite, seed: &[u8; 32], alpha: &[u8]) -> Transcript {
     }
 }
 
-/// Decode `Gamma`, without judging the rest of the proof.
-fn decode_gamma(bytes: &[u8; 32]) -> Result<EdwardsPoint, Reject> {
-    CompressedEdwardsY(*bytes).decompress().ok_or(Reject::Gamma)
+/// `cardano_ge25519_is_canonical` (`cbits/private/ed25519_ref10.c:1237-1252`): `y < p`.
+/// The sign bit is not looked at.
+fn is_canonical_point(bytes: &[u8; 32]) -> bool {
+    bytes[0] < 0xed || bytes[1..31].iter().any(|b| *b != 0xff) || bytes[31] & 0x7f != 0x7f
 }
 
-/// `proof_to_hash` for a draft-03 proof that is not being verified.
+/// `cardano_ge25519_is_canonical` then `cardano_ge25519_frombytes`.
+fn decode_point(bytes: &[u8; 32]) -> Option<EdwardsPoint> {
+    if !is_canonical_point(bytes) {
+        return None;
+    }
+    CompressedEdwardsY(*bytes).decompress()
+}
+
+/// The checks both variants make on the two fields every proof has
+/// (`cbits/vrf03/verify.c:60-71`, `cbits/vrf13_batchcompat/verify.c:161-164, 187-192`).
+///
+/// The C tests `s[31] & 240 && !sc25519_is_canonical(s)`. A clear top nibble means
+/// `s < 2^252 < L`, so that is exactly "reject unless `s < L`".
+fn decode_gamma_and_response(
+    gamma: &[u8; 32],
+    s: &[u8; 32],
+) -> Result<(EdwardsPoint, Scalar), Reject> {
+    let gamma = decode_point(gamma).ok_or(Reject::Gamma)?;
+    let s = Option::from(Scalar::from_canonical_bytes(*s)).ok_or(Reject::Response)?;
+    Ok((gamma, s))
+}
+
+/// `crypto_vrf_ietfdraft03_proof_to_hash` (`cbits/vrf03/verify.c:12-41`): the output of
+/// a proof that is not being verified. It still refuses a malformed `Gamma` or `s`.
 pub(crate) fn proof_to_hash_draft03(proof: &[u8; 80]) -> Result<[u8; 64], Reject> {
-    let gamma = decode_gamma(field32(proof, 0))?;
+    let (gamma, _) = decode_gamma_and_response(field32(proof, 0), field32(proof, 48))?;
     Ok(output(Suite::Draft03, &gamma))
 }
 
@@ -187,11 +210,11 @@ pub(crate) fn verify_draft03(
     alpha: &[u8],
 ) -> Result<[u8; 64], Reject> {
     let suite = Suite::Draft03;
-    let gamma = decode_gamma(field32(proof, 0))?;
+    let y = decode_public_key(pk)?;
+    let gamma_bytes = field32(proof, 0);
+    let (gamma, s) = decode_gamma_and_response(gamma_bytes, field32(proof, 48))?;
     let mut c = [0u8; 16];
     c.copy_from_slice(&proof[32..48]);
-    let s = Scalar::from_bytes_mod_order(*field32(proof, 48));
-    let y = decode_public_key(pk)?;
 
     let h = hash_to_curve(suite, pk, alpha);
     let (u, v) = announcements(&y, &h, &gamma, &challenge_scalar(&c), &s);
@@ -199,7 +222,7 @@ pub(crate) fn verify_draft03(
         suite,
         pk,
         &h.compress().to_bytes(),
-        &gamma.compress().to_bytes(),
+        gamma_bytes,
         &u.compress().to_bytes(),
         &v.compress().to_bytes(),
     );
@@ -211,46 +234,38 @@ pub(crate) fn verify_draft03(
 
 /// `crypto_vrf_ietfdraft13_verify_batchcompat`,
 /// `cbits/vrf13_batchcompat/verify.c:143-227`.
+///
+/// `U` and `V` are never decoded: the C hashes their bytes and compares their bytes
+/// with the encodings it computes, so only the canonical encoding can match.
 pub(crate) fn verify_draft13(
     pk: &[u8; 32],
     proof: &[u8; 128],
     alpha: &[u8],
 ) -> Result<[u8; 64], Reject> {
     let suite = Suite::Draft13BatchCompat;
-    let gamma = decode_gamma(field32(proof, 0))?;
-    let decode = |bytes: &[u8; 32]| {
-        CompressedEdwardsY(*bytes)
-            .decompress()
-            .ok_or(Reject::Announcement)
-    };
-    let u_claimed = decode(field32(proof, 32))?;
-    let v_claimed = decode(field32(proof, 64))?;
-    let s = Option::<Scalar>::from(Scalar::from_canonical_bytes(*field32(proof, 96)))
-        .ok_or(Reject::Response)?;
     let y = decode_public_key(pk)?;
+    let gamma_bytes = field32(proof, 0);
+    let (u_bytes, v_bytes) = (field32(proof, 32), field32(proof, 64));
+    let (gamma, s) = decode_gamma_and_response(gamma_bytes, field32(proof, 96))?;
 
     let h = hash_to_curve(suite, pk, alpha);
-    let c = challenge(
-        suite,
-        pk,
-        &h.compress().to_bytes(),
-        &gamma.compress().to_bytes(),
-        &u_claimed.compress().to_bytes(),
-        &v_claimed.compress().to_bytes(),
-    );
+    let h_bytes = h.compress().to_bytes();
+    let c = challenge(suite, pk, &h_bytes, gamma_bytes, u_bytes, v_bytes);
     let (u, v) = announcements(&y, &h, &gamma, &challenge_scalar(&c), &s);
-    if u != u_claimed || v != v_claimed {
+    if u.compress().as_bytes() != u_bytes || v.compress().as_bytes() != v_bytes {
         return Err(Reject::Equation);
     }
     Ok(output(suite, &gamma))
 }
 
-/// `cardano_ge25519_has_small_order` + `cardano_ge25519_frombytes`
+/// `cardano_ge25519_has_small_order`, `_is_canonical` and `_frombytes`
 /// (`cbits/vrf03/verify.c:114-115`).
+///
+/// The C compares the encoding with a blacklist of the seven `y` values (both signs) of
+/// small-order points (`cbits/private/ed25519_ref10.c:1254-1308`), which is the same set
+/// as `8*Y == identity`.
 fn decode_public_key(pk: &[u8; 32]) -> Result<EdwardsPoint, Reject> {
-    let y = CompressedEdwardsY(*pk)
-        .decompress()
-        .ok_or(Reject::PublicKey)?;
+    let y = decode_point(pk).ok_or(Reject::PublicKey)?;
     if y.is_small_order() {
         return Err(Reject::PublicKey);
     }
@@ -432,7 +447,7 @@ mod field {
     pub(super) const MONTGOMERY_A: u64 = 486_662;
 
     /// sqrt(-1), `cardano_sqrtm1` (`cbits/private/fe_51/constants.h`).
-    const SQRT_MINUS_ONE: [u8; 32] = [
+    pub(super) const SQRT_MINUS_ONE: [u8; 32] = [
         0xb0, 0xa0, 0x0e, 0x4a, 0x27, 0x1b, 0xee, 0xc4, 0x78, 0xe4, 0x2f, 0xad, 0x06, 0x18, 0x43,
         0x2f, 0xa7, 0xd7, 0xfb, 0x3d, 0x99, 0x00, 0x4d, 0x2b, 0x0b, 0xdf, 0xc1, 0x4f, 0x80, 0x24,
         0x83, 0x2b,
@@ -568,5 +583,184 @@ mod field {
         pub(super) fn is_negative(&self) -> bool {
             self.to_bytes()[0] & 1 == 1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// Verdicts and bytes produced by the C itself; the file header says how.
+    const VECTORS: &str = include_str!("../tests/fixtures/vrf_cardano_crypto_praos_2.2.4.0.txt");
+
+    fn bytes(field: &str) -> Vec<u8> {
+        hex::decode(field.trim_start_matches('-')).expect("hex")
+    }
+
+    fn array<const N: usize>(field: &str) -> [u8; N] {
+        bytes(field).try_into().expect("field length")
+    }
+
+    /// `reject`, or the 64-byte output.
+    fn verdict(field: &str) -> Option<[u8; 64]> {
+        (field != "reject").then(|| array(field))
+    }
+
+    /// Runs `check` on every vector of `kind`; returns `class -> (accepted, rejected)`.
+    fn for_each(
+        kind: &str,
+        mut check: impl FnMut(&[&str]) -> bool,
+    ) -> BTreeMap<String, (u32, u32)> {
+        let mut seen = BTreeMap::<String, (u32, u32)>::new();
+        for line in VECTORS.lines().filter(|l| !l.starts_with('#')) {
+            let fields: Vec<&str> = line.split(' ').collect();
+            if fields[0] == kind {
+                let entry = seen.entry(fields[1].to_owned()).or_default();
+                if check(&fields[2..]) {
+                    entry.0 += 1;
+                } else {
+                    entry.1 += 1;
+                }
+            }
+        }
+        assert!(!seen.is_empty(), "no {kind} vectors");
+        seen
+    }
+
+    #[test]
+    fn proving_matches_the_c() {
+        for_each("prove03", |f| {
+            let (seed, alpha) = (array(f[0]), bytes(f[1]));
+            assert_eq!(public_key(&seed), array(f[2]));
+            let t = prove(Suite::Draft03, &seed, &alpha);
+            assert_eq!(
+                [&t.gamma[..], &t.challenge, &t.response].concat(),
+                bytes(f[3])
+            );
+            assert_eq!(t.output, array(f[4]));
+            true
+        });
+        for_each("prove13", |f| {
+            let (seed, alpha) = (array(f[0]), bytes(f[1]));
+            let t = prove(Suite::Draft13BatchCompat, &seed, &alpha);
+            assert_eq!([t.gamma, t.u, t.v, t.response].concat(), bytes(f[3]));
+            assert_eq!(t.output, array(f[4]));
+            true
+        });
+    }
+
+    #[test]
+    fn draft03_verdicts_match_the_c() {
+        let mut wrong = Vec::new();
+        let seen = for_each("verify03", |f| {
+            let (pk, pi, want) = (array(f[0]), array(f[1]), verdict(f[3]));
+            if verify_draft03(&pk, &pi, &bytes(f[2])).ok() != want {
+                wrong.push(f.join(" "));
+            }
+            want.is_some()
+        });
+        assert!(
+            wrong.is_empty(),
+            "{} differ, first: {}",
+            wrong.len(),
+            wrong[0]
+        );
+        assert_eq!(
+            seen["s+kL"].0, 0,
+            "a response of L or more is never accepted"
+        );
+        for class in [
+            "honest",
+            "torsion-pk",
+            "torsion-gamma",
+            "torsion-both",
+            "k=0",
+        ] {
+            assert!(seen[class].0 > 0, "{class} must contain accepted proofs");
+        }
+        for class in ["torsion-pk", "torsion-gamma", "torsion-both"] {
+            assert!(seen[class].1 > 0, "{class} must contain rejected proofs");
+        }
+    }
+
+    #[test]
+    fn draft13_verdicts_match_the_c() {
+        let mut wrong = Vec::new();
+        let seen = for_each("verify13", |f| {
+            let (pk, pi, want) = (array(f[0]), array(f[1]), verdict(f[3]));
+            if verify_draft13(&pk, &pi, &bytes(f[2])).ok() != want {
+                wrong.push(f.join(" "));
+            }
+            want.is_some()
+        });
+        assert!(
+            wrong.is_empty(),
+            "{} differ, first: {}",
+            wrong.len(),
+            wrong[0]
+        );
+        assert_eq!(seen["s+kL"].0, 0);
+        assert!(seen["identity-U-V"].0 > 0 && seen["identity-U-V"].1 > 0);
+    }
+
+    #[test]
+    fn proof_to_hash_matches_the_c() {
+        let mut wrong = 0;
+        for_each("hash03", |f| {
+            let want = verdict(f[1]);
+            if proof_to_hash_draft03(&array(f[0])).ok() != want {
+                wrong += 1;
+            }
+            want.is_some()
+        });
+        assert_eq!(wrong, 0, "proof_to_hash verdicts differ");
+    }
+
+    /// Real leader, nonce and Praos certificates, with alpha derived from the slot and
+    /// the epoch nonce; the expected output is the one in the header.
+    #[test]
+    fn on_chain_header_proofs_verify() {
+        let seen = for_each("chain", |f| {
+            let out = verify_draft03(&array(f[0]), &array(f[1]), &bytes(f[2]));
+            assert_eq!(out, Ok(array(f[3])), "{}", f.join(" "));
+            true
+        });
+        assert!(
+            seen.len() >= 10,
+            "networks, eras and certificate kinds: {seen:?}"
+        );
+    }
+
+    /// The two Elligator maps on edge inputs (0, 1, p-1, p, p+1, 2^255-1, ...).
+    #[test]
+    fn elligator_maps_match_the_c() {
+        for_each("uniform", |f| {
+            assert_eq!(
+                map_from_uniform(&array(f[0])).compress().to_bytes(),
+                array(f[1])
+            );
+            true
+        });
+        for_each("hash48", |f| {
+            assert_eq!(
+                map_from_hash(&array(f[0])).compress().to_bytes(),
+                array(f[1])
+            );
+            true
+        });
+    }
+
+    #[test]
+    fn field_constants_and_operations() {
+        let a = Fe::from_bytes(&field::SQRT_MINUS_486664);
+        let minus = |n| Fe::small(n).neg().to_bytes();
+        assert_eq!(a.square().to_bytes(), minus(486_664));
+        let i = Fe::from_bytes(&field::SQRT_MINUS_ONE);
+        assert_eq!(i.square().to_bytes(), minus(1));
+        assert_eq!(a.mul(&a.invert()).to_bytes(), Fe::ONE.to_bytes());
+        assert_eq!(Fe::small(0).invert().to_bytes(), [0; 32]);
+        assert!(!Fe::small(2).sqrt().0, "2 is a non-residue mod 2^255-19");
+        assert!(Fe::small(0).sqrt().0 && Fe::small(4).sqrt().0);
     }
 }
