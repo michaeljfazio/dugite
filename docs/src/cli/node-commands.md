@@ -115,6 +115,15 @@ dugite-cli node issue-op-cert \
 
 The opcert must be regenerated each time you rotate KES keys. The counter file is incremented each time to prevent replay attacks.
 
+The counter file must be the one that belongs to the cold key. A file that is damaged, of another
+type or of another cold key is an error, and then no certificate is written. As in
+cardano-cli the counter is written first and then the certificate, so that a number is never used
+twice. Both files are tried before that. If the certificate still cannot be written, the error tells
+how to set the counter back: do so, because the chain refuses a certificate more than one above the
+pool's last one. If the counter file is lost, make a new one with
+`node new-counter`, and take the number from the pool's last certificate on chain plus one
+(`query kes-period-info` shows it).
+
 ## new-counter
 
 Create a new operational certificate issue counter (useful if the original counter is lost):

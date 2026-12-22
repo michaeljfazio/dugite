@@ -13,6 +13,7 @@ pub(crate) mod kes_period_info;
 pub mod key;
 pub(crate) mod leadership;
 pub mod node;
+pub(crate) mod op_cert_counter;
 pub mod ping;
 pub mod query;
 pub(crate) mod secret_file;

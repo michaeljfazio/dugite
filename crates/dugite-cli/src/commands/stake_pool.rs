@@ -1,3 +1,4 @@
+use super::op_cert_counter::IssueCounter;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
@@ -160,17 +161,10 @@ impl StakePoolCmd {
                     "cborHex": hex::encode(simple_cbor_wrap(&vk.to_bytes()))
                 });
 
-                let mut counter_cbor = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut counter_cbor);
-                enc.array(2)?;
-                enc.u64(0)?;
-                enc.bytes(&simple_cbor_wrap(&vk.to_bytes()))?;
-
-                let counter = serde_json::json!({
-                    "type": "NodeOperationalCertificateIssueCounter",
-                    "description": "Next certificate issue number: 0",
-                    "cborHex": hex::encode(&counter_cbor)
-                });
+                let counter = IssueCounter {
+                    number: 0,
+                    cold_vkey: vk.to_bytes(),
+                };
 
                 super::secret_file::write_key(
                     &cold_signing_key_file,
@@ -180,10 +174,7 @@ impl StakePoolCmd {
                     &cold_verification_key_file,
                     serde_json::to_string_pretty(&vk_env)?,
                 )?;
-                std::fs::write(
-                    &operational_certificate_counter_file,
-                    serde_json::to_string_pretty(&counter)?,
-                )?;
+                counter.write(&operational_certificate_counter_file)?;
 
                 println!("Pool cold keys generated.");
                 Ok(())
