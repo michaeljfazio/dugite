@@ -133,6 +133,12 @@ impl MuxChannel {
         Ok(())
     }
 
+    /// Wait until the connection is closed. What the peer has sent stays unread.
+    /// Cancel-safe.
+    pub async fn closed(&self) {
+        self.egress_tx.closed().await;
+    }
+
     /// Append the next chunk from ingress to the reassembly buffer.
     async fn read_chunk(&mut self) -> Result<(), MuxError> {
         let chunk = self.ingress_rx.recv().await.ok_or(MuxError::BearerClosed)?;
