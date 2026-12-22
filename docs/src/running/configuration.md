@@ -294,7 +294,9 @@ are still applied.
 > also re-reads the credential files, and **starts forging** if they are in place,
 > even with `StartAsNonProducingNode: true`. See
 > [Standby Producers](./block-producer.md#standby-producers-switching-forging-with-sighup).
-> A `SIGHUP` sent before the node has finished starting ends the process.
+> On a `SIGHUP` during startup the topology is read at once and used when startup
+> ends; config changes wait until then; forging is not reconfigured at all, so
+> send the signal again once the node has started.
 
 **Hot-reloadable:** all seven `TargetNumberOf*` deadline targets,
 `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `LogDirective`,

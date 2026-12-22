@@ -131,6 +131,8 @@ pub(super) async fn counted_clock(
 /// forges in a leader slot, as cardano-node does.
 #[test]
 fn a_producer_with_an_empty_topology_forges() {
+    // Another test's SIGHUP would switch this producer's forging off.
+    let _one = only_sighup_test();
     with_hang_guard("a_producer_with_an_empty_topology_forges", || async {
         let mut h = Harness::new(PV).await;
         let (tip, _) = h.bootstrap(Era::Conway, PV).await;
