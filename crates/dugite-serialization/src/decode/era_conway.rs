@@ -2750,17 +2750,26 @@ fn read_ex_unit_field(r: &mut Reader<'_>) -> Result<u64, SerializationError> {
     crate::decode::helpers::read_uint_max(r, i64::MAX as u64, "ExUnits field (Int64)")
 }
 
-/// `scriptDecoderV9` (`Alonzo/TxWits.hs:759-768`): from decoder version 9 a witness set's Plutus
-/// script set of any language fails the decode when it is empty ("Empty list of scripts is not
-/// allowed"); below 9 the plain `scriptDecoder` takes an empty list.
-fn require_plutus_scripts_non_empty(
+/// A witness set's list field that was supplied empty: refused from decoder version 9, taken
+/// below it (cardano-ledger 8af7a3a915, `Alonzo/TxWits.hs`).
+///
+/// - vkey and bootstrap witnesses (`addrWitsSetDecoder`, L629-640) and native scripts
+///   (`nativeScriptsDecoder`, L703-717): `decodeNonEmptyList` at 9 to 11,
+///   `decodeNonEmptySetLikeEnforceNoDuplicates` from 12.
+/// - datums (`TxDatsRaw`, L345-364): the same pair.
+/// - Plutus scripts (`scriptDecoderV9`, L757-769): "Empty list of scripts is not allowed".
+///
+/// `is_empty` is about the wire list, before a repeated element collapses. Witnesses are not
+/// part of the transaction id, so whoever relays a valid transaction can add an empty field.
+fn require_witnesses_non_empty(
     r: &Reader<'_>,
-    scripts: &[Vec<u8>],
+    is_empty: bool,
+    field: &str,
 ) -> Result<(), SerializationError> {
-    if r.decoder_version() >= 9 && scripts.is_empty() {
-        return Err(SerializationError::CborDecode(
-            "Empty list of scripts is not allowed".into(),
-        ));
+    if is_empty && r.decoder_version() >= 9 {
+        return Err(SerializationError::CborDecode(format!(
+            "witness set {field}: Empty list found, expected non-empty"
+        )));
     }
     Ok(())
 }
@@ -2882,6 +2891,7 @@ pub(crate) fn decode_conway_witness_set(
                     r.close_record(indef)?;
                     Ok(VKeyWitness { vkey, signature })
                 })?;
+                require_witnesses_non_empty(r, vkey_witnesses.is_empty(), "vkey witnesses")?;
             }
             1 => {
                 // native_scripts: nonempty_set<native_script> — tag(258) in Conway.
@@ -2903,6 +2913,7 @@ pub(crate) fn decode_conway_witness_set(
                 } else {
                     r.read_set(|r| read_native_script(r, era))?
                 };
+                require_witnesses_non_empty(r, native_scripts.is_empty(), "native scripts")?;
             }
             2 => {
                 // bootstrap_witnesses: nonempty_set<bootstrap_witness> — tag(258) in Conway.
@@ -2929,11 +2940,16 @@ pub(crate) fn decode_conway_witness_set(
                         attributes: attrs,
                     })
                 })?;
+                require_witnesses_non_empty(
+                    r,
+                    bootstrap_witnesses.is_empty(),
+                    "bootstrap witnesses",
+                )?;
             }
             3 => {
                 // plutus_v1_scripts: nonempty_set<plutus_v1_script> — tag(258) in Conway
                 plutus_v1_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_plutus_scripts_non_empty(r, &plutus_v1_scripts)?;
+                require_witnesses_non_empty(r, plutus_v1_scripts.is_empty(), "plutus v1 scripts")?;
             }
             4 => {
                 // plutus_data: nonempty_set<plutus_data> — may be tag(258) on mainnet.
@@ -2955,6 +2971,7 @@ pub(crate) fn decode_conway_witness_set(
                 } else {
                     r.read_set(|r| read_plutus_data(r))?
                 };
+                require_witnesses_non_empty(r, plutus_data.is_empty(), "datums")?;
                 raw_plutus_data_cbor = Some(r.slice_from(pd_start).to_vec());
             }
             5 => {
@@ -2966,12 +2983,12 @@ pub(crate) fn decode_conway_witness_set(
             6 => {
                 // plutus_v2_scripts: nonempty_set<plutus_v2_script> — tag(258) in Conway
                 plutus_v2_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_plutus_scripts_non_empty(r, &plutus_v2_scripts)?;
+                require_witnesses_non_empty(r, plutus_v2_scripts.is_empty(), "plutus v2 scripts")?;
             }
             7 => {
                 // plutus_v3_scripts: nonempty_set<plutus_v3_script> — tag(258) in Conway
                 plutus_v3_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_plutus_scripts_non_empty(r, &plutus_v3_scripts)?;
+                require_witnesses_non_empty(r, plutus_v3_scripts.is_empty(), "plutus v3 scripts")?;
             }
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed

@@ -64,6 +64,8 @@ struct Case {
     ws_extra: Vec<(u8, Vec<u8>)>,
     /// A replacement for the single output (`[address, coin]`), raw CBOR.
     output: Option<Vec<u8>>,
+    /// A replacement for the whole witness set, raw CBOR.
+    ws: Option<Vec<u8>>,
 }
 
 impl Case {
@@ -78,6 +80,7 @@ impl Case {
             extra: Vec::new(),
             ws_extra: Vec::new(),
             output: None,
+            ws: None,
         }
     }
 
@@ -139,6 +142,9 @@ impl Case {
             ws[0] += 1;
             ws.extend(uint(u64::from(*k)));
             ws.extend(v);
+        }
+        if let Some(raw) = &self.ws {
+            ws = raw.clone();
         }
 
         let mut tx = Vec::new();
@@ -281,7 +287,7 @@ fn an_empty_plutus_script_set_is_refused_from_decoder_version_9() {
         c.ws_extra.push((key, empty_set.clone()));
         let err = c.decode().expect_err(&format!("era {era} key {key}"));
         assert!(
-            err.contains("Empty list of scripts"),
+            err.contains("Empty list found"),
             "era {era} key {key}: {err}"
         );
     }
@@ -291,6 +297,211 @@ fn an_empty_plutus_script_set_is_refused_from_decoder_version_9() {
         c.decode().unwrap_or_else(|e| {
             panic!("era {era} key {key}: an empty list is accepted below 9: {e}")
         });
+    }
+}
+
+/// Which rule a witness-set field follows at decoder versions 9 to 11.
+#[derive(Clone, Copy, PartialEq)]
+enum Repeats {
+    /// `decodeNonEmptyList` then `Set.fromList` / `Map.fromList`: a repeat collapses.
+    Collapse,
+    /// `scriptDecoderV9`: a repeat fails.
+    Fail,
+}
+
+/// Every set-like witness field: key, one element, first era that has it, repeats at Conway.
+fn witness_fields() -> Vec<(u8, Vec<u8>, u16, Repeats)> {
+    let vkey = [vec![0x82], bytes(&[0x41; 32]), bytes(&[0x42; 64])].concat();
+    let bootstrap = [
+        vec![0x84],
+        bytes(&[0x41; 32]),
+        bytes(&[0x42; 64]),
+        bytes(&[0x43; 32]),
+        bytes(&[0xa0]),
+    ]
+    .concat();
+    let native = [vec![0x82, 0x00], bytes(&[0x44; 28])].concat();
+    let plutus = bytes(&[0x01, 0x00]);
+    vec![
+        (0, vkey, 1, Repeats::Collapse),
+        (1, native, 1, Repeats::Collapse),
+        (2, bootstrap, 1, Repeats::Collapse),
+        (3, plutus.clone(), ALONZO, Repeats::Fail),
+        (4, vec![0x05], ALONZO, Repeats::Collapse),
+        (6, plutus.clone(), 5, Repeats::Fail),
+        (7, plutus, CONWAY, Repeats::Fail),
+    ]
+}
+
+/// `items` as a list in all four wire forms: `(tagged, form, bytes)`.
+fn list_forms(items: &[&[u8]]) -> Vec<(bool, &'static str, Vec<u8>)> {
+    let definite = [head(4, items.len()), items.concat()].concat();
+    let indefinite = [vec![0x9f], items.concat(), vec![0xff]].concat();
+    let tag = |v: &[u8]| [&[0xd9, 0x01, 0x02][..], v].concat();
+    vec![
+        (true, "tagged", tag(&definite)),
+        (true, "tagged indefinite", tag(&indefinite)),
+        (false, "bare", definite),
+        (false, "bare indefinite", indefinite),
+    ]
+}
+
+/// The verdict on a transaction whose witness set is exactly `{key: value}`.
+fn decode_field(era: u16, key: u8, value: &[u8]) -> Result<(), String> {
+    let mut c = Case::new(era);
+    c.ws = Some([&[0xa1, key][..], value].concat());
+    c.decode()
+}
+
+/// Every set-like witness field, empty, single and repeated, in every wire form and era.
+///
+/// `Alonzo/TxWits.hs` (cardano-ledger 8af7a3a915): below decoder version 9 the plain
+/// `decodeList` (L640-645, L356, L716, L776-782) takes an empty list and a repeat, and no tag;
+/// at 9 to 11 `decodeNonEmptyList` (keys 0, 2: L632-636; 1: L711-714; 4: L351-355) refuses an
+/// empty one and collapses a repeat, while `scriptDecoderV9` (keys 3, 6, 7: L757-769) refuses
+/// both; from 12 every field refuses both.
+#[test]
+fn each_witness_field_takes_what_its_decoder_version_takes() {
+    let mut checked = 0;
+    let mut wrong = Vec::new();
+    for (key, item, first_era, repeats) in witness_fields() {
+        for era in first_era..=DIJKSTRA {
+            let none: &[&[u8]] = &[];
+            for (what, items, taken) in [
+                ("empty", none, era < CONWAY),
+                ("single", &[&item[..]][..], true),
+                (
+                    "repeated",
+                    &[&item[..], &item[..]][..],
+                    era < CONWAY || (era == CONWAY && repeats == Repeats::Collapse),
+                ),
+            ] {
+                for (tagged, form, value) in list_forms(items) {
+                    let expected = taken && (era >= CONWAY || !tagged);
+                    let got = decode_field(era, key, &value);
+                    let other_reason = what == "empty"
+                        && era >= CONWAY
+                        && !matches!(&got, Err(e) if e.contains("Empty list found"));
+                    if got.is_ok() != expected || other_reason {
+                        wrong.push(format!("era {era} key {key}, {what}, {form}: {got:?}"));
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    // Keys 0 to 2 in 7 eras, 3 and 4 in 4, 6 in 3, 7 in 2; 3 contents in 4 forms.
+    assert_eq!(checked, (3 * 7 + 2 * 4 + 3 + 2) * 12);
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The lists, sets and maps of a Conway transaction that Haskell reads with a plain decoder,
+/// so that an empty one is taken by the decoder (a ledger rule may still refuse it). Each is
+/// next to one that is refused, and a check that spread to it would halt a node on a real block.
+///
+/// cardano-ledger 8af7a3a915: `Conway/TxBody.hs` L181-190 (inputs, outputs: `From`),
+/// `State/StakePool.hs` L728-746 (owners, relays), `Conway/Governance/Procedures.hs` L949
+/// (treasury withdrawals), L951 (committee members), `Mary/Value.hs` L343 (outer policy map of
+/// an output), `Alonzo/TxAuxData.hs` L265-300 and L316-318 (every auxiliary-data field).
+#[test]
+fn an_empty_list_haskell_takes_is_taken() {
+    let reward = bytes(&[&[0xe1][..], &[0x77; 28]].concat());
+    let pool = [
+        vec![0x81, 0x8a, 0x03],
+        bytes(&[0x51; 28]),
+        bytes(&[0x52; 32]),
+        vec![0x00, 0x00, 0xd8, 0x1e, 0x82, 0x01, 0x02],
+        reward,
+        vec![0x80, 0x80, 0xf6],
+    ]
+    .concat();
+    let mut registration = Case::new(CONWAY);
+    registration.certs = Some(pool);
+    let mut output = Case::new(CONWAY);
+    let mut addr = vec![0x61];
+    addr.extend([0x11u8; 28]);
+    output.output = Some([vec![0x82], bytes(&addr), vec![0x82, 0x01, 0xa0]].concat());
+    let committee = vec![0x85, 0x04, 0xf6, 0x80, 0xa0, 0xd8, 0x1e, 0x82, 0x01, 0x02];
+    for (what, case) in [
+        ("pool owners and relays", registration),
+        ("multi-asset map of an output", output),
+        (
+            "treasury withdrawals",
+            with_proposal(CONWAY, vec![0x83, 0x02, 0xa0, 0xf6]),
+        ),
+        ("committee members", with_proposal(CONWAY, committee)),
+    ] {
+        case.decode().unwrap_or_else(|e| panic!("{what}: {e}"));
+    }
+
+    // The auxiliary data follows the witness set: replace the trailing `null`.
+    for aux in [
+        &[0xa0][..],
+        &[0x82, 0xa0, 0x80],
+        &[0xd9, 0x01, 0x03, 0xa0],
+        &[
+            0xd9, 0x01, 0x03, 0xa5, 0x00, 0xa0, 0x01, 0x80, 0x02, 0x80, 0x03, 0x80, 0x04, 0x80,
+        ],
+    ] {
+        let mut tx = Case::new(CONWAY).cbor();
+        assert_eq!(tx.pop(), Some(0xf6));
+        tx.extend_from_slice(aux);
+        decode_transaction(CONWAY, &tx)
+            .unwrap_or_else(|e| panic!("auxiliary data {}: {e}", hex::encode(aux)));
+    }
+
+    // No inputs and no outputs: `[{0: [], 1: [], 2: 0}, {}, true, null]`.
+    let bare = [
+        0x84, 0xa3, 0x00, 0x80, 0x01, 0x80, 0x02, 0x00, 0xa0, 0xf5, 0xf6,
+    ];
+    decode_transaction(CONWAY, &bare).unwrap_or_else(|e| panic!("inputs and outputs: {e}"));
+}
+
+/// Redeemers (key 5) in the list and the map form. `Alonzo/TxWits.hs` L566-597: an empty one of
+/// either form fails from decoder version 9; the list form fails outright from 12; neither form
+/// takes a set tag.
+#[test]
+fn empty_redeemers_are_refused_in_both_forms_from_decoder_version_9() {
+    let list_item: &[u8] = &[0x84, 0x00, 0x00, 0x05, 0x82, 0x01, 0x01];
+    let map_item: &[u8] = &[0x82, 0x00, 0x00, 0x82, 0x05, 0x82, 0x01, 0x01];
+    let in_map = |n: u8, items: &[u8]| {
+        [
+            ("map", [&[0xa0 | n][..], items].concat()),
+            ("map indefinite", [&[0xbf][..], items, &[0xff]].concat()),
+        ]
+    };
+    for (n, list, map) in [(0u8, &[][..], &[][..]), (1, list_item, map_item)] {
+        let items: Vec<&[u8]> = if n == 0 { vec![] } else { vec![list] };
+        for (tagged, form, value) in list_forms(&items) {
+            for (era, taken) in [
+                (ALONZO, true),
+                (5, true),
+                (CONWAY, n == 1),
+                (DIJKSTRA, false),
+            ] {
+                let got = decode_field(era, 5, &value);
+                assert_eq!(
+                    got.is_ok(),
+                    taken && !tagged,
+                    "era {era}, {n} redeemers, list {form}: {got:?}"
+                );
+            }
+        }
+        for (form, value) in in_map(n, map) {
+            for era in [CONWAY, DIJKSTRA] {
+                let got = decode_field(era, 5, &value);
+                assert_eq!(
+                    got.is_ok(),
+                    n == 1,
+                    "era {era}, {n} redeemers, {form}: {got:?}"
+                );
+            }
+        }
     }
 }
 
