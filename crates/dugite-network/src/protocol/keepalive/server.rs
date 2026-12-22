@@ -5,6 +5,7 @@
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::recv_within;
 
 use super::{decode_message, encode_message, KeepAliveMessage};
 
@@ -20,6 +21,10 @@ use super::{decode_message, encode_message, KeepAliveMessage};
 /// Value: 10 pings/min × 60 min × 24 h = 14,400 per day.  We allow 10× that
 /// (144,000) so a stuck but non-malicious peer is not unfairly disconnected.
 const MAX_PINGS_PER_SESSION: u64 = 144_000;
+
+/// How long the client has for its next message: `timeLimitsKeepAlive`
+/// `SingClient = Just 97` (ouroboros-network 2.1.1.0 `KeepAlive/Codec.hs` L114).
+const CLIENT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(97);
 
 /// KeepAlive server that echoes ping cookies.
 pub struct KeepAliveServer;
@@ -41,7 +46,8 @@ impl KeepAliveServer {
         );
 
         loop {
-            let msg_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+            let msg_bytes =
+                recv_within(channel, "KeepAlive", "StClient", CLIENT_TIME_LIMIT).await?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "KeepAlive",
                 reason: e,
@@ -130,6 +136,24 @@ mod tests {
 
         let result = handle.await.unwrap();
         assert_eq!(result.unwrap(), 1); // 1 ping echoed
+    }
+
+    /// `timeLimitsKeepAlive` (ouroboros-network 2.1.1.0 `KeepAlive/Codec.hs`
+    /// L114): 97 s for each message of the client, counted from our last answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_given_97_seconds() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let start = tokio::time::Instant::now();
+        let server = tokio::spawn(async move { KeepAliveServer::run(&mut channel).await });
+        tokio::time::sleep(std::time::Duration::from_secs(96)).await;
+        let ping = encode_message(&KeepAliveMessage::MsgKeepAlive(1));
+        ingress_tx.send(Bytes::from(ping)).await.unwrap();
+        egress_rx.recv().await.expect("an answer after 96 s");
+        let end = tokio::time::timeout(std::time::Duration::from_secs(500), server)
+            .await
+            .expect("the responder waits forever");
+        assert!(end.unwrap().is_err());
+        assert_eq!(start.elapsed().as_secs(), 96 + 97);
     }
 
     #[tokio::test]
