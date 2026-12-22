@@ -2620,7 +2620,7 @@ impl ConnectionLifecycleManager {
                 peer_manager.inner.remove_peer(&addr);
             }
             GovernorAction::PeerShareRequest(addr) => {
-                self.dispatch_peersharing_request(addr);
+                self.dispatch_peersharing_request(addr, peer_manager);
             }
         }
     }
@@ -3269,7 +3269,14 @@ impl ConnectionLifecycleManager {
     /// The request is a task of its own, which holds the slot. It ends with the
     /// answer, with a failure (the client drops the request, wherever it was)
     /// or after `PEERSHARING_REQUEST_TIMEOUT`, and the slot is free again.
-    fn dispatch_peersharing_request(&mut self, addr: SocketAddr) {
+    ///
+    /// A request starts the wait before the peer may be asked again, and a
+    /// failure a longer one.
+    fn dispatch_peersharing_request(
+        &mut self,
+        addr: SocketAddr,
+        peer_manager: &mut NodePeerManager,
+    ) {
         let Ok(slot) = Arc::clone(&self.peersharing_slots).try_acquire_owned() else {
             debug!(
                 %addr,
@@ -3298,6 +3305,7 @@ impl ConnectionLifecycleManager {
             return;
         }
         debug!(%addr, amount, "PeerSharing: dispatched request to client task");
+        peer_manager.inner.peer_share_requested(&addr);
 
         let peer_manager = self.peer_manager_for_servers.clone();
         tokio::spawn(async move {
@@ -3321,9 +3329,11 @@ impl ConnectionLifecycleManager {
                 }
                 Ok(Err(_)) => {
                     debug!(%addr, "PeerSharing: the client ended without an answer");
+                    peer_manager.write().await.inner.peer_share_failed(&addr);
                 }
                 Err(_) => {
                     debug!(%addr, "PeerSharing: no answer within the time limit");
+                    peer_manager.write().await.inner.peer_share_failed(&addr);
                 }
             }
         });
@@ -7020,7 +7030,8 @@ pub(crate) mod tests {
         }
 
         fn dispatch(&mut self, addr: SocketAddr) {
-            self.0.dispatch_peersharing_request(addr);
+            let mut pm = NodePeerManager::new(Default::default());
+            self.0.dispatch_peersharing_request(addr, &mut pm);
         }
 
         fn inflight(&self) -> usize {

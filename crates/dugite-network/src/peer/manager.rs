@@ -107,6 +107,19 @@ pub const MAX_COLD_PEER_FAILURES: u32 = 5;
 /// being incorrectly preferred over peers with actual measurements.
 pub const PEER_LATENCY_DEFAULT_MS: f64 = 1_000.0;
 
+/// How long a peer is warm before it is first asked for addresses
+/// (`policyPeerShareActivationDelay`, ouroboros-network 2.1.1.0
+/// `Diffusion/Policies.hs` L169).
+const PEER_SHARE_ACTIVATION_DELAY: Duration = Duration::from_secs(300);
+
+/// How long after a request the same peer may be asked again
+/// (`policyPeerShareRetryTime`, L165).
+const PEER_SHARE_RETRY_TIME: Duration = Duration::from_secs(900);
+
+/// The same after a request that failed (`policyPeerShareFailureRetryTime`,
+/// L166).
+const PEER_SHARE_FAILURE_RETRY_TIME: Duration = Duration::from_secs(3600);
+
 /// Information tracked for each known peer.
 #[derive(Debug, Clone)]
 pub struct PeerInfo {
@@ -161,6 +174,10 @@ pub struct PeerInfo {
     /// `nextActivateTimes`, set when the peer left hot by itself. It binds
     /// local roots too, and goes when the peer is no longer established.
     pub next_activate_after: Option<Instant>,
+    /// Earliest time a warm peer may be asked for addresses: Haskell's
+    /// `nextPeerShareTimes`. Set when the peer becomes warm and by each
+    /// request; `None` while it is not established.
+    next_peer_share: Option<Instant>,
     /// The peer counts as warm and its hot protocols are still stopping. Until
     /// they have, it is neither promoted nor demoted further.
     pub deactivating: bool,
@@ -198,8 +215,15 @@ impl PeerInfo {
             source,
             next_connect_after: None,
             next_activate_after: None,
+            next_peer_share: None,
             deactivating: false,
         }
+    }
+
+    /// Whether an established peer may be asked for addresses now
+    /// (`availableForPeerShare`).
+    pub fn can_be_asked_for_peers(&self, now: Instant) -> bool {
+        self.peer_sharing && self.next_peer_share.is_some_and(|t| now >= t)
     }
 
     /// Whether a warm peer may be promoted to hot now.
@@ -207,9 +231,11 @@ impl PeerInfo {
         !self.deactivating && self.next_activate_after.is_none_or(|t| now >= t)
     }
 
-    /// `EstablishedPeers.delete` forgets when the peer may be activated.
+    /// `EstablishedPeers.delete` forgets when the peer may be activated and
+    /// asked for addresses.
     fn left_established(&mut self) {
         self.next_activate_after = None;
+        self.next_peer_share = None;
         self.deactivating = false;
     }
 
@@ -358,10 +384,30 @@ impl PeerManager {
         if let Some(peer) = self.peers.get_mut(addr) {
             if peer.state == PeerState::Cold {
                 peer.state = PeerState::Warm;
+                peer.next_peer_share = Some(Instant::now() + PEER_SHARE_ACTIVATION_DELAY);
                 return true;
             }
         }
         false
+    }
+
+    /// A peer is being asked for addresses.
+    pub fn peer_share_requested(&mut self, addr: &SocketAddr) {
+        self.set_peer_share_time(addr, PEER_SHARE_RETRY_TIME);
+    }
+
+    /// A peer that was asked for addresses did not answer, or wrongly.
+    pub fn peer_share_failed(&mut self, addr: &SocketAddr) {
+        self.set_peer_share_time(addr, PEER_SHARE_FAILURE_RETRY_TIME);
+    }
+
+    /// `EstablishedPeers.setPeerShareTime`, for a peer that is established.
+    fn set_peer_share_time(&mut self, addr: &SocketAddr, wait: Duration) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            if matches!(peer.state, PeerState::Warm | PeerState::Hot) {
+                peer.next_peer_share = Some(Instant::now() + wait);
+            }
+        }
     }
 
     /// Promote a peer from warm → hot.
