@@ -531,6 +531,22 @@ pub struct NodeMetrics {
     /// Non-zero during honest sync indicates either an adversarial peer or a
     /// dugite crypto-validation bug — investigate immediately.
     pub header_validation_failures_total: AtomicU64,
+    /// ChainSync headers the full header check (not enforced yet) accepts.
+    pub header_check_accepted_total: AtomicU64,
+    /// ChainSync headers the full header check (not enforced yet) would refuse.
+    pub header_check_refused_total: AtomicU64,
+    /// Headers the full header check would refuse although the ledger applied their block; must stay 0.
+    pub header_check_false_refusals_total: AtomicU64,
+    /// Headers the full header check accepts although the ledger refuses them; must stay 0.
+    pub header_check_missed_total: AtomicU64,
+    /// Header states of peer chains compared with the ledger state for the same block.
+    pub header_check_states_compared_total: AtomicU64,
+    /// Header states of peer chains that differ from the ledger state for the same block; must stay 0.
+    pub header_check_state_mismatches_total: AtomicU64,
+    /// ChainSync headers the full header check would make wait for our own chain.
+    pub header_check_waits_total: AtomicU64,
+    /// ChainSync headers the full header check did not judge: its queue was full, or no header state to start from.
+    pub header_check_unmeasured_total: AtomicU64,
     /// Peer blocks that passed the era-tag check but whose era differs from the era of
     /// the ledger's protocol-version major, on a block that needs no epoch tick (so the
     /// un-ticked PV is the right one). Diagnostic only: Haskell's full rule (block era ==
@@ -904,6 +920,14 @@ impl NodeMetrics {
             disk_available_bytes: AtomicU64::new(0),
             header_full_validations_total: AtomicU64::new(0),
             header_validation_failures_total: AtomicU64::new(0),
+            header_check_accepted_total: AtomicU64::new(0),
+            header_check_refused_total: AtomicU64::new(0),
+            header_check_false_refusals_total: AtomicU64::new(0),
+            header_check_missed_total: AtomicU64::new(0),
+            header_check_states_compared_total: AtomicU64::new(0),
+            header_check_state_mismatches_total: AtomicU64::new(0),
+            header_check_waits_total: AtomicU64::new(0),
+            header_check_unmeasured_total: AtomicU64::new(0),
             era_parity_mismatch_total: AtomicU64::new(0),
             leader_checks_total: AtomicU64::new(0),
             leader_checks_not_elected: AtomicU64::new(0),
@@ -1751,6 +1775,46 @@ impl NodeMetrics {
                 "dugite_header_validation_failures_total",
                 "Shelley+ peer blocks rejected because full header validation failed",
                 &self.header_validation_failures_total,
+            ),
+            (
+                "dugite_header_check_accepted_total",
+                "ChainSync headers the full header check (not enforced yet) accepts",
+                &self.header_check_accepted_total,
+            ),
+            (
+                "dugite_header_check_refused_total",
+                "ChainSync headers the full header check (not enforced yet) would refuse",
+                &self.header_check_refused_total,
+            ),
+            (
+                "dugite_header_check_false_refusals_total",
+                "Headers the full header check would refuse although the ledger applied their block; must stay 0",
+                &self.header_check_false_refusals_total,
+            ),
+            (
+                "dugite_header_check_missed_total",
+                "Headers the full header check accepts although the ledger refuses them; must stay 0",
+                &self.header_check_missed_total,
+            ),
+            (
+                "dugite_header_check_states_compared_total",
+                "Header states of peer chains compared with the ledger state for the same block",
+                &self.header_check_states_compared_total,
+            ),
+            (
+                "dugite_header_check_state_mismatches_total",
+                "Header states of peer chains that differ from the ledger state for the same block; must stay 0",
+                &self.header_check_state_mismatches_total,
+            ),
+            (
+                "dugite_header_check_waits_total",
+                "ChainSync headers the full header check would make wait for our own chain",
+                &self.header_check_waits_total,
+            ),
+            (
+                "dugite_header_check_unmeasured_total",
+                "ChainSync headers the full header check did not judge: its queue was full, or no header state to start from",
+                &self.header_check_unmeasured_total,
             ),
             (
                 "dugite_era_parity_mismatch_total",

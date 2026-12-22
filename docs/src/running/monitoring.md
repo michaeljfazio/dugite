@@ -216,6 +216,14 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_fetched_blocks_not_connecting_total` | Fetched blocks that did not connect to the current chain |
 | `dugite_header_full_validations_total` | Headers that went through full crypto validation |
 | `dugite_header_validation_failures_total` | Headers that failed validation |
+| `dugite_header_check_accepted_total` | ChainSync headers the full header check accepts. The check runs beside the enforced one and does not decide yet |
+| `dugite_header_check_refused_total` | ChainSync headers the full header check would refuse |
+| `dugite_header_check_false_refusals_total` | Headers the full check would refuse although the ledger applied their block. Must stay 0 |
+| `dugite_header_check_missed_total` | Headers the full check accepts although the ledger refuses them. Must stay 0 |
+| `dugite_header_check_states_compared_total` | Header states of peer chains compared with the ledger's for the same block |
+| `dugite_header_check_state_mismatches_total` | Header states of peer chains that differ from the ledger's. Must stay 0 |
+| `dugite_header_check_waits_total` | ChainSync headers the full check would make wait for our own chain |
+| `dugite_header_check_unmeasured_total` | ChainSync headers the full check did not judge: its queue was full, or it had no header state to start from |
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
 | `dugite_leader_checks_total` | Total VRF leader checks performed |
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |

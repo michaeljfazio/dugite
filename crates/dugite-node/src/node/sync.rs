@@ -4951,6 +4951,8 @@ pub async fn chainsync_client_task(
     // see #652 C1). Read-only inside the task; the global Praos engine
     // is owned exclusively by the body-apply path on `Node`.
     consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
+    // The full check of each header, run beside the enforced one.
+    header_shadow: Arc<super::header_shadow::HeaderShadow>,
     byron_epoch_length: u64,
     // Ouroboros security parameter k (number of blocks before finality).
     // Mainnet: 2160, Preview: 432.  Rollbacks deeper than k blocks indicate
@@ -5598,6 +5600,16 @@ pub async fn chainsync_client_task(
     if let Some(point) = intersection.as_ref() {
         seed_peer_headers(&mut peer_headers, &chain_db, point, byron_epoch_length).await;
     }
+    let mut shadow = super::header_shadow::PeerShadow::new(
+        header_shadow,
+        Arc::clone(&consensus_seed),
+        peer_addr,
+    );
+    shadow.anchor(
+        &intersection
+            .as_ref()
+            .map_or(Point::Origin, from_codec_point),
+    );
     // The first MsgRollBackward after intersection is expected protocol
     // behavior — the server rolls the client back to the agreed intersection
     // point before sending new headers. Skip the depth check for it.
@@ -6043,6 +6055,15 @@ pub async fn chainsync_client_task(
                             drop(chains);
                         }
 
+                        shadow.roll_forward(&super::header_shadow::WireHeader {
+                            tip: dugite_ledger::state::header_state::HeaderTip {
+                                slot: dugite_primitives::time::SlotNo(slot),
+                                hash: dugite_primitives::hash::Hash32::from_bytes(hash),
+                                block_no: dugite_primitives::time::BlockNo(header_block_no),
+                            },
+                            wrapped: &header,
+                        });
+
                         // Update candidate chain state.
                         //
                         // The captured `pending_count` (post-prune) feeds
@@ -6281,6 +6302,7 @@ pub async fn chainsync_client_task(
                         // judged against OUR block there, not left unjudged.
                         seed_peer_headers(&mut peer_headers, &chain_db, &point, byron_epoch_length)
                             .await;
+                        shadow.anchor(&from_codec_point(&point));
 
                         let rollback_slot = match &point {
                             CodecPoint::Origin => 0,

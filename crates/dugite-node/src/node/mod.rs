@@ -26,6 +26,8 @@ pub(crate) mod forging_control;
 #[cfg(unix)]
 pub(crate) mod startup_sighup;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
+mod header_check;
+pub(crate) mod header_shadow;
 pub(crate) mod ledger_view;
 pub(crate) mod n2c_query;
 pub(crate) mod networking;
@@ -1430,6 +1432,8 @@ pub struct Node {
     /// races every other test that does.
     #[cfg(test)]
     pub(crate) volatile_retain_override: Option<u64>,
+    /// The full check of ChainSync headers, run beside the enforced one.
+    pub(crate) header_shadow: Arc<header_shadow::HeaderShadow>,
     /// Volatile delta window for O(1) rollback.
     ///
     /// Kept in sync with `ledger_state`: after each `apply_block_with_delta`,
@@ -3731,6 +3735,7 @@ impl Node {
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
+            header_shadow: Arc::new(header_shadow::HeaderShadow::new(node_metrics.clone())),
             #[cfg(test)]
             volatile_retain_override: None,
             ledger_seq,
@@ -3898,6 +3903,7 @@ impl Node {
         let new_tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         self.ledger_view
             .store(Arc::new(ledger_view::LedgerView::from_state(ls)));
+        self.header_shadow.publish(ls);
         self.set_ledger_tip_watch(new_tip_slot);
         // #1057: chain selection lives in `dugite-storage`, which sits below the
         // ledger and cannot read it, but `switch_chain`'s genesis-anchor arm must
@@ -6217,6 +6223,7 @@ impl Node {
             // does not need to track Node.consensus.update_tip() because
             // validate_header_full uses its parameters, not `self.tip`.
             Arc::new(self.consensus.clone()),
+            self.header_shadow.clone(),
             self.byron_epoch_length,
             security_param,
             active_slots_coeff,
@@ -9819,6 +9826,8 @@ impl Node {
                 is_tpraos = block.header.is_tpraos(),
                 "Praos header validation FAILED — rejecting peer block: {reason}"
             );
+            self.header_shadow
+                .refused_by_ledger(block_slot.0, block_hash, block.era);
             self.metrics
                 .header_validation_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -10068,6 +10077,7 @@ impl Node {
                         self.metrics
                             .treasury_lovelace
                             .store(ls.epochs.treasury.0, std::sync::atomic::Ordering::Relaxed);
+                        self.header_shadow.publish(&ls);
                         self.set_ledger_tip_watch(local_tip);
                     }
                     // Consume pending era transition and propagate to the HFC state machine.
@@ -14370,6 +14380,8 @@ mod haa_local_roots_tests;
 #[cfg(test)]
 mod handshake_reply_tests;
 #[cfg(test)]
+mod header_check_tests;
+#[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]
 mod idle_inbound_tests;
@@ -14395,6 +14407,8 @@ mod opcert_startup_tests;
 mod pool_metadata_hash_tests;
 #[cfg(test)]
 mod pulser_wire_tests;
+#[cfg(test)]
+mod real_chain_header_tests;
 #[cfg(test)]
 mod refused_block_follower_tests;
 #[cfg(test)]
