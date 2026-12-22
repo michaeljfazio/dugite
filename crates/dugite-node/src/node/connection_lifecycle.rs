@@ -2663,53 +2663,59 @@ impl ConnectionLifecycleManager {
         info!(count = dead_cids.len(), "cleaning up dead connections");
 
         for cid in dead_cids {
-            let addr = cid.remote;
-
-            let mut was_hot = false;
-            if let Some(mut conn) = self.take_connection(&cid) {
-                was_hot = conn.has_hot_protocols();
-                // Best-effort shutdown (mux is already dead, but clean up tasks).
-                conn.shutdown().await;
-            }
-
-            // Only update peer-manager state and clear candidate chain when the
-            // LAST connection to this remote dies. Otherwise the surviving
-            // duplex-pair connection still represents a live peer.
-            if !self.has_any_to(addr) {
-                peer_manager.mark_terminating(&addr);
-                {
-                    let mut chains = self.candidate_chains.write().await;
-                    chains.remove(&addr);
-                }
-                let end = self.clean_ends.remove(&addr);
-                if end.is_some_and(|end| end.by_governor) {
-                    self.note_lost_in_demotion(addr);
-                    peer_manager.peer_disconnected(&addr);
-                    info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
-                    continue;
-                }
-                // #908: an unexpected death IS a failed connection attempt —
-                // apply backoff + forget accounting, not a bare disconnect.
-                // `peer_failed` performs the Cold transition itself (and the
-                // forget, past MAX_COLD_PEER_FAILURES), so it subsumes
-                // `peer_disconnected`; the GSM deregistration that
-                // `peer_disconnected` also performs is issued explicitly first
-                // so it happens even when the peer is forgotten outright.
-                peer_manager.peer_disconnected(&addr);
-                peer_manager.peer_failed(&addr);
-                warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
-            } else {
-                warn!(%cid, was_hot, "removed dead connection (peer still has another)");
-                // Its hot protocols have ended with it, asked to or not:
-                // `settle_clean_ends` makes the peer warm on the other one.
-                // cardano-node has no such case. Its governor knows one
-                // connection per peer, whose loss makes the peer cold.
-                if let Some(end) = self.clean_ends.get(&addr).filter(|_| was_hot) {
-                    end.stop.cancel();
-                }
-            }
+            self.connection_died(cid, peer_manager).await;
         }
         self.settle_clean_ends(peer_manager).await;
+    }
+
+    /// Remove a connection that died and settle what it leaves of its peer.
+    /// [`Self::settle_clean_ends`] has to follow.
+    async fn connection_died(&mut self, cid: ConnectionId, peer_manager: &mut NodePeerManager) {
+        let addr = cid.remote;
+
+        let mut was_hot = false;
+        if let Some(mut conn) = self.take_connection(&cid) {
+            was_hot = conn.has_hot_protocols();
+            // Best-effort shutdown (mux is already dead, but clean up tasks).
+            conn.shutdown().await;
+        }
+
+        // Only update peer-manager state and clear candidate chain when the
+        // LAST connection to this remote dies. Otherwise the surviving
+        // duplex-pair connection still represents a live peer.
+        if !self.has_any_to(addr) {
+            peer_manager.mark_terminating(&addr);
+            {
+                let mut chains = self.candidate_chains.write().await;
+                chains.remove(&addr);
+            }
+            let end = self.clean_ends.remove(&addr);
+            if end.is_some_and(|end| end.by_governor) {
+                self.note_lost_in_demotion(addr);
+                peer_manager.peer_disconnected(&addr);
+                info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
+                return;
+            }
+            // #908: an unexpected death IS a failed connection attempt —
+            // apply backoff + forget accounting, not a bare disconnect.
+            // `peer_failed` performs the Cold transition itself (and the
+            // forget, past MAX_COLD_PEER_FAILURES), so it subsumes
+            // `peer_disconnected`; the GSM deregistration that
+            // `peer_disconnected` also performs is issued explicitly first
+            // so it happens even when the peer is forgotten outright.
+            peer_manager.peer_disconnected(&addr);
+            peer_manager.peer_failed(&addr);
+            warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
+        } else {
+            warn!(%cid, was_hot, "removed dead connection (peer still has another)");
+            // Its hot protocols have ended with it, asked to or not:
+            // `settle_clean_ends` makes the peer warm on the other one.
+            // cardano-node has no such case. Its governor knows one
+            // connection per peer, whose loss makes the peer cold.
+            if let Some(end) = self.clean_ends.get(&addr).filter(|_| was_hot) {
+                end.stop.cancel();
+            }
+        }
     }
 
     /// Get the number of active physical connections.
@@ -4817,17 +4823,14 @@ impl ConnectionLifecycleManager {
     /// `ConnectionState::DuplexConn` so subsequent governor decisions see it
     /// as a single connected peer.
     ///
-    /// ## Simultaneous open
+    /// ## The same addresses again
     ///
-    /// If an existing entry has the SAME `ConnectionId` as the incoming
-    /// inbound (only possible when both peers bind their outbound source
-    /// port to their listen port via SO_REUSEPORT, producing identical
-    /// `(local, remote)` tuples), the inbound wins and the existing entry is
-    /// shut down. Matches Haskell's `Overwritten` transition in
-    /// `Ouroboros.Network.ConnectionManager.Core.acquireOutboundConnectionImpl`,
-    /// which replaces the `ReservedOutboundState` slot with the inbound's
-    /// state. The losing outbound's `updateLocalAddr` returns `False` and
-    /// throws `ConnectionExists`, tearing down its socket.
+    /// An entry with the SAME `ConnectionId` is a connection that has died and
+    /// that [`Self::cleanup_dead_connections`] has not swept yet: TCP has one
+    /// connection for one pair of addresses. The peer has connected again from
+    /// the same port, which cardano-node and dugite both do (they bind the
+    /// listen port). The old one is settled as the sweep would have done, and
+    /// the peer starts as warm on the new one.
     ///
     /// # Errors
     ///
@@ -4845,15 +4848,12 @@ impl ConnectionLifecycleManager {
             remote: addr,
         };
 
-        // Simultaneous-open: same ConnectionId already present. Inbound wins
-        // (Haskell `Overwritten` transition). Shut the displaced connection
-        // down before inserting the new one.
-        if let Some(mut displaced) = self.take_connection(&cid) {
-            warn!(
-                %cid,
-                "simultaneous open detected — inbound wins, displacing existing connection"
-            );
-            displaced.shutdown().await;
+        // The peer cannot have two connections with the same addresses: the one
+        // we hold has died and was not swept yet.
+        if self.connections.contains_key(&cid) {
+            warn!(%cid, "inbound connection takes the place of a dead one with the same addresses");
+            self.connection_died(cid, peer_manager).await;
+            self.settle_clean_ends(peer_manager).await;
         }
 
         // Record handshake RTT for Prometheus metrics.
