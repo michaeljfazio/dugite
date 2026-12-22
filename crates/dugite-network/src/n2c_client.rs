@@ -494,11 +494,13 @@ impl N2CClient {
         &mut self,
         addr_bytes: &[u8],
     ) -> Result<Vec<u8>, NetworkError> {
-        // Inner: array(2)[6, addr_bytes]
+        // Inner: array(2)[6, tag(258) [addr_bytes]]: the argument is a `Set Addr`.
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(6).map_err(cbor_err)?; // GetUTxOByAddress
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        enc.array(1).map_err(cbor_err)?;
         enc.bytes(addr_bytes).map_err(cbor_err)?;
         self.block_query(&inner).await
     }
@@ -531,11 +533,7 @@ impl N2CClient {
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(17).map_err(cbor_err)?; // GetStakePoolParams
-        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-        enc.array(ids.len() as u64).map_err(cbor_err)?;
-        for id in &ids {
-            enc.bytes(id).map_err(cbor_err)?;
-        }
+        encode_pool_set(&mut enc, &ids)?;
         self.block_query(&inner).await
     }
 
@@ -817,11 +815,7 @@ impl N2CClient {
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(30).map_err(cbor_err)?; // GetSPOStakeDistr
-        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-        enc.array(pool_ids.len() as u64).map_err(cbor_err)?;
-        for id in pool_ids {
-            enc.bytes(id).map_err(cbor_err)?;
-        }
+        encode_pool_set(&mut enc, pool_ids)?;
         self.block_query(&inner).await
     }
 
@@ -1401,6 +1395,16 @@ fn encode_maybe_pool_set(
         return Ok(());
     };
     enc.array(1).map_err(cbor_err)?;
+    encode_pool_set(enc, ids)
+}
+
+/// `toCBOR (Set (KeyHash StakePool))`. cardano-binary's `decodeSetSkel` refuses elements that
+/// are not strictly ascending, so the ids are sorted and deduplicated.
+fn encode_pool_set(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    pool_ids: &[Vec<u8>],
+) -> Result<(), NetworkError> {
+    let ids: std::collections::BTreeSet<&Vec<u8>> = pool_ids.iter().collect();
     enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
     enc.array(ids.len() as u64).map_err(cbor_err)?;
     for id in ids {
@@ -2956,12 +2960,15 @@ mod tests {
         );
     }
 
-    /// Multi-pool `GetStakeSnapshots` must order pools as supplied.
+    /// A `Set` is written in ascending order without repeats, whatever order the ids come in:
+    /// `decodeSetSkel` refuses anything else. cardano-cli writes these bytes for the same ids.
     #[test]
     fn test_encode_get_stake_snapshots_two_pools() {
         let pool_a = vec![0x11u8; 28];
         let pool_b = vec![0x22u8; 28];
-        let bytes = encode_get_stake_snapshots_query(&[pool_a.clone(), pool_b.clone()]).unwrap();
+        let bytes =
+            encode_get_stake_snapshots_query(&[pool_b.clone(), pool_a.clone(), pool_b.clone()])
+                .unwrap();
 
         // Decode back and verify structure.
         let mut dec = minicbor::Decoder::new(&bytes);

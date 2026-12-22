@@ -1,4 +1,5 @@
-//! `dugite-cli query stake-distribution | era-history | slot-number | leadership-schedule`
+//! `dugite-cli query stake-distribution | era-history | slot-number | leadership-schedule |
+//! utxo`
 //! against a mock node that enforces LocalStateQuery's state machine the way cardano-node
 //! does.
 //!
@@ -555,4 +556,71 @@ fn leadership_schedule_needs_an_epoch_choice() {
         stderr.contains("not provided:\n  <--current|--next>\n"),
         "{stderr}"
     );
+}
+
+/// `GetUTxOByAddress` takes a `Set Addr`: one address is a set of one, never bare bytes.
+/// These are the bytes cardano-cli sends for this address (there inside `GetCBOR`).
+#[test]
+fn utxo_by_address_asks_for_a_set() {
+    const ADDRESS: &str = "addr_test1vz09v9yfxguvlp0zsnrpa3tdtm7el8xufp3m5lsm7qxzclgmzkket";
+    let query = hex::decode(
+        "82038200820082068206d9010281581d609e5614893238cf85e284c61ec56d5efd9f9cdc4863ba7e1bf00c2c7d",
+    )
+    .unwrap();
+    let reply = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/n2c_utxo_replies/empty.hex"),
+    )
+    .unwrap();
+    let (output, asked) = run(
+        &["utxo", "--address", ADDRESS],
+        Script(vec![
+            (query_bytes("era"), tip_fixture("era")),
+            (query.clone(), hex::decode(reply.trim()).unwrap()),
+        ]),
+    );
+    assert!(
+        output.status.success(),
+        "{} ({asked:?})",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(asked.contains(&format!("query {}", hex::encode(query))));
+}
+
+/// The pool queries, byte for byte as cardano-cli 11.0.0.0 writes them for the same arguments
+/// (captured from its socket; it wraps them in `GetCBOR`, `[9, ..]`, which is left out here).
+/// The ids are a `Set`: ascending and without repeats, whatever the order on the command line.
+#[test]
+fn pool_queries_are_the_bytes_cardano_cli_sends() {
+    let one = "11".repeat(28);
+    let two = "22".repeat(28);
+    let (one, two) = (one.as_str(), two.as_str());
+    let id = "--stake-pool-id";
+    for (args, query) in [
+        (
+            vec!["pool-state", id, two, id, one, id, two],
+            format!("821381d9010282581c{one}581c{two}"),
+        ),
+        (
+            vec!["pool-state", id, one],
+            format!("821381d9010281581c{one}"),
+        ),
+        (vec!["pool-state", "--all-stake-pools"], "821380".into()),
+        (vec!["stake-snapshot"], "821480".into()),
+        (
+            vec!["spo-stake-distribution", "--spo-key-hash", one],
+            format!("82181ed9010281581c{one}"),
+        ),
+        (
+            vec!["spo-stake-distribution", "--all-spos"],
+            "82181ed9010280".into(),
+        ),
+    ] {
+        // No reply: the mock node records the query and hangs up.
+        let (_, asked) = run(
+            &args,
+            Script(vec![(query_bytes("era"), tip_fixture("era"))]),
+        );
+        let wanted = format!("UNEXPECTED 8203820082008206{query}");
+        assert!(asked.contains(&wanted), "{args:?}: {asked:?}");
+    }
 }
