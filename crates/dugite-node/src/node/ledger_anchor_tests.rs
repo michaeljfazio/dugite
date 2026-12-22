@@ -226,7 +226,6 @@ pub(super) async fn ledger_below_the_immutable_tip() -> (Harness, u64) {
             .map(|s| s.0)
             .expect("blocks were flushed")
     };
-    h.node.chain_db.write().await.persist().expect("persist");
     *h.node.ledger_state.write().await = at_b1;
     (h, imm)
 }

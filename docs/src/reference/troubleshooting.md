@@ -197,6 +197,36 @@ rm -rf ./db-path
 dugite-node run ...
 ```
 
+### Stored blocks cannot be read
+
+**Log:**
+
+```
+STORAGE HALT: cannot read chunk 04231 of the ImmutableDB (slot 91392011 to 91392011):
+CRC32 mismatch at offset 1048576: expected 305419896, got 2596069104. Shutting down. ...
+```
+
+The node read a block it has stored, for a peer, a client or itself, and could
+not: a file-system error, a missing file, a damaged index, or a block that does
+not match its checksum. It shuts down, as cardano-node does. Going on would mean
+serving a chain with a hole in it. Asking for a block the node does not have
+never causes this.
+
+If the cause is `Too many open files`, the block is probably fine. Raise the limit
+on open files (`ulimit -n` in the shell that starts the node, `LimitNOFILE=` in a
+systemd unit; the units in `deploy/` set 65536) and restart. Otherwise:
+
+1. **Restart the node.** A passing error does not come back. Damaged blocks at the
+   end of the last chunk are cut off at the start and fetched from peers again.
+2. **If it stops on the same chunk again, the chunk is damaged on disk.** Unlike
+   cardano-node, which validates every chunk after such a stop and cuts the chain
+   at the damage, dugite does not check the blocks of the chunks before the last
+   one at startup. Re-create the database as for an inconsistent chunk, above,
+   and check the disk.
+
+`its blocks are not in slot order` means that the database was written by a very
+old dugite version. Re-create it.
+
 ### Ledger tip is below the ImmutableDB tip
 
 **Log (WARN, at startup after replay):**

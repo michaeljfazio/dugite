@@ -124,7 +124,7 @@ mod tests {
     use crate::protocol::chainsync::{
         decode_message_n2c as decode_message, encode_message, ChainSyncMessage,
     };
-    use crate::TipInfo;
+    use crate::{BlockLookupError, ServedBlock, TipInfo};
     use bytes::Bytes;
     use minicbor::Encoder;
     use std::sync::atomic::AtomicUsize;
@@ -710,13 +710,14 @@ mod tests {
             fn get_next_block_after_slot(
                 &self,
                 after_slot: u64,
-            ) -> Option<(u64, [u8; 32], Vec<u8>)> {
-                self.blocks
+            ) -> Result<Option<ServedBlock>, BlockLookupError> {
+                Ok(self
+                    .blocks
                     .lock()
                     .unwrap()
                     .iter()
                     .find(|(s, _, _)| *s > after_slot)
-                    .cloned()
+                    .cloned())
             }
         }
 

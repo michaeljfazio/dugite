@@ -69,7 +69,8 @@ use crate::node::networking::{DiffusionMode, NodePeerManager, PeerManagerConfig}
 use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_storage::background::SnapshotScheduler;
-use dugite_storage::{ChainDB, ChainSelHandle};
+use dugite_storage::chain_db::ChainDBError;
+use dugite_storage::{ChainDB, ChainSelHandle, StorageFailure};
 
 use crate::config::NodeConfig;
 use crate::genesis::{
@@ -1519,8 +1520,9 @@ pub struct Node {
     /// `None` until `run()` creates the channel.
     peer_failure_tx: Option<mpsc::Sender<(SocketAddr, PeerFailureKind)>>,
     /// Set, with the reason, when the ledger can no longer follow the selected
-    /// chain in this process (see [`Node::halt_ledger`]). The run loop shuts
-    /// down on it and `run` returns the reason as an error.
+    /// chain in this process (see [`Node::halt_ledger`]), or a stored block cannot
+    /// be read (see [`Node::halt_if_unreadable`]). The run loop shuts down on it
+    /// and `run` returns the reason as an error.
     ledger_halt: watch::Sender<Option<String>>,
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
@@ -1932,6 +1934,44 @@ pub(crate) fn should_build_overlay_context(
     has_genesis_delegates: bool,
 ) -> bool {
     era.uses_tpraos() && pv_major < 7 && forecast_d_numerator > 0 && has_genesis_delegates
+}
+
+/// Halt the node for `reason`. The first reason is kept, as a later one is mostly
+/// its consequence: a ledger that cannot read the chain falls behind it.
+fn halt_node(halt: &watch::Sender<Option<String>>, reason: String) -> bool {
+    halt.send_if_modified(|halt| {
+        let first = halt.is_none();
+        halt.get_or_insert(reason);
+        first
+    })
+}
+
+/// See [`Node::halt_ledger`].
+fn halt_for_ledger(halt: &watch::Sender<Option<String>>, reason: &str, remedy: &str) {
+    error!("LEDGER HALT: {reason} Shutting down. {remedy}");
+    halt_node(halt, format!("ledger halted: {reason} {remedy}"));
+}
+
+/// See [`Node::halt_if_unreadable`].
+fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &StorageFailure) {
+    let remedy = if failure.out_of_file_descriptors() {
+        "The stored block is probably fine: no file descriptor was left to read it with. Raise \
+         the limit on open files (`ulimit -n` in the shell that starts the node, `LimitNOFILE=` \
+         in a systemd unit) and restart the node."
+            .to_string()
+    } else {
+        format!(
+            "Restart the node: an error that has passed by then does not come back, and damaged \
+             blocks at the end of the last chunk are cut off and fetched again. The start does \
+             not check the blocks of the chunks before it, so if the node stops on chunk {:05} \
+             again, that chunk is damaged on disk: re-create the database with \
+             `dugite-node mithril-import`.",
+            failure.chunk
+        )
+    };
+    if halt_node(halt, format!("storage failure: {failure}. {remedy}")) {
+        error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
+    }
 }
 
 // ─── Node impl: new() ────────────────────────────────────────────────────────
@@ -4128,7 +4168,17 @@ impl Node {
                 );
                 let (next_slot, next_hash, cbor) = match next {
                     Ok(Some(n)) if n.0 .0 <= imm_slot => n,
-                    _ => break,
+                    Ok(_) => break,
+                    Err(e) => {
+                        if self.halt_if_unreadable(&e) {
+                            return;
+                        }
+                        error!(
+                            after_slot = cur_slot,
+                            "ImmutableDB catch-up: cannot read the next block: {e}"
+                        );
+                        break;
+                    }
                 };
                 let block = match dugite_serialization::decode_block_minimal_with_byron_epoch_length(
                     &cbor,
@@ -4483,6 +4533,7 @@ impl Node {
                 }
             });
         }
+        self.halt_on_storage_failure().await;
         // Let the pooled Phase-2 deferral flush observe shutdown between chunks
         // (cancel-aware flush; see `flush_pending_phase2`).
         self.shutdown_rx_for_flush = Some(shutdown_rx.clone());
@@ -4656,9 +4707,7 @@ impl Node {
         }
 
         if let Some(reason) = self.ledger_halted() {
-            return Err(anyhow::anyhow!(
-                "ledger halted during startup replay: {reason}"
-            ));
+            return Err(anyhow::anyhow!("halted during startup replay: {reason}"));
         }
         if *shutdown_rx.borrow() {
             info!("Shutdown requested during replay, exiting");
@@ -4670,9 +4719,7 @@ impl Node {
         // below, so the counters describe the chain that is kept.
         self.settle_chain_db_with_ledger(&shutdown_rx).await;
         if let Some(reason) = self.ledger_halted() {
-            return Err(anyhow::anyhow!(
-                "ledger halted after startup replay: {reason}"
-            ));
+            return Err(anyhow::anyhow!("halted after startup replay: {reason}"));
         }
         #[cfg(test)]
         if self.stop_run_after_replay_for_test {
@@ -7509,10 +7556,14 @@ impl Node {
         // never integrity — but 120 s makes that practically unreachable.
         // After a ledger halt the ledger is on a tip the chain has left. Saving
         // it would rotate the UTxO store's snapshots onto that tip and could
-        // drop the older pair the next start recovers from.
+        // drop the older pair the next start recovers from. After a storage
+        // failure the snapshot is skipped as well: cardano-node takes none when
+        // it closes (`closeDB`, ChainDB/Impl.hs L430-457, and `implCloseDB`,
+        // LedgerDB/V2.hs L443-459, ouroboros-consensus 5.5.0.0), and the chain it
+        // cuts at the next start may end below the ledger's tip.
         if let Some(reason) = self.ledger_halted() {
-            warn!("Skipping the shutdown snapshot: the ledger was halted");
-            return Err(anyhow::anyhow!("ledger halted: {reason}"));
+            warn!("Skipping the shutdown snapshot: the node was halted");
+            return Err(anyhow::anyhow!("{reason}"));
         }
         let save_result = tokio::time::timeout(
             std::time::Duration::from_secs(120),
@@ -7849,9 +7900,36 @@ impl Node {
     /// LedgerDB initialises from a snapshot. `remedy` says what the operator
     /// can do if that start cannot recover either.
     pub(crate) fn halt_ledger(&self, reason: &str, remedy: &str) {
-        error!("LEDGER HALT: {reason} Shutting down. {remedy}");
-        self.ledger_halt
-            .send_replace(Some(format!("{reason} {remedy}")));
+        halt_for_ledger(&self.ledger_halt, reason, remedy);
+    }
+
+    /// Stop the node if `error` is a stored block that cannot be read. Returns
+    /// whether it was.
+    ///
+    /// cardano-node shuts down on every `ImmutableDB.UnexpectedFailure`, a
+    /// file-system error included (`Node/RethrowPolicy.hs`): the read would fail
+    /// again, and leaving the block out would serve a chain with a hole in it.
+    /// A cursor that is not on the stored chain is not such a failure.
+    pub(crate) fn halt_if_unreadable(&self, error: &ChainDBError) -> bool {
+        let Some(failure) = error.storage_failure() else {
+            return false;
+        };
+        halt_for_storage_failure(&self.ledger_halt, failure);
+        true
+    }
+
+    /// Stop the node at the first stored block that any reader cannot read: a
+    /// peer's or a client's server, a query, or the node itself.
+    pub(crate) async fn halt_on_storage_failure(&self) {
+        let mut failure = self.chain_db.read().await.storage_failure();
+        let halt = self.ledger_halt.clone();
+        tokio::spawn(async move {
+            if let Ok(failure) = failure.wait_for(|f| f.is_some()).await {
+                if let Some(failure) = failure.as_ref() {
+                    halt_for_storage_failure(&halt, failure);
+                }
+            }
+        });
     }
 
     /// Halt the node when the ledger is behind the ChainDB tip and does not move
@@ -8024,8 +8102,7 @@ impl Node {
                                  would reproduce this: re-import via \
                                  `dugite-node mithril-import`."
                             };
-                            error!("LEDGER HALT: {reason} Shutting down. {remedy}");
-                            halt.send_replace(Some(format!("{reason} {remedy}")));
+                            halt_for_ledger(&halt, &reason, remedy);
                             break;
                         }
                     }
@@ -8066,6 +8143,10 @@ impl Node {
         }
         if let Err(e) = db.persist() {
             error!("Failed to persist ChainDB on shutdown: {e}");
+        }
+        // Damage that was found this late, by the flush or by a last reader.
+        if let Some(failure) = db.storage_failure().borrow().as_ref() {
+            halt_for_storage_failure(&self.ledger_halt, failure);
         }
     }
 
@@ -10633,6 +10714,12 @@ impl Node {
                     Ok(n) => n,
                     Err(e) => {
                         warn!(error = %e, "background-maintenance: flush to immutable failed");
+                        // The blocks moved before the failure left the VolatileDB,
+                        // so what follows a flush is due for them. The next run
+                        // continues at the block that failed.
+                        if let ChainDBError::PartlyFlushed { moved, .. } = e {
+                            total_flushed += moved;
+                        }
                         0
                     }
                 }
@@ -14499,6 +14586,8 @@ mod mempool_timeout_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]
+mod open_chunk_serve_tests;
+#[cfg(test)]
 mod peersharing_server_tests;
 #[cfg(test)]
 mod pool_metadata_hash_tests;
@@ -15582,7 +15671,7 @@ mod tests {
         assert!(!result);
 
         let result = provider.get_next_block_after_slot(0);
-        assert!(result.is_none());
+        assert_eq!(result, Ok(None));
     }
 
     /// Regression test: tokio RwLock blocking_read inside block_in_place

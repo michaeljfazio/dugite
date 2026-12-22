@@ -907,7 +907,9 @@ impl Node {
                 Ok(Some(n)) => n,
                 Ok(None) => break,
                 Err(e) => {
-                    warn!("Gap-bridge: ChainDB read error: {e}");
+                    if !self.halt_if_unreadable(&e) {
+                        warn!("Gap-bridge: ChainDB read error: {e}");
+                    }
                     break;
                 }
             };
@@ -1463,7 +1465,9 @@ impl Node {
                                 }
                                 Ok(None) => break,
                                 Err(e) => {
-                                    warn!("Failed to read block during replay: {e}");
+                                    if !self.halt_if_unreadable(&e) {
+                                        warn!("Failed to read block during replay: {e}");
+                                    }
                                     break;
                                 }
                             }
@@ -5100,12 +5104,15 @@ pub async fn chainsync_client_task(
         // Point lookup: when the ledger tip is a Byron EBB, the next block is
         // the same-slot main block — a slot-only probe would skip it and
         // falsely flag divergence.
-        if let Ok(Some((_next_slot, _hash, cbor))) = db.get_next_block_after_point(
-            dugite_primitives::time::SlotNo(ledger_slot),
-            ledger_tip
-                .hash()
-                .unwrap_or(&dugite_primitives::hash::Hash32::ZERO),
-        ) {
+        let next = db
+            .get_next_block_after_point(
+                dugite_primitives::time::SlotNo(ledger_slot),
+                ledger_tip
+                    .hash()
+                    .unwrap_or(&dugite_primitives::hash::Hash32::ZERO),
+            )
+            .inspect_err(|e| warn!(%peer_addr, "Cannot read the block after the ledger tip: {e}"));
+        if let Ok(Some((_next_slot, _hash, cbor))) = next {
             if let Ok(block) = dugite_serialization::decode_block_minimal_with_byron_epoch_length(
                 &cbor,
                 byron_epoch_length,

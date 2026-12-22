@@ -276,6 +276,18 @@ impl From<MuxError> for HandshakeError {
     }
 }
 
+/// This node cannot read a block of its own chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockLookupError(pub String);
+
+impl fmt::Display for BlockLookupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BlockLookupError {}
+
 /// Protocol-level errors for mini-protocol state machine violations and CBOR issues.
 #[derive(Debug)]
 pub enum ProtocolError {
@@ -375,6 +387,14 @@ pub enum ProtocolError {
         /// The id computed from the unrequested body.
         tx_id: [u8; 32],
     },
+    /// This node cannot read the block it has to serve next. The peer did
+    /// nothing wrong; the session ends because the server has no answer.
+    LocalBlockUnreadable {
+        /// Name of the mini-protocol.
+        protocol: &'static str,
+        /// Why the block cannot be read.
+        source: BlockLookupError,
+    },
     /// Multiplexer error propagated through the protocol layer.
     Mux(MuxError),
 }
@@ -411,6 +431,12 @@ impl fmt::Display for ProtocolError {
             }
             Self::BoundsExceeded { protocol, reason } => {
                 write!(f, "{protocol}: bounds exceeded: {reason}")
+            }
+            Self::LocalBlockUnreadable { protocol, source } => {
+                write!(
+                    f,
+                    "{protocol}: cannot read a block of the local chain: {source}"
+                )
             }
             Self::IntegrityViolation { protocol, reason } => {
                 write!(f, "{protocol}: integrity violation: {reason}")

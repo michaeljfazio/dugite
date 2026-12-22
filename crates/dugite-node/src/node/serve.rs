@@ -7,9 +7,11 @@ use tokio::sync::RwLock;
 
 use dugite_ledger::LedgerState;
 use dugite_network::{
-    BlockProvider, MempoolCharge, TipInfo, TxValidationError, TxValidator, UtxoQueryProvider,
-    UtxoSnapshot, UtxoViewPoint,
+    BlockLookupError, BlockProvider, MempoolCharge, ServedBlock, TipInfo, TxValidationError,
+    TxValidator, UtxoQueryProvider, UtxoSnapshot, UtxoViewPoint,
 };
+use dugite_primitives::hash::Hash32;
+use dugite_storage::chain_db::ChainDBError;
 use dugite_storage::ChainDB;
 
 // ─── ChainDBBlockProvider ────────────────────────────────────────────────────
@@ -17,6 +19,16 @@ use dugite_storage::ChainDB;
 /// Provides block data from ChainDB for the N2N server.
 pub(crate) struct ChainDBBlockProvider {
     pub chain_db: Arc<RwLock<ChainDB>>,
+}
+
+/// The answer of a ChainDB lookup in the form the servers use.
+fn served_block(
+    found: Result<Option<(dugite_primitives::time::SlotNo, Hash32, Vec<u8>)>, ChainDBError>,
+) -> Result<Option<ServedBlock>, BlockLookupError> {
+    match found {
+        Ok(next) => Ok(next.map(|(slot, hash, cbor)| (slot.0, *hash.as_bytes(), cbor))),
+        Err(e) => Err(BlockLookupError(e.to_string())),
+    }
 }
 
 impl BlockProvider for ChainDBBlockProvider {
@@ -60,18 +72,14 @@ impl BlockProvider for ChainDBBlockProvider {
         })
     }
 
-    fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+    fn get_next_block_after_slot(
+        &self,
+        after_slot: u64,
+    ) -> Result<Option<ServedBlock>, BlockLookupError> {
         tokio::task::block_in_place(|| {
             let db = self.chain_db.blocking_read();
             let slot = dugite_primitives::time::SlotNo(after_slot);
-            match db.get_next_block_after_slot(slot) {
-                Ok(Some((s, hash, cbor))) => {
-                    let mut hash_arr = [0u8; 32];
-                    hash_arr.copy_from_slice(hash.as_bytes());
-                    Some((s.0, hash_arr, cbor))
-                }
-                _ => None,
-            }
+            served_block(db.get_next_block_after_slot(slot))
         })
     }
 
@@ -79,19 +87,13 @@ impl BlockProvider for ChainDBBlockProvider {
         &self,
         slot: u64,
         hash: &[u8; 32],
-    ) -> Option<(u64, [u8; 32], Vec<u8>)> {
+    ) -> Result<Option<ServedBlock>, BlockLookupError> {
         let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
         tokio::task::block_in_place(|| {
             let db = self.chain_db.blocking_read();
-            match db.get_next_block_after_point(dugite_primitives::time::SlotNo(slot), &block_hash)
-            {
-                Ok(Some((s, h, cbor))) => {
-                    let mut hash_arr = [0u8; 32];
-                    hash_arr.copy_from_slice(h.as_bytes());
-                    Some((s.0, hash_arr, cbor))
-                }
-                _ => None,
-            }
+            served_block(
+                db.get_next_block_after_point(dugite_primitives::time::SlotNo(slot), &block_hash),
+            )
         })
     }
 
@@ -123,18 +125,14 @@ impl BlockProvider for ChainDBBlockProvider {
         })
     }
 
-    fn get_block_at_or_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+    fn get_block_at_or_after_slot(
+        &self,
+        slot: u64,
+    ) -> Result<Option<ServedBlock>, BlockLookupError> {
         tokio::task::block_in_place(|| {
             let db = self.chain_db.blocking_read();
             let slot_no = dugite_primitives::time::SlotNo(slot);
-            match db.get_block_at_or_after_slot(slot_no) {
-                Ok(Some((s, hash, cbor))) => {
-                    let mut hash_arr = [0u8; 32];
-                    hash_arr.copy_from_slice(hash.as_bytes());
-                    Some((s.0, hash_arr, cbor))
-                }
-                _ => None,
-            }
+            served_block(db.get_block_at_or_after_slot(slot_no))
         })
     }
 
@@ -167,7 +165,7 @@ impl BlockProvider for ChainDBBlockProvider {
         from_slot: u64,
         to_slot: u64,
         limit: usize,
-    ) -> Vec<(u64, [u8; 32], Vec<u8>)> {
+    ) -> Result<Vec<ServedBlock>, BlockLookupError> {
         /// Number of blocks to collect per lock acquisition.  Each block read
         /// may hit disk (ImmutableDB), so keep this small enough that the
         /// ChainSelQueue writer is never starved for more than a few ms.
@@ -179,7 +177,7 @@ impl BlockProvider for ChainDBBlockProvider {
             // EBB shares its absolute slot with the first main block of the
             // epoch, so iteration must step by point — a slot cursor would
             // skip the same-slot main block after collecting the EBB.
-            let mut cursor: Option<(u64, dugite_primitives::hash::Hash32)> = None;
+            let mut cursor: Option<(u64, [u8; 32])> = None;
 
             while blocks.len() < limit {
                 // Acquire the read lock for a chunk of blocks.
@@ -192,22 +190,20 @@ impl BlockProvider for ChainDBBlockProvider {
                             .get_block_at_or_after_slot(dugite_primitives::time::SlotNo(from_slot)),
                         Some((slot, hash)) => db.get_next_block_after_point(
                             dugite_primitives::time::SlotNo(slot),
-                            &hash,
+                            &Hash32::from_bytes(hash),
                         ),
                     };
-                    match result {
-                        Ok(Some((s, hash, cbor))) if s.0 <= to_slot => {
-                            let mut hash_arr = [0u8; 32];
-                            hash_arr.copy_from_slice(hash.as_bytes());
-                            cursor = Some((s.0, hash));
-                            blocks.push((s.0, hash_arr, cbor));
+                    match served_block(result)? {
+                        Some((slot, hash, cbor)) if slot <= to_slot => {
+                            cursor = Some((slot, hash));
+                            blocks.push((slot, hash, cbor));
                         }
-                        _ => return blocks, // No more blocks — done
+                        _ => return Ok(blocks), // No more blocks — done
                     }
                 }
                 // Read lock dropped here; ChainSelQueue writer can proceed.
             }
-            blocks
+            Ok(blocks)
         })
     }
 }

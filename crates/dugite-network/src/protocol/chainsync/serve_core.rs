@@ -579,6 +579,20 @@ impl ServeCore {
             );
         }
 
+        let next_block = next_block.map_err(|source| {
+            tracing::error!(
+                task_id,
+                protocol = self.protocol,
+                cursor_slot = self.cursor_slot,
+                error = %source,
+                "chainsync server: cannot read the next block of the local chain; \
+                 ending the session"
+            );
+            ProtocolError::LocalBlockUnreadable {
+                protocol: self.protocol,
+                source,
+            }
+        })?;
         let Some((slot, hash, block_cbor)) = next_block else {
             return Ok(false);
         };
@@ -736,7 +750,7 @@ impl ServeCore {
 /// the shared [`ServeCore`].
 #[cfg(test)]
 pub(crate) mod test_support {
-    use crate::{BlockProvider, TipInfo};
+    use crate::{BlockLookupError, BlockProvider, ServedBlock, TipInfo};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -775,33 +789,40 @@ pub(crate) mod test_support {
             }
         }
 
-        fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
-            self.blocks
+        fn get_next_block_after_slot(
+            &self,
+            after_slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
+            Ok(self
+                .blocks
                 .iter()
                 .find(|(s, _, _)| *s > after_slot)
-                .cloned()
+                .cloned())
         }
 
         fn get_next_block_after_point(
             &self,
             slot: u64,
             hash: &[u8; 32],
-        ) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             if let Some(pos) = self
                 .blocks
                 .iter()
                 .position(|(s, h, _)| *s == slot && h == hash)
             {
-                return self.blocks.get(pos + 1).cloned();
+                return Ok(self.blocks.get(pos + 1).cloned());
             }
             self.get_next_block_after_slot(slot)
         }
 
-        fn get_block_at_or_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        fn get_block_at_or_after_slot(
+            &self,
+            slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             // Inclusive `>=` lookup — the default trait impl is exclusive at
             // slot 0 and would silently skip a genesis-EBB-style block sitting
             // exactly at slot 0 (issue #868).
-            self.blocks.iter().find(|(s, _, _)| *s >= slot).cloned()
+            Ok(self.blocks.iter().find(|(s, _, _)| *s >= slot).cloned())
         }
 
         fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
@@ -874,22 +895,30 @@ pub(crate) mod test_support {
             }
         }
 
-        fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
-            self.blocks
+        fn get_next_block_after_slot(
+            &self,
+            after_slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
+            Ok(self
+                .blocks
                 .lock()
                 .unwrap()
                 .iter()
                 .find(|(s, _, _)| *s > after_slot)
-                .cloned()
+                .cloned())
         }
 
-        fn get_block_at_or_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
-            self.blocks
+        fn get_block_at_or_after_slot(
+            &self,
+            slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
+            Ok(self
+                .blocks
                 .lock()
                 .unwrap()
                 .iter()
                 .find(|(s, _, _)| *s >= slot)
-                .cloned()
+                .cloned())
         }
 
         fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
@@ -1001,7 +1030,10 @@ pub(crate) mod test_support {
             }
         }
 
-        fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        fn get_next_block_after_slot(
+            &self,
+            after_slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             // Walk the canonical chain in order looking for the first block
             // with slot > after_slot.  Mirrors VolatileDB's behaviour.
             let chain = self.chain.lock().unwrap();
@@ -1009,24 +1041,27 @@ pub(crate) mod test_support {
             for hash in chain.iter() {
                 if let Some((slot, _, _, cbor)) = store.get(hash) {
                     if *slot > after_slot {
-                        return Some((*slot, *hash, cbor.clone()));
+                        return Ok(Some((*slot, *hash, cbor.clone())));
                     }
                 }
             }
-            None
+            Ok(None)
         }
 
-        fn get_block_at_or_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        fn get_block_at_or_after_slot(
+            &self,
+            slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             let chain = self.chain.lock().unwrap();
             let store = self.store.lock().unwrap();
             for hash in chain.iter() {
                 if let Some((s, _, _, cbor)) = store.get(hash) {
                     if *s >= slot {
-                        return Some((*s, *hash, cbor.clone()));
+                        return Ok(Some((*s, *hash, cbor.clone())));
                     }
                 }
             }
-            None
+            Ok(None)
         }
 
         fn is_on_chain(&self, hash: &[u8; 32]) -> bool {

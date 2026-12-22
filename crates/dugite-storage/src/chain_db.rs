@@ -16,7 +16,7 @@ use thiserror::Error;
 use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
-use crate::immutable_db::ImmutableDB;
+use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 
 // ---------------------------------------------------------------------------
@@ -37,6 +37,30 @@ pub enum ChainDBError {
          would corrupt the ImmutableDB)"
     )]
     DatabaseLocked { lock_path: String, holder: String },
+    /// The ImmutableDB has no block after the cursor, and the cursor is not its
+    /// tip. Going on from the VolatileDB would leave blocks out.
+    #[error("no block follows {hash} at slot {slot} in the ImmutableDB, whose tip is {tip}")]
+    NotTheImmutableTip {
+        slot: u64,
+        hash: String,
+        tip: String,
+    },
+    /// A flush moved `moved` blocks to the ImmutableDB and then failed.
+    #[error("{source} (after {moved} blocks were moved to the ImmutableDB)")]
+    PartlyFlushed {
+        moved: u64,
+        source: Box<ChainDBError>,
+    },
+}
+
+impl ChainDBError {
+    /// The stored blocks that could not be read, if that is what went wrong.
+    pub fn storage_failure(&self) -> Option<&StorageFailure> {
+        match self {
+            Self::Immutable(ImmutableDBError::UnreadableChunk(failure)) => Some(failure),
+            _ => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -846,20 +870,23 @@ impl ChainDB {
     /// the secondary indexes, so no block body is read. The immutable part is only consulted
     /// when every volatile block is already at or after `from_slot`: slots ascend along the
     /// chain, so a volatile block before `from_slot` puts every immutable block before it too.
-    pub fn count_selected_blocks_in_slot_range(&self, from_slot: u64, to_slot: u64) -> usize {
+    pub fn count_selected_blocks_in_slot_range(
+        &self,
+        from_slot: u64,
+        to_slot: u64,
+    ) -> Result<usize, ChainDBError> {
         let points = self.volatile_selected_points();
         let in_range = points
             .iter()
-            .filter(|(slot, _)| *slot >= from_slot && *slot <= to_slot)
-            .count();
+            .filter(|(slot, _)| *slot >= from_slot && *slot <= to_slot);
         if points.iter().any(|(slot, _)| *slot < from_slot) {
-            return in_range;
+            return Ok(in_range.count());
         }
         // The immutable tip is the block just below the volatile window.
-        in_range
+        Ok(in_range.count()
             + self
                 .immutable
-                .count_blocks_in_slot_range(from_slot, to_slot)
+                .count_blocks_in_slot_range(from_slot, to_slot)?)
     }
 
     pub fn get_volatile_chain_headers(&self) -> Vec<dugite_primitives::block::BlockHeader> {
@@ -1043,7 +1070,7 @@ impl ChainDB {
         // Get from ImmutableDB first (historical blocks)
         blocks.extend(
             self.immutable
-                .get_blocks_in_slot_range(from_slot.0, to_slot.0),
+                .get_blocks_in_slot_range(from_slot.0, to_slot.0)?,
         );
 
         // Get from VolatileDB
@@ -1064,7 +1091,7 @@ impl ChainDB {
     ) -> Result<Option<(SlotNo, BlockHeaderHash, Vec<u8>)>, ChainDBError> {
         let imm_result = self
             .immutable
-            .get_next_block_after_slot(after_slot.0)
+            .get_next_block_after_slot(after_slot.0)?
             .map(|(s, h, cbor)| (SlotNo(s), h, cbor));
 
         let vol_result = self
@@ -1099,8 +1126,12 @@ impl ChainDB {
     /// 1. cursor on the volatile selected chain → its selected-chain
     ///    successor (`None` = cursor is the tip);
     /// 2. cursor in the immutable chain → next entry in chunk order; when
-    ///    the cursor is the immutable tip, the oldest volatile
-    ///    selected-chain block at-or-after `slot` (the seam);
+    ///    the cursor IS the immutable tip, the oldest volatile
+    ///    selected-chain block at-or-after `slot` (the seam). Any other cursor
+    ///    without a successor is an error, never a jump to the VolatileDB:
+    ///    cardano-node's follower also switches to the in-memory chain only
+    ///    when `pt == pointAtImmutableDBTip` (ouroboros-consensus 5.5.0.0
+    ///    `ChainDB/Impl/Follower.hs` L374-405, `rollForwardImmutableDB`);
     /// 3. unknown cursor (fork block / stale hash) → the pre-existing
     ///    slot-based merge.
     pub fn get_next_block_after_point(
@@ -1120,8 +1151,15 @@ impl ChainDB {
         }
 
         if self.immutable.has_block(hash) {
-            if let Some((s, h, cbor)) = self.immutable.get_next_block_after_point(slot.0, hash) {
+            if let Some((s, h, cbor)) = self.immutable.get_next_block_after_point(slot.0, hash)? {
                 return Ok(Some((SlotNo(s), h, cbor)));
+            }
+            if self.immutable.tip_hash() != *hash {
+                return Err(ChainDBError::NotTheImmutableTip {
+                    slot: slot.0,
+                    hash: hash.to_hex(),
+                    tip: self.immutable.tip_hash().to_hex(),
+                });
             }
             // Cursor is the immutable tip — the successor (if any) is the
             // oldest volatile selected-chain block at-or-after `slot`.  A
@@ -1148,7 +1186,7 @@ impl ChainDB {
     ) -> Result<Option<(SlotNo, BlockHeaderHash, Vec<u8>)>, ChainDBError> {
         let imm_result = self
             .immutable
-            .get_block_at_or_after_slot(slot.0)
+            .get_block_at_or_after_slot(slot.0)?
             .map(|(s, h, cbor)| (SlotNo(s), h, cbor));
 
         let vol_result = self
@@ -1476,10 +1514,10 @@ impl ChainDB {
             }
             // Skip blocks already present in ImmutableDB (e.g. Mithril
             // import). Verified-by-read (#928): a stale index entry whose
-            // backing bytes are missing or corrupt must NOT suppress the
-            // re-flush — the volatile copy is discarded below, so a false
-            // "present" here permanently loses the block.
-            if self.immutable.has_verified_block(&hash) {
+            // backing bytes are missing or corrupt must NOT count as present.
+            // Nor can the block be appended again behind the tip, so the flush
+            // stops with the damage as its error and the volatile copy stays.
+            if self.immutable.has_verified_block(&hash)? {
                 continue;
             }
             if let Some(cbor) = self.volatile.get_block_cbor(&hash) {
@@ -1491,36 +1529,7 @@ impl ChainDB {
             return Ok(0);
         }
 
-        let count = to_finalize.len() as u64;
-
-        // Append canonical-chain blocks to ImmutableDB in oldest-first order.
-        for (slot, hash, block_no, cbor) in &to_finalize {
-            self.immutable.append_block(
-                *slot,
-                *block_no,
-                hash,
-                cbor,
-                is_byron_ebb_envelope(cbor),
-            )?;
-        }
-
-        // Update immutable tip and last-flushed tracking.
-        if let Some((slot, hash, block_no, _)) = to_finalize.last() {
-            self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
-            self.volatile.clear_genesis_anchor();
-            self.last_flushed_block_no = *block_no;
-        }
-
-        // Remove only the flushed canonical blocks from VolatileDB.
-        // We do NOT remove by slot because fork blocks at the same slots must
-        // survive until they are naturally garbage-collected.
-        //
-        // Deferred WAL reclamation (see `remove_flushed_blocks`): the flushed
-        // blocks are ancestors of the new immutable tip, so leaving their stale
-        // WAL entries to be reclaimed by slack-gated compaction is byte-safe —
-        // crash recovery prunes them via `prune_unreachable_from` at open time.
-        let flushed_hashes: Vec<Hash32> = to_finalize.iter().map(|(_, h, _, _)| *h).collect();
-        self.volatile.remove_flushed_blocks(&flushed_hashes);
+        let count = self.move_to_immutable(&to_finalize)?;
 
         debug!(
             flushed = count,
@@ -1530,6 +1539,59 @@ impl ChainDB {
         );
 
         Ok(count)
+    }
+
+    /// Append selected-chain blocks `(slot, hash, block_no, cbor)`, oldest first,
+    /// to the ImmutableDB and drop them from the VolatileDB.
+    ///
+    /// If an append fails, the blocks before it have still moved: a block is in
+    /// one store or the other. Left in both, it would keep the VolatileDB's
+    /// selected chain from starting at the ImmutableDB tip, and once the rest of
+    /// the chain had moved, a follower would step from it over the blocks in
+    /// between.
+    fn move_to_immutable(
+        &mut self,
+        blocks: &[(u64, Hash32, u64, Vec<u8>)],
+    ) -> Result<u64, ChainDBError> {
+        let mut moved = Vec::with_capacity(blocks.len());
+        let mut result = Ok(());
+        for (slot, hash, block_no, cbor) in blocks {
+            result = self.immutable.append_block(
+                *slot,
+                *block_no,
+                hash,
+                cbor,
+                is_byron_ebb_envelope(cbor),
+            );
+            if result.is_err() {
+                break;
+            }
+            moved.push(*hash);
+            self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
+            self.last_flushed_block_no = *block_no;
+        }
+        if !moved.is_empty() {
+            self.volatile.clear_genesis_anchor();
+            // Remove only the moved canonical blocks, by hash and not by slot:
+            // fork blocks at the same slots must survive until they are
+            // garbage-collected.
+            //
+            // Deferred WAL reclamation (see `remove_flushed_blocks`): the moved
+            // blocks are ancestors of the new immutable tip, so leaving their
+            // stale WAL entries to be reclaimed by slack-gated compaction is
+            // byte-safe — crash recovery prunes them via
+            // `prune_unreachable_from` at open time.
+            self.volatile.remove_flushed_blocks(&moved);
+        }
+        let moved = moved.len() as u64;
+        match result {
+            Ok(()) => Ok(moved),
+            Err(e) if moved == 0 => Err(e.into()),
+            Err(e) => Err(ChainDBError::PartlyFlushed {
+                moved,
+                source: Box::new(e.into()),
+            }),
+        }
     }
 
     /// Flush up to `max_blocks` finalized blocks from VolatileDB to ImmutableDB.
@@ -1595,26 +1657,7 @@ impl ChainDB {
             return Ok(0);
         }
 
-        let count = to_finalize.len() as u64;
-
-        for (slot, hash, block_no, cbor) in &to_finalize {
-            self.immutable.append_block(
-                *slot,
-                *block_no,
-                hash,
-                cbor,
-                is_byron_ebb_envelope(cbor),
-            )?;
-        }
-
-        if let Some((slot, hash, block_no, _)) = to_finalize.last() {
-            self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
-            self.volatile.clear_genesis_anchor();
-            self.last_flushed_block_no = *block_no;
-        }
-
-        let flushed_hashes: Vec<Hash32> = to_finalize.iter().map(|(_, h, _, _)| *h).collect();
-        self.volatile.remove_flushed_blocks(&flushed_hashes);
+        let count = self.move_to_immutable(&to_finalize)?;
 
         debug!(
             flushed = count,
@@ -1698,6 +1741,12 @@ impl ChainDB {
     /// Whether this ChainDB has immutable chunk files.
     pub fn has_immutable(&self) -> bool {
         self.immutable.total_blocks() > 0
+    }
+
+    /// The first stored blocks that a lookup could not read. The node must stop:
+    /// see [`StorageFailure`].
+    pub fn storage_failure(&self) -> tokio::sync::watch::Receiver<Option<StorageFailure>> {
+        self.immutable.storage_failure()
     }
 
     /// Get the ImmutableDB directory path.
@@ -1978,20 +2027,28 @@ mod tests {
         let end = (k + 10) * 10;
         // Everything, then from inside the immutable part (block 5 onwards: 5..=k+10).
         assert_eq!(
-            db.count_selected_blocks_in_slot_range(0, end),
+            db.count_selected_blocks_in_slot_range(0, end).unwrap(),
             (k + 10) as usize
         );
         assert_eq!(
-            db.count_selected_blocks_in_slot_range(50, end),
+            db.count_selected_blocks_in_slot_range(50, end).unwrap(),
             (k + 6) as usize
         );
         // From the first volatile block (slot 110) and from inside the volatile window.
-        assert_eq!(db.count_selected_blocks_in_slot_range(110, end), k as usize);
-        assert_eq!(db.count_selected_blocks_in_slot_range(end - 90, end), 10);
-        // An upper bound below the tip drops the newer blocks.
-        assert_eq!(db.count_selected_blocks_in_slot_range(50, 200), 16);
         assert_eq!(
-            db.count_selected_blocks_in_slot_range(end + 1, end + 100),
+            db.count_selected_blocks_in_slot_range(110, end).unwrap(),
+            k as usize
+        );
+        assert_eq!(
+            db.count_selected_blocks_in_slot_range(end - 90, end)
+                .unwrap(),
+            10
+        );
+        // An upper bound below the tip drops the newer blocks.
+        assert_eq!(db.count_selected_blocks_in_slot_range(50, 200).unwrap(), 16);
+        assert_eq!(
+            db.count_selected_blocks_in_slot_range(end + 1, end + 100)
+                .unwrap(),
             0
         );
     }
@@ -2287,12 +2344,10 @@ mod tests {
         assert!(db.immutable.has_block(&make_hash(1)));
         // Chain order: the EBB must be the first block in the immutable
         // chunk — at-or-after slot 0 returns it before the slot-0 main block.
-        // (`get_block_at_or_after_slot` reads the on-disk secondary index,
-        // so persist the active chunk first.)
-        db.persist().unwrap();
         let (slot, hash, _) = db
             .immutable
             .get_block_at_or_after_slot(0)
+            .unwrap()
             .expect("immutable must contain the genesis EBB");
         assert_eq!(slot, 0);
         assert_eq!(
@@ -2391,7 +2446,6 @@ mod tests {
         assert_eq!(db.flush_to_immutable_batch(1).unwrap(), 1);
         assert!(db.immutable.has_block(&ebb_hash));
         assert!(!db.immutable.has_block(&make_hash(6)));
-        db.persist().unwrap();
 
         // Immutable-interior step: pred -> EBB. The EBB opens chunk 1, so this
         // also steps across a chunk boundary.
@@ -2517,6 +2571,27 @@ mod tests {
 
         // Immutable blocks should still be accessible
         assert!(db.immutable.has_block(&imm_hash));
+    }
+
+    /// The last indexed block and the ImmutableDB tip are the same block in
+    /// every database this code can make, so the test has to part them. The
+    /// answer must then be an error, not the oldest volatile block.
+    #[test]
+    fn the_last_indexed_block_leads_to_the_volatile_chain_only_if_it_is_the_tip() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 5).unwrap();
+        build_chain(&mut db, 12);
+        assert!(db.flush_to_immutable().unwrap() > 0);
+        let (slot, hash, _) = db.immutable_tip.unwrap();
+        let next = db.get_next_block_after_point(slot, &hash).unwrap();
+        assert!(next.is_some_and(|n| n.0 > slot), "control: the seam");
+        db.immutable.set_tip_hash_for_test(make_hash(99));
+        let err = db.get_next_block_after_point(slot, &hash).unwrap_err();
+        assert!(
+            matches!(err, ChainDBError::NotTheImmutableTip { .. }),
+            "{err}"
+        );
+        assert!(err.storage_failure().is_none());
     }
 
     #[test]
@@ -3316,6 +3391,37 @@ mod tests {
         // Should be a no-op
         assert!(removed.is_empty());
         assert_eq!(db.tip_slot(), SlotNo(3));
+    }
+
+    /// A block in both stores whose immutable copy is damaged: the flush says so.
+    /// It used to append the block again, which is refused as not newer than the
+    /// tip, on every flush, with nothing to say that the stored copy is damaged.
+    #[test]
+    fn a_flush_over_a_damaged_immutable_copy_is_a_storage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            ChainDB::open_with_chunk_size(dir.path(), &ImmutableConfig::default(), 2, 3).unwrap();
+        build_chain(&mut db, 9);
+        // Slots 1-2 and 3-5 are finished chunks, 6-7 the open one.
+        for i in 1..=7u8 {
+            let cbor = format!("block{i}").into_bytes();
+            let n = u64::from(i);
+            db.immutable
+                .append_block(n, n, &make_hash(i), &cbor, false)
+                .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 0, "control: all there");
+        assert!(db.storage_failure().borrow().is_none());
+
+        let path = dir.path().join("immutable/00001.chunk");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8] ^= 1; // in block 4
+        std::fs::write(&path, bytes).unwrap();
+        let err = db.flush_to_immutable().expect_err("block 4 is damaged");
+        let failure = err.storage_failure().expect("a storage failure").clone();
+        assert_eq!(failure.chunk, 1);
+        assert_eq!(*db.storage_failure().borrow(), Some(failure));
+        assert_eq!(db.volatile.len(), 9, "the volatile copies stay");
     }
 
     #[test]
