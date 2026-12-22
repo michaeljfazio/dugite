@@ -59,6 +59,14 @@ pub(crate) struct ServeCore {
     /// True when the cursor is at Origin — meaning no block has been served
     /// yet and we must include blocks at slot 0 (e.g. Byron genesis EBB).
     cursor_at_origin: bool,
+    /// The next `MsgRequestNext` is answered with a rollback to the cursor:
+    /// set for a new follower and by every intersection.
+    ///
+    /// Haskell's follower state is `RollBackTo pt` or `RollForwardFrom pt`.
+    /// It starts as `RollBackTo GenesisPoint` and `followerForward` sets
+    /// `RollBackTo pt` (ouroboros-consensus 5.5.0.0
+    /// `ChainDB/Impl/Follower.hs` L245-246, L455-538).
+    roll_back_first: bool,
     /// Per-connection `StMustReply` timeout, drawn once at construction
     /// uniformly from `[CHAINSYNC_MUST_REPLY_TIMEOUT_MIN, CHAINSYNC_MUST_REPLY_TIMEOUT_MAX]`.
     /// Mirrors Haskell's per-connection timeout draw (#701).
@@ -90,7 +98,8 @@ impl ServeCore {
             cursor_slot: 0,
             cursor_hash: [0; 32],
             cursor_initialized: false,
-            cursor_at_origin: false,
+            cursor_at_origin: true,
+            roll_back_first: true,
             must_reply_timeout,
             idle_time_limit: None,
             payload_encoder,
@@ -253,6 +262,7 @@ impl ServeCore {
                     self.cursor_hash = [0; 32];
                     self.cursor_initialized = true;
                     self.cursor_at_origin = true;
+                    self.roll_back_first = true;
                     *rollback_rx = cuts_from_now;
 
                     let response = encode_message(&ChainSyncMessage::MsgIntersectFound {
@@ -271,6 +281,7 @@ impl ServeCore {
                             self.cursor_hash = *hash;
                             self.cursor_initialized = true;
                             self.cursor_at_origin = false;
+                            self.roll_back_first = true;
                             *rollback_rx = cuts_from_now;
 
                             let response = encode_message(&ChainSyncMessage::MsgIntersectFound {
@@ -333,6 +344,17 @@ impl ServeCore {
         announcement_rx: &mut broadcast::Receiver<BlockAnnouncement>,
         rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
     ) -> Result<(), ProtocolError> {
+        if self.roll_back_first {
+            // One rollback, even if the chain has switched since the
+            // intersection: Haskell's `switchFork` replaces the point of a
+            // pending `RollBackTo` (Follower.hs L556-557).
+            let mut to = (self.cursor_slot, self.cursor_hash);
+            if !self.cursor_at_origin {
+                to = Self::displaced(to, block_provider, rollback_rx).unwrap_or(to);
+            }
+            return self.send_rollback(channel, block_provider, to).await;
+        }
+
         // ── Drain buffered block announcements ──────────────────────────────
         // Block announcements are broadcast as dugite forges/relays blocks,
         // and are buffered in the receiver.  The direct `next_block` lookup
@@ -739,6 +761,7 @@ impl ServeCore {
         self.cursor_slot = slot;
         self.cursor_hash = hash;
         self.cursor_at_origin = matches!(point, Point::Origin);
+        self.roll_back_first = false;
 
         Ok(())
     }
