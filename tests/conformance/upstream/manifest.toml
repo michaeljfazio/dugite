@@ -1,11 +1,15 @@
 # The dugite release this corpus pins to. Every upstream area
 # is pulled as an asset of this single release tag.
 #
+# `sha256` is the digest of each release asset. The downloader refuses to
+# extract an asset that does not match.
+#
 # See also: sources.toml (which upstream SHAs were used to produce this release)
 #
 # To adopt a new corpus:
 #   1. Edit sources.toml and trigger the regenerate-conformance-corpus workflow
-#   2. Update [release].tag below to the new conformance-corpus-v<timestamp> tag
+#   2. Run: scripts/pin-conformance-manifest.py <this file> <new tag> <assets dir>
+#      (sets [release].tag and every sha256; the workflow's adoption step does this)
 #   3. Run: just download-upstream-fixtures && just test-conformance
 #   4. Fix any test fallout, then PR the sources.toml + manifest.toml + code changes
 
@@ -16,27 +20,34 @@ tag  = "conformance-corpus-v20261217-144327"
 [area.ouroboros-consensus]
 asset  = "ouroboros-consensus.tar.gz"
 target = "ouroboros-consensus"
+sha256 = "b748c8f0a985c8bdab6478187632584f5b6c3f9e843725fe3c7c8a2381b16b69"
 
 [area.cardano-ledger]
 asset  = "cardano-ledger.tar.gz"
 target = "cardano-ledger"
+sha256 = "29d3c1fd1946ba922f6f24d1f814cf37a8363afbc5f999e71bee822b168e1954"
 
 [area.cardano-node]
 asset  = "cardano-node.tar.gz"
 target = "cardano-node"
+sha256 = "1e8e6ed2191438d739389f6ba62a34e7f32febbe5def41abd5f7f812950e7879"
 
 [area.plutus]
 asset  = "plutus.tar.gz"
 target = "plutus"
+sha256 = "30db7acf2d5e819dd02580e7c35bf8f6f73a237991fd2eba9e0e79db36779021"
 
 [area.ledger-rules]
 asset  = "ledger-rules.tar.zst"
 target = "ledger-rules"
+sha256 = "43ced5ff50b2a9761794d58e18be41d8a6ae73f02b1f81ebe04ad27fdae917f8"
 
 [area.cardano-base]
 asset  = "cardano-base.tar.gz"
 target = "cardano-base"
+sha256 = "e104c08a6999f2408989bc6f0e47cf9776405b258f6e497d731187ef049d38ac"
 
 [area.mithril]
 asset  = "mithril.tar.gz"
 target = "mithril"
+sha256 = "1b8b7227a8f3bf3e0788408eb2625cf78294c3f90222aa6701ed13602bc5fcd5"

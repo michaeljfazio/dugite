@@ -26,7 +26,7 @@ just download-upstream-fixtures
 dugite-conformance test harness (DUGITE_REQUIRE_UPSTREAM=1)
 ```
 
-Upstream sources are pinned by commit SHA (or tag) in `tests/conformance/upstream/sources.toml`. The `regenerate-conformance-corpus` workflow consumes those pins, materialises the seven fixture areas into tarballs, and publishes them as assets of a single dugite GitHub release. Consumers (CI and local developers alike) then pin to that *release tag* via `tests/conformance/upstream/manifest.toml`, so a single fetch lands every fixture area at a known good combination. Tarballs are cached by content hash of `manifest.toml`, so bumping the tag invalidates the cache automatically.
+Upstream sources are pinned by commit SHA (or tag) in `tests/conformance/upstream/sources.toml`. The `regenerate-conformance-corpus` workflow consumes those pins, materialises the seven fixture areas into tarballs, and publishes them as assets of a single dugite GitHub release. Consumers (CI and local developers alike) then pin to that *release tag* via `tests/conformance/upstream/manifest.toml`, so a single fetch lands every fixture area at a known good combination. `manifest.toml` also pins the SHA-256 of every asset, and the downloader refuses to extract one that does not match. Tarballs are cached by content hash of `manifest.toml`, so bumping the tag invalidates the cache automatically.
 
 This two-level pinning separates "what upstream version we test against" (`sources.toml`, only changes when we want to bump) from "what corpus the test run consumed" (`manifest.toml`, deterministic and cacheable).
 
@@ -36,7 +36,7 @@ Fixtures land in `tests/conformance/upstream/fixtures/`, which is gitignored —
 
 | Area | Source | Coverage | Status |
 |---|---|---|---|
-| UPLC (Plutus) | IntersectMBO/plutus | 1009 evaluation cases, textual and flat (1915 tests) | passing — 2 vectors skipped (PV12 case-on-Data) |
+| UPLC (Plutus) | IntersectMBO/plutus | 1009 evaluation cases, textual and flat (1915 tests) | passing — skip list empty |
 | ouroboros-consensus | IntersectMBO/ouroboros-consensus | Block / header golden files per era | passing |
 | cardano-ledger | IntersectMBO/cardano-ledger | Genesis JSON, CDDL schema, golden transactions | passing |
 | cardano-node | IntersectMBO/cardano-node | Genesis spec files | passing |
@@ -57,19 +57,20 @@ coverage gap.
 
 **Source:** [IntersectMBO/plutus](https://github.com/IntersectMBO/plutus), pinned to tag `1.71.0.0` (the release cardano-node 11.2.4 builds against) in `sources.toml`.
 
-**What's validated:** 1009 evaluation test cases from `plutus-conformance/test-cases/uplc/evaluation/`. Each test case provides a UPLC program and the expected result (a term, a budget exhaustion, or a specific runtime error). The dugite-uplc CEK machine evaluates each program and the harness compares term-for-term, budget-for-budget against the expected output (`<name>.budget.expected`). Since plutus 1.71 most cases also ship a `.flat` encoding with a `.flat.expected` result; each is run as a second test, decoded with `Program::from_flat` (constr/case need program version 1.1.0, a free variable is a decode error), as upstream's harness does. `builtin/parser` and `term/parser` have no flat files upstream; anywhere else a missing `.flat` fails the build.
+**What's validated:** 1009 evaluation test cases from `plutus-conformance/test-cases/uplc/evaluation/`. Each test case provides a UPLC program and the expected result (a term, a budget exhaustion, or a specific runtime error). The dugite-uplc CEK machine evaluates each program and the harness compares term-for-term, budget-for-budget against the expected output (`<name>.budget.expected`). Since plutus 1.67 most cases also ship a `.flat` encoding with a `.flat.expected` result; each is run as a second test, decoded with `Program::from_flat` (constr/case need program version 1.1.0, a free variable is a decode error), as upstream's harness does. `builtin/parser` and `term/parser` have no flat files upstream; anywhere else a missing `.flat` fails the build.
 
-**Status:** 1911 of 1915 tests pass. The skip list (`crates/dugite-uplc/tests/conformance_skip.txt`) names two vectors, `term/constant-case/data/data-01` and `data-02` (both modes): case on `Data` is gated to protocol version 12 and program version 1.2.0 in plutus 1.71 (`defaultCaserBuiltinFor`), and dugite does not implement it yet. Everything else passes. The build script fails loudly if a skip entry names a directory that is not in the downloaded corpus, so a stale entry cannot silently hide a fix. The harness covers normalisation by evaluation (NbE) readback, per-builtin cost model wiring, CIP-122 bit ordering, BLS LE scalar handling with null augmentation, and BIP-340 `verify_raw` semantics (not the SHA-256-wrapped `verify`).
+**Status:** all 1915 tests pass (1009 textual, 906 flat) and the skip list (`crates/dugite-uplc/tests/conformance_skip.txt`) is empty. Both counts are pinned in `crates/dugite-uplc/conformance_support.rs`: a partial or stale corpus fails the build, and so does a missing one when `DUGITE_REQUIRE_UPSTREAM=1`. A skip-listed case still runs and its test fails when it passes; the build also fails on an entry that matches no case. The harness covers normalisation by evaluation (NbE) readback, per-builtin cost model wiring, CIP-122 bit ordering, BLS LE scalar handling with null augmentation, and BIP-340 `verify_raw` semantics (not the SHA-256-wrapped `verify`).
 
 > **This pin is version-coupled, not just a version bump.** The UPLC parser
 > (`syn::parser::parse_value_literal`) tracks the corpus's own semantics —
 > 1.66.0.0 reworked `builtin/constant/value` (`key-*` → `currencyID-*` /
 > `tokenID-*`) and changed non-canonical `value` literals from *normalised* to
-> *rejected*; 1.71.0.0 renamed the budget file, changed the parse-error sentinel
-> to `parse/decode error`, added the flat cases and re-costed the Value
+> *rejected*; 1.67.0.0 renamed the budget file, changed the parse-error sentinel
+> to `parse/decode error` and added the flat cases; 1.71.0.0 re-costed the Value
 > builtins (`DEFAULT` in `builtin/cost.rs` follows `builtinCostModelE`).
 > `sources.toml` and `manifest.toml` must therefore advance together; bumping
-> one alone breaks the suite.
+> one alone breaks the suite. A new corpus with more or fewer cases also needs
+> the counts in `conformance_support.rs` updated.
 
 **Replay locally:**
 
@@ -197,6 +198,8 @@ Every sub-second length a testnet uses (0.1 s, 0.2 s, 0.25 s, ...) loads exactly
 
 The `upstream-conformance` job in `.github/workflows/ci.yml` runs both the UPLC suite and the upstream tests with the `DUGITE_REQUIRE_UPSTREAM=1` environment variable set. This variable makes a missing fixture a hard failure rather than a silent skip — the gate exists specifically to stop the suite from quietly degrading to a no-op when something is wrong with the fixture cache or download.
 
+The node-diversity `ledger-rules` gate does not read this corpus; only the `upstream-conformance` job (and the coverage job) does.
+
 Fixture tarballs are cached on the CI runner, keyed by the SHA-256 content hash of `tests/conformance/upstream/manifest.toml`. Bumping `[release].tag` in that file invalidates the cache automatically; no separate cache-bust step is needed.
 
 ## Updating the corpus
@@ -205,7 +208,7 @@ To adopt a new upstream version:
 
 1. Edit `tests/conformance/upstream/sources.toml`, bumping the SHA (or tag for the `plutus` area) of the area you want to refresh.
 2. Run the `regenerate-conformance-corpus` workflow. It fires on **three** triggers: weekly cron (Sundays 02:00 UTC), manual dispatch (with optional per-area SHA/tag overrides patched into `sources.toml` for that run), and any push to `main` touching `sources.toml` or `scripts/regenerate-conformance-corpus/**`. It produces a new dugite release tagged `conformance-corpus-v<YYYYmmdd-HHMMSS>` with the seven tarballs plus a `corpus-manifest.json`.
-3. The workflow then **opens an adoption PR itself** (`chore/adopt-<NEW_TAG>`, titled `chore(conformance): adopt corpus <NEW_TAG>`) rewriting `[release].tag` in `manifest.toml`. This exists because the workflow used to publish releases nothing pointed at, and the pinned corpus silently drifted about two months stale. If you are adopting by hand, edit `[release].tag` yourself.
+3. The workflow then **opens an adoption PR itself** (`chore/adopt-<NEW_TAG>`, titled `chore(conformance): adopt corpus <NEW_TAG>`) rewriting `[release].tag` and every asset `sha256` in `manifest.toml` (`scripts/pin-conformance-manifest.py`). Opening the PR needs the repository setting "Allow GitHub Actions to create and approve pull requests"; without it the step fails after pushing the branch and prints the link to open the PR by hand. This exists because the workflow used to publish releases nothing pointed at, and the pinned corpus silently drifted about two months stale. If you are adopting by hand, download the release assets and run that script yourself.
 4. Run `just download-upstream-fixtures && just test-conformance` locally.
 5. Fix any test fallout, then commit the `sources.toml` + `manifest.toml` updates together with the code changes.
 
@@ -213,7 +216,7 @@ To iterate on a capture script without publishing a release, `just regenerate-co
 
 ### Currently pinned
 
-`[release].tag = "conformance-corpus-v20261128-084556"`, built from:
+`[release].tag = "conformance-corpus-v20261217-144327"`, built from:
 
 | Area | Pin |
 |---|---|

@@ -1,9 +1,10 @@
 //! Download the dugite upstream conformance corpus from a pinned GitHub release.
 //!
 //! Reads `tests/conformance/upstream/manifest.toml` to discover which release
-//! tag to pull from and which per-area assets to download. Extracts each asset
-//! into `tests/conformance/upstream/fixtures/<area>/`. Writes a SHA-256
-//! sentinel at `fixtures/MANIFEST_SHA256` once all areas succeed.
+//! tag to pull from and which per-area assets to download. Each asset must
+//! match the SHA-256 pinned for it there before it is extracted into
+//! `tests/conformance/upstream/fixtures/<area>/`. Writes a SHA-256 sentinel at
+//! `fixtures/MANIFEST_SHA256` once all areas succeed.
 //!
 //! Usage:
 //!   cargo xtask download-upstream-fixtures              # all areas
@@ -49,6 +50,8 @@ struct ReleasePin {
 struct AreaEntry {
     asset: String,
     target: String,
+    /// SHA-256 of the release asset, lowercase hex.
+    sha256: String,
 }
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -77,6 +80,11 @@ fn main() -> Result<()> {
         manifest.area.iter().collect()
     };
 
+    for (name, entry) in &areas {
+        check_digest_format(&entry.sha256)
+            .with_context(|| format!("Area '{name}' in manifest.toml"))?;
+    }
+
     let github_token = std::env::var("GITHUB_TOKEN").ok();
 
     for (name, entry) in &areas {
@@ -87,7 +95,7 @@ fn main() -> Result<()> {
         let target_dir = fixtures_root.join(&entry.target);
 
         eprintln!("==> Downloading area '{name}': {url}");
-        download_and_extract(&url, &target_dir, github_token.as_deref())
+        download_and_extract(&url, &entry.sha256, &target_dir, github_token.as_deref())
             .with_context(|| format!("Failed to fetch area '{name}'"))?;
         eprintln!("    {name}: extracted to {}", target_dir.display());
     }
@@ -126,20 +134,18 @@ fn workspace_root() -> PathBuf {
 }
 
 fn hex_sha256(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    to_hex(&Sha256::digest(data))
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The decompressor for a release asset, by its extension: `.tar.zst` or gzip.
 ///
 /// `.tar.zst` assets are written with `zstd --long`, so the decoder must accept a
 /// window larger than its 128 MiB default (ledger-rules: 9.7 GB of near-identical
-/// states, 1.6 GB as gzip, ~35 MB as long-window zstd).
+/// states, 1.6 GB as gzip, ~40 MB as long-window zstd).
 fn archive_decoder<'a, R: std::io::BufRead + 'a>(
     url: &str,
     reader: R,
@@ -155,7 +161,59 @@ fn archive_decoder<'a, R: std::io::BufRead + 'a>(
     }
 }
 
-fn download_and_extract(url: &str, target_dir: &Path, token: Option<&str>) -> Result<()> {
+fn download_and_extract(
+    url: &str,
+    sha256: &str,
+    target_dir: &Path,
+    token: Option<&str>,
+) -> Result<()> {
+    // Stream to a temp file (not an in-memory Vec) with HTTP-Range resume —
+    // some assets are hundreds of MB and a whole-body
+    // `.bytes()` read aborts on any mid-stream blip with "error decoding
+    // response body". 5 attempts, resuming from the last byte written.
+    let tmp = download_to_temp_with_resume(url, token, 5)?;
+    let result = verify_and_extract(&tmp, url, sha256, target_dir);
+    let _ = fs::remove_file(&tmp);
+    result
+}
+
+fn check_digest_format(sha256: &str) -> Result<()> {
+    if sha256.len() != 64
+        || !sha256
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        bail!("sha256 must be 64 lowercase hex digits, got {sha256:?}");
+    }
+    Ok(())
+}
+
+/// Extract `archive` into `target_dir`, only if its bytes have the digest the
+/// repository pins. A mismatch extracts nothing and leaves `target_dir` alone.
+fn verify_and_extract(archive: &Path, url: &str, sha256: &str, target_dir: &Path) -> Result<()> {
+    use std::io::{Read, Seek};
+
+    // One handle for both reads, so what is extracted is what was hashed.
+    let mut file =
+        fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file.read(&mut buf).context("hash the downloaded asset")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual = to_hex(&hasher.finalize());
+    if actual != sha256 {
+        bail!(
+            "SHA-256 mismatch for {url}: manifest.toml pins {sha256}, downloaded {actual}. \
+             Nothing was extracted."
+        );
+    }
+    file.rewind().context("rewind the downloaded asset")?;
+
     // Clear target dir to ensure no stale files remain.
     if target_dir.exists() {
         fs::remove_dir_all(target_dir)
@@ -164,20 +222,11 @@ fn download_and_extract(url: &str, target_dir: &Path, token: Option<&str>) -> Re
     fs::create_dir_all(target_dir)
         .with_context(|| format!("Cannot create {}", target_dir.display()))?;
 
-    // Stream to a temp file (not an in-memory Vec) with HTTP-Range resume —
-    // some assets are hundreds of MB and a whole-body
-    // `.bytes()` read aborts on any mid-stream blip with "error decoding
-    // response body". 5 attempts, resuming from the last byte written.
-    let tmp = download_to_temp_with_resume(url, token, 5)?;
-    let file = fs::File::open(&tmp).with_context(|| format!("open {}", tmp.display()))?;
     let decoded = archive_decoder(url, std::io::BufReader::new(file))?;
-    let mut archive = tar::Archive::new(decoded);
-    archive.set_overwrite(true);
-    let unpack = archive
-        .unpack(target_dir)
-        .with_context(|| format!("Cannot extract to {}", target_dir.display()));
-    let _ = fs::remove_file(&tmp);
-    unpack?;
+    let mut tar = tar::Archive::new(decoded);
+    tar.set_overwrite(true);
+    tar.unpack(target_dir)
+        .with_context(|| format!("Cannot extract to {}", target_dir.display()))?;
 
     let count = count_files(target_dir);
     eprintln!("    extracted {count} files");
@@ -200,7 +249,10 @@ fn download_to_temp_with_resume(
         .context("Cannot build HTTP client")?;
 
     let asset = url.rsplit('/').next().unwrap_or("fixture");
-    let tmp = std::env::temp_dir().join(format!("dugite-xtask-{asset}.download.tmp"));
+    let tmp = std::env::temp_dir().join(format!(
+        "dugite-xtask-{}-{asset}.download.tmp",
+        std::process::id()
+    ));
     let _ = fs::remove_file(&tmp);
 
     let mut written: u64 = 0;
@@ -338,5 +390,59 @@ mod archive_decoder_tests {
             .unwrap()
             .read_to_end(&mut Vec::new())
             .is_err());
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::{check_digest_format, hex_sha256, verify_and_extract, workspace_root, Manifest};
+    use std::fs;
+    use std::io::Write;
+    use std::path::Path;
+
+    fn tar_gz(path: &Path) -> String {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            Vec::new(),
+            flate2::Compression::fast(),
+        ));
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        header.set_mode(0o644);
+        tar.append_data(&mut header, "vector", &b"new"[..]).unwrap();
+        let bytes = tar.into_inner().unwrap().finish().unwrap();
+        fs::File::create(path).unwrap().write_all(&bytes).unwrap();
+        hex_sha256(&bytes)
+    }
+
+    #[test]
+    fn an_asset_with_the_wrong_digest_is_not_extracted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let archive = tmp.path().join("a.tar.gz");
+        let good = tar_gz(&archive);
+        let target = tmp.path().join("area");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("old"), "kept").unwrap();
+
+        let wrong = hex_sha256(b"something else");
+        let err = verify_and_extract(&archive, "https://x/a.tar.gz", &wrong, &target)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SHA-256 mismatch"), "{err}");
+        assert!(!target.join("vector").exists());
+        assert!(target.join("old").exists());
+
+        verify_and_extract(&archive, "https://x/a.tar.gz", &good, &target).unwrap();
+        assert_eq!(fs::read(target.join("vector")).unwrap(), b"new");
+        assert!(!target.join("old").exists());
+    }
+
+    #[test]
+    fn the_repository_manifest_pins_a_digest_for_every_area() {
+        let path = workspace_root().join("tests/conformance/upstream/manifest.toml");
+        let manifest: Manifest = toml::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(manifest.area.len(), 7);
+        for (name, area) in &manifest.area {
+            check_digest_format(&area.sha256).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
     }
 }

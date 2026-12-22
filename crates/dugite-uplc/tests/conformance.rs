@@ -36,6 +36,9 @@
 // the dead-code warning unconditionally for this test binary.
 #![allow(dead_code)]
 
+#[path = "../conformance_support.rs"]
+mod support;
+
 use dugite_uplc::builtin::semantics::{CaserBuiltin, SemanticsVariant, DIJKSTRA_PV};
 use dugite_uplc::machine::cost::BudgetTracker;
 use dugite_uplc::machine::env::Env;
