@@ -908,7 +908,8 @@ struct PoolStakeFraction {
 /// ouroboros-consensus `Shelley/Ledger/Query.hs` answers it with a `PoolDistr`
 /// (`cardano-ledger` `State/PoolDistr.hs`): `array(2) [Map (KeyHash StakePool)
 /// IndividualPoolStake, NonZero Coin]`, where `IndividualPoolStake` is `array(3)
-/// [Rational, CompactCoin, VRFVerKeyHash]` and a `Rational` is `tag(30) [n, d]`. A
+/// [Rational, CompactCoin, VRFVerKeyHash]` and a `Rational` is `tag(30) [n, d]`. From
+/// protocol version 12 a pool that registered a BLS key has it as a fourth field. A
 /// `QueryIfCurrent` success is wrapped in `array(1)`.
 ///
 /// Every field is required to be what it should: a reply that is not a `PoolDistr` is
@@ -935,8 +936,9 @@ fn parse_pool_distr(raw: &[u8]) -> Result<Vec<PoolStakeFraction>> {
     let mut read_entry = |d: &mut minicbor::Decoder<'_>| -> Result<()> {
         let key = d.bytes().map_err(|_| bad("pool id"))?;
         let pool_id: [u8; 28] = key.try_into().map_err(|_| bad("pool id is not 28 bytes"))?;
-        if d.array().map_err(|_| bad("IndividualPoolStake"))? != Some(3) {
-            return Err(bad("IndividualPoolStake is not array(3)"));
+        let fields = d.array().map_err(|_| bad("IndividualPoolStake"))?;
+        if !matches!(fields, Some(3 | 4)) {
+            return Err(bad("IndividualPoolStake is not array(3) or array(4)"));
         }
         if d.tag().map_err(|_| bad("rational tag"))?.as_u64() != 30 {
             return Err(bad("stake fraction is not tag 30"));
@@ -951,6 +953,9 @@ fn parse_pool_distr(raw: &[u8]) -> Result<Vec<PoolStakeFraction>> {
         }
         d.u64().map_err(|_| bad("pool stake"))?;
         d.bytes().map_err(|_| bad("VRF key hash"))?;
+        if fields == Some(4) {
+            d.skip().map_err(|_| bad("BLS key"))?;
+        }
         entries.push(PoolStakeFraction {
             pool_id,
             numerator,
@@ -1264,6 +1269,7 @@ fn era_name(era: u32) -> &'static str {
         4 => "Alonzo",
         5 => "Babbage",
         6 => "Conway",
+        7 => "Dijkstra",
         _ => "Unknown",
     }
 }
@@ -4851,7 +4857,8 @@ mod tests {
         assert_eq!(era_name(4), "Alonzo");
         assert_eq!(era_name(5), "Babbage");
         assert_eq!(era_name(6), "Conway");
-        assert_eq!(era_name(7), "Unknown");
+        assert_eq!(era_name(7), "Dijkstra");
+        assert_eq!(era_name(8), "Unknown");
         assert_eq!(era_name(99), "Unknown");
     }
 
@@ -5001,6 +5008,50 @@ mod tests {
         assert_eq!(nonces.candidate, Some([0xBB; 32]));
         assert_eq!(nonces.evolving, Some([0xCC; 32]));
         assert_eq!(nonces.previous_lab, Some([0xEE; 32]));
+    }
+
+    /// cardano-ledger `State/PoolDistr.hs`: `encodeListLen $ case blsKey of SJust _ -> 4;
+    /// SNothing -> 3`, the key itself a `StrictMaybe`, `array(1) [bytes]`. One reply can hold
+    /// both kinds of pool.
+    #[test]
+    fn parse_pool_distr_reads_entries_with_and_without_a_bls_key() {
+        let reply = |second_len: u8, second_extra: &[u8]| {
+            let entry = |id: u8, len: u8, numerator: u8, extra: &[u8]| {
+                let mut e = vec![0x58, 28];
+                e.extend([id; 28]);
+                e.extend([
+                    0x80 | len,
+                    0xd8,
+                    30,
+                    0x82,
+                    numerator,
+                    4,
+                    numerator,
+                    0x58,
+                    32,
+                ]);
+                e.extend([0xa1; 32]);
+                e.extend(extra);
+                e
+            };
+            let mut raw = vec![0x82, 4, 0x81, 0x82, 0xa3];
+            raw.extend(entry(0x11, 3, 1, &[]));
+            raw.extend(entry(0x22, second_len, 2, second_extra));
+            raw.extend(entry(0x33, 3, 1, &[]));
+            raw.push(4);
+            raw
+        };
+        let bls = [&[0x81, 0x58, 96][..], &[0xb1; 96]].concat();
+        let pools: Vec<_> = parse_pool_distr(&reply(4, &bls))
+            .unwrap()
+            .iter()
+            .map(|p| (p.pool_id[0], p.numerator, p.denominator))
+            .collect();
+        assert_eq!(pools, [(0x11, 1, 4), (0x22, 2, 4), (0x33, 1, 4)]);
+        // Neither a fourth field without its count nor a count without the field.
+        assert!(parse_pool_distr(&reply(3, &bls)).is_err());
+        assert!(parse_pool_distr(&reply(4, &[])).is_err());
+        assert!(parse_pool_distr(&reply(5, &[&bls[..], &[0]].concat())).is_err());
     }
 
     // ── Task 3: Stake Snapshot Parser ───────────────────────────────────────
@@ -5259,8 +5310,8 @@ mod tests {
 
     #[test]
     fn test_era_name_unknown_values() {
-        // Any value >= 7 must return "Unknown"
-        for era in [7u32, 8, 100, u32::MAX] {
+        // Any value >= 8 must return "Unknown"
+        for era in [8u32, 100, u32::MAX] {
             assert_eq!(era_name(era), "Unknown", "era {era} should be Unknown");
         }
     }
