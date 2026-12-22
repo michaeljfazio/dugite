@@ -1912,7 +1912,6 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         // Config: re-applied on every start and on every snapshot adoption.
         genesis_config: _,
         phase2_apply_horizon: _,
-        cached_validation_registry: _,
     } = state;
 }
 
