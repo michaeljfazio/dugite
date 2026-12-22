@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::time::Duration;
 
 /// In the child: the directory the parent passed. `None` in the parent.
 pub(crate) fn child_dir() -> Option<PathBuf> {
@@ -55,4 +56,34 @@ pub(crate) fn set_limit(soft: libc::rlim_t, hard: libc::rlim_t) {
     // SAFETY: setrlimit(2) reads the struct it is given.
     let result = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) };
     assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// Set the limit so that no file can be opened. Returns the soft and hard limit
+/// there were.
+pub(crate) fn use_up_descriptors() -> (libc::rlim_t, libc::rlim_t) {
+    let before = limit();
+    // The lowest free descriptor is the one the next open would get.
+    let free = {
+        use std::os::fd::AsRawFd;
+        let probe = std::fs::File::open("/dev/null").unwrap();
+        probe.as_raw_fd() as libc::rlim_t
+    };
+    set_limit(free, before.1);
+    let error = std::fs::File::open("/dev/null").unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+    before
+}
+
+/// CPU time this process has used.
+pub(crate) fn cpu_time() -> Duration {
+    // SAFETY: getrusage(2) fills the zeroed struct it is given.
+    let usage = unsafe {
+        let mut usage: libc::rusage = std::mem::zeroed();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+        usage
+    };
+    let time = |t: libc::timeval| {
+        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
+    };
+    time(usage.ru_utime) + time(usage.ru_stime)
 }

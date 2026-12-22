@@ -1,3 +1,4 @@
+use crate::accept::{AcceptFailures, LogLimit};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -8,7 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 /// Duration in seconds after which the node is considered "stalled" if no blocks received
 /// and sync progress is below 99%.
@@ -2861,14 +2862,6 @@ const GRACE: Duration = Duration::from_millis(10);
 /// The size of a request, up to the empty line. Prometheus sends a few hundred
 /// bytes; a proxy in between can add some.
 const MAX_REQUEST_SIZE: usize = 8 * 1024;
-/// The pause after `accept` failed for a reason that lasts, such as no free file
-/// descriptor. On Linux the connection still waits, so without a pause the next
-/// call fails at once. macOS closes the connection, and each further call would
-/// lose another one.
-const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
-/// The time between two log lines on the same matter: a remote party decides how
-/// often it happens.
-const LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// The open connections, the oldest first.
 #[derive(Default)]
@@ -2931,35 +2924,6 @@ impl Drop for Place {
     }
 }
 
-/// Lets a log line through once per [`LOG_INTERVAL`] and counts the others.
-#[derive(Default)]
-struct LogLimit {
-    last: Option<Instant>,
-    left_out: u64,
-}
-
-impl LogLimit {
-    /// The number of lines left out since the last one, if this one is due.
-    fn due(&mut self) -> Option<u64> {
-        if self.last.is_some_and(|last| last.elapsed() < LOG_INTERVAL) {
-            self.left_out += 1;
-            return None;
-        }
-        self.last = Some(Instant::now());
-        Some(std::mem::take(&mut self.left_out))
-    }
-}
-
-/// Whether `accept` failed because of the one connection it was to return. The
-/// next call then returns the next connection.
-fn is_of_one_connection(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
-    matches!(
-        error.kind(),
-        ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted
-    )
-}
-
 /// Run the metrics HTTP server accept loop on an already-bound listener.
 ///
 /// Responds to each request with Prometheus-format metrics, health endpoints,
@@ -3004,30 +2968,16 @@ async fn accept_loop(
     let respond = Arc::new(respond);
     let mut stop = std::pin::pin!(stop);
     let mut at_limit = LogLimit::default();
-    let mut failures = LogLimit::default();
-    let mut pause = Duration::ZERO;
+    let mut failures = AcceptFailures::new("metrics");
     let mut next_id = 0;
 
     loop {
         tokio::select! {
-            accept_result = async {
-                // Even a sleep of zero waits for the next tick of the timer, 1 ms.
-                if !pause.is_zero() {
-                    tokio::time::sleep(std::mem::take(&mut pause)).await;
-                }
-                listener.accept().await
-            } => {
+            accept_result = failures.pause_before(listener.accept()) => {
                 let (stream, peer) = match accept_result {
                     Ok(conn) => conn,
-                    Err(e) if is_of_one_connection(&e) => {
-                        debug!("Metrics connection ended before it was accepted: {e}");
-                        continue;
-                    }
                     Err(e) => {
-                        if let Some(left_out) = failures.due() {
-                            error!(left_out, "Metrics server cannot accept connections: {e}");
-                        }
-                        pause = ACCEPT_PAUSE;
+                        failures.note(&e);
                         continue;
                     }
                 };

@@ -237,20 +237,6 @@ fn idle_metrics_connections_leave_the_node_file_descriptors() {
     drop(connections);
 }
 
-/// CPU time this process has used.
-fn cpu_time() -> Duration {
-    // SAFETY: getrusage(2) fills the zeroed struct it is given.
-    let usage = unsafe {
-        let mut usage: libc::rusage = std::mem::zeroed();
-        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
-        usage
-    };
-    let time = |t: libc::timeval| {
-        Duration::from_secs(t.tv_sec as u64) + Duration::from_micros(t.tv_usec as u64)
-    };
-    time(usage.ru_utime) + time(usage.ru_stime)
-}
-
 /// With no file descriptor left, `accept` fails for as long as a connection
 /// waits. On Linux that must cost no CPU time. macOS closes the connection for
 /// which it had none, so there the pause keeps the others.
@@ -269,23 +255,13 @@ fn without_file_descriptors_the_listener_waits_and_then_goes_on() {
         let (domain, kind) = (socket2::Domain::IPV4, socket2::Type::STREAM);
         socket2::Socket::new(domain, kind, None).unwrap()
     });
-    let (soft, hard) = child_test::limit();
-    // The lowest free descriptor is the one the next open would get.
-    let free = {
-        use std::os::fd::AsRawFd;
-        let probe = std::fs::File::open("/dev/null").unwrap();
-        probe.as_raw_fd() as libc::rlim_t
-    };
-    child_test::set_limit(free, hard);
-    let error = std::fs::File::open("/dev/null").unwrap_err();
-    assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
-
+    let (soft, hard) = child_test::use_up_descriptors();
     for client in &clients {
         client.connect(&address(server.port).into()).unwrap();
     }
-    let before = cpu_time();
+    let before = child_test::cpu_time();
     std::thread::sleep(Duration::from_secs(2));
-    let used = cpu_time() - before;
+    let used = child_test::cpu_time() - before;
     child_test::set_limit(soft, hard);
     assert!(
         used < Duration::from_millis(300),
@@ -502,27 +478,6 @@ async fn a_new_connection_has_a_moment_to_send_its_request() {
         open(17 + expected);
     }
     assert_eq!(room(), Some(17), "all are new: the oldest silent one");
-}
-
-#[test]
-fn only_an_error_of_one_connection_is_passed_over_without_a_pause() {
-    let is = |code| is_of_one_connection(&std::io::Error::from_raw_os_error(code));
-    assert!(is(libc::ECONNABORTED) && is(libc::ECONNRESET) && is(libc::EINTR));
-    for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
-        assert!(!is(code), "{code}");
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_repeated_log_line_is_left_out_for_a_minute() {
-    let mut limit = LogLimit::default();
-    assert_eq!(limit.due(), Some(0));
-    assert_eq!(limit.due(), None);
-    tokio::time::advance(Duration::from_secs(59)).await;
-    assert_eq!(limit.due(), None);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    assert_eq!(limit.due(), Some(2));
-    assert_eq!(limit.due(), None);
 }
 
 /// On loopback only this host can connect, on the unspecified address every one.

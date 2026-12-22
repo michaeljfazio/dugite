@@ -326,6 +326,11 @@ and again for those still in their handshake.
 
 The gRPC server has no limit on connections and is not counted.
 
+If the node still runs out of descriptors, it logs `Cannot accept connections,
+trying again every second`, at most once a minute for each of `server=N2N`, `N2C`
+and `metrics`. Connections it has keep running, and new ones are accepted once a
+descriptor is free. cardano-node ends when it cannot accept a connection.
+
 ### Disk space
 
 Cardano databases grow continuously. Approximate sizes:
