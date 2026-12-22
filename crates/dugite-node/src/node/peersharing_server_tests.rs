@@ -1,0 +1,289 @@
+//! What we answer to a peer that asks for addresses.
+//!
+//! cardano-node answers from its known peers, afresh for each request, with
+//! those that satisfy `getPeerSharingResponsePeers` (ouroboros-network 2.1.1.0
+//! `State/KnownPeers.hs` L580-593):
+//!
+//! ```haskell
+//! KnownPeerInfo
+//!   { knownPeerAdvertise        = SJust DoAdvertisePeer
+//!   , knownSuccessfulConnection = True
+//!   , knownPeerFailCount        = 0
+//!   } -> True
+//! ```
+//!
+//! The flag is `DoAdvertisePeer` for a local root that the operator advertises
+//! and for a peer learned from another one. It is `DoNotAdvertisePeer` for
+//! bootstrap and big ledger peers, and not set for the other ledger peers.
+//!
+//! These tests ask over a real connection. The peers we know have public
+//! addresses, so their connections are not real.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use dugite_network::protocol::peersharing::{decode_message, encode_message, PeerSharingMessage};
+use dugite_network::MuxChannel;
+
+use super::connection_lifecycle::tests::servers_peer_manager;
+use super::connection_lifecycle::ConnectionLifecycleManager;
+use super::networking::{LocalRootGroupInfo, NodePeerManager};
+use super::peer_connection::PeerConnection;
+
+const MAGIC: u64 = 764_824_073;
+
+fn addr(s: &str) -> SocketAddr {
+    s.parse().unwrap()
+}
+
+fn addrs<const N: usize>(list: [&str; N]) -> BTreeSet<SocketAddr> {
+    list.map(addr).into()
+}
+
+struct Net {
+    lc: ConnectionLifecycleManager,
+    /// The end of the peer that asks.
+    remote: PeerConnection,
+    client: MuxChannel,
+}
+
+/// A connection we opened (`outbound`) or the peer did, with peer sharing on or
+/// off at each end.
+async fn net(outbound: bool, ours: bool, theirs: bool) -> Net {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listens = listener.local_addr().unwrap();
+    let (dials, accepts) = if outbound {
+        (ours, theirs)
+    } else {
+        (theirs, ours)
+    };
+    let (dialled, (peer, accepted)) = tokio::join!(
+        PeerConnection::connect(listens, MAGIC, false, dials, None, None),
+        async {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let conn = PeerConnection::accept(stream, peer, MAGIC, false, accepts).await;
+            (peer, conn.unwrap())
+        }
+    );
+    let dialled = dialled.unwrap();
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let shared = servers_peer_manager(&lc);
+    let mut pm = shared.write().await;
+    let mut remote = if outbound {
+        lc.register_warm_connection(listens, dialled, 1.0, &mut pm)
+            .unwrap();
+        accepted
+    } else {
+        lc.register_inbound_connection(peer, accepted, 1.0, &mut pm)
+            .await
+            .unwrap();
+        dialled
+    };
+    drop(pm);
+    let client = remote.peersharing_client_channel.take().unwrap();
+    Net { lc, remote, client }
+}
+
+impl Net {
+    async fn pm<R>(&self, f: impl FnOnce(&mut NodePeerManager) -> R) -> R {
+        let shared = servers_peer_manager(&self.lc);
+        let mut pm = shared.write().await;
+        f(&mut pm)
+    }
+
+    /// We dial this peer, and it accepts.
+    async fn dial(&mut self, peer: &str) {
+        let peer = addr(peer);
+        let shared = servers_peer_manager(&self.lc);
+        let mut pm = shared.write().await;
+        let conn = PeerConnection::fake_with_hot_channels(peer);
+        self.lc
+            .register_warm_connection(peer, conn, 1.0, &mut pm)
+            .unwrap();
+    }
+
+    /// This peer dials us.
+    async fn dialled_by(&mut self, peer: &str) {
+        let peer = addr(peer);
+        let shared = servers_peer_manager(&self.lc);
+        let mut pm = shared.write().await;
+        let conn = PeerConnection::fake_with_hot_channels(peer);
+        self.lc
+            .register_inbound_connection(peer, conn, 1.0, &mut pm)
+            .await
+            .unwrap();
+    }
+
+    /// Another peer told us of this one, and we dialled it.
+    async fn learn_and_dial(&mut self, peer: &str) {
+        self.pm(|pm| pm.add_shared_peer(addr(peer))).await;
+        self.dial(peer).await;
+    }
+
+    async fn local_root(&self, name: &str, advertise: bool, members: &[&str]) {
+        let group = LocalRootGroupInfo {
+            name: name.into(),
+            addrs: members.iter().map(|a| addr(a)).collect(),
+            hot_valency: 1,
+            warm_valency: 1,
+            diffusion_mode: None,
+            behind_firewall: false,
+            advertise,
+            trustable: false,
+        };
+        self.pm(|pm| pm.add_local_root_group(group)).await;
+    }
+
+    /// The answer to `MsgShareRequest amount`, `None` if the connection ends.
+    async fn ask_in_order(&mut self, amount: u8) -> Option<Vec<SocketAddr>> {
+        let request = encode_message(&PeerSharingMessage::MsgShareRequest(amount));
+        self.client.send(request).await.unwrap();
+        // `recv` does not end with the connection.
+        let remote = &self.remote;
+        let ended = async {
+            while remote.is_alive() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let answer = tokio::select! {
+            biased;
+            answer = self.client.recv() => answer.unwrap(),
+            () = ended => return None,
+            () = tokio::time::sleep(Duration::from_secs(20)) => {
+                panic!("neither an answer nor the end of the connection")
+            }
+        };
+        match decode_message(&answer).unwrap() {
+            PeerSharingMessage::MsgSharePeers(peers) => Some(peers),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn ask(&mut self) -> BTreeSet<SocketAddr> {
+        let peers = self.ask_in_order(255).await.expect("the connection ended");
+        peers.into_iter().collect()
+    }
+}
+
+/// `advertise: false` hides the host, not one of its ports: a block producer
+/// that dials its relay comes from another one. Another node behind the same
+/// address is hidden with it.
+#[tokio::test]
+async fn a_local_root_that_is_not_advertised_is_not_shared_from_any_port() {
+    let mut net = net(false, true, true).await;
+    net.local_root("hidden", false, &["1.2.3.4:3001", "[2a00:1450::4]:3001"])
+        .await;
+    net.dial("1.2.3.4:3001").await;
+    net.dialled_by("1.2.3.4:50123").await;
+    net.dialled_by("[2a00:1450::4]:50123").await;
+    net.dialled_by("[::ffff:1.2.3.4]:50124").await;
+    net.learn_and_dial("1.2.3.4:4000").await;
+    net.learn_and_dial("[2a00:1450::4]:4000").await;
+    net.learn_and_dial("[::ffff:1.2.3.4]:4001").await;
+    net.learn_and_dial("5.6.7.8:3001").await;
+    assert_eq!(net.ask().await, addrs(["5.6.7.8:3001"]));
+}
+
+/// The operator advertises one of two nodes behind an address, and not the
+/// other.
+#[tokio::test]
+async fn an_advertised_local_root_is_shared_beside_a_hidden_one() {
+    let mut net = net(false, true, true).await;
+    net.local_root("hidden", false, &["1.2.3.4:3001", "1.2.3.5:3001"])
+        .await;
+    net.local_root("shown", true, &["1.2.3.4:3002", "1.2.3.5:3001"])
+        .await;
+    for peer in ["1.2.3.4:3001", "1.2.3.4:3002", "1.2.3.5:3001"] {
+        net.dial(peer).await;
+    }
+    assert_eq!(net.ask().await, addrs(["1.2.3.4:3002"]));
+}
+
+/// The port a peer dials from need not be the one it listens on. It is shared
+/// at an address where we have reached it.
+#[tokio::test]
+async fn a_peer_that_dialled_us_is_shared_only_where_we_reached_it() {
+    let mut net = net(false, true, true).await;
+    net.dialled_by("5.6.7.8:50123").await;
+    assert_eq!(net.ask().await, addrs([]));
+    net.learn_and_dial("5.6.7.8:3001").await;
+    assert_eq!(net.ask().await, addrs(["5.6.7.8:3001"]));
+}
+
+/// One connection, one run of the protocol, and a new list for each request.
+#[tokio::test]
+async fn the_list_is_made_for_each_request() {
+    let mut net = net(false, true, true).await;
+    assert_eq!(net.ask().await, addrs([]));
+    net.learn_and_dial("5.6.7.8:3001").await;
+    net.learn_and_dial("5.6.7.9:3001").await;
+    assert_eq!(net.ask().await, addrs(["5.6.7.8:3001", "5.6.7.9:3001"]));
+    net.pm(|pm| pm.peer_failed(&addr("5.6.7.8:3001"))).await;
+    assert_eq!(net.ask().await, addrs(["5.6.7.9:3001"]));
+    // The operator hides it.
+    net.local_root("hidden", false, &["5.6.7.9:3001"]).await;
+    assert_eq!(net.ask().await, addrs([]));
+}
+
+/// The advertise flag by the origin of a peer. We reached all of them but one.
+#[tokio::test]
+async fn only_advertised_peers_that_we_reached_are_shared() {
+    let mut net = net(false, true, true).await;
+    net.local_root("shown", true, &["1.1.1.1:3001"]).await;
+    net.pm(|pm| {
+        pm.add_shared_peer(addr("1.1.1.2:3001"));
+        pm.add_shared_peer(addr("1.1.1.3:3001"));
+        pm.add_ledger_peer(addr("1.1.1.4:3001"));
+        pm.add_ledger_peer(addr("1.1.1.5:3001"));
+        pm.add_big_ledger_peer(addr("1.1.1.5:3001"));
+        pm.add_shared_peer(addr("1.1.1.6:3001"));
+        pm.add_big_ledger_peer(addr("1.1.1.6:3001"));
+        pm.add_config_peer(addr("1.1.1.7:3001"));
+        pm.add_shared_peer(addr("1.1.1.8:3001"));
+        pm.add_bootstrap_peer(addr("1.1.1.8:3001"));
+    })
+    .await;
+    for n in [1, 2, 4, 5, 6, 7, 8] {
+        net.dial(&format!("1.1.1.{n}:3001")).await;
+    }
+    assert_eq!(net.ask().await, addrs(["1.1.1.1:3001", "1.1.1.2:3001"]));
+}
+
+/// At most 10 at a time (`ps_POLICY_PEER_SHARE_MAX_PEERS`), and the same ones
+/// to whoever asks again, so that asking often does not list all we know
+/// (`ps_POLICY_PEER_SHARE_STICKY_TIME`, ouroboros-network 2.1.1.0
+/// `PeerSharing.hs` L164-174).
+#[tokio::test]
+async fn asking_again_does_not_give_more_than_ten() {
+    let mut net = net(false, true, true).await;
+    for n in 1..=30 {
+        net.learn_and_dial(&format!("1.1.1.{n}:3001")).await;
+    }
+    let first = net.ask_in_order(255).await.unwrap();
+    assert_eq!(first.len(), 10);
+    for _ in 0..5 {
+        assert_eq!(net.ask_in_order(255).await.unwrap(), first);
+    }
+    assert_eq!(net.ask_in_order(3).await.unwrap(), first[..3]);
+    assert!(net.ask_in_order(0).await.unwrap().is_empty());
+}
+
+/// Unless both sides agreed on peer sharing, the connection does not have it,
+/// as in cardano-node (cardano-diffusion 1.4.1.0 `NodeToNode.hs` L324-333),
+/// whose mux ends a connection on which bytes of an unknown mini-protocol
+/// arrive.
+#[tokio::test]
+async fn a_request_is_answered_only_if_both_sides_share() {
+    for outbound in [true, false] {
+        for (ours, theirs) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut net = net(outbound, ours, theirs).await;
+            let answered = net.ask_in_order(8).await.is_some();
+            let agreed = ours && theirs;
+            assert_eq!(
+                answered, agreed,
+                "outbound {outbound}, ours {ours}, theirs {theirs}"
+            );
+        }
+    }
+}

@@ -7541,6 +7541,13 @@ pub(crate) mod tests {
         .await
     }
 
+    /// The peer manager that the servers of `lc` read.
+    pub(crate) fn servers_peer_manager(
+        lc: &ConnectionLifecycleManager,
+    ) -> Arc<RwLock<NodePeerManager>> {
+        lc.peer_manager_for_servers.clone()
+    }
+
     /// A lifecycle manager whose ChainSync client runs on these stores and
     /// peer registry, with security parameter `k` and the LoE on or off.
     pub(crate) fn lifecycle_on(
