@@ -12192,6 +12192,13 @@ impl Node {
                     if let Some((cred, pool_id)) =
                         parse_genesis_delegation(stake_cred_hex, pool_id_hex)
                     {
+                        // As cardano-node: `error $ delegationInvariantMsg`
+                        // (cardano-ledger `Shelley/Transition.hs` L299, L586).
+                        assert!(
+                            ledger.certs.pool_params.contains_key(&pool_id),
+                            "Shelley genesis delegates stake key {stake_cred_hex} to pool \
+                             {pool_id_hex}, which the genesis does not register"
+                        );
                         ledger.seed_genesis_delegation(cred, pool_id);
                     }
                 }

@@ -1413,6 +1413,20 @@ impl StakeSnapshot {
             total_active_stake: self.pool_stake.values().map(|s| s.0).sum(),
         })
     }
+
+    /// The pools of this snapshot's `PoolDistr`: those registered when it was taken.
+    ///
+    /// Haskell builds `ssStakePoolsSnapShot` by mapping over `psStakePools`
+    /// (cardano-ledger 8af7a3a915a2, `State/SnapShots.hs` L615, L626-628), so stake
+    /// delegated to an unregistered pool gives no entry. It still counts in
+    /// `ssTotalActiveStake`, the denominator: sum `pool_stake` for that, not this.
+    ///
+    /// No valid chain has such a delegation (DELEG refuses it, POOLREAP clears it).
+    pub fn pool_distr(&self) -> impl Iterator<Item = (&Hash28, Lovelace, &PoolRegistration)> {
+        self.pool_stake
+            .iter()
+            .filter_map(|(id, stake)| Some((id, *stake, self.pool_params.get(id)?)))
+    }
 }
 
 /// A snapshot of the stake distribution at an epoch boundary.
@@ -1914,23 +1928,19 @@ impl LedgerState {
         // Vote delegations
         gov.vote_delegations = vote_delegations_map.into_iter().collect();
 
-        // `drepDelegs`, rebuilt from the forward map rather than decoded.
+        // The live registry's `drepDelegs`, rebuilt from the forward map (#1084).
         //
-        // The importer SKIPS `DRepState`'s 4th CBOR field (the delegator set)
-        // and a comment claimed it was "reconstructed from DState accounts".
-        // Nothing reconstructed it — a field with no writer, so every imported
-        // node had an empty set and a later deregistration cleared nothing
-        // (#1084, and #1067's shape: the import path silently dropping a record
-        // while looking authoritative).
+        // The decoder does read the set (`HaskellDRepState::delegators`), and the
+        // imported pulser's frozen DReps use it as decoded. Here it is rebuilt.
         //
-        // Rebuilding is EXACT here, and only here. From protocol version 10 the
+        // Rebuilding is EXACT from protocol version 10 on. There the
         // hard-fork rule `updateDRepDelegations` reindexes every set from the
         // accounts map, and PV10+ delegation processing keeps the two in step,
         // so `delegs` and the forward map agree by construction. Below PV10
         // they do NOT — ledger #4772 leaves stale entries — but a Mithril
         // snapshot tracks the live chain, and preprod and mainnet are both past
-        // that fork. Decoding the set would be strictly better and is the right
-        // change if a PV9 snapshot ever has to be imported.
+        // that fork. If a PV9 snapshot ever has to be imported, take the decoded
+        // set instead.
         for (stake_cred, drep) in gov.vote_delegations.iter() {
             if let Some(target) = drep.credential_hash32() {
                 if let Some(state) = gov.dreps.get_mut(&target) {

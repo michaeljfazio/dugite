@@ -919,6 +919,10 @@ impl LedgerState {
     /// without a mark happens only in tests. Without this, SPO voting stake there
     /// would be empty, and every test asserting that an action does NOT ratify
     /// would pass for lack of stake.
+    ///
+    /// Every pool delegated to is given a registration, because DELEG accepts no
+    /// other: tests that delegate without registering the pool stand for a chain on
+    /// which it is registered.
     #[allow(dead_code)]
     pub(crate) fn stand_in_snap(&mut self) {
         if self.epochs.snapshots.mark.is_some() {
@@ -929,6 +933,25 @@ impl LedgerState {
             let stake = credential_stake_from(cred, &self.certs);
             mark.pool_stake.entry(*pool).or_insert(Lovelace(0)).0 += stake;
         }
+        let mut registered = std::collections::HashMap::clone(&self.certs.pool_params);
+        for pool in mark.pool_stake.keys() {
+            registered
+                .entry(*pool)
+                .or_insert_with(|| super::PoolRegistration {
+                    pool_id: *pool,
+                    vrf_keyhash: Hash32::ZERO,
+                    pledge: Lovelace(0),
+                    cost: Lovelace(0),
+                    margin_numerator: 0,
+                    margin_denominator: 1,
+                    reward_account: Vec::new(),
+                    owners: Vec::new(),
+                    relays: Vec::new(),
+                    metadata_url: None,
+                    metadata_hash: None,
+                });
+        }
+        mark.pool_params = Arc::new(registered);
         self.epochs.snapshots.mark = Some(mark);
     }
 
@@ -1894,16 +1917,18 @@ fn build_voting_stake_pool_distr(
     certs: &CertSubState,
     proposal_deposits: &ImblHashMap<Hash32, u64>,
 ) -> VotingStakePoolDistr {
-    let mut individual: ImblOrdMap<Hash28, u64> = epochs
-        .snapshots
-        .mark
+    let mark = epochs.snapshots.mark.as_ref();
+    let mut individual: ImblOrdMap<Hash28, u64> = mark
         .iter()
-        .flat_map(|mark| mark.pool_stake.iter())
-        .map(|(pool, stake)| (*pool, stake.0))
+        .flat_map(|mark| mark.pool_distr())
+        .map(|(pool, stake, _)| (*pool, stake.0))
         .collect();
-    let mut total = individual
-        .values()
-        .fold(0u64, |acc, s| acc.saturating_add(*s))
+    // `ssTotalActiveStake`, which is wider than the sum of `individual`: see
+    // `StakeSnapshot::pool_distr`.
+    let mut total = mark
+        .iter()
+        .flat_map(|mark| mark.pool_stake.values())
+        .fold(0u64, |acc, s| acc.saturating_add(s.0))
         .max(1);
 
     for (cred, deposit) in proposal_deposits {
@@ -4572,6 +4597,47 @@ mod tests {
     use dugite_primitives::value::Lovelace;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+
+    fn registered_pool(pool_id: Hash28) -> PoolRegistration {
+        PoolRegistration {
+            pool_id,
+            vrf_keyhash: Hash32::from_bytes([1; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(0),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: vec![0xe0; 29],
+            owners: vec![],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+        }
+    }
+
+    /// `ssStakePoolsSnapShot` maps over `psStakePools`, so stake delegated to a pool
+    /// that is not registered gives no entry, while `ssTotalActiveStake` counts it
+    /// (cardano-ledger 8af7a3a915a2, `State/SnapShots.hs` L615, L626-630).
+    #[test]
+    fn an_unregistered_pool_is_in_the_voting_total_but_not_in_the_distribution() {
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        let (kept, dangling) = (Hash28::from_bytes([1; 28]), Hash28::from_bytes([2; 28]));
+        let (cred, stray) = (Hash32::from_bytes([3; 32]), Hash32::from_bytes([4; 32]));
+        let mut mark = StakeSnapshot::empty(EpochNo(1));
+        mark.pool_stake = [(kept, Lovelace(10)), (dangling, Lovelace(5))].into();
+        mark.pool_params = Arc::new([(kept, registered_pool(kept))].into());
+        state.epochs.snapshots.mark = Some(mark);
+        for (c, pool) in [(cred, kept), (stray, dangling)] {
+            state.certs.reward_accounts.insert(c, Lovelace(0));
+            state.certs.delegations.insert(c, pool);
+        }
+        let deposits = [(cred, 100), (stray, 1000)].into_iter().collect();
+
+        let distr = build_voting_stake_pool_distr(&state.epochs, &state.certs, &deposits);
+
+        let individual: Vec<_> = distr.individual.iter().map(|(p, s)| (*p, *s)).collect();
+        assert_eq!(individual, vec![(kept, 110)]);
+        assert_eq!(distr.total, 115);
+    }
 
     /// #770 (the decisive path): the Conway gov-action ENACTMENT merge
     /// (`apply_protocol_param_update_impl`) must merge V4 AND unknown-language
