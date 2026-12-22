@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::watch;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 
 /// Read a CRC32 checksum from bytes 12..16 of a secondary index entry.
 ///
@@ -133,13 +133,17 @@ impl StorageFailure {
 /// Clean-shutdown marker file name (issue #928).
 ///
 /// Present iff the last write session ended with a graceful [`ImmutableDB::flush`].
-/// Removed when the DB is opened for writing (entering write mode means the
-/// on-disk state is no longer known-clean until the next flush), and put back if
-/// it is closed again with nothing written, as after a failed start. Without it
-/// the next start checks every stored block ([`crate::immutable_validation`]) and
-/// rebuilds the persistent mmap hash index, whose entries can otherwise reflect
-/// torn OS page writeback from a killed process. It is cardano-node's
-/// `cleanShutdownMarkerFile` (`Node/Recovery.hs`).
+/// Removed before the first change to the stored blocks, be it an append or a
+/// repair ([`remove_clean_marker`]), and at the first [`StorageFailure`]. Without
+/// it the next start checks every stored block ([`crate::immutable_validation`])
+/// and rebuilds the persistent mmap hash index, whose entries can otherwise
+/// reflect torn OS page writeback from a killed process.
+///
+/// It is cardano-node's `cleanShutdownMarkerFile` (`Node/Recovery.hs`), which
+/// `runWithCheckedDB` removes once the start has finished, so that a start that is
+/// interrupted, in the ledger replay for example, leaves it. dugite's stays until
+/// something is written, so it also outlives a kill after the start: until then
+/// the files are the ones of the last clean stop.
 pub(crate) const CLEAN_MARKER: &str = "clean";
 
 /// Mark the ImmutableDB in `dir` as clean after an import that verified every one
@@ -159,11 +163,13 @@ pub fn mark_verified_import(dir: &Path) -> std::io::Result<()> {
     sync_dir(dir)
 }
 
-/// Take back [`mark_verified_import`], before the files are replaced.
+/// Remove the [`CLEAN_MARKER`], before the files change. Durable on return: after
+/// a power cut the marker must not stand over files that were being written.
 pub fn remove_clean_marker(dir: &Path) -> std::io::Result<()> {
     match fs::remove_file(dir.join(CLEAN_MARKER)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        Ok(()) => sync_dir(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -633,20 +639,8 @@ pub struct ImmutableDB {
     last_chunk_on_disk: Option<u64>,
     /// CRC32 checksums for blocks (hash -> checksum). Zero means no checksum (legacy).
     checksums: HashMap<Hash32, u32>,
-    /// The clean marker was there when this was opened for writing, and nothing
-    /// was written since: closing puts it back.
-    untouched_since_clean: bool,
-}
-
-impl Drop for ImmutableDB {
-    /// cardano-node leaves the marker as it was when its initialisation is
-    /// interrupted (`Node/Recovery.hs`), so a start that fails for another reason
-    /// does not make the next one check the whole database.
-    fn drop(&mut self) {
-        if self.untouched_since_clean && self.failure.borrow().is_none() {
-            let _ = fs::write(self.dir.join(CLEAN_MARKER), b"");
-        }
-    }
+    /// The [`CLEAN_MARKER`] may be there: it goes before the next append.
+    may_have_clean_marker: bool,
 }
 
 impl ImmutableDB {
@@ -732,7 +726,7 @@ impl ImmutableDB {
                 chunk_size: None,
                 last_chunk_on_disk: None,
                 checksums: HashMap::new(),
-                untouched_since_clean: false,
+                may_have_clean_marker: true,
                 #[cfg(test)]
                 fail_secondary_write_for_test: false,
                 failure: watch::channel(None).0,
@@ -1021,7 +1015,7 @@ impl ImmutableDB {
             // absent from `chunks`.
             last_chunk_on_disk: chunk_nums.last().copied(),
             checksums,
-            untouched_since_clean: false,
+            may_have_clean_marker: true,
         })
     }
 
@@ -1438,6 +1432,7 @@ impl ImmutableDB {
              prefix; dropped blocks will be re-fetched from peers (#926)"
         );
 
+        remove_clean_marker(dir)?;
         // Truncate index first (a shorter index over longer data is the
         // recoverable direction), then the data file.
         let file = std::fs::OpenOptions::new()
@@ -1473,6 +1468,7 @@ impl ImmutableDB {
             "ImmutableDB: quarantining unservable tail chunk — data preserved, \
              blocks will be re-fetched from peers (#926)"
         );
+        remove_clean_marker(dir)?;
         fs::rename(&chunk_path, &orphan_path)?;
         let _ = fs::remove_file(dir.join(format!("{num:05}.secondary")));
         let _ = fs::remove_file(dir.join(format!("{num:05}.primary")));
@@ -1548,6 +1544,16 @@ impl ImmutableDB {
         self.active_chunk.as_ref()?.pending_blocks.get(hash)
     }
 
+    /// Leave `bytes` at the end of the open chunk, as a failed write does that
+    /// cannot be taken back.
+    #[cfg(test)]
+    pub(crate) fn tear_open_chunk_for_test(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        let active = self.active_chunk.as_mut().expect("an open chunk");
+        (&*active.chunk_file).write_all(bytes).unwrap();
+        active.torn = true;
+    }
+
     /// The first [`StorageFailure`] that a lookup met.
     pub fn storage_failure(&self) -> watch::Receiver<Option<StorageFailure>> {
         self.failure.subscribe()
@@ -1564,6 +1570,17 @@ impl ImmutableDB {
                 if first {
                     warn!("{failure}");
                     *noted = Some(failure.clone());
+                    // Also if nothing was written: the next start has to look for
+                    // the damage. A read-only database is somebody else's.
+                    if self.is_writable() {
+                        if let Err(e) = remove_clean_marker(&self.dir) {
+                            error!(
+                                "ImmutableDB: the clean marker cannot be removed ({e}). Delete \
+                                 {} by hand, so that the next start checks every stored block",
+                                self.dir.join(CLEAN_MARKER).display()
+                            );
+                        }
+                    }
                 }
                 first
             });
@@ -2048,8 +2065,7 @@ impl ImmutableDB {
             None => fs::write(&recorded_path, chunk_size.to_string())?,
         }
 
-        let marker = dir.join(CLEAN_MARKER);
-        let clean = marker.try_exists()?;
+        let clean = dir.join(CLEAN_MARKER).try_exists()?;
         if !clean {
             validate(dir, chunk_size, body_check)?.apply()?;
         }
@@ -2064,15 +2080,6 @@ impl ImmutableDB {
             }
             opened => opened?,
         };
-
-        // Entering write mode: the on-disk state is no longer known-clean
-        // until the next graceful flush() (issue #928). If the marker stayed, a
-        // crash would look like a clean stop.
-        match fs::remove_file(&marker) {
-            Ok(()) => db.untouched_since_clean = true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
 
         db.chunk_size = Some(chunk_size);
 
@@ -2475,8 +2482,6 @@ impl ImmutableDB {
         if let Some(failure) = self.failure.borrow().as_ref() {
             return Err(ImmutableDBError::UnreadableChunk(failure.clone()));
         }
-        self.untouched_since_clean = false;
-
         // The chunk is a function of the block, not of when the DB was opened.
         let target = slot / chunk_size;
         // cardano-node compares the slot, then "an EBB comes before the block of
@@ -2484,6 +2489,10 @@ impl ImmutableDB {
         // (`appendBlockImpl`). The slot lookups binary-search on that order.
         if self.total_blocks > 0 && slot < self.tip_slot {
             return Err(self.not_newer_than_tip(slot, hash));
+        }
+        if self.may_have_clean_marker {
+            remove_clean_marker(&self.dir)?;
+            self.may_have_clean_marker = false;
         }
         self.roll_to_chunk(target, chunk_size)?;
 
@@ -2599,10 +2608,13 @@ impl ImmutableDB {
     /// orderly stop. If a periodic flush is ever introduced, it must NOT
     /// write the marker (see [`CLEAN_MARKER`]).
     ///
-    /// After a [`StorageFailure`] there is no marker, as in cardano-node, whose
-    /// next start then validates the whole database (`Node/Recovery.hs`).
+    /// After a [`StorageFailure`] nothing is written, no marker either: as in
+    /// cardano-node, the database is closed at the failure and the next start
+    /// validates all of it (`ImmutableDB/Impl/State.hs`, `Node/Recovery.hs`).
     pub fn flush(&mut self) -> Result<(), ImmutableDBError> {
-        let clean = self.failure.borrow().is_none();
+        if self.failure.borrow().is_some() {
+            return Ok(());
+        }
 
         // Read before the mutable borrow of `active_chunk` below.
         let Some(chunk_size) = self.chunk_size else {
@@ -2620,9 +2632,8 @@ impl ImmutableDB {
                 // an open/close with no writes would force the next open to
                 // rebuild the hash index for nothing (#928).
                 self.block_index.persist()?;
-                if clean {
-                    fs::write(self.dir.join(CLEAN_MARKER), b"")?;
-                }
+                self.may_have_clean_marker = true;
+                fs::write(self.dir.join(CLEAN_MARKER), b"")?;
                 return Ok(());
             }
         };
@@ -2654,9 +2665,8 @@ impl ImmutableDB {
         self.block_index.persist()?;
 
         // Everything durable — stamp the clean-shutdown marker (#928).
-        if clean {
-            fs::write(self.dir.join(CLEAN_MARKER), b"")?;
-        }
+        self.may_have_clean_marker = true;
+        fs::write(self.dir.join(CLEAN_MARKER), b"")?;
 
         debug!(
             chunk = active.chunk_num,
@@ -3784,9 +3794,8 @@ mod tests {
         );
     }
 
-    /// #928: clean-shutdown marker lifecycle — created by flush(), removed
-    /// when the DB is opened for writing (entering write mode means the
-    /// on-disk state is no longer known-clean until the next flush).
+    /// #928: clean-shutdown marker lifecycle: created by flush(), kept when the DB
+    /// is opened again, removed by the first append.
     #[test]
     fn clean_marker_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
@@ -3810,10 +3819,22 @@ mod tests {
         );
         drop(db);
 
-        let db2 = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        let mut db2 = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        assert!(
+            dir.path().join("clean").exists(),
+            "opening for writing changes nothing yet"
+        );
+        db2.append_block(
+            200,
+            2,
+            &Hash32::from_bytes([2u8; 32]),
+            &envelope_payload(2, 64),
+            false,
+        )
+        .unwrap();
         assert!(
             !dir.path().join("clean").exists(),
-            "opening for writing removes the marker"
+            "the first append removes the marker"
         );
         drop(db2);
     }

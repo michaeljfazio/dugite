@@ -34,7 +34,7 @@
 //! written again from them, as in `validateChunk`.
 
 use crate::immutable_db::{
-    extract_header_bounds, ImmutableDB, ImmutableDBError, SecondaryEntry, CLEAN_MARKER,
+    extract_header_bounds, remove_clean_marker, ImmutableDB, ImmutableDBError, SecondaryEntry,
     SECONDARY_ENTRY_SIZE,
 };
 use dugite_primitives::block::Block;
@@ -769,7 +769,8 @@ impl Validation {
             );
             return Ok(());
         }
-        remove_if_there(&self.dir.join(CLEAN_MARKER))?;
+        change()?;
+        remove_clean_marker(&self.dir)?;
         if let Some(cut) = self.cut.as_ref().filter(|c| c.blocks == 0) {
             warn!(
                 chunk = cut.chunk,
@@ -845,6 +846,7 @@ impl Validation {
 mod tests {
     use super::*;
     use crate::config::ImmutableConfig;
+    use crate::immutable_db::CLEAN_MARKER;
     use crate::praos_fixtures;
     use std::collections::BTreeMap;
 
@@ -1010,14 +1012,85 @@ mod tests {
         // The last block is the one that must not be appended.
         let mut db = open(dir.path()).unwrap();
         damage(dir.path(), &chain, 4);
+        assert!(dir.path().join(CLEAN_MARKER).exists(), "control");
         assert_eq!(db.get_block(&chain[4].hash), None);
         let before = files(dir.path());
         let next = LEN as u64 / 3 * CHUNK;
+        assert!(
+            !dir.path().join(CLEAN_MARKER).exists(),
+            "also with no write"
+        );
         let refused = db.append_block(next, 99, &Hash32::from_bytes([9; 32]), b"new", false);
         assert!(matches!(refused, Err(ImmutableDBError::UnreadableChunk(_))));
         db.flush().unwrap();
         drop(db);
         assert_eq!(files(dir.path()), before);
+        assert!(!dir.path().join(CLEAN_MARKER).exists());
+        assert_holds(&open(dir.path()).unwrap(), &chain, 4);
+    }
+
+    /// If the marker cannot be removed after a failure, the operator is told to do it:
+    /// with it, the next start would not look for the damage.
+    #[test]
+    fn a_marker_that_cannot_be_removed_is_an_error_in_the_log() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let (dir, chain) = stored(true);
+        let marker = dir.path().join(CLEAN_MARKER);
+        let db = open(dir.path()).unwrap();
+        // A directory is not removed as a file is.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        damage(dir.path(), &chain, 4);
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(db.get_block(&chain[4].hash), None);
+        });
+        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.contains("clean marker cannot be removed"))
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(line.contains("ERROR") && line.contains("Delete"), "{line}");
+        assert!(line.contains(&marker.display().to_string()), "{line}");
+    }
+
+    /// The same when blocks were appended before the failure: the stop writes nothing,
+    /// neither the indexes nor the end of a torn write.
+    #[test]
+    fn a_stop_after_a_failure_leaves_the_open_chunk_alone() {
+        let (dir, chain) = stored(true);
+        let config = ImmutableConfig {
+            index_type: crate::config::BlockIndexType::Mmap,
+            ..ImmutableConfig::default()
+        };
+        let mut db = ImmutableDB::open_for_writing_with_config(dir.path(), &config, CHUNK).unwrap();
+        let next = LEN as u64 / 3 * CHUNK;
+        db.append_block(next, 99, &Hash32::from_bytes([9; 32]), b"new", false)
+            .unwrap();
+        db.tear_open_chunk_for_test(b"torn");
+        damage(dir.path(), &chain, 4);
+        assert_eq!(db.get_block(&chain[4].hash), None);
+        let before = files(dir.path());
+        assert!(before["00005.chunk"].ends_with(b"torn"), "control");
+        assert!(!before.contains_key("00005.primary"), "control");
+        db.flush().unwrap();
+        assert_eq!(files(dir.path()), before);
+        drop(db);
         assert!(!dir.path().join(CLEAN_MARKER).exists());
         assert_holds(&open(dir.path()).unwrap(), &chain, 4);
     }
@@ -1380,22 +1453,49 @@ mod tests {
         assert_eq!(files(dir.path()), before);
     }
 
-    /// A start that fails after the database was opened leaves the marker, and so
-    /// the next start does not check everything; a write removes it.
+    /// The marker stays until the first write, so a start that is stopped or killed
+    /// does not make the next one check everything; from that write on, a kill leaves
+    /// none. A clean stop writes it, and it goes again with the next write.
     #[test]
-    fn the_marker_stays_when_nothing_was_written() {
+    fn the_marker_goes_with_the_first_write() {
         let (dir, chain) = stored(true);
         let marker = dir.path().join(CLEAN_MARKER);
-        let db = open(dir.path()).unwrap();
-        assert!(!marker.exists(), "a kill from here on is unclean");
-        drop(db);
-        assert!(marker.exists());
-        damage(dir.path(), &chain, 14);
+        let next = |n: u64| {
+            (
+                LEN as u64 / 3 * CHUNK + n,
+                Hash32::from_bytes([n as u8; 32]),
+            )
+        };
         let mut db = open(dir.path()).unwrap();
+        assert_holds(&db, &chain, LEN);
+        assert!(marker.exists(), "nothing was written");
+        // A refused block is not written.
+        assert!(db.append_block(1, 1, &next(1).1, b"old", false).is_err());
+        assert!(marker.exists());
+        for n in [1, 2] {
+            let (slot, hash) = next(n);
+            db.append_block(slot, 99, &hash, b"new", false).unwrap();
+            assert!(!marker.exists(), "append {n}");
+            db.flush().unwrap();
+            assert!(marker.exists(), "clean stop {n}");
+        }
+    }
+
+    /// A repair is a write too, also the one of the last chunk that a start with the
+    /// marker makes.
+    #[test]
+    fn the_marker_goes_before_a_repair() {
+        let (dir, chain) = stored(true);
+        damage(dir.path(), &chain, 14);
+        let db = open(dir.path()).unwrap();
         assert_holds(&db, &chain, 14);
-        append(&mut db, &chain[14..]);
-        drop(db);
-        assert!(!marker.exists());
+        assert!(!dir.path().join(CLEAN_MARKER).exists());
+        for harm in ["secondary", "chunk"] {
+            let (dir, _) = stored(true);
+            std::fs::remove_file(chunk_file(dir.path(), 2, harm)).unwrap();
+            open(dir.path()).unwrap();
+            assert!(!dir.path().join(CLEAN_MARKER).exists(), "{harm}");
+        }
     }
 
     /// The header reader agrees with the block decoder in every era.

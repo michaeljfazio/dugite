@@ -536,6 +536,9 @@ impl MmapBlockIndex {
                 crate::progress::mark();
             }
         }
+        // The count says that the index is whole, so it reaches the disk last: the
+        // clean marker can be there while this is written.
+        idx.mmap.flush()?;
         idx.write_count();
         idx.mmap.flush()?;
 
