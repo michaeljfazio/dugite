@@ -284,6 +284,12 @@ pub async fn import_snapshot(
     allow_stale_pparams: bool,
     include_ancillary: bool,
 ) -> Result<()> {
+    // Held until the import is done: a node that runs on this directory would have
+    // its files replaced under it.
+    fs::create_dir_all(database_path)?;
+    let _dir_lock = dugite_storage::db_lock::DbDirLock::acquire(database_path)
+        .context("the database directory is in use")?;
+
     let aggregator = aggregator_url(network_magic);
     info!(aggregator = %aggregator, "Fetching latest Mithril Cardano Database (V2) snapshot");
 
@@ -484,17 +490,16 @@ pub async fn import_snapshot(
     }
     let dest_immutable = database_path.join("immutable");
     info!("Moving chunk files to permanent storage");
-    fs::create_dir_all(database_path)?;
     // What is there from now on is not clean until this import says so, also if
     // the removal below stops half-way.
     dugite_storage::immutable_db::remove_clean_marker(&dest_immutable)
         .context("removing the clean marker of the old immutable directory")?;
     // Remove any pre-existing immutable directory so stale chunk files from a
     // prior run cannot pollute the new import (hash_index.dat is rebuilt on open).
-    let mut only_the_import = true;
+    let mut only_verified_files = true;
     if dest_immutable.exists() {
         if let Err(e) = fs::remove_dir_all(&dest_immutable) {
-            only_the_import = false;
+            only_verified_files = false;
             warn!(error = %e, "Failed to remove old immutable directory before import");
         }
     }
@@ -502,6 +507,8 @@ pub async fn import_snapshot(
         // rename can fail across filesystems (e.g. tmpfs -> APFS); fall back to copy.
         warn!(error = %e, "rename failed, falling back to copy");
         copy_dir_recursive(&src_immutable, &dest_immutable)?;
+        // The verified files were the ones that were copied.
+        only_verified_files = false;
     }
 
     // Step 7: Place the Haskell ledger state so Node::new can deserialise it
@@ -582,14 +589,14 @@ pub async fn import_snapshot(
     // were verified in Step 5 against the certificate; the chunk after them comes
     // with the signed ancillary archive, and as the last chunk it is checked block by
     // block at every start.
-    if certificate.is_some() && only_the_import {
+    if certificate.is_some() && only_verified_files {
         info!("Writing the imported files through to the disk");
         dugite_storage::immutable_db::mark_verified_import(&dest_immutable)
             .context("writing the clean marker of the imported immutable directory")?;
     } else {
         warn!(
-            "The imported files were not all verified, so the first start of the node checks \
-             every stored block"
+            "The files in the database are not all known to be the verified ones, so the first \
+             start of the node checks every stored block"
         );
     }
 
@@ -2383,5 +2390,64 @@ mod tests {
             .expect_err("a Byron main block between two good ones must not be stepped over");
         assert!(matches!(corruption(&err), ChunkCorruption::Gap { .. }));
         assert_eq!(seen.len(), 1);
+    }
+
+    /// An import into the directory of a running node is refused before anything is
+    /// fetched or removed.
+    #[tokio::test]
+    async fn an_import_into_a_database_in_use_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let _node = dugite_storage::db_lock::DbDirLock::acquire(dir.path()).unwrap();
+        // An unknown network without a key, so that nothing is fetched in any case.
+        let import = import_snapshot(0xdead, dir.path(), None, None, true, false, false);
+        let err = format!("{:#}", import.await.unwrap_err());
+        assert!(err.contains("in use"), "{err}");
+    }
+
+    /// Preprod's first Byron chunk after an unclean stop, checked with the node's own
+    /// body check: every block is kept, and a lost index is written again as it was.
+    #[test]
+    fn byron_blocks_without_an_index_are_kept() {
+        use dugite_storage::immutable_validation::validate;
+        const PREPROD_GENESIS: &str =
+            "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937";
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-storage/tests/fixtures/preprod_chunk0/blocks.txt"
+        );
+        let blocks: Vec<Vec<u8>> = fs::read_to_string(fixture)
+            .unwrap()
+            .lines()
+            .map(|l| hex::decode(l.split_once(' ').unwrap().1).unwrap())
+            .collect();
+        assert_eq!(blocks.len(), 5);
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = [dugite_primitives::hash::Hash32::from_hex(PREPROD_GENESIS).unwrap()];
+        let check = || {
+            validate(
+                dir.path(),
+                21_600,
+                &genesis,
+                crate::node::stored_body_bound_to_header,
+            )
+            .unwrap()
+        };
+        // The last block is named by the next one only, which is not here.
+        let kept = blocks.len() as u64 - 1;
+        fs::write(dir.path().join("00000.chunk"), blocks.concat()).unwrap();
+        let found = check();
+        assert_eq!(found.blocks, kept);
+        found.apply().unwrap();
+        let index = fs::read(dir.path().join("00000.secondary")).unwrap();
+        assert_eq!(index.len() as u64, kept * 56);
+        assert!(check().is_intact(), "the index that was written fits");
+
+        // The last byte of the third block.
+        let mut data = fs::read(dir.path().join("00000.chunk")).unwrap();
+        let end: usize = blocks[..3].iter().map(Vec::len).sum();
+        data[end - 1] ^= 1;
+        fs::write(dir.path().join("00000.chunk"), &data).unwrap();
+        assert_eq!(check().cut.expect("a cut").chunk, 0);
+        assert_eq!(check().blocks, 2);
     }
 }

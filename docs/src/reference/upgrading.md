@@ -357,8 +357,7 @@ Never delete `immutable/` for this.
 ## Re-import (only when the matrix says so)
 
 ```bash
-# Stop the node FIRST — mithril-import does not take the DB lock and will
-# happily delete the immutable directory out from under a running node.
+# Stop the node FIRST: mithril-import is refused while it runs.
 kill $(pidof dugite-node)
 
 dugite-node mithril-import --network-magic 1 --database-path ./db-preprod
