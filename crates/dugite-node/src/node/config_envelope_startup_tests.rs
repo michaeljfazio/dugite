@@ -345,10 +345,8 @@ async fn a_dijkstra_genesis_is_not_read_with_experimental_hard_forks_off() {
 // L262-266 starts with `DisabledBlockForging`. dugite used to ignore the key, so
 // a standby producer given credentials forged.
 //
-// What is asserted is `Node::block_producer`, the one field both forge gates
-// read: the forge ticker in the run loop (`if has_block_producer`, where
-// `has_block_producer = self.block_producer.is_some()`) and
-// `try_forge_block_at`, which returns at once without credentials.
+// What is asserted is `Node::forging`, the one state `try_forge_block_at` reads:
+// it returns at once while forging is disabled.
 
 /// CBOR byte string holding `data` (all lengths here are under 65536).
 fn cbor_bytes(data: &[u8]) -> Vec<u8> {
@@ -452,7 +450,7 @@ fn forges(network: &str, config_file: &Path, section: Option<&str>, non_producin
             .effective_peer_sharing(node.has_forging_credentials),
         "{network}: peer sharing stays off by default for a producer"
     );
-    node.block_producer.is_some()
+    node.forging.is_enabled()
 }
 
 #[tokio::test(flavor = "multi_thread")]

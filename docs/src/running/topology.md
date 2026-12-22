@@ -303,6 +303,15 @@ kill -HUP $(pgrep -x dugite-node)
 
 This allows you to add or remove peers without restarting the node.
 
+> **Warning: a `SIGHUP` for a topology change also starts a standby producer
+> forging if its credential files are in place.** Keep them elsewhere until it
+> should forge. Do not send `SIGHUP` before the node has finished starting: it
+> ends the process.
+
+On a node started with block-producer credentials, `SIGHUP` also re-reads those
+files and starts or stops forging accordingly: see
+[Standby Producers](./block-producer.md#standby-producers-switching-forging-with-sighup).
+
 The reload also rereads `useLedgerAfterSlot` and the peer snapshot named by
 `peerSnapshotFile`, with the startup checks, as cardano-node does. On a reload
 none of them stops the node: an unreadable file, a genesis point or another

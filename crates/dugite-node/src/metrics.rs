@@ -1616,7 +1616,7 @@ impl NodeMetrics {
 
     /// Record block producer mode.
     ///
-    /// Call once during node startup when forge credentials are loaded.
+    /// Call when forging is enabled: at startup, or by a SIGHUP.
     /// Sets `dugite_is_block_producer` to 1 and stores the pool ID hex string
     /// so the TUI can display the role and abbreviated pool identifier.
     pub fn set_block_producer(&self, pool_id_hex: &str) {
@@ -1624,6 +1624,12 @@ impl NodeMetrics {
         if let Ok(mut guard) = self.pool_id_hex.lock() {
             *guard = pool_id_hex.to_string();
         }
+    }
+
+    /// Forging was disabled by a SIGHUP: `dugite_is_block_producer` back to 0,
+    /// which also withdraws `dugite_pool_id_info`.
+    pub fn clear_block_producer(&self) {
+        self.is_block_producer.store(0, Ordering::Relaxed);
     }
 
     /// Format metrics as Prometheus exposition format

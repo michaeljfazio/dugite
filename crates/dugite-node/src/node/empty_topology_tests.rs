@@ -203,7 +203,7 @@ fn a_non_producing_node_with_an_empty_topology_keeps_running() {
         || async {
             let mut h = Harness::new(PV).await;
             let (tip, _) = h.bootstrap(Era::Conway, PV).await;
-            assert!(h.node.block_producer.is_none());
+            assert!(!h.node.forging.is_enabled());
             h.node.topology = empty_topology(&h);
             let (clock, readings) = counted_clock(&h, tip + 1, RELAY_SLOTS).await;
             h.node.slot_clock_now_for_test = Some(clock);

@@ -210,9 +210,10 @@ mod tests {
         NodeConfig::default()
     }
 
-    /// `StartAsNonProducingNode` is not switched live: cardano-node toggles
-    /// forging on SIGHUP, dugite does not, so a change is reported as needing
-    /// a restart rather than silently left unapplied.
+    /// `StartAsNonProducingNode` applies at startup only, in cardano-node too: its
+    /// SIGHUP handler reconsiders forging from the credential files and never
+    /// reads the setting (see `node::forging_control`). A change is reported as
+    /// needing a restart rather than silently left unapplied.
     #[test]
     fn test_partition_start_as_non_producing_node_requires_restart() {
         let old = default_config();

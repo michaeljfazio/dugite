@@ -557,7 +557,7 @@ async fn relay_with_deferred_block() -> Harness {
         1,
         "control: a block is deferred"
     );
-    assert!(h.node.block_producer.is_none(), "control: a relay");
+    assert!(!h.node.forging.is_enabled(), "control: a relay");
     h
 }
 
