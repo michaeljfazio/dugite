@@ -37,6 +37,7 @@ pub(crate) use scripts::evaluate_native_script_with_guards;
 // Native-script evaluation over the provided-and-needed set, shared with the
 // Dijkstra sub-transaction rule (SUBUTXOW) in `eras::dijkstra`.
 pub(crate) use phase1::dijkstra_account_key;
+pub(crate) use phase1::is_pool_metadata_hash_too_big;
 pub(crate) use phase1::{
     check_byron_input_witnesses, provided_witness_key_hashes, verify_bootstrap_witness_signatures,
 };
@@ -2588,14 +2589,9 @@ pub enum ValidationError {
     ///           ?! injectFailure (PoolMedataHashTooBig sppId s)
     /// ```
     ///
-    /// Active since Alonzo (`pvMajor > 4`) per
+    /// Active above protocol version 4.0 per
     /// `SoftForks.restrictPoolMetadataHash`. `HASH = Blake2b_256`, so the
     /// cap is 32 bytes.
-    ///
-    /// In dugite, `PoolMetadata.hash` is structurally a `Hash32` (fixed
-    /// 32 bytes), so this predicate is defensive against future
-    /// wire-decode paths that might surface oversized values via a
-    /// byte-slice route.
     #[error("PoolMedataHashTooBig: pool={pool}, hash_size={hash_size}")]
     PoolMedataHashTooBig {
         /// Hex-encoded 28-byte pool operator key hash.

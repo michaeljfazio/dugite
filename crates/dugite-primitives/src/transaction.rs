@@ -518,7 +518,20 @@ pub fn ipv6_from_ledger_bytes(b: &[u8; 16]) -> std::net::Ipv6Addr {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolMetadata {
     pub url: String,
-    pub hash: Hash32,
+    /// The bytes on the wire, of any length: Haskell `pmHash :: ByteArray`. The POOL rule, not
+    /// the decoder, refuses more than 32.
+    pub hash: Vec<u8>,
+}
+
+impl PoolMetadata {
+    /// The hash in the fixed 32 bytes the ledger state holds: a shorter one is padded with
+    /// zeros, a longer one (registrable below protocol version 4.1 only) is cut.
+    pub fn hash32(&self) -> Hash32 {
+        let mut buf = [0u8; 32];
+        let len = self.hash.len().min(32);
+        buf[..len].copy_from_slice(&self.hash[..len]);
+        Hash32::from_bytes(buf)
+    }
 }
 
 /// Withdrawal from a reward account

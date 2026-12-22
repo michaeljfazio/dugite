@@ -1335,28 +1335,16 @@ pub(super) fn dijkstra_batch_withdrawals(
 // Helper: pool metadata hash size cap (Haskell `PoolMedataHashTooBig`)
 // ---------------------------------------------------------------------------
 
-/// Return `true` when the pool metadata hash byte length exceeds the
-/// 32-byte (Blake2b-256) cap, gated by the Alonzo-onwards (`pvMajor > 4`)
-/// soft fork — mirroring Haskell `restrictPoolMetadataHash`.
-///
-/// Reference: Haskell `PoolMedataHashTooBig` in
-/// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Pool.hs`:
-///
-/// ```haskell
-/// when (SoftForks.restrictPoolMetadataHash pv) $
-///   forM_ sppMetadata $ \pmd ->
-///     let s = sizeofByteArray $ pmHash pmd
-///      in s <= fromIntegral (hashSize ([] @HASH))
-///           ?! injectFailure (PoolMedataHashTooBig sppId s)
-/// ```
-///
-/// In dugite, `PoolMetadata.hash` is structurally a `Hash32` (fixed
-/// 32 bytes), so the predicate evaluates to `false` for any value
-/// reachable via the typed API.  This helper is kept defensive against
-/// future wire-decode paths that could surface oversized values via a
-/// raw byte slice, and is exercised directly by unit tests.
-pub(super) fn is_pool_metadata_hash_too_big(metadata_hash_bytes: &[u8], pv_major: u64) -> bool {
-    pv_major > 4 && metadata_hash_bytes.len() > 32
+/// `true` when Haskell's POOL rule refuses the metadata hash with `PoolMedataHashTooBig`
+/// (`Shelley/Rules/Pool.hs` L245-250, cardano-ledger 8af7a3a915): more than
+/// `hashSize HASH` = 32 bytes, once `restrictPoolMetadataHash` holds. That is
+/// `pv > ProtVer 4 0` (`Shelley/SoftForks.hs`), which compares the minor version too: 4.1 is
+/// restricted, 4.0 is not.
+pub(crate) fn is_pool_metadata_hash_too_big(
+    metadata_hash_bytes: &[u8],
+    protocol_version: (u64, u64),
+) -> bool {
+    protocol_version > (4, 0) && metadata_hash_bytes.len() > 32
 }
 
 // ---------------------------------------------------------------------------
@@ -2237,15 +2225,8 @@ pub(super) fn run_phase1_rules(
     // Rule 1h2: Pool metadata hash must not exceed 32 bytes
     //          (Haskell `PoolMedataHashTooBig`, Alonzo+)
     //
-    // Per Haskell `Cardano.Ledger.Shelley.Rules.Pool`,
-    // `restrictPoolMetadataHash pv = pvMajor pv > 4` activates the cap
-    // from the Alonzo era onwards. The cap is the size of `Blake2b_256`
-    // (32 bytes).
-    //
-    // In dugite the metadata hash is structurally `Hash32`, so this
-    // predicate is defensive — it only fires if a future wire-decode
-    // path produces an oversized byte representation. The helper is
-    // exercised directly by unit tests.
+    // Not a decode failure: `pmHash` decodes at any length, and before
+    // protocol version 4.1 a longer hash is valid.
     //
     // Reference: Haskell `PoolMedataHashTooBig` in
     // `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Pool.hs`.
@@ -2253,8 +2234,9 @@ pub(super) fn run_phase1_rules(
     for cert in body.certificates.iter().filter(|_| cert_gov_rules_run) {
         if let Certificate::PoolRegistration(pool_params) = cert {
             if let Some(meta) = &pool_params.pool_metadata {
-                let bytes = meta.hash.as_bytes();
-                if is_pool_metadata_hash_too_big(bytes, params.protocol_version_major) {
+                let bytes = &meta.hash;
+                let pv = (params.protocol_version_major, params.protocol_version_minor);
+                if is_pool_metadata_hash_too_big(bytes, pv) {
                     errors.push(ValidationError::PoolMedataHashTooBig {
                         pool: pool_params.operator.to_hex(),
                         hash_size: bytes.len(),
@@ -4837,31 +4819,37 @@ mod tests {
     // -----------------------------------------------------------------------
     // Tests — `PoolMedataHashTooBig` predicate (Haskell, Alonzo+)
     //
-    // These tests exercise `is_pool_metadata_hash_too_big` directly via a
-    // raw byte slice — in dugite the typed `PoolMetadata.hash` field is
-    // already a fixed `Hash32`, so the predicate is structurally
-    // unreachable through the typed API. The helper is kept defensive
-    // against future wire-decode paths that surface oversized values.
+    // The protocol version gate. The rule through the node's own paths is in
+    // `dugite-node`'s `pool_metadata_hash_tests`.
     // -----------------------------------------------------------------------
     #[test]
     fn test_pool_medata_hash_too_big_rejected_post_alonzo() {
         // pv_major = 5 (Alonzo), 33-byte hash → predicate fires.
         let oversized = vec![0u8; 33];
-        assert!(super::is_pool_metadata_hash_too_big(&oversized, 5));
+        assert!(super::is_pool_metadata_hash_too_big(&oversized, (5, 0)));
     }
 
     #[test]
     fn test_pool_medata_hash_too_big_skipped_pre_alonzo() {
         // pv_major = 4 (Mary), 33-byte hash → predicate inactive.
         let oversized = vec![0u8; 33];
-        assert!(!super::is_pool_metadata_hash_too_big(&oversized, 4));
+        assert!(!super::is_pool_metadata_hash_too_big(&oversized, (4, 0)));
+    }
+
+    #[test]
+    fn test_pool_medata_hash_gate_compares_the_minor_version() {
+        // `pv > ProtVer (natVersion @4) 0`.
+        let oversized = vec![0u8; 33];
+        assert!(!super::is_pool_metadata_hash_too_big(&oversized, (3, 9)));
+        assert!(!super::is_pool_metadata_hash_too_big(&oversized, (4, 0)));
+        assert!(super::is_pool_metadata_hash_too_big(&oversized, (4, 1)));
     }
 
     #[test]
     fn test_pool_medata_hash_at_32_bytes_accepted() {
         // pv_major = 5, exactly 32 bytes → passes.
         let exact = vec![0u8; 32];
-        assert!(!super::is_pool_metadata_hash_too_big(&exact, 5));
+        assert!(!super::is_pool_metadata_hash_too_big(&exact, (5, 0)));
     }
 
     // -----------------------------------------------------------------------
@@ -5840,6 +5828,45 @@ mod tests {
         );
     }
 
+    /// The metadata hash rule on a whole transaction, by protocol version: the failure carries
+    /// the size on the wire, and at 4.0 and below a long hash is valid.
+    #[test]
+    fn a_long_pool_metadata_hash_is_refused_above_protocol_version_4_0_only() {
+        use dugite_primitives::transaction::PoolMetadata;
+        for (pv, len, refused) in [
+            ((3, 0), 64, false),
+            ((4, 0), 33, false),
+            ((4, 1), 33, true),
+            ((5, 0), 33, true),
+            ((10, 0), 64, true),
+            ((10, 0), 32, false),
+            ((10, 0), 0, false),
+        ] {
+            let (utxo_set, mut tx) = make_pool_registration_tx(0, 1);
+            let Some(Certificate::PoolRegistration(pool)) = tx.body.certificates.last_mut() else {
+                panic!("the helper registers a pool");
+            };
+            pool.pool_metadata = Some(PoolMetadata {
+                url: "https://p.example".to_string(),
+                hash: vec![0xab; len],
+            });
+            let mut params = ProtocolParameters::mainnet_defaults();
+            (params.protocol_version_major, params.protocol_version_minor) = pv;
+            let errors = validate_transaction(&tx, &utxo_set, &params, 100, 300, None)
+                .err()
+                .unwrap_or_default();
+            let sizes: Vec<usize> = errors
+                .iter()
+                .filter_map(|e| match e {
+                    ValidationError::PoolMedataHashTooBig { hash_size, .. } => Some(*hash_size),
+                    _ => None,
+                })
+                .collect();
+            let expected = if refused { vec![len] } else { vec![] };
+            assert_eq!(sizes, expected, "{len} bytes at {pv:?}: {errors:?}");
+        }
+    }
+
     /// Phase-1 failures of `tx` on a ledger configured for `network`.
     fn errors_on_network(
         tx: &Transaction,
@@ -6480,17 +6507,17 @@ mod tests {
 
         // Pre-Alonzo (pv_major <= 4): any size accepted
         assert!(
-            !is_pool_metadata_hash_too_big(&[0u8; 64], 4),
+            !is_pool_metadata_hash_too_big(&[0u8; 64], (4, 0)),
             "Pre-Alonzo must not enforce hash size cap"
         );
         // Alonzo+ (pv_major > 4), size exactly 32: accepted
         assert!(
-            !is_pool_metadata_hash_too_big(&[0u8; 32], 5),
+            !is_pool_metadata_hash_too_big(&[0u8; 32], (5, 0)),
             "Alonzo+, size=32 must pass"
         );
         // Alonzo+ (pv_major > 4), size > 32: rejected
         assert!(
-            is_pool_metadata_hash_too_big(&[0u8; 33], 5),
+            is_pool_metadata_hash_too_big(&[0u8; 33], (5, 0)),
             "Alonzo+, size=33 must be flagged as too big"
         );
     }
@@ -6586,11 +6613,11 @@ mod tests {
         use super::is_pool_metadata_hash_too_big;
         // pv_major == 4 is NOT > 4, so even oversized hashes are accepted.
         assert!(
-            !is_pool_metadata_hash_too_big(&[0u8; 100], 4),
+            !is_pool_metadata_hash_too_big(&[0u8; 100], (4, 0)),
             "pv_major=4 must not enforce the hash size cap"
         );
         assert!(
-            is_pool_metadata_hash_too_big(&[0u8; 100], 5),
+            is_pool_metadata_hash_too_big(&[0u8; 100], (5, 0)),
             "pv_major=5 must enforce the hash size cap for hash > 32 bytes"
         );
     }
