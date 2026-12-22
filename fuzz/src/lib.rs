@@ -837,7 +837,7 @@ impl<'a> Gen<'a> {
             relays: (0..relay_len).map(|_| self.relay()).collect(),
             pool_metadata: self.chance(160).then(|| PoolMetadata {
                 url: self.bounded_text(64),
-                hash: self.hash32(),
+                hash: self.hash32().as_bytes().to_vec(),
             }),
         }
     }

@@ -70,6 +70,7 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("OperationalCert", "sigma", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
     ("VrfOutput", "output", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
     ("VrfOutput", "proof", "the item's own value (a key, signature, hash, VRF output): decoded content, not a copy of its encoding"),
+    ("PoolMetadata", "hash", "the metadata hash, of any length: the item's own value (decoded content, not a copy of its encoding)"),
     ("ByronAddress", "payload", "opaque input re-emitted verbatim by the address encoder: `Address` is NOT `NoPreservedBytes`; Byron address samples are counted apart (`samples_with_opaque_reemitted_input`)"),
     ("ByronAddressPayload", "attributes", "opaque input re-emitted verbatim by the address encoder: `Address` is NOT `NoPreservedBytes`; Byron address samples are counted apart (`samples_with_opaque_reemitted_input`)"),
     ("ByronBlockAux", "block_signature", "Byron-only; Byron blocks are outside both datasets"),

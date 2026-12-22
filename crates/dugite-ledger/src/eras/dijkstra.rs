@@ -1510,10 +1510,8 @@ fn apply_sub_transactions(
 ///   - NOT modelled: `WrongNetworkPOOL` (PV>=5 — dugite has no equivalent
 ///     check for the PARENT tx's own pool registrations either; adding one
 ///     ONLY for sub-tx would be a new, asymmetric, under-tested check —
-///     left as a documented gap alongside the parent-tx one) and
-///     `PoolMedataHashTooBig` (structurally unreachable: dugite's
-///     `PoolMetadata.hash` is a fixed-width `Hash32`, i.e. always exactly
-///     32 bytes, so the `<= 32` predicate can never fail).
+///     left as a documented gap alongside the parent-tx one).
+///     `PoolMedataHashTooBig` is modelled.
 ///
 /// **SUBGOVCERT** (`ConwayGovCertPredFailure` relabelled
 /// `DijkstraGovCertPredFailure`, CBOR tags 0-5):
@@ -1845,6 +1843,16 @@ fn validate_sub_certificate(
 
         // ---- SUBPOOL ------------------------------------------------------
         C::PoolRegistration(pool_params) => {
+            if let Some(meta) = &pool_params.pool_metadata {
+                let pv = (params.protocol_version_major, params.protocol_version_minor);
+                if crate::validation::is_pool_metadata_hash_too_big(&meta.hash, pv) {
+                    return Err(err(
+                        "SubPool",
+                        "PoolMedataHashTooBig",
+                        format!("metadata hash of {} bytes exceeds 32", meta.hash.len()),
+                    ));
+                }
+            }
             if pool_params.cost.0 < params.min_pool_cost.0 {
                 return Err(err(
                     "SubPool",
@@ -1881,8 +1889,6 @@ fn validate_sub_certificate(
                     }
                 }
             }
-            // `PoolMedataHashTooBig` is structurally unreachable — see the
-            // doc comment above (`PoolMetadata.hash` is a fixed `Hash32`).
             // `WrongNetworkPOOL` is not modelled — see the doc comment.
         }
         C::PoolRetirement { pool_hash, epoch } => {
@@ -4486,6 +4492,31 @@ mod tests {
 
             let mut ok_pool = cheap_pool;
             ok_pool.cost = params.min_pool_cost;
+            // SUBPOOL is the POOL rule: a metadata hash of 33 bytes is refused, 32 is not.
+            ok_pool.pool_metadata = Some(dugite_primitives::transaction::PoolMetadata {
+                url: "https://p.example".to_string(),
+                hash: vec![0xab; 33],
+            });
+            let pool_sub_long_hash = SubTransaction {
+                tx_id: pool_tx_id,
+                inputs: vec![make_input(0xB0, 0)],
+                outputs: vec![make_output(addr.clone(), 5_000_000)],
+                certificates: vec![Certificate::PoolRegistration(ok_pool.clone())],
+                witness_set: TransactionWitnessSet {
+                    vkey_witnesses: vec![witness_for(pool_tx_id), pool_witness.clone()],
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let (result, _, _) = run(pool_sub_long_hash, &|_, _| {});
+            let err = result.expect_err("a 33-byte metadata hash must be rejected");
+            assert!(
+                format!("{err:?}").contains("PoolMedataHashTooBig"),
+                "error must name PoolMedataHashTooBig, got: {err:?}"
+            );
+            if let Some(meta) = ok_pool.pool_metadata.as_mut() {
+                meta.hash.truncate(32);
+            }
             let pool_sub_ok = SubTransaction {
                 tx_id: pool_tx_id,
                 inputs: vec![make_input(0xB0, 0)],

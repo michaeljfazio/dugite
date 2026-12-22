@@ -632,7 +632,7 @@ pub(crate) fn apply_shelley_cert(
                 owners: params.pool_owners.clone(),
                 relays: params.relays.clone(),
                 metadata_url: params.pool_metadata.as_ref().map(|m| m.url.clone()),
-                metadata_hash: params.pool_metadata.as_ref().map(|m| m.hash),
+                metadata_hash: params.pool_metadata.as_ref().map(|m| m.hash32()),
             };
             // `psVRFKeyHashes` maintenance (#1085), from PV11 only —
             // `hardforkConwayDisallowDuplicatedVRFKeys`. Below it the map is

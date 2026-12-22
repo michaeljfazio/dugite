@@ -110,7 +110,7 @@ pub(crate) fn encode_pool_params(params: &PoolParams) -> Vec<u8> {
 pub(crate) fn encode_pool_metadata(meta: &PoolMetadata) -> Vec<u8> {
     let mut buf = encode_array_header(2);
     buf.extend(encode_text(&meta.url));
-    buf.extend(encode_hash32(&meta.hash));
+    buf.extend(encode_bytes(&meta.hash));
     buf
 }
 
@@ -576,12 +576,32 @@ mod tests {
         assert_eq!(*encoded.last().unwrap(), 0xf6, "null pool_metadata");
     }
 
+    /// `pmHash :: ByteArray`: every length decodes in every era, and the bytes are kept, so the
+    /// certificate re-encodes to what was on the wire.
+    #[test]
+    fn a_pool_metadata_hash_of_any_length_is_kept_as_written() {
+        use dugite_primitives::era::Era;
+        for era in [Era::Shelley, Era::Mary, Era::Babbage, Era::Conway] {
+            for len in [0usize, 1, 31, 32, 33, 64, 300] {
+                let hash: Vec<u8> = (0..len).map(|i| i as u8 | 1).collect();
+                let mut wire = vec![0x82, 0x63, b'f', b'o', b'o'];
+                wire.extend(encode_bytes(&hash));
+                let mut r = crate::decode::reader::Reader::for_era(&wire, era);
+                let md = crate::decode::era_shelley::read_pool_metadata(&mut r)
+                    .unwrap_or_else(|e| panic!("{era:?}, {len} bytes: {e}"))
+                    .expect("not null");
+                assert_eq!(md.hash, hash, "{era:?}, {len} bytes");
+                assert_eq!(encode_pool_metadata(&md), wire, "{era:?}, {len} bytes");
+            }
+        }
+    }
+
     #[test]
     fn test_encode_pool_params_with_metadata() {
         let mut params = make_pool_params();
         params.pool_metadata = Some(PoolMetadata {
             url: "https://my.pool".to_string(),
-            hash: zero32(),
+            hash: vec![0; 32],
         });
         let encoded = encode_pool_params(&params);
         // Last byte should NOT be null — it should be part of hash32
