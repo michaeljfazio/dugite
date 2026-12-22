@@ -630,7 +630,7 @@ fn pool_params_snapshot(
         owners: reg.owners.iter().map(|o| o.as_ref().to_vec()).collect(),
         relays,
         metadata_url: reg.metadata_url.clone(),
-        metadata_hash: reg.metadata_hash.map(|h| h.as_ref().to_vec()),
+        metadata_hash: reg.metadata_hash.clone(),
     }
 }
 

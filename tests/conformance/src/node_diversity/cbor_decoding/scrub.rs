@@ -95,6 +95,8 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("HaskellGovState", "drep_pulsing_raw", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("HaskellGovState", "proposals_raw", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("HaskellSnapShotPool", "reward_account", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
+    ("HaskellSnapShotPool", "metadata", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
+    ("HaskellStakePoolState", "metadata", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("HaskellStakePoolState", "reward_account", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("MemPackTxOut", "address", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("MemPackTxOut", "datum", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),

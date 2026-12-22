@@ -220,7 +220,10 @@ fn snapshot_format_hash_stability() {
     //
     // #1761 — SNAPSHOT_VERSION 49 -> 50. `PulsingSnapshot.drep_expiry` becomes
     // `drep_state`, the whole frozen DRep registration.
-    const EXPECTED_HASH: &str = "a56026941711227469c05728c816bbd3609496167fa0d16b43c120e022921331";
+    //
+    // #1168 — SNAPSHOT_VERSION 50 -> 51. `PoolRegistration.metadata_hash` is the
+    // registered bytes, not a `Hash32`.
+    const EXPECTED_HASH: &str = "2470467693a10898b36f5fc720f4eca041a49e82d5807f0abe74cc38c0c4f785";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -271,7 +274,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 50;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 51;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -359,6 +362,11 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         50,
         "a56026941711227469c05728c816bbd3609496167fa0d16b43c120e022921331",
+    ),
+    // #1168: `PoolRegistration.metadata_hash`, the registered bytes.
+    (
+        51,
+        "2470467693a10898b36f5fc720f4eca041a49e82d5807f0abe74cc38c0c4f785",
     ),
 ];
 

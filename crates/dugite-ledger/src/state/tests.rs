@@ -3665,7 +3665,7 @@ fn test_pool_registration_stores_metadata() {
         relays: vec![],
         pool_metadata: Some(PoolMetadata {
             url: "https://example.com/pool.json".to_string(),
-            hash: vec![99u8; 32],
+            hash: vec![99u8; 20],
         }),
     };
 
@@ -3680,7 +3680,7 @@ fn test_pool_registration_stores_metadata() {
         reg.metadata_url.as_deref(),
         Some("https://example.com/pool.json")
     );
-    assert_eq!(reg.metadata_hash, Some(Hash32::from_bytes([99u8; 32])));
+    assert_eq!(reg.metadata_hash, Some(vec![99u8; 20]));
 }
 
 #[test]
@@ -18239,10 +18239,7 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
                 Some([65, 21, 198, 152]),
                 None,
             )],
-            metadata: Some((
-                "https://example.test/pool.json".to_string(),
-                Hash32::from_bytes([0x48; 32]),
-            )),
+            metadata: Some(("https://example.test/pool.json".to_string(), vec![0x48; 32])),
             deposit: 500_000_000,
         },
     );

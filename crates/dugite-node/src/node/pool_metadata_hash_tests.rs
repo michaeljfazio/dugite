@@ -18,6 +18,7 @@ use super::era_tag_tests::Harness;
 use super::forge_snapshot::tests::{forge_and_apply, with_tip_in_epoch_4};
 use super::mempool_capacity_tests::{fixture, ledger_with_funds, params, txin};
 use super::startup_replay_tests::{output_to, signed_spend, spender};
+use crate::node::n2c_query::encoding::{encode_query_result, strip_wrappers_for_test};
 
 const PV: u64 = 10;
 /// What the transaction gets back, fee included; the input holds the deposit on top.
@@ -102,29 +103,34 @@ async fn a_pool_metadata_hash_over_32_bytes_is_neither_pooled_nor_forged() {
 }
 
 /// A block a pool forged with such a registration, through the decoder BlockFetch runs and the
-/// node's apply path.
+/// node's apply path. Returns the node and whether the block is its ledger tip.
+async fn block_delivered(hash_len: usize) -> (Harness, bool) {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    let input = txin(0, 0x5e);
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let deposit = ls.epochs.protocol_params.pool_deposit.0;
+        ls.utxo
+            .utxo_set
+            .insert(input.clone(), output_to(&spender(), CHANGE + deposit));
+    }
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
+        .await;
+    let cbor = forge_with(&mut h, slot, 2, tip.1, vec![registering(input, hash_len)]).await;
+    super::connection_lifecycle::decode_fetched_block(&cbor, h.node.byron_epoch_length)
+        .unwrap_or_else(|e| panic!("{hash_len} bytes: Haskell decodes the block: {e}"));
+    let block = h.deliver(&cbor).await;
+    let applied = h.ledger_tip_point().await == Point::Specific(SlotNo(slot), *block.hash());
+    (h, applied)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_block_with_a_pool_metadata_hash_over_32_bytes_is_never_applied() {
     let mut wrong = Vec::new();
     for (len, valid) in [(33, false), (64, false), (32, true)] {
-        let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
-        let tip = h.bootstrap(Era::Conway, PV).await;
-        let input = txin(0, 0x5e);
-        {
-            let mut ls = h.node.ledger_state.write().await;
-            let deposit = ls.epochs.protocol_params.pool_deposit.0;
-            ls.utxo
-                .utxo_set
-                .insert(input.clone(), output_to(&spender(), CHANGE + deposit));
-        }
-        let (slot, _) = h
-            .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
-            .await;
-        let cbor = forge_with(&mut h, slot, 2, tip.1, vec![registering(input, len)]).await;
-        super::connection_lifecycle::decode_fetched_block(&cbor, h.node.byron_epoch_length)
-            .unwrap_or_else(|e| panic!("{len} bytes: Haskell decodes the block: {e}"));
-        let block = h.deliver(&cbor).await;
-        let applied = h.ledger_tip_point().await == Point::Specific(SlotNo(slot), *block.hash());
+        let (_, applied) = block_delivered(len).await;
         if applied != valid {
             wrong.push(format!("{len} bytes: applied to the ledger: {applied}"));
         }
@@ -135,4 +141,32 @@ async fn a_block_with_a_pool_metadata_hash_over_32_bytes_is_never_applied() {
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// A hash shorter than 32 bytes is valid. `GetStakePoolParams` reports the bytes that were
+/// registered, not 32 bytes padded with zeros.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_pool_metadata_hash_is_queried_as_registered() {
+    let pool = *spender().verification_key().hash().as_bytes();
+    for len in [0usize, 20, 31, 32] {
+        let (h, applied) = block_delivered(len).await;
+        assert!(applied, "{len} bytes");
+        h.node.update_query_state().await;
+        // `[3, [0, [0, [6, [17, 258([pool])]]]]]`: Conway `GetStakePoolParams`.
+        let mut query = vec![
+            0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, 0x06, 0x82, 0x11, 0xd9, 0x01, 0x02, 0x81,
+            0x58, 0x1c,
+        ];
+        query.extend(pool);
+        let result = h.node.query_handler.read().await.handle_query_cbor(&query);
+        let reply = strip_wrappers_for_test(&encode_query_result(&result));
+        let mut metadata = vec![0x82, 0x71];
+        metadata.extend(b"https://p.example");
+        metadata.extend(dugite_serialization::cbor::encode_bytes(&vec![0xab; len]));
+        assert!(
+            reply.ends_with(&metadata),
+            "{len} bytes: {}",
+            hex::encode(&reply)
+        );
+    }
 }

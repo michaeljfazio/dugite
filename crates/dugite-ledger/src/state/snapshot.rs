@@ -705,7 +705,15 @@ impl LedgerState {
     //     anchor, deposit, delegators), which `GetGovState` reports as
     //     `psDRepState`. Not backfillable: DReps may have registered, updated or
     //     retired since the boundary. The ledger is rebuilt by replay.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 50;
+    //
+    // 51 (#1168): LAYOUT CHANGE. `PoolRegistration.metadata_hash` holds the
+    //     registered bytes (`pmHash :: ByteArray`), not 32 bytes padded with
+    //     zeros. Not backfillable: whether trailing zeros are padding is not
+    //     recorded. The ledger is rebuilt by replay. The version byte alone
+    //     refuses an older payload: it still decodes, with the 64 hex characters
+    //     a `Hash32` is written as read as a 64-byte hash. No special case may
+    //     re-admit it.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 51;
 
     /// The current on-disk snapshot layout version.
     ///
