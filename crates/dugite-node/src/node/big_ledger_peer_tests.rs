@@ -1478,7 +1478,7 @@ const ALLOW_NON_PUBLIC_WARN: &str = "AllowNonPublicLedgerPeers is on";
 /// it. tracing caches per call site, for the whole process, whether it is
 /// enabled, so the cache is rebuilt after the subscriber is installed:
 /// another test in the same process may have reached this `warn!` with no
-/// subscriber first (the way `checkpoints_warning.rs`'s line was hidden).
+/// subscriber first.
 fn node_run_warn_log(allow: bool, name: &'static str) -> String {
     let buf = LogBuf::default();
     let out = buf.clone();

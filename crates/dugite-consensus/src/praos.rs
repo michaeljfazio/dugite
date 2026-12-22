@@ -239,10 +239,9 @@ pub struct OuroborosPraos {
     /// When false (during initial sync), VRF/KES/opcert failures are non-fatal.
     /// When true (caught up to chain tip), verification failures reject blocks.
     pub strict_verification: bool,
-    /// Lightweight checkpoints: static map of (block_number → expected_header_hash).
-    /// Checked during header validation — if a block's number matches a checkpoint
-    /// but its hash doesn't, the header is rejected (anti-eclipse defense).
-    /// Empty on testnets; populated from mainnet-checkpoints.json on mainnet.
+    /// Lightweight checkpoints: block number to the header hash it must have.
+    /// Loaded from the config's `CheckpointsFile` (shipped for mainnet and
+    /// preview), empty without one. See [`Self::validate_if_checkpoint`].
     pub checkpoints: HashMap<u64, Hash32>,
     /// Maximum major protocol version the node supports (matches Haskell's `MaxMajorProtVer`).
     /// If the ledger's current protocol version exceeds this, the node is obsolete and must
@@ -462,6 +461,39 @@ impl OuroborosPraos {
         }
     }
 
+    /// A header at a checkpointed block number must have the checkpoint's hash.
+    ///
+    /// Haskell `validateIfCheckpoint` (ouroboros-consensus 5.5.0.0
+    /// `Ouroboros/Consensus/HeaderValidation.hs` L431-440), called from
+    /// `validateEnvelope` (L387):
+    ///
+    /// ```haskell
+    /// whenJust (Map.lookup (blockNo hdr) $ unCheckpointsMap checkpointsMap) $
+    ///   \checkpoint ->
+    ///     when (headerHash hdr /= checkpoint) $
+    ///       throwError $ CheckpointMismatch (blockNo hdr) checkpoint (headerHash hdr)
+    /// ```
+    ///
+    /// The map belongs to the whole chain, not to an era, so callers on the
+    /// paths that never reach [`Self::validate_header_full`] (Byron headers, and
+    /// the ChainSync client for the eras it does not validate eagerly) call this
+    /// directly. A Byron EBB carries its predecessor's number, and is judged by
+    /// that number like any other header.
+    pub fn validate_if_checkpoint(
+        &self,
+        block_no: u64,
+        header_hash: &Hash32,
+    ) -> Result<(), ConsensusError> {
+        match self.checkpoints.get(&block_no) {
+            Some(expected) if expected != header_hash => Err(ConsensusError::CheckpointMismatch {
+                block_no,
+                expected: *expected,
+                got: *header_hash,
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// Validate a block header against consensus rules.
     ///
     /// This checks:
@@ -486,26 +518,6 @@ impl OuroborosPraos {
             mode = ?mode,
             "Praos: validating block header"
         );
-
-        // Lightweight checkpoint validation (LCP): if this block number has a
-        // checkpoint entry, verify the header hash matches. Mismatch means the
-        // peer is serving a chain that diverges from the known-good historical
-        // chain — reject immediately (anti-eclipse defense).
-        if let Some(expected_hash) = self.checkpoints.get(&header.block_number.0) {
-            if header.header_hash != *expected_hash {
-                warn!(
-                    block_no = header.block_number.0,
-                    expected = %expected_hash.to_hex(),
-                    got = %header.header_hash.to_hex(),
-                    "Praos: CHECKPOINT MISMATCH — rejecting block from alternative chain"
-                );
-                return Err(ConsensusError::CheckpointMismatch {
-                    block_no: header.block_number.0,
-                    expected: *expected_hash,
-                    got: header.header_hash,
-                });
-            }
-        }
 
         // Block must not be from the future beyond the permissible clock skew.
         //
@@ -545,6 +557,8 @@ impl OuroborosPraos {
         // CBOR decode-time `failSizeCheck` — must precede any cryptographic
         // verification so wrong-length fields cannot silently bypass them.
         Self::check_header_field_sizes(header, self.strict_verification)?;
+
+        self.validate_if_checkpoint(header.block_number.0, &header.header_hash)?;
 
         // Protocol version check (Haskell `envelopeCheck`, `ObsoleteNode`): the
         // protocol major the ENVELOPE compares with the node's maximum exceeds it,
@@ -677,6 +691,11 @@ impl OuroborosPraos {
         // cryptographic verification (including the VRF leader threshold,
         // BFT-overlay VRF key binding, and opcert signature checks below).
         Self::check_header_field_sizes(header, self.strict_verification)?;
+
+        // 1aa. Checkpoints. Haskell's `validateEnvelope` runs this after its
+        // block-number, slot and prev-hash checks (the callers' here) and before
+        // `additionalEnvelopeChecks`, whose first check is 1b below.
+        self.validate_if_checkpoint(header.block_number.0, &header.header_hash)?;
 
         // 1b. Protocol version check (Haskell `envelopeCheck`, `ObsoleteNode`):
         // `envelope_pv_major` is the header's own declared major in TPraos eras
@@ -1840,15 +1859,14 @@ impl OuroborosPraos {
         &self.opcert_counters
     }
 
-    /// Replace the opcert counters map wholesale.
-    /// Used by the node layer to seed counters from a loaded LedgerState snapshot.
-    /// Install the lightweight checkpoint map (block_number → header hash).
-    /// Mirrors cardano-node's `CheckpointsMap` loaded from `CheckpointsFile`;
-    /// applied in `validate_header` for every header, both consensus modes.
+    /// Install the lightweight checkpoint map (block number to header hash),
+    /// cardano-node's `CheckpointsMap`. See [`Self::validate_if_checkpoint`].
     pub fn set_checkpoints(&mut self, checkpoints: HashMap<u64, Hash32>) {
         self.checkpoints = checkpoints;
     }
 
+    /// Replace the opcert counters map wholesale.
+    /// Used by the node layer to seed counters from a loaded LedgerState snapshot.
     pub fn set_opcert_counters(&mut self, counters: HashMap<Hash28, u64>) {
         debug!(
             count = counters.len(),
@@ -4219,6 +4237,70 @@ mod tests {
             result.unwrap_err(),
             ConsensusError::CheckpointMismatch { block_no: 1000, .. }
         ));
+    }
+
+    /// The entry points the node runs: the live path, the stored-block path and
+    /// the ChainSync client's eager validation all refuse a contradicted
+    /// checkpoint, in both strictness modes, and accept the checkpointed header.
+    #[test]
+    fn every_validate_header_full_entry_point_enforces_checkpoints() {
+        let want = Hash32::from_bytes([0xAA; 32]);
+        let mut header = make_valid_header(100);
+        header.block_number = BlockNo(1000);
+        let run = |praos: &OuroborosPraos, header: &BlockHeader, pv: u64| {
+            let (slot, none) = (SlotNo(200), HashMap::new());
+            let mode = ValidationMode::Replay;
+            [
+                praos
+                    .clone()
+                    .validate_header_full(header, slot, None, None, mode, Some(pv), None),
+                praos.validate_header_full_with_counters(
+                    &mut HashMap::new(),
+                    header,
+                    slot,
+                    None,
+                    None,
+                    mode,
+                    Some(pv),
+                    None,
+                ),
+                praos.validate_header_with_chain_counters(
+                    &none,
+                    header,
+                    slot,
+                    None,
+                    None,
+                    false,
+                    Some(pv),
+                    None,
+                ),
+                praos.validate_stored_header_full(&none, header, None, None, Some(pv)),
+            ]
+        };
+        let mut praos = OuroborosPraos::new(11);
+        praos.set_checkpoints(HashMap::from([(1000, want)]));
+        for strict in [false, true] {
+            praos.set_strict_verification(strict);
+            // Protocol version 12 also fails `ObsoleteNode`, which Haskell checks
+            // later (`additionalEnvelopeChecks`).
+            for pv in [9, 12] {
+                header.header_hash = Hash32::from_bytes([0xBB; 32]);
+                for (i, r) in run(&praos, &header, pv).into_iter().enumerate() {
+                    assert!(
+                        matches!(
+                            r,
+                            Err(ConsensusError::CheckpointMismatch { block_no: 1000, expected, got })
+                                if expected == want && got == header.header_hash
+                        ),
+                        "entry point {i}, strict {strict}, pv {pv}: {r:?}"
+                    );
+                }
+            }
+            header.header_hash = want;
+            for r in run(&praos, &header, 9) {
+                assert!(!matches!(r, Err(ConsensusError::CheckpointMismatch { .. })));
+            }
+        }
     }
 
     #[test]

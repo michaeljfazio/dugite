@@ -766,6 +766,37 @@ async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
     let _ = tip;
 }
 
+/// Nor does `DUGITE_TRUSTED_CATCHUP` opt out of the checkpoints, in the startup
+/// replay and in the gap bridge.
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_catchup_still_holds_stored_blocks_to_the_checkpoints() {
+    if !run_in_trusted_catchup_child("trusted_catchup_still_holds_stored_blocks_to_the_checkpoints")
+    {
+        return;
+    }
+    let other = Hash32::from_bytes([0xcc; 32]);
+    let (mut h, _tip, _honest, stored) =
+        restarted_with_stored_copy(false, |honest, _| honest.to_vec()).await;
+    h.node
+        .consensus
+        .set_checkpoints([(stored.block_number().0, other)].into_iter().collect());
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+    assert!(h.is_marked_invalid(stored.hash()).await, "startup replay");
+    assert_ne!(
+        h.ledger_tip_point().await,
+        point((stored.slot().0, *stored.hash()))
+    );
+
+    let (mut h, tip) = harness().await;
+    let honest = honest_on(&mut h, tip, 2).await;
+    let bad = store_unapplied_bytes(&mut h, honest).await;
+    h.node
+        .consensus
+        .set_checkpoints([(1, other)].into_iter().collect());
+    assert_bridge_rejected(&mut h, tip, bad).await;
+}
+
 /// An earlier block's ApplyOnly failure only warns, so the ledger can trail the
 /// walk. The next block does not extend the ledger tip and must stop the walk
 /// WITHOUT being refused: judged against the wrong parent state its honest hash

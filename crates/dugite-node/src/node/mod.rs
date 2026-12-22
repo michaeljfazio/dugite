@@ -3245,30 +3245,18 @@ impl Node {
             consensus.set_opcert_counters(counters);
         }
 
-        // Lightweight checkpoints (cardano-node CheckpointsFile): loaded once
-        // at startup. cardano-node enforces them (validateIfCheckpoint); dugite
-        // does NOT yet: `Praos::validate_header`, the only reader of the map, has
-        // no production caller (load_checkpoints logs a warning saying so). Path
-        // resolves relative to the config file's directory. A parse error or
-        // file-hash mismatch is fatal.
-        if let Some(ref cp_file) = args.config.checkpoints_file {
-            let cp_dir = args
-                .config_path
+        // Lightweight checkpoints (cardano-node `CheckpointsFile`), enforced on
+        // every header the node validates (`OuroborosPraos::validate_if_checkpoint`).
+        // A file that cannot be read, parsed or matched to its hash is fatal.
+        let checkpoints = crate::checkpoints::load_configured(
+            args.config_path
                 .parent()
-                .unwrap_or_else(|| std::path::Path::new("."));
-            let cp_path = cp_dir.join(cp_file);
-            let checkpoints = crate::checkpoints::load_checkpoints(
-                &cp_path,
-                args.config.checkpoints_file_hash.as_deref(),
-            )
-            .map_err(|e| anyhow::anyhow!("CheckpointsFile: {e}"))?;
-            info!(
-                path = %cp_path.display(),
-                count = checkpoints.len(),
-                "Loaded lightweight checkpoints"
-            );
-            consensus.set_checkpoints(checkpoints);
-        }
+                .unwrap_or_else(|| std::path::Path::new(".")),
+            args.config.checkpoints_file.as_deref(),
+            args.config.checkpoints_file_hash.as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!("CheckpointsFile: {e}"))?;
+        consensus.set_checkpoints(checkpoints);
 
         // Build the HFC era history state machine from genesis parameters.
         // This replaces the hardcoded era lookup tables with a proper state machine
@@ -6326,8 +6314,8 @@ impl Node {
             let gsm_state = self.gsm_snapshot_rx.borrow().state;
             info!(
                 state = %gsm_state,
-                "Genesis mode enabled — note: lightweight checkpointing and Genesis-specific \
-                 peer selection are not yet implemented. The GSM provides basic state tracking \
+                "Genesis mode enabled — note: Genesis-specific peer selection is not yet \
+                 implemented. The GSM provides basic state tracking \
                  (PreSyncing/Syncing/CaughtUp) and density-based peer disconnection."
             );
         }
@@ -8422,7 +8410,20 @@ impl Node {
         let skip_era_check = self.skip_era_checks_for_test;
         #[cfg(not(test))]
         let skip_era_check = false;
-        if let Err(e) = ls.check_block_era(block) {
+        let era_check = ls.check_block_era(block);
+
+        // Checkpoints sit between the block-number check and the era check
+        // (Haskell `validateEnvelope`: `UnexpectedBlockNo`, then
+        // `validateIfCheckpoint`, then `additionalEnvelopeChecks`, where the
+        // hard-fork combinator compares eras), so a block that fails both is a
+        // `CheckpointMismatch`. One that also has the wrong number is left to
+        // the checks below.
+        if ls.check_block_no(block, tip_is_byron_ebb).is_ok() {
+            self.consensus
+                .validate_if_checkpoint(block.block_number().0, block.hash())?;
+        }
+
+        if let Err(e) = era_check {
             if !skip_era_check {
                 return Err(dugite_consensus::ConsensusError::WrongEra(format!(
                     "era tag check: {e}"
@@ -13366,6 +13367,36 @@ impl Node {
                     return;
                 }
 
+                // A forged block is held to the checkpoints like any other:
+                // Haskell adds it with `addBlockAsync`, and chain selection runs
+                // `validateHeader` on it (`applyHelper`, Ledger/Extended.hs
+                // L296-302, ouroboros-consensus 5.5.0.0). The block goes in the
+                // invalid set, the chain stays at its parent, and its
+                // transactions leave the mempool, as for any
+                // TraceForgedInvalidBlock.
+                if let Err(e) = self
+                    .consensus
+                    .validate_if_checkpoint(block_number.0, block.hash())
+                {
+                    error!(
+                        target: "forge",
+                        slot = next_slot.0,
+                        block_no = block_number.0,
+                        block_hash = %block.hash().to_hex(),
+                        "TraceForgedInvalidBlock: forged block failed header validation — NOT announcing: {e}",
+                    );
+                    let parent_point = self.ledger_state.read().await.tip.point.clone();
+                    self.abandon_failed_fork(
+                        *block.hash(),
+                        "forged block: checkpoint mismatch",
+                        &parent_point,
+                    )
+                    .await;
+                    let tx_hashes: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
+                    self.evict_forged_block_txs(&tx_hashes).await;
+                    return;
+                }
+
                 // Apply to ledger with full validation.
                 // Re-validate our own forged block before announcing it to peers,
                 // matching Haskell cardano-node behavior. This prevents producing
@@ -14098,6 +14129,8 @@ mod body_size_tick_tests;
 mod byron_body_proof_tests;
 #[cfg(test)]
 mod byron_pbft_tests;
+#[cfg(test)]
+mod checkpoint_tests;
 #[cfg(test)]
 mod chunk_replay_start_tests;
 #[cfg(test)]
