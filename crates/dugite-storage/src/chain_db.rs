@@ -51,6 +51,10 @@ pub enum ChainDBError {
         moved: u64,
         source: Box<ChainDBError>,
     },
+    /// The selected chain does not continue the ImmutableDB. Copying it would
+    /// leave blocks out.
+    #[error("the selected chain does not follow the ImmutableDB: {0}")]
+    NotTheNextBlock(String),
 }
 
 impl ChainDBError {
@@ -216,6 +220,9 @@ pub fn select_intersection_points(window: &[Point], k: u64) -> Vec<Point> {
 // ChainDB
 // ---------------------------------------------------------------------------
 
+/// A block on its way to the ImmutableDB: `(slot, hash, block_no, cbor)`.
+type BlockToMove = (u64, Hash32, u64, Vec<u8>);
+
 /// Block storage coordinator: ImmutableDB (on-disk) + VolatileDB (in-memory).
 ///
 /// Blocks are first stored in the VolatileDB. When they are deeper than k
@@ -226,9 +233,6 @@ pub struct ChainDB {
     immutable: ImmutableDB,
     volatile: VolatileDB,
     immutable_tip: Option<(SlotNo, Hash32, BlockNo)>,
-    /// The highest block_no that has already been flushed to ImmutableDB.
-    /// Avoids re-scanning from block 1 on every `flush_to_immutable` call.
-    last_flushed_block_no: u64,
     /// Security parameter k — blocks deeper than k from the tip are flushed
     /// to immutable storage, and a fork switch rolls back at most k. It is
     /// consensus's k (the node passes the Shelley genesis `securityParam`),
@@ -298,14 +302,12 @@ impl ChainDB {
         } else {
             None
         };
-        let last_flushed_block_no = immutable_tip.map(|(_, _, b)| b.0).unwrap_or(0);
 
         Ok(Self {
             _path: db_path.to_path_buf(),
             immutable,
             volatile: VolatileDB::new(Durability::NoImmutableStore),
             immutable_tip,
-            last_flushed_block_no,
             security_param_k: DEFAULT_SECURITY_PARAM_K,
             loe_handle: None,
             loe_view: None,
@@ -460,18 +462,11 @@ impl ChainDB {
             volatile_blocks = volatile.len(),
             "ChainDB opened successfully"
         );
-        // Initialize last_flushed_block_no from the immutable tip so we
-        // never re-scan blocks that were already persisted in a prior run.
-        let last_flushed_block_no = immutable_tip
-            .map(|(_, _, block_no)| block_no.0)
-            .unwrap_or(0);
-
         Ok(ChainDB {
             _path: db_path.to_path_buf(),
             immutable,
             volatile,
             immutable_tip,
-            last_flushed_block_no,
             security_param_k: k,
             loe_handle: None,
             loe_view: None,
@@ -678,7 +673,9 @@ impl ChainDB {
     }
 
     /// Store multiple blocks for bulk import (directly to ImmutableDB).
-    /// Used by Mithril import where blocks are known to be unique and ordered.
+    /// The blocks must be unique, in order, and follow the ImmutableDB's tip:
+    /// that is not checked here. The node does not use this on its database;
+    /// its copy is [`Self::flush_to_immutable_batch_retain`], which checks.
     ///
     /// The `is_ebb` flag in each tuple should be `true` for Byron Epoch
     /// Boundary Blocks (which store epoch number instead of slot in the
@@ -1497,70 +1494,60 @@ impl ChainDB {
     /// Blocks with block_no <= (tip_block_no - k) are considered finalized.
     /// Call this after each batch of blocks is processed.
     ///
-    /// Unlike the old block_no scan, this walks the canonical `selected_chain`
-    /// fragment oldest-to-newest — exactly as Haskell cardano-node walks its
-    /// `AnchoredFragment`.  Fork blocks at the same block_no are never touched:
-    /// only the block on the selected chain is flushed, and only that block is
-    /// removed from the VolatileDB (via hash, not by slot).
+    /// Only the block on the selected chain is copied, and only that block is
+    /// removed from the VolatileDB (by hash, not by slot). Fork blocks at the
+    /// same block_no are never touched.
     pub fn flush_to_immutable(&mut self) -> Result<u64, ChainDBError> {
-        let vol_tip = match self.volatile.get_tip() {
-            Some(t) => t,
-            None => return Ok(0),
-        };
+        self.flush_to_immutable_batch_retain(self.security_param_k as u64, u64::MAX)
+    }
 
-        let tip_block_no = vol_tip.2;
-        if tip_block_no <= self.security_param_k as u64 {
-            return Ok(0); // Not enough blocks to finalize anything
-        }
-
-        let finalize_up_to_block_no = tip_block_no - self.security_param_k as u64;
-        let start_block_no = self.last_flushed_block_no + 1;
-
-        // Walk the canonical selected-chain fragment (oldest → newest) and
-        // collect only those blocks whose block_no falls in [start, finalize].
-        // `selected_chain_entries` returns (hash, slot, block_no, prev_hash).
-        let mut to_finalize: Vec<(u64, Hash32, u64, Vec<u8>)> = Vec::new(); // (slot, hash, block_no, cbor)
-        for (hash, slot, block_no, _prev_hash) in self.volatile.selected_chain_entries() {
-            // `block_no + 1 < start` (not `block_no < start`): a Byron EBB
-            // shares its block_no with the predecessor main block, so an
-            // entry at exactly `last_flushed_block_no` may be an unflushed
-            // EBB.  The `has_block` check below skips the already-flushed
-            // predecessor itself.  See `selected_chain_entries_bounded`.
-            if block_no + 1 < start_block_no {
-                // Already flushed in a prior call — skip cheaply.
-                continue;
-            }
-            if block_no > finalize_up_to_block_no {
-                // Within the rollback window — stop here; the chain is ordered.
+    /// The next blocks of the selected chain to copy to the ImmutableDB, oldest
+    /// first: at most `max`, none with a number above `up_to`.
+    ///
+    /// Each one names the one before it as its previous block, and the first
+    /// one names the ImmutableDB's tip (over an empty ImmutableDB: genesis). If
+    /// the chain does not go on like that, nothing is copied, because the
+    /// blocks in between would be missing from the ImmutableDB for good. The
+    /// start is found by hash and not by number: a Byron EBB has the number of
+    /// the block before it.
+    fn next_to_copy(&self, up_to: u64, max: u64) -> Result<Vec<BlockToMove>, ChainDBError> {
+        let mut last = self.immutable_tip.map(|(_, hash, _)| hash);
+        let mut next = Vec::new();
+        for (hash, block) in self.volatile.selected_blocks() {
+            if next.len() as u64 >= max {
                 break;
             }
-            // Skip blocks already present in ImmutableDB (e.g. Mithril
-            // import). Verified-by-read (#928): a stale index entry whose
-            // backing bytes are missing or corrupt must NOT count as present.
-            // Nor can the block be appended again behind the tip, so the flush
-            // stops with the damage as its error and the volatile copy stays.
-            if self.immutable.has_verified_block(&hash)? {
+            let Some(block) = block else {
+                return Err(ChainDBError::NotTheNextBlock(format!(
+                    "its block {hash} is not in the VolatileDB"
+                )));
+            };
+            if block.block_no > up_to {
+                break;
+            }
+            let follows = match &last {
+                Some(last) => block.prev_hash == *last,
+                None => self.volatile.is_genesis_parent(hash, &block.prev_hash),
+            };
+            if follows {
+                next.push((block.slot, *hash, block.block_no, block.cbor.clone()));
+                last = Some(*hash);
                 continue;
             }
-            if let Some(cbor) = self.volatile.get_block_cbor(&hash) {
-                to_finalize.push((slot, hash, block_no, cbor.to_vec()));
+            // Blocks that are in both stores come first. Verified by reading
+            // (#928): an index entry whose bytes are damaged is an error.
+            if next.is_empty() && self.immutable.has_verified_block(hash)? {
+                continue;
             }
+            return Err(ChainDBError::NotTheNextBlock(format!(
+                "block {hash} (number {}, slot {}) follows {}, but the last block before it is {}",
+                block.block_no,
+                block.slot,
+                block.prev_hash,
+                last.map_or_else(|| "genesis".to_string(), |last| last.to_string()),
+            )));
         }
-
-        if to_finalize.is_empty() {
-            return Ok(0);
-        }
-
-        let count = self.move_to_immutable(&to_finalize)?;
-
-        debug!(
-            flushed = count,
-            immutable_tip_slot = self.immutable_tip.map(|(s, _, _)| s.0).unwrap_or(0),
-            volatile_remaining = self.volatile.len(),
-            "ChainDB: flushed canonical-chain blocks to immutable"
-        );
-
-        Ok(count)
+        Ok(next)
     }
 
     /// Append selected-chain blocks `(slot, hash, block_no, cbor)`, oldest first,
@@ -1571,10 +1558,7 @@ impl ChainDB {
     /// selected chain from starting at the ImmutableDB tip, and once the rest of
     /// the chain had moved, a follower would step from it over the blocks in
     /// between.
-    fn move_to_immutable(
-        &mut self,
-        blocks: &[(u64, Hash32, u64, Vec<u8>)],
-    ) -> Result<u64, ChainDBError> {
+    fn move_to_immutable(&mut self, blocks: &[BlockToMove]) -> Result<u64, ChainDBError> {
         let mut moved = Vec::with_capacity(blocks.len());
         let mut result = Ok(());
         for (slot, hash, block_no, cbor) in blocks {
@@ -1590,7 +1574,6 @@ impl ChainDB {
             }
             moved.push(*hash);
             self.immutable_tip = Some((SlotNo(*slot), *hash, BlockNo(*block_no)));
-            self.last_flushed_block_no = *block_no;
         }
         if !moved.is_empty() {
             self.volatile.clear_genesis_anchor();
@@ -1654,27 +1637,7 @@ impl ChainDB {
             return Ok(0);
         }
 
-        let finalize_up_to_block_no = tip_block_no - retain_blocks;
-        let start_block_no = self.last_flushed_block_no + 1;
-
-        // Collect at most `max_blocks` candidates in O(batch) — NOT O(volatile
-        // size). Materialising the whole selected chain here once per 50-block
-        // batch is O(N^2) over a large catch-up backlog and stalls the run loop.
-        let candidates = self.volatile.selected_chain_entries_bounded(
-            start_block_no,
-            finalize_up_to_block_no,
-            max_blocks as usize,
-        );
-        let mut to_finalize: Vec<(u64, Hash32, u64, Vec<u8>)> = Vec::new();
-        for (hash, slot, block_no, _prev_hash) in candidates {
-            if self.immutable.has_block(&hash) {
-                continue;
-            }
-            if let Some(cbor) = self.volatile.get_block_cbor(&hash) {
-                to_finalize.push((slot, hash, block_no, cbor.to_vec()));
-            }
-        }
-
+        let to_finalize = self.next_to_copy(tip_block_no - retain_blocks, max_blocks)?;
         if to_finalize.is_empty() {
             return Ok(0);
         }
@@ -2248,9 +2211,8 @@ mod tests {
 
     /// A Byron EBB shares its `block_no` with the predecessor main block
     /// (EBBs do not increment the chain difficulty).  When a flush batch ends
-    /// exactly at the predecessor, the next batch starts at
-    /// `last_flushed_block_no + 1` and must NOT skip the EBB whose block_no
-    /// equals `last_flushed_block_no`.  This is the exact mechanism that
+    /// exactly at the predecessor, the next batch must NOT skip the EBB with the
+    /// number of the last flushed block.  This is the exact mechanism that
     /// dropped the mainnet EBBs for epochs 112/135/145 (1-in-50 chance per
     /// boundary with FLUSH_BATCH_SIZE=50).
     #[test]
@@ -2303,7 +2265,7 @@ mod tests {
         }
 
         // First batch of 5 collects exactly block_no 1..=5 (hashes 1..5) and
-        // ends at the EBB's predecessor: last_flushed_block_no becomes 5.
+        // ends at the EBB's predecessor.
         let flushed = db.flush_to_immutable_batch(5).unwrap();
         assert_eq!(flushed, 5);
         assert!(db.immutable.has_block(&make_hash(5)));
@@ -2319,17 +2281,22 @@ mod tests {
         assert!(db.immutable.has_block(&make_hash(6)));
     }
 
-    /// The genesis EBB has block_no 0 (chain difficulty 0) while
-    /// `last_flushed_block_no` starts at 0 on a fresh DB, so the
-    /// `block_no < start_block_no` walk skipped it deterministically —
+    /// The genesis EBB has block_no 0 (chain difficulty 0). A walk that started
+    /// at block number 1 on a fresh DB skipped it deterministically —
     /// mainnet chunk 00000 starts at the first main block with the genesis
     /// EBB missing.
     #[test]
     fn test_flush_includes_genesis_ebb_at_block_no_zero() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db =
-            ChainDB::open_with_config(dir.path(), &crate::config::ImmutableConfig::default(), 2)
-                .unwrap();
+        // The EBB's parent is the Byron genesis hash.
+        let mut db = ChainDB::open_with_genesis_parents(
+            dir.path(),
+            &crate::config::ImmutableConfig::default(),
+            2,
+            immutable_chunk_size(2),
+            &[make_hash(0xAA)],
+        )
+        .unwrap();
 
         // Genesis EBB: block_no 0 at slot 0, then main blocks 1..=8
         // (the first main block shares slot 0 with the EBB on mainnet).
@@ -3432,8 +3399,7 @@ mod tests {
         for i in 1..=7u8 {
             let cbor = format!("block{i}").into_bytes();
             let n = u64::from(i);
-            db.immutable
-                .append_block(n, n, &make_hash(i), &cbor, false)
+            db.put_blocks_batch(&[(SlotNo(n), &make_hash(i), BlockNo(n), &cbor, false)])
                 .unwrap();
         }
         assert_eq!(db.flush_to_immutable().unwrap(), 0, "control: all there");
@@ -3925,6 +3891,194 @@ mod tests {
         assert!(!db.has_block(&orphan), "the disconnected block is dropped");
         for i in 1..=10u8 {
             assert!(db.has_block(&make_hash(i)), "block {i} must survive");
+        }
+    }
+
+    /// Three epochs that start with an EBB; the last one has only the tip.
+    const WITH_EBBS: [(u64, u64, bool); 5] = [
+        (2, 0, true),
+        (2, 1, false),
+        (1, 1, true),
+        (1, 2, false),
+        (0, 2, true),
+    ];
+
+    /// A database as an import or an earlier version left it: `before` in the
+    /// ImmutableDB as (chunks before the tip's, number, is an EBB), then the real
+    /// block number 3 as the tip, and `meta` as the number in `tip.meta`. An EBB
+    /// opens its chunk, a block is one slot later. The tip names the last of
+    /// `before` as its parent, or with `gap` a block that is not there. Blocks 4
+    /// to 10 arrive, two stay volatile, and 4 to 8 must be copied.
+    fn assert_the_copy_goes_on_after_the_tip(
+        before: &[(u64, u64, bool)],
+        gap: bool,
+        meta: Option<u64>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ImmutableConfig::default();
+        let parent = if gap {
+            make_hash(99)
+        } else {
+            make_hash(199 + before.len() as u8)
+        };
+        let tip = crate::praos_fixtures::numbered_after(3, parent);
+        {
+            let mut db = ChainDB::open_with_config(dir.path(), &config, 2).unwrap();
+            let chunk_size = immutable_chunk_size(2);
+            for (i, &(back, number, ebb)) in (0u8..).zip(before) {
+                let chunk_start = (tip.slot / chunk_size - back) * chunk_size;
+                let (slot, hash) = (chunk_start + u64::from(!ebb), make_hash(200 + i));
+                let cbor = [0x82, u8::from(!ebb), i];
+                db.put_blocks_batch(&[(SlotNo(slot), &hash, BlockNo(number), &cbor, ebb)])
+                    .unwrap();
+            }
+            let last = (
+                SlotNo(tip.slot),
+                &tip.hash,
+                BlockNo(3),
+                &tip.cbor[..],
+                false,
+            );
+            db.put_blocks_batch(&[last]).unwrap();
+            db.persist().unwrap();
+        }
+        let immutable = dir.path().join("immutable");
+        std::fs::remove_file(immutable.join("tip.meta")).unwrap();
+        if let Some(number) = meta {
+            ImmutableDB::write_tip_meta(&immutable, tip.slot, &tip.hash, number).unwrap();
+        }
+
+        let mut db = ChainDB::open_with_config(dir.path(), &config, 2).unwrap();
+        let at_tip = Point::Specific(SlotNo(tip.slot), tip.hash);
+        assert_eq!(db.get_immutable_tip().point, at_tip, "set-up: the tip");
+        let mut prev = tip.hash;
+        for n in 4..=10u8 {
+            let slot = SlotNo(tip.slot + u64::from(n));
+            db.add_block(make_hash(n), slot, BlockNo(n.into()), prev, vec![0x55, n])
+                .unwrap();
+            prev = make_hash(n);
+        }
+        let selected = db.volatile_selected_chain_count();
+        assert_eq!(selected, 7, "set-up: blocks 4 to 10 are selected");
+        while db.flush_to_immutable_batch_retain(2, 2).unwrap() > 0 {}
+        let copied: Vec<u8> = (4..=10)
+            .filter(|&n| db.immutable.has_block(&make_hash(n)))
+            .collect();
+        assert_eq!(copied, [4, 5, 6, 7, 8]);
+    }
+
+    /// cardano-node and Mithril write no `tip.meta`. The number of stored
+    /// blocks stood in for the tip's number then. With Byron EBBs, which have no
+    /// number of their own, it is too high, and the copy started above the tip.
+    #[test]
+    fn after_an_import_with_ebbs_the_copy_goes_on_right_after_the_tip() {
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, None);
+    }
+
+    /// Without EBBs the number of stored blocks is one too high, for the first
+    /// block has number 0.
+    #[test]
+    fn after_an_import_without_ebbs_the_copy_goes_on_right_after_the_tip() {
+        assert_the_copy_goes_on_after_the_tip(
+            &[(3, 0, false), (2, 1, false), (1, 2, false)],
+            false,
+            None,
+        );
+    }
+
+    /// An earlier version wrote the number of stored blocks to `tip.meta`.
+    #[test]
+    fn a_wrong_number_in_tip_meta_leaves_no_block_out() {
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(6));
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(0));
+    }
+
+    /// Blocks an earlier version left out are not found here, but no further
+    /// ones are lost. The gap is inside a chunk: one between two chunks is found
+    /// when the ImmutableDB is opened.
+    #[test]
+    fn a_database_with_a_gap_gets_no_second_one() {
+        assert_the_copy_goes_on_after_the_tip(&[(2, 0, false), (0, 1, false)], true, None);
+    }
+
+    fn blocks_in(db: &ChainDB) -> (Tip, usize) {
+        (db.get_immutable_tip(), db.volatile.len())
+    }
+
+    /// The first block to copy must name the ImmutableDB's tip, or genesis when
+    /// it is empty. Otherwise nothing is copied, whichever way it is asked for.
+    #[test]
+    fn a_chain_that_does_not_follow_the_immutable_tip_is_not_copied() {
+        for (stored, first_parent, copied) in [
+            (true, make_hash(1), Some(5)),
+            (true, make_hash(99), None),
+            (true, Hash32::ZERO, None),
+            (false, Hash32::ZERO, Some(5)),
+            (false, make_hash(77), Some(5)),
+            (false, make_hash(99), None),
+        ] {
+            for way in 0..4 {
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = ChainDB::open_with_genesis_parents(
+                    dir.path(),
+                    &ImmutableConfig::default(),
+                    2,
+                    immutable_chunk_size(2),
+                    &[make_hash(77)],
+                )
+                .unwrap();
+                if stored {
+                    db.put_blocks_batch(&[(SlotNo(1), &make_hash(1), BlockNo(1), b"one", false)])
+                        .unwrap();
+                }
+                let mut prev = first_parent;
+                for n in 2..=8u8 {
+                    let (slot, number) = (SlotNo(n.into()), BlockNo(n.into()));
+                    db.add_block(make_hash(n), slot, number, prev, vec![0x55, n])
+                        .unwrap();
+                    prev = make_hash(n);
+                }
+                let before = blocks_in(&db);
+                let result = match way {
+                    0 => db.flush_to_immutable(),
+                    1 => db.flush_to_immutable_batch(50),
+                    2 => db.flush_to_immutable_batch_retain(2, 50),
+                    _ => db.flush_k_deep_on_shutdown(),
+                };
+                match copied {
+                    Some(n) => assert_eq!(result.unwrap(), n),
+                    None => {
+                        let err = result.unwrap_err();
+                        assert!(matches!(err, ChainDBError::NotTheNextBlock(_)), "{err}");
+                        assert_eq!(blocks_in(&db), before, "nothing has moved");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A hole inside the chain: the blocks below it are not copied either, and
+    /// a block that is on the chain but not stored is not passed over.
+    #[test]
+    fn a_hole_in_the_selected_chain_copies_nothing() {
+        for lost in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 2).unwrap();
+            build_chain(&mut db, 9);
+            if lost {
+                // The last one to copy: no later block could show the hole.
+                db.volatile.lose_block_for_test(&make_hash(7));
+            } else {
+                db.remove_volatile_block(&make_hash(4));
+            }
+            let before = blocks_in(&db);
+            let err = db.flush_to_immutable().unwrap_err();
+            assert!(matches!(err, ChainDBError::NotTheNextBlock(_)), "{err}");
+            assert_eq!(blocks_in(&db), before, "nothing has moved");
+            // Up to the hole the chain is sound.
+            let below = if lost { 6 } else { 3 };
+            assert_eq!(db.flush_to_immutable_batch(below).unwrap(), below);
         }
     }
 
