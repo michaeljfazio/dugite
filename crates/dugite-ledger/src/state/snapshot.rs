@@ -1919,6 +1919,10 @@ pub fn parse_utxo_store_snapshot_name(name: &str) -> Option<u64> {
 /// The suffix of a store snapshot directory still being written.
 pub const UTXO_SNAPSHOT_STAGING_SUFFIX: &str = dugite_lsm::SNAPSHOT_STAGING_SUFFIX;
 
+/// The suffix of a store snapshot that was replaced and not deleted yet. It
+/// ends in [`UTXO_SNAPSHOT_STAGING_SUFFIX`].
+pub const UTXO_SNAPSHOT_REPLACED_SUFFIX: &str = dugite_lsm::SNAPSHOT_REPLACED_SUFFIX;
+
 /// The single store snapshot a node wrote before snapshots were named by
 /// slot. Unlabelled when written before labels existed; then it cannot be
 /// placed on the chain (see `restore_utxo_store_at_open` in dugite-node).
