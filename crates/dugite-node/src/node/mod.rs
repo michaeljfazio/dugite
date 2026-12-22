@@ -6327,8 +6327,6 @@ impl Node {
                 "outbound source-port pairing disabled (outbound will use ephemeral source ports)"
             );
         }
-        // With the LoE on, ChainSync ends a peer with no intersection in our k
-        // window, as Haskell's client does (see `chainsync_client_task`).
         self.connection_lifecycle = Some(lifecycle);
         self.fetched_blocks_rx = Some(fetched_blocks_rx);
         self.peer_failure_tx = Some(peer_failure_tx);

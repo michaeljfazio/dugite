@@ -14,18 +14,11 @@
 //! The key invariant is **one TCP connection per peer**. Temperature transitions
 //! only add/remove protocol tasks on the existing mux, never create new connections.
 //!
-//! # Architecture Divergence: Hot → Warm Demotion
+//! # Hot → Warm Demotion
 //!
-//! Dugite's `MuxChannel` is **single-use**: when `start_hot_protocols` is called,
-//! the three client channels (ChainSync, BlockFetch, TxSubmission2) are moved via
-//! `Option::take` into the spawned tasks.  When those tasks exit, the channels are
-//! dropped.  Unlike Haskell's `MiniProtocolState` (which is reusable), there is no
-//! way to re-acquire the channels without opening a fresh `PeerConnection`.
-//!
-//! Therefore, Hot → Warm demotion in dugite **closes the TCP connection** rather
-//! than just stopping the hot protocol tasks.  The peer manager is updated to cold
-//! and the next governor tick will reconnect (Cold → Warm → Hot) with fresh channels.
-//! See: `demote_to_warm` and issue #516 for full details.
+//! The hot protocols are asked to stop, each at the next point where its protocol
+//! allows it, and the connection is kept: see `demote_to_warm` and
+//! `settle_clean_ends`. Only protocols that fail or do not stop in time close it.
 //!
 //! ## Duplex Connections (Simultaneous Open)
 //!
@@ -709,7 +702,7 @@ use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
 use dugite_storage::ChainDB;
 
-use super::networking::{ConnectionDirection, NodePeerManager};
+use super::networking::{ConnectionDirection, NodePeerManager, PEER_FAILURE_COLLAPSE_WINDOW};
 use super::peer_connection::{
     PeerConnection, PeerConnectionDirection, PeerConnectionError, ProtocolTaskFn,
     ServerProtocolOutcome, ServerProtocolTaskFn,
@@ -1345,7 +1338,9 @@ impl CleanEnd {
     /// largest among the hot protocols (the others have 10 s), spread by
     /// 0.1-10 s (ouroboros-network 2.1.1.0 `Governor/Monitor.hs`
     /// `connections`). There is none for a client that ended because the
-    /// governor asked it to.
+    /// governor asked it to. One that got to `ForkTooDeep` or another end of its
+    /// own while the governor's demotion was under way keeps its delay: the next
+    /// promotion would end the same way.
     fn repromote_delay(&self) -> Option<Duration> {
         let result = *self.result.get()?;
         if self.by_governor && result == ChainSyncClientResult::AskedToTerminate {
@@ -1518,6 +1513,9 @@ pub struct ConnectionLifecycleManager {
 
     /// Created with each run of the hot protocols, by `make_chainsync_task`.
     clean_ends: HashMap<SocketAddr, CleanEnd>,
+    /// Peers lost while the governor demoted them, and when. Their protocols may
+    /// report the same loss after it.
+    lost_in_demotion: HashMap<SocketAddr, std::time::Instant>,
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
     ///
     /// `Some(set)` while the node requires bootstrap peers (Haskell
@@ -1755,6 +1753,7 @@ impl ConnectionLifecycleManager {
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
             clean_ends: HashMap::new(),
+            lost_in_demotion: HashMap::new(),
             sync_trusted_clamp: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             max_fetched_slot: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             blockfetch_max_range,
@@ -2504,6 +2503,10 @@ impl ConnectionLifecycleManager {
             self.settle_clean_ends(peer_manager).await;
             return;
         }
+        if !self.has_connection(&addr) && self.was_lost_in_demotion(&addr) {
+            debug!(%addr, ?kind, "another report of the loss during a demotion");
+            return;
+        }
         warn!(%addr, ?kind, "peer reported as failed by protocol task");
         let by_governor = self.clean_ends.get(&addr).is_some_and(|e| e.by_governor);
         self.end_peer(addr, by_governor, peer_manager).await;
@@ -2520,9 +2523,25 @@ impl ConnectionLifecycleManager {
     ) {
         if !by_governor {
             self.fail_peer(addr, peer_manager).await;
-        } else if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
+            return;
+        }
+        self.note_lost_in_demotion(addr);
+        if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
             debug!(%addr, error = %e, "closing after a failed demotion");
         }
+    }
+
+    fn note_lost_in_demotion(&mut self, addr: SocketAddr) {
+        self.lost_in_demotion
+            .retain(|_, at| at.elapsed() < PEER_FAILURE_COLLAPSE_WINDOW);
+        self.lost_in_demotion
+            .insert(addr, std::time::Instant::now());
+    }
+
+    fn was_lost_in_demotion(&self, addr: &SocketAddr) -> bool {
+        self.lost_in_demotion
+            .get(addr)
+            .is_some_and(|at| at.elapsed() < PEER_FAILURE_COLLAPSE_WINDOW)
     }
 
     /// Record a failure and close the peer's connections.
@@ -2557,7 +2576,15 @@ impl ConnectionLifecycleManager {
                 .iter_mut()
                 .find(|(cid, conn)| cid.remote == addr && conn.has_hot_protocols());
             let Some((cid, conn)) = hot else {
-                self.clean_ends.remove(&addr);
+                // The connection with the hot protocols died and another one with
+                // this peer lives: the peer is warm on that.
+                if let Some(end) = self.clean_ends.remove(&addr) {
+                    let until = end
+                        .repromote_delay()
+                        .map(|delay| std::time::Instant::now() + delay);
+                    peer_manager.inner.finish_deactivation(&addr, until);
+                    self.candidate_chains.write().await.remove(&addr);
+                }
                 continue;
             };
             let Some(end) = self.clean_ends.get_mut(&addr) else {
@@ -2600,14 +2627,15 @@ impl ConnectionLifecycleManager {
     /// # Failure accounting (#908)
     ///
     /// Everything this GC reaps died **unexpectedly**: every planned teardown
-    /// (`demote_to_warm` fallback, `demote_to_cold`, `ForgetPeer`, promotion
-    /// rollback, shutdown `drain_connections`) removes its connections from
-    /// `self.connections` synchronously before awaiting the shutdown, so a
-    /// connection can only still be in the map here if the remote closed it or
-    /// the mux errored.
+    /// (`demote_to_cold`, `ForgetPeer`, promotion rollback, shutdown
+    /// `drain_connections`) removes its connections from `self.connections`
+    /// synchronously before awaiting the shutdown, so a connection can only still
+    /// be in the map here if the remote closed it or the mux errored.
     ///
-    /// Such a death must therefore apply the same `peer_failed()` accounting as
-    /// a protocol-task failure report — exponential backoff via
+    /// A death while the governor demotes the peer counts no failure, like any
+    /// other failure of that demotion (see `end_peer`). Any other death must apply
+    /// the same `peer_failed()` accounting as a protocol-task failure report —
+    /// exponential backoff via
     /// `next_connect_after` plus the `MAX_COLD_PEER_FAILURES` forget policy.
     /// Previously this path called only `peer_disconnected()`, which drops the
     /// peer straight to Cold with **no** backoff, so `eligible_cold` re-offered
@@ -2651,9 +2679,13 @@ impl ConnectionLifecycleManager {
                     let mut chains = self.candidate_chains.write().await;
                     chains.remove(&addr);
                 }
-                // #910: the bearer is gone, so the drain flag has nothing to
-                // authorise.
-                self.clean_ends.remove(&addr);
+                let end = self.clean_ends.remove(&addr);
+                if end.is_some_and(|end| end.by_governor) {
+                    self.note_lost_in_demotion(addr);
+                    peer_manager.peer_disconnected(&addr);
+                    info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
+                    continue;
+                }
                 // #908: an unexpected death IS a failed connection attempt —
                 // apply backoff + forget accounting, not a bare disconnect.
                 // `peer_failed` performs the Cold transition itself (and the
@@ -4012,6 +4044,9 @@ impl ConnectionLifecycleManager {
                             }
 
                             for range_idx in 0..ranges.len() {
+                                if range_idx == next_req {
+                                    break; // no more was asked for
+                                }
                                 let peer = addr;
                                 let range_to_slot = match &ranges[range_idx].1 {
                                     CodecPoint::Specific(s, _) => *s,
@@ -4319,7 +4354,9 @@ impl ConnectionLifecycleManager {
                                 // it while we forward this range's blocks to the
                                 // apply loop below. Keeps `pipeline_window` requests
                                 // outstanding at all times (until the tail).
-                                if next_req < ranges.len() {
+                                // Not once asked to stop: what is in flight
+                                // is the last to wait for.
+                                if next_req < ranges.len() && !clean_end.stop.is_cancelled() {
                                     let (from, to, _est, _planned, _declared) = ranges[next_req].clone();
                                     let refill_req = BlockFetchClient::send_range_request(&mut channel, from, to);
                                     let refill_result = tokio::select! {

@@ -4515,9 +4515,33 @@ pub(crate) struct IntersectReplyTip {
     pub(crate) block_number: u64,
 }
 
+/// Hold the server to the limit of `StIntersect`, `shortWait` as for the next
+/// message (`timeLimitsChainSync`): 10 s for the answer to a `MsgFindIntersect`.
+/// A server that exceeds it has failed.
+async fn within_intersect_limit<T>(
+    peer_addr: SocketAddr,
+    answer: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::time::timeout(CHAINSYNC_CAN_AWAIT_TIMEOUT, answer)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("ChainSync: {peer_addr} did not answer MsgFindIntersect in time")
+        })?
+}
+
 /// Read the reply to a `MsgFindIntersect` (see `read_intersect_reply` for the
 /// stale next-phase residue handling), also returning the peer's tip.
 pub(crate) async fn read_intersect_reply_with_tip(
+    channel: &mut MuxChannel,
+    peer_addr: SocketAddr,
+    max_stale_discard: u32,
+    metrics: &crate::metrics::NodeMetrics,
+) -> Result<(Option<CodecPoint>, IntersectReplyTip), anyhow::Error> {
+    let answer = read_intersect_answer(channel, peer_addr, max_stale_discard, metrics);
+    within_intersect_limit(peer_addr, answer).await
+}
+
+async fn read_intersect_answer(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     max_stale_discard: u32,
@@ -4822,10 +4846,13 @@ async fn run_csj_jumper_loop(
                         })?;
                         // Await exactly one intersect response. Asked to stop,
                         // the client still collects it: the server has agency.
-                        let data = channel
-                            .recv()
-                            .await
-                            .map_err(|e| anyhow::anyhow!("CSJ jump recv failed: {e}"))?;
+                        let data = within_intersect_limit(peer_addr, async {
+                            channel
+                                .recv()
+                                .await
+                                .map_err(|e| anyhow::anyhow!("CSJ jump recv failed: {e}"))
+                        })
+                        .await?;
                         match cs_decode(&data)
                             .map_err(|e| anyhow::anyhow!("CSJ jump decode failed: {e}"))?
                         {
@@ -4962,10 +4989,13 @@ async fn reintersect_promoted_peer(
         .send(find)
         .await
         .map_err(|e| anyhow::anyhow!("CSJ reintersect MsgFindIntersect send failed: {e}"))?;
-    let data = channel
-        .recv()
-        .await
-        .map_err(|e| anyhow::anyhow!("CSJ reintersect recv failed: {e}"))?;
+    let data = within_intersect_limit(peer_addr, async {
+        channel
+            .recv()
+            .await
+            .map_err(|e| anyhow::anyhow!("CSJ reintersect recv failed: {e}"))
+    })
+    .await?;
     match cs_decode(&data).map_err(|e| anyhow::anyhow!("CSJ reintersect decode failed: {e}"))? {
         ChainSyncMessage::MsgIntersectFound {
             point, tip_hash, ..
