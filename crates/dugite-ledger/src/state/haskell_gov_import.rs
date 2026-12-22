@@ -48,7 +48,7 @@
 
 use super::{
     Anchor, Constitution, DRepPulsingState, EnactedGovTerms, GovActionId, GovRelation,
-    GovernanceState, ProposalState, PulsedRatifyState, PulsingSnapshot,
+    GovernanceState, ProposalState, PulsedRatifyState, PulsingSnapshot, VotingStakePoolDistr,
 };
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::EpochNo;
@@ -240,6 +240,18 @@ pub(super) fn convert_drep_pulsing_state(
         .map(|((tag, h), s)| (typed_credential_key(*tag, h), s.expiry))
         .collect();
 
+    // `psPoolDistr` is `finalVotingStakePoolDistr` (`DRepPulser.hs` L398): the
+    // proposal deposits are ALREADY in it, so it is taken verbatim. The total is
+    // not on the wire. It is only read by RATIFY, which has run for this pulser
+    // (its result is `ratify_state` below), and "should be equal to `sum
+    // vspdIndividualStake`" (`Internal.hs` L711-712).
+    let individual: ImblOrdMap<Hash28, u64> = p.ps_pool_distr.iter().copied().collect();
+    let total = individual
+        .values()
+        .fold(0u64, |acc, s| acc.saturating_add(*s))
+        .max(1);
+    let pool_distr = VotingStakePoolDistr { individual, total };
+
     let snapshot = PulsingSnapshot {
         proposals,
         votes_by_action,
@@ -264,6 +276,7 @@ pub(super) fn convert_drep_pulsing_state(
         drep_abstain,
         drep_no_confidence_delegated,
         drep_abstain_delegated,
+        pool_distr,
     };
 
     // ── RatifyState ─────────────────────────────────────────────────────────
