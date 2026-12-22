@@ -311,6 +311,18 @@ async fn a_forgery_that_passes_every_check_but_one_is_refused_by_that_one() {
         matches!(got, Err(ConsensusError::CheckpointMismatch { .. })),
         "{got:?}"
     );
+    // `validateEnvelope` looks at it: before the era, and without the
+    // cryptography, which not every era's headers get here.
+    for era in [Era::Conway, Era::Alonzo] {
+        let got = prepared(&h, &good, era, 900).await;
+        assert!(
+            matches!(
+                got,
+                Prepared::Bad(ConsensusError::CheckpointMismatch { .. })
+            ),
+            "{era:?}"
+        );
+    }
 }
 
 /// `checkTime`: a slot is judged when it is before the end of the forecast range,
