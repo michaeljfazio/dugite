@@ -923,8 +923,7 @@ impl ImmutableDB {
         // The number in the tip block itself comes first, before any tip.meta.
         // A database written by cardano-node or Mithril has no tip.meta, and
         // the block count that stood in for the number is too high: it starts at
-        // 1 and counts the Byron EBBs, which have no number of their own. An
-        // earlier close may also have written that count to tip.meta.
+        // 1 and counts the Byron EBBs, which have no number of their own.
         let recovered = (total_blocks > 0)
             .then(|| block_index.lookup(&tip_hash))
             .flatten()
@@ -940,7 +939,21 @@ impl ImmutableDB {
             Some((meta_slot, meta_hash, meta_bn))
                 if meta_slot == tip_slot && meta_hash == tip_hash =>
             {
-                recovered.unwrap_or(meta_bn)
+                let block_no = recovered.unwrap_or(meta_bn);
+                if block_no != meta_bn {
+                    warn!(
+                        tip_slot,
+                        tip_hash = %tip_hash.to_hex(),
+                        meta_block_no = meta_bn,
+                        tip_block_no = block_no,
+                        "ImmutableDB: tip.meta has a wrong block number for the tip — \
+                         using the tip block's own and rewriting tip.meta"
+                    );
+                    if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, block_no) {
+                        warn!(error = %e, "ImmutableDB: failed to rewrite tip.meta");
+                    }
+                }
+                block_no
             }
             Some((meta_slot, meta_hash, meta_bn)) if total_blocks > 0 => {
                 let clamped_bn = recovered.unwrap_or(total_blocks);
@@ -3395,8 +3408,7 @@ mod tests {
     }
 
     /// The tip's number is the one in the tip block, also when `tip.meta` names
-    /// the right block with a wrong number (an earlier version wrote the block
-    /// count there). Without either it is the block count.
+    /// the right block with a wrong number. Without either it is the block count.
     #[test]
     fn the_tip_block_decides_its_own_number() {
         let real = crate::praos_fixtures::numbered(3);

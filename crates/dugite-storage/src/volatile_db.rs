@@ -2178,7 +2178,11 @@ impl VolatileDB {
                     .first()
                     .zip(new_root_prev)
                     .is_some_and(|(root, prev)| self.is_genesis_parent(root, &prev));
-                if allow_genesis_anchor && root_prev_is_known_genesis {
+                // Only while the ImmutableDB is empty: afterwards the current
+                // chain is anchored at its tip, and no fork from genesis is
+                // reachable, whatever the ledger could do.
+                if allow_genesis_anchor && immutable_anchor.is_none() && root_prev_is_known_genesis
+                {
                     let rollback: Vec<Hash32> = self.selected_chain.iter().rev().copied().collect();
                     let apply: Vec<Hash32> = new_chain.clone();
                     debug!(

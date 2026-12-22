@@ -3613,9 +3613,14 @@ mod tests {
         }
     }
 
-    /// Reopen a ChainDB under a WARN-capturing subscriber; returns the DB and
-    /// the WARN lines that mention unreachable blocks.
+    /// [`reopen_capturing_warns`] for the lines that mention unreachable blocks.
     fn reopen_capturing_unreachable_warns(dir: &Path, k: usize) -> (ChainDB, Vec<String>) {
+        reopen_capturing_warns(dir, k, "unreachable")
+    }
+
+    /// Reopen a ChainDB under a WARN-capturing subscriber; returns the DB and
+    /// the WARN lines that contain `about`.
+    fn reopen_capturing_warns(dir: &Path, k: usize, about: &str) -> (ChainDB, Vec<String>) {
         use tracing_subscriber::layer::SubscriberExt;
         let capture = WarnCapture::default();
         let subscriber = tracing_subscriber::registry().with(capture.clone());
@@ -3627,7 +3632,7 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|m| m.contains("unreachable"))
+            .filter(|m| m.contains(about))
             .cloned()
             .collect();
         (db, warns)
@@ -4009,11 +4014,37 @@ mod tests {
         );
     }
 
-    /// An earlier version wrote the number of stored blocks to `tip.meta`.
+    /// A number in `tip.meta` that is not the tip block's own, too high or too low.
     #[test]
     fn a_wrong_number_in_tip_meta_leaves_no_block_out() {
         assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(6));
         assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(0));
+    }
+
+    /// The wrong number is reported once, with both numbers, and corrected.
+    #[test]
+    fn a_wrong_number_in_tip_meta_is_reported_and_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let tip = crate::praos_fixtures::numbered(3);
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 2).unwrap();
+        let slot = SlotNo(tip.slot);
+        db.put_blocks_batch(&[(slot, &tip.hash, BlockNo(3), &tip.cbor[..], false)])
+            .unwrap();
+        db.persist().unwrap();
+        drop(db);
+        let (_, warns) = reopen_capturing_warns(dir.path(), 2, "tip.meta");
+        assert!(warns.is_empty(), "control, the right number: {warns:?}");
+
+        let immutable = dir.path().join("immutable");
+        ImmutableDB::write_tip_meta(&immutable, tip.slot, &tip.hash, 6).unwrap();
+        for reports in [1, 0] {
+            let (db, warns) = reopen_capturing_warns(dir.path(), 2, "tip.meta");
+            assert_eq!(db.get_immutable_tip().block_number, BlockNo(3));
+            assert_eq!(warns.len(), reports, "{warns:?}");
+            for part in ["meta_block_no=6 ", "tip_block_no=3 "] {
+                assert!(warns.iter().all(|w| w.contains(part)), "{warns:?}");
+            }
+        }
     }
 
     /// Blocks an earlier version left out are not found here, but no further

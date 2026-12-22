@@ -1031,16 +1031,20 @@ mod tests {
 
     /// With no volatile block, a chain that does not follow the ImmutableDB's tip
     /// (or genesis) is stored and never selected, however long it is, and the
-    /// honest chain is selected whether it arrives before or after it.
+    /// honest chain is selected whether it arrives before or after it. A ledger
+    /// that could be rolled back to Origin changes nothing.
     #[tokio::test]
     async fn with_no_volatile_block_only_the_successor_of_the_immutable_tip_is_selected() {
         let h = |n: u8| Hash32::from_bytes([n; 32]);
-        for (imported, parent, stranger) in [
-            (true, h(3), h(2)),         // forks off below the immutable tip
-            (true, h(3), h(99)),        // an unknown parent
-            (true, h(3), Hash32::ZERO), // genesis, but the ImmutableDB is not empty
-            (false, h(0xBB), h(99)),
-            (false, Hash32::ZERO, h(99)),
+        for (imported, parent, stranger, ledger_can_reach_origin) in [
+            (true, h(3), h(2), false),  // forks off below the immutable tip
+            (true, h(3), h(99), false), // an unknown parent
+            // Genesis, but the ImmutableDB is not empty.
+            (true, h(3), Hash32::ZERO, false),
+            (true, h(3), Hash32::ZERO, true),
+            (true, h(3), h(0xBB), true),
+            (false, h(0xBB), h(99), true),
+            (false, Hash32::ZERO, h(99), true),
         ] {
             for stranger_first in [true, false] {
                 let dir = tempfile::tempdir().unwrap();
@@ -1048,6 +1052,7 @@ mod tests {
                 let before = chain_db.read().await.get_tip_info();
                 let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
                 tokio::spawn(runner);
+                handle.set_ledger_can_reach_origin(ledger_can_reach_origin);
                 if !stranger_first {
                     let r = submit(&handle, 4, parent).await;
                     assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
