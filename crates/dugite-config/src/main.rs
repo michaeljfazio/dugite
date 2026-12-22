@@ -62,6 +62,7 @@ use ratatui::prelude::*;
 
 use app::App;
 use config::load_config;
+use dugite_node::config::{NodeConfig, NodeRole};
 use schema::{build_lookup, Network};
 
 // ---------------------------------------------------------------------------
@@ -589,7 +590,7 @@ fn run_validate(path: &Path) -> Result<()> {
     }
 }
 
-/// Read the file with dugite-node's own code and apply the checks of
+/// Read the file, for a relay and for a block producer, with dugite-node's own code and apply the checks of
 /// `NodeConfig::validate`.
 ///
 /// A genesis file that is not there is a warning, so that a config can be
@@ -606,8 +607,17 @@ fn check_as_the_node(path: &Path, warnings: &mut Vec<String>) -> Result<()> {
                 .map(|w| format!("  dugite-node: {w}")),
         );
     }
-    let node = dugite_node::config::NodeConfig::load(path)?;
+    let node = NodeConfig::load(path)?;
     node.validate_values()?;
+    // A block producer has other defaults for the targets the file leaves out.
+    // Which of the two the file is for, only the node's command line says.
+    if let Err(e) = NodeConfig::from_document_for_role(doc, NodeRole::BlockProducer)
+        .and_then(|node| node.validate_values())
+    {
+        warnings.push(format!(
+            "  dugite-node refuses the file when it runs as a block producer: {e:#}"
+        ));
+    }
 
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let genesis_files = [
@@ -623,7 +633,7 @@ fn check_as_the_node(path: &Path, warnings: &mut Vec<String>) -> Result<()> {
         .filter(|f| !dir.join(f).exists());
     if let Some(file) = missing.next() {
         warnings.push(format!(
-            "  genesis file '{file}' not found, so no genesis hash was checked;              dugite-node needs the file to start"
+            "  genesis file '{file}' not found, so no genesis hash was checked; dugite-node needs the file to start"
         ));
         return Ok(());
     }

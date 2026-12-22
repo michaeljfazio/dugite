@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -93,13 +93,18 @@ impl ConfigEntry {
         Ok(())
     }
 
-    /// Toggle a boolean value in place.
+    /// Toggle a boolean value in place. A `null` counts as the default.
     ///
     /// Returns `Err` if the current value is not a boolean.
     pub fn toggle_bool(&mut self) -> Result<()> {
         match &self.value {
             Value::Bool(b) => {
                 self.value = Value::Bool(!b);
+                self.modified = true;
+                Ok(())
+            }
+            Value::Null => {
+                self.value = toggled_null(&self.key, &[])?;
                 self.modified = true;
                 Ok(())
             }
@@ -163,6 +168,12 @@ impl ConfigEntry {
                 self.synthetic_paths.remove(&pointer);
                 Ok(())
             }
+            Value::Null => {
+                *slot = toggled_null(&self.key, path)?;
+                self.modified = true;
+                self.synthetic_paths.remove(&pointer);
+                Ok(())
+            }
             _ => anyhow::bail!("cannot toggle non-boolean at '{pointer}'"),
         }
     }
@@ -210,16 +221,31 @@ impl ConfigEntry {
     }
 }
 
-/// The schema's type for the parameter `key`, or for the member at `path` in it.
-fn schema_type(key: &str, path: &[String]) -> Option<&'static ParamType> {
-    let mut found = &KNOWN_PARAMS.iter().find(|d| d.key == key)?.param_type;
+/// What the schema says of the parameter `key`, or of the member at `path` in
+/// it: its type and its default.
+fn schema_of(key: &str, path: &[String]) -> Option<(&'static ParamType, &'static str)> {
+    let def = KNOWN_PARAMS.iter().find(|d| d.key == key)?;
+    let mut found = (&def.param_type, def.default);
     for step in path {
-        let ParamType::Object { fields } = found else {
+        let ParamType::Object { fields } = found.0 else {
             return None;
         };
-        found = &fields.iter().find(|f| f.key == step)?.param_type;
+        let field = fields.iter().find(|f| f.key == step)?;
+        found = (&field.param_type, field.default);
     }
     Some(found)
+}
+
+fn schema_type(key: &str, path: &[String]) -> Option<&'static ParamType> {
+    schema_of(key, path).map(|(param_type, _)| param_type)
+}
+
+/// The opposite of what a boolean given as `null` stands for, its default.
+fn toggled_null(key: &str, path: &[String]) -> Result<Value> {
+    match schema_of(key, path) {
+        Some((ParamType::Bool, default)) => Ok(Value::Bool(default != "true")),
+        _ => anyhow::bail!("cannot toggle non-boolean value"),
+    }
 }
 
 /// Read `raw` as a value of the schema's type, or without one, of the same JSON
@@ -413,6 +439,10 @@ fn restore_nulls(value: &mut Value, original: &Value, synthetic_paths: &HashSet<
 pub struct LoadedConfig {
     /// Absolute path of the file on disk.
     pub path: PathBuf,
+    /// The file `path` named when it was loaded, every symbolic link followed.
+    /// A save goes there: resolving `path` again could lead to another file, one
+    /// that whoever controls the directory chose since.
+    target: PathBuf,
     /// All key-value entries in file order.
     pub entries: Vec<ConfigEntry>,
     /// Flat file or envelope.
@@ -422,6 +452,8 @@ pub struct LoadedConfig {
     document: Document,
     /// Where each parameter the file has sits in it.
     places: HashMap<String, Vec<String>>,
+    /// What the editor last saw in the file: the text it loaded or saved.
+    on_disk: String,
     /// The parameters some save since the load has written. `modified` starts
     /// again with each save, but every save starts from the file as loaded.
     written: HashSet<String>,
@@ -456,7 +488,13 @@ impl LoadedConfig {
             if present.contains(def.key) || !self.layout.has(def.key) {
                 continue;
             }
-            if let Some(value) = def.default_as_json() {
+            // An object starts empty: pass 2 fills it, and records what it adds
+            // so that a save writes only the members that were set.
+            let value = match &def.param_type {
+                ParamType::Object { .. } => Some(Value::Object(serde_json::Map::new())),
+                _ => def.default_as_json(),
+            };
+            if let Some(value) = value {
                 self.entries.push(ConfigEntry {
                     key: def.key.to_string(),
                     value,
@@ -497,8 +535,9 @@ impl LoadedConfig {
 /// The file must be a JSON object (`{...}`) at its top level. Entries are in
 /// file order.
 pub fn load_config(path: &Path) -> Result<LoadedConfig> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("reading config file '{}'", path.display()))?;
+    let reading = || format!("reading config file '{}'", path.display());
+    let target = fs::canonicalize(path).with_context(reading)?;
+    let raw = fs::read_to_string(&target).with_context(reading)?;
     let document = Document::new(raw)
         .with_context(|| format!("parsing config file '{}' as JSON", path.display()))?;
     if !document.get(&[]).is_some_and(|v| v.is_object()) {
@@ -508,6 +547,7 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
         );
     }
 
+    let on_disk = document.text().to_string();
     let layout = Layout::of(&document)?;
     let parameters = layout.parameters(&document)?;
     let entries = parameters
@@ -525,11 +565,13 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
 
     Ok(LoadedConfig {
         path: path.to_path_buf(),
+        target,
         entries,
         layout,
         document,
         places: parameters.into_iter().collect(),
         written: HashSet::new(),
+        on_disk,
     })
 }
 
@@ -540,17 +582,31 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
 /// Save `config` back to its original file path.
 ///
 /// Steps:
-/// 1. Copy the current file to `<path>.bak` (overwriting any existing backup).
+/// 1. Read the current file, and refuse to go on if it is not what the editor
+///    last saw: someone else has changed it, and their change would be lost.
 /// 2. Write each changed value into the text the file had when it was loaded.
-/// 3. Write atomically via a temp file in the same directory then rename. A
-///    symbolic link is followed: the file it names is the one replaced.
+/// 3. Prepare the new file: a temp file in the same directory. A symbolic link
+///    was followed at the load: the file it named is the one replaced.
+/// 4. Copy the current file to `<path>.bak` (replacing any existing backup).
+/// 5. Rename the temp file into place.
 ///
-/// If the backup or write fails, the original file is left untouched.
+/// If any step fails, the original file is left untouched, and until step 4 the
+/// existing backup is too.
 pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
-    let path = config.path.clone();
+    let path = config.target.clone();
+    let unchanged = || format!("'{}' was not changed", path.display());
 
-    // Step 1 — backup.
-    backup_file(&path)?;
+    // Step 1 — the file as it is now.
+    let current = CurrentFile::read(&path).with_context(unchanged)?;
+    if current
+        .as_ref()
+        .is_some_and(|c| c.content != config.on_disk.as_bytes())
+    {
+        return Err(anyhow::anyhow!(
+            "it has changed since the editor read it; open it again and repeat the edit"
+        ))
+        .with_context(unchanged);
+    }
 
     // Step 2 — edit the text, skipping synthetic entries that still hold the
     // schema default (keeps the file's diff minimal).
@@ -582,7 +638,8 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
         // Top-level synthetic+default prune (existing behaviour).
         if !entry.present_in_file {
             if let Some(default) = schema_defaults.get(entry.key.as_str()) {
-                if &emit_value == default {
+                let nothing_set = emit_value.as_object().is_some_and(|o| o.is_empty());
+                if nothing_set || &entry.value == default {
                     continue;
                 }
             }
@@ -604,42 +661,20 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
             .with_context(|| format!("writing '{}'", entry.key))?;
     }
 
-    // Step 3 — atomic write via a unique-name temp file in the same
-    // directory, then atomic rename onto the target.
-    //
-    // `NamedTempFile::new_in(dir)` produces an OS-randomised path so
-    // concurrent `save_config` calls (across cargo-test workers sharing
-    // `/tmp` and, in principle, two long-running dugite-config instances
-    // editing different files on the same volume) do not clobber each
-    // other's temp file before the rename — observed as a CI flake in
-    // `test_save_*` (2026-05-17).  The previous hardcoded
-    // `.dugite-config.tmp` filename meant the second writer overwrote
-    // the first, then the first's rename ENOENT'd.
-    let path = link_target(&path)?;
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut tmp = NamedTempFile::new_in(dir)
-        .with_context(|| format!("creating temp file for atomic write in '{}'", dir.display()))?;
-    tmp.write_all(document.text().as_bytes())
-        .with_context(|| format!("writing temp file '{}'", tmp.path().display()))?;
-    // A temp file is private to whoever runs the editor; the config keeps the
-    // owner and the mode it had, or the node may not be able to read it.
-    if let Ok(original) = fs::metadata(&path) {
-        #[cfg(unix)]
-        keep_owner(tmp.path(), &original)
-            .with_context(|| format!("'{}' was not changed", path.display()))?;
-        fs::set_permissions(tmp.path(), original.permissions())
-            .with_context(|| format!("setting the mode of '{}'", tmp.path().display()))?;
+    // Steps 3 to 5. The backup comes last before the rename, so that a save that
+    // is refused does not cost the backup there is.
+    let metadata = current.as_ref().map(|c| &c.metadata);
+    let new = Replacement::prepare(&path, document.text().as_bytes(), metadata)
+        .with_context(unchanged)?;
+    if let Some(current) = &current {
+        let bak = PathBuf::from(format!("{}.bak", config.path.display()));
+        Replacement::prepare(&bak, &current.content, metadata)
+            .and_then(Replacement::commit)
+            .with_context(|| format!("creating backup '{}'", bak.display()))
+            .with_context(unchanged)?;
     }
-    tmp.as_file_mut()
-        .sync_all()
-        .with_context(|| format!("fsync temp file '{}'", tmp.path().display()))?;
-    tmp.persist(&path)
-        .map_err(|e| e.error)
-        .with_context(|| format!("renaming temp file to '{}'", path.display()))?;
-    // Make the rename itself durable. The new file is in place by now, so a
-    // file system that cannot sync a directory is no reason to report failure.
-    #[cfg(unix)]
-    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
+    new.commit().with_context(unchanged)?;
+    config.on_disk = document.text().to_string();
 
     // Mark all entries clean now that the file is on disk.
     config.mark_clean();
@@ -651,29 +686,122 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// The file `path` names once every symbolic link is followed. Renaming onto
-/// the link itself would replace the link and leave the file as it was.
-fn link_target(path: &Path) -> Result<PathBuf> {
-    match fs::canonicalize(path) {
-        Ok(target) => Ok(target),
-        // The file is gone since it was loaded: write it again.
-        Err(_) if fs::symlink_metadata(path).is_err() => Ok(path.to_path_buf()),
-        Err(e) => Err(e).with_context(|| format!("following the link '{}'", path.display())),
+/// The config file as it is on disk, from one open file, so that a backup is
+/// never easier to read than the file its content came from.
+struct CurrentFile {
+    content: Vec<u8>,
+    metadata: fs::Metadata,
+}
+
+impl CurrentFile {
+    /// `None` if the file is gone: there is nothing to back up then.
+    fn read(path: &Path) -> Result<Option<Self>> {
+        let mut file = match fs::File::open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("reading it again"),
+        };
+        let metadata = file.metadata()?;
+        let mut content = Vec::new();
+        file.read_to_end(&mut content)?;
+        Ok(Some(Self { content, metadata }))
     }
 }
 
+/// A file about to be renamed into place, with the content, the owner, the
+/// group and the mode it is to have. What is at `path` is replaced, a symbolic
+/// link too: it is not followed.
+///
+/// `NamedTempFile::new_in(dir)` produces an OS-randomised path so concurrent
+/// `save_config` calls (across cargo-test workers sharing `/tmp` and, in
+/// principle, two long-running dugite-config instances editing different files
+/// on the same volume) do not clobber each other's temp file before the rename
+/// — observed as a CI flake in `test_save_*` (2026-05-17). The previous
+/// hardcoded `.dugite-config.tmp` filename meant the second writer overwrote
+/// the first, then the first's rename ENOENT'd.
+///
+/// # Root in a directory of the node's user
+///
+/// That user can put something else at the temp file's name at any time. So the
+/// content, the owner and the mode are set on the open file and never by name:
+/// done by name, root would give away or open up a file of that user's choice.
+/// The rename has to go by name, and may put into place what the user put
+/// there. That gives them nothing: they can replace the config in their own
+/// directory anyway, and a rename changes no file outside it. A user who
+/// controls a directory further up the path can redirect the rename to another
+/// directory; only the file with the config's name (or its `.bak`) can be
+/// replaced there.
+struct Replacement<'a> {
+    path: &'a Path,
+    dir: &'a Path,
+    tmp: NamedTempFile,
+}
+
+impl<'a> Replacement<'a> {
+    fn prepare(path: &'a Path, content: &[u8], original: Option<&fs::Metadata>) -> Result<Self> {
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        let mut tmp = NamedTempFile::new_in(dir).with_context(|| {
+            format!("creating temp file for atomic write in '{}'", dir.display())
+        })?;
+        let name = tmp.path().display().to_string();
+        let file = tmp.as_file_mut();
+        file.write_all(content)
+            .with_context(|| format!("writing temp file '{name}'"))?;
+        // A temp file is private to whoever runs the editor; the config keeps
+        // the owner and the mode it had, or the node may not be able to read it.
+        if let Some(original) = original {
+            #[cfg(unix)]
+            keep_owner(file, original)?;
+            file.set_permissions(kept_permissions(original))
+                .with_context(|| format!("setting the mode of '{name}'"))?;
+        }
+        file.sync_all()
+            .with_context(|| format!("fsync temp file '{name}'"))?;
+        Ok(Self { path, dir, tmp })
+    }
+
+    fn commit(self) -> Result<()> {
+        self.tmp
+            .persist(self.path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("renaming temp file to '{}'", self.path.display()))?;
+        // Make the rename itself durable. The new file is in place by now, so a
+        // file system that cannot sync a directory is no reason to report failure.
+        #[cfg(unix)]
+        let _ = fs::File::open(self.dir).and_then(|d| d.sync_all());
+        Ok(())
+    }
+}
+
+/// The read, write and execute bits of `original`. Not set-user-ID and the
+/// like, which mean nothing on a config and something on a file put in its place.
+fn kept_permissions(original: &fs::Metadata) -> fs::Permissions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(original.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    original.permissions()
+}
+
 /// Give `new` the owner and the group of the file it is about to replace.
+///
+/// It takes the open file, so no link at the file's name can lead it elsewhere.
 ///
 /// Fails when the owner cannot be kept, or a group that the file's mode gives
 /// more access than it gives everyone: the node may be running as that user or
 /// in that group.
 #[cfg(unix)]
-fn keep_owner(new: &Path, original: &fs::Metadata) -> Result<()> {
-    use std::os::unix::fs::{chown, MetadataExt};
-    let now = fs::metadata(new)?;
+fn keep_owner(new: &fs::File, original: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::{fchown, MetadataExt};
+    let now = new.metadata()?;
     let (uid, gid) = (original.uid(), original.gid());
     if now.gid() != gid {
-        let kept = chown(new, None, Some(gid));
+        let kept = fchown(new, None, Some(gid));
         let mode = original.mode();
         if (mode >> 3) & 0o7 & !mode != 0 {
             kept.with_context(|| {
@@ -685,24 +813,13 @@ fn keep_owner(new: &Path, original: &fs::Metadata) -> Result<()> {
         }
     }
     if now.uid() != uid {
-        chown(new, Some(uid), None).with_context(|| {
+        fchown(new, Some(uid), None).with_context(|| {
             format!(
                 "saving would take the file from its owner, user {uid}, and could leave \
                  dugite-node unable to read it; run dugite-config as that user or as root"
             )
         })?;
     }
-    Ok(())
-}
-
-/// Copy `path` to `<path>.bak`, silently overwriting any existing backup.
-fn backup_file(path: &Path) -> Result<()> {
-    // If the file does not exist yet there is nothing to back up.
-    if !path.exists() {
-        return Ok(());
-    }
-    let bak = PathBuf::from(format!("{}.bak", path.display()));
-    fs::copy(path, &bak).with_context(|| format!("creating backup '{}'", bak.display()))?;
     Ok(())
 }
 
@@ -1384,9 +1501,8 @@ mod tests {
         assert_eq!(
             body["Network"],
             serde_json::json!({ "DeadlineTargetNumberOfActivePeers": 33,
-                                // A default object is written whole.
-                                "AcceptedConnectionsLimit":
-                                    { "HardLimit": 99, "SoftLimit": 384, "Delay": 5.0 } })
+                                // Of a new object, only what was set.
+                                "AcceptedConnectionsLimit": { "HardLimit": 99 } })
         );
         assert_eq!(body["Storage"]["profile"], "low-memory");
         assert_eq!(body["MetricsPort"], 1);
@@ -1547,9 +1663,9 @@ mod tests {
             eprintln!("skipped: running as root, who can keep every owner");
             return;
         }
-        let e = format!("{:#}", keep_owner(f.path(), &root).unwrap_err());
+        let e = format!("{:#}", keep_owner(f.as_file(), &root).unwrap_err());
         assert!(e.contains("run dugite-config as"), "{e}");
         let own = fs::metadata(f.path()).unwrap();
-        keep_owner(f.path(), &own).unwrap();
+        keep_owner(f.as_file(), &own).unwrap();
     }
 }

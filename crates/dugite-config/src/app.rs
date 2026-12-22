@@ -582,7 +582,7 @@ impl App {
                 self.feedback = Some(format!("Saved to '{}'", self.config.path.display()));
             }
             Err(e) => {
-                self.feedback = Some(format!("Save failed: {e}"));
+                self.feedback = Some(format!("Save failed: {e:#}"));
             }
         }
         // Also reset the quit_prompt (the file is clean now).
@@ -645,7 +645,7 @@ impl App {
     /// signalling the node).
     fn save_for_reload(&mut self) -> bool {
         if let Err(e) = crate::config::save_config(&mut self.config) {
-            self.feedback = Some(format!("Save failed: {e}"));
+            self.feedback = Some(format!("Save failed: {e:#}"));
             return false;
         }
         self.quit_prompt = false;

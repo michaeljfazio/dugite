@@ -194,6 +194,21 @@ fn validate_checks_the_genesis_files_that_are_there() {
     );
 }
 
+/// A producer's default for the known peers is 100, a relay's 150, and for the
+/// root peers 100 and 60: 80 known is enough for a relay only.
+#[test]
+fn validate_warns_of_what_only_a_block_producer_refuses() {
+    let (_dir, path) = file(&format!(
+        r#"{{"Version":2,"Configuration":{{"Protocol":{{{GENESES}}}}}}}"#
+    ));
+    let warning = "refuses the file when it runs as a block producer";
+    let (ok, out) = run(&["validate"], &path);
+    assert!(ok && !out.contains(warning), "{out}");
+    assert!(run(&["set", "TargetNumberOfKnownPeers", "80"], &path).0);
+    let (ok, out) = run(&["validate"], &path);
+    assert!(ok && out.contains(warning), "{out}");
+}
+
 /// The node reads a Dijkstra genesis only with the experimental flag on.
 #[test]
 fn validate_passes_over_a_dijkstra_genesis_the_node_does_not_read() {

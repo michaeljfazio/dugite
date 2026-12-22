@@ -95,8 +95,13 @@ The file is also read with the node's own code, so what the node refuses at
 startup is an error here: an unsupported `Version`, a missing genesis file name
 or hash, `LowLevelGenesisOptions` without `GenesisMode`, peer targets out of
 order. If the genesis files are there, they must have the hashes the config
-gives. If one is not, that is a warning and no genesis hash is checked. The
-checkpoints file is not opened.
+gives. If one is not, that is a warning and no genesis hash is checked. What only
+a block producer refuses is a warning too: its defaults for the root and known
+peer targets differ from a relay's, and the file does not say which it is for.
+
+`validate` does not check everything the node does at startup. It does not decode
+the genesis files, open the checkpoints file or the TLS certificate and key, or
+check that `Rpc.ListenAddr` is an address.
 
 Output on success (written to stderr):
 
@@ -196,6 +201,9 @@ original file to `<path>.bak`. Only one level of backup is kept; the previous
 `.bak` is overwritten. Only the values you changed are rewritten; the rest of the
 file, its key order and its formatting stay as they were. Setting a nested value
 replaces all of it: a member the new value lacks is removed.
+
+If the file has changed since the editor read it, the save is refused: open it
+again and repeat the edit.
 
 If the path is a symbolic link, the file it names is rewritten and the link
 stays. The file keeps its owner, group and mode. When the owner cannot be kept,
