@@ -1,0 +1,110 @@
+{
+  "vState": {
+    "dreps": {
+      "keyHash-41414141414141414141414141414141414141414141414141414141": {
+        "expiry": 330,
+        "deposit": 500000000,
+        "delegators": [
+          "keyHash-71717171717171717171717171717171717171717171717171717171",
+          "keyHash-74747474747474747474747474747474747474747474747474747474"
+        ],
+        "anchor": {
+          "url": "https://example.invalid/anchor.json",
+          "dataHash": "4040404040404040404040404040404040404040404040404040404040404040"
+        }
+      },
+      "keyHash-48484848484848484848484848484848484848484848484848484848": {
+        "expiry": 331,
+        "deposit": 500000000,
+        "delegators": [
+          "keyHash-75757575757575757575757575757575757575757575757575757575"
+        ]
+      }
+    },
+    "numDormantEpochs": 3
+  },
+  "pulsingSnapshot": {
+    "psProposals": [
+      {
+        "txId": "5656565656565656565656565656565656565656565656565656565656565656",
+        "govActionIx": 0
+      },
+      {
+        "txId": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+        "govActionIx": 0
+      },
+      {
+        "txId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+        "govActionIx": 1
+      },
+      {
+        "txId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "govActionIx": 1
+      }
+    ],
+    "psDRepState": {
+      "keyHash-41414141414141414141414141414141414141414141414141414141": {
+        "expiry": 9999,
+        "deposit": 500000000,
+        "delegators": [
+          "keyHash-71717171717171717171717171717171717171717171717171717171",
+          "keyHash-74747474747474747474747474747474747474747474747474747474"
+        ],
+        "anchor": {
+          "url": "https://example.invalid/anchor.json",
+          "dataHash": "4040404040404040404040404040404040404040404040404040404040404040"
+        }
+      },
+      "keyHash-42424242424242424242424242424242424242424242424242424242": {
+        "expiry": 1,
+        "deposit": 500000000,
+        "delegators": [
+          "keyHash-71717171717171717171717171717171717171717171717171717171",
+          "keyHash-74747474747474747474747474747474747474747474747474747474"
+        ],
+        "anchor": {
+          "url": "https://example.invalid/anchor.json",
+          "dataHash": "4040404040404040404040404040404040404040404040404040404040404040"
+        }
+      },
+      "keyHash-48484848484848484848484848484848484848484848484848484848": {
+        "expiry": 331,
+        "deposit": 500000000,
+        "delegators": [
+          "keyHash-75757575757575757575757575757575757575757575757575757575"
+        ]
+      }
+    },
+    "psPoolDistr": {
+      "43434343434343434343434343434343434343434343434343434343": 3000000,
+      "44444444444444444444444444444444444444444444444444444444": 4000000
+    }
+  },
+  "ratifyState": {
+    "enactedGovActions": [
+      {
+        "txId": "d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2d2",
+        "govActionIx": 1
+      },
+      {
+        "txId": "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+        "govActionIx": 1
+      }
+    ],
+    "expiredGovActions": [
+      {
+        "txId": "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1",
+        "govActionIx": 1
+      },
+      {
+        "txId": "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2",
+        "govActionIx": 1
+      }
+    ],
+    "ratificationDelayed": true,
+    "ensWithdrawals": {
+      "keyHash-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": 16,
+      "scriptHash-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": 7
+    }
+  }
+}
