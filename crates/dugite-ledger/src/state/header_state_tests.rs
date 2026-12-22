@@ -616,10 +616,10 @@ fn the_intersection_is_the_last_shared_point() {
                     (_, std::cmp::Ordering::Less) => forked += 1,
                     _ => ahead += 1,
                 }
-                let all = theirs.compare(&ours, tip(shared), None, usize::MAX);
+                let all = theirs.compare(&ours, tip(shared), None);
                 assert_eq!(all, Ok(shared - oldest + 1));
                 let known = tip(oldest);
-                let after = theirs.compare(&ours, tip(shared), known, usize::MAX);
+                let after = theirs.compare(&ours, tip(shared), known);
                 assert_eq!(after, Ok(shared - oldest));
             }
         }
@@ -635,13 +635,13 @@ fn a_different_state_is_found() {
     let ours = c.ledger.header_history();
     let last = ours.current().tip();
     let n = ours.len();
-    assert_eq!(ours.clone().compare(&ours, last, None, usize::MAX), Ok(n));
+    assert_eq!(ours.clone().compare(&ours, last, None), Ok(n));
 
     for change in 0..4 {
         let mut theirs = ours.clone();
         let expected = theirs.spoil(change);
         assert_eq!(
-            theirs.compare(&ours, last, None, usize::MAX),
+            theirs.compare(&ours, last, None),
             Err(expected),
             "change {change}"
         );

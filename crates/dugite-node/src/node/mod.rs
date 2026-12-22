@@ -1064,6 +1064,29 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
     Ok(())
 }
 
+/// A block the ChainDB should have.
+#[derive(Debug, PartialEq, Eq)]
+enum StoredCopy {
+    Bytes(Vec<u8>),
+    /// The ChainDB has the block, but cannot give its bytes.
+    Unreadable(String),
+    Missing,
+}
+
+impl StoredCopy {
+    fn read(db: &dugite_storage::ChainDB, hash: &dugite_primitives::hash::Hash32) -> Self {
+        match db.get_block(hash) {
+            Ok(Some(cbor)) => Self::Bytes(cbor),
+            Err(e) => Self::Unreadable(e.to_string()),
+            // The index has it. The ImmutableDB logs which of the two it is.
+            Ok(None) if db.has_block(hash) => {
+                Self::Unreadable("its bytes cannot be read, or fail their checksum".into())
+            }
+            Ok(None) => Self::Missing,
+        }
+    }
+}
+
 /// What a Praos header check needs from the ledger state at the block's parent
 /// (`Node::header_check_inputs`).
 pub(crate) struct HeaderCheckInputs {
@@ -8103,10 +8126,24 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         reason: &str,
     ) {
-        let wrong_era = matches!(
-            error,
-            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
-        );
+        use dugite_consensus::ConsensusError;
+        use dugite_ledger::state::LedgerError;
+        // The two checks of the ledger that are about the header.
+        let header_error = match error {
+            LedgerError::WrongBlockEra { .. } => Some(ConsensusError::WrongEra(error.to_string())),
+            LedgerError::UnexpectedBlockNo { expected, actual } => {
+                Some(ConsensusError::UnexpectedBlockNo {
+                    expected: *expected,
+                    actual: *actual,
+                })
+            }
+            _ => None,
+        };
+        if let Some(e) = &header_error {
+            self.header_shadow
+                .refused_by_ledger(*block.hash(), block.era, e);
+        }
+        let wrong_era = matches!(error, LedgerError::WrongBlockEra { .. });
         self.reject_stored(block, cbor, wrong_era, parent, reason)
             .await;
     }
@@ -8126,6 +8163,8 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         reason: &str,
     ) {
+        self.header_shadow
+            .refused_by_ledger(*block.hash(), block.era, error);
         let wrong_era = matches!(error, dugite_consensus::ConsensusError::WrongEra(_));
         // `reject_stored` counts a wrong era itself.
         if !wrong_era {
@@ -8315,6 +8354,18 @@ impl Node {
     /// Returns `Err(reason)` if the header is invalid; the caller drops the
     /// block so it never enters VolatileDB.
     async fn validate_peer_header_full(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+    ) -> Result<(), dugite_consensus::ConsensusError> {
+        let verdict = self.judge_peer_header(block).await;
+        if let Err(e) = &verdict {
+            self.header_shadow
+                .refused_by_ledger(*block.hash(), block.era, e);
+        }
+        verdict
+    }
+
+    async fn judge_peer_header(
         &mut self,
         block: &dugite_primitives::block::Block,
     ) -> Result<(), dugite_consensus::ConsensusError> {
@@ -8868,12 +8919,9 @@ impl Node {
         // The ledger has left its chain. An earlier round's blocks are off the chain.
         let replay = replay.insert(ForkReplay::default());
         for fork_hash in &apply {
-            let cbor_opt = {
-                let db = self.chain_db.read().await;
-                db.get_block(fork_hash).unwrap_or(None)
-            };
-            match cbor_opt {
-                Some(cbor) => {
+            let stored = StoredCopy::read(&*self.chain_db.read().await, fork_hash);
+            match stored {
+                StoredCopy::Bytes(cbor) => {
                     // #738: the ValidateAll phase-1/phase-2 oracle reads the
                     // witness set, so fork blocks must go through the FULL
                     // decoder. The minimal (witness-skipping) decoder is only
@@ -9211,7 +9259,18 @@ impl Node {
                         }
                     }
                 }
-                None => {
+                // Our disk failed, not the block: the copy stays, and the fork can
+                // be tried again. Not at once, the read would fail again.
+                StoredCopy::Unreadable(cause) => {
+                    error!(
+                        hash = %fork_hash.to_hex(),
+                        "Fork replay: a stored block cannot be read: {cause} — \
+                         back to the intersection, the stored copy is kept"
+                    );
+                    self.truncate_selected_chain(&rollback_point).await;
+                    break;
+                }
+                StoredCopy::Missing => {
                     warn!(
                         hash = %fork_hash.to_hex(),
                         "Fork replay: a block of the fork is not in the ChainDB — \
@@ -9467,6 +9526,11 @@ impl Node {
                     hash = %block_hash.to_hex(),
                     hfc_era = %block.era,
                     "Rejecting peer block before storage: {e}"
+                );
+                self.header_shadow.refused_by_ledger(
+                    block_hash,
+                    block.era,
+                    &dugite_consensus::ConsensusError::WrongEra(e),
                 );
                 self.metrics
                     .header_validation_failures_total
@@ -9828,8 +9892,6 @@ impl Node {
                 is_tpraos = block.header.is_tpraos(),
                 "Praos header validation FAILED — rejecting peer block: {reason}"
             );
-            self.header_shadow
-                .refused_by_ledger(block_slot.0, block_hash, block.era);
             self.metrics
                 .header_validation_failures_total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -14385,6 +14447,8 @@ mod handshake_reply_tests;
 mod header_check_tests;
 #[cfg(test)]
 mod header_envelope_tests;
+#[cfg(test)]
+mod header_shadow_tests;
 #[cfg(test)]
 mod idle_inbound_tests;
 #[cfg(test)]

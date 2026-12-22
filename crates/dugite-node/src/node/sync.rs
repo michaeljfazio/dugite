@@ -2358,6 +2358,13 @@ impl Node {
                 .copied()
                 .unwrap_or(dugite_primitives::hash::Hash32::ZERO)
         };
+        // The header check needs the views of the epochs before the tip's too, which
+        // only a ledger in them can give.
+        let mut published_epoch = {
+            let ls = self.ledger_state.read().await;
+            self.header_shadow.publish(&ls);
+            ls.epoch
+        };
         loop {
             // Check shutdown every 1000 blocks
             if replayed.is_multiple_of(1000) && replayed > 0 && *shutdown_rx.borrow() {
@@ -2424,6 +2431,7 @@ impl Node {
                                     ls.rebuild_stake_distribution();
                                     ls.recompute_snapshot_pool_stakes();
                                 });
+                                self.header_shadow.publish_recomputed(&ls);
                             }
                             self.reanchor_ledger_seq("startup replay reached the VolatileDB")
                                 .await;
@@ -2654,6 +2662,10 @@ impl Node {
                             {
                                 warn!(slot = next_slot.0, "Replay ledger apply failed: {e}");
                             }
+                            if published_epoch != ls.epoch {
+                                self.header_shadow.publish(&ls);
+                                published_epoch = ls.epoch;
+                            }
                             replayed += 1;
                             current_slot = next_slot.0;
                             current_hash = next_hash;
@@ -2800,6 +2812,7 @@ impl Node {
                 ls.rebuild_stake_distribution();
                 // Recompute pool_stake for all mark/set/go snapshots.
                 ls.recompute_snapshot_pool_stakes();
+                self.header_shadow.publish_recomputed(&ls);
             }
             debug!("Rebuilt address index, stake distribution, and snapshot pool stakes after LSM replay");
         }
@@ -5600,11 +5613,8 @@ pub async fn chainsync_client_task(
     if let Some(point) = intersection.as_ref() {
         seed_peer_headers(&mut peer_headers, &chain_db, point, byron_epoch_length).await;
     }
-    let mut shadow = super::header_shadow::PeerShadow::new(
-        header_shadow,
-        Arc::clone(&consensus_seed),
-        peer_addr,
-    );
+    let mut shadow =
+        super::header_shadow::PeerShadow::new(header_shadow, &consensus_seed, peer_addr);
     shadow.anchor(
         &intersection
             .as_ref()
@@ -5950,8 +5960,9 @@ pub async fn chainsync_client_task(
                         // inflates or repeats its block number is a protocol
                         // violation, and is refused before it can be fetched,
                         // stored or counted by chain selection.
-                        if let Some(facts) = header_facts(&header, hash, header_block_no) {
-                            if let Err(e) = peer_headers.roll_forward(&facts) {
+                        let facts = header_facts(&header, hash, header_block_no);
+                        if let Some(facts) = &facts {
+                            if let Err(e) = peer_headers.roll_forward(facts) {
                                 return Err(anyhow::anyhow!(
                                     "ChainSync: {peer_addr} sent a header with the wrong block \
                                      number at slot {slot}: {e}; disconnecting"
@@ -6061,6 +6072,8 @@ pub async fn chainsync_client_task(
                                 hash: dugite_primitives::hash::Hash32::from_bytes(hash),
                                 block_no: dugite_primitives::time::BlockNo(header_block_no),
                             },
+                            prev_hash: facts
+                                .map(|f| dugite_primitives::hash::Hash32::from_bytes(f.prev_hash)),
                             wrapped: &header,
                         });
 

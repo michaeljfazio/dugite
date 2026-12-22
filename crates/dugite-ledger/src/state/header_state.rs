@@ -517,8 +517,8 @@ impl HeaderHistory {
     }
 
     /// Compare the states of the headers this chain shares with `ours`, from
-    /// `last` back until after `known`, or for `most` headers. Returns how many
-    /// were compared, or the first that differs.
+    /// `last` back until after `known`. Returns how many were compared, or the
+    /// first that differs.
     ///
     /// Each record has the state's nonces and the counter its header replaced, so
     /// records that agree cannot hide counters that do not.
@@ -527,13 +527,12 @@ impl HeaderHistory {
         ours: &Self,
         last: Option<HeaderTip>,
         known: Option<HeaderTip>,
-        most: usize,
     ) -> Result<usize, HeaderTip> {
         let (Some(mut i), Some(mut j)) = (self.position_of(last), ours.position_of(last)) else {
             return Ok(0);
         };
         let mut compared = 0;
-        while compared < most {
+        loop {
             let ((a, a_nonces), (b, b_nonces)) = (self.state(i), ours.state(j));
             let Some(tip) = a.tip else { break };
             if a.tip == known || b.tip.is_none_or(|b| b.hash != tip.hash) {
@@ -885,6 +884,12 @@ impl HeaderViews {
         }
         self.views.retain(|e, _| *e >= oldest && *e <= next);
         self.built_from = Some((tip_epoch, snapshots));
+    }
+
+    /// The stake distributions of the ledger's snapshots were changed in place:
+    /// the next [`Self::update`] reads them again.
+    pub fn forget_distributions(&mut self) {
+        self.built_from = None;
     }
 
     /// The view for a header in `header_epoch` whose predecessor is in

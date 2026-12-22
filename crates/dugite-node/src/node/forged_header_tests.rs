@@ -449,6 +449,14 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     assert_eq!(checks(&m.header_check_false_refusals_total), 0);
     assert_eq!(checks(&m.header_check_missed_total), 0);
     assert_eq!(checks(&m.header_check_state_mismatches_total), 0);
-    assert_eq!(checks(&m.header_check_unmeasured_total), 0);
-    assert_eq!(checks(&m.header_check_waits_total), 0);
+    // Every header was judged, and the honest ones agreed with the ledger.
+    assert_eq!(
+        checks(&m.header_check_received_total),
+        (honest.len() + forged.len()) as u64
+    );
+    assert_eq!(
+        checks(&m.header_check_confirmed_total) + checks(&m.header_check_unconfirmed_total),
+        (honest.len() + forged.len()) as u64,
+        "both sessions have ended"
+    );
 }

@@ -216,14 +216,24 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_fetched_blocks_not_connecting_total` | Fetched blocks that did not connect to the current chain |
 | `dugite_header_full_validations_total` | Headers that went through full crypto validation |
 | `dugite_header_validation_failures_total` | Headers that failed validation |
-| `dugite_header_check_accepted_total` | ChainSync headers the full header check accepts. The check runs beside the enforced one and does not decide yet |
-| `dugite_header_check_refused_total` | ChainSync headers the full header check would refuse |
+| `dugite_header_check_received_total` | ChainSync headers handed to the full header check, which runs beside the enforced one and does not decide yet. Headers for which the session ends earlier (wrong block number, checkpoint mismatch) are not among them. Equals the sum of the accepted, refused, repeated, out-of-place and unmeasured counters, but for the checks in the queue |
+| `dugite_header_check_accepted_total` | Headers the full check accepts |
+| `dugite_header_check_refused_total` | Headers the full check would refuse |
+| `dugite_header_check_repeated_total` | Headers the full check already knew, mostly from another peer; not judged again |
+| `dugite_header_check_out_of_place_total` | Headers that do not follow the one the peer sent before them. Enforcing would end the session; the header itself is not judged |
+| `dugite_header_check_unmeasured_no_state_total` | Headers not judged because the header state before them is not known |
+| `dugite_header_check_unmeasured_wait_total` | Headers not judged, then or later, because they would have to wait for our own chain |
+| `dugite_header_check_unmeasured_queue_full_total` | Headers not judged because the queue of checks was full |
+| `dugite_header_check_unmeasured_byron_total` | Byron headers on Byron slots, which the full check does not judge |
+| `dugite_header_check_unmeasured_older_era_total` | Headers of the eras from Shelley to Alonzo: the full check looks at their number, slot, predecessor and era, not at their signatures |
+| `dugite_header_check_unmeasured_undecodable_total` | Headers not judged because they do not decode |
+| `dugite_header_check_confirmed_total` | Headers on which the full check and the ledger agree: accepted and applied, or refused by both |
 | `dugite_header_check_false_refusals_total` | Headers the full check would refuse although the ledger applied their block. Must stay 0 |
 | `dugite_header_check_missed_total` | Headers the full check accepts although the ledger refuses them. Must stay 0 |
+| `dugite_header_check_unconfirmed_total` | Headers whose result was forgotten before the ledger got to their block: the sessions that sent them ended or went on. Headers of forks we do not adopt end up here |
 | `dugite_header_check_states_compared_total` | Header states of peer chains compared with the ledger's for the same block |
+| `dugite_header_check_states_skipped_total` | Header states of peer chains that were not compared, because the ledger was more than k blocks past them |
 | `dugite_header_check_state_mismatches_total` | Header states of peer chains that differ from the ledger's. Must stay 0 |
-| `dugite_header_check_waits_total` | ChainSync headers the full check would make wait for our own chain |
-| `dugite_header_check_unmeasured_total` | ChainSync headers the full check did not judge: its queue was full, or it had no header state to start from |
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
 | `dugite_leader_checks_total` | Total VRF leader checks performed |
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |

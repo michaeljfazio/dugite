@@ -7,10 +7,11 @@
 //! [`CryptoCheck`], which holds all it needs and can run anywhere.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use dugite_consensus::praos::{BlockIssuerInfo, ConsensusError, OuroborosPraos};
 use dugite_ledger::state::header_state::{
-    HeaderClock, HeaderMark, HeaderState, HeaderViews, ViewLookup,
+    EpochHeaderView, HeaderClock, HeaderMark, HeaderState, HeaderViews, ViewLookup,
 };
 use dugite_primitives::block::BlockHeader;
 use dugite_primitives::era::Era;
@@ -79,6 +80,59 @@ impl CryptoCheck {
     }
 }
 
+/// The ledger view a header at `slot` is judged by, and the era the slot is in.
+/// The era is `None` while our own chain is empty: the ledger takes its first
+/// block's.
+pub(crate) fn slot_view(
+    clock: &HeaderClock,
+    views: &HeaderViews,
+    security_param: u64,
+    chain: &Chain<'_>,
+    slot: SlotNo,
+) -> Result<(Arc<EpochHeaderView>, Option<Era>), Wait> {
+    let Chain {
+        intersection,
+        parent,
+    } = chain;
+    // `checkTime`. The range comes first: past it the view, and with it the era,
+    // is not known yet.
+    if slot.0 >= clock.forecast_end(intersection.tip.map(|t| t.slot), slot) {
+        return Err(Wait::ForecastRange);
+    }
+    let intersection_epoch = intersection.epoch(clock);
+    let view = match views.lookup(
+        intersection_epoch,
+        parent.epoch(clock),
+        clock.epoch_of_slot(slot),
+    ) {
+        ViewLookup::Known(view) => view,
+        ViewLookup::BeyondIntersection => return Err(Wait::BeyondIntersection),
+        ViewLookup::NotPublished => return Err(Wait::NoView),
+    };
+    // A hard fork by protocol version is known at the intersection once k blocks
+    // followed the voting deadline (`ShelleyHFC.hs`: `guard $ shelleyAfterVoting
+    // >= fromIntegral k`). A count that may be short does not hold a header back.
+    // In the new era itself both views are the same one.
+    let after_voting = intersection.after_voting;
+    let mut era = view.era;
+    if view.era_by_version && after_voting.exact && after_voting.blocks < security_param {
+        if let ViewLookup::Known(before) =
+            views.lookup(intersection_epoch, intersection_epoch, intersection_epoch)
+        {
+            era = before.era;
+        }
+    }
+    Ok((view, era))
+}
+
+/// The error for a header of `slot` whose tag is not the era the slot is in.
+pub(crate) fn wrong_era(slot: SlotNo, due: Era, tagged: Era) -> ConsensusError {
+    ConsensusError::WrongEra(format!(
+        "slot {} is in {due}, the header is tagged {tagged}",
+        slot.0
+    ))
+}
+
 pub(crate) fn prepare(
     clock: &HeaderClock,
     views: &HeaderViews,
@@ -87,24 +141,12 @@ pub(crate) fn prepare(
     chain: &Chain<'_>,
     arrived: &Arrived<'_>,
 ) -> Prepared {
-    let Chain {
-        intersection,
-        parent,
-    } = chain;
+    let parent = chain.parent;
     let header = arrived.header;
     let slot = header.slot;
-
-    // `checkTime`. The range comes first: past it the view, and with it the era,
-    // is not known yet.
-    if slot.0 >= clock.forecast_end(intersection.tip.map(|t| t.slot), slot) {
-        return Prepared::Wait(Wait::ForecastRange);
-    }
-    let epoch = clock.epoch_of_slot(slot);
-    let intersection_epoch = intersection.epoch(clock);
-    let view = match views.lookup(intersection_epoch, parent.epoch(clock), epoch) {
-        ViewLookup::Known(view) => view,
-        ViewLookup::BeyondIntersection => return Prepared::Wait(Wait::BeyondIntersection),
-        ViewLookup::NotPublished => return Prepared::Wait(Wait::NoView),
+    let (view, era) = match slot_view(clock, views, security_param, chain, slot) {
+        Ok(known) => known,
+        Err(wait) => return Prepared::Wait(wait),
     };
 
     // `validateEnvelope`, in its order (`HeaderValidation.hs`).
@@ -115,29 +157,8 @@ pub(crate) fn prepare(
             return Prepared::Bad(e);
         }
     }
-    // The era of the slot, from the intersection. A hard fork by protocol version
-    // is known there once k blocks followed the voting deadline
-    // (`ShelleyHFC.hs`: `guard $ shelleyAfterVoting >= fromIntegral k`). A count
-    // that may be short does not hold a header back.
-    let after_voting = intersection.after_voting;
-    let mut era = view.era;
-    if view.era_by_version
-        && epoch > intersection_epoch
-        && after_voting.exact
-        && after_voting.blocks < security_param
-    {
-        if let ViewLookup::Known(before) =
-            views.lookup(intersection_epoch, intersection_epoch, intersection_epoch)
-        {
-            era = before.era;
-        }
-    }
-    // No era at Origin: the ledger takes its first block's.
     if let Some(due) = era.filter(|due| *due != arrived.era) {
-        return Prepared::Bad(ConsensusError::WrongEra(format!(
-            "slot {} is in {due}, the header is tagged {}",
-            slot.0, arrived.era
-        )));
+        return Prepared::Bad(wrong_era(slot, due, arrived.era));
     }
     if arrived.era < Era::Babbage {
         return Prepared::OlderEra;
