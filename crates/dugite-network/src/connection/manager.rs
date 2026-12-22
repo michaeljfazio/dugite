@@ -727,4 +727,28 @@ mod tests {
             );
         }
     }
+
+    /// With a limit of 0 only the global limit binds, through both checks in the
+    /// order in which the accept loop makes them.
+    #[tokio::test]
+    async fn per_ip_limit_zero_leaves_only_the_global_limit() {
+        const MAX_INBOUND: u16 = 20;
+        let cm = ConnectionManager::new(ConnectionManagerConfig {
+            per_ip_rate_limit: 0,
+            max_inbound: usize::from(MAX_INBOUND),
+            ..Default::default()
+        });
+        for port in 0..MAX_INBOUND {
+            let addr = test_addr(10_000 + port);
+            assert!(cm.check_and_record_inbound_ip(addr.ip()).await);
+            let accepted = cm.accept_inbound(addr).await;
+            assert!(accepted.is_ok(), "connection {port}: {accepted:?}");
+        }
+        let addr = test_addr(10_000 + MAX_INBOUND);
+        assert!(cm.check_and_record_inbound_ip(addr.ip()).await);
+        assert!(matches!(
+            cm.accept_inbound(addr).await,
+            Err(crate::error::ConnectionError::MaxConnectionsReached)
+        ));
+    }
 }
