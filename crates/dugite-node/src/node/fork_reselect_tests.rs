@@ -16,6 +16,7 @@ use dugite_primitives::hash::Hash32;
 use super::announce_order_tests::{fund, input};
 use super::body_binding_tests::{forge_with, honest_and_substituted, missing_input_spend, point};
 use super::era_tag_tests::Harness;
+use super::forge_era_tests::signed_spend_with_ttl;
 use super::rollback_window_tests::block_on;
 use super::startup_replay_tests::{extend, signed_spend, spender};
 
@@ -182,4 +183,94 @@ async fn a_switch_that_fails_confirms_no_tx() {
 
     assert_eq!(h.ledger_tip_point().await, point(x), "the switch failed");
     assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![tx.hash, child]);
+}
+
+/// The same failed switch, with a pooled tx that spends an output X made. The ledger is at A when
+/// the replay is cut short and the output is gone from it, but the chain goes back to X: the tx
+/// was never invalid on any chain the node selected, and stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_fails_keeps_the_txs_that_depend_on_the_current_chain() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let (tx, child) = pooled_parent_and_child(&h).await;
+    let (_, x_cbor) = block_on(&mut h, a.0 + 1, 2, a.1, vec![tx]).await;
+    let x = h.deliver(&x_cbor).await;
+    let x = (x.slot().0, *x.hash());
+    assert_eq!(h.ledger_tip_point().await, point(x));
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![child]);
+
+    let (p1_slot, p1_cbor) = block_on(&mut h, x.0 + 20, 2, a.1, vec![]).await;
+    let p1 = store_only(&mut h, &p1_cbor).await;
+    let (p2_slot, p2_honest, p2_bad) =
+        honest_and_substituted(&mut h, (p1_slot, *p1.hash()), 3).await;
+    let p2 = h.decode(&p2_honest).unwrap();
+    store_only(&mut h, &p2_bad).await;
+    let (_, p3_cbor) = block_on(&mut h, p2_slot + 1, 4, *p2.hash(), vec![]).await;
+    h.deliver(&p3_cbor).await;
+
+    assert!(
+        !h.node.chain_db.read().await.has_block(p2.hash()),
+        "the switch was tried and failed at P2"
+    );
+    assert_eq!(h.ledger_tip_point().await, point(x));
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![child]);
+}
+
+/// Selected chain A -> X; the replay of A -> P1 -> P2 is cut short at P2 and nothing is selected
+/// after it, so the node stays at A. Metrics and mempool follow A: a tx that spends an output of X
+/// is gone, and one that expires before P1 is not judged at P1's slot.
+async fn a_switch_that_ends_at_the_intersection(p2_fails_in_the_ledger: bool) {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let (tx, child) = pooled_parent_and_child(&h).await;
+    let (_, x_cbor) = block_on(&mut h, a.0 + 1, 2, a.1, vec![tx]).await;
+    let x = h.deliver(&x_cbor).await;
+    let x = (x.slot().0, *x.hash());
+    assert_eq!(h.ledger_tip_point().await, point(x));
+    fund(&h, &[0x52]).await;
+    let ttl = dugite_primitives::time::SlotNo(x.0 + 10);
+    let expiring = signed_spend_with_ttl(&spender(), input(0x52), 10_000_000, Some(ttl));
+    let expiring_hash = expiring.hash;
+    h.node
+        .mempool
+        .add_tx(expiring_hash, expiring, 600)
+        .expect("pooled");
+    assert_eq!(
+        h.node.mempool.tx_hashes_ordered(),
+        vec![child, expiring_hash]
+    );
+
+    let (p1_slot, p1_cbor) = block_on(&mut h, x.0 + 20, 2, a.1, vec![]).await;
+    let p1 = store_only(&mut h, &p1_cbor).await;
+    let p1 = (p1_slot, *p1.hash());
+    let p2_cbor = if p2_fails_in_the_ledger {
+        let (slot, _) = h
+            .honest_leader_block(Era::Conway, PV, p1.0 + 1, p1.0 + 200, 3, p1.1)
+            .await;
+        forge_with(&mut h, slot, 3, p1.1, vec![missing_input_spend()]).await
+    } else {
+        honest_and_substituted(&mut h, p1, 3).await.2
+    };
+    let p2 = store_only(&mut h, &p2_cbor).await;
+
+    h.node.chain_sel_handle = None;
+    let a_slot = dugite_primitives::time::SlotNo(a.0);
+    h.node
+        .apply_fork_switch_plan(a.1, a_slot, vec![x.1], vec![p1.1, *p2.hash()])
+        .await;
+
+    assert_eq!(h.ledger_tip_point().await, point(a));
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![expiring_hash]);
+    let slot = &h.node.metrics.slot_number;
+    assert_eq!(slot.load(std::sync::atomic::Ordering::Relaxed), a.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_the_ledger_ends_at_the_intersection_is_followed() {
+    a_switch_that_ends_at_the_intersection(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_a_bad_body_ends_at_the_intersection_is_followed() {
+    a_switch_that_ends_at_the_intersection(false).await;
 }

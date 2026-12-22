@@ -106,16 +106,6 @@ impl LocalChainSyncServer {
             .run(channel, block_provider, announcement_rx, rollback_rx)
             .await
     }
-
-    /// Drain the pending rollback announcements: where they leave a follower at
-    /// `cursor` (slot, hash), if they concern it.
-    #[doc(hidden)]
-    pub fn drain_rollbacks_for(
-        cursor: (u64, [u8; 32]),
-        rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
-    ) -> Option<RollbackAnnouncement> {
-        ServeCore::drain_rollbacks_for(cursor, rollback_rx)
-    }
 }
 
 impl Default for LocalChainSyncServer {
@@ -843,6 +833,7 @@ mod tests {
             .send(RollbackAnnouncement {
                 slot: 10,
                 hash: [0x01; 32],
+                dropped: [[0x02; 32], [0x03; 32]].into(),
             })
             .unwrap();
 
@@ -889,6 +880,7 @@ mod tests {
             .send(RollbackAnnouncement {
                 slot: 0,
                 hash: [0u8; 32],
+                dropped: [[0x01; 32]].into(),
             })
             .unwrap();
 
@@ -943,6 +935,7 @@ mod tests {
             .send(RollbackAnnouncement {
                 slot: 20,
                 hash: [0x02; 32],
+                dropped: [[0x03; 32]].into(),
             })
             .unwrap();
 
@@ -972,37 +965,6 @@ mod tests {
         send_msg(&ingress_tx, &ChainSyncMessage::MsgDone).await;
         let result = handle.await.unwrap();
         assert!(result.is_ok(), "MsgDone should terminate server cleanly");
-    }
-
-    // ─── drain_rollbacks_for tests ────────────────────────────────────────────────
-
-    #[test]
-    fn drain_rollbacks_goes_as_far_back_as_any() {
-        // A second rollback below the first one: the follower ends at the second.
-        let (tx, mut rx) = broadcast::channel(16);
-        tx.send(RollbackAnnouncement {
-            slot: 10,
-            hash: [0x01; 32],
-        })
-        .unwrap();
-        tx.send(RollbackAnnouncement {
-            slot: 5,
-            hash: [0x05; 32],
-        })
-        .unwrap();
-
-        let result = LocalChainSyncServer::drain_rollbacks_for((20, [0x20; 32]), &mut rx);
-        assert!(result.is_some());
-        let rb = result.unwrap();
-        assert_eq!(rb.slot, 5, "the lower of the two");
-        assert_eq!(rb.hash, [0x05; 32]);
-    }
-
-    #[test]
-    fn drain_rollbacks_empty_returns_none() {
-        let (_tx, mut rx) = broadcast::channel::<RollbackAnnouncement>(16);
-        let result = LocalChainSyncServer::drain_rollbacks_for((20, [0x20; 32]), &mut rx);
-        assert!(result.is_none());
     }
 
     // ─── Default impl test ───────────────────────────────────────────────────

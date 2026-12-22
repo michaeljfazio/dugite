@@ -23,6 +23,7 @@
 //! handled by a dedicated path that skips tag-24 wrapping.
 
 use std::io::Write as _;
+use std::sync::Arc;
 use std::time::Duration;
 
 use minicbor::{Decoder, Encoder};
@@ -123,17 +124,19 @@ pub struct BlockAnnouncement {
     pub block_number: u64,
 }
 
-/// Rollback announcement sent via broadcast channel when the chain rolls back.
+/// The selected chain was cut back to a point, sent via broadcast channel.
 ///
-/// When the local chain switches to a better fork, all downstream ChainSync
-/// followers must be notified so they send `MsgRollBackward` to their peers
-/// instead of continuing to serve blocks from the old (now-abandoned) fork.
+/// Followers on the dropped suffix are sent `MsgRollBackward` to the point. It
+/// must be sent while the store is still locked for the cut: a server that finds
+/// its cursor's block gone then finds the reason in its queue.
 #[derive(Debug, Clone)]
 pub struct RollbackAnnouncement {
-    /// Slot of the point to roll back to.
+    /// Slot of the point the chain was cut back to.
     pub slot: u64,
-    /// Hash of the block at the rollback point.
+    /// Hash of the block at that point.
     pub hash: [u8; 32],
+    /// The blocks that left the chain.
+    pub dropped: Arc<[[u8; 32]]>,
 }
 
 /// Lower bound of the ChainSync `StMustReply` (`MsgAwaitReply`) timeout.
@@ -220,16 +223,6 @@ impl ChainSyncServer {
         self.core
             .run(channel, block_provider, announcement_rx, rollback_rx)
             .await
-    }
-
-    /// Drain the pending rollback announcements: where they leave a follower at
-    /// `cursor` (slot, hash), if they concern it.
-    #[doc(hidden)]
-    pub fn drain_rollbacks_for(
-        cursor: (u64, [u8; 32]),
-        rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
-    ) -> Option<RollbackAnnouncement> {
-        ServeCore::drain_rollbacks_for(cursor, rollback_rx)
     }
 }
 
@@ -669,6 +662,7 @@ mod tests {
             .send(RollbackAnnouncement {
                 slot: 10,
                 hash: [0x01; 32],
+                dropped: [[0x02; 32], [0x03; 32]].into(),
             })
             .unwrap();
 
@@ -760,6 +754,7 @@ mod tests {
             .send(RollbackAnnouncement {
                 slot: 0,
                 hash: [0u8; 32],
+                dropped: [[0x01; 32]].into(),
             })
             .unwrap();
 
@@ -826,6 +821,7 @@ mod tests {
             .send(RollbackAnnouncement {
                 slot: 20,
                 hash: [0x02; 32],
+                dropped: [[0x03; 32]].into(),
             })
             .unwrap();
 
@@ -1319,39 +1315,221 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
-    /// Verify that drain_rollbacks_for() returns None when channel is empty.
-    #[test]
-    fn drain_rollbacks_empty_channel_returns_none() {
-        let (_tx, mut rx) = broadcast::channel::<RollbackAnnouncement>(4);
-        let result = ChainSyncServer::drain_rollbacks_for((40, [0x40; 32]), &mut rx);
-        assert!(result.is_none(), "empty channel should return None");
+    /// The chain was cut back to `n`'s block; each of `dropped` left it.
+    fn cut_to(n: u8, dropped: &[u8]) -> RollbackAnnouncement {
+        RollbackAnnouncement {
+            slot: 10 * u64::from(n),
+            hash: [n; 32],
+            dropped: dropped.iter().map(|d| [*d; 32]).collect(),
+        }
     }
 
-    /// Rollbacks to 10, 20 and 30 queued: a follower at 40 on the first dropped
-    /// chain shares only slot 10 with the server's chain (20 and 30 were added
-    /// after the first rollback, and it was never sent them), so it goes to 10.
-    /// A follower that a rollback does not reach is not moved by it.
+    /// Where a follower at (slot, hash) stands after `cuts`, in a queue of 4.
+    fn after_cuts(slot: u64, hash: u8, cuts: &[RollbackAnnouncement]) -> (u64, [u8; 32], bool) {
+        let (tx, mut rx) = broadcast::channel(4);
+        for cut in cuts {
+            tx.send(cut.clone()).unwrap();
+        }
+        let mut at = (slot, [hash; 32]);
+        let moved = ServeCore::follow_cuts(&mut at, &mut rx);
+        assert!(rx.is_empty(), "every queued cut is consumed");
+        (at.0, at.1, moved)
+    }
+
     #[test]
-    fn drain_rollbacks_applies_each_to_where_the_last_left_the_follower() {
-        let queue = || {
-            let (tx, rx) = broadcast::channel::<RollbackAnnouncement>(8);
-            for n in [1u8, 2, 3] {
-                tx.send(RollbackAnnouncement {
-                    slot: 10 * u64::from(n),
-                    hash: [n; 32],
-                })
-                .unwrap();
+    fn no_cut_moves_nobody() {
+        assert_eq!(after_cuts(40, 4, &[]), (40, [4; 32], false));
+    }
+
+    /// Each cut applies to where the ones before it left the follower: 4 is
+    /// dropped back to 1; then 2 and 3 are added and 3 is dropped back to 2,
+    /// neither of which the follower was ever sent; then 1 itself is dropped.
+    #[test]
+    fn cuts_apply_in_turn() {
+        let cuts = [cut_to(1, &[4]), cut_to(2, &[3]), cut_to(0, &[2, 1])];
+        assert_eq!(after_cuts(40, 4, &cuts[..2]), (10, [1; 32], true));
+        assert_eq!(after_cuts(40, 4, &cuts), (0, [0; 32], true));
+    }
+
+    /// A follower that is not on the dropped suffix stays, whatever its slot.
+    #[test]
+    fn a_cut_moves_only_followers_on_the_dropped_suffix() {
+        let cuts = [cut_to(1, &[2, 3])];
+        for (slot, hash) in [(40, 4), (20, 4), (10, 4), (10, 1), (5, 5)] {
+            assert_eq!(after_cuts(slot, hash, &cuts), (slot, [hash; 32], false));
+        }
+        assert_eq!(after_cuts(20, 2, &cuts), (10, [1; 32], true));
+    }
+
+    type OnLookup = Box<dyn FnOnce(&MutableMockBlockProvider) + Send>;
+
+    /// Blocks 1, 2, .. at slots 10, 20, .., with something that happens to the
+    /// store right after the first lookup of a next block.
+    struct Racing {
+        store: MutableMockBlockProvider,
+        after_lookup: std::sync::Mutex<Option<OnLookup>>,
+    }
+
+    impl BlockProvider for Racing {
+        fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>> {
+            self.store.get_block(hash)
+        }
+        fn has_block(&self, hash: &[u8; 32]) -> bool {
+            self.store.has_block(hash)
+        }
+        fn get_tip(&self) -> crate::TipInfo {
+            self.store.get_tip()
+        }
+        fn get_next_block_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+            if let Some(race) = self.after_lookup.lock().unwrap().take() {
+                race(&self.store);
             }
-            rx
-        };
-        let at = |slot, hash| {
-            ChainSyncServer::drain_rollbacks_for((slot, [hash; 32]), &mut queue())
-                .map(|rb| (rb.slot, rb.hash))
-        };
-        assert_eq!(at(40, 0x40), Some((10, [1; 32])));
-        assert_eq!(at(10, 0x40), Some((10, [1; 32])), "same slot, other block");
-        assert_eq!(at(10, 1), None, "already there");
-        assert_eq!(at(5, 5), None, "behind every rollback");
+            self.store.get_next_block_after_slot(slot)
+        }
+        fn is_on_chain(&self, hash: &[u8; 32]) -> bool {
+            self.store.is_on_chain(hash)
+        }
+        fn find_chain_ancestor(&self, hash: &[u8; 32]) -> Option<(u64, [u8; 32], u64)> {
+            self.store.find_chain_ancestor(hash)
+        }
+    }
+
+    fn numbered(n: u8) -> (u64, [u8; 32], Vec<u8>) {
+        (10 * u64::from(n), [n; 32], make_hfc_block(7, &[n]))
+    }
+
+    /// A server on blocks `1..=blocks`, its rollback queue (of 4), and a client
+    /// that can `ask` it.
+    struct Peer {
+        rollbacks: broadcast::Sender<RollbackAnnouncement>,
+        _announcements: broadcast::Sender<BlockAnnouncement>,
+        egress: tokio::sync::mpsc::Receiver<(u16, crate::mux::Direction, Bytes)>,
+        ingress: tokio::sync::mpsc::Sender<Bytes>,
+    }
+
+    impl Peer {
+        fn new(
+            blocks: u8,
+            race: impl FnOnce(broadcast::Sender<RollbackAnnouncement>) -> Option<OnLookup>,
+        ) -> Self {
+            let (mut channel, egress, ingress) = make_test_channel();
+            let (ann_tx, ann_rx) = broadcast::channel(4);
+            let (rb_tx, rb_rx) = broadcast::channel(4);
+            let provider = Racing {
+                store: MutableMockBlockProvider::new((1..=blocks).map(numbered).collect()),
+                after_lookup: std::sync::Mutex::new(race(rb_tx.clone())),
+            };
+            tokio::spawn(async move {
+                ChainSyncServer::new()
+                    .run(&mut channel, &provider, ann_rx, rb_rx)
+                    .await
+            });
+            Peer {
+                rollbacks: rb_tx,
+                _announcements: ann_tx,
+                egress,
+                ingress,
+            }
+        }
+
+        async fn ask(&mut self, msg: ChainSyncMessage) -> ChainSyncMessage {
+            let msg = Bytes::from(encode_message(&msg));
+            self.ingress.send(msg).await.unwrap();
+            self.answer().await
+        }
+
+        async fn answer(&mut self) -> ChainSyncMessage {
+            let sent = tokio::time::timeout(Duration::from_secs(5), self.egress.recv()).await;
+            let (_, _, bytes) = sent.expect("the server answers").unwrap();
+            decode_message(&bytes).unwrap()
+        }
+
+        async fn intersect(&mut self, n: u8) -> ChainSyncMessage {
+            let at = Point::Specific(10 * u64::from(n), [n; 32]);
+            self.ask(ChainSyncMessage::MsgFindIntersect(vec![at])).await
+        }
+    }
+
+    /// Cuts queued while the peer was warm are older than its intersection. One
+    /// may even name the intersection itself, dropped and selected again since.
+    #[tokio::test]
+    async fn a_cut_queued_before_the_intersection_does_not_move_the_follower() {
+        let mut peer = Peer::new(3, |_| None);
+        peer.rollbacks.send(cut_to(1, &[2])).unwrap();
+        let found = peer.intersect(2).await;
+        assert!(matches!(found, ChainSyncMessage::MsgIntersectFound { .. }));
+        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
+        assert!(
+            matches!(next, ChainSyncMessage::MsgRollForward { .. }),
+            "{next:?}"
+        );
+    }
+
+    /// An intersection that is not found leaves the cursor, and its cuts.
+    #[tokio::test]
+    async fn a_failed_intersection_keeps_the_queued_cuts() {
+        let mut peer = Peer::new(3, |_| None);
+        peer.intersect(3).await;
+        peer.rollbacks.send(cut_to(2, &[3])).unwrap();
+        let found = peer.intersect(9).await;
+        assert!(matches!(
+            found,
+            ChainSyncMessage::MsgIntersectNotFound { .. }
+        ));
+        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
+        assert!(
+            matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
+                if *point == Point::Specific(20, [2; 32])),
+            "{next:?}"
+        );
+    }
+
+    /// More cuts than the queue holds reach a follower that waits at the tip. The
+    /// lost ones are no reason to send it to the server's tip, a point it may
+    /// never have had: the store and the cuts still queued decide.
+    #[tokio::test]
+    async fn a_lagging_queue_is_judged_by_the_store_and_what_is_left_of_it() {
+        let mut peer = Peer::new(3, |_| None);
+        peer.intersect(3).await;
+        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
+        assert!(matches!(next, ChainSyncMessage::MsgAwaitReply));
+        // One runtime thread: the server sees the queue only after all are in it.
+        for _ in 0..9 {
+            peer.rollbacks.send(cut_to(1, &[7])).unwrap();
+        }
+        peer.rollbacks.send(cut_to(2, &[3])).unwrap();
+        let next = peer.answer().await;
+        assert!(
+            matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
+                if *point == Point::Specific(20, [2; 32])),
+            "the last cut names its block: {next:?}"
+        );
+    }
+
+    /// The follower's block is dropped, and another added, between the check of
+    /// the cursor and the lookup of the next block: that block is not its child.
+    #[tokio::test]
+    async fn a_cut_during_the_lookup_is_followed_before_serving() {
+        let mut peer = Peer::new(3, |cuts| {
+            Some(Box::new(move |store| {
+                let mut blocks = store.blocks.lock().unwrap();
+                blocks.truncate(2);
+                cuts.send(cut_to(2, &[3])).unwrap();
+                blocks.push(numbered(4));
+            }))
+        });
+        peer.intersect(3).await;
+        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
+        assert!(
+            matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
+                if *point == Point::Specific(20, [2; 32])),
+            "{next:?}"
+        );
+        let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
+        assert!(
+            matches!(next, ChainSyncMessage::MsgRollForward { tip_slot: 40, .. }),
+            "{next:?}"
+        );
     }
 
     /// Verify that the server handles MsgFindIntersect with multiple points,

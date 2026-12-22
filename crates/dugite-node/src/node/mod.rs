@@ -290,9 +290,10 @@ const BLOCK_ANN_CHANNEL_CAP: usize = 512;
 
 /// Rollback-announcement broadcast channel capacity.
 ///
-/// 16 was the original value; increased to 256.  Only the most-recent
-/// rollback matters, but a higher buffer reduces the chance of lagging
-/// during rapid fork oscillations (G6).
+/// 16 was the original value; increased to 256 (G6). Every cut matters to a
+/// follower on the suffix it dropped, and a slow one loses the oldest. It then
+/// finds its place in the store, unless its block was removed from there and the
+/// lost cut was the one to say so: then it is sent to Origin.
 const ROLLBACK_ANN_CHANNEL_CAP: usize = 256;
 
 // ── Fetch pipeline channel capacity ───────────────────────────────────────
@@ -1818,6 +1819,14 @@ enum Phase2FlushOutcome {
     /// Shutdown interrupted the evaluation; the ledger is back at the window
     /// anchor.
     Cancelled,
+}
+
+/// What a fork switch has applied to the ledger since the intersection.
+#[derive(Default)]
+struct ForkReplay {
+    last: Option<dugite_primitives::block::Block>,
+    /// What the replayed blocks, `last` included, did to the mempool.
+    confirmed: forge_snapshot::ConfirmedTxs,
 }
 
 /// Outcome of a `TriggeredFork` switch-plan execution.
@@ -8231,54 +8240,32 @@ impl Node {
     /// stored under `bad_hash` durably. The rollback comes first: removing a
     /// block does not move the store's tip, which would go on naming it (#1785).
     /// Followers that were served the block are sent back to `parent`
-    /// ([`Self::notify_followers_of_cut`]).
+    /// ([`Self::announce_cut`]), before the store is unlocked.
     async fn unstore_block(
         &self,
         bad_hash: dugite_primitives::hash::Hash32,
         parent: &dugite_primitives::block::Point,
     ) {
-        let cut = {
-            let mut db = self.chain_db.write().await;
-            let cut = db.rollback_to_point(parent);
-            if let Err(e) = &cut {
+        let mut db = self.chain_db.write().await;
+        match db.rollback_to_point(parent) {
+            Ok(dropped) => self.announce_cut(&dropped, parent),
+            Err(e) => {
                 error!(error = %e, "Discarding a stored block copy: volatile rollback to parent failed");
             }
-            // Durable removal: the WAL is rewritten, so the bad bytes do not
-            // come back under the honest hash after a restart. The rewrite can
-            // be refused (the flushed blocks could not be made durable in the
-            // ImmutableDB first); then the block is removed from memory only, so
-            // it is not selected again now, and may return after a restart.
-            if let Err(e) = db.remove_volatile_blocks_durable(&[bad_hash]) {
-                warn!(
-                    error = %e,
-                    hash = %bad_hash.to_hex(),
-                    "Discarding a stored block copy: the WAL rewrite was refused; the bad \
-                     bytes are removed from memory only and may return after a restart"
-                );
-                db.remove_volatile_block(&bad_hash);
-            }
-            cut
-        };
-        self.notify_followers_of_cut(cut, parent).await;
-    }
-
-    /// Tell the followers that the selected chain was cut back to `parent`.
-    ///
-    /// A block is on the selected chain, and so served, from its storage until
-    /// the ledger refuses it. A follower that was sent one must go back to the
-    /// intersection at once, as Haskell's does: `switchFork` (Follower.hs
-    /// L543-564, ouroboros-consensus 5.5.0.0) sets every follower on the old
-    /// suffix to `RollBackTo` the intersection point, in the transaction that
-    /// changes the chain (ChainSel.hs L957, and L1216-1223 for a tentative
-    /// header whose block is refused). The ledger rollback does not do it: it
-    /// returns early when the ledger never took the block.
-    async fn notify_followers_of_cut(
-        &self,
-        cut: Result<Vec<dugite_primitives::hash::Hash32>, dugite_storage::chain_db::ChainDBError>,
-        parent: &dugite_primitives::block::Point,
-    ) {
-        if cut.is_ok_and(|unselected| !unselected.is_empty()) {
-            self.notify_rollback(parent).await;
+        }
+        // Durable removal: the WAL is rewritten, so the bad bytes do not
+        // come back under the honest hash after a restart. The rewrite can
+        // be refused (the flushed blocks could not be made durable in the
+        // ImmutableDB first); then the block is removed from memory only, so
+        // it is not selected again now, and may return after a restart.
+        if let Err(e) = db.remove_volatile_blocks_durable(&[bad_hash]) {
+            warn!(
+                error = %e,
+                hash = %bad_hash.to_hex(),
+                "Discarding a stored block copy: the WAL rewrite was refused; the bad \
+                 bytes are removed from memory only and may return after a restart"
+            );
+            db.remove_volatile_block(&bad_hash);
         }
     }
 
@@ -8325,11 +8312,15 @@ impl Node {
     /// `intersection`, a valid common ancestor, without recording anything as
     /// invalid.
     async fn truncate_selected_chain(&self, intersection: &dugite_primitives::block::Point) {
-        let cut = self.chain_db.write().await.rollback_to_point(intersection);
-        if let Err(e) = &cut {
-            error!(error = %e, "Rollback of the selected chain to the intersection failed");
+        {
+            let mut db = self.chain_db.write().await;
+            match db.rollback_to_point(intersection) {
+                Ok(dropped) => self.announce_cut(&dropped, intersection),
+                Err(e) => {
+                    error!(error = %e, "Rollback of the selected chain to the intersection failed");
+                }
+            }
         }
-        self.notify_followers_of_cut(cut, intersection).await;
         // Roll the ledger back to the intersection to stay consistent with the
         // (now rolled-back) VolatileDB selected chain.
         self.rollback_ledger_logged(intersection, "caller").await;
@@ -8728,8 +8719,15 @@ impl Node {
         // `rollback` is newest first: its head is the tip selected before the
         // switch.
         let incumbent = rollback.first().copied();
+        let mut replay = None;
         let (mut outcome, mut abandoned) = self
-            .apply_fork_switch_plan_once(intersection_hash, intersection_slot, rollback, apply)
+            .apply_fork_switch_plan_once(
+                intersection_hash,
+                intersection_slot,
+                rollback,
+                apply,
+                &mut replay,
+            )
             .await;
         let mut rounds = 0;
         while abandoned {
@@ -8761,8 +8759,17 @@ impl Node {
                 "Failed fork replay: re-selected a chain from the stored candidates"
             );
             (outcome, abandoned) = self
-                .apply_fork_switch_plan_once(intersection_hash, intersection_slot, rollback, apply)
+                .apply_fork_switch_plan_once(
+                    intersection_hash,
+                    intersection_slot,
+                    rollback,
+                    apply,
+                    &mut replay,
+                )
                 .await;
+        }
+        if let Some(replay) = replay {
+            self.follow_fork_switch(replay).await;
         }
         outcome
     }
@@ -8770,13 +8777,15 @@ impl Node {
     /// One replay of a switch plan. The flag is true when the replay was
     /// abandoned because a block of the fork was rejected (and so put in the
     /// invalid set or discarded), which makes a fresh selection pass worth
-    /// running.
+    /// running. `replay` is set once the ledger has left its chain, for
+    /// [`Self::follow_fork_switch`].
     async fn apply_fork_switch_plan_once(
         &mut self,
         intersection_hash: dugite_primitives::hash::Hash32,
         intersection_slot: dugite_primitives::time::SlotNo,
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
+        replay: &mut Option<ForkReplay>,
     ) -> (ForkSwitchOutcome, bool) {
         // Set where a rejected block abandons the replay.
         let mut abandoned = false;
@@ -8898,16 +8907,8 @@ impl Node {
         // reapplies an unvalidated block (re-validating one already validated
         // costs time, not correctness).
         let validation_mode = BlockValidationMode::ValidateAll;
-        // Captures the last successfully-applied fork block so we
-        // can refresh post-apply state (N2C snapshot etc.) once
-        // after the loop without re-reading + re-decoding the CBOR.
-        let mut last_applied: Option<(
-            dugite_primitives::block::Block,
-            dugite_primitives::time::SlotNo,
-            dugite_primitives::time::BlockNo,
-        )> = None;
-        // The transactions of the replayed blocks before the last one.
-        let mut replayed_txs = Vec::new();
+        // The ledger has left its chain. An earlier round's blocks are off the chain.
+        let replay = replay.insert(ForkReplay::default());
         for fork_hash in &apply {
             let cbor_opt = {
                 let db = self.chain_db.read().await;
@@ -9223,15 +9224,8 @@ impl Node {
                                     });
                                 }
                             }
-                            // Stash this block as the most recent
-                            // successful apply.  Subsequent
-                            // iterations overwrite; only the
-                            // final value is consumed below.
-                            if let Some((earlier, ..)) =
-                                last_applied.replace((fork_block, fork_slot, fork_block_no))
-                            {
-                                replayed_txs.extend(earlier.transactions);
-                            }
+                            replay.confirmed.add(&fork_block.transactions);
+                            replay.last = Some(fork_block);
                         }
                         Err(e) => {
                             warn!(
@@ -9249,37 +9243,56 @@ impl Node {
                 }
             }
         }
-        // After the replay loop: if at least one block was
-        // replayed, refresh metrics + snapshot for the final tip
-        // (same housekeeping as the non-fork path).  The
-        // per-iteration metric updates inside the loop keep
-        // Prometheus reflecting intermediate progress; this call
-        // ensures the N2C NodeStateSnapshot also refreshes (which
-        // the loop did NOT do).
-        //
-        // Calling `post_block_apply_updates` once per replay (NOT
-        // inside the loop) keeps the helper's 1 Hz rate limiter
-        // on `update_query_state` effective — repeated calls
-        // inside the loop would each see `elapsed() >= 1s` after
-        // the second iteration and storm the snapshot rebuild.
-        if let Some((last_block, last_slot, last_bn)) = last_applied.take() {
-            self.post_block_apply_updates(&last_block, last_slot, last_bn)
-                .await;
-            // Every block of the replay was announced as it applied; the mempool follows,
-            // once for the whole switch, so the transactions of EVERY replayed block are
-            // confirmed. A pooled tx that only the last block's list would miss is refused as
-            // already spent, and its pooled children leave with it. If the replay was cut
-            // short, the ledger is back at the intersection and no block of it is confirmed.
-            let kept = self.ledger_state.read().await.tip.point.hash() == Some(last_block.hash());
-            if kept {
-                replayed_txs.extend(last_block.transactions);
-            } else {
-                replayed_txs.clear();
-            }
-            self.sync_mempool_with_ledger(&replayed_txs, last_slot)
+        (ForkSwitchOutcome::Replayed, abandoned)
+    }
+
+    /// The end of a fork switch, whatever way its replays went: metrics, the
+    /// N2C snapshot and the mempool follow the ledger's ACTUAL tip. That is the
+    /// last block replayed, or, if the replay was cut short and nothing was
+    /// selected after it, the intersection.
+    ///
+    /// Once per switch, after chain selection has settled. Haskell validates a
+    /// candidate before it replaces the current chain, and its mempool syncs when
+    /// the ledger's tip point changes (`forkSyncStateOnTipPointChange`): it never
+    /// sees the intersection of a fork that failed. Synced in between, the pool
+    /// would lose every tx that depends on a block of the chain about to come
+    /// back.
+    ///
+    /// `post_block_apply_updates` runs here and not per block, which keeps its
+    /// rate limiter on `update_query_state` effective.
+    async fn follow_fork_switch(&mut self, replay: ForkReplay) {
+        // The node is shutting down, on a ledger that may be no chain's.
+        if self.ledger_halted().is_some() {
+            return;
+        }
+        let tip = self.ledger_state.read().await.tip.point.clone();
+        let (block, confirmed) = match replay.last {
+            Some(last) if tip.hash() == Some(last.hash()) => (Some(last), replay.confirmed),
+            // The replayed blocks are off the chain again and confirm nothing.
+            _ => (self.stored_block(&tip).await, Default::default()),
+        };
+        if let Some(block) = &block {
+            self.post_block_apply_updates(block, block.slot(), block.block_number())
                 .await;
         }
-        (ForkSwitchOutcome::Replayed, abandoned)
+        // The transactions of EVERY replayed block are confirmed. A pooled tx that only
+        // the last block's list would miss is refused as already spent, and its pooled
+        // children leave with it.
+        let slot = tip.slot().unwrap_or(dugite_primitives::time::SlotNo(0));
+        self.sync_mempool_with_ledger(&confirmed, slot).await;
+    }
+
+    /// The stored block at `point`, without its witnesses.
+    async fn stored_block(
+        &self,
+        point: &dugite_primitives::block::Point,
+    ) -> Option<dugite_primitives::block::Block> {
+        let cbor = self.chain_db.read().await.get_block(point.hash()?);
+        dugite_serialization::decode_block_minimal_with_byron_epoch_length(
+            &cbor.ok()??,
+            self.byron_epoch_length,
+        )
+        .ok()
     }
 
     async fn apply_fetched_block(&mut self, fetched: FetchedBlock) {
@@ -10258,8 +10271,8 @@ impl Node {
 
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
         // mempool sync runs in its own thread off the chain's tip point.
-        self.sync_mempool_with_ledger(&block.transactions, block_slot)
-            .await;
+        let confirmed = forge_snapshot::ConfirmedTxs::of(&block.transactions);
+        self.sync_mempool_with_ledger(&confirmed, block_slot).await;
 
         // ChainDB maintenance (copy-to-immutable, GC, fragment-anchor advance)
         // is driven by the main loop's `maintenance_ticker`, NOT inline here:
@@ -10836,13 +10849,13 @@ impl Node {
     /// so a client that learns the tip from ChainSync finds it in the snapshot as recent as
     /// that cadence allows.
     ///
-    /// `confirmed_txs` are the transactions of every block the ledger adopted since the last
-    /// sync: one block's, or those of a whole fork switch. Haskell's sync takes no such list, it
-    /// revalidates the pool against the new ledger state and a tx whose inputs are spent drops
-    /// out; its children stay, because their inputs are in that state (`revalidateTxsFor`).
+    /// `confirmed` is what the blocks the ledger adopted since the last sync did: one block, or
+    /// all those of a fork switch. Haskell's sync takes no such list, it revalidates the pool
+    /// against the new ledger state and a tx whose inputs are spent drops out; its children stay,
+    /// because their inputs are in that state (`revalidateTxsFor`).
     async fn sync_mempool_with_ledger(
         &mut self,
-        confirmed_txs: &[dugite_primitives::transaction::Transaction],
+        confirmed: &forge_snapshot::ConfirmedTxs,
         block_slot: dugite_primitives::time::SlotNo,
     ) {
         let timing = post_apply_timing_enabled();
@@ -10867,10 +10880,11 @@ impl Node {
         // gave the state up to wait), only for one that is judging, and that one needs no
         // lock this task holds: the block's ledger write was released before this runs.
         let sync = self.mempool.begin_sync().await;
-        let confirmed: Vec<_> = confirmed_txs.iter().map(|tx| tx.hash).collect();
-        if !confirmed.is_empty() {
-            self.mempool
-                .remove_txs_with_reason(&confirmed, dugite_mempool::MempoolRemoveReason::Mined);
+        if !confirmed.hashes().is_empty() {
+            self.mempool.remove_txs_with_reason(
+                confirmed.hashes(),
+                dugite_mempool::MempoolRemoveReason::Mined,
+            );
         }
         // The Phase-2 basis is recorded at every block, mempool empty or not.
         let (rerun_phase2, after_rollback) = {
@@ -10951,7 +10965,7 @@ impl Node {
                 &self.mempool,
                 &ls,
                 tip_slot.0,
-                confirmed_txs,
+                confirmed,
                 &slot_config,
                 &ctx,
                 rerun_phase2,
@@ -13805,8 +13819,8 @@ impl Node {
                 // for a block that was adopted: a forged block the ledger refused returned
                 // above), as Haskell's mempool sync is its own thread (see
                 // `sync_mempool_with_ledger`).
-                self.sync_mempool_with_ledger(&block.transactions, next_slot)
-                    .await;
+                let confirmed = forge_snapshot::ConfirmedTxs::of(&block.transactions);
+                self.sync_mempool_with_ledger(&confirmed, next_slot).await;
             }
             Err(e) => {
                 self.metrics
