@@ -656,19 +656,21 @@ fn write_vkey_witness_set(buf: &mut Vec<u8>, witnesses: &[(Vec<u8>, Vec<u8>)]) {
 ///
 /// cardano-ledger rev 95b369053fd3,
 /// `eras/alonzo/impl/src/Cardano/Ledger/Alonzo/TxWits.hs` L535-549 writes the
-/// keys in the order 0, 2, 1, 3, 6, 7, 8, 4, 5.
+/// keys in the order 0, 2, 1, 3, 6, 7, 8, 4, 5, and leaves out an empty field
+/// (`Omit null`): an empty key 0 does not decode in Conway.
 fn build_witness_set_cbor(
     vkey_witnesses: &[(Vec<u8>, Vec<u8>)],
     plutus_entries: &[(u32, Vec<u8>)],
 ) -> Vec<u8> {
     let mut buf = Vec::new();
-    {
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.map(1 + plutus_entries.len() as u64)
-            .expect("infallible");
-        enc.u32(0).expect("infallible");
+    let keys = u64::from(!vkey_witnesses.is_empty()) + plutus_entries.len() as u64;
+    minicbor::Encoder::new(&mut buf)
+        .map(keys)
+        .expect("infallible");
+    if !vkey_witnesses.is_empty() {
+        buf.extend(dugite_serialization::encode_uint(0));
+        write_vkey_witness_set(&mut buf, vkey_witnesses);
     }
-    write_vkey_witness_set(&mut buf, vkey_witnesses);
     for (_, entry) in plutus_entries {
         buf.extend_from_slice(entry);
     }
@@ -2749,7 +2751,7 @@ impl TransactionCmd {
                 // Build the witness set map.
                 //
                 // The witness set is a CBOR map with these optional keys:
-                //   0 → vkey witnesses    (always present after signing)
+                //   0 → vkey witnesses    (left out when there is none)
                 //   3 → PlutusV1 scripts  \
                 //   4 → datums             > from plutusWitnessesCborHex in the
                 //   5 → redeemers          > tx body envelope (if any)

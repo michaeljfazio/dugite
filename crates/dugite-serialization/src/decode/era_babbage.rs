@@ -913,6 +913,7 @@ fn decode_babbage_witness_set(
                 // plutus_v2_scripts (Babbage+)
                 plutus_v2_scripts = r.read_array(|r| r.read_bytes_vec())?;
             }
+            7 => crate::decode::helpers::read_no_plutus_scripts(r, key, Era::Babbage)?,
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
                 // with field-picker `txWitnessField n = invalidField n`, so an
