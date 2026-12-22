@@ -124,7 +124,7 @@ When all three arguments are provided, the node enters block production mode. Wi
 
 > **Warning: any `SIGHUP` starts a standby whose credential files are in place.** It does not matter why the signal was sent: a topology change, a log-level change and `Ctrl+R` in `dugite-config` all start it forging, and two nodes then forge for one pool. Keep a standby's key files somewhere else until it should forge. `StartAsNonProducingNode` does not prevent this: it is read at startup only, so setting it to `true` and sending `SIGHUP` does not stop a producer either.
 >
-> **Do not send `SIGHUP` while the node is still starting.** Until startup has finished (snapshot load and replay can take many minutes) dugite does not handle the signal, and it ends the process. cardano-node handles it from early in startup; dugite does not yet.
+> **A `SIGHUP` during startup does not change forging.** As in cardano-node, the topology is read at once and used when startup ends; config changes wait until then; forging is not reconfigured at all. So a producer whose key files you moved away during its startup **still forges** when startup ends, and if you have promoted another node meanwhile, two producers forge for one pool. Send `SIGHUP` again once the node has started and wait for `block forging is disabled` in the log, or stop the node, before you promote another.
 
 As in cardano-node, every `SIGHUP` re-reads the three credential files from the paths given on the command line:
 

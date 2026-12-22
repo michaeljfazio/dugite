@@ -2745,6 +2745,12 @@ async fn run_mithril_import(args: MithrilImportArgs) -> Result<()> {
 }
 
 async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Result<()> {
+    // First of all: from here on a SIGHUP no longer ends the process.
+    #[cfg(unix)]
+    let startup_sighup = node::startup_sighup::StartupSighup::install(args.topology.clone())
+        .map_err(|e| tracing::warn!("Failed to setup SIGHUP handler: {e}"))
+        .ok();
+
     info!(
         version = env!("CARGO_PKG_VERSION"),
         "Dugite Cardano Node starting"
@@ -2851,6 +2857,12 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     }
 
     // Load topology
+    #[cfg(unix)]
+    let topology = match &startup_sighup {
+        Some(startup) => startup.load_topology(&args.topology)?,
+        None => topology::Topology::load(&args.topology)?,
+    };
+    #[cfg(not(unix))]
     let topology = topology::Topology::load(&args.topology)?;
     let all_peers = topology.all_peers();
 
@@ -2955,6 +2967,11 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         skip_eagerly_validated_header_crypto: args.skip_eagerly_validated_header_crypto,
         log_handle,
     })?;
+
+    #[cfg(unix)]
+    {
+        node.startup_sighup = startup_sighup;
+    }
 
     info!("");
 

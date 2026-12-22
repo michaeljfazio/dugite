@@ -1120,6 +1120,52 @@ fn a_sighup_reloads_the_peer_snapshot() {
     });
 }
 
+/// During startup a snapshot that fails its checks leaves the one in use, as
+/// cardano-node's startup handler does (`isStartup`, `Run.hs` L742-795): only
+/// one unreadable in Praos mode clears it. The snapshot is reread when the
+/// topology could not be, too.
+#[cfg(unix)]
+#[test]
+fn a_refused_snapshot_on_a_sighup_during_startup_leaves_the_one_in_use() {
+    with_hang_guard("blp_startup_sighup_snapshot", || async {
+        let (mut h, _m) = relay(USE_LEDGER_AFTER + 1000, USE_LEDGER_AFTER + 1000).await;
+        let file = h.dir.path().join("peer-snapshot.json");
+        let magic = h.node.network_magic;
+        let relays = snapshot_relays();
+        let mut snapshot = h.node.checked_peer_snapshot().expect("the startup checks");
+        let slot =
+            |s: &Option<crate::ledger_peers::PeerSnapshot>| s.as_ref().and_then(|s| s.slot());
+        assert_eq!(slot(&snapshot), Some(SNAPSHOT_SLOT));
+
+        let newer = SNAPSHOT_SLOT + 500;
+        for (what, text) in [
+            (
+                "too old",
+                peer_snapshot_at(magic, USE_LEDGER_AFTER - 1, &relays),
+            ),
+            (
+                "another network's",
+                peer_snapshot_at(magic + 1, newer, &relays),
+            ),
+            ("unreadable in Genesis mode", "{ not json".to_string()),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            let topology = Topology::load(&h.node.topology_path).expect("a valid topology");
+            h.node.apply_startup_reload(Some(topology), &mut snapshot);
+            assert_eq!(slot(&snapshot), Some(SNAPSHOT_SLOT), "{what}");
+        }
+
+        std::fs::write(&file, peer_snapshot_at(magic, newer, &relays)).unwrap();
+        h.node.apply_startup_reload(None, &mut snapshot);
+        assert_eq!(slot(&snapshot), Some(newer), "a good one replaces it");
+
+        h.node.consensus_mode = "praos".into();
+        std::fs::write(&file, "{ not json").unwrap();
+        h.node.apply_startup_reload(None, &mut snapshot);
+        assert!(snapshot.is_none(), "unreadable in Praos mode");
+    });
+}
+
 // ── Roots and big ledger peers stay disjoint across a SIGHUP ────────────────
 
 /// A big ledger peer from the snapshot that a SIGHUP topology reload names

@@ -229,6 +229,38 @@ async fn a_reload_that_fails_otherwise_leaves_forging_as_it_was() {
     }
 }
 
+/// A reload reads the checkpoints with the function startup uses, after the
+/// credentials: whatever that refuses leaves forging unchanged, and a missing
+/// credential file is seen first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_reads_the_checkpoints_as_startup_does() {
+    let (mut h, _, paths) = node_with_files(true).await;
+    std::fs::write(h.dir.path().join("bad.json"), "{ not json").unwrap();
+    std::fs::write(h.dir.path().join("good.json"), r#"{"checkpoints":[]}"#).unwrap();
+    for (file, hash) in [
+        (Some("bad.json"), None),
+        (Some("absent.json"), None),
+        (Some("good.json"), Some("00".repeat(32))),
+        (None, Some("not a hash".to_string())),
+    ] {
+        let what = format!("{file:?} {hash:?}");
+        h.node.config.checkpoints_file = file.map(str::to_string);
+        h.node.config.checkpoints_file_hash = hash;
+        let update = h.node.forging_reloader().reload().await;
+        assert_eq!(update, ForgingUpdate::Unchanged, "{what}");
+        assert!(!h.node.forging.is_enabled(), "{what}");
+    }
+    let hidden = hide(&paths.opcert);
+    let update = h.node.forging_reloader().reload().await;
+    assert_eq!(update, ForgingUpdate::Disabled);
+    std::fs::rename(hidden, &paths.opcert).unwrap();
+
+    h.node.config.checkpoints_file = Some("good.json".to_string());
+    h.node.config.checkpoints_file_hash = None;
+    let update = h.node.forging_reloader().reload().await;
+    assert_eq!(update, ForgingUpdate::Enabled);
+}
+
 /// Rotated credentials: after the reload the node forges with the new
 /// certificate and KES key, and the block passes the node's own strict header
 /// validation, which verifies the certificate, its counter and the KES
@@ -609,5 +641,148 @@ fn sighup_starts_and_stops_a_running_producer() {
                 panic!("SIGHUP did not reconfigure forging")
             }
         }
+    });
+}
+
+/// A SIGHUP while the node is still starting does not end the process. The
+/// topology it rereads is the one the node runs with; block forging is not
+/// reconfigured (`NotEffective`, cardano-node 11.2.4 `Run.hs` L436-460), though
+/// the credential files are in place, until a SIGHUP after startup.
+#[test]
+fn a_sighup_during_startup_rereads_the_topology_and_leaves_forging() {
+    use super::startup_sighup::StartupSighup;
+    let _one = only_sighup_test();
+    with_hang_guard("sighup_during_startup", || async {
+        // No listener of the test's own: the node's must be enough.
+        let sighup = || {
+            // SAFETY: kill(2) on this process with a signal the node handles.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGHUP);
+            }
+        };
+        let (mut h, tip, _paths) = node_with_files(true).await;
+        let topology = |root: &str| {
+            format!(
+                r#"{{ "bootstrapPeers": null, "publicRoots": [], "useLedgerAfterSlot": -1,
+                     "localRoots": [ {{ "accessPoints": [ {{ "address": "{root}", "port": 3001 }} ],
+                                        "valency": 1 }} ] }}"#
+            )
+        };
+        let path = h.dir.path().join("topology.json");
+        std::fs::write(&path, topology("198.18.7.1")).unwrap();
+        h.node.topology = crate::topology::Topology::load(&path).expect("a valid topology");
+        h.node.topology_path = path.clone();
+        let startup = StartupSighup::install(path.clone()).expect("a SIGHUP listener");
+
+        // An unreadable topology leaves the one in force.
+        std::fs::write(&path, "{ not json").unwrap();
+        sighup();
+        until("the first signal is handled", || startup.signalled()).await;
+        assert!(matches!(startup.take_reload(), Some(None)));
+        std::fs::write(&path, topology("198.18.7.2")).unwrap();
+        sighup();
+        until("the topology is reread", || startup.has_topology()).await;
+        // The end of startup must not read the file a second time for the signal.
+        std::fs::write(&path, topology("198.18.7.3")).unwrap();
+        h.node.startup_sighup = Some(startup);
+
+        let (now, slot_now) = stepped_clock(&h, tip + 1).await;
+        h.node.slot_clock_now_for_test = Some(now);
+        let forging = h.node.forging.clone();
+        let metrics = h.node.metrics.clone();
+        let config_reloads = move || {
+            metrics.config_reload_applied.load(Ordering::Relaxed)
+                + metrics.config_reload_ignored.load(Ordering::Relaxed)
+                + metrics.config_reload_rejected.load(Ordering::Relaxed)
+        };
+        let pm = h.node.peer_manager.clone();
+        let peer = |ip: &str| std::net::SocketAddr::new(ip.parse().unwrap(), 3001);
+        let drive = async {
+            slot_now.step().await;
+            // The configuration is reread last, once.
+            until("the held signal is handled", || config_reloads() == 1).await;
+            {
+                let pm = pm.read().await;
+                assert!(pm.inner.get_peer(&peer("198.18.7.2")).is_some());
+                assert!(pm.inner.get_peer(&peer("198.18.7.1")).is_none());
+                assert!(
+                    pm.inner.get_peer(&peer("198.18.7.3")).is_none(),
+                    "the topology is not reread for the held signal"
+                );
+            }
+            for _ in 0..3 {
+                slot_now.step().await;
+            }
+            assert!(!forging.is_enabled(), "not effective during startup");
+            assert_eq!(forging.replacements_started(), 0);
+            // The listener was handed over: one signal is enough.
+            sighup();
+            until("the standby forges", || forging.is_enabled()).await;
+            until("the new signal is handled", || config_reloads() == 2).await;
+            assert!(
+                pm.read()
+                    .await
+                    .inner
+                    .get_peer(&peer("198.18.7.3"))
+                    .is_some(),
+                "a new signal rereads it"
+            );
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = drive => {}
+        }
+    });
+}
+
+/// The topology the node starts with is the newest read: loading it drops what
+/// an earlier SIGHUP read, and a later SIGHUP's is kept. A signal after the
+/// node has taken that one leaves everything but forging to be reread.
+#[test]
+fn a_topology_loaded_after_an_early_sighup_is_not_replaced_by_it() {
+    use super::startup_sighup::{Held, StartupSighup};
+    let _one = only_sighup_test();
+    with_hang_guard("early_sighup_topology", || async {
+        let sighup = || {
+            // SAFETY: kill(2) on this process with a signal it handles.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGHUP);
+            }
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.json");
+        let write = |root: &str| {
+            let text = format!(
+                r#"{{ "publicRoots": [],
+                     "localRoots": [ {{ "accessPoints": [ {{ "address": "{root}", "port": 3001 }} ],
+                                        "valency": 1 }} ] }}"#
+            );
+            std::fs::write(&path, text).unwrap();
+        };
+        let names = |t: &crate::topology::Topology, root: &str| format!("{t:?}").contains(root);
+        let startup = StartupSighup::install(path.clone()).expect("a SIGHUP listener");
+
+        write("198.18.7.1");
+        sighup();
+        until("the early signal is handled", || startup.has_topology()).await;
+        write("198.18.7.2");
+        let loaded = startup.load_topology(&path).expect("a valid topology");
+        assert!(names(&loaded, "198.18.7.2"));
+        assert!(
+            startup.take_reload().is_none(),
+            "the early signal's topology is older than the one loaded"
+        );
+
+        write("198.18.7.3");
+        sighup();
+        until("the later signal is handled", || startup.has_topology()).await;
+        let taken = startup.take_reload().expect("a signal").expect("readable");
+        assert!(names(&taken, "198.18.7.3"));
+
+        sighup();
+        until("the last signal is handled", || startup.has_topology()).await;
+        let (_, held) = startup.finish().await.expect("the listener");
+        assert_eq!(held, Some(Held::All), "arrived after the node took it");
     });
 }
