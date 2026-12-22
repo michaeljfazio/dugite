@@ -473,6 +473,10 @@ pub struct NodeConfig {
     #[serde(default)]
     pub metrics_port: Option<u16>,
 
+    /// The address the metrics server listens on, see [`resolve_metrics_host`].
+    #[serde(default)]
+    pub metrics_host: Option<String>,
+
     /// Master switch for the Prometheus metrics endpoint, matching
     /// cardano-node's `TurnOnLogMetrics`.
     ///
@@ -768,6 +772,38 @@ pub struct TraceOptions {
     pub trace_forge: bool,
     #[serde(default)]
     pub trace_mempool: bool,
+    /// The options of the root namespace in cardano-node's tracing system. Only
+    /// [`TraceOptions::prometheus_host`] reads it.
+    #[serde(
+        rename = "",
+        default,
+        skip_serializing_if = "serde_json::Value::is_null"
+    )]
+    pub root: serde_json::Value,
+}
+
+impl TraceOptions {
+    /// The host in the `PrometheusSimple [suffix|nosuffix] [host] port` backend.
+    ///
+    /// trace-dispatcher 2.13.4 `Cardano/Logging/Types.hs` L410-428
+    /// `parsePrometheusString`. cardano-node 11.2.4 takes the first one, and only
+    /// of the root namespace (`Tracing/API.hs` L187-195). A backend dugite cannot
+    /// read is passed over, as dugite reads nothing else of the tracing options.
+    pub fn prometheus_host(&self) -> Option<&str> {
+        let backends = self.root.get("backends")?.as_array()?;
+        backends.iter().find_map(|backend| {
+            let words: Vec<&str> = backend.as_str()?.split_whitespace().collect();
+            let is_modifier = |word: &str| matches!(word, "suffix" | "nosuffix");
+            let (host, port) = match words[..] {
+                ["PrometheusSimple", port] => (None, port),
+                ["PrometheusSimple", word, port] => ((!is_modifier(word)).then_some(word), port),
+                ["PrometheusSimple", word, host, port] if is_modifier(word) => (Some(host), port),
+                _ => return None,
+            };
+            port.parse::<u16>().ok().filter(|port| *port > 0)?;
+            Some(host)
+        })?
+    }
 }
 
 fn default_network() -> NetworkId {
@@ -1560,6 +1596,7 @@ impl Default for NodeConfig {
             min_severity: "Info".to_string(),
             log_directive: None,
             metrics_port: None,
+            metrics_host: None,
             turn_on_log_metrics: default_turn_on_log_metrics(),
             storage: None,
             rpc: None,
@@ -1644,9 +1681,144 @@ pub fn resolve_metrics_port(
     }
 }
 
+/// The address the metrics server listens on when nothing sets one: only this
+/// host can connect. cardano-node 11.2.4 has the same default (trace-dispatcher
+/// 2.13.4 `Prometheus/NetworkRun.hs` L62-69).
+pub const DEFAULT_METRICS_HOST: &str = "127.0.0.1";
+
+/// The address or name the metrics server listens on. The first that is set, and
+/// not empty, counts:
+///
+///   1. `--metrics-host`
+///   2. `DUGITE_METRICS_HOST`, for a container image: other command line arguments
+///      replace the image's, not its environment
+///   3. `MetricsHost` in the configuration file
+///   4. the host in cardano-node's `PrometheusSimple` backend. Its port is
+///      cardano-node's own and does not count, see [`DEFAULT_METRICS_PORT`]
+///   5. [`DEFAULT_METRICS_HOST`]
+pub fn resolve_metrics_host(
+    cli: Option<&str>,
+    environment: Option<&str>,
+    config: &NodeConfig,
+) -> String {
+    [
+        cli,
+        environment,
+        config.metrics_host.as_deref(),
+        config.trace_options.prometheus_host(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|host| !host.is_empty())
+    .unwrap_or(DEFAULT_METRICS_HOST)
+    .to_string()
+}
+
+/// Whether only this host can connect to a server on `host`.
+pub fn is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_backends(json: serde_json::Value) -> NodeConfig {
+        serde_json::from_value(serde_json::json!({ "TraceOptions": { "": json } })).unwrap()
+    }
+
+    #[test]
+    fn the_first_metrics_host_that_is_set_counts() {
+        let mut config = with_backends(serde_json::json!({
+            "backends": ["EKGBackend", "PrometheusSimple suffix 10.0.0.4 12798"]
+        }));
+        config.metrics_host = Some("10.0.0.3".into());
+        let host = |cli, environment, config: &_| resolve_metrics_host(cli, environment, config);
+        assert_eq!(
+            host(Some("10.0.0.1"), Some("10.0.0.2"), &config),
+            "10.0.0.1"
+        );
+        assert_eq!(host(None, Some("10.0.0.2"), &config), "10.0.0.2");
+        assert_eq!(host(None, Some(""), &config), "10.0.0.3", "empty is unset");
+        config.metrics_host = None;
+        assert_eq!(host(None, None, &config), "10.0.0.4");
+        assert_eq!(host(None, None, &NodeConfig::default()), "127.0.0.1");
+    }
+
+    #[test]
+    fn the_prometheus_host_is_read_as_cardano_node_reads_it() {
+        let host = |backend: &str| {
+            let config = with_backends(serde_json::json!({ "backends": [backend] }));
+            config.trace_options.prometheus_host().map(str::to_owned)
+        };
+        for (backend, expected) in [
+            ("PrometheusSimple suffix ::1 12798", Some("::1")),
+            ("PrometheusSimple nosuffix 0.0.0.0 12798", Some("0.0.0.0")),
+            ("PrometheusSimple 0.0.0.0 12798", Some("0.0.0.0")),
+            ("PrometheusSimple suffix 12798", None),
+            ("PrometheusSimple 12798", None),
+            ("PrometheusSimple other 0.0.0.0 12798", None),
+            ("PrometheusSimple suffix 0.0.0.0 0", None),
+            ("PrometheusSimple suffix 0.0.0.0 port", None),
+            ("Stdout 0.0.0.0 12798", None),
+        ] {
+            assert_eq!(host(backend).as_deref(), expected, "{backend}");
+        }
+
+        // The first counts, also if it names no host.
+        let config = with_backends(serde_json::json!({
+            "backends": ["PrometheusSimple 12798", "PrometheusSimple 0.0.0.0 12798"]
+        }));
+        assert_eq!(config.trace_options.prometheus_host(), None);
+        // Another namespace does not.
+        let json = r#"{"TraceOptions": {"ChainDB":
+            {"backends": ["PrometheusSimple 0.0.0.0 12798"]}}}"#;
+        let config: NodeConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.trace_options.prometheus_host(), None);
+        // What dugite cannot read does not stop it.
+        for root in [
+            serde_json::json!(1),
+            serde_json::json!({ "backends": [1, null] }),
+        ] {
+            assert_eq!(with_backends(root).trace_options.prometheus_host(), None);
+        }
+    }
+
+    /// In each shipped configuration, which is an envelope, and in the example of
+    /// one with another host.
+    #[test]
+    fn the_prometheus_host_of_an_envelope_counts() {
+        for network in ["mainnet", "preprod", "preview"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("../../config/{network}/config.json"));
+            let read = |text: &str| {
+                let envelope: serde_json::Value = serde_json::from_str(text).unwrap();
+                let flat = crate::config_envelope::read_envelope(&envelope)
+                    .unwrap()
+                    .flat;
+                let config: NodeConfig = serde_json::from_value(flat).unwrap();
+                resolve_metrics_host(None, None, &config)
+            };
+            let text = std::fs::read_to_string(path).unwrap();
+            assert_eq!(read(&text), "127.0.0.1");
+            let other = text.replace("suffix 127.0.0.1 12798", "suffix 10.0.0.4 12798");
+            assert_eq!(read(&other), "10.0.0.4", "{network}");
+        }
+    }
+
+    #[test]
+    fn loopback_addresses_are_known() {
+        for host in ["127.0.0.1", "127.1.2.3", "::1", "localhost"] {
+            assert!(is_loopback(host), "{host}");
+        }
+        for host in ["0.0.0.0", "::", "10.0.0.1", "example.org"] {
+            assert!(!is_loopback(host), "{host}");
+        }
+    }
 
     #[test]
     fn test_default_config() {

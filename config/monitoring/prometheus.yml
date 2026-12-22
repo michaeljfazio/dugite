@@ -19,6 +19,9 @@ rule_files:
 # NOTE: on macOS with podman, `gvproxy` may bind 12799 on IPv6 at boot. That
 # squats `curl localhost:12799` from the host but does NOT affect scraping
 # from inside the prom container, which goes via host.docker.internal.
+#
+# On Linux host.docker.internal is an address of the docker bridge, and a node
+# listens on 127.0.0.1 by default: start it with `--metrics-host 0.0.0.0`.
 scrape_configs:
   - job_name: "dugite"
     static_configs:

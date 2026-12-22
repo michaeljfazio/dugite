@@ -58,6 +58,14 @@ metrics:
   # -- Metrics port. Default 12796 — chosen so dugite can coexist with
   # cardano-node (12798) on the same host.
   port: 12796
+  # -- Address the metrics server listens on in the pod. The kubelet's probes and
+  # Prometheus connect to the pod's address, so 127.0.0.1 does not work with them.
+  # Use "::" in an IPv6-only cluster.
+  host: "0.0.0.0"
+  # -- Also publish the metrics port on a Service of type LoadBalancer or NodePort.
+  # By default such a Service carries the N2N port only, and a second one of type
+  # ClusterIP, `<name>-metrics`, carries the metrics port inside the cluster.
+  public: false
   # -- Also emit `cardano_node_metrics_*` aliases alongside native
   # `dugite_*` metrics. Lets existing cardano-node Grafana dashboards
   # work without modification. See `--compat-metrics`.
@@ -231,6 +239,12 @@ securityContext:
 # Set to false if your cluster does not run a NetworkPolicy controller.
 networkPolicy:
   enabled: true
+  # -- Who may connect to the producer's metrics port: a list of NetworkPolicy
+  # peers. The default is every pod in the cluster. The kubelet's probes are always
+  # let through. An empty list lets nobody else in. A Prometheus outside of the
+  # cluster, or one with hostNetwork, needs an `ipBlock` here.
+  metricsFrom:
+    - namespaceSelector: {}
 
 # -- Service configuration
 service:

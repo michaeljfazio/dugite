@@ -237,6 +237,7 @@ that a cardano-node config drops in without a parse error.
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `MetricsPort` | integer | 12796 | Prometheus metrics port. `0` disables the server. Dugite's default is deliberately offset from cardano-node's 12798 so both can run on one host |
+| `MetricsHost` | string | `127.0.0.1` | dugite only. Address the metrics server listens on. `0.0.0.0` lets other hosts connect. See [Who can reach it](./monitoring.md#who-can-reach-it). Read at startup |
 | `TurnOnLogMetrics` | boolean | `true` | Master switch for the metrics endpoint, matching cardano-node. `false` disables the server regardless of `MetricsPort` |
 | `Rpc` | object | none | UTxO RPC (gRPC) server block: `Enabled`, `ListenAddr`, `Port`, `MaxConcurrentStreams`, `StreamBufferSize`, `ReflectionEnabled`, `WebEnabled`, `AlphaEnabled`, `Tls: {CertPath, KeyPath}`. See [UTxO RPC](./utxo-rpc.md) |
 | `Storage` | object | none | Storage overrides layered on top of `--storage-profile` (index type, UTxO backend, LSM memtable/cache/bloom sizing) |
@@ -245,6 +246,11 @@ Effective metrics port, highest precedence first: `--no-metrics` → `0`;
 `--metrics-port <PORT>`; `TurnOnLogMetrics: false` → `0`; `MetricsPort`;
 otherwise `12796`. Note that an explicit `--metrics-port` wins even over
 `TurnOnLogMetrics: false`.
+
+Effective metrics address, highest precedence first: `--metrics-host`; the
+environment variable `DUGITE_METRICS_HOST`; `MetricsHost`; the host in the
+`PrometheusSimple` backend of cardano-node's `TraceOptions` (root namespace;
+its port does not count); otherwise `127.0.0.1`.
 
 ### Tracing
 
@@ -315,7 +321,7 @@ which enables, disables or renews forging. See
 [Standby Producers](./block-producer.md#standby-producers-switching-forging-with-sighup).
 
 **Restart required:** `Network`, `NetworkMagic`, every genesis file path and
-hash, `MetricsPort`, `TurnOnLogMetrics`, `DiffusionMode`,
+hash, `MetricsHost`, `MetricsPort`, `TurnOnLogMetrics`, `DiffusionMode`,
 `ExperimentalHardForksEnabled`, `StartAsNonProducingNode`, `ConsensusMode` — plus everything set on the
 command line (database and socket paths, listen address and port, KES/VRF/OpCert
 paths).
@@ -407,9 +413,9 @@ How the envelope maps onto the fields above:
 | `Configuration.Network.*` (other keys) | `SyncTargetNumberOf*`, `MinBigLedgerPeersForTrustedState`, `DiffusionMode`, `PeerSharing`, `ProtocolIdleTimeout`, `TimeWaitTimeout`, `EgressPollInterval`, `ChainSyncIdleTimeout`; `AcceptedConnectionsLimit` with `HardLimit`/`SoftLimit`/`Delay` |
 | `Configuration.Testing.*` | `ExperimentalHardForksEnabled`, `Test<Era>HardForkAtEpoch`; `DijkstraGenesisFile`/`Hash` only when `ExperimentalHardForksEnabled` is `true` |
 | `Configuration.Storage` | dugite's own `Storage` overrides may sit here beside `LedgerDB`, which dugite does not read |
-| `Configuration.MinSeverity`, `LogDirective`, `MetricsPort`, `TurnOnLogMetrics`, `Rpc`, `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `PerIpRateLimitN2n`, `MaxN2cConnections`, `BlockFetchMaxRange`, `AllowNonPublicLedgerPeers` | dugite-only settings, read as in the flat form (cardano-node reports them as unrecognised and ignores them) |
+| `Configuration.MinSeverity`, `LogDirective`, `MetricsHost`, `MetricsPort`, `TurnOnLogMetrics`, `Rpc`, `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `PerIpRateLimitN2n`, `MaxN2cConnections`, `BlockFetchMaxRange`, `AllowNonPublicLedgerPeers` | dugite-only settings, read as in the flat form (cardano-node reports them as unrecognised and ignores them) |
 
-`HermodTracing`, `LocalConnections`, `Mempool` and `Storage.LedgerDB` configure
+Except for the `PrometheusSimple` host above, `HermodTracing`, `LocalConnections`, `Mempool` and `Storage.LedgerDB` configure
 cardano-node subsystems dugite does not have, and are not read. `Network` and
 `NetworkMagic` cannot be given in an envelope (`Network` is a section there): the
 network identity comes from the genesis files alone. Other keys at the

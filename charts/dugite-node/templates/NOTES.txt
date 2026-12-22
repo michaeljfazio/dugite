@@ -38,12 +38,24 @@ Dugite Node deployed as {{ .Values.role }} on {{ .Values.network.name }}!
   {{- if .Values.metrics.enabled }}
 
   Metrics are available on port {{ .Values.metrics.port }}:
-    kubectl port-forward svc/{{ include "dugite-node.fullname" . }} {{ .Values.metrics.port }}:{{ .Values.metrics.port }}
+    kubectl port-forward svc/{{ include "dugite-node.metricsServiceName" . }} {{ .Values.metrics.port }}:{{ .Values.metrics.port }}
     curl http://localhost:{{ .Values.metrics.port }}/metrics
   The health probes use this port too. Keep it away from the public network.
+  Inside the cluster every pod can connect to it, unless a NetworkPolicy admits only
+  your Prometheus.
   {{- if ne .Values.service.type "ClusterIP" }}
-  WARNING: service.type is {{ .Values.service.type }}, which publishes the metrics port
-  together with the N2N port. Restrict it at the load balancer or firewall.
+  {{- if .Values.metrics.public }}
+  WARNING: metrics.public is set and service.type is {{ .Values.service.type }}, which publishes
+  the metrics port together with the N2N port. Restrict it at the load balancer or
+  firewall.
+  {{- else }}
+  It is not on the {{ .Values.service.type }} Service. Prometheus reaches it inside the cluster at
+  {{ include "dugite-node.metricsServiceName" . }}.{{ .Release.Namespace }}.svc:{{ .Values.metrics.port }}.
+  {{- end }}
+  {{- end }}
+  {{- if and (eq .Values.role "producer") .Values.networkPolicy.enabled }}
+  For the producer the chart makes one: set networkPolicy.metricsFrom, which is every
+  pod in the cluster by default.
   {{- end }}
   {{- end }}
   {{- if and .Values.rpc .Values.rpc.enabled .Values.rpc.service }}

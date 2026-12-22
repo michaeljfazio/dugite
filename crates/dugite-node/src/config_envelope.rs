@@ -28,7 +28,9 @@
 //!   era geneses while parsing (`File.hs` L326-343); dugite does the same in
 //!   `NodeConfig::validate` (existence + hash) and `Node::new` (decode), both of
 //!   which run before the node starts.
-//! - It does not read the `HermodTracing` or `LocalConnections` sections, nor
+//! - Of the `HermodTracing` section it reads the root namespace of `TraceOptions`
+//!   only, for the host of the `PrometheusSimple` backend.
+//! - It does not read the `LocalConnections` section, nor
 //!   `Storage.LedgerDB`: dugite has no equivalent of them, exactly as it ignores
 //!   the same keys in the flat form. Of the `Mempool` section it reads the three
 //!   timeouts only (`MempoolTimeoutSoft`, `MempoolTimeoutHard`,
@@ -36,7 +38,7 @@
 //!   `--mempool-max-bytes`.
 
 use anyhow::{bail, Result};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 /// The newest configuration format version `cardano-config` 2.2.3.0 reads.
 ///
@@ -274,6 +276,7 @@ const TRACING_OBSOLETE_KEYS: &[&str] = &[
 pub const DUGITE_EXTENSION_KEYS: &[&str] = &[
     "MinSeverity",
     "LogDirective",
+    "MetricsHost",
     "MetricsPort",
     "TurnOnLogMetrics",
     "Rpc",
@@ -382,6 +385,12 @@ pub fn read_envelope(doc: &Value) -> Result<Envelope> {
         // beside cardano-config's `DatabasePath`/`LedgerDB`, which dugite does
         // not read; each side ignores the other's keys.
         flat.insert("Storage".to_string(), storage.clone());
+    }
+    let root = configuration
+        .get("HermodTracing")
+        .and_then(|tracing| tracing.get("TraceOptions")?.get(""));
+    if let Some(root) = root {
+        flat.insert("TraceOptions".to_string(), json!({ "": root }));
     }
     for key in DUGITE_EXTENSION_KEYS {
         if let Some(v) = configuration.get(*key) {
