@@ -1163,6 +1163,29 @@ pub(crate) fn refresh_heavy_at_tip_gauges(metrics: &crate::metrics::NodeMetrics,
 
 // ─── NodeArgs ────────────────────────────────────────────────────────────────
 
+/// Seed what a Conway genesis puts into a ledger beside the protocol parameters: the
+/// committee, the constitution and the DReps. The node and `dump-snapshot` both call it.
+pub(crate) fn seed_conway_genesis(
+    ledger: &mut LedgerState,
+    committee_threshold: Option<(u64, u64)>,
+    committee_members: &[([u8; 32], u64)],
+    constitution: Option<dugite_primitives::transaction::Constitution>,
+    initial_dreps: &[(dugite_primitives::hash::Hash28, u64)],
+) {
+    seed_conway_genesis_committee(ledger, committee_threshold, committee_members);
+
+    // The constitution (CIP-1694 proposal guardrail) goes in only when the ledger has none
+    // yet, so that chains recovered from a snapshot keep their on-chain value.
+    if let Some(constitution) = constitution {
+        if ledger.gov.governance.constitution.is_none() {
+            std::sync::Arc::make_mut(&mut ledger.gov.governance).constitution = Some(constitution);
+            debug!("Seeded constitution from Conway genesis");
+        }
+    }
+
+    seed_conway_genesis_dreps(ledger, initial_dreps);
+}
+
 /// Seed the Conway genesis initial DReps into a ledger that starts from genesis
 /// or has not yet reached Conway.
 ///
@@ -2896,24 +2919,13 @@ impl Node {
                 )
             }
         };
-        seed_conway_genesis_committee(
+        seed_conway_genesis(
             &mut ledger,
             conway_committee_threshold,
             &conway_committee_members,
+            conway_constitution,
+            &conway_initial_dreps,
         );
-
-        // Seed constitution from Conway genesis (CIP-1694 proposal guardrail).
-        // Only applied when the ledger has no constitution yet, so that chains
-        // recovered from a snapshot keep their on-chain value.
-        if let Some(constitution) = conway_constitution {
-            if ledger.gov.governance.constitution.is_none() {
-                std::sync::Arc::make_mut(&mut ledger.gov.governance).constitution =
-                    Some(constitution);
-                debug!("Seeded constitution from Conway genesis");
-            }
-        }
-
-        seed_conway_genesis_dreps(&mut ledger, &conway_initial_dreps);
 
         // The Conway genesis init data for the era-transition rules (and the
         // `TestXHardForkAtEpoch` triggers, which are config too) were applied with the rest of
