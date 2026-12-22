@@ -47,6 +47,7 @@ pub(crate) mod snapshot_worker;
 pub(crate) mod start_point;
 pub(crate) mod sync;
 pub mod tip_broadcast;
+pub(crate) mod topology_roots;
 
 use anyhow::Result;
 use futures::FutureExt;
@@ -5656,8 +5657,9 @@ impl Node {
         // `Topology::load` enforces. This used to return here, before the slot
         // clock, so a producer with no configured peers never forged and a relay
         // exited (#1830).
-        let detailed_peers = self.topology.detailed_peers();
-        if detailed_peers.is_empty() {
+        // The topology in force: a SIGHUP replaces it.
+        let topology_roots = Arc::new(topology_roots::TopologyRoots::new(self.topology.clone()));
+        if self.topology.detailed_peers().is_empty() {
             info!("No peers configured in topology: running without topology peers");
         }
         if self.topology.has_bootstrap_peers() {
@@ -5674,7 +5676,7 @@ impl Node {
             // first (Haskell cardano-node behaviour), falls back to A/AAAA on
             // the original hostname if no SRV records exist.
             use dugite_network::peer::discovery::{
-                resolve_with_srv, DnsResolver, HickoryDnsResolver, NoopDnsResolver,
+                DnsResolver, HickoryDnsResolver, NoopDnsResolver,
             };
             // SRV/A/AAAA resolution is a "best effort" startup step.  If the
             // system resolver is misconfigured (malformed `/etc/resolv.conf`,
@@ -5702,74 +5704,22 @@ impl Node {
                 }
             };
 
-            let mut resolved_peers: Vec<std::net::SocketAddr> = Vec::new();
-            // Topology `bootstrapPeers` resolved addresses, registered with the
-            // PeerManager as its bootstrap set (Haskell `viewActiveBootstrapPeers`
-            // in the UseBootstrapPeers HAA branch). Trustable LOCAL ROOTS are
-            // not bootstrap peers: they reach the trusted set through their
-            // group's `trustable` flag (`add_local_root_group`), and counting
-            // them here would make a hot local root an "active bootstrap peer".
-            let mut resolved_bootstrap: Vec<std::net::SocketAddr> = Vec::new();
-            for peer in &detailed_peers {
-                let addrs = resolve_with_srv(dns_resolver.as_ref(), &peer.address, peer.port).await;
-                if addrs.is_empty() {
-                    warn!(
-                        address = %peer.address,
-                        port = peer.port,
-                        "Failed to resolve peer address (SRV + A/AAAA both failed)"
-                    );
-                } else {
-                    if registers_as_bootstrap_peer(peer) {
-                        resolved_bootstrap.extend(addrs.iter().copied());
-                    }
-                    resolved_peers.extend(addrs);
-                }
-            }
+            // Before the names resolve, which can take long: the roots given by
+            // address, and the flags of all of them, so that no peer is shared
+            // that may not be.
+            topology_roots.publish(&peer_manager).await;
+            topology_roots
+                .resolve(dns_resolver.as_ref(), &peer_manager)
+                .await;
 
-            let mut pm = peer_manager.write().await;
-            for socket_addr in resolved_peers {
-                pm.add_config_peer(socket_addr);
-            }
-            // Register bootstrap peers for the UseBootstrapPeers HAA path (must
-            // be AFTER add_config_peer so the peer table has them).
-            for socket_addr in resolved_bootstrap {
-                pm.add_bootstrap_peer(socket_addr);
-            }
-            // The local roots, with their flags and per-group valency targets.
-            // The flags go first: a peer that may not be shared must not be
-            // while the names resolve.
-            pm.set_local_root_flags(&self.topology.local_roots);
-            drop(pm);
-            let mut local_root_addrs = std::collections::HashMap::new();
-            resolve_local_roots(
-                &peer_manager,
-                dns_resolver.as_ref(),
-                &self.topology.local_roots,
-                &mut local_root_addrs,
-            )
-            .await;
-
-            // #871: periodic DNS re-resolution of topology / local-root names.
-            //
-            // Topology and local-root DNS names were resolved exactly ONCE at
-            // startup, so a block producer whose relay's A/AAAA record rotated
-            // silently lost its relay (the governor retried the stale IP forever
-            // at the 160s backoff cap), and a transient DNS failure at startup
-            // dropped a local-root group with no retry. This loop re-resolves
-            // both sets periodically, re-registering resolved addresses
-            // (idempotent by SocketAddr — inner add_peer never overwrites) and
-            // upserting each local-root group by its stable `local-root-{index}`
-            // name. A name that does not resolve keeps its previous addresses
-            // (never forgets a root / bootstrap set on a transient failure —
-            // this fixes the startup-drop). A fixed 5-minute interval approximates
-            // cardano-node's TTL-driven DNSActions; resolve_with_srv does not yet
-            // surface record TTLs. (Stale rotated-out IPs linger as Topology cold
-            // peers rather than being pruned; connectivity is restored via the
-            // freshly-resolved address.)
+            // Periodic re-resolution of the names in the topology in force:
+            // a relay's A/AAAA record can rotate, and a lookup can fail at
+            // startup. A failed lookup keeps the last addresses. A fixed
+            // 5-minute interval stands for cardano-node's TTL-driven lookups;
+            // `resolve_with_srv` does not surface record TTLs.
             {
                 let re_pm = peer_manager.clone();
-                let re_peers = detailed_peers.clone();
-                let re_groups = self.topology.local_roots.clone();
+                let re_roots = topology_roots.clone();
                 let mut re_shutdown = shutdown_rx.clone();
                 tasks.spawn("DNS re-resolution", &shutdown_rx, async move {
                     let resolver: Box<dyn DnsResolver> = match HickoryDnsResolver::new() {
@@ -5783,30 +5733,7 @@ impl Node {
                             _ = interval.tick() => {}
                             _ = re_shutdown.changed() => break,
                         }
-                        // Re-resolve bootstrap / config peers.
-                        for peer in &re_peers {
-                            let addrs =
-                                resolve_with_srv(resolver.as_ref(), &peer.address, peer.port).await;
-                            if addrs.is_empty() {
-                                continue; // keep previous on transient failure
-                            }
-                            let mut w = re_pm.write().await;
-                            for a in &addrs {
-                                w.add_config_peer(*a);
-                                if registers_as_bootstrap_peer(peer) {
-                                    w.add_bootstrap_peer(*a);
-                                }
-                            }
-                        }
-                        // Re-resolve the local roots, also those of a topology
-                        // reloaded since.
-                        resolve_local_roots(
-                            &re_pm,
-                            resolver.as_ref(),
-                            &re_groups,
-                            &mut local_root_addrs,
-                        )
-                        .await;
+                        re_roots.resolve(resolver.as_ref(), &re_pm).await;
                     }
                     tracing::debug!("DNS re-resolution loop exiting (shutdown)");
                 });
@@ -5821,6 +5748,7 @@ impl Node {
                 "Peers",
             );
         }
+
         let _peers = self.topology.all_peers();
 
         // ── RuntimeConfig watch channel (SIGHUP → governor) ─────────────────
@@ -5907,7 +5835,7 @@ impl Node {
             let runtime_config_tx_for_sighup = runtime_config_tx;
             let worker_for_sighup = ledger_peers_worker.clone();
             let public_roots_for_sighup = public_roots_cell.clone();
-            let mut live_topology = self.topology.clone();
+            let roots_for_sighup = topology_roots.clone();
             let magic_for_sighup = u32::try_from(self.network_magic).unwrap_or(u32::MAX);
             // Snapshot of the boot-time NodeConfig as the comparison baseline.
             let mut live_config = self.config.clone();
@@ -5979,17 +5907,18 @@ impl Node {
                                     add_reloaded_topology_peers(
                                         &pm_for_sighup,
                                         &public_roots_for_sighup,
-                                        &new_topology,
+                                        &roots_for_sighup,
+                                        ledger_peers_resolver().as_ref(),
+                                        new_topology,
                                     )
                                     .await;
-                                    live_topology = new_topology;
                                 }
                                 // The peer snapshot is reread after the topology,
                                 // from the topology in force.
                                 reload_ledger_peers_on_sighup(
                                     &worker_for_sighup,
                                     &topology_path,
-                                    &live_topology,
+                                    &roots_for_sighup.topology(),
                                     magic_for_sighup,
                                 )
                                 .await;
@@ -6315,8 +6244,8 @@ impl Node {
             // `NodePeerManager::is_self_addr`, used by `add_config_peer`/
             // `add_ledger_peer`/`add_shared_peer` before dugite ever attempts
             // an outbound connection to itself, and is unaffected by this.
-            let static_topology_ips: std::collections::HashSet<std::net::IpAddr> =
-                self.peer_manager.read().await.static_topology_ips();
+            // Read at each accept: a SIGHUP changes the local roots.
+            let pm_for_accept = self.peer_manager.clone();
 
             // A-001 / A-002 (security audit 2026-05-19): gate every inbound
             // connection through a Semaphore (global cap) and a ConnectionManager
@@ -6388,7 +6317,12 @@ impl Node {
                                     // cardano-bp out of the chain. The window still
                                     // applies to every IP the operator has not declared,
                                     // which is where the DoS concern actually lives.
-                                    if !static_topology_ips.contains(&peer_addr.ip())
+                                    let is_local_root = pm_for_accept
+                                        .read()
+                                        .await
+                                        .static_topology_ips()
+                                        .contains(&peer_addr.ip());
+                                    if !is_local_root
                                         && !n2n_conn_mgr.check_and_record_inbound_ip(peer_addr.ip()).await {
                                         debug!(
                                             %peer_addr,
@@ -6561,7 +6495,7 @@ impl Node {
         {
             let ledger = self.ledger_state.clone();
             let pm = peer_manager.clone();
-            let topology = self.topology.clone();
+            let topology_roots = topology_roots.clone();
             let shutdown = shutdown_rx.clone();
             let syncing = syncing_targets.clone();
             let (deadline_roots, sync_roots) = (
@@ -6584,7 +6518,13 @@ impl Node {
                     } else {
                         deadline_roots
                     };
-                    ledger_peer_discovery_pass(&ledger, &topology, &pm, root_target).await;
+                    ledger_peer_discovery_pass(
+                        &ledger,
+                        &topology_roots.topology(),
+                        &pm,
+                        root_target,
+                    )
+                    .await;
                 }
             });
         }
@@ -7325,8 +7265,9 @@ impl Node {
                         .write()
                         .await
                         .clear_due_fail_counts(std::time::Instant::now());
+                    let removed_roots = peer_manager.write().await.take_removed_hot_roots();
                     let big_ledger_peer_requests_enabled: bool;
-                    let actions = {
+                    let mut actions = {
                         let pm = peer_manager.read().await;
                         let local_root_targets: Vec<dugite_network::peer::governor::LocalRootGroupTarget> = pm
                             .local_root_groups()
@@ -7408,6 +7349,20 @@ impl Node {
                             &untrusted_established,
                         )
                     };
+                    // A hot peer that is no longer a local root is demoted to
+                    // warm, to make room for the new ones
+                    // (`Governor/Monitor.hs` `localRoots`).
+                    for addr in removed_roots {
+                        let decided = actions.iter().any(|a| {
+                            use dugite_network::peer::governor::GovernorAction::*;
+                            matches!(a, DemoteToWarm(p) | DemoteToCold(p) if *p == addr)
+                        });
+                        if !decided {
+                            actions.push(
+                                dugite_network::peer::governor::GovernorAction::DemoteToWarm(addr),
+                            );
+                        }
+                    }
 
                     // Big ledger peers: request up to the known target, forget
                     // cold ones above it (BigLedgerPeers.belowTarget/aboveTarget).
@@ -14650,11 +14605,14 @@ fn ledger_peers_resolver() -> Arc<dyn dugite_network::peer::discovery::DnsResolv
     }
 }
 
-/// The SIGHUP topology reload's peers: every peer of the new topology,
-/// resolved, is added as a configured peer (which also takes it out of the
-/// big ledger peers), and its public roots replace `public_roots` (what a
-/// big-ledger-peer request with no source answers with, cardano-node's
-/// `publicRootsVar`). Returns the number of addresses added.
+/// The SIGHUP topology reload's peers. The new topology is put in force
+/// ([`topology_roots::TopologyRoots`]): its local-root groups replace the
+/// current ones, whole (membership, valencies, `trustable`, `advertise`), as
+/// `updateTopologyConfiguration` writes `localRootsVar` (cardano-node
+/// 206291115d `Run.hs` L733-734); every peer it names is a configured peer
+/// (which also takes it out of the big ledger peers); and its public roots
+/// replace `public_roots` (what a big-ledger-peer request with no source
+/// answers with, cardano-node's `publicRootsVar`).
 ///
 /// The reloaded `useLedgerAfterSlot` and `bootstrapPeers` (after the Genesis
 /// discard) also become the association mode's inputs, as cardano-node writes
@@ -14671,35 +14629,19 @@ fn ledger_peers_resolver() -> Arc<dyn dugite_network::peer::discovery::DnsResolv
 pub(crate) async fn add_reloaded_topology_peers(
     pm: &Arc<RwLock<NodePeerManager>>,
     public_roots: &std::sync::RwLock<Vec<(String, u16)>>,
-    topology: &crate::topology::Topology,
-) -> usize {
-    *public_roots.write().unwrap_or_else(|e| e.into_inner()) = public_root_access_points(topology);
-    pm.write().await.set_local_root_flags(&topology.local_roots);
-    let new_peers = topology.detailed_peers();
-    let mut resolved: Vec<std::net::SocketAddr> = Vec::new();
-    for peer in &new_peers {
-        match tokio::net::lookup_host(format!("{}:{}", peer.address, peer.port)).await {
-            Ok(addrs) => resolved.extend(addrs),
-            Err(e) => {
-                warn!(
-                    address = %peer.address,
-                    port = peer.port,
-                    "Failed to resolve peer address during topology reload: {e}"
-                );
-            }
-        }
-    }
-    let mut pm = pm.write().await;
-    pm.set_topology_association_inputs(
+    roots: &topology_roots::TopologyRoots,
+    resolver: &dyn dugite_network::peer::discovery::DnsResolver,
+    topology: crate::topology::Topology,
+) {
+    *public_roots.write().unwrap_or_else(|e| e.into_inner()) = public_root_access_points(&topology);
+    pm.write().await.set_topology_association_inputs(
         crate::ledger_peers::UseLedgerPeers::from_topology(topology.use_ledger_after_slot),
         topology.use_bootstrap_peers(),
     );
-    let added = resolved.len();
-    for socket_addr in resolved {
-        pm.add_config_peer(socket_addr);
-    }
-    info!(added, stats = %pm.stats(), "Topology reloaded");
-    added
+    roots.reconfigure(pm, topology).await;
+    roots.resolve(resolver, pm).await;
+    let stats = pm.read().await.stats();
+    info!(%stats, "Topology reloaded");
 }
 
 /// The topology's public roots, as `(address, port)` access points.
@@ -14959,56 +14901,9 @@ pub(crate) fn registers_as_bootstrap_peer(peer: &crate::topology::TopologyPeer) 
     peer.source == crate::topology::TopologyPeerSource::Bootstrap
 }
 
-/// Resolve the names of the local roots and give the peer manager the result:
-/// `groups` as local-root groups, and the addresses of the roots whose
-/// advertise flags it has, which a reload can have changed. A name that does not
-/// resolve keeps the addresses in `last`. Used at startup and by the DNS
-/// re-resolution loop.
-pub(crate) async fn resolve_local_roots(
-    pm: &RwLock<NodePeerManager>,
-    resolver: &dyn dugite_network::peer::discovery::DnsResolver,
-    groups: &[crate::topology::LocalRootGroup],
-    last: &mut std::collections::HashMap<(String, u16), Vec<SocketAddr>>,
-) {
-    let mut names: std::collections::BTreeSet<_> = pm.read().await.local_root_names().collect();
-    let members = groups.iter().flat_map(|g| &g.access_points);
-    names.extend(members.map(|ap| (ap.address.clone(), ap.port)));
-    for name in names {
-        let (address, port) = &name;
-        let addrs =
-            dugite_network::peer::discovery::resolve_with_srv(resolver, address, *port).await;
-        if !addrs.is_empty() {
-            let mut pm = pm.write().await;
-            pm.local_root_resolved(address, *port, &addrs);
-            last.insert(name, addrs);
-        } else if let std::collections::hash_map::Entry::Vacant(unresolved) = last.entry(name) {
-            // Once only: the loop tries again every five minutes.
-            let (address, port) = unresolved.key();
-            warn!(
-                %address,
-                port,
-                "Failed to resolve local root address (SRV + A/AAAA both failed)"
-            );
-            unresolved.insert(Vec::new());
-        }
-    }
-    for (index, group) in groups.iter().enumerate() {
-        let names = group.access_points.iter();
-        let addrs: Vec<_> = names
-            .filter_map(|ap| last.get(&(ap.address.clone(), ap.port)))
-            .flatten()
-            .copied()
-            .collect();
-        if !addrs.is_empty() {
-            let mut pm = pm.write().await;
-            pm.add_local_root_group(local_root_group_info(index, group, addrs));
-        }
-    }
-}
-
 /// The local-root group `Node::run` registers for topology group `index`
 /// resolved to `addrs`, under the stable name the DNS re-resolution loop
-/// upserts it by. `trustable` is the group's flag (Haskell `PeerTrustable`),
+/// knows it by. `trustable` is the group's flag (Haskell `PeerTrustable`),
 /// which puts its members in `trustableLocalRootSet`. Used at startup and by
 /// the DNS re-resolution loop.
 pub(crate) fn local_root_group_info(

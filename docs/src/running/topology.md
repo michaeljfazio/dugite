@@ -307,6 +307,11 @@ kill -HUP $(pgrep -x dugite-node)
 
 This allows you to add or remove peers without restarting the node.
 
+As in cardano-node, the local roots of the reloaded file replace the ones in use: the
+groups, their members, `hotValency`, `warmValency`, `trustable` and `advertise`. A peer
+that is no longer a local root stays known. If it is hot, it is demoted to warm, to make
+room for the new ones; its connection is not closed for that.
+
 > **Warning: a `SIGHUP` for a topology change also starts a standby producer
 > forging if its credential files are in place.** Keep them elsewhere until it
 > should forge.

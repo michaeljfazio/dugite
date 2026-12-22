@@ -252,7 +252,7 @@ pub enum ConnectionDirection {
 }
 
 /// A local root peer group from the topology configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalRootGroupInfo {
     /// Name of the group (for logging/display).
     pub name: String,
@@ -360,6 +360,9 @@ pub struct NodePeerManager {
     /// Where local roots that were not to be advertised have been: the topology
     /// no longer has them, or their names have moved.
     formerly_hidden: std::collections::HashSet<SocketAddr>,
+    /// Hot peers that a topology reload took out of the local roots, to be
+    /// demoted by the next governor tick.
+    removed_hot_roots: Vec<SocketAddr>,
     /// The known big ledger peers: the big-ledger part of cardano-node's
     /// `publicRootPeers`. Filled only by big-ledger-peer requests
     /// ([`Self::complete_big_ledger_peer_request`]); emptied only by
@@ -475,6 +478,7 @@ impl NodePeerManager {
             local_root_groups: Vec::new(),
             local_root_flags: Vec::new(),
             formerly_hidden: std::collections::HashSet::new(),
+            removed_hot_roots: Vec::new(),
             big_ledger_peers: std::collections::HashSet::new(),
             big_ledger_peer_requests: BigLedgerPeerRequests::default(),
             bootstrap_peer_addrs: std::collections::HashSet::new(),
@@ -682,14 +686,14 @@ impl NodePeerManager {
         }
     }
 
-    /// Add a local root peer group.
+    /// Add a local root peer group. The node replaces the whole list
+    /// ([`Self::set_local_root_groups`]); tests build theirs with this.
+    #[cfg(test)]
     pub fn add_local_root_group(&mut self, group: LocalRootGroupInfo) {
         for &addr in &group.addrs {
             self.add_config_peer(addr);
         }
-        // #871: upsert by (non-empty) name so periodic DNS re-resolution can
-        // refresh a group's resolved addresses in place instead of pushing a
-        // duplicate every pass. A blank name (legacy callers) always appends.
+        // A named group is replaced in place, a blank name always appends.
         if !group.name.is_empty() {
             if let Some(existing) = self
                 .local_root_groups
@@ -703,6 +707,55 @@ impl NodePeerManager {
         }
         self.local_root_groups.push(group);
         self.debug_assert_big_ledger_peers_disjoint();
+    }
+
+    /// Replace the local root groups, whole. Returns whether they changed.
+    ///
+    /// ouroboros-network 2.1.1.0 `Governor/Monitor.hs` `localRoots`: a removed
+    /// root stays a known peer and keeps its connection; if it is hot it is
+    /// demoted to warm ([`Self::take_removed_hot_roots`]).
+    pub fn set_local_root_groups(&mut self, groups: Vec<LocalRootGroupInfo>) -> bool {
+        if groups == self.local_root_groups {
+            return false;
+        }
+        for group in &groups {
+            for &addr in &group.addrs {
+                self.add_config_peer(addr);
+            }
+        }
+        let before = std::mem::replace(&mut self.local_root_groups, groups);
+        let roots = self.local_root_addrs();
+        for group in before {
+            for addr in group.addrs {
+                if roots.contains(&addr) {
+                    continue;
+                }
+                if self
+                    .inner
+                    .get_peer(&addr)
+                    .is_some_and(|p| p.state == PeerState::Hot)
+                {
+                    self.removed_hot_roots.push(addr);
+                }
+            }
+        }
+        self.debug_assert_big_ledger_peers_disjoint();
+        true
+    }
+
+    /// The hot peers that ceased to be local roots since the last call, less
+    /// those that are roots again or no longer hot.
+    pub fn take_removed_hot_roots(&mut self) -> Vec<SocketAddr> {
+        let roots = self.local_root_addrs();
+        let mut removed = std::mem::take(&mut self.removed_hot_roots);
+        removed.retain(|addr| {
+            !roots.contains(addr)
+                && self
+                    .inner
+                    .get_peer(addr)
+                    .is_some_and(|p| p.state == PeerState::Hot)
+        });
+        removed
     }
 
     /// Get the configured local root groups.
@@ -759,13 +812,6 @@ impl NodePeerManager {
                 self.formerly_hidden.remove(addr);
             }
         }
-    }
-
-    /// The local roots of the topology in force, as it names them.
-    pub fn local_root_names(&self) -> impl Iterator<Item = (String, u16)> + '_ {
-        self.local_root_flags
-            .iter()
-            .map(|r| (r.host.clone(), r.port))
     }
 
     /// Whether the topology in force has a local root at `addr`.

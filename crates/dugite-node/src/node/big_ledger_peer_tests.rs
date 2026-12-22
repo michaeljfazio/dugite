@@ -1194,7 +1194,15 @@ fn a_big_ledger_peer_named_a_local_root_on_sighup_is_one_no_more() {
         .unwrap();
         let topology = Topology::load(&h.node.topology_path).expect("a valid topology");
         let public_roots = std::sync::RwLock::new(Vec::new());
-        super::add_reloaded_topology_peers(&h.node.peer_manager, &public_roots, &topology).await;
+        let roots = super::topology_roots::TopologyRoots::new(h.node.topology.clone());
+        super::add_reloaded_topology_peers(
+            &h.node.peer_manager,
+            &public_roots,
+            &roots,
+            &dugite_network::peer::discovery::NoopDnsResolver,
+            topology,
+        )
+        .await;
         assert_eq!(
             *public_roots.read().unwrap(),
             vec![(public_root.ip().to_string(), public_root.port())],
