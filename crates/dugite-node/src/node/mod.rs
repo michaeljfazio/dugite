@@ -14196,6 +14196,8 @@ mod deferred_phase2_tests;
 #[cfg(test)]
 mod empty_topology_tests;
 #[cfg(test)]
+mod empty_witness_field_tests;
+#[cfg(test)]
 mod era_history_startup_tests;
 #[cfg(test)]
 mod era_shape_tests;
