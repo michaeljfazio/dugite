@@ -416,8 +416,41 @@ fn detect_crc_format(data: &[u8]) -> bool {
         u32::from_be_bytes(data[cbor_end..cbor_end + WAL_CRC_SIZE].try_into().unwrap());
     let mut hasher = crc32fast::Hasher::new();
     hasher.update(&data[..cbor_end]);
-    let computed_crc = hasher.finalize();
-    stored_crc == computed_crc
+    if stored_crc == hasher.finalize() {
+        return true;
+    }
+    // A damaged first entry must not switch the check off for the whole file: it
+    // has a trailer if the next entry, or the end, comes after one.
+    let rest = &data[cbor_end..];
+    !rest.starts_with(&WAL_MAGIC)
+        && (rest.len() == WAL_CRC_SIZE || rest[WAL_CRC_SIZE..].starts_with(&WAL_MAGIC))
+}
+
+/// Where the log stops being readable.
+#[derive(Debug, PartialEq, Eq)]
+struct WalDamage {
+    pos: usize,
+    reason: &'static str,
+    /// Blocks that are lost with it: the damaged entry and those after it.
+    blocks: usize,
+    /// Only the last entry is cut off, as a kill during the write leaves it.
+    unfinished_write: bool,
+}
+
+impl WalDamage {
+    fn new(data: &[u8], pos: usize, reason: &'static str, cut_off: bool) -> Self {
+        let after = data[pos..]
+            .windows(WAL_MAGIC.len())
+            .skip(1)
+            .filter(|w| **w == WAL_MAGIC)
+            .count();
+        Self {
+            pos,
+            reason,
+            blocks: after + 1,
+            unfinished_write: cut_off && after == 0,
+        }
+    }
 }
 
 /// Replay WAL entries from the given file path.
@@ -425,17 +458,17 @@ fn detect_crc_format(data: &[u8]) -> bool {
 /// Validates magic bytes for each entry and stops on corrupted/truncated
 /// data. Automatically detects legacy 56-byte format and v3 CRC format,
 /// logging a one-time warning when upgrading from legacy.
-fn replay_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
+fn replay_wal(path: &Path) -> io::Result<(Vec<WalEntry>, Option<WalDamage>)> {
     let mut entries = Vec::new();
 
     let data = match fs::read(path) {
         Ok(d) => d,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(entries),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((entries, None)),
         Err(e) => return Err(e),
     };
 
     if data.is_empty() {
-        return Ok(entries);
+        return Ok((entries, None));
     }
 
     let legacy = detect_legacy_format(&data);
@@ -457,20 +490,25 @@ fn replay_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
     };
 
     let mut pos = 0;
+    let mut damage = None;
     while pos < data.len() {
         // Check if we have enough bytes for the header
         if pos + header_size > data.len() {
-            warn!(
-                pos,
-                remaining = data.len() - pos,
-                "WAL: truncated entry header, stopping replay"
-            );
+            // Bytes that are not the start of an entry are no unfinished write.
+            let n = (data.len() - pos).min(WAL_MAGIC.len());
+            let begun = data[pos..pos + n] == WAL_MAGIC[..n];
+            damage = Some(WalDamage::new(&data, pos, "its header is cut off", begun));
             break;
         }
 
         // Validate magic
         if data[pos..pos + 4] != WAL_MAGIC {
-            warn!(pos, "WAL: invalid magic bytes, stopping replay");
+            damage = Some(WalDamage::new(
+                &data,
+                pos,
+                "it does not start as one",
+                false,
+            ));
             break;
         }
 
@@ -497,19 +535,14 @@ fn replay_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
 
         // Check if we have enough bytes for the CBOR data
         if cbor_end > data.len() {
-            warn!(
-                pos,
-                cbor_len,
-                available = data.len() - cbor_start,
-                "WAL: truncated CBOR data, stopping replay"
-            );
+            damage = Some(WalDamage::new(&data, pos, "its block is cut off", true));
             break;
         }
 
         // For v3 (CRC) format, validate the trailing CRC32 checksum.
         if has_crc {
             if cbor_end + WAL_CRC_SIZE > data.len() {
-                warn!(pos, "WAL: truncated CRC32 trailer, stopping replay");
+                damage = Some(WalDamage::new(&data, pos, "its CRC32 is cut off", true));
                 break;
             }
             let stored_crc =
@@ -518,12 +551,7 @@ fn replay_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
             hasher.update(&data[pos..cbor_end]);
             let computed_crc = hasher.finalize();
             if stored_crc != computed_crc {
-                warn!(
-                    pos,
-                    stored_crc,
-                    computed_crc,
-                    "WAL: CRC32 mismatch, entry corrupted — stopping replay"
-                );
+                damage = Some(WalDamage::new(&data, pos, "it fails its CRC32", false));
                 break;
             }
             pos = cbor_end + WAL_CRC_SIZE;
@@ -531,6 +559,7 @@ fn replay_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
             pos = cbor_end;
         }
 
+        crate::progress::mark();
         entries.push(WalEntry {
             slot,
             block_no,
@@ -541,7 +570,7 @@ fn replay_wal(path: &Path) -> io::Result<Vec<WalEntry>> {
         });
     }
 
-    Ok(entries)
+    Ok((entries, damage))
 }
 
 /// What [`VolatileDB::prune_unreachable_from`] removed, split by slot against
@@ -721,7 +750,7 @@ impl VolatileDB {
         let wal_path = path.join(WAL_FILENAME);
 
         // Replay existing WAL entries
-        let entries = replay_wal(&wal_path)?;
+        let (entries, damage) = replay_wal(&wal_path)?;
         let replayed = entries.len();
 
         let mut db = VolatileDB {
@@ -777,7 +806,29 @@ impl VolatileDB {
         }
 
         // Open WAL writer for new entries
-        let wal = WalWriter::open(&wal_path)?;
+        let mut wal = WalWriter::open(&wal_path)?;
+        if let Some(damage) = damage {
+            // Entries appended after the damage would never be read again. Haskell
+            // truncates the file there too (`VolatileDB/Impl/State.hs`
+            // `truncateError`).
+            wal.rewrite(&db.wal_entries())?;
+            if damage.unfinished_write {
+                info!(
+                    blocks_kept = db.blocks.len(),
+                    "VolatileDB: removed the last block of the log, whose write was not finished"
+                );
+            } else {
+                warn!(
+                    blocks_removed = damage.blocks,
+                    blocks_kept = db.blocks.len(),
+                    at_byte = damage.pos,
+                    reason = damage.reason,
+                    "VolatileDB: an entry of the log is damaged. It and every block after it are \
+                     removed. They are fetched from peers again, except a block forged here that \
+                     no peer has"
+                );
+            }
+        }
         db.wal = Some(wal);
 
         if replayed > 0 {
@@ -789,6 +840,14 @@ impl VolatileDB {
         }
 
         Ok(db)
+    }
+
+    /// Every stored block as a WAL entry: slot, block number, hash, parent, bytes.
+    fn wal_entries(&self) -> Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> {
+        self.blocks
+            .iter()
+            .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
+            .collect()
     }
 
     /// Control whether every WAL append issues an `fsync` (`sync_data`).
@@ -1787,11 +1846,7 @@ impl VolatileDB {
         }
         // Collect the live set first so `self.blocks` is not borrowed while we
         // mutably borrow `self.wal` (and then assign `self.wal_size_floor`).
-        let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-            .blocks
-            .iter()
-            .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-            .collect();
+        let remaining = self.wal_entries();
         let new_floor = match self.wal {
             Some(ref mut wal) => match wal.rewrite(&remaining) {
                 Ok(()) => {
@@ -2590,6 +2645,79 @@ mod tests {
     /// survive. This is the gap left by a crash mid-flush (2026-06-12 SIGBUS
     /// incident): without the prune, boot replay loops "does not connect"
     /// and the node wedges.
+    /// What a kill during a write leaves is told from damage, and the blocks that
+    /// are lost are counted.
+    #[test]
+    fn the_damage_in_the_log_is_described() {
+        let dir = tempfile::tempdir().unwrap();
+        let hash = |n: u8| Hash32::from_bytes([n; 32]);
+        let mut db = VolatileDB::open(dir.path(), Durability::NoImmutableStore).unwrap();
+        for n in 1..=4u8 {
+            db.add_block(hash(n), n.into(), n.into(), hash(n - 1), vec![n; 50]);
+        }
+        drop(db);
+        let wal = dir.path().join(WAL_FILENAME);
+        let whole = fs::read(&wal).unwrap();
+        let entry = whole.len() / 4;
+        let after = |edit: &dyn Fn(&mut Vec<u8>)| {
+            let mut data = whole.clone();
+            edit(&mut data);
+            fs::write(&wal, data).unwrap();
+            let (entries, damage) = replay_wal(&wal).unwrap();
+            let damage = damage.map(|d| (d.blocks, d.unfinished_write));
+            (entries.len(), damage)
+        };
+        assert_eq!(after(&|_| {}), (4, None));
+        for cut in 1..entry {
+            let left = whole.len() - cut;
+            assert_eq!(after(&|d| d.truncate(left)), (3, Some((1, true))), "{cut}");
+        }
+        // The magic, the length, the block and the CRC32 of each entry.
+        for n in 0..4 {
+            for at in [0, 84, 100, entry - 1] {
+                let found = after(&|d| d[n * entry + at] ^= 1);
+                let unfinished = n == 3 && at == 84;
+                if n > 0 || at > 84 {
+                    assert_eq!(found, (n, Some((4 - n, unfinished))), "entry {n} byte {at}");
+                }
+            }
+        }
+        assert_eq!(after(&|d| d.extend([0; 40])), (4, Some((1, false))));
+    }
+
+    /// Damage in the log ends it there: what is written after the start must be
+    /// readable at the next one, not hidden behind the damaged entry.
+    #[test]
+    fn blocks_written_after_a_damaged_entry_survive_the_next_start() {
+        for torn in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let hash = |n: u8| Hash32::from_bytes([n; 32]);
+            let open = || VolatileDB::open(dir.path(), Durability::NoImmutableStore).unwrap();
+            let add = |db: &mut VolatileDB, n: u8| {
+                db.add_block(hash(n), n.into(), n.into(), hash(n - 1), vec![n; 50]);
+            };
+            let mut db = open();
+            (1..=3).for_each(|n| add(&mut db, n));
+            drop(db);
+            let wal = dir.path().join(WAL_FILENAME);
+            let mut data = fs::read(&wal).unwrap();
+            let third = data.len() / 3 * 2;
+            if torn {
+                data.truncate(third + 60);
+            } else {
+                data[third + 100] ^= 1;
+            }
+            fs::write(&wal, data).unwrap();
+
+            let mut db = open();
+            assert_eq!(db.len(), 2, "torn {torn}: up to the damage");
+            add(&mut db, 3);
+            add(&mut db, 4);
+            drop(db);
+            assert_eq!(open().len(), 4, "torn {torn}: every block is read again");
+        }
+    }
+
     #[test]
     fn prune_unreachable_removes_gap_suffix_keeps_connected() {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);

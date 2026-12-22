@@ -24,7 +24,10 @@ pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 pub(crate) mod forging_control;
 #[cfg(unix)]
+pub(crate) mod startup_probe;
+#[cfg(unix)]
 pub(crate) mod startup_sighup;
+pub(crate) mod startup_stop;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 mod header_check;
 pub(crate) mod header_shadow;
@@ -1553,6 +1556,12 @@ pub struct Node {
     /// before anything slow; `None` in tests that do not need it.
     #[cfg(unix)]
     pub(crate) startup_sighup: Option<startup_sighup::StartupSighup>,
+    /// Ends the process on SIGTERM and SIGINT until `run` handles them.
+    #[cfg(unix)]
+    pub(crate) startup_stop: Option<startup_stop::StartupStop>,
+    /// Answers on the metrics port until `run` starts the metrics server. Set by
+    /// `main`.
+    pub(crate) startup_probe: Option<startup_probe::StartupProbe>,
     /// Receiver for KeepAlive RTT measurements from connected peers.
     /// The main run loop uses these to update PeerManager EWMA and RTT gauges.
     keepalive_rtt_rx: Option<mpsc::Receiver<(SocketAddr, f64)>>,
@@ -1960,14 +1969,11 @@ fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &Stor
          in a systemd unit) and restart the node."
             .to_string()
     } else {
-        format!(
-            "Restart the node: an error that has passed by then does not come back, and damaged \
-             blocks at the end of the last chunk are cut off and fetched again. The start does \
-             not check the blocks of the chunks before it, so if the node stops on chunk {:05} \
-             again, that chunk is damaged on disk: re-create the database with \
-             `dugite-node mithril-import`.",
-            failure.chunk
-        )
+        "Restart the node: an error that has passed by then does not come back. That start checks \
+         every stored block, which can take minutes, and logs its progress. If a block is \
+         damaged, the chain is cut before it and the node fetches the rest from its peers again; \
+         if much is missing, `dugite-node mithril-import` is faster. Check the disk."
+            .to_string()
     };
     if halt_node(halt, format!("storage failure: {failure}. {remedy}")) {
         error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
@@ -2064,6 +2070,7 @@ impl Node {
         configured: dugite_ledger::SnapshotBackend,
     ) -> std::result::Result<LedgerState, String> {
         let state = LedgerState::load_snapshot(snapshot_path).map_err(|e| e.to_string())?;
+        dugite_storage::progress::mark();
         match dugite_ledger::check_snapshot_backend_match(
             snapshot_path,
             &state,
@@ -2265,7 +2272,9 @@ impl Node {
             chain_db_k as usize,
             dugite_storage::chain_db::immutable_chunk_size(byron_k),
             &genesis_parents,
+            stored_body_bound_to_header,
         )?;
+        dugite_storage::progress::mark();
 
         // Captured before the `Arc<RwLock<_>>` wrap below, because the ledger-snapshot
         // decision further down needs it and cannot `blocking_read()` a tokio lock
@@ -3095,6 +3104,7 @@ impl Node {
                     _ => {}
                 }
             }
+            dugite_storage::progress::mark();
             match opened {
                 Ok(mut store) => {
                     info!(
@@ -3153,9 +3163,11 @@ impl Node {
                     ledger
                         .attach_utxo_store(store)
                         .map_err(|e| anyhow::anyhow!("Attaching the UTxO store failed: {e}"))?;
+                    dugite_storage::progress::mark();
                     // Before anything is derived from the store (the stake
                     // rebuild below, the replay).
                     restore_utxo_store_at_open(&mut ledger)?;
+                    dugite_storage::progress::mark();
                 }
                 Err(e) => {
                     // An LSM-mode ledger snapshot carries no UTxOs: they are
@@ -3696,6 +3708,7 @@ impl Node {
 
         // Build and configure metrics before assembling the node struct so we
         // can set the network magic immediately (the TUI reads it on first scrape).
+        dugite_storage::progress::mark();
         let node_metrics = {
             let m = crate::metrics::NodeMetrics::new();
             m.set_network_magic(network_magic);
@@ -3837,6 +3850,9 @@ impl Node {
             slot_clock_now_for_test: None,
             #[cfg(unix)]
             startup_sighup: None,
+            #[cfg(unix)]
+            startup_stop: None,
+            startup_probe: None,
             keepalive_rtt_rx: None,
             query_handler,
             peer_manager: Arc::new(RwLock::new({
@@ -4546,13 +4562,19 @@ impl Node {
         {
             let shutdown_tx_clone = shutdown_tx.clone();
             let loop_broken_wd = loop_broken.clone();
+            let startup_stop = self.startup_stop.take();
             tokio::spawn(async move {
                 // Startup-time panic is acceptable — if we can't register signal
                 // handlers, the node cannot shut down gracefully.
                 let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate())
                     .expect("failed to register SIGTERM handler");
+                let mut sigint = signal::unix::signal(signal::unix::SignalKind::interrupt())
+                    .expect("failed to register SIGINT handler");
+                if let Some(startup_stop) = startup_stop {
+                    startup_stop.release();
+                }
                 tokio::select! {
-                    _ = signal::ctrl_c() => {
+                    _ = sigint.recv() => {
                         info!("SIGINT received, shutting down");
                     }
                     _ = sigterm.recv() => {
@@ -4580,7 +4602,7 @@ impl Node {
                     .and_then(|v| v.parse::<u64>().ok())
                     .unwrap_or(SHUTDOWN_LOOP_BREAK_DEADLINE_SECS);
                 tokio::select! {
-                    _ = signal::ctrl_c() => {
+                    _ = sigint.recv() => {
                         error!("second shutdown signal (SIGINT) — forcing immediate exit");
                         std::process::exit(130);
                     }
@@ -4622,7 +4644,19 @@ impl Node {
             let require_metrics = self.require_metrics;
             let metrics_shutdown_rx = shutdown_rx.clone();
 
-            if require_metrics {
+            // The database is open: that is progress, whatever it took.
+            metrics.record_progress();
+            let is_served = match self.startup_probe.take() {
+                Some(probe) => {
+                    probe
+                        .hand_over(metrics.clone(), metrics_shutdown_rx.clone())
+                        .await
+                }
+                None => false,
+            };
+            if is_served {
+                // The server that `main` started now answers for the node.
+            } else if require_metrics {
                 // --require-metrics: the bind phase must succeed before the node
                 // continues.  Bind synchronously (with retries); if it fails, bail
                 // out immediately with a fatal error rather than silently degrading.

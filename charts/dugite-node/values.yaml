@@ -250,10 +250,18 @@ podAnnotations: {}
 # -- Pod labels
 podLabels: {}
 
+# -- Seconds a stopping node gets before Kubernetes kills it. A clean stop
+# flushes the ChainDB and saves the ledger snapshot, which can take minutes on
+# mainnet. After a kill the next start checks every stored block.
+terminationGracePeriodSeconds: 300
+
 # -- Liveness probe.
 # Uses the dedicated /live endpoint (separate from /metrics).
 # /live returns 503 when no block has been applied within
 # `livenessThresholdSecs` (default 600s).
+# It answers from before the database is opened, and stays 200 during a long
+# startup (check of every stored block, ledger replay) as long as that gets on,
+# so no startupProbe is needed.
 # Probes are automatically disabled when metrics.enabled=false.
 livenessProbe:
   httpGet:
@@ -265,7 +273,7 @@ livenessProbe:
   failureThreshold: 5
 
 # -- Readiness probe.
-# Uses /health — returns 200 once the node is past initial startup.
+# Uses /health — returns 503 until the node has opened its database.
 # Probes are automatically disabled when metrics.enabled=false.
 readinessProbe:
   httpGet:

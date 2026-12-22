@@ -89,6 +89,13 @@ index and `tip.meta`, persists the mmap block index, stamps the
 persist phase has a 30 s budget; the final snapshot has its own 120 s budget on
 large databases. Wait for the process to actually exit.
 
+If the node is busy and cannot begin with this within 90 s, for example at the end
+of a ledger replay, it exits by itself without the marker, and the next start checks
+every stored block. Give the node 300 s before a SIGKILL: `TimeoutStopSec=300` in the
+systemd units we ship, `terminationGracePeriodSeconds: 300` in the Helm chart. For
+Docker, where the default is 10 s, use `docker stop --time 300` or start the
+container with `--stop-timeout 300`.
+
 `kill -9` skips every one of those steps. The recorded consequences are a
 rebuilt block index at minimum, and — historically — a lost active-chunk index
 that cost roughly ten hours of blocks.
@@ -149,13 +156,67 @@ index from secondary entries (#928)
 
 The `<db>/immutable/clean` marker is written by the graceful shutdown flush and
 removed the moment the node opens the database for writing. Its absence at
-startup means the previous stop was not graceful, so the persistent mmap hash
-index cannot be trusted and is rebuilt from the secondary index entries.
+startup means the previous stop was not graceful: a crash, a kill, a power cut,
+or a stop because of a storage failure. `mithril-import` writes the marker once
+it has verified every file, so not with `--skip-certificate-verification`.
 
-This is recovery working, not a fault. It costs startup time proportional to
-database size, and nothing else. If you see it after every restart, your stop
-procedure is sending SIGKILL somewhere — check your service manager's
-`KillSignal` and `TimeoutStopSec`.
+The node then does what cardano-node does: it reads and checks **every** stored
+block before it starts, and rebuilds the hash index. It logs the progress:
+
+```
+ImmutableDB: checking every stored block before the node starts. ... chunks=3941 gib=9.6
+ImmutableDB: checking stored blocks blocks=1802113 percent=56 ... remaining_secs=41
+ImmutableDB: every stored block is intact blocks=3231412 ...
+```
+
+This is recovery working, not a fault. It takes about as long as reading the whole
+database from the disk. Measured: 5.4 s for a preprod database of 9.3 GiB on a fast
+SSD, part of which may have come from the page cache. Estimated from that for
+mainnet, assuming 250 GiB (not measured): 3 to 10 minutes on an SSD, about half an
+hour on a hard disk.
+
+The node can be stopped meanwhile: nothing has been changed, and the next start
+begins the check again. So a supervisor must not end it for taking long. The metrics
+port already answers during the check: `/live` with 200 as long as the check gets on,
+`/health`, `/ready` and `/metrics` with 503. The Helm chart's probes need no change.
+
+If you see the check after every restart, your stop procedure is sending SIGKILL
+somewhere — check your service manager's `KillSignal` and `TimeoutStopSec`.
+
+### Stored chain damaged
+
+**Log:**
+
+```
+ImmutableDB: STORED CHAIN DAMAGED. It is cut before the first damaged block, and
+the node fetches the removed blocks from its peers again. ...
+  chunk=4231 from_slot=91392011 blocks_removed=1204 chunks_removed=1 reason="..."
+```
+
+The check found a block that does not match its checksum, or a gap. That block
+and everything after it was removed, as cardano-node does. The node goes on by
+itself. Check the disk. If `blocks_removed` is large, `dugite-node
+mithril-import` into a fresh directory is faster than fetching them from peers.
+
+The ledger starts from a snapshot below the cut. If there is none, it is replayed
+from the first stored block.
+
+`writing the index of this chunk again from its blocks` means that only an index
+file was damaged; no block is lost.
+
+### Stored blocks cannot be checked — node refuses to start
+
+**Error:**
+
+```
+cannot check chunk 04231 of the ImmutableDB: .../04231.chunk: Too many open files
+(os error 24). This is no proof of damage, so no stored block was removed. ...
+```
+
+A file could not be read. That says nothing about the blocks in it, so the node
+changes nothing and stops. Fix the cause and start again: the limit on open files,
+the permissions, or the disk. If the disk cannot read the file any more
+(`Input/output error`), move the database to another disk or re-import it.
 
 ### Chunk reconciliation and quarantine on open
 
@@ -182,9 +243,11 @@ below the tip (issues #926/#928) — restore the damaged chunk (e.g.
 `dugite-node mithril-import`) or remove the damaged chunk files manually
 ```
 
-This is deliberate. Damage at the *tail* is recoverable by truncation or
-quarantine; damage **below** the tail would leave a hole in the middle of the
-chain, and serving from a holed chain is worse than refusing to start.
+Damage in a chunk is cut out at startup (see "Stored chain damaged"), so this is
+left for the cases that a cut cannot settle: the first chunk file is missing, the
+Byron genesis is that of another network, or a block belongs in a chunk before
+the last one. Check that the database directory is complete and is the one for
+this network. Nothing was changed.
 
 **Recovery, in order of preference:**
 
@@ -214,15 +277,10 @@ never causes this.
 
 If the cause is `Too many open files`, the block is probably fine. Raise the limit
 on open files (`ulimit -n` in the shell that starts the node, `LimitNOFILE=` in a
-systemd unit; the units in `deploy/` set 65536) and restart. Otherwise:
-
-1. **Restart the node.** A passing error does not come back. Damaged blocks at the
-   end of the last chunk are cut off at the start and fetched from peers again.
-2. **If it stops on the same chunk again, the chunk is damaged on disk.** Unlike
-   cardano-node, which validates every chunk after such a stop and cuts the chain
-   at the damage, dugite does not check the blocks of the chunks before the last
-   one at startup. Re-create the database as for an inconsistent chunk, above,
-   and check the disk.
+systemd unit; the units in `deploy/` set 65536) and restart. Otherwise, just
+restart the node. A passing error does not come back. The start checks every
+stored block and cuts the chain before the first damaged one (see "Stored chain
+damaged"). Check the disk.
 
 `its blocks are not in slot order` means that the database was written by a very
 old dugite version. Re-create it.

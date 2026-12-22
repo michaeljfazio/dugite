@@ -2944,6 +2944,32 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     }
 
     // Initialize the node
+    #[cfg(unix)]
+    let startup_stop =
+        node::startup_stop::StartupStop::install().context("listening for SIGTERM and SIGINT")?;
+    // Before the database is opened, which can take longer than a liveness probe
+    // waits. The limit on open files has been raised by now: from here on other
+    // hosts take descriptors, and the check of the database needs its own.
+    let startup_probe = if effective_metrics_port > 0 {
+        let probe = node::startup_probe::StartupProbe::start(
+            effective_metrics_port,
+            args.require_metrics,
+            node::startup_probe::Liveness {
+                threshold_secs: args.liveness_threshold_secs,
+                last_progress: dugite_storage::progress::last_ms,
+            },
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "Metrics server failed to bind on port {effective_metrics_port} \
+                 (--require-metrics was set)"
+            )
+        })?;
+        Some(probe)
+    } else {
+        None
+    };
     let mut node = node::Node::new(node::NodeArgs {
         config: node_config,
         topology,
@@ -2973,9 +2999,11 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         log_handle,
     })?;
 
+    node.startup_probe = startup_probe;
     #[cfg(unix)]
     {
         node.startup_sighup = startup_sighup;
+        node.startup_stop = Some(startup_stop);
     }
 
     info!("");

@@ -6,9 +6,11 @@ pub(crate) mod chunk_reader;
 pub mod config;
 pub mod db_lock;
 pub mod immutable_db;
+pub mod immutable_validation;
 pub mod loe_trim;
 #[cfg(test)]
 mod praos_fixtures;
+pub mod progress;
 pub mod volatile_db;
 
 pub use chain_db::ChainDB;

@@ -1863,6 +1863,7 @@ dependencies = [
  "io-uring",
  "libc",
  "memmap2",
+ "minicbor 0.26.5",
  "rand 0.9.4",
  "serde",
  "serde_json",

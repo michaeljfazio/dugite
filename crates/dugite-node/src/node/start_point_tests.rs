@@ -10,11 +10,16 @@
 //!
 //! Every assertion reads the ledger right after `Node::new`, before any
 //! replay, so it pins the choice of start point itself.
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 
+use super::announce_order_tests::{fund, input};
 use super::era_tag_tests::{build_node, Harness};
 use super::startup_replay_tests::{copy_crash_image, extend, lsm_storage};
 
@@ -256,6 +261,183 @@ async fn an_immutable_snapshot_is_the_fallback_start_point_lsm() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_immutable_snapshot_is_the_fallback_start_point_in_memory() {
     an_immutable_snapshot_is_the_fallback(in_memory()).await;
+}
+
+/// Change a byte of the stored block that is `after` blocks after the one with
+/// `hash` in its ImmutableDB chunk. Returns the hash of the last block before it.
+fn damage_stored_block(dir: &std::path::Path, hash: &Hash32, after: usize) -> Option<Hash32> {
+    let immutable = db(dir).join("immutable");
+    for file in std::fs::read_dir(&immutable).unwrap().flatten() {
+        let path = file.path();
+        if path.extension().is_none_or(|e| e != "secondary") {
+            continue;
+        }
+        let index = std::fs::read(&path).unwrap();
+        let entries: Vec<&[u8]> = index.chunks_exact(56).collect();
+        let Some(at) = entries
+            .iter()
+            .position(|e| e[16..48] == hash.as_bytes()[..])
+        else {
+            continue;
+        };
+        let damaged = at + after;
+        let offset = u64::from_be_bytes(entries[damaged][..8].try_into().unwrap()) as usize;
+        let chunk = path.with_extension("chunk");
+        let mut data = std::fs::read(&chunk).unwrap();
+        data[offset + 100] ^= 1;
+        std::fs::write(&chunk, data).unwrap();
+        return damaged
+            .checked_sub(1)
+            .map(|i| Hash32::from_bytes(entries[i][16..48].try_into().unwrap()));
+    }
+    panic!("control: the block is in the ImmutableDB");
+}
+
+/// After a storage failure the start cuts the ImmutableDB at the damage, below
+/// the newest snapshot. The ledger starts from the newest snapshot that is still
+/// on the chain (with its own UTxO store), and from genesis with a wiped store if
+/// there is none. cardano-node: `snapshotTooRecent` and `tryNewestFirst`
+/// (ouroboros-consensus 5.5.0.0 `LedgerDB/API.hs`).
+async fn a_cut_below_a_snapshot(storage: dugite_storage::StorageConfig) {
+    for one_is_left in [true, false] {
+        let mut c = Chain::new(&storage, 2, 2).await;
+        c.grow(1, true).await;
+        // The chain's blocks make no outputs, so each snapshot gets one of its own:
+        // it tells which UTxO set the ledger comes back with.
+        let holds = |ls: &dugite_ledger::LedgerState| {
+            [1, 2].map(|tag| ls.utxo.utxo_set.lookup(&input(tag)).is_some())
+        };
+        assert_eq!(holds(&*c.h.node.ledger_state.read().await), [false; 2]);
+        fund(&c.h, &[1]).await;
+        let a = c.snapshot().await;
+        c.grow(6, true).await;
+        fund(&c.h, &[2]).await;
+        let ahead = c.snapshot().await;
+        assert_eq!(holds(&*c.h.node.ledger_state.read().await), [true; 2]);
+        let crash = c.crash().await;
+        // The blocks are no longer in the VolatileDB's log, and there is no marker.
+        std::fs::remove_dir_all(db(crash.path()).join("volatile")).unwrap();
+        std::fs::remove_file(db(crash.path()).join("immutable/clean")).unwrap();
+        for slot in [a.0, ahead.0] {
+            assert!(!ledger_files_at(crash.path(), slot).is_empty(), "control");
+        }
+        let kept = damage_stored_block(crash.path(), &a.1, if one_is_left { 2 } else { 0 });
+
+        // (One node per image: a dropped node's tasks keep the store's lock.)
+        let mut images = vec![crash];
+        for restart in 1..=2 {
+            let node = build_node(images[restart - 1].path(), storage.clone());
+            let tip = node.chain_db.read().await.get_immutable_tip_point();
+            assert_eq!(
+                tip.and_then(|p| p.hash().copied()),
+                kept,
+                "restart {restart}: the chain ends before the damage"
+            );
+            let ls = node.ledger_state.read().await;
+            let expected = if one_is_left { point(a) } else { Point::Origin };
+            assert_eq!(ls.tip.point, expected, "restart {restart}");
+            assert_eq!(
+                holds(&ls),
+                [one_is_left, false],
+                "restart {restart}: the UTxO set of the snapshot it starts from"
+            );
+            if let Some(store) = ls.utxo.utxo_set.store() {
+                assert_eq!(store.holds_entries(), one_is_left, "restart {restart}");
+            }
+            let next = tempfile::tempdir().expect("tempdir");
+            copy_crash_image(images[restart - 1].path(), next.path());
+            images.push(next);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_below_a_snapshot_starts_from_an_older_one_lsm() {
+    a_cut_below_a_snapshot(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_below_a_snapshot_starts_from_an_older_one_in_memory() {
+    a_cut_below_a_snapshot(in_memory()).await;
+}
+
+/// Replays from the chunk files and from the ChainDB with a liveness threshold of
+/// 1 s; `step` runs for each block with its source, on the thread that replays.
+/// Returns the sources of the blocks, and whether the node was alive at the end.
+async fn replay_with(
+    step: impl Fn(&'static str, &crate::metrics::NodeMetrics) + Send + Sync + 'static,
+) -> (Vec<&'static str>, bool) {
+    let mut c = Chain::new(&in_memory(), 2, 2).await;
+    c.grow(2, true).await;
+    c.snapshot().await;
+    c.grow(6, true).await;
+    let end = point(c.tip);
+    let crash = c.crash().await;
+    let mut node = build_node(crash.path(), in_memory());
+    let metrics = node.metrics.clone();
+    metrics.liveness_threshold_secs.store(1, Relaxed);
+    metrics.record_progress();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (sources, watched) = (seen.clone(), metrics.clone());
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    super::sync::REPLAY_STEP_FOR_TEST
+        .scope(
+            Arc::new(move |source| {
+                sources.lock().unwrap().push(source);
+                step(source, &watched);
+            }),
+            node.replay_ledger_from_storage(rx),
+        )
+        .await;
+    let alive = metrics.is_alive();
+    assert_eq!(node.ledger_state.read().await.tip.point, end, "control");
+    assert!(
+        metrics.last_block_received_iso().is_none(),
+        "a replayed block is not a received one"
+    );
+    let seen = seen.lock().unwrap().clone();
+    for source in ["chunks", "ChainDB"] {
+        assert!(seen.contains(&source), "control: {source} in {seen:?}");
+    }
+    (seen, alive)
+}
+
+/// `/live` stays 200 through a replay that takes several times the threshold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_longer_than_the_threshold_is_alive() {
+    const STEP: Duration = Duration::from_millis(800);
+    let (steps, alive) = replay_with(|source, metrics| {
+        std::thread::sleep(STEP);
+        assert!(metrics.is_alive(), "{source}");
+    })
+    .await;
+    assert!(alive);
+    assert!(
+        STEP * steps.len() as u32 > Duration::from_secs(4),
+        "control"
+    );
+}
+
+/// A replay that is stuck, in either source, turns `/live` to 503; it is alive
+/// again once it goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stuck_replay_is_not_alive() {
+    for stuck_in in ["chunks", "ChainDB"] {
+        let turned = Arc::new(AtomicBool::new(false));
+        let turn = turned.clone();
+        let (_, alive) = replay_with(move |source, metrics| {
+            if source == stuck_in && !turn.load(Relaxed) {
+                let since = Instant::now();
+                while metrics.is_alive() {
+                    assert!(since.elapsed() < Duration::from_secs(30), "{source}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                turn.store(true, Relaxed);
+            }
+        })
+        .await;
+        assert!(turned.load(Relaxed), "control: {stuck_in}");
+        assert!(alive, "{stuck_in}: it went on");
+    }
 }
 
 /// Only snapshots that are neither k deep nor on the ImmutableDB: the node

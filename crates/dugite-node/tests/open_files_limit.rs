@@ -10,6 +10,10 @@ use std::process::Command;
 
 /// The output of the binary, started with the given soft and hard limit.
 fn start(soft: libc::rlim_t, hard: libc::rlim_t) -> String {
+    start_with(soft, hard, &["--storage-profile", "none"])
+}
+
+fn start_with(soft: libc::rlim_t, hard: libc::rlim_t, args: &[&str]) -> String {
     let dir = tempfile::tempdir().unwrap();
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/preview/config.json");
     std::fs::write(dir.path().join("topology.json"), "{}").unwrap();
@@ -28,7 +32,9 @@ fn start(soft: libc::rlim_t, hard: libc::rlim_t) -> String {
         });
     }
     let output = command
-        .args(["run", "--storage-profile", "none", "--config"])
+        .arg("run")
+        .args(args)
+        .arg("--config")
         .arg(config)
         .arg("--topology")
         .arg(dir.path().join("topology.json"))
@@ -71,6 +77,22 @@ fn the_node_raises_its_limit_at_startup() {
     assert!(text.contains("Raised the limit on open files"), "{text}");
     assert!(text.contains("before=300 now=4000 needed="), "{text}");
     assert!(!text.contains("accept_limit"), "{text}");
+}
+
+/// The metrics port is bound before the database is opened, whose check can take
+/// long, and the limit is raised before both. A port that is taken ends the start
+/// between the two.
+#[test]
+fn the_limit_is_raised_before_the_metrics_port_and_the_database_are_opened() {
+    let taken = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let text = start_with(300, 4000, &["--require-metrics", "--metrics-port", &port]);
+    let at = |line: &str| {
+        text.find(line)
+            .unwrap_or_else(|| panic!("no {line:?}: {text}"))
+    };
+    assert!(at("Raised the limit on open files") < at("Metrics port in use"));
+    at("Metrics server failed to bind on port");
 }
 
 #[test]

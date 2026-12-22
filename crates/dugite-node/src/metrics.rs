@@ -669,6 +669,8 @@ pub struct NodeMetrics {
     validation_errors: std::sync::Mutex<HashMap<String, u64>>,
     /// Epoch milliseconds when the last block was received (0 = never)
     pub last_block_received_at: AtomicU64,
+    /// Unix milliseconds of the last piece of startup work, for `/live` only.
+    pub last_progress_at: AtomicU64,
     /// Duration of last ledger replay in seconds (stored as f64 bits)
     pub replay_duration_secs: AtomicU64,
     /// Tip age in seconds (wall_clock - slot_to_time(tip_slot))
@@ -995,6 +997,7 @@ impl NodeMetrics {
             startup_instant: std::time::Instant::now(),
             validation_errors: std::sync::Mutex::new(HashMap::new()),
             last_block_received_at: AtomicU64::new(0),
+            last_progress_at: AtomicU64::new(0),
             replay_duration_secs: AtomicU64::new(0),
             tip_age_secs: AtomicU64::new(0),
             tip_slot_time_ms: AtomicU64::new(0),
@@ -1357,6 +1360,17 @@ impl NodeMetrics {
             .store(now_millis, Ordering::Relaxed);
     }
 
+    /// Record that the node got on with its startup: a block was replayed, a long
+    /// step finished. Unlike a received block, it is only read by [`Self::is_alive`].
+    /// Never call it from a timer: a stuck node must turn `/live` to 503.
+    pub fn record_progress(&self) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        self.last_progress_at
+            .store(now.as_millis() as u64, Ordering::Relaxed);
+    }
+
     /// Returns the node health status: "healthy", "syncing", or "stalled".
     ///
     /// - "healthy": sync_progress >= 99.9%
@@ -1409,9 +1423,10 @@ impl NodeMetrics {
         self.sync_progress_pct.load(Ordering::Relaxed) >= SYNCED_THRESHOLD
     }
 
-    /// Liveness probe: returns true if the node has applied a block within
-    /// `liveness_threshold_secs`, or if no block has yet been received but the
-    /// node has been up for less than the threshold (warm-up grace period).
+    /// Liveness probe: returns true if the node has applied a block or made
+    /// progress with its startup within `liveness_threshold_secs`, or if neither
+    /// has happened yet but the node has been up for less than the threshold
+    /// (warm-up grace period).
     ///
     /// Used by Kubernetes liveness probes — returns 503 from `/live` only when
     /// the event loop appears wedged (no recent progress, past warm-up).
@@ -1421,7 +1436,10 @@ impl NodeMetrics {
         if threshold == 0 {
             return true;
         }
-        let last_block_ms = self.last_block_received_at.load(Ordering::Relaxed);
+        let last_block_ms = self
+            .last_block_received_at
+            .load(Ordering::Relaxed)
+            .max(self.last_progress_at.load(Ordering::Relaxed));
         if last_block_ms == 0 {
             // No block yet — grant a warm-up grace equal to the threshold.
             return self.uptime_seconds() < threshold;
@@ -2953,30 +2971,41 @@ fn is_of_one_connection(error: &std::io::Error) -> bool {
     )
 }
 
+/// What the server on the metrics port answers to a request. The limits above hold
+/// whatever it is.
+pub trait Respond: Send + Sync + 'static {
+    /// The whole HTTP response.
+    fn respond(&self, request: &str) -> String;
+}
+
+impl Respond for NodeMetrics {
+    fn respond(&self, request: &str) -> String {
+        route_request(request, self)
+    }
+}
+
 /// Run the metrics HTTP server accept loop on an already-bound listener.
 ///
-/// Responds to each request with Prometheus-format metrics, health endpoints,
-/// etc.  Exits when `shutdown_rx` fires.
+/// Responds to each request with what `source` answers: for [`NodeMetrics`],
+/// Prometheus-format metrics, health endpoints, etc.  Exits when `shutdown_rx`
+/// fires.
 ///
 /// The number of open connections is limited, see [`Connections::make_room`]. A
 /// failed `accept` does not end the loop.
 pub async fn run_metrics_server(
     listener: TcpListener,
-    metrics: Arc<NodeMetrics>,
+    source: Arc<impl Respond>,
     shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
     let connections = Arc::new(Connections::default());
-    accept_loop(listener, metrics, shutdown_rx, connections, |peer| {
-        peer.ip()
-    })
-    .await;
+    accept_loop(listener, source, shutdown_rx, connections, |peer| peer.ip()).await;
 }
 
 /// `address_of` gives the address a peer counts as. A test can let connections
 /// from one host count as several.
 async fn accept_loop(
     listener: TcpListener,
-    metrics: Arc<NodeMetrics>,
+    source: Arc<impl Respond>,
     mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     connections: Arc<Connections>,
     mut address_of: impl FnMut(SocketAddr) -> IpAddr,
@@ -3042,12 +3071,12 @@ async fn accept_loop(
                     id,
                 };
                 // Spawn a task per connection so one slow scraper cannot block others.
-                let metrics = metrics.clone();
+                let source = source.clone();
                 let task = tokio::spawn(async move {
                     // The place is given back after the connection is closed.
                     let place = place;
                     let begin = || place.connections.begin_response(place.id);
-                    handle_metrics_connection(stream, &metrics, begin).await;
+                    handle_metrics_connection(stream, &*source, begin).await;
                 });
                 // Not on the list any more if the task has already ended.
                 if let Some(c) = connections.0.lock().iter_mut().find(|c| c.id == id) {
@@ -3110,13 +3139,13 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<
 /// serving subsequent scrapers.
 async fn handle_metrics_connection(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
-    metrics: &NodeMetrics,
+    source: &impl Respond,
     begin_response: impl FnOnce() -> bool,
 ) {
     let request = tokio::time::timeout(REQUEST_TIME, read_request(&mut stream)).await;
     let response = match request {
         Ok(Ok(request)) if !request.is_empty() => {
-            route_request(std::str::from_utf8(&request).unwrap_or(""), metrics)
+            source.respond(std::str::from_utf8(&request).unwrap_or(""))
         }
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::FileTooLarge => {
             "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\
