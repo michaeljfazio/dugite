@@ -14640,6 +14640,8 @@ mod real_chain_header_tests;
 #[cfg(test)]
 mod refused_block_follower_tests;
 #[cfg(test)]
+mod replay_damage_tests;
+#[cfg(test)]
 mod required_signer_form_tests;
 #[cfg(test)]
 mod restart_rollback_tests;

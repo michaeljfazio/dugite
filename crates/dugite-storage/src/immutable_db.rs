@@ -1582,21 +1582,38 @@ impl ImmutableDB {
         self.failure.subscribe()
     }
 
+    /// Note that chunk `chunk` cannot be read, as a lookup that meets it does: for
+    /// the startup replay, which reads the chunk files itself.
+    pub fn note_unreadable_chunk(
+        &self,
+        chunk: u64,
+        reason: String,
+        os_error: Option<i32>,
+    ) -> StorageFailure {
+        let failure = self.storage_failure_in(chunk, reason, os_error);
+        self.note_failure(&failure);
+        failure
+    }
+
+    fn note_failure(&self, failure: &StorageFailure) {
+        self.failure.send_if_modified(|noted| {
+            let first = noted.is_none();
+            if first {
+                warn!("{failure}");
+                *noted = Some(failure.clone());
+                self.remove_marker_after_failure();
+            }
+            first
+        });
+    }
+
     /// Every lookup returns through here, so that no reader can meet a damaged
     /// chunk without it being known. Haskell does the same where the reads of an
     /// open database meet: `withOpenState` closes it on an `UnexpectedFailure`
     /// (`ImmutableDB/Impl/State.hs`).
     fn noting_failure<T>(&self, found: Result<T, ImmutableDBError>) -> Result<T, ImmutableDBError> {
         if let Err(ImmutableDBError::UnreadableChunk(failure)) = &found {
-            self.failure.send_if_modified(|noted| {
-                let first = noted.is_none();
-                if first {
-                    warn!("{failure}");
-                    *noted = Some(failure.clone());
-                    self.remove_marker_after_failure();
-                }
-                first
-            });
+            self.note_failure(failure);
         }
         found
     }
@@ -2956,14 +2973,23 @@ impl ImmutableDB {
 
     /// The error for something in chunk `chunk` that cannot be read.
     fn unreadable(&self, chunk: u64, reason: String, os_error: Option<i32>) -> ImmutableDBError {
+        ImmutableDBError::UnreadableChunk(self.storage_failure_in(chunk, reason, os_error))
+    }
+
+    fn storage_failure_in(
+        &self,
+        chunk: u64,
+        reason: String,
+        os_error: Option<i32>,
+    ) -> StorageFailure {
         let meta = self.chunks.iter().rev().find(|c| c.chunk_num == chunk);
-        ImmutableDBError::UnreadableChunk(StorageFailure {
+        StorageFailure {
             chunk,
             first_slot: meta.map_or(0, |c| c.first_slot),
             last_slot: meta.map_or(0, |c| c.last_slot),
             reason,
             os_error,
-        })
+        }
     }
 
     /// The `bytes` read for the block `hash`, checked against its CRC32 if one

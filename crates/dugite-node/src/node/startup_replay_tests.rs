@@ -296,7 +296,7 @@ pub(super) fn copy_crash_image(src: &std::path::Path, dst: &std::path::Path) {
 // ---------------------------------------------------------------------------
 
 /// [`extend`], returning the block's bytes too.
-async fn extend_with_bytes(
+pub(super) async fn extend_with_bytes(
     h: &mut Harness,
     from_slot: u64,
     block_no: u64,
@@ -366,7 +366,10 @@ async fn crash_image_with_the_ledger_behind() -> (
 }
 
 /// The chunk file under `db` that holds `bytes`, and where.
-fn find_in_chunk_files(db: &std::path::Path, bytes: &[u8]) -> Option<(std::path::PathBuf, usize)> {
+pub(super) fn find_in_chunk_files(
+    db: &std::path::Path,
+    bytes: &[u8],
+) -> Option<(std::path::PathBuf, usize)> {
     for entry in std::fs::read_dir(db.join("immutable")).expect("immutable dir") {
         let path = entry.expect("entry").path();
         if path.extension().and_then(|e| e.to_str()) != Some("chunk") {
@@ -461,7 +464,12 @@ async fn halt_message_after_corrupting_a_listed_block(record_crc: bool) -> Strin
     node.replay_ledger_from_storage(shutdown_rx).await;
 
     let halted = node.ledger_halted().expect("the node must halt");
-    assert!(halted.contains("does not decode"), "{halted}");
+    let why = if record_crc {
+        ["ledger halted: ", "does not decode"]
+    } else {
+        ["storage failure: ", "is damaged"]
+    };
+    assert!(why.iter().all(|w| halted.contains(w)), "{halted}");
     let (slot, hash, _) = &past[bad - 1];
     assert_eq!(
         node.ledger_state.read().await.tip.point,

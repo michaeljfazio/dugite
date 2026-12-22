@@ -1753,6 +1753,17 @@ impl ChainDB {
         self.immutable.storage_failure()
     }
 
+    /// See [`ImmutableDB::note_unreadable_chunk`].
+    pub fn note_unreadable_chunk(
+        &self,
+        chunk: u64,
+        reason: String,
+        os_error: Option<i32>,
+    ) -> StorageFailure {
+        self.immutable
+            .note_unreadable_chunk(chunk, reason, os_error)
+    }
+
     /// Get the ImmutableDB directory path.
     pub fn immutable_dir(&self) -> Option<&Path> {
         Some(self.immutable.dir())

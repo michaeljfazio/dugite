@@ -292,7 +292,8 @@ CRC32 mismatch at offset 1048576: expected 305419896, got 2596069104. Shutting d
 
 The node read a block it has stored, for a peer, a client or itself, and could
 not: a file-system error, a missing file, a damaged index, or a block that does
-not match its checksum. It shuts down, as cardano-node does. Going on would mean
+not match its checksum. The replay of the ledger at startup reads every block it
+applies the same way. The node shuts down, as cardano-node does. Going on would mean
 serving a chain with a hole in it. Asking for a block the node does not have
 never causes this.
 
