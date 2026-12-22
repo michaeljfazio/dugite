@@ -73,7 +73,7 @@ def main():
         # Crypto
         "blake2", "blake2b_simd", "sha2", "sha3",
         "ed25519-dalek", "curve25519-dalek", "blst", "k256",
-        "kes-summed-ed25519", "vrf_dalek",
+        "kes-summed-ed25519", "fiat-crypto",
         # Numerics
         "num-bigint", "num-rational", "dashu-int",
         # Storage
@@ -216,12 +216,10 @@ def main():
     lines.append("| zstd (C) | `zstd` / `zstd-sys` | Mithril snapshot decompression |")
     lines.append("| ring / aws-lc (C, asm) | rustls stack under `reqwest`, `tonic`, `mithril-client` | TLS |")
     lines.append("| libsecp256k1 (C) | **not used** | `dugite-uplc` deliberately uses pure-Rust `k256` instead of `secp256k1-sys` |")
-    lines.append("| libsodium | **not used** | VRF is pure Rust via a forked `curve25519-dalek` |")
+    lines.append("| libsodium | **not used** | VRF is pure Rust on `curve25519-dalek` and `fiat-crypto` |")
     lines.append("")
-    lines.append("Four dependencies are git-pinned rather than published to crates.io:")
-    lines.append("`vrf_dalek` and `curve25519-dalek-fork` (the IETF-03 VRF-compatible fork,")
-    lines.append("required for Praos leader election), plus `amaru-uplc` and `cddl`, which are")
-    lines.append("both development/conformance-only.")
+    lines.append("Two dependencies are git-pinned rather than published to crates.io:")
+    lines.append("`amaru-uplc` and `cddl`, which are both development/conformance-only.")
 
     print("\n".join(lines))
 
