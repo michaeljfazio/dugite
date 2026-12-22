@@ -9576,6 +9576,10 @@ impl Node {
         // stored nor blacklisted, or the honest copy is refused afterwards. A
         // block that does not connect yet is checked when it is applied
         // (`validate_peer_header_full`), where the stored copy is removed.
+        //
+        // For a block that extends the tip, this check is the only thing that
+        // keeps a wrongly tagged copy from ChainSync followers: once stored it is
+        // on the selected chain, and served, until the later check removes it.
         {
             let ls = self.ledger_state.read().await;
             let connects = match ls.tip.point.hash() {

@@ -292,6 +292,42 @@ async fn followers_of_a_discarded_copy_go_back_to_its_parent() {
     assert_eq!(f[0].next().await, forward_to(block));
 }
 
+/// A peer's block with a wrong era tag that extends the tip never gets onto the chain followers
+/// are served from. Such a stay may be too short for a follower to notice, but leaving the chain
+/// is always announced: with the era checks off (the control) it is, with them on it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_with_a_wrong_era_tag_is_never_on_the_chain_followers_see() {
+    for checks_off in [true, false] {
+        let mut h = Harness::new(10).await;
+        let parent = h.bootstrap(Era::Conway, 10).await;
+        let ch = open_channels(&mut h);
+        let mut cuts = ch.rollbacks.subscribe();
+        let (slot, honest) = h
+            .honest_leader_block(Era::Conway, 10, parent.0 + 1, parent.0 + 100, 2, parent.1)
+            .await;
+        let block = (slot, *h.decode(&honest).unwrap().hash());
+
+        h.node.skip_era_checks_for_test = checks_off;
+        h.deliver(&retag(&honest, 6)).await;
+        h.node.skip_era_checks_for_test = false;
+        assert_eq!(store_tip(&h.node.chain_db).await, parent);
+        let left: Vec<[u8; 32]> = cuts
+            .try_recv()
+            .map(|cut| cut.dropped.to_vec())
+            .unwrap_or_default();
+        if checks_off {
+            assert_eq!(left, [*block.1.as_bytes()], "control: it was on the chain");
+            continue;
+        }
+        assert!(left.is_empty(), "the wrongly tagged copy was on the chain");
+
+        let mut follower = Follower::at(&h, &ch, parent).await;
+        assert_eq!(follower.next().await, Reply::Await);
+        h.deliver(&honest).await;
+        assert_eq!(follower.reply().await, forward_to(block));
+    }
+}
+
 /// The node's block provider, which also says when a server is about to look its cursor up.
 struct Watched {
     inner: ChainDBBlockProvider,
