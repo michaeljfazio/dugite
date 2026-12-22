@@ -14339,6 +14339,8 @@ mod mempool_timeout_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]
+mod pool_metadata_hash_tests;
+#[cfg(test)]
 mod pulser_wire_tests;
 #[cfg(test)]
 mod required_signer_form_tests;

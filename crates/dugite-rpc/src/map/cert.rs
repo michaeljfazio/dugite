@@ -225,7 +225,7 @@ fn relay_to_proto(r: &Relay) -> pb::Relay {
 fn pool_metadata_to_proto(m: &PoolMetadata) -> pb::PoolMetadata {
     pb::PoolMetadata {
         url: m.url.clone(),
-        hash: hash_bytes(&m.hash),
+        hash: m.hash.clone(),
     }
 }
 
@@ -370,7 +370,7 @@ mod tests {
             }],
             pool_metadata: Some(PoolMetadata {
                 url: "https://example.com/pool.json".into(),
-                hash: Hash32::from_bytes([0xDD; 32]),
+                hash: vec![0xDD; 32],
             }),
         };
         let cert = Certificate::PoolRegistration(params);
