@@ -3338,6 +3338,13 @@ impl Node {
             args.config.checkpoints_file_hash.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("CheckpointsFile: {e}"))?;
+        if let Some(file) = &args.config.checkpoints_file {
+            info!(
+                file,
+                count = checkpoints.len(),
+                "Loaded lightweight checkpoints"
+            );
+        }
         consensus.set_checkpoints(checkpoints);
 
         // Build the HFC era history state machine from genesis parameters.
@@ -5581,40 +5588,52 @@ impl Node {
                             // ── Step 0: block forging ─────────────────────────────
                             // Not for a signal that arrived during startup, when
                             // it is `NotEffective`.
-                            if held.is_none() {
+                            let during_startup = held.is_some();
+                            if !during_startup {
                                 forging_reloader.reload().await;
                             }
 
-                            // Not again for a signal whose topology the node
-                            // has started with.
-                            if held != Some(startup_sighup::Held::Config) {
-                                info!(
-                                    path = %topology_path.display(),
-                                    "SIGHUP received — reloading topology"
-                                );
-
-                                // ── Step 1: topology reload ───────────────────────────
-                                match crate::topology::Topology::load(&topology_path) {
-                                    Ok(mut new_topology) => {
-                                        if new_topology
-                                            .discard_bootstrap_peers_in_genesis(genesis_for_sighup)
-                                        {
-                                            warn!(
-                                                "{}",
-                                                crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS
-                                            );
-                                        }
-                                        add_reloaded_topology_peers(
-                                            &pm_for_sighup,
-                                            &public_roots_for_sighup,
-                                            &new_topology,
-                                        )
-                                        .await;
-                                        live_topology = new_topology;
+                            // ── Step 1: topology reload ───────────────────────────
+                            // Not again for a signal whose topology the node has
+                            // started with. For one that came later in startup,
+                            // the topology read when it arrived.
+                            let reread = match held {
+                                Some(startup_sighup::Held::Config) => None,
+                                Some(startup_sighup::Held::All(topology)) => {
+                                    info!("Using the topology read at the SIGHUP during startup");
+                                    Some(topology)
+                                }
+                                None => {
+                                    info!(
+                                        path = %topology_path.display(),
+                                        "SIGHUP received — reloading topology"
+                                    );
+                                    Some(
+                                        crate::topology::Topology::load(&topology_path)
+                                            .inspect_err(|e| {
+                                                error!("Failed to reload topology: {e}")
+                                            })
+                                            .ok(),
+                                    )
+                                }
+                            };
+                            if let Some(new_topology) = reread {
+                                if let Some(mut new_topology) = new_topology {
+                                    if new_topology
+                                        .discard_bootstrap_peers_in_genesis(genesis_for_sighup)
+                                    {
+                                        warn!(
+                                            "{}",
+                                            crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS
+                                        );
                                     }
-                                    Err(e) => {
-                                        error!("Failed to reload topology: {e}");
-                                    }
+                                    add_reloaded_topology_peers(
+                                        &pm_for_sighup,
+                                        &public_roots_for_sighup,
+                                        &new_topology,
+                                    )
+                                    .await;
+                                    live_topology = new_topology;
                                 }
                                 // The peer snapshot is reread after the topology,
                                 // from the topology in force.
@@ -5628,7 +5647,7 @@ impl Node {
                             }
 
                             // ── Step 2: full NodeConfig reload ────────────────────
-                            if held.is_some() {
+                            if during_startup {
                                 info!(
                                     path = %config_path.display(),
                                     "Reloading node config for the SIGHUP received during startup"
