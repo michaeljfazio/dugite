@@ -564,7 +564,14 @@ fn main() {
         args.start_slot, end_slot, args.block_count
     );
     let t_collect = Instant::now();
-    let raw_blocks: Vec<Vec<u8>> = immutable.get_blocks_in_slot_range(args.start_slot, end_slot);
+    let raw_blocks: Vec<Vec<u8>> =
+        match immutable.get_blocks_in_slot_range(args.start_slot, end_slot) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                eprintln!("[apply_bench] ERROR reading blocks: {e}");
+                std::process::exit(1);
+            }
+        };
     eprintln!(
         "[apply_bench] Fetched {} blocks in {:.1}s",
         raw_blocks.len(),

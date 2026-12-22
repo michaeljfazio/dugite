@@ -408,3 +408,69 @@ fn a_failed_primary_index_write_loses_no_block_and_is_retried() {
     drop(db);
     assert_whole_chain_visible(&open(dir.path(), 10), &chain, "reopened");
 }
+
+/// A chunk whose index lost its last entry, or whose bytes changed, is an error
+/// as well: the lookups must not step over the block that is missing.
+#[test]
+fn a_damaged_chunk_is_an_error_not_a_hole() {
+    for damage in ["index", "bytes"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = open(dir.path(), 10);
+        let chain: Vec<B> = (1..=70).map(|n| main_block(n, n * 5)).collect();
+        add_all(&mut db, hash(0), &chain);
+        assert_eq!(db.flush_to_immutable_batch_retain(10, 60).unwrap(), 60);
+        // Blocks 20..=39 are in chunk 1; block 39 is its last one.
+        let (b38, b39) = (&chain[37], &chain[38]);
+        if damage == "index" {
+            let path = dir.path().join("immutable/00001.secondary");
+            let len = std::fs::metadata(&path).unwrap().len();
+            let file = std::fs::OpenOptions::new().write(true).open(&path);
+            file.unwrap().set_len(len - 56).unwrap();
+        } else {
+            let path = dir.path().join("immutable/00001.chunk");
+            let mut bytes = std::fs::read(&path).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            std::fs::write(&path, bytes).unwrap();
+        }
+        assert!(
+            db.get_next_block_after_point(SlotNo(b38.slot), &b38.hash)
+                .is_err(),
+            "{damage}: the block after 38 by point"
+        );
+        assert!(
+            db.get_next_block_after_slot(SlotNo(b38.slot)).is_err(),
+            "{damage}: the block after 38 by slot"
+        );
+        assert!(
+            db.get_blocks_in_slot_range(SlotNo(b38.slot), SlotNo(b39.slot))
+                .is_err(),
+            "{damage}: a range over the block"
+        );
+    }
+}
+
+/// A flush that fails half-way moves the blocks before the failure and no other:
+/// every lookup returns each block once, and the next flush goes on from there.
+#[test]
+fn a_flush_that_failed_half_way_leaves_each_block_in_one_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = open(dir.path(), 10);
+    let chain: Vec<B> = (1..=40).map(|n| main_block(n, n * 5)).collect();
+    add_all(&mut db, hash(0), &chain);
+    // Block 20, at slot 100, needs chunk 0 finalised, which fails.
+    let primary = dir.path().join("immutable/00000.primary");
+    std::fs::create_dir(&primary).unwrap();
+    for attempt in 1..=2 {
+        assert!(db.flush_to_immutable_batch_retain(10, 50).is_err());
+        assert_whole_chain_visible(&db, &chain, &format!("failed flush {attempt}"));
+        assert_eq!(db.volatile_block_count(), 21);
+        assert_eq!(
+            db.count_selected_blocks_in_slot_range(0, 1_000).unwrap(),
+            chain.len()
+        );
+    }
+    std::fs::remove_dir(&primary).unwrap();
+    assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 11);
+    assert_eq!(db.volatile_block_count(), 10);
+    assert_whole_chain_visible(&db, &chain, "after the next flush");
+}

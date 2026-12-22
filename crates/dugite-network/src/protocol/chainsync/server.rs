@@ -248,6 +248,7 @@ mod tests {
         ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
     };
     use super::*;
+    use crate::{BlockLookupError, ServedBlock};
     use bytes::Bytes;
     use minicbor::Encoder;
     use tokio::sync::mpsc;
@@ -1414,7 +1415,10 @@ mod tests {
         fn get_tip(&self) -> crate::TipInfo {
             self.store.get_tip()
         }
-        fn get_next_block_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        fn get_next_block_after_slot(
+            &self,
+            slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             if let Some(race) = self.after_lookup.lock().unwrap().take() {
                 race(&self.store);
             }

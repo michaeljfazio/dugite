@@ -16,7 +16,7 @@ use dugite_network::protocol::chainsync::server::ChainSyncServer;
 use dugite_network::protocol::{
     PROTOCOL_N2N_KEEPALIVE as KEEPALIVE, PROTOCOL_N2N_PEERSHARING as PEERSHARING,
 };
-use dugite_network::{BlockProvider, MuxChannel, TipInfo};
+use dugite_network::{BlockLookupError, BlockProvider, MuxChannel, ServedBlock, TipInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 
@@ -680,11 +680,11 @@ impl BlockProvider for NoBlocks {
             block_number: 0,
         }
     }
-    fn get_next_block_after_slot(&self, _: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
-        None
+    fn get_next_block_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
+        Ok(None)
     }
-    fn get_block_at_or_after_slot(&self, _: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
-        None
+    fn get_block_at_or_after_slot(&self, _: u64) -> Result<Option<ServedBlock>, BlockLookupError> {
+        Ok(None)
     }
 }
 

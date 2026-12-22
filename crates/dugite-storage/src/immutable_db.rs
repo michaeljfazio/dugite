@@ -7,7 +7,19 @@
 //!
 //! On startup, builds an in-memory hash index from secondary index files.
 //! Slot-based queries use binary search over per-chunk metadata followed
-//! by a secondary index scan within the target chunk.
+//! by a binary search of the target chunk's secondary index.
+//!
+//! ## The chunk being written
+//!
+//! Every appended block is visible to every lookup at once, in chain order: a
+//! chunk is in the per-chunk metadata from its first block on, and its entries
+//! are read from memory while it is written, from its `.secondary` file once it
+//! is finished ([`ChunkIndex`]). cardano-node has the same single source: the
+//! index cache always holds the current chunk, and "by appending to the current
+//! chunk through the cache, we are sure the current chunk info is never stale"
+//! (ouroboros-consensus 5.5.0.0 `ImmutableDB/Impl/Index/Cache.hs` L177-184).
+//! What cannot be read is an error, never a block left out: cardano-node throws
+//! too (`Cache.hs` `readEntries`, `Iterator.hs` `extractBlockComponent`).
 //!
 //! ## I/O backends
 //!
@@ -53,6 +65,14 @@ pub enum ImmutableDBError {
          damaged chunk files manually"
     )]
     InconsistentChunk { chunk: u64, reason: String },
+    /// A chunk of the open database cannot be read. The lookup has no answer:
+    /// leaving the chunk out would return a chain with a hole in it.
+    #[error("cannot read chunk {chunk:05} of the ImmutableDB: {reason}")]
+    UnreadableChunk { chunk: u64, reason: String },
+    /// The cursor's block is stored, but not at the cursor's slot, so it has no
+    /// place to continue from.
+    #[error("block {hash} is in the ImmutableDB but not at slot {slot}")]
+    NotAtSlot { slot: u64, hash: String },
 }
 
 /// Clean-shutdown marker file name (issue #928).
@@ -82,11 +102,112 @@ fn read_be_u64(data: &[u8]) -> Option<u64> {
 }
 
 /// Per-chunk metadata for slot-based lookups.
+///
+/// There is one for every chunk that holds a block, the chunk being written
+/// included: `append_block` updates it with each block.
 #[derive(Debug, Clone)]
 struct ChunkMeta {
     chunk_num: u64,
     first_slot: u64,
     last_slot: u64,
+}
+
+/// A block found by a slot or point lookup: its slot, hash and bytes.
+pub type FoundBlock = (u64, Hash32, Vec<u8>);
+
+/// The secondary index of one chunk, in chain order.
+struct ChunkIndex<'a> {
+    chunk_num: u64,
+    /// See [`ImmutableDB::chunk_size`].
+    chunk_size: Option<u64>,
+    entries: ChunkEntries<'a>,
+    /// Offset at which the chunk's last block ends.
+    data_end: u64,
+}
+
+enum ChunkEntries<'a> {
+    /// The chunk being written. Its files are not consulted: the end of the
+    /// chunk file is behind the writer's buffer.
+    Open(&'a [SecondaryEntry]),
+    /// The content of a finished chunk's `.secondary` file.
+    Finished(Vec<u8>),
+}
+
+impl ChunkIndex<'_> {
+    fn len(&self) -> usize {
+        match &self.entries {
+            ChunkEntries::Open(entries) => entries.len(),
+            ChunkEntries::Finished(data) => data.len() / SECONDARY_ENTRY_SIZE,
+        }
+    }
+
+    /// Eight bytes at `at` of entry `i` of a finished chunk.
+    fn word(data: &[u8], i: usize, at: usize) -> u64 {
+        let start = i * SECONDARY_ENTRY_SIZE + at;
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&data[start..start + 8]);
+        u64::from_be_bytes(word)
+    }
+
+    fn slot(&self, i: usize) -> u64 {
+        match &self.entries {
+            ChunkEntries::Open(entries) => entries[i].slot,
+            ChunkEntries::Finished(data) => ImmutableDB::entry_slot(
+                self.chunk_size,
+                self.chunk_num,
+                Self::word(data, i, 48),
+                i == 0,
+            ),
+        }
+    }
+
+    fn hash(&self, i: usize) -> Hash32 {
+        match &self.entries {
+            ChunkEntries::Open(entries) => Hash32::from_bytes(entries[i].header_hash),
+            ChunkEntries::Finished(data) => {
+                let start = i * SECONDARY_ENTRY_SIZE + 16;
+                let mut hash = [0u8; 32];
+                hash.copy_from_slice(&data[start..start + 32]);
+                Hash32::from_bytes(hash)
+            }
+        }
+    }
+
+    fn block_offset(&self, i: usize) -> u64 {
+        match &self.entries {
+            ChunkEntries::Open(entries) => entries[i].block_offset,
+            ChunkEntries::Finished(data) => Self::word(data, i, 0),
+        }
+    }
+
+    /// Where the bytes of block `i` are: up to the next block, or to the end of
+    /// the chunk's data.
+    fn location(&self, i: usize) -> BlockLocation {
+        BlockLocation {
+            chunk_num: self.chunk_num,
+            block_offset: self.block_offset(i),
+            block_end: if i + 1 < self.len() {
+                self.block_offset(i + 1)
+            } else {
+                self.data_end
+            },
+        }
+    }
+
+    /// Position of the first entry whose slot is not `before`. Slots do not
+    /// decrease along the entries.
+    fn partition_point(&self, before: impl Fn(u64) -> bool) -> usize {
+        let (mut low, mut high) = (0, self.len());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if before(self.slot(mid)) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        low
+    }
 }
 
 /// Active chunk being written to.
@@ -372,6 +493,18 @@ impl ImmutableDB {
         dir: &Path,
         config: &ImmutableConfig,
     ) -> Result<Self, ImmutableDBError> {
+        Self::scan(dir, config, None)
+    }
+
+    /// Open the chunk files for reading. With a `chunk_size`, the slot of a
+    /// Byron EBB is recovered from its epoch number (see [`Self::entry_slot`]),
+    /// so that the chunk ranges and the tip hold when an EBB is the only block
+    /// of the last chunk.
+    fn scan(
+        dir: &Path,
+        config: &ImmutableConfig,
+        chunk_size: Option<u64>,
+    ) -> Result<Self, ImmutableDBError> {
         debug!(dir = %dir.display(), index_type = ?config.index_type, "Opening ImmutableDB");
 
         // #926/#928: make on-disk state self-consistent (or refuse) before
@@ -494,7 +627,8 @@ impl ImmutableDB {
             let mut last_slot = 0u64;
 
             for i in 0..entries.len() {
-                let (block_offset, header_hash, slot, checksum) = entries[i];
+                let (block_offset, header_hash, block_or_ebb, checksum) = entries[i];
+                let slot = Self::entry_slot(chunk_size, chunk_num, block_or_ebb, i == 0);
                 let block_end = if i + 1 < entries.len() {
                     entries[i + 1].0
                 } else {
@@ -1176,23 +1310,13 @@ impl ImmutableDB {
             }
         }
         let loc = self.block_index.lookup(hash)?;
-        let cbor = self.read_block_at(&loc)?;
-
-        // Verify CRC32 if we have a stored checksum
-        if let Some(&expected_crc) = self.checksums.get(hash) {
-            let actual_crc = crc32fast::hash(&cbor);
-            if actual_crc != expected_crc {
-                warn!(
-                    hash = %hash.to_hex(),
-                    expected = expected_crc,
-                    actual = actual_crc,
-                    "CRC32 mismatch for block — rejecting corrupted data"
-                );
-                return None;
+        match self.read_block_at(hash, &loc) {
+            Ok(cbor) => Some(cbor),
+            Err(e) => {
+                warn!(hash = %hash.to_hex(), error = %e, "ImmutableDB: block unreadable");
+                None
             }
         }
-
-        Some(cbor)
     }
 
     /// Check if a block exists by header hash.
@@ -1341,376 +1465,222 @@ impl ImmutableDB {
         Ok(())
     }
 
-    /// Get the first block strictly after `after_slot`.
+    /// The index of a chunk in `chunks`.
     ///
-    /// Uses binary search on chunk metadata to find the starting chunk,
-    /// then scans the secondary index within that chunk.
-    pub fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, Hash32, Vec<u8>)> {
-        // Find the first chunk whose last_slot > after_slot
-        let start_idx = self.chunks.partition_point(|c| c.last_slot <= after_slot);
-
-        for chunk_meta in &self.chunks[start_idx..] {
-            let secondary_path = self
-                .dir
-                .join(format!("{:05}.secondary", chunk_meta.chunk_num));
-            let secondary_data = match fs::read(&secondary_path) {
-                Ok(data) => data,
-                Err(_) => continue,
-            };
-
-            let chunk_path = self.dir.join(format!("{:05}.chunk", chunk_meta.chunk_num));
-            let chunk_len = match chunk_path.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue,
-            };
-
-            let mut pos = 0;
-            while pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                let data = &secondary_data[pos..];
-                let block_offset = match read_be_u64(&data[0..8]) {
-                    Some(v) => v,
-                    None => {
-                        pos += SECONDARY_ENTRY_SIZE;
-                        continue;
-                    }
+    /// The chunk being written is read from memory, so stepping through it
+    /// neither reads nor copies its index.
+    fn chunk_index(&self, meta: &ChunkMeta) -> Result<ChunkIndex<'_>, ImmutableDBError> {
+        let chunk_num = meta.chunk_num;
+        let (entries, data_end) = match self.active_chunk.as_ref() {
+            Some(active) if active.chunk_num == chunk_num => (
+                ChunkEntries::Open(&active.secondary_entries),
+                active.current_offset,
+            ),
+            _ => {
+                let unreadable = |ext: &str, e: std::io::Error| ImmutableDBError::UnreadableChunk {
+                    chunk: chunk_num,
+                    reason: format!(".{ext} file: {e}"),
                 };
-                let mut header_hash = [0u8; 32];
-                header_hash.copy_from_slice(&data[16..48]);
-                let slot = match read_be_u64(&data[48..56]) {
-                    Some(v) => self.entry_slot(chunk_meta.chunk_num, v, pos == 0),
-                    None => {
-                        pos += SECONDARY_ENTRY_SIZE;
-                        continue;
-                    }
-                };
-
-                if slot > after_slot {
-                    // Compute block end from next entry or chunk length.
-                    // Only read the next entry's offset if a full entry exists
-                    // (not just trailing garbage bytes).
-                    let next_pos = pos + SECONDARY_ENTRY_SIZE;
-                    let block_end = if next_pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                        read_be_u64(&secondary_data[next_pos..next_pos + 8]).unwrap_or(chunk_len)
-                    } else {
-                        chunk_len
-                    };
-
-                    let loc = BlockLocation {
-                        chunk_num: chunk_meta.chunk_num,
-                        block_offset,
-                        block_end,
-                    };
-                    if let Some(cbor) = self.read_block_at(&loc) {
-                        return Some((slot, Hash32::from_bytes(header_hash), cbor));
-                    }
-                }
-
-                pos += SECONDARY_ENTRY_SIZE;
+                let path = |ext: &str| self.dir.join(format!("{chunk_num:05}.{ext}"));
+                let data = fs::read(path("secondary")).map_err(|e| unreadable("secondary", e))?;
+                let end = fs::metadata(path("chunk")).map_err(|e| unreadable("chunk", e))?;
+                (ChunkEntries::Finished(data), end.len())
             }
+        };
+        let index = ChunkIndex {
+            chunk_num,
+            chunk_size: self.chunk_size,
+            entries,
+            data_end,
+        };
+        // An index that ends below the chunk's last block has lost entries.
+        let last = index.len().checked_sub(1).map(|i| index.slot(i));
+        if last != Some(meta.last_slot) {
+            return Err(ImmutableDBError::UnreadableChunk {
+                chunk: chunk_num,
+                reason: format!(
+                    "its index ends at slot {last:?}, its last block is at slot {}",
+                    meta.last_slot
+                ),
+            });
         }
+        Ok(index)
+    }
 
-        None
+    /// Block `i` of a chunk.
+    fn indexed_block(
+        &self,
+        index: &ChunkIndex<'_>,
+        i: usize,
+    ) -> Result<FoundBlock, ImmutableDBError> {
+        let hash = index.hash(i);
+        let pending = self
+            .active_chunk
+            .as_ref()
+            .and_then(|active| active.pending_blocks.get(&hash));
+        let cbor = match pending {
+            Some(cbor) => cbor.clone(),
+            None => self.read_block_at(&hash, &index.location(i))?,
+        };
+        Ok((index.slot(i), hash, cbor))
+    }
+
+    /// The first block whose slot is not `before`, which must hold for a prefix
+    /// of the chain. `None`: it holds for the tip.
+    fn first_block_not(
+        &self,
+        before: impl Fn(u64) -> bool,
+    ) -> Result<Option<FoundBlock>, ImmutableDBError> {
+        let chunk = self.chunks.partition_point(|c| before(c.last_slot));
+        let Some(meta) = self.chunks.get(chunk) else {
+            return Ok(None);
+        };
+        let index = self.chunk_index(meta)?;
+        let i = index.partition_point(before);
+        self.indexed_block(&index, i).map(Some)
+    }
+
+    /// Get the first block strictly after `after_slot`. `None`: the tip is not
+    /// after it.
+    pub fn get_next_block_after_slot(
+        &self,
+        after_slot: u64,
+    ) -> Result<Option<FoundBlock>, ImmutableDBError> {
+        self.first_block_not(|slot| slot <= after_slot)
     }
 
     /// Get the chain-order successor of the block identified by `(slot, hash)`.
+    /// `None`: that block is the tip.
     ///
     /// A Byron Epoch Boundary Block (EBB) shares its absolute slot with the
     /// first main block of the epoch, so a slot-only cursor
-    /// ([`get_next_block_after_slot`]) cannot step from the EBB to the
+    /// ([`Self::get_next_block_after_slot`]) cannot step from the EBB to the
     /// same-slot main block — it would skip it.  This point-aware lookup
     /// locates the entry for `(slot, hash)` in the secondary index and
     /// returns the NEXT entry in chain order (same chunk, or the first entry
-    /// of a following chunk), mirroring cardano-node's by-point iterators
+    /// of the following chunk), mirroring cardano-node's by-point iterators
     /// (`Ouroboros.Consensus.Storage.ImmutableDB.Impl.getSlotInfo`
     /// disambiguates same-slot EBB/main pairs by header hash).
     ///
-    /// When `(slot, hash)` is not found (fork block, volatile-only cursor,
-    /// or stale hash), falls back to the strict `slot >` lookup, which is
-    /// the pre-existing behavior.
+    /// A stored block that is not at `slot` is an error: it is not the tip, and
+    /// there is no place to continue from. For a hash that is not stored (fork
+    /// block, volatile-only cursor) the answer is the strict `slot >` lookup.
     pub fn get_next_block_after_point(
         &self,
         slot: u64,
         hash: &Hash32,
-    ) -> Option<(u64, Hash32, Vec<u8>)> {
-        // Chunks are chain-ordered with non-decreasing slots; the cursor
-        // entry lives in the first chunk whose last_slot >= slot.
-        let start_idx = self.chunks.partition_point(|c| c.last_slot < slot);
-
-        // True once the cursor entry has been located — the next valid
-        // entry (possibly in a later chunk) is the result.
-        let mut serve_next = false;
-
-        for chunk_meta in &self.chunks[start_idx..] {
-            let secondary_path = self
-                .dir
-                .join(format!("{:05}.secondary", chunk_meta.chunk_num));
-            let secondary_data = match fs::read(&secondary_path) {
-                Ok(data) => data,
-                Err(_) => continue,
-            };
-
-            let chunk_path = self.dir.join(format!("{:05}.chunk", chunk_meta.chunk_num));
-            let chunk_len = match chunk_path.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue,
-            };
-
-            let mut pos = 0;
-            while pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                let data = &secondary_data[pos..];
-                let (Some(block_offset), Some(block_or_ebb)) =
-                    (read_be_u64(&data[0..8]), read_be_u64(&data[48..56]))
-                else {
-                    pos += SECONDARY_ENTRY_SIZE;
-                    continue;
-                };
-                let entry_slot = self.entry_slot(chunk_meta.chunk_num, block_or_ebb, pos == 0);
-
-                if serve_next {
-                    let next_pos = pos + SECONDARY_ENTRY_SIZE;
-                    let block_end = if next_pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                        read_be_u64(&secondary_data[next_pos..next_pos + 8]).unwrap_or(chunk_len)
-                    } else {
-                        chunk_len
-                    };
-                    let loc = BlockLocation {
-                        chunk_num: chunk_meta.chunk_num,
-                        block_offset,
-                        block_end,
-                    };
-                    let mut header_hash = [0u8; 32];
-                    header_hash.copy_from_slice(&data[16..48]);
-                    if let Some(cbor) = self.read_block_at(&loc) {
-                        return Some((entry_slot, Hash32::from_bytes(header_hash), cbor));
-                    }
-                    // Unreadable block — keep scanning (matches the slot
-                    // cursor's skip-on-read-failure behavior).
-                } else if entry_slot == slot && data[16..48] == *hash.as_bytes() {
-                    serve_next = true;
-                } else if entry_slot > slot {
-                    // Scanned past the cursor slot without finding the hash —
-                    // the cursor block is not in the immutable chain.
-                    return self.get_next_block_after_slot(slot);
+    ) -> Result<Option<FoundBlock>, ImmutableDBError> {
+        // The one chunk that can hold a block at `slot`: a same-slot pair is
+        // never split, both belong to the chunk that covers the slot.
+        let chunk = self.chunks.partition_point(|c| c.last_slot < slot);
+        if let Some(meta) = self.chunks.get(chunk) {
+            let index = self.chunk_index(meta)?;
+            let cursor = (index.partition_point(|s| s < slot)..index.len())
+                .take_while(|&i| index.slot(i) == slot)
+                .find(|&i| index.hash(i) == *hash);
+            if let Some(i) = cursor {
+                if i + 1 < index.len() {
+                    return self.indexed_block(&index, i + 1).map(Some);
                 }
-
-                pos += SECONDARY_ENTRY_SIZE;
+                let Some(next) = self.chunks.get(chunk + 1) else {
+                    return Ok(None);
+                };
+                return self.indexed_block(&self.chunk_index(next)?, 0).map(Some);
             }
         }
-
-        if serve_next {
-            // Cursor is the immutable tip — no successor here.
-            return None;
+        if self.has_block(hash) {
+            return Err(ImmutableDBError::NotAtSlot {
+                slot,
+                hash: hash.to_hex(),
+            });
         }
-        // Cursor slot beyond every chunk, or hash never seen.
         self.get_next_block_after_slot(slot)
     }
 
     /// Get the first block at or after a given slot (inclusive `>=` comparison).
     ///
-    /// Unlike [`get_next_block_after_slot`] which uses strict `>`, this method
-    /// includes blocks at exactly `slot`.  Used to serve the genesis EBB at
-    /// slot 0 when the ChainSync cursor is at Origin.
-    pub fn get_block_at_or_after_slot(&self, slot: u64) -> Option<(u64, Hash32, Vec<u8>)> {
-        // For slot 0, start from the very first chunk.
-        // For slot > 0, we can still use the partition_point optimisation but
-        // with a less-strict predicate: skip chunks whose last_slot < slot
-        // (not <=).
-        let start_idx = if slot == 0 {
-            0
-        } else {
-            self.chunks.partition_point(|c| c.last_slot < slot)
-        };
-
-        for chunk_meta in &self.chunks[start_idx..] {
-            let secondary_path = self
-                .dir
-                .join(format!("{:05}.secondary", chunk_meta.chunk_num));
-            let secondary_data = match fs::read(&secondary_path) {
-                Ok(data) => data,
-                Err(_) => continue,
-            };
-
-            let chunk_path = self.dir.join(format!("{:05}.chunk", chunk_meta.chunk_num));
-            let chunk_len = match chunk_path.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue,
-            };
-
-            let mut pos = 0;
-            while pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                let data = &secondary_data[pos..];
-                let block_offset = match read_be_u64(&data[0..8]) {
-                    Some(v) => v,
-                    None => {
-                        pos += SECONDARY_ENTRY_SIZE;
-                        continue;
-                    }
-                };
-                let mut header_hash = [0u8; 32];
-                header_hash.copy_from_slice(&data[16..48]);
-                let entry_slot = match read_be_u64(&data[48..56]) {
-                    Some(v) => self.entry_slot(chunk_meta.chunk_num, v, pos == 0),
-                    None => {
-                        pos += SECONDARY_ENTRY_SIZE;
-                        continue;
-                    }
-                };
-
-                // Inclusive: entry_slot >= slot (not strict >).
-                if entry_slot >= slot {
-                    let next_pos = pos + SECONDARY_ENTRY_SIZE;
-                    let block_end = if next_pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                        read_be_u64(&secondary_data[next_pos..next_pos + 8]).unwrap_or(chunk_len)
-                    } else {
-                        chunk_len
-                    };
-
-                    let loc = BlockLocation {
-                        chunk_num: chunk_meta.chunk_num,
-                        block_offset,
-                        block_end,
-                    };
-                    if let Some(cbor) = self.read_block_at(&loc) {
-                        return Some((entry_slot, Hash32::from_bytes(header_hash), cbor));
-                    }
-                }
-
-                pos += SECONDARY_ENTRY_SIZE;
-            }
-        }
-
-        None
+    /// Unlike [`Self::get_next_block_after_slot`] which uses strict `>`, this
+    /// method includes blocks at exactly `slot`.  Used to serve the genesis EBB
+    /// at slot 0 when the ChainSync cursor is at Origin.
+    pub fn get_block_at_or_after_slot(
+        &self,
+        slot: u64,
+    ) -> Result<Option<FoundBlock>, ImmutableDBError> {
+        self.first_block_not(|s| s < slot)
     }
 
     /// Get blocks in slot range `[from_slot, to_slot]` inclusive.
     ///
     /// Uses the batched [`ChunkReader::read_ranges`] API to read all
-    /// matching blocks from each chunk file in a single I/O operation
+    /// matching blocks from each finished chunk file in a single I/O operation
     /// when possible (e.g. io_uring submits all reads at once).
-    pub fn get_blocks_in_slot_range(&self, from_slot: u64, to_slot: u64) -> Vec<Vec<u8>> {
+    pub fn get_blocks_in_slot_range(
+        &self,
+        from_slot: u64,
+        to_slot: u64,
+    ) -> Result<Vec<Vec<u8>>, ImmutableDBError> {
         let mut result = Vec::new();
         let reader = chunk_reader::default_reader();
 
-        let start_idx = self.chunks.partition_point(|c| c.last_slot < from_slot);
-
-        for chunk_meta in &self.chunks[start_idx..] {
-            if chunk_meta.first_slot > to_slot {
-                break;
-            }
-
-            let secondary_path = self
-                .dir
-                .join(format!("{:05}.secondary", chunk_meta.chunk_num));
-            let chunk_path = self.dir.join(format!("{:05}.chunk", chunk_meta.chunk_num));
-
-            let secondary_data = match fs::read(&secondary_path) {
-                Ok(data) => data,
-                Err(_) => continue,
-            };
-            let chunk_len = match chunk_path.metadata() {
-                Ok(m) => m.len(),
-                Err(_) => continue,
-            };
-
-            // Parse all entries to get offsets and slots
-            let entry_count = secondary_data.len() / SECONDARY_ENTRY_SIZE;
-            let mut entries: Vec<(u64, u64)> = Vec::with_capacity(entry_count);
-            let mut pos = 0;
-            while pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                let data = &secondary_data[pos..];
-                let block_offset = match read_be_u64(&data[0..8]) {
-                    Some(v) => v,
-                    None => {
-                        pos += SECONDARY_ENTRY_SIZE;
-                        continue;
-                    }
-                };
-                let slot = match read_be_u64(&data[48..56]) {
-                    Some(v) => self.entry_slot(chunk_meta.chunk_num, v, pos == 0),
-                    None => {
-                        pos += SECONDARY_ENTRY_SIZE;
-                        continue;
-                    }
-                };
-                entries.push((block_offset, slot));
-                pos += SECONDARY_ENTRY_SIZE;
-            }
-
-            // Collect the (offset, length) ranges for blocks in the slot window.
-            let mut ranges: Vec<(u64, usize)> = Vec::new();
-            for i in 0..entries.len() {
-                let (block_offset, slot) = entries[i];
-                if slot < from_slot {
-                    continue;
+        for meta in self.chunks_in_slot_range(from_slot, to_slot) {
+            let index = self.chunk_index(meta)?;
+            let wanted = Self::entries_in_slot_range(&index, from_slot, to_slot);
+            if matches!(index.entries, ChunkEntries::Open(_)) {
+                for i in wanted {
+                    result.push(self.indexed_block(&index, i)?.2);
                 }
-                if slot > to_slot {
-                    break;
-                }
-
-                let block_end = if i + 1 < entries.len() {
-                    entries[i + 1].0
-                } else {
-                    chunk_len
-                };
-                if block_offset < block_end {
-                    ranges.push((block_offset, (block_end - block_offset) as usize));
-                }
+                continue;
             }
-
-            // Batch-read all selected ranges from this chunk file.
-            let batch = reader.read_ranges(&chunk_path, &ranges);
-            for block in batch.into_iter().flatten() {
-                result.push(block);
+            let hashes: Vec<Hash32> = wanted.clone().map(|i| index.hash(i)).collect();
+            let ranges = wanted
+                .map(|i| Self::byte_range(&index.location(i)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let chunk_path = self.dir.join(format!("{:05}.chunk", meta.chunk_num));
+            let mut blocks = reader.read_ranges(&chunk_path, &ranges).into_iter();
+            for (hash, range) in hashes.iter().zip(ranges) {
+                let bytes = blocks.next().flatten();
+                result.push(self.verified(hash, meta.chunk_num, range, bytes)?);
             }
         }
 
-        result
+        Ok(result)
+    }
+
+    /// The chunks that can hold a block in `[from_slot, to_slot]`.
+    fn chunks_in_slot_range(
+        &self,
+        from_slot: u64,
+        to_slot: u64,
+    ) -> impl Iterator<Item = &ChunkMeta> {
+        let start = self.chunks.partition_point(|c| c.last_slot < from_slot);
+        self.chunks[start..]
+            .iter()
+            .take_while(move |c| c.first_slot <= to_slot)
+    }
+
+    /// Positions of a chunk's entries with a slot in `[from_slot, to_slot]`.
+    fn entries_in_slot_range(
+        index: &ChunkIndex<'_>,
+        from_slot: u64,
+        to_slot: u64,
+    ) -> std::ops::Range<usize> {
+        let start = index.partition_point(|s| s < from_slot);
+        start..index.partition_point(|s| s <= to_slot).max(start)
     }
 
     /// Count the blocks in slot range `[from_slot, to_slot]` inclusive, from the secondary
-    /// indexes alone: no block body is read. A chunk whose secondary index is unreadable counts
-    /// as empty, as [`Self::get_blocks_in_slot_range`] treats it. Unlike that method it also counts
-    /// the chunk still being written, whose entries are in memory.
-    pub fn count_blocks_in_slot_range(&self, from_slot: u64, to_slot: u64) -> usize {
-        let start_idx = self.chunks.partition_point(|c| c.last_slot < from_slot);
-        let mut count = 0usize;
-        // The chunk being written is counted from memory below. It may ALSO be in `chunks` (a
-        // reopened tail chunk, or one `flush()` wrote out), with the same entries on disk.
-        let active_chunk_num = self.active_chunk.as_ref().map(|a| a.chunk_num);
-        for chunk_meta in &self.chunks[start_idx..] {
-            if chunk_meta.first_slot > to_slot {
-                break;
-            }
-            if Some(chunk_meta.chunk_num) == active_chunk_num {
-                continue;
-            }
-            let secondary_path = self
-                .dir
-                .join(format!("{:05}.secondary", chunk_meta.chunk_num));
-            let Ok(secondary_data) = fs::read(&secondary_path) else {
-                continue;
-            };
-            let mut pos = 0;
-            while pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-                let data = &secondary_data[pos..];
-                if let Some(v) = read_be_u64(&data[48..56]) {
-                    let slot = self.entry_slot(chunk_meta.chunk_num, v, pos == 0);
-                    if slot >= from_slot && slot <= to_slot {
-                        count += 1;
-                    }
-                }
-                pos += SECONDARY_ENTRY_SIZE;
-            }
+    /// indexes alone: no block body is read.
+    pub fn count_blocks_in_slot_range(
+        &self,
+        from_slot: u64,
+        to_slot: u64,
+    ) -> Result<usize, ImmutableDBError> {
+        let mut count = 0;
+        for meta in self.chunks_in_slot_range(from_slot, to_slot) {
+            let index = self.chunk_index(meta)?;
+            count += Self::entries_in_slot_range(&index, from_slot, to_slot).len();
         }
-        // The chunk being written: its entries are all in memory.
-        if let Some(active) = &self.active_chunk {
-            count += active
-                .secondary_entries
-                .iter()
-                .filter(|e| !e.is_ebb && e.slot >= from_slot && e.slot <= to_slot)
-                .count();
-        }
-        count
+        Ok(count)
     }
 
     /// Open an ImmutableDB for writing, appending to existing chunk files.
@@ -1752,7 +1722,7 @@ impl ImmutableDB {
             )));
         }
 
-        let mut db = Self::open_with_config(dir, config)?;
+        let mut db = Self::scan(dir, config, Some(chunk_size))?;
 
         // Entering write mode: the on-disk state is no longer known-clean
         // until the next graceful flush() (issue #928).
@@ -1911,8 +1881,8 @@ impl ImmutableDB {
         while gap_from < target {
             Self::write_empty_chunk(&self.dir, gap_from, chunk_size)?;
             // Deliberately NOT recorded in `chunks`: that vector is a list of
-            // chunks that HOLD blocks, kept sorted by slot, and four readers
-            // binary-search it with `partition_point(|c| c.last_slot < slot)`.
+            // chunks that HOLD blocks, kept sorted by slot, and every reader
+            // binary-searches it with `partition_point(|c| c.last_slot < slot)`.
             // An empty chunk has no slot range to sort by, and inserting a
             // sentinel range makes the predicate non-monotonic, at which point
             // `partition_point` may return any boundary and deep-history reads
@@ -2076,12 +2046,11 @@ impl ImmutableDB {
         Self::write_primary_index(dir, chunk_num, chunk_size, &[])
     }
 
-    /// Finalize the active chunk: fsync its data, write its primary index and
-    /// record its slot range. Leaves the DB with no active chunk.
+    /// Finalize the active chunk: fsync its data and write its primary index.
+    /// Leaves the DB with no active chunk, or, on an error, unchanged.
     fn finalize_active_chunk(&mut self, chunk_size: u64) -> Result<(), ImmutableDBError> {
-        let active = match self.active_chunk.take() {
-            Some(a) => a,
-            None => return Ok(()),
+        let Some(active) = self.active_chunk.as_ref() else {
+            return Ok(());
         };
 
         // Flush and fsync the chunk file, then the secondary index, then the
@@ -2090,18 +2059,14 @@ impl ImmutableDB {
         // blocks. The secondary entries were appended incrementally on every
         // append_block (issue #926), so the fsync makes them recoverable.
         //
-        // The durability handle keeps pointing at this chunk until the LAST
-        // step below succeeds: if any step fails, the error returns with the
-        // handle intact, so the next `make_durable` re-syncs this chunk or
-        // fails, and the VolatileDB refuses to drop the WAL entries of blocks
-        // that are not durable.
-        if let Err(e) = self.durability.make_durable() {
-            // Keep the chunk active, so a retry finalizes it again instead of
-            // starting a new chunk whose publish would replace the handle's
-            // pointer to this one.
-            self.active_chunk = Some(active);
-            return Err(e.into());
-        }
+        // The chunk stays the active one, and the durability handle keeps
+        // pointing at it, until the LAST step below succeeds. If any step
+        // fails, its blocks are still served from memory, the next
+        // `make_durable` re-syncs it or fails (so the VolatileDB refuses to drop
+        // the WAL entries of blocks that are not durable), and the next append
+        // finalizes it again: no chunk is left behind without its primary
+        // index, which cardano-node needs (#1751).
+        self.durability.make_durable()?;
 
         Self::write_primary_index(
             &self.dir,
@@ -2109,18 +2074,6 @@ impl ImmutableDB {
             chunk_size,
             &active.secondary_entries,
         )?;
-
-        // Upsert, never push: a chunk REOPENED for append across a restart
-        // already has an entry from `open()`, and pushing a second one makes
-        // `get_blocks_in_slot_range` scan the same secondary index twice and
-        // return every block in it twice. Restarting mid-chunk is the common
-        // case, not an edge case, since a chunk spans `10 * k` slots.
-        if let (Some(first), Some(last)) = (
-            active.secondary_entries.first(),
-            active.secondary_entries.last(),
-        ) {
-            Self::upsert_chunk_meta(&mut self.chunks, active.chunk_num, first.slot, last.slot);
-        }
 
         #[cfg(test)]
         if self.fail_finalize_for_test {
@@ -2134,14 +2087,20 @@ impl ImmutableDB {
         self.durability.clear();
 
         debug!(chunk = active.chunk_num, "ImmutableDB: chunk finalized");
+        self.active_chunk = None;
         Ok(())
     }
 
     /// Record a chunk's slot range, replacing any entry it already has.
     ///
-    /// `chunks` is kept sorted by slot because four readers binary-search it.
+    /// Upsert, never push: a chunk REOPENED for append across a restart already
+    /// has an entry from the open scan, and a second one would make a range
+    /// return its blocks twice.
+    ///
+    /// `chunks` is kept sorted by slot because every reader binary-searches it.
+    /// The chunk being written is the last one.
     fn upsert_chunk_meta(chunks: &mut Vec<ChunkMeta>, chunk_num: u64, first: u64, last: u64) {
-        if let Some(existing) = chunks.iter_mut().find(|c| c.chunk_num == chunk_num) {
+        if let Some(existing) = chunks.iter_mut().rev().find(|c| c.chunk_num == chunk_num) {
             existing.first_slot = first;
             existing.last_slot = last;
         } else {
@@ -2155,8 +2114,7 @@ impl ImmutableDB {
 
     /// Append a block to the active chunk.
     ///
-    /// Updates the in-memory hash index immediately so the block is
-    /// readable before the secondary index is flushed.
+    /// The block is visible to every lookup when this returns.
     ///
     /// `slot` is always the block's own slot, EBB or not.
     ///
@@ -2199,6 +2157,22 @@ impl ImmutableDB {
             .as_mut()
             .expect("roll_to_chunk installs an active chunk");
 
+        // The slot lookups binary-search the entries. An equal slot is the main
+        // block of a Byron EBB. cardano-node refuses a block that is not newer
+        // than its tip as well (`AppendBlockNotNewerThanTipError`).
+        if let Some(last) = active.secondary_entries.last() {
+            if slot < last.slot {
+                return Err(ImmutableDBError::InconsistentChunk {
+                    chunk: target,
+                    reason: format!(
+                        "a block at slot {slot} would follow the block at slot {} — \
+                         blocks must be appended in slot order",
+                        last.slot
+                    ),
+                });
+            }
+        }
+
         let block_offset = active.current_offset;
         active
             .chunk_file
@@ -2227,6 +2201,12 @@ impl ImmutableDB {
         (&*active.secondary_file).write_all(&entry.encode(active.chunk_num))?;
         active.secondary_entries.push(entry);
         active.pending_blocks.insert(*hash, cbor.to_vec());
+        Self::upsert_chunk_meta(
+            &mut self.chunks,
+            active.chunk_num,
+            active.secondary_entries[0].slot,
+            slot,
+        );
 
         // Update index for immediate reads
         let block_end = active.current_offset;
@@ -2336,15 +2316,6 @@ impl ImmutableDB {
             chunk_size,
             &active.secondary_entries,
         )?;
-
-        // Update chunk metadata (replace existing entry for this chunk if present)
-        if let (Some(first), Some(last)) = (
-            active.secondary_entries.first(),
-            active.secondary_entries.last(),
-        ) {
-            let (chunk_num, first_slot, last_slot) = (active.chunk_num, first.slot, last.slot);
-            Self::upsert_chunk_meta(&mut self.chunks, chunk_num, first_slot, last_slot);
-        }
 
         // Persist tip metadata
         if self.tip_slot > 0 {
@@ -2520,28 +2491,20 @@ impl ImmutableDB {
             let Some(chunk_meta) = self.chunks.get(idx) else {
                 continue;
             };
-            let secondary_path = self
-                .dir
-                .join(format!("{:05}.secondary", chunk_meta.chunk_num));
-            let secondary_data = match fs::read(&secondary_path) {
-                Ok(data) => data,
-                Err(_) => continue,
-            };
-            if secondary_data.len() < SECONDARY_ENTRY_SIZE {
-                continue;
-            }
-            // Read the LAST entry in the secondary index — that's the chunk's
-            // tip block.
-            let last_entry_offset =
-                (secondary_data.len() / SECONDARY_ENTRY_SIZE - 1) * SECONDARY_ENTRY_SIZE;
-            let data = &secondary_data[last_entry_offset..];
-            let mut header_hash = [0u8; 32];
-            header_hash.copy_from_slice(&data[16..48]);
-            if let Some(slot) = read_be_u64(&data[48..56]) {
-                let hash = Hash32::from_bytes(header_hash);
-                if !points.iter().any(|(s, h)| *s == slot && *h == hash) {
-                    points.push((slot, hash));
+            // Points offered to a peer: one that cannot be read is one anchor
+            // less, not a hole in what is served.
+            let index = match self.chunk_index(chunk_meta) {
+                Ok(index) => index,
+                Err(e) => {
+                    warn!(error = %e, "ImmutableDB: no intersection point from this chunk");
+                    continue;
                 }
+            };
+            // The LAST entry is the chunk's tip block.
+            let last = index.len() - 1;
+            let point = (index.slot(last), index.hash(last));
+            if !points.contains(&point) {
+                points.push(point);
             }
         }
         points
@@ -2570,8 +2533,13 @@ impl ImmutableDB {
     /// Returns the raw value when the chunk size is unknown (a read-only open),
     /// which is what every reader did unconditionally before #1081 — including
     /// for the cardano-node-written Byron chunks a Mithril bootstrap installs.
-    fn entry_slot(&self, chunk_num: u64, block_or_ebb: u64, is_first_entry: bool) -> u64 {
-        match self.chunk_size {
+    fn entry_slot(
+        chunk_size: Option<u64>,
+        chunk_num: u64,
+        block_or_ebb: u64,
+        is_first_entry: bool,
+    ) -> u64 {
+        match chunk_size {
             Some(cs) if is_first_entry && block_or_ebb == chunk_num => chunk_num.saturating_mul(cs),
             _ => block_or_ebb,
         }
@@ -2602,34 +2570,55 @@ impl ImmutableDB {
         Some(buf)
     }
 
-    /// Read a block from a chunk file at the given location.
+    /// Offset and length of a block in its chunk file.
+    fn byte_range(loc: &BlockLocation) -> Result<(u64, usize), ImmutableDBError> {
+        match loc.block_end.checked_sub(loc.block_offset) {
+            Some(len) if len > 0 => Ok((loc.block_offset, len as usize)),
+            _ => Err(ImmutableDBError::UnreadableChunk {
+                chunk: loc.chunk_num,
+                reason: format!(
+                    "a block starts at offset {} and ends at {}",
+                    loc.block_offset, loc.block_end
+                ),
+            }),
+        }
+    }
+
+    /// The `bytes` read for the block `hash`, checked against its CRC32 if one
+    /// is stored. Legacy entries (no stored CRC) are not verified.
+    fn verified(
+        &self,
+        hash: &Hash32,
+        chunk: u64,
+        (offset, len): (u64, usize),
+        bytes: Option<Vec<u8>>,
+    ) -> Result<Vec<u8>, ImmutableDBError> {
+        let unreadable = |reason: String| ImmutableDBError::UnreadableChunk { chunk, reason };
+        let cbor = bytes
+            .ok_or_else(|| unreadable(format!("no block of {len} bytes at offset {offset}")))?;
+        if let Some(&expected) = self.checksums.get(hash) {
+            let actual = crc32fast::hash(&cbor);
+            if actual != expected {
+                return Err(unreadable(format!(
+                    "CRC32 mismatch at offset {offset}: expected {expected}, got {actual}"
+                )));
+            }
+        }
+        Ok(cbor)
+    }
+
+    /// Read the block `hash` from a chunk file at the given location.
     ///
     /// Uses the configured I/O backend (memmap2 or io_uring).
-    fn read_block_at(&self, loc: &BlockLocation) -> Option<Vec<u8>> {
+    fn read_block_at(
+        &self,
+        hash: &Hash32,
+        loc: &BlockLocation,
+    ) -> Result<Vec<u8>, ImmutableDBError> {
+        let range = Self::byte_range(loc)?;
         let chunk_path = self.dir.join(format!("{:05}.chunk", loc.chunk_num));
-        let start = loc.block_offset;
-        let end = loc.block_end;
-        if end <= start {
-            warn!(
-                chunk = loc.chunk_num,
-                offset = start,
-                end,
-                "Invalid block location (end <= start)"
-            );
-            return None;
-        }
-        let len = (end - start) as usize;
-        let reader = chunk_reader::default_reader();
-        let result = reader.read_range(&chunk_path, start, len);
-        if result.is_none() {
-            warn!(
-                chunk = loc.chunk_num,
-                offset = start,
-                end,
-                "Failed to read block from chunk file"
-            );
-        }
-        result
+        let bytes = chunk_reader::default_reader().read_range(&chunk_path, range.0, range.1);
+        self.verified(hash, loc.chunk_num, range, bytes)
     }
 }
 
@@ -3384,6 +3373,7 @@ mod tests {
         // pred -> EBB (first block at slot 100, chain order)
         let (s, h, cbor) = db
             .get_next_block_after_point(99, &Hash32::from_bytes(pred))
+            .unwrap()
             .expect("EBB after pred");
         assert_eq!((s, h), (100, Hash32::from_bytes(ebb)));
         assert_eq!(cbor, b"ebb_");
@@ -3391,6 +3381,7 @@ mod tests {
         // EBB -> same-slot main block (the case slot-only cursors skip)
         let (s, h, cbor) = db
             .get_next_block_after_point(100, &Hash32::from_bytes(ebb))
+            .unwrap()
             .expect("main block after EBB at the same slot");
         assert_eq!((s, h), (100, Hash32::from_bytes(main)));
         assert_eq!(cbor, b"main");
@@ -3398,12 +3389,14 @@ mod tests {
         // main -> next slot
         let (s, h, _) = db
             .get_next_block_after_point(100, &Hash32::from_bytes(main))
+            .unwrap()
             .expect("block after slot-100 main");
         assert_eq!((s, h), (101, Hash32::from_bytes(next)));
 
         // tip -> none
         assert!(db
             .get_next_block_after_point(101, &Hash32::from_bytes(next))
+            .unwrap()
             .is_none());
     }
 
@@ -3425,6 +3418,7 @@ mod tests {
 
         let (s, h, _) = db
             .get_next_block_after_point(100, &Hash32::from_bytes([0x99; 32]))
+            .unwrap()
             .expect("fallback to strict-after lookup");
         assert_eq!((s, h), (101, Hash32::from_bytes([4u8; 32])));
     }
@@ -3444,6 +3438,7 @@ mod tests {
 
         let (s, h, cbor) = db
             .get_next_block_after_point(20, &Hash32::from_bytes([2u8; 32]))
+            .unwrap()
             .expect("first block of next chunk");
         assert_eq!((s, h), (30, Hash32::from_bytes([3u8; 32])));
         assert_eq!(cbor, b"c");
@@ -3557,19 +3552,19 @@ mod tests {
 
         let db = ImmutableDB::open(dir.path()).unwrap();
 
-        let (slot, hash, cbor) = db.get_next_block_after_slot(0).unwrap();
+        let (slot, hash, cbor) = db.get_next_block_after_slot(0).unwrap().unwrap();
         assert_eq!(slot, 10);
         assert_eq!(hash, Hash32::from_bytes([1u8; 32]));
         assert_eq!(cbor, b"b1");
 
-        let (slot, _, cbor) = db.get_next_block_after_slot(10).unwrap();
+        let (slot, _, cbor) = db.get_next_block_after_slot(10).unwrap().unwrap();
         assert_eq!(slot, 20);
         assert_eq!(cbor, b"b2");
 
-        let (slot, _, _) = db.get_next_block_after_slot(20).unwrap();
+        let (slot, _, _) = db.get_next_block_after_slot(20).unwrap().unwrap();
         assert_eq!(slot, 30);
 
-        assert!(db.get_next_block_after_slot(30).is_none());
+        assert!(db.get_next_block_after_slot(30).unwrap().is_none());
     }
 
     #[test]
@@ -3587,12 +3582,12 @@ mod tests {
 
         let db = ImmutableDB::open(dir.path()).unwrap();
 
-        let blocks = db.get_blocks_in_slot_range(10, 20);
+        let blocks = db.get_blocks_in_slot_range(10, 20).unwrap();
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0], b"b1");
         assert_eq!(blocks[1], b"b2");
 
-        let blocks = db.get_blocks_in_slot_range(25, 35);
+        let blocks = db.get_blocks_in_slot_range(25, 35).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0], b"b3");
     }
@@ -3609,8 +3604,8 @@ mod tests {
         let db = ImmutableDB::open(dir.path()).unwrap();
         for (from, to) in [(0, 100), (10, 20), (11, 29), (20, 30), (31, 99), (25, 35)] {
             assert_eq!(
-                db.count_blocks_in_slot_range(from, to),
-                db.get_blocks_in_slot_range(from, to).len(),
+                db.count_blocks_in_slot_range(from, to).unwrap(),
+                db.get_blocks_in_slot_range(from, to).unwrap().len(),
                 "[{from}, {to}]"
             );
         }
@@ -3638,26 +3633,42 @@ mod tests {
         for slot in [100, 101, 102] {
             append(&mut db, slot);
         }
-        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 3, "unflushed");
+        assert_eq!(
+            db.count_blocks_in_slot_range(0, 1_000).unwrap(),
+            3,
+            "unflushed"
+        );
         db.flush().unwrap();
-        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 3, "after flush");
-        assert_eq!(db.count_blocks_in_slot_range(101, 1_000), 2);
+        assert_eq!(
+            db.count_blocks_in_slot_range(0, 1_000).unwrap(),
+            3,
+            "after flush"
+        );
+        assert_eq!(db.count_blocks_in_slot_range(101, 1_000).unwrap(), 2);
         drop(db);
 
         let mut db = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
-        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 3, "after reopen");
+        assert_eq!(
+            db.count_blocks_in_slot_range(0, 1_000).unwrap(),
+            3,
+            "after reopen"
+        );
         append(&mut db, 103);
-        assert_eq!(db.count_blocks_in_slot_range(0, 1_000), 4, "reopened + 1");
+        assert_eq!(
+            db.count_blocks_in_slot_range(0, 1_000).unwrap(),
+            4,
+            "reopened + 1"
+        );
         db.flush().unwrap();
         assert_eq!(
-            db.count_blocks_in_slot_range(0, 1_000),
+            db.count_blocks_in_slot_range(0, 1_000).unwrap(),
             4,
             "reopened + 1, flushed"
         );
         // A block in the next chunk finalises the first; both are then counted once.
         append(&mut db, 432_100);
-        assert_eq!(db.count_blocks_in_slot_range(0, 500_000), 5);
-        assert_eq!(db.count_blocks_in_slot_range(432_000, 500_000), 1);
+        assert_eq!(db.count_blocks_in_slot_range(0, 500_000).unwrap(), 5);
+        assert_eq!(db.count_blocks_in_slot_range(432_000, 500_000).unwrap(), 1);
     }
 
     #[test]
@@ -3668,7 +3679,7 @@ mod tests {
 
         let db = ImmutableDB::open(dir.path()).unwrap();
 
-        let blocks = db.get_blocks_in_slot_range(5, 25);
+        let blocks = db.get_blocks_in_slot_range(5, 25).unwrap();
         assert_eq!(blocks.len(), 2);
     }
 
@@ -3875,12 +3886,12 @@ mod tests {
         assert_eq!(db.total_blocks(), 2);
 
         // get_next_block_after_slot should work correctly
-        let result = db.get_next_block_after_slot(0);
+        let result = db.get_next_block_after_slot(0).unwrap();
         assert!(result.is_some());
         let (slot, _, _) = result.unwrap();
         assert_eq!(slot, 10);
 
-        let result = db.get_next_block_after_slot(10);
+        let result = db.get_next_block_after_slot(10).unwrap();
         assert!(result.is_some());
         let (slot, _, _) = result.unwrap();
         assert_eq!(slot, 20);
@@ -3917,7 +3928,7 @@ mod tests {
 
         let db = ImmutableDB::open(dir.path()).unwrap();
 
-        let blocks = db.get_blocks_in_slot_range(5, 25);
+        let blocks = db.get_blocks_in_slot_range(5, 25).unwrap();
         assert_eq!(blocks.len(), 2);
     }
 
@@ -4762,7 +4773,7 @@ mod tests {
                 db.chunks.iter().map(|c| c.chunk_num).collect::<Vec<_>>()
             );
             // The duplicate's observable effect.
-            let blocks = db.get_blocks_in_slot_range(0, 99);
+            let blocks = db.get_blocks_in_slot_range(0, 99).unwrap();
             assert_eq!(blocks.len(), 2, "blocks served twice from one chunk");
         }
     }
@@ -4799,7 +4810,7 @@ mod tests {
             assert!(dir.path().join(format!("{n:05}.primary")).exists());
         }
         // And a lookup past the gap still finds the later block.
-        assert_eq!(db.get_block_at_or_after_slot(100).unwrap().0, 510);
+        assert_eq!(db.get_block_at_or_after_slot(100).unwrap().unwrap().0, 510);
     }
 
     /// Chunk 0 of a chain with NO Byron era: the slot-0 block is a regular

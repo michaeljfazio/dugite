@@ -37,10 +37,21 @@ pub use dugite_primitives::mempool::{MempoolProvider, MempoolTimeoutConfig};
 // These are the integration boundary with dugite-node.
 // The node crate implements these traits and passes them to the network layer.
 
+/// A block to serve: slot, header hash, CBOR.
+pub type ServedBlock = (u64, [u8; 32], Vec<u8>);
+
 /// Provides block data from ChainDB for N2N server protocols.
 ///
 /// The node crate implements this trait over its ChainDB instance so that
 /// the network layer can serve blocks to peers without depending on storage internals.
+///
+/// The successor and range lookups tell "there is no such block" (`Ok(None)`,
+/// the end of the chain) from "it cannot be read" ([`BlockLookupError`]). A
+/// server ends the session on the latter: waiting at the tip, or going on with
+/// a later block, would tell the peer that the chain has no block there.
+/// cardano-node's followers and iterators throw as well (ouroboros-consensus
+/// 5.5.0.0 `ImmutableDB/Impl/Iterator.hs`, `extractBlockComponent`), which ends
+/// the connection.
 pub trait BlockProvider: Send + Sync + 'static {
     /// Get raw block CBOR by its 32-byte header hash.
     fn get_block(&self, hash: &[u8; 32]) -> Option<Vec<u8>>;
@@ -54,7 +65,10 @@ pub trait BlockProvider: Send + Sync + 'static {
     /// Get the next block after a given slot. Returns `(slot, hash, cbor)` if found.
     ///
     /// Uses strict `>` comparison: only returns blocks with `slot > after_slot`.
-    fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)>;
+    fn get_next_block_after_slot(
+        &self,
+        after_slot: u64,
+    ) -> Result<Option<ServedBlock>, BlockLookupError>;
 
     /// Get the chain-order successor of the block identified by `(slot, hash)`.
     ///
@@ -73,7 +87,7 @@ pub trait BlockProvider: Send + Sync + 'static {
         &self,
         slot: u64,
         hash: &[u8; 32],
-    ) -> Option<(u64, [u8; 32], Vec<u8>)> {
+    ) -> Result<Option<ServedBlock>, BlockLookupError> {
         let _ = hash;
         self.get_next_block_after_slot(slot)
     }
@@ -134,7 +148,10 @@ pub trait BlockProvider: Send + Sync + 'static {
     /// Uses `>=` comparison, so `get_block_at_or_after_slot(0)` includes blocks
     /// at slot 0 (e.g. Byron genesis EBB).  Used by ChainSync when the cursor is
     /// at Origin and we must serve the very first block on the chain.
-    fn get_block_at_or_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+    fn get_block_at_or_after_slot(
+        &self,
+        slot: u64,
+    ) -> Result<Option<ServedBlock>, BlockLookupError> {
         // Default: fall back to strict-after lookup.  This is correct when
         // slot > 0, but misses slot-0 blocks.  Implementations should override.
         if slot == 0 {
@@ -162,13 +179,13 @@ pub trait BlockProvider: Send + Sync + 'static {
         from_slot: u64,
         to_slot: u64,
         limit: usize,
-    ) -> Vec<(u64, [u8; 32], Vec<u8>)> {
+    ) -> Result<Vec<ServedBlock>, BlockLookupError> {
         let mut blocks: Vec<(u64, [u8; 32], Vec<u8>)> = Vec::new();
         let mut cursor: Option<(u64, [u8; 32])> = None;
         while blocks.len() < limit {
             let next = match cursor {
-                None => self.get_block_at_or_after_slot(from_slot),
-                Some((slot, hash)) => self.get_next_block_after_point(slot, &hash),
+                None => self.get_block_at_or_after_slot(from_slot)?,
+                Some((slot, hash)) => self.get_next_block_after_point(slot, &hash)?,
             };
             match next {
                 Some((slot, hash, cbor)) if slot <= to_slot => {
@@ -178,7 +195,7 @@ pub trait BlockProvider: Send + Sync + 'static {
                 _ => break,
             }
         }
-        blocks
+        Ok(blocks)
     }
 }
 

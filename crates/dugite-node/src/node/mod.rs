@@ -4125,7 +4125,14 @@ impl Node {
                 );
                 let (next_slot, next_hash, cbor) = match next {
                     Ok(Some(n)) if n.0 .0 <= imm_slot => n,
-                    _ => break,
+                    Ok(_) => break,
+                    Err(e) => {
+                        error!(
+                            after_slot = cur_slot,
+                            "ImmutableDB catch-up: cannot read the next block: {e}"
+                        );
+                        break;
+                    }
                 };
                 let block = match dugite_serialization::decode_block_minimal_with_byron_epoch_length(
                     &cbor,
@@ -15494,7 +15501,7 @@ mod tests {
         assert!(!result);
 
         let result = provider.get_next_block_after_slot(0);
-        assert!(result.is_none());
+        assert_eq!(result, Ok(None));
     }
 
     /// Regression test: tokio RwLock blocking_read inside block_in_place

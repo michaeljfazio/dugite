@@ -17,8 +17,8 @@ use dugite_network::protocol::chainsync::server::ChainSyncServer;
 use dugite_network::protocol::chainsync::{decode_message, encode_message, ChainSyncMessage};
 use dugite_network::protocol::PROTOCOL_N2N_CHAINSYNC;
 use dugite_network::{
-    codec::Point as WirePoint, BlockAnnouncement, BlockProvider, Direction, Mux, MuxChannel,
-    TipInfo,
+    codec::Point as WirePoint, BlockAnnouncement, BlockLookupError, BlockProvider, Direction, Mux,
+    MuxChannel, ServedBlock, TipInfo,
 };
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
@@ -308,7 +308,10 @@ impl BlockProvider for Watched {
     fn get_tip(&self) -> TipInfo {
         self.inner.get_tip()
     }
-    fn get_next_block_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+    fn get_next_block_after_slot(
+        &self,
+        slot: u64,
+    ) -> Result<Option<ServedBlock>, BlockLookupError> {
         self.inner.get_next_block_after_slot(slot)
     }
     fn is_on_chain(&self, hash: &[u8; 32]) -> bool {

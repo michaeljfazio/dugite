@@ -1971,7 +1971,12 @@ impl Node {
         let db = tokio::time::timeout(std::time::Duration::from_millis(250), self.chain_db.read())
             .await
             .ok()?;
-        let counted = db.count_selected_blocks_in_slot_range(deadline, tip_slot?);
+        let counted = db
+            .count_selected_blocks_in_slot_range(deadline, tip_slot?)
+            .inspect_err(|e| {
+                tracing::warn!("Cannot count the blocks after the voting deadline: {e}")
+            })
+            .ok()?;
         (counted as u64 >= k).then_some(known.epoch)
     }
 }
