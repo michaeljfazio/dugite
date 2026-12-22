@@ -20,7 +20,7 @@ use super::body_binding_tests::forge_with;
 use super::empty_witness_field_tests::{offer_n2n, wire, with_field};
 use super::era_tag_tests::Harness;
 use super::forge_snapshot::tests::{forge_and_apply, with_tip_in_epoch_4};
-use super::mempool_capacity_tests::{fixture, ledger_with_funds, params, txin, CONWAY};
+use super::mempool_capacity_tests::{fixture, ledger_with_funds, params, txin};
 use super::startup_replay_tests::{output_to, signed_spend, spender};
 
 const PV: u64 = 10;
