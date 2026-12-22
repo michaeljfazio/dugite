@@ -941,6 +941,107 @@ async fn a_peer_that_loses_the_stopping_connection_of_two_can_be_promoted() {
     }
 }
 
+/// The hot connection of two dies though nobody asked it to stop, while headers
+/// stream or while the server waits for its next block. The peer is not hot any
+/// more, nothing of the dead client is left, and the other connection takes the
+/// next run. The dead client reports nothing here: it is cancelled in the sweep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
+    for at_tip in [false, true] {
+        let mut us = Us::new();
+        let csj = crate::csj::CsjRegistry::new(true, 1000);
+        set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        let mut other = us.pair_with(addr).await;
+        if at_tip {
+            assert_eq!(remote.stream_from_our_tip(0).await, 1);
+            remote.send_chainsync(ChainSyncMessage::MsgAwaitReply).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        } else {
+            assert!(remote.stream_from_our_tip(10).await > 1);
+            assert!(csj.role_of(&addr).is_some(), "test setup");
+        }
+        assert!(has_candidate(&us.lc, addr).await, "test setup");
+        assert!(us.registry.get(&addr).is_some(), "test setup");
+        assert_eq!(us.pm.hot_peer_count(), 1, "test setup");
+
+        remote.conn.shutdown().await;
+        let start = Instant::now();
+        while us.lc.connection_count() == 2 {
+            assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            // What the clients report is lost.
+            while us.failures.try_recv().is_ok() {}
+            us.lc.cleanup_dead_connections(&mut us.pm).await;
+        }
+        assert_eq!(us.state(addr), PeerState::Warm, "at tip: {at_tip}");
+        assert_eq!(us.pm.hot_peer_count(), 0);
+        assert!(!has_candidate(&us.lc, addr).await);
+        assert!(us.registry.get(&addr).is_none());
+        assert!(csj.role_of(&addr).is_none());
+
+        assert!(us.promotes_after(addr, Duration::ZERO));
+        us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+        assert_eq!(us.pm.hot_peer_count(), 1);
+        let mut chainsync = other.chainsync_server_channel.take().unwrap();
+        let find = decode_message(&recv(&mut chainsync).await).unwrap();
+        assert!(matches!(find, ChainSyncMessage::MsgFindIntersect(_)));
+    }
+}
+
+/// The loss of the other one changes nothing: the client goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_loses_the_idle_connection_of_two_stays_hot() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    let mut other = us.pair_with(addr).await;
+    assert_eq!(remote.stream_from_our_tip(0).await, 1);
+    other.shutdown().await;
+    let start = Instant::now();
+    while us.lc.connection_count() == 2 {
+        assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        us.sweep().await;
+    }
+    us.sweep().await;
+    assert_eq!(us.state(addr), PeerState::Hot);
+    assert!(has_candidate(&us.lc, addr).await);
+    remote.roll_back_to(OUR_LEN, OUR_LEN).await;
+    assert_eq!(remote.count_requests().await, 1);
+}
+
+/// The report of a failed client names the peer, not the connection. Before or
+/// after the sweep it ends every connection with the peer and counts one
+/// failure. Either way the peer is not hot, and nothing of the client is left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_about_the_hot_connection_of_two_makes_the_peer_cold() {
+    for after_the_sweep in [false, true] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        let _other = us.pair_with(addr).await;
+        assert!(remote.stream_from_our_tip(10).await > 1);
+        remote.conn.shutdown().await;
+        if after_the_sweep {
+            let start = Instant::now();
+            while us.lc.connection_count() == 2 {
+                assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                us.lc.cleanup_dead_connections(&mut us.pm).await;
+            }
+        }
+        us.lc
+            .peer_reported(addr, PeerFailureKind::Slow, &mut us.pm)
+            .await;
+        us.sweep().await;
+        assert!(!us.lc.has_connection(&addr));
+        assert_eq!(us.pm.hot_peer_count(), 0);
+        assert!(!matches!(us.state(addr), PeerState::Warm | PeerState::Hot));
+        assert_eq!(us.failures_of(addr), 1);
+        assert!(!has_candidate(&us.lc, addr).await);
+        assert!(us.registry.get(&addr).is_none());
+    }
+}
+
 /// Asked to stop, BlockFetch waits for the ranges it asked for and asks for no
 /// more: with many announced blocks it would not end within 300 s, which costs a
 /// node that syncs from us its connection.
