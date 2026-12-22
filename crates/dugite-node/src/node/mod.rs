@@ -23,10 +23,10 @@ pub(crate) mod epoch;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
 pub(crate) mod forging_control;
-#[cfg(unix)]
 pub(crate) mod startup_probe;
 #[cfg(unix)]
 pub(crate) mod startup_sighup;
+#[cfg(unix)]
 pub(crate) mod startup_stop;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 mod header_check;
@@ -2543,6 +2543,7 @@ impl Node {
                 ) {
                     Ok(()) => {
                         info!("Haskell ledger import complete; native snapshot saved");
+                        dugite_storage::progress::mark();
                         // Clean up the consumed directory
                         if let Err(e) = std::fs::remove_dir_all(&haskell_ledger_dir) {
                             warn!("Failed to remove consumed haskell-ledger directory: {e}");
@@ -3219,6 +3220,7 @@ impl Node {
         if ledger.tip.point != Point::Origin && !ledger.utxo.utxo_set.is_empty() {
             info!("Rebuilding stake distribution from UTxO store for snapshot consistency");
             ledger.rebuild_stake_distribution();
+            dugite_storage::progress::mark();
             // Log delegation/pool_params stats before recompute for diagnostics
             debug!(
                 main_delegations = ledger.certs.delegations.len(),
@@ -3249,6 +3251,7 @@ impl Node {
                 "Snapshot state before recompute",
             );
             ledger.recompute_snapshot_pool_stakes();
+            dugite_storage::progress::mark();
         }
 
         // Extract opcert counters and current era before moving ledger into
@@ -11628,6 +11631,7 @@ impl Node {
             );
         }
         info!(checksum = expected_checksum, "Snapshot CRC verified");
+        dugite_storage::progress::mark();
 
         let hs = dugite_serialization::haskell_snapshot::decode_state_file(&state_data)
             .context("Failed to decode Haskell ExtLedgerState")?;
@@ -11643,6 +11647,7 @@ impl Node {
 
         let mut state =
             Self::ledger_state_from_decoded_haskell_snapshot(&hs, protocol_params, genesis_config)?;
+        dugite_storage::progress::mark();
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────
         //
@@ -11874,6 +11879,9 @@ impl Node {
                 state.utxo.utxo_set.insert(input, output);
                 utxo_count += 1;
 
+                if utxo_count.is_multiple_of(100_000) {
+                    dugite_storage::progress::mark();
+                }
                 if utxo_count.is_multiple_of(1_000_000) {
                     info!("Loaded {utxo_count} UTxOs...");
                 }

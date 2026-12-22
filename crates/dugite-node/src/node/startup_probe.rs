@@ -15,6 +15,7 @@
 
 use crate::metrics::{bind_metrics_listener, run_metrics_server, NodeMetrics, Respond};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, watch};
 
 /// When the start is alive.
@@ -22,15 +23,15 @@ use tokio::sync::{oneshot, watch};
 pub(crate) struct Liveness {
     /// `--liveness-threshold-secs`; 0: always.
     pub(crate) threshold_secs: u64,
-    /// Unix milliseconds of the last piece of work; 0: none yet.
-    pub(crate) last_progress: fn() -> u64,
+    /// The time since the last piece of work; `None`: there was none yet.
+    pub(crate) idle: fn() -> Option<Duration>,
 }
 
 /// What the server answers: about the start, and once `metrics` is set, about the
 /// node.
 struct Answers {
     liveness: Liveness,
-    started: u64,
+    started: Instant,
     metrics: OnceLock<Arc<NodeMetrics>>,
 }
 
@@ -47,10 +48,11 @@ impl Answers {
     fn is_alive(&self) -> bool {
         let Liveness {
             threshold_secs,
-            last_progress,
+            idle,
         } = self.liveness;
-        let last = last_progress().max(self.started);
-        threshold_secs == 0 || now_ms().saturating_sub(last) / 1000 <= threshold_secs
+        let started = self.started.elapsed();
+        let idle = idle().map_or(started, |idle| idle.min(started));
+        threshold_secs == 0 || idle.as_secs() <= threshold_secs
     }
 }
 
@@ -78,7 +80,7 @@ impl StartupProbe {
         };
         let answers = Arc::new(Answers {
             liveness,
-            started: now_ms(),
+            started: Instant::now(),
             metrics: OnceLock::new(),
         });
         let (stop, stopped) = watch::channel(false);
@@ -123,13 +125,6 @@ impl StartupProbe {
     }
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
-}
-
 fn while_starting(request: &str, alive: bool) -> String {
     const REFUSED: &str = "503 Service Unavailable";
     let (status, body) = match (request.starts_with("GET /live"), alive) {
@@ -149,7 +144,6 @@ mod tests {
     use super::*;
     use std::io::{ErrorKind, Read, Write};
     use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
 
     const WAIT: Duration = Duration::from_secs(60);
 
@@ -174,7 +168,7 @@ mod tests {
 
     const WAITS_LONG: Liveness = Liveness {
         threshold_secs: 600,
-        last_progress: || 0,
+        idle: || None,
     };
 
     async fn probe(liveness: Liveness) -> (StartupProbe, SocketAddr) {
@@ -212,21 +206,21 @@ mod tests {
     /// piece of work.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_start_that_is_stuck_is_not_alive() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static WORK: AtomicU64 = AtomicU64::new(0);
+        static WORK: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+        let work = || *WORK.lock().unwrap() = Some(Instant::now());
         let (_probe, at) = probe(Liveness {
             threshold_secs: 1,
-            last_progress: || WORK.load(Ordering::Relaxed),
+            idle: || WORK.lock().unwrap().map(|at| at.elapsed()),
         })
         .await;
         for _ in 0..12 {
-            WORK.store(now_ms(), Ordering::Relaxed);
+            work();
             assert!(get(at, "/live").contains("200"), "work is done");
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
         tokio::time::sleep(Duration::from_millis(2_100)).await;
         assert!(get(at, "/live").contains("503"), "none for two seconds");
-        WORK.store(now_ms(), Ordering::Relaxed);
+        work();
         assert!(get(at, "/live").contains("200"));
     }
 

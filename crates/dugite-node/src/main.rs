@@ -2956,7 +2956,7 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
             args.require_metrics,
             node::startup_probe::Liveness {
                 threshold_secs: args.liveness_threshold_secs,
-                last_progress: dugite_storage::progress::last_ms,
+                idle: dugite_storage::progress::idle,
             },
         )
         .await

@@ -791,6 +791,7 @@ impl Validation {
             );
         }
         for &chunk in self.remove.iter().rev() {
+            crate::progress::mark();
             for extension in ["primary", "secondary", "chunk"] {
                 remove_if_there(&chunk_file(&self.dir, chunk, extension))?;
             }
@@ -1438,10 +1439,11 @@ mod tests {
     #[test]
     fn the_check_marks_its_progress() {
         let (dir, _) = stored(false);
-        let before = crate::progress::last_ms();
-        std::thread::sleep(Duration::from_millis(5));
+        crate::progress::mark();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(crate::progress::idle().unwrap() >= Duration::from_millis(300));
         validate(dir.path(), CHUNK, shelley_body_check).unwrap();
-        assert!(crate::progress::last_ms() > before);
+        assert!(crate::progress::idle().unwrap() < Duration::from_millis(300));
     }
 
     /// A wrong chunk size (another network's genesis) is refused before any check.
