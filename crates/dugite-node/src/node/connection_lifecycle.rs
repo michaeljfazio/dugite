@@ -1933,6 +1933,7 @@ impl ConnectionLifecycleManager {
         if !self.has_any_to(addr) {
             peer_manager.peer_connected(&addr, ConnectionDirection::Outbound);
         }
+        peer_manager.inner.peer_reached(&addr);
 
         // Start the PeerSharing client task for this warm connection.
         // The channel is taken from `conn` here; subsequent requests arrive
@@ -2109,6 +2110,7 @@ impl ConnectionLifecycleManager {
         if !self.has_any_to(addr) {
             peer_manager.peer_connected(&addr, ConnectionDirection::Outbound);
         }
+        peer_manager.inner.peer_reached(&addr);
 
         // Start the PeerSharing client task.
         let cancel = conn.cancel_token().clone();
@@ -4561,32 +4563,23 @@ impl ConnectionLifecycleManager {
 
     /// Create the PeerSharing server task closure.
     ///
-    /// Reads connected peer addresses from the shared peer manager and serves
-    /// them to downstream peers in response to `MsgShareRequest`.
-    ///
-    /// Only peers that are advertisable are included in the response. Peers in
-    /// local root topology groups with `advertise: false` are excluded, matching
-    /// Haskell's `NodeToNodeVersion` peer sharing filter that respects the
-    /// `LocalRootPeers` `advertise` field (see `Ouroboros.Network.PeerSelection.State`).
+    /// Each `MsgShareRequest` is answered with the peers that may be shared at
+    /// that moment ([`NodePeerManager::peers_to_share`]).
     fn make_peersharing_server_task(&self, addr: SocketAddr) -> ServerProtocolTaskFn {
         let peer_manager = self.peer_manager_for_servers.clone();
 
         Arc::new(move |mut channel, cancel: CancellationToken| {
             let peer_manager = peer_manager.clone();
             Box::pin(async move {
-                // Snapshot only advertisable connected peer addresses at task start.
-                // Peers in local root groups with `advertise: false` are excluded so
-                // private relays or block producers are never leaked to the network.
-                let peers: Vec<SocketAddr> = {
-                    let pm = peer_manager.read().await;
-                    pm.connected_peer_addrs()
-                        .into_iter()
-                        .filter(|a| pm.is_advertisable(a))
-                        .filter(|a| !crate::node::networking::is_non_public_ip(a.ip()))
-                        .collect()
+                let share = |amount| {
+                    let peer_manager = peer_manager.clone();
+                    async move {
+                        let pm = peer_manager.read().await;
+                        pm.peers_to_share(amount, std::time::Instant::now())
+                    }
                 };
                 tokio::select! {
-                    result = dugite_network::protocol::peersharing::server::PeerSharingServer::run(&mut channel, &peers) => {
+                    result = dugite_network::protocol::peersharing::server::PeerSharingServer::run(&mut channel, share) => {
                         match result {
                             Ok(()) => {
                                 debug!(%addr, "peersharing server: client done");

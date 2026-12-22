@@ -255,6 +255,12 @@ no ledger peers and no bootstrap peers is `LocalRootsOnly`, and is trusted while
 peer it has established is a `trustable` local root (see
 [Genesis support](genesis-support.md)).
 
+Each request is answered with at most 10 addresses, the same ones for about 14 minutes. Only
+peers that the node has reached itself, and that have not failed since, are shared: local roots
+with `advertise: true`, and peers learned from other peers. Local roots with `advertise: false`
+(at any port), public roots, bootstrap peers and ledger peers are not, nor are peers that only
+dialled this node.
+
 The PeerSharing protocol filters out non-routable addresses (RFC1918, CGNAT, loopback, link-local, IPv6 ULA) before sharing.
 
 ## Peer Manager

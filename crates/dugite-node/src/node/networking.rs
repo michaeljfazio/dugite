@@ -398,7 +398,18 @@ pub struct NodePeerManager {
     /// `AllowNonPublicLedgerPeers`: ledger and big ledger peers at non-public
     /// IPs are accepted (devnets). Off by default.
     allow_non_public_ledger_peers: bool,
+    /// The secret order in which peers are shared, and since when: see
+    /// [`Self::peers_to_share`].
+    share_order: (std::hash::RandomState, std::time::Instant),
 }
+
+/// The most addresses one answer has (`ps_POLICY_PEER_SHARE_MAX_PEERS`,
+/// ouroboros-network 2.1.1.0 `PeerSharing.hs` L171-174).
+const PEER_SHARE_MAX_PEERS: u8 = 10;
+
+/// How long the same addresses are given (`ps_POLICY_PEER_SHARE_STICKY_TIME`,
+/// L164-169), in seconds.
+const PEER_SHARE_STICKY_SECS: u64 = 823;
 
 /// cardano-node's `policyClearFailCountDelay` (ouroboros-network 2.1.1.0
 /// `Diffusion/Policies.hs` L171): a peer's failure count is cleared this long
@@ -470,6 +481,7 @@ impl NodePeerManager {
             last_failure_at: HashMap::new(),
             clear_fail_count_at: HashMap::new(),
             allow_non_public_ledger_peers: false,
+            share_order: (Default::default(), std::time::Instant::now()),
         }
     }
 
@@ -1687,6 +1699,7 @@ impl NodePeerManager {
     }
 
     /// Get connected peer addresses.
+    #[cfg(test)]
     pub fn connected_peer_addrs(&self) -> Vec<SocketAddr> {
         self.conn_states.keys().copied().collect()
     }
@@ -1714,15 +1727,76 @@ impl NodePeerManager {
             .any(|g| g.behind_firewall && g.addrs.contains(addr))
     }
 
-    /// Whether a peer can be shared via the PeerSharing protocol.
-    /// Returns false for peers in local root groups with advertise=false.
+    /// The `PeerAdvertise` flag of a peer, by its origin.
+    ///
+    /// As in cardano-node (ouroboros-network 2.1.1.0), a local root has the
+    /// flag of its group (`Governor/Monitor.hs` L372-375), and a peer learned
+    /// from another one is advertised (`Governor/KnownPeers.hs` L337).
+    /// Bootstrap peers (cardano-diffusion 1.4.1.0 `ExtraRootPeers.hs` L188) and
+    /// big ledger peers (`Governor/BigLedgerPeers.hs` L188) are not. The other
+    /// ledger peers have no flag (`Governor/RootPeers.hs` L176-185), which
+    /// counts as no. We do not keep the flag of a public root, and do not
+    /// advertise it.
+    ///
+    /// Beyond cardano-node, a local root that is not advertised hides its whole
+    /// IP address: which node is behind another port of it we cannot tell. Only
+    /// a local root that is advertised at exactly this address is excepted.
     pub fn is_advertisable(&self, addr: &SocketAddr) -> bool {
-        for group in &self.local_root_groups {
-            if group.addrs.contains(addr) {
-                return group.advertise;
-            }
+        let mut groups = self
+            .local_root_groups
+            .iter()
+            .filter(|g| g.addrs.contains(addr))
+            .peekable();
+        if groups.peek().is_some() {
+            return groups.all(|g| g.advertise);
         }
-        true // non-topology peers are advertisable by default
+        let ip = addr.ip().to_canonical();
+        let hidden = self
+            .local_root_groups
+            .iter()
+            .filter(|g| !g.advertise)
+            .flat_map(|g| &g.addrs)
+            .any(|a| a.ip().to_canonical() == ip);
+        !hidden
+            && !self.big_ledger_peers.contains(addr)
+            && !self.bootstrap_peer_addrs.contains(addr)
+            && self
+                .inner
+                .get_peer(addr)
+                .is_some_and(|p| p.source == PeerSource::PeerSharing)
+    }
+
+    /// The answer to a peer that asks for `amount` addresses at `now`.
+    ///
+    /// They are the known peers that are advertised, that we have reached, and
+    /// that did not fail since (`getPeerSharingResponsePeers`,
+    /// ouroboros-network 2.1.1.0 `State/KnownPeers.hs` L580-593). A peer that
+    /// only dialled us is not among them. cardano-node shares it after 15
+    /// minutes (`Governor/KnownPeers.hs` L133-141), because its nodes dial from
+    /// the port they listen on. A peer behind NAT, or a node that does not,
+    /// comes from a port where nobody listens, and we cannot tell which it is.
+    ///
+    /// The order is random and stays for `PEER_SHARE_STICKY_SECS`: who asks
+    /// again gets the same peers, not the rest of the list
+    /// (`computePeerSharingPeers`, `PeerSharing.hs` L203-237).
+    pub fn peers_to_share(&self, amount: u8, now: std::time::Instant) -> Vec<SocketAddr> {
+        use std::hash::BuildHasher as _;
+        let (secret, since) = &self.share_order;
+        let period = now.duration_since(*since).as_secs() / PEER_SHARE_STICKY_SECS;
+        let mut peers: Vec<SocketAddr> = self
+            .inner
+            .known_peers()
+            .filter(|(addr, peer)| {
+                peer.reached
+                    && peer.failure_count == 0
+                    && !is_non_public_ip(addr.ip())
+                    && self.is_advertisable(addr)
+            })
+            .map(|(addr, _)| *addr)
+            .collect();
+        peers.sort_by_cached_key(|addr| secret.hash_one((period, addr)));
+        peers.truncate(amount.min(PEER_SHARE_MAX_PEERS).into());
+        peers
     }
 
     /// Summary statistics.
@@ -2978,6 +3052,23 @@ mod tests {
         );
     }
 
+    /// The ten peers that are shared are others after 823 s, and the same ones
+    /// until then.
+    #[test]
+    fn the_peers_we_share_change_after_823_seconds() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let start = pm.share_order.1;
+        for n in 1..=100 {
+            let peer = SocketAddr::from(([1, 1, 1, n], 3001));
+            pm.add_shared_peer(peer);
+            pm.inner.get_peer_mut(&peer).unwrap().reached = true;
+        }
+        let at = |secs| pm.peers_to_share(255, start + std::time::Duration::from_secs(secs));
+        assert_eq!(at(0).len(), 10);
+        assert_eq!(at(0), at(822));
+        assert_ne!(at(0), at(823));
+    }
+
     #[test]
     fn test_behind_firewall_and_advertise() {
         let mut pm = NodePeerManager::new(PeerManagerConfig::default());
@@ -3012,7 +3103,10 @@ mod tests {
 
         assert!(!pm.is_advertisable(&fw_addr));
         assert!(pm.is_advertisable(&normal_addr));
-        assert!(pm.is_advertisable(&unknown_addr)); // unknown defaults to true
+        // Not a local root: advertised only if another peer told us of it.
+        assert!(!pm.is_advertisable(&unknown_addr));
+        pm.add_shared_peer(unknown_addr);
+        assert!(pm.is_advertisable(&unknown_addr));
     }
 
     #[test]

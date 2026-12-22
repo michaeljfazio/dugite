@@ -287,3 +287,19 @@ async fn a_request_is_answered_only_if_both_sides_share() {
         }
     }
 }
+
+/// The other way in which the node dials.
+#[tokio::test]
+async fn a_peer_that_promote_to_warm_dialled_is_one_we_reached() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let peer = listener.local_addr().unwrap();
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let shared = servers_peer_manager(&lc);
+    let mut pm = shared.write().await;
+    let (dialled, _accepted) = tokio::join!(lc.promote_to_warm(peer, &mut pm), async {
+        let (stream, from) = listener.accept().await.unwrap();
+        PeerConnection::accept(stream, from, MAGIC, false, false).await
+    });
+    dialled.unwrap();
+    assert!(pm.inner.get_peer(&peer).unwrap().reached);
+}
