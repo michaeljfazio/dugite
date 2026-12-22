@@ -2,7 +2,7 @@
 //! forging slot.
 //!
 //! Haskell's forging loop asks the mempool for `getSnapshotFor` the ticked ledger state, and
-//! `implGetSnapshotFor` (ouroboros-consensus release-5.4.0.1, `Mempool/Query.hs:29-50`) answers
+//! `implGetSnapshotFor` (ouroboros-consensus 5.5.0.0, `Mempool/Query.hs:29-50`) answers
 //! with `computeSnapshot` (`Mempool/Impl/Common.hs:532-557`): every pooled tx is
 //! `reapplyTxs`-ed, in order, against the TICKED state and only those that still apply are in
 //! the snapshot. The pool itself is not changed.
@@ -398,7 +398,7 @@ fn ticked_params_and_rerun(
 /// [`forge_snapshot`] with the per-tx verdict injected (`tx`, the TICKED parameters, whether
 /// to re-run Phase-2; the bytes of reference scripts the tx is charged). The block's
 /// reference-script limit is the ticked era's and parameters' (`blockCapacityConwayMeasure`,
-/// ouroboros-consensus `Shelley/Ledger/Mempool.hs` L739-753); an era before Conway has none.
+/// ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Mempool.hs` L739-753); an era before Conway has none.
 fn forge_snapshot_by(
     mempool: &dugite_mempool::Mempool,
     ls: &LedgerState,
@@ -696,7 +696,7 @@ pub(super) mod tests {
 
     /// How long the rollback's revalidation pass holds the sync window (which admission waits
     /// for) over a pool filled to its byte capacity with valid txs on a real ledger, through the
-    /// real pass. This is longer than Haskell's hold: in ouroboros-consensus 5.4.0.1
+    /// real pass. This is longer than Haskell's hold: in ouroboros-consensus 5.5.0.0
     /// `implSyncWithLedger` revalidates the pool OFF the state lock (`revalidateTxsFor` on a
     /// `readTMVar` snapshot, `Update.hs` L549-590) and under it reapplies only the residual
     /// (at most `syncDeltaCap` = 256 txs, L519-520, L651-683), so a submitter waits O(256)
@@ -893,8 +893,110 @@ pub(super) mod tests {
             .collect()
     }
 
+    /// A script of nearly 200 KiB that an output may CREATE: it must be well-formed
+    /// (`MalformedReferenceScripts`).
+    fn well_formed_script() -> ScriptRef {
+        use dugite_uplc::term::{Constant, Term};
+        let script = dugite_uplc::Program {
+            version: dugite_uplc::Program::version_triple(1, 0, 0),
+            term: Term::Const(Constant::ByteString(vec![0x4d; 200_000])),
+        }
+        .to_cbor()
+        .expect("encode script");
+        assert!((200_000..=SCRIPT_200_KIB).contains(&script.len()));
+        ScriptRef::PlutusV2(script)
+    }
+
+    /// The script of a SPENT output counts as one of a reference input does
+    /// (`txNonDistinctRefScriptsSize` sums both).
+    #[test]
+    fn a_reference_script_on_a_spent_input_counts_against_the_block_limit() {
+        let mut ls = ledger();
+        let slot = with_tip_in_epoch_4(&mut ls);
+        let txs: Vec<_> = (0xC1u8..=0xC6)
+            .map(|tag| {
+                ls.utxo.utxo_set.insert(
+                    outpoint(tag, 0),
+                    TransactionOutput {
+                        script_ref: Some(ScriptRef::PlutusV2(vec![0x4d; SCRIPT_200_KIB])),
+                        ..output(20_000_000)
+                    },
+                );
+                tx(tag - 0x40, outpoint(tag, 0), 20_000_000, 10_000_000)
+            })
+            .collect();
+        let expected: Vec<_> = txs.iter().take(5).map(|t| t.hash).collect();
+        let (forged, verdict) = forge_and_apply(&pool(txs), &ls, slot);
+        verdict.expect("the forged block applies");
+        assert_eq!(forged, expected, "5 of the 6 spenders fit in 1 MiB");
+    }
+
+    /// A phase-2-invalid tx is charged for the scripts it references, and from protocol version
+    /// 11 the txs after it see its collateral return, script included (`totalRefScriptSizeInBlock`
+    /// threads `collOuts` for `IsValid False`).
+    #[test]
+    fn a_phase2_invalid_tx_and_the_readers_of_its_collateral_return_count() {
+        const FEE: u64 = 20_000_000;
+        let mut ls = ledger();
+        ls.epochs.protocol_params.protocol_version_major = 11;
+        ls.epochs.protocol_params.max_tx_size = 1_000_000;
+        ls.epochs.protocol_params.cost_models = CostModels {
+            plutus_v1: Some(vec![100; 166]),
+            ..Default::default()
+        };
+        let slot = with_tip_in_epoch_4(&mut ls);
+        let on_chain = &mut ls.utxo.utxo_set;
+        on_chain.insert(outpoint(0xB1, 0), key_output(10_000_000 + FEE));
+        on_chain.insert(outpoint(0xB2, 0), key_output(2_000_000_000));
+        on_chain.insert(
+            outpoint(0xB3, 0),
+            TransactionOutput {
+                script_ref: Some(well_formed_script()),
+                ..key_output(10_000_000)
+            },
+        );
+        let mut invalid = plutus_mint(
+            0x72,
+            outpoint(0xB1, 0),
+            outpoint(0xB2, 0),
+            dugite_uplc::term::Term::Error,
+            &ls.epochs.protocol_params,
+        );
+        invalid.is_valid = false;
+        invalid.body.fee = Lovelace(FEE);
+        invalid.body.outputs[0].value.coin = Lovelace(10_000_000);
+        invalid.body.reference_inputs = vec![outpoint(0xB3, 0)];
+        invalid.body.collateral_return = Some(TransactionOutput {
+            script_ref: Some(well_formed_script()),
+            is_legacy: false,
+            ..key_output(2_000_000_000 - 2 * FEE)
+        });
+        let mut txs = vec![invalid];
+        // The collateral return is output `|outputs|`.
+        txs.extend(six_readers(&mut ls, &outpoint(0x72, 1)));
+        let expected: Vec<_> = txs.iter().take(5).map(|t| t.hash).collect();
+        let one_more = block_on(&ls, slot, txs[..6].to_vec());
+        let (forged, verdict) = forge_and_apply(&pool(txs), &ls, slot);
+        verdict.expect("the forged block applies");
+        assert_eq!(
+            forged, expected,
+            "the invalid tx and 4 of the 6 readers fit in 1 MiB"
+        );
+        let refused = ls
+            .clone()
+            .apply_block(
+                &one_more,
+                dugite_ledger::state::BlockValidationMode::ValidateAll,
+            )
+            .expect_err("one more reader is too many for the ledger");
+        assert!(
+            format!("{refused:?}").contains("BodyRefScriptsSizeTooBig"),
+            "{refused:?}"
+        );
+    }
+
     /// From protocol version 11 the block rule also counts a reference script created by an
-    /// EARLIER tx of the block (`totalRefScriptSizeInBlock`, cardano-ledger 95b369053f
+    /// EARLIER tx of the block (`totalRefScriptSizeInBlock`, cardano-ledger-conway 1.24.0.2
     /// `Conway/Rules/Bbody.hs` L371-384), so the selection must measure against the state the
     /// selected txs leave, not against the chain's UTxO alone (#1889).
     #[test]
@@ -907,18 +1009,7 @@ pub(super) mod tests {
             .utxo_set
             .insert(outpoint(0xB1, 0), output(2_000_000_000));
         let mut parent = tx(0x71, outpoint(0xB1, 0), 2_000_000_000, 20_000_000);
-        // A script an output CREATES must be well-formed (`MalformedReferenceScripts`).
-        let script = {
-            use dugite_uplc::term::{Constant, Term};
-            dugite_uplc::Program {
-                version: dugite_uplc::Program::version_triple(1, 0, 0),
-                term: Term::Const(Constant::ByteString(vec![0x4d; 200_000])),
-            }
-            .to_cbor()
-            .expect("encode script")
-        };
-        assert!((200_000..=SCRIPT_200_KIB).contains(&script.len()));
-        parent.body.outputs[0].script_ref = Some(ScriptRef::PlutusV2(script));
+        parent.body.outputs[0].script_ref = Some(well_formed_script());
         let mut txs = vec![parent];
         txs.extend(six_readers(&mut ls, &outpoint(0x71, 0)));
         let expected: Vec<_> = txs.iter().take(6).map(|t| t.hash).collect();
