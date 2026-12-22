@@ -173,6 +173,9 @@ impl App {
         // Snapshot originals from the file BEFORE injecting schema defaults so
         // the diff view only highlights keys the user actually edited.
         let originals = OriginalValues::from_entries(&config.entries);
+        let feedback = config
+            .limits_cardano_node_refuses()
+            .map(|refused| format!("Warning: {refused}"));
         config.inject_schema_defaults();
         let lookup = build_lookup();
         let sections = build_sections(&config, &lookup);
@@ -183,7 +186,7 @@ impl App {
             cursor_section: 0,
             cursor_item: 0,
             edit_mode: EditMode::None,
-            feedback: None,
+            feedback,
             should_quit: false,
             quit_prompt: false,
             search_active: false,
@@ -574,12 +577,12 @@ impl App {
 
     /// Save the config file to disk.
     ///
-    /// On success, clears the feedback after one render.  On failure, reports
-    /// the error in the feedback line.
+    /// Reports the outcome in the feedback line.
     pub fn save(&mut self) {
         match crate::config::save_config(&mut self.config) {
             Ok(()) => {
                 self.feedback = Some(format!("Saved to '{}'", self.config.path.display()));
+                self.add_warning();
             }
             Err(e) => {
                 self.feedback = Some(format!("Save failed: {e:#}"));
@@ -587,6 +590,14 @@ impl App {
         }
         // Also reset the quit_prompt (the file is clean now).
         self.quit_prompt = false;
+    }
+
+    /// Add to the feedback on a save what cardano-node would refuse in the file.
+    fn add_warning(&mut self) {
+        if let Some(refused) = self.config.limits_cardano_node_refuses() {
+            let feedback = self.feedback.take().unwrap_or_default();
+            self.feedback = Some(format!("{feedback}. Warning: {refused}"));
+        }
     }
 
     /// Save the config file to disk and send SIGHUP to the running node.
@@ -604,7 +615,12 @@ impl App {
         if !self.save_for_reload() {
             return;
         }
+        self.signal_from_file(pid_file);
+        self.add_warning();
+    }
 
+    /// Send SIGHUP to the PID in `pid_file`, or say why not.
+    fn signal_from_file(&mut self, pid_file: &std::path::Path) {
         // Read the node PID from the file.
         let pid_raw = match std::fs::read_to_string(pid_file) {
             Ok(s) => s.trim().to_string(),

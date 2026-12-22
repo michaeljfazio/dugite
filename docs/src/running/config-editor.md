@@ -99,6 +99,10 @@ gives. If one is not, that is a warning and no genesis hash is checked. What onl
 a block producer refuses is a warning too: its defaults for the root and known
 peer targets differ from a relay's, and the file does not say which it is for.
 
+It also warns of an `AcceptedConnectionsLimit` that `dugite-node` accepts and
+`cardano-node` refuses: in a flat file one without all three members, and in an
+envelope one whose soft limit is above its hard limit, defaults included.
+
 `validate` does not check everything the node does at startup. It does not decode
 the genesis files, open the checkpoints file or the TLS certificate and key, or
 check that `Rpc.ListenAddr` is an address.
@@ -203,7 +207,12 @@ file, its key order and its formatting stay as they were. Setting a nested value
 replaces all of it: a member the new value lacks is removed.
 
 If the file has changed since the editor read it, the save is refused: open it
-again and repeat the edit.
+again and repeat the edit. It is refused as well if the file is gone. This is
+checked at the start of a save; a change another tool makes in the moment between
+the check and the end of the save is not noticed and is lost.
+
+In a flat file `AcceptedConnectionsLimit` is written with all three of its
+members when one is set, because `cardano-node` refuses it otherwise.
 
 If the path is a symbolic link, the file it names is rewritten and the link
 stays. The file keeps its owner, group and mode. When the owner cannot be kept,

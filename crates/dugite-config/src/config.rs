@@ -472,6 +472,49 @@ impl LoadedConfig {
         }
     }
 
+    /// What cardano-node has against the file's `AcceptedConnectionsLimit`,
+    /// which dugite-node accepts. `None` if there is nothing.
+    ///
+    /// - A flat file must give all three members (ouroboros-network 2.1.1.0
+    ///   `OrphanInstances.hs` L303-308, read by cardano-node 11.2.4 `POM.hs`
+    ///   L377). An envelope may leave some to the defaults.
+    /// - In an envelope the soft limit must not be above the hard one, defaults
+    ///   included (cardano-config 2.2.3.0 `Configuration.hs` L305-314). The
+    ///   flat reader has no such check.
+    pub fn limits_cardano_node_refuses(&self) -> Option<String> {
+        let document = Document::new(self.on_disk.clone()).ok()?;
+        let place = match self.places.get(LIMITS) {
+            Some(place) => place.clone(),
+            None => self.layout.place(&self.document, LIMITS).ok()?,
+        };
+        let limits = self.layout.read(LIMITS, document.get(&place)?);
+        let limits = limits.as_object()?;
+        if self.layout == Layout::Flat {
+            let missing: Vec<&str> = limit_defaults()
+                .map(|(member, _)| member)
+                .filter(|member| !limits.contains_key(*member))
+                .collect();
+            return (!missing.is_empty()).then(|| {
+                format!(
+                    "cardano-node refuses a flat file whose {LIMITS} does not give {}; \
+                     dugite-node accepts it",
+                    missing.join(", ")
+                )
+            });
+        }
+        let limit = |name: &str| {
+            let (_, default) = limit_defaults().find(|(member, _)| *member == name)?;
+            limits.get(name).unwrap_or(&default).as_u64()
+        };
+        let (soft, hard) = (limit("softLimit")?, limit("hardLimit")?);
+        (soft > hard).then(|| {
+            format!(
+                "cardano-node refuses an {LIMITS} whose soft limit ({soft}) is above its hard \
+                 limit ({hard}), defaults included; dugite-node accepts it"
+            )
+        })
+    }
+
     /// Append a synthetic entry for every schema parameter not already present
     /// in the file, using the schema's documented default value. Synthetic
     /// entries carry `present_in_file: false` so [`save_config`] can omit them
@@ -523,6 +566,36 @@ impl LoadedConfig {
                 );
             }
         }
+    }
+}
+
+const LIMITS: &str = "AcceptedConnectionsLimit";
+
+/// The members of `AcceptedConnectionsLimit` with their defaults.
+fn limit_defaults() -> impl Iterator<Item = (&'static str, Value)> {
+    let fields = match schema_type(LIMITS, &[]) {
+        Some(ParamType::Object { fields }) => *fields,
+        _ => &[],
+    };
+    fields
+        .iter()
+        .filter_map(|f| Some((f.key, f.default_as_json()?)))
+}
+
+/// Give an `AcceptedConnectionsLimit` for a flat file all its members if it has
+/// one: cardano-node refuses it otherwise (see
+/// [`LoadedConfig::limits_cardano_node_refuses`]). The older names dugite-node
+/// also reads are left alone, since it refuses a member given under both.
+fn complete_limits(value: &mut Value) {
+    let Some(limits) = value.as_object_mut() else {
+        return;
+    };
+    let older = limits.keys().any(|k| k.starts_with("acceptedConnections"));
+    if older || !limit_defaults().any(|(member, _)| limits.contains_key(member)) {
+        return;
+    }
+    for (member, default) in limit_defaults() {
+        limits.entry(member).or_insert(default);
     }
 }
 
@@ -584,6 +657,8 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
 /// Steps:
 /// 1. Read the current file, and refuse to go on if it is not what the editor
 ///    last saw: someone else has changed it, and their change would be lost.
+///    A change made between this check and step 5 is not noticed. A file that is
+///    gone is not made again: the owner and the mode it had are gone with it.
 /// 2. Write each changed value into the text the file had when it was loaded.
 /// 3. Prepare the new file: a temp file in the same directory. A symbolic link
 ///    was followed at the load: the file it named is the one replaced.
@@ -597,11 +672,8 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
     let unchanged = || format!("'{}' was not changed", path.display());
 
     // Step 1 — the file as it is now.
-    let current = CurrentFile::read(&path).with_context(unchanged)?;
-    if current
-        .as_ref()
-        .is_some_and(|c| c.content != config.on_disk.as_bytes())
-    {
+    let file = CurrentFile::read(&path).with_context(unchanged)?;
+    if file.content != config.on_disk.as_bytes() {
         return Err(anyhow::anyhow!(
             "it has changed since the editor read it; open it again and repeat the edit"
         ))
@@ -653,6 +725,9 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
             let original = config.layout.read(&entry.key, current.clone());
             restore_nulls(&mut emit_value, &original, &entry.synthetic_paths);
         }
+        if config.layout == Layout::Flat && entry.key == LIMITS {
+            complete_limits(&mut emit_value);
+        }
         let value = config
             .layout
             .write(&entry.key, emit_value, current.as_ref());
@@ -663,16 +738,13 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
 
     // Steps 3 to 5. The backup comes last before the rename, so that a save that
     // is refused does not cost the backup there is.
-    let metadata = current.as_ref().map(|c| &c.metadata);
-    let new = Replacement::prepare(&path, document.text().as_bytes(), metadata)
+    let new = Replacement::prepare(&path, document.text().as_bytes(), &file.metadata)
         .with_context(unchanged)?;
-    if let Some(current) = &current {
-        let bak = PathBuf::from(format!("{}.bak", config.path.display()));
-        Replacement::prepare(&bak, &current.content, metadata)
-            .and_then(Replacement::commit)
-            .with_context(|| format!("creating backup '{}'", bak.display()))
-            .with_context(unchanged)?;
-    }
+    let bak = PathBuf::from(format!("{}.bak", config.path.display()));
+    Replacement::prepare(&bak, &file.content, &file.metadata)
+        .and_then(Replacement::commit)
+        .with_context(|| format!("creating backup '{}'", bak.display()))
+        .with_context(unchanged)?;
     new.commit().with_context(unchanged)?;
     config.on_disk = document.text().to_string();
 
@@ -694,17 +766,19 @@ struct CurrentFile {
 }
 
 impl CurrentFile {
-    /// `None` if the file is gone: there is nothing to back up then.
-    fn read(path: &Path) -> Result<Option<Self>> {
+    fn read(path: &Path) -> Result<Self> {
         let mut file = match fs::File::open(path) {
             Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => anyhow::bail!(
+                "it is gone since the editor read it, and a new file would not have its owner \
+                 and mode; put it back and save again"
+            ),
             Err(e) => return Err(e).context("reading it again"),
         };
         let metadata = file.metadata()?;
         let mut content = Vec::new();
         file.read_to_end(&mut content)?;
-        Ok(Some(Self { content, metadata }))
+        Ok(Self { content, metadata })
     }
 }
 
@@ -738,7 +812,7 @@ struct Replacement<'a> {
 }
 
 impl<'a> Replacement<'a> {
-    fn prepare(path: &'a Path, content: &[u8], original: Option<&fs::Metadata>) -> Result<Self> {
+    fn prepare(path: &'a Path, content: &[u8], original: &fs::Metadata) -> Result<Self> {
         let dir = match path.parent() {
             Some(dir) if !dir.as_os_str().is_empty() => dir,
             _ => Path::new("."),
@@ -752,12 +826,10 @@ impl<'a> Replacement<'a> {
             .with_context(|| format!("writing temp file '{name}'"))?;
         // A temp file is private to whoever runs the editor; the config keeps
         // the owner and the mode it had, or the node may not be able to read it.
-        if let Some(original) = original {
-            #[cfg(unix)]
-            keep_owner(file, original)?;
-            file.set_permissions(kept_permissions(original))
-                .with_context(|| format!("setting the mode of '{name}'"))?;
-        }
+        #[cfg(unix)]
+        keep_owner(file, original)?;
+        file.set_permissions(kept_permissions(original))
+            .with_context(|| format!("setting the mode of '{name}'"))?;
         file.sync_all()
             .with_context(|| format!("fsync temp file '{name}'"))?;
         Ok(Self { path, dir, tmp })
@@ -1487,7 +1559,7 @@ mod tests {
             .apply_edit("33")
             .unwrap();
         entry(&mut config, "AcceptedConnectionsLimit")
-            .apply_edit_at(&["hardLimit".to_string()], "99")
+            .apply_edit_at(&["hardLimit".to_string()], "600")
             .unwrap();
         entry(&mut config, "Storage")
             .apply_edit_at(&["profile".to_string()], "low-memory")
@@ -1502,7 +1574,7 @@ mod tests {
             body["Network"],
             serde_json::json!({ "DeadlineTargetNumberOfActivePeers": 33,
                                 // Of a new object, only what was set.
-                                "AcceptedConnectionsLimit": { "HardLimit": 99 } })
+                                "AcceptedConnectionsLimit": { "HardLimit": 600 } })
         );
         assert_eq!(body["Storage"]["profile"], "low-memory");
         assert_eq!(body["MetricsPort"], 1);

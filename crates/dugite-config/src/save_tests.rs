@@ -197,3 +197,109 @@ fn a_null_boolean_is_toggled_from_its_default() {
         r#"{"PeerSharing": true, "TurnOnLogMetrics": false, "Rpc": {"Enabled": true}}"#
     );
 }
+
+fn set_hard_limit(config: &mut LoadedConfig, value: &str) {
+    entry(config, "AcceptedConnectionsLimit")
+        .apply_edit_at(&["hardLimit".to_string()], value)
+        .unwrap();
+}
+
+/// cardano-node reads a flat file's limits only when all three are there, and
+/// an envelope's with the others at their defaults.
+#[test]
+fn the_limits_are_written_as_cardano_node_reads_them() {
+    for text in [
+        r#"{"MetricsPort": 1}"#,
+        r#"{"MetricsPort": 1, "AcceptedConnectionsLimit": {"hardLimit": 700}}"#,
+    ] {
+        let (_dir, path, mut config) = open(text);
+        set_hard_limit(&mut config, "600");
+        save_config(&mut config).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+            serde_json::json!({ "MetricsPort": 1, "AcceptedConnectionsLimit":
+                                { "hardLimit": 600, "softLimit": 384, "delay": 5.0 } })
+        );
+    }
+
+    let (_dir, path, mut config) = open(r#"{"Configuration": {"Network": {}}}"#);
+    set_hard_limit(&mut config, "600");
+    save_config(&mut config).unwrap();
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&saved).unwrap(),
+        serde_json::json!({ "Configuration": { "Network":
+                            { "AcceptedConnectionsLimit": { "HardLimit": 600 } } } })
+    );
+}
+
+/// A file made again would be private to whoever runs the editor.
+#[test]
+fn a_file_deleted_since_the_load_is_not_made_again() {
+    let (_dir, path, mut config) = open(NULLS);
+    fs::remove_file(&path).unwrap();
+    entry(&mut config, "MetricsPort").apply_edit("2").unwrap();
+    let e = format!("{:#}", save_config(&mut config).unwrap_err());
+    assert!(e.contains("it is gone since the editor read it"), "{e}");
+    assert!(!path.exists());
+    // Put back, it can be saved.
+    fs::write(&path, NULLS).unwrap();
+    save_config(&mut config).unwrap();
+}
+
+/// What the TUI has on its screen, 70 columns wide, line breaks taken out.
+fn screen(app: &crate::app::App) -> String {
+    let backend = ratatui::backend::TestBackend::new(70, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    let cells = terminal.backend().buffer().content();
+    let rows = cells.chunks(70).map(|row| {
+        let row: String = row.iter().map(|c| c.symbol()).collect();
+        row.trim().to_string()
+    });
+    rows.collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn the_tui_shows_why_a_save_was_refused() {
+    let (_dir, path, config) = open(NULLS);
+    let mut app = crate::app::App::new(config);
+    fs::write(&path, "{}").unwrap();
+    app.save();
+    let screen = screen(&app);
+    assert!(
+        screen.contains("it has changed since the editor read it; open it again"),
+        "{screen}"
+    );
+}
+
+#[test]
+fn the_tui_warns_of_limits_cardano_node_refuses() {
+    let flat = r#"{"MetricsPort": 1, "AcceptedConnectionsLimit": {"hardLimit": 600}}"#;
+    let app = |text| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(&path, text).unwrap();
+        (dir, crate::app::App::new(load_config(&path).unwrap()))
+    };
+    let (_dir, partial) = app(flat);
+    let shown = screen(&partial);
+    assert!(shown.contains("does not give softLimit, delay"), "{shown}");
+
+    let (_dir, mut envelope) = app(r#"{"Configuration": {}}"#);
+    assert!(!screen(&envelope).contains("cardano-node refuses"));
+    set_hard_limit(&mut envelope.config, "99");
+    envelope.save();
+    let shown = screen(&envelope);
+    assert!(shown.contains("soft limit (384) is above its"), "{shown}");
+    // A save that also signals the node says it too, and once.
+    envelope.save_and_reload(std::path::Path::new("/nonexistent/node.pid"));
+    let message = envelope.feedback.unwrap();
+    assert!(message.contains("SIGHUP skipped"), "{message}");
+    assert_eq!(
+        message.matches("cardano-node refuses").count(),
+        1,
+        "{message}"
+    );
+}

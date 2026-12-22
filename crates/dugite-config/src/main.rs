@@ -307,10 +307,6 @@ fn run_loop(
         // Render current state.
         terminal.draw(|frame| ui::draw(frame, app))?;
 
-        // Consume the feedback message after the first render so it is shown
-        // for exactly one frame.
-        let _feedback_shown = app.feedback.take();
-
         if app.should_quit {
             return Ok(());
         }
@@ -321,6 +317,8 @@ fn run_loop(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                // The last message stays until the next key.
+                app.feedback = None;
                 handle_key(app, key.code, key.modifiers, reload);
             }
         }
@@ -557,6 +555,10 @@ fn run_validate(path: &Path) -> Result<()> {
         }
     }
 
+    if let Some(refused) = loaded.limits_cardano_node_refuses() {
+        warnings.push(format!("  {refused}"));
+    }
+
     if let Err(e) = check_as_the_node(path, &mut warnings) {
         errors.push(format!("  dugite-node refuses the file: {e:#}"));
     }
@@ -590,8 +592,8 @@ fn run_validate(path: &Path) -> Result<()> {
     }
 }
 
-/// Read the file, for a relay and for a block producer, with dugite-node's own code and apply the checks of
-/// `NodeConfig::validate`.
+/// Read the file with dugite-node's own code, for a relay and for a block
+/// producer, and apply the checks of `NodeConfig::validate`.
 ///
 /// A genesis file that is not there is a warning, so that a config can be
 /// checked before it is put beside its genesis files. When all are there, they

@@ -209,6 +209,41 @@ fn validate_warns_of_what_only_a_block_producer_refuses() {
     assert!(ok && out.contains(warning), "{out}");
 }
 
+/// dugite-node accepts all of these.
+#[test]
+fn validate_warns_of_limits_cardano_node_refuses() {
+    let limits = |flat: bool, limits: &str| {
+        let limits = format!(r#""AcceptedConnectionsLimit":{limits}"#);
+        let (_dir, path) = file(&if flat {
+            format!(r#"{{{GENESES},{limits}}}"#).replace(r#""0""#, &format!("\"{:064}\"", 0))
+        } else {
+            format!(
+                r#"{{"Version":2,"Configuration":{{"Protocol":{{{GENESES}}},"Network":{{{limits}}}}}}}"#
+            )
+        });
+        let (ok, out) = run(&["validate"], &path);
+        assert!(ok, "{out}");
+        out
+    };
+    let refused = "cardano-node refuses";
+    let out = limits(true, r#"{"hardLimit":600}"#);
+    assert!(out.contains("does not give softLimit, delay"), "{out}");
+    let out = limits(false, r#"{"HardLimit":99}"#);
+    assert!(
+        out.contains("soft limit (384) is above its hard limit (99)"),
+        "{out}"
+    );
+    let out = limits(false, r#"{"SoftLimit":513}"#);
+    assert!(
+        out.contains("soft limit (513) is above its hard limit (512)"),
+        "{out}"
+    );
+    // Equal is not above, and the flat reader does not compare them.
+    assert!(!limits(false, r#"{"HardLimit":384}"#).contains(refused));
+    let out = limits(true, r#"{"hardLimit":99,"softLimit":384,"delay":5}"#);
+    assert!(!out.contains(refused), "{out}");
+}
+
 /// The node reads a Dijkstra genesis only with the experimental flag on.
 #[test]
 fn validate_passes_over_a_dijkstra_genesis_the_node_does_not_read() {
