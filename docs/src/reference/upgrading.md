@@ -74,6 +74,14 @@ an effect: the only code that read it was never called. A node started with it
 still starts and logs one warning. Take it out of your service file; a later
 release will refuse it.
 
+**Syncing the Byron era from a dugite node needs this release on that node**
+(issue #2037). Dugite up to v2.8.0 serves Byron headers in a form that
+cardano-node cannot read, and this release refuses it too: the node logs
+`a Byron header without the kind and size of its block` and drops the peer. A
+node that starts from genesis with only such peers gets no further than genesis.
+Upgrade the peers, or add a cardano-node to the topology. Nodes that are past
+Byron, or restored with `mithril-import`, are not affected.
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

@@ -3360,6 +3360,15 @@ fn is_byron_wrapped_header(header_cbor: &[u8]) -> bool {
     unwrap_byron_n2n_header(header_cbor).is_some()
 }
 
+/// A Byron header as dugite served it up to 2.8.0: `[0, #6.24(header)]`, without the
+/// `[0 | 1, size]` that `cardano-node` sends and demands. We refuse it as
+/// `cardano-node` does: whether it is a boundary block's, which its hash covers, is
+/// not in it.
+fn is_old_byron_form(header_cbor: &[u8]) -> bool {
+    unwrap_hfc_header(header_cbor).is_some()
+        && extract_era_tag_from_wrapped_header(header_cbor) == Some(0)
+}
+
 /// Extract the HFC era tag from a Shelley+ wrapped header CBOR.
 /// `[era_tag(uint), tag(24)(bytes(inner_header))]` → `Some(era_tag)`.
 /// Returns `None` for Byron wraps (which have a nested array where the
@@ -5954,9 +5963,16 @@ pub async fn chainsync_client_task(
                             None => {
                                 return Err(anyhow::anyhow!(
                                     "ChainSync: {peer_addr} sent MsgRollForward with \
-                                     undecodable header slot (header len={}); \
+                                     undecodable header slot (header len={}){}; \
                                      disconnecting to prevent slot-injection",
-                                    header.len()
+                                    header.len(),
+                                    if is_old_byron_form(&header) {
+                                        ": a Byron header without the kind and size of its \
+                                         block, as dugite up to 2.8.0 serves it. Sync this \
+                                         part of the chain from another node"
+                                    } else {
+                                        ""
+                                    }
                                 ));
                             }
                         };
@@ -10836,6 +10852,29 @@ mod header_continuity_tests {
     fn wrap_byron_header(block: &[u8]) -> Vec<u8> {
         dugite_network::protocol::chainsync::server::extract_header_for_chainsync(block)
             .expect("we serve it")
+    }
+
+    /// The form dugite up to 2.8.0 served is refused, and named in the error.
+    #[test]
+    fn a_byron_header_without_its_kind_and_size_is_refused() {
+        for block in preprod_byron_era() {
+            let wire = wrap_byron_header(&block);
+            let (_, header) = unwrap_byron_n2n_header(&wire).unwrap();
+            assert!(!is_old_byron_form(&wire));
+            let mut old = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut old);
+            enc.array(2).unwrap().u64(0).unwrap();
+            enc.tag(minicbor::data::Tag::new(24)).unwrap();
+            enc.bytes(header).unwrap();
+            assert_eq!(
+                extract_slot_block_no_from_wrapped_header(&old, BYRON_EPOCH_LENGTH),
+                None,
+                "the client ends the session"
+            );
+            assert!(is_old_byron_form(&old));
+            old[1] = 1; // a Shelley header has this form
+            assert!(!is_old_byron_form(&old));
+        }
     }
 
     fn facts_of(wrapped: &[u8]) -> HeaderFacts {

@@ -19,8 +19,8 @@
 //! We extract `header` (index 0 of `block_body`) and re-wrap as
 //! `[era_tag, #6.24(bstr(header_cbor))]`.
 //!
-//! Byron blocks (era_tag = 0) use a different internal structure; they are
-//! handled by a dedicated path that skips tag-24 wrapping.
+//! A Byron header carries the kind and the size of its block as well:
+//! `[0, [[0 | 1, size], #6.24(bstr(header_cbor))]]`.
 
 use std::io::Write as _;
 use std::sync::Arc;
@@ -44,7 +44,18 @@ use super::{decode_message, encode_message, ChainSyncMessage};
 use crate::codec::Point;
 
 /// Extract the block header from raw HFC-wrapped block CBOR and encode it as
-/// `[hfc_index, #6.24(bstr(header_cbor))]` ready for inlining into MsgRollForward.
+/// `[hfc_index, #6.24(bstr(header_cbor))]` ready for inlining into MsgRollForward,
+/// for Byron as `[0, [[0 | 1, size], #6.24(bstr(header_cbor))]]`.
+///
+/// # Byron
+///
+/// Every node-to-node version runs `ByronNodeToNodeVersion2`, whose header is
+/// `encodeDisk`'s: the kind of the block (0 boundary, 1 main: the storage era tag)
+/// and its size, then the header (ouroboros-consensus 5.5.0.0
+/// `Byron/Node/Serialisation.hs`, `encodeDiskDepIx`; `Cardano/Node.hs` L286-327).
+/// The size is that of the stored block, `[0 | 1, block]` included:
+/// `ImmutableDB/Impl/Iterator.hs` L711 and `VolatileDB/Impl.hs`. Its only reader is
+/// the peer's BlockFetch client, which plans with it (`byronHeaderBlockSizeHint`).
 ///
 /// # Era tag conversion
 ///
@@ -58,7 +69,7 @@ use crate::codec::Point;
 ///
 /// ```text
 /// Shelley+ HFC layout: [storage_era_tag, [header, tx_bodies, tx_witnesses, aux_data, invalid_txs]]
-/// Byron HFC layout:    [storage_era_tag, [header, body, extra]]
+/// Byron HFC layout:    [0 | 1, [header, body, extra]]
 /// ```
 ///
 /// Returns an error if the CBOR does not match the expected structure.  The
@@ -95,12 +106,19 @@ pub fn extract_header_for_chainsync(block_cbor: &[u8]) -> Result<Vec<u8>, String
     // This is the format expected by Haskell's `dispatchDecoder` in
     // `Ouroboros.Consensus.HardFork.Combinator.Serialisation.SerialiseNodeToNode`.
     // `encodeNS` produces `array(2)[era_index_u8, tag(24)(header_bytes)]`.
-    let mut buf = Vec::with_capacity(8 + header_cbor.len());
+    let mut buf = Vec::with_capacity(16 + header_cbor.len());
     let mut enc = Encoder::new(&mut buf);
     enc.array(2)
         .map_err(|e| format!("encode hfc header: array: {e}"))?;
     enc.u8(hfc_index)
         .map_err(|e| format!("encode hfc header: hfc_index: {e}"))?;
+    if hfc_index == 0 {
+        enc.array(2)
+            .and_then(|enc| enc.array(2))
+            .and_then(|enc| enc.u64(storage_era_tag))
+            .and_then(|enc| enc.u64(block_cbor.len() as u64))
+            .map_err(|e| format!("encode hfc header: byron kind and size: {e}"))?;
+    }
     enc.tag(minicbor::data::Tag::new(CBOR_TAG_EMBEDDED))
         .map_err(|e| format!("encode hfc header: tag24: {e}"))?;
     enc.bytes(header_cbor)
