@@ -917,6 +917,91 @@ async fn after_a_restart_the_views_of_the_epochs_gone_over_are_there() {
     assert_eq!(counted(&m), [("accepted", 1)]);
 }
 
+/// The same when the replay goes over several epochs. The first and the last ledger
+/// state give the views of their own epochs and the next ones; those between come
+/// from the ledger on its way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_over_several_epochs_keeps_the_views_between() {
+    // The pool and its stake are in the genesis, so that every epoch has them.
+    async fn staked() -> Harness {
+        let (creds, vrf) = super::era_tag_tests::pool_credentials();
+        let (pool, vrf) = (creds.pool_id.to_hex(), vrf.to_hex());
+        let (key, payment) = (hex::encode([0x22; 28]), hex::encode([0x33; 28]));
+        let staking = format!(
+            r#"
+  "initialFunds": {{ "00{payment}{key}": 10000000000000 }},
+  "staking": {{
+    "pools": {{ "{pool}": {{
+      "cost": 340000000, "margin": 0.1, "metadata": null, "owners": ["{key}"],
+      "pledge": 0, "publicKey": "{vrf}", "relays": [],
+      "rewardAccount": {{ "credential": {{ "keyHash": "{key}" }}, "network": "Testnet" }}
+    }} }},
+    "stake": {{ "{key}": "{pool}" }}
+  }},
+  "updateQuorum""#
+        );
+        const UNSTAKED: &str = r#""initialFunds": {}, "updateQuorum""#;
+        let mut h =
+            Harness::new_with_genesis(CONWAY.1, K, dugite_storage::StorageConfig::default(), |g| {
+                assert!(g.contains(UNSTAKED), "control: {g}");
+                g.replacen(UNSTAKED, &staking, 1)
+            })
+            .await;
+        h.node.consensus.set_strict_verification(true);
+        h
+    }
+
+    // A node that was there: its blocks, and one a peer has in epoch 2 instead.
+    let mut live = staked().await;
+    let mut tip = (0, Hash32::ZERO);
+    let (mut blocks, mut fork) = (Vec::new(), None);
+    let half_epochs = (0..=3 * EPOCH_LENGTH).step_by(EPOCH_LENGTH as usize / 2);
+    for (number, from) in (1..).zip(half_epochs) {
+        let before = (tip.0.max(from.saturating_sub(1)), tip.1);
+        let (cbor, _) = chain(&live, before, number, 1).await.remove(0);
+        let block = live.deliver(&cbor).await;
+        tip = (block.slot().0, *block.hash());
+        assert_eq!(live.ledger_tip_point().await, at(tip), "control: applied");
+        blocks.push(cbor);
+        if from == 2 * EPOCH_LENGTH {
+            fork = Some((tip, chain(&live, tip, number + 1, 1).await.remove(0).1));
+        }
+    }
+    let (intersection, header) = fork.unwrap();
+    let epoch = |slot: u64| slot / EPOCH_LENGTH;
+    assert_eq!(epoch(intersection.0), 2, "control");
+    assert_eq!(epoch(header_of(&header).slot.0), 2, "control");
+    assert_eq!(epoch(tip.0), 3, "control");
+
+    // One that starts in epoch 0 with the same blocks in its store.
+    let mut h = staked().await;
+    h.deliver(&blocks[0]).await;
+    for cbor in &blocks[1..] {
+        let block = h.decode(cbor).unwrap();
+        h.node
+            .chain_db
+            .write()
+            .await
+            .add_block(
+                *block.hash(),
+                block.slot(),
+                block.block_number(),
+                *block.prev_hash(),
+                cbor.clone(),
+            )
+            .expect("store");
+    }
+    let m = h.node.metrics.clone();
+    h.node.header_shadow = Arc::new(HeaderShadow::new(m.clone()));
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(stopped).await;
+    assert_eq!(h.ledger_tip_point().await, at(tip), "control: replayed");
+
+    let mut peer = session(&h, &at(intersection));
+    send(&mut peer, &header).await;
+    assert_eq!(counted(&m), [("accepted", 1)]);
+}
+
 /// A copy the disk does not give back is not a missing block. One bit of the chunk
 /// file is all that changes between a good read and a failed one, so it is that file
 /// that is read. The fork replay that meets it keeps the copy.
