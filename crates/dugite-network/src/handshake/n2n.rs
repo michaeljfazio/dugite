@@ -72,12 +72,20 @@ impl N2NVersionData {
         }
         let network_magic = dec.u64()?;
         let initiator_only = dec.bool()?;
-        let peer_sharing_val = dec.u8()?;
+        let peer_sharing = match dec.u8()? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(minicbor::decode::Error::message(format!(
+                    "peerSharing is out of bound: {other}"
+                )))
+            }
+        };
         let query = dec.bool()?;
         Ok(Self {
             network_magic,
             initiator_only,
-            peer_sharing: peer_sharing_val != 0,
+            peer_sharing,
             query,
         })
     }

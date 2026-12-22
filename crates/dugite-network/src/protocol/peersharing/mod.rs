@@ -57,9 +57,15 @@ pub fn encode_message(msg: &PeerSharingMessage) -> Vec<u8> {
         PeerSharingMessage::MsgSharePeers(addrs) => {
             enc.array(2).expect("infallible");
             enc.u64(TAG_SHARE_PEERS).expect("infallible");
-            enc.array(addrs.len() as u64).expect("infallible");
-            for addr in addrs {
-                encode_address(&mut enc, addr);
+            // As cardano-node's `encodeListWith`: only an empty list has a length.
+            if addrs.is_empty() {
+                enc.array(0).expect("infallible");
+            } else {
+                enc.begin_array().expect("infallible");
+                for addr in addrs {
+                    encode_address(&mut enc, addr);
+                }
+                enc.end().expect("infallible");
             }
         }
         PeerSharingMessage::MsgDone => {
