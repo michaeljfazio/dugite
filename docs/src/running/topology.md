@@ -305,8 +305,7 @@ This allows you to add or remove peers without restarting the node.
 
 > **Warning: a `SIGHUP` for a topology change also starts a standby producer
 > forging if its credential files are in place.** Keep them elsewhere until it
-> should forge. Do not send `SIGHUP` before the node has finished starting: it
-> ends the process.
+> should forge.
 
 On a node started with block-producer credentials, `SIGHUP` also re-reads those
 files and starts or stops forging accordingly: see
@@ -318,7 +317,8 @@ none of them stops the node: an unreadable file, a genesis point or another
 network's snapshot leaves the node without a snapshot, and a snapshot older
 than `useLedgerAfterSlot` is refused while the one in use stays. If the
 topology file cannot be read, the snapshot is reread from the previous one's
-settings.
+settings. On a `SIGHUP` during startup, every snapshot the startup checks refuse
+leaves the one in use.
 
 The same signal also re-reads the node **config** file. Peer targets, churn
 intervals, and log verbosity are applied live; everything else is logged as

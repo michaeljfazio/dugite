@@ -299,13 +299,14 @@ impl ForgingReloader {
             .as_ref()
             .map(|p| BlockProducerCredentials::load(&p.vrf, &p.kes, &p.opcert))
             .transpose()?;
-        if let Some(file) = &self.config.checkpoints_file {
-            crate::checkpoints::load_checkpoints(
-                &self.config_dir.join(file),
-                self.config.checkpoints_file_hash.as_deref(),
-            )
-            .map_err(|e| anyhow::anyhow!("CheckpointsFile: {e}"))?;
-        }
+        // Not used, as the genesis files are not: the node keeps those it
+        // started with.
+        crate::checkpoints::load_configured(
+            &self.config_dir,
+            self.config.checkpoints_file.as_deref(),
+            self.config.checkpoints_file_hash.as_deref(),
+        )
+        .map_err(|e| anyhow::anyhow!("CheckpointsFile: {e}"))?;
         Ok(credentials)
     }
 }
