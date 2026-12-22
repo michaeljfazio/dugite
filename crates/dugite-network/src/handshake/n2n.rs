@@ -120,6 +120,21 @@ mod tests {
         assert_eq!(data, decoded);
     }
 
+    /// `decodePeerSharing` (cardano-diffusion 1.4.1.0 `NodeToNode/Version.hs`
+    /// L210-213) knows 0 and 1.
+    #[test]
+    fn peer_sharing_is_zero_or_one() {
+        let decode = |flag| {
+            let bytes = [0x84, 0x02, 0xf4, flag, 0xf4];
+            N2NVersionData::decode(&mut Decoder::new(&bytes)).map(|data| data.peer_sharing)
+        };
+        assert!(!decode(0).unwrap());
+        assert!(decode(1).unwrap());
+        for flag in [2, 0x17, 0x20] {
+            assert!(decode(flag).is_err(), "{flag:#x}");
+        }
+    }
+
     #[test]
     fn accept_matching_magic() {
         let ours = N2NVersionData::new(2, false, true);

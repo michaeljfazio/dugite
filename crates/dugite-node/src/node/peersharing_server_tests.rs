@@ -41,6 +41,23 @@ fn addrs<const N: usize>(list: [&str; N]) -> BTreeSet<SocketAddr> {
     list.map(addr).into()
 }
 
+fn topology(roots: &[(&str, bool)]) -> crate::topology::Topology {
+    let groups: Vec<_> = roots
+        .iter()
+        .map(|(peer, advertise)| {
+            let (address, port) = peer.rsplit_once(':').unwrap();
+            let address = address.trim_matches(['[', ']']);
+            let port: u16 = port.parse().unwrap();
+            serde_json::json!({
+                "accessPoints": [{ "address": address, "port": port }],
+                "advertise": advertise,
+                "valency": 1,
+            })
+        })
+        .collect();
+    serde_json::from_value(serde_json::json!({ "localRoots": groups, "publicRoots": [] })).unwrap()
+}
+
 struct Net {
     lc: ConnectionLifecycleManager,
     /// The end of the peer that asks.
@@ -135,6 +152,14 @@ impl Net {
         self.pm(|pm| pm.add_local_root_group(group)).await;
     }
 
+    /// A SIGHUP reload of a topology with these local roots, each with its
+    /// `advertise` flag.
+    async fn reload(&self, roots: &[(&str, bool)]) {
+        let topology = topology(roots);
+        let shared = servers_peer_manager(&self.lc);
+        super::add_reloaded_topology_peers(&shared, &Default::default(), &topology).await;
+    }
+
     /// The answer to `MsgShareRequest amount`, `None` if the connection ends.
     async fn ask_in_order(&mut self, amount: u8) -> Option<Vec<SocketAddr>> {
         let request = encode_message(&PeerSharingMessage::MsgShareRequest(amount));
@@ -208,6 +233,73 @@ async fn a_peer_that_dialled_us_is_shared_only_where_we_reached_it() {
     net.dialled_by("5.6.7.8:50123").await;
     assert_eq!(net.ask().await, addrs([]));
     net.learn_and_dial("5.6.7.8:3001").await;
+    assert_eq!(net.ask().await, addrs(["5.6.7.8:3001"]));
+}
+
+/// A local root is a peer that listens at its address, so one that dials us
+/// from there and is ready to serve us needs no second connection
+/// (`Governor/EstablishedPeers.hs` L607 of ouroboros-network 2.1.1.0 marks it
+/// when it takes the peer's own connection for its promotion to warm).
+#[tokio::test]
+async fn an_advertised_local_root_that_dialled_us_is_shared() {
+    let mut net = net(false, true, true).await;
+    net.local_root("shown", true, &["1.2.3.4:3001", "1.2.3.5:3001"])
+        .await;
+    net.dialled_by("1.2.3.4:3001").await;
+    // This one would not serve us, and from here we have not reached it.
+    let mut conn = PeerConnection::fake_with_hot_channels(addr("1.2.3.5:3001"));
+    conn.negotiated_duplex = false;
+    let shared = servers_peer_manager(&net.lc);
+    let mut pm = shared.write().await;
+    net.lc
+        .register_inbound_connection(addr("1.2.3.5:3001"), conn, 1.0, &mut pm)
+        .await
+        .unwrap();
+    drop(pm);
+    assert_eq!(net.ask().await, addrs(["1.2.3.4:3001"]));
+}
+
+/// The operator says that a private address may be shared. Nobody else can use
+/// it, in whichever way it is written.
+#[tokio::test]
+async fn a_private_address_is_not_shared_even_if_advertised() {
+    let mut net = net(false, true, true).await;
+    let private = ["10.0.0.1:3001", "[::ffff:10.0.0.1]:3001"];
+    net.local_root("shown", true, &["1.2.3.4:3001", private[0], private[1]])
+        .await;
+    for peer in ["1.2.3.4:3001", private[0], private[1]] {
+        net.dial(peer).await;
+    }
+    assert_eq!(net.ask().await, addrs(["1.2.3.4:3001"]));
+}
+
+/// cardano-node gives every local root its current flag when the topology is
+/// reloaded (ouroboros-network 2.1.1.0 `Governor/Monitor.hs` L365-377).
+#[tokio::test]
+async fn a_reload_changes_the_advertise_flag() {
+    let mut net = net(false, true, true).await;
+    net.local_root("root", true, &["1.2.3.4:3001"]).await;
+    net.dial("1.2.3.4:3001").await;
+    net.learn_and_dial("5.6.7.8:3001").await;
+    let (with, without) = (["1.2.3.4:3001", "5.6.7.8:3001"], ["5.6.7.8:3001"]);
+    assert_eq!(net.ask().await, addrs(with));
+    net.reload(&[("1.2.3.4:3001", false)]).await;
+    assert_eq!(net.ask().await, addrs(without));
+    net.reload(&[("1.2.3.4:3001", true)]).await;
+    assert_eq!(net.ask().await, addrs(with));
+}
+
+/// A block producer that the operator adds to a running relay is hidden like
+/// one that was there at startup, and stays hidden when it is taken out again.
+#[tokio::test]
+async fn a_local_root_hidden_by_a_reload_is_hidden_at_every_port() {
+    let mut net = net(false, true, true).await;
+    net.learn_and_dial("1.2.3.4:4000").await;
+    net.learn_and_dial("5.6.7.8:3001").await;
+    assert_eq!(net.ask().await.len(), 2);
+    net.reload(&[("1.2.3.4:3001", false)]).await;
+    assert_eq!(net.ask().await, addrs(["5.6.7.8:3001"]));
+    net.reload(&[]).await;
     assert_eq!(net.ask().await, addrs(["5.6.7.8:3001"]));
 }
 
