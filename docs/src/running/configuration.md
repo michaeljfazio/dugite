@@ -209,6 +209,14 @@ the upstream defaults.
 | `BlockFetchMaxRange` | integer | max | Maximum blocks pulled by a single BlockFetch `MsgRequestRange`. Clamped to `[64, 2000]` at use; omitted means the 2000-block network cap. The `DUGITE_BLOCKFETCH_MAX_RANGE` env var overrides this field |
 | `AllowNonPublicLedgerPeers` | bool | false | dugite only. Accept ledger and big ledger peers at non-public IPs (loopback, private, link-local, CGNAT), for devnets whose pools register private relays. Off by default as SSRF hardening; cardano-node has no such filter. A relay at the node's own address or on port 0 is refused either way. The node logs a warning at startup when it is on. Read at startup |
 
+At startup the node compares its limit on open files with what these limits, the
+peer targets and the metrics server can need, and raises the soft limit to the
+hard limit if it is too low. If that is not enough, it accepts fewer inbound
+connections than `AcceptedConnectionsLimit` says, but not fewer than 16, and logs
+a warning with the numbers. cardano-node does not do this. A reload (SIGHUP) that
+raises the peer targets is not compared again. See
+[Too many open files](../reference/troubleshooting.md#too-many-open-files).
+
 `AcceptedConnectionsLimit` also accepts the older long key names
 (`acceptedConnectionsHardLimit`, `acceptedConnectionsSoftLimit`,
 `acceptedConnectionsDelay`) as aliases.

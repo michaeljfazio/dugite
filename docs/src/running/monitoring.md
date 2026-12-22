@@ -79,6 +79,32 @@ Resolution order, highest priority first:
 
 Pass `--require-metrics` to make a bind failure a fatal startup error instead of a logged warning.
 
+### Who can reach it
+
+The server listens on all interfaces, without authentication. That lets
+Prometheus scrape it from another host or from outside a container, but
+cardano-node's own server listens on `127.0.0.1` in its shipped configs.
+
+**Keep the port away from the public network.** Let a firewall admit only your
+monitoring hosts, or turn the server off with `--no-metrics`. In Kubernetes, see
+[Metrics port exposure](./kubernetes.md#metrics-port-exposure).
+
+What a client can take from the node is limited:
+
+| Limit | Value |
+|-------|-------|
+| Open connections | 16, of which 5 from one address |
+| Time to send the request | 5 seconds |
+| Time to take the response | 10 seconds |
+| Size of the request with its headers | 8 KiB; a larger one gets status 431 |
+
+A connection is closed after its response. When a limit on open connections is
+reached, a new connection takes the place of the oldest one that has not sent its
+request, or else of the oldest one. None is refused. So clients that hold
+connections open do not shut out a scrape or a health probe. A host that keeps
+opening new ones can still delay or break them. Clients behind one NAT or proxy
+count as one address.
+
 > The examples below use 12796. Substitute your network's port from the table above.
 
 Example response:

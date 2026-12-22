@@ -4,8 +4,12 @@ use dugite_node::config_reload;
 use dugite_node::forge;
 use dugite_node::ledger_peers;
 mod checkpoints;
+#[cfg(all(test, unix))]
+mod child_test;
 mod csj;
 mod disk_monitor;
+#[cfg(unix)]
+mod fd_limit;
 mod genesis;
 mod genesis_governor;
 mod genesis_peer_state;
@@ -2895,6 +2899,11 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
             .sum::<usize>(),
         "Topology",
     );
+
+    // Before `Node::new`, and so before the first listener: from there on other
+    // hosts can take file descriptors from the node.
+    #[cfg(unix)]
+    fd_limit::check(&mut node_config, &topology, effective_metrics_port > 0);
 
     // Resolve storage configuration: profile < config file < CLI
     let storage_profile: dugite_storage::StorageProfile = args
