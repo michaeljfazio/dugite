@@ -2,6 +2,8 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
+use super::leadership;
+
 #[derive(Args, Debug)]
 pub struct QueryCmd {
     #[command(subcommand)]
@@ -264,6 +266,10 @@ enum QuerySubcommand {
         testnet_magic: Option<u64>,
     },
     /// Get the slots the node is expected to mint a block in
+    #[command(
+        group(clap::ArgGroup::new("pool").required(true)),
+        group(clap::ArgGroup::new("epoch_choice").required(true)),
+    )]
     LeadershipSchedule {
         /// Path to the node socket. Overrides CARDANO_NODE_SOCKET_PATH env.
         #[arg(long, default_value = "node.sock")]
@@ -277,11 +283,11 @@ enum QuerySubcommand {
         /// Shelley genesis filepath
         #[arg(long)]
         genesis: PathBuf,
-        /// Stake pool ID (hex-encoded hash)
-        #[arg(long)]
+        /// Stake pool ID (either Bech32-encoded or hex-encoded)
+        #[arg(long, group = "pool")]
         stake_pool_id: Option<String>,
         /// Filepath of the cold verification key
-        #[arg(long)]
+        #[arg(long, group = "pool")]
         cold_verification_key_file: Option<PathBuf>,
         /// Input filepath of the VRF signing key
         #[arg(long)]
@@ -293,10 +299,10 @@ enum QuerySubcommand {
         #[arg(long, group = "epoch_choice")]
         next: bool,
         /// Format output to JSON (default)
-        #[arg(long)]
+        #[arg(long, group = "output_format")]
         output_json: bool,
         /// Format output to TEXT
-        #[arg(long)]
+        #[arg(long, group = "output_format")]
         output_text: bool,
         /// Optional output file. Default is stdout.
         #[arg(long)]
@@ -733,14 +739,14 @@ fn exact_ratio_from_json_text(text: &str) -> Option<(u64, u64)> {
 
 /// One era of the node's `EraHistory` (`GetInterpreter`): the part `query tip` needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct EraSummaryView {
-    start_time_pico: u128,
-    start_slot: u64,
-    start_epoch: u64,
+pub(super) struct EraSummaryView {
+    pub(super) start_time_pico: u128,
+    pub(super) start_slot: u64,
+    pub(super) start_epoch: u64,
     /// `None` for the current, unbounded era.
-    end_slot: Option<u64>,
-    epoch_size: u64,
-    slot_length_ms: u64,
+    pub(super) end_slot: Option<u64>,
+    pub(super) epoch_size: u64,
+    pub(super) slot_length_ms: u64,
 }
 
 /// Parse a `GetInterpreter` reply `MsgResult [4, EraHistory]`.
@@ -839,7 +845,7 @@ fn parse_era_history(raw: &[u8]) -> Result<Vec<EraSummaryView>> {
 
 /// The era summary a slot falls in (`Interpreter`'s search: the era whose
 /// `[start, end)` holds the slot).
-fn summary_for_slot(history: &[EraSummaryView], slot: u64) -> Option<&EraSummaryView> {
+pub(super) fn summary_for_slot(history: &[EraSummaryView], slot: u64) -> Option<&EraSummaryView> {
     history
         .iter()
         .find(|e| slot >= e.start_slot && e.end_slot.is_none_or(|end| slot < end))
@@ -1036,7 +1042,7 @@ fn render_stake_distribution_text(entries: &[PoolStakeFraction]) -> String {
 }
 
 /// `fromRational` at `Double`: the correctly rounded (nearest, ties to even) value of `n / d`.
-fn ratio_to_f64(n: u64, d: u64) -> f64 {
+pub(super) fn ratio_to_f64(n: u64, d: u64) -> f64 {
     if n == 0 {
         return 0.0;
     }
@@ -1628,30 +1634,34 @@ fn load_drep_key_hash_from_envelope(path: &std::path::Path) -> Result<Vec<u8>> {
 
 // ── Task 2: Protocol State CBOR Parser ──────────────────────────────────────
 
-/// Nonce values extracted from PraosState (protocol state query).
-struct PraosNonces {
-    /// The epoch nonce used for VRF leader checks in the current epoch.
-    epoch_nonce: [u8; 32],
-    /// The candidate nonce (becomes the epoch nonce for the next epoch).
-    candidate_nonce: [u8; 32],
+/// A ledger `Nonce`: `None` is `NeutralNonce`, the identity of `⭒`, which is not the same as
+/// 32 zero bytes.
+pub(super) type Nonce = Option<[u8; 32]>;
+
+/// The `PraosState` nonces the leadership schedule needs.
+#[derive(Debug)]
+pub(super) struct PraosNonces {
+    pub(super) evolving: Nonce,
+    pub(super) candidate: Nonce,
+    /// The current epoch's nonce.
+    pub(super) epoch: Nonce,
+    /// `praosStateLastEpochBlockNonce`, which `getPraosNonces` calls `previousLabNonce`.
+    pub(super) previous_lab: Nonce,
 }
 
 /// Parse a Nonce CBOR value: array(1)[0] = NeutralNonce, array(2)[1, bytes32] = Nonce.
-/// Returns 32 zero bytes for NeutralNonce.
-fn parse_cbor_nonce(d: &mut minicbor::Decoder<'_>) -> Result<[u8; 32]> {
+fn parse_cbor_nonce(d: &mut minicbor::Decoder<'_>) -> Result<Nonce> {
     let len = d
         .array()?
         .ok_or_else(|| anyhow::anyhow!("Expected definite-length nonce array"))?;
     let tag = d.u8()?;
     if tag == 0 && len == 1 {
-        Ok([0u8; 32])
+        Ok(None)
     } else if tag == 1 && len == 2 {
         let bytes = d.bytes()?;
-        let mut nonce = [0u8; 32];
-        if bytes.len() == 32 {
-            nonce.copy_from_slice(bytes);
-        }
-        Ok(nonce)
+        let nonce = <[u8; 32]>::try_from(bytes)
+            .map_err(|_| anyhow::anyhow!("Invalid nonce length: {}", bytes.len()))?;
+        Ok(Some(nonce))
     } else {
         anyhow::bail!("Invalid nonce encoding: tag={tag}, len={len}");
     }
@@ -1661,9 +1671,8 @@ fn parse_cbor_nonce(d: &mut minicbor::Decoder<'_>) -> Result<[u8; 32]> {
 ///
 /// Wire format: MsgResult [tag, HFC [array(2)[version=0, array(8)[...PraosState fields...]]]]
 ///
-/// cardano-node 11.0.x encodes 8 fields (a `praosStatePreviousEpochNonce` sits
-/// at [5], see #902); 10.x encoded 7. This parser reads only through [4] and
-/// ignores the declared array length, so it accepts either form unchanged.
+/// cardano-node 11.x encodes 8 fields (`praosStatePreviousEpochNonce` sits at [5], see
+/// #902); 10.x encoded 7. `praosStateLastEpochBlockNonce` is the last field of both.
 fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
     let mut d = minicbor::Decoder::new(raw);
 
@@ -1691,10 +1700,11 @@ fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
         anyhow::bail!("Unexpected PraosState version: {version}");
     }
 
-    // PraosState: array(7) on cardano-node 10.x, array(8) on 11.x. We only
-    // need fields [0]..[4], which are identically placed in both, so the
-    // length is read and discarded rather than enforced.
-    let _ = d.array();
+    // PraosState: array(7) on cardano-node 10.x, array(8) on 11.x.
+    let fields = match d.array()? {
+        Some(n @ (7 | 8)) => n,
+        other => anyhow::bail!("Unexpected PraosState length: {other:?}"),
+    };
 
     // [0] lastSlot (WithOrigin) — skip
     let slot_len = d
@@ -1712,106 +1722,70 @@ fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
         let _ = d.u64();
     });
 
-    // [2] evolvingNonce — skip
-    let _ = parse_cbor_nonce(&mut d)?;
-
-    // [3] candidateNonce
-    let candidate_nonce = parse_cbor_nonce(&mut d)?;
-
-    // [4] epochNonce
-    let epoch_nonce = parse_cbor_nonce(&mut d)?;
+    let evolving = parse_cbor_nonce(&mut d)?; // [2]
+    let candidate = parse_cbor_nonce(&mut d)?; // [3]
+    let epoch = parse_cbor_nonce(&mut d)?; // [4]
+    for _ in 5..fields - 1 {
+        parse_cbor_nonce(&mut d)?; // previousEpochNonce (11.x), labNonce
+    }
+    let previous_lab = parse_cbor_nonce(&mut d)?;
 
     Ok(PraosNonces {
-        epoch_nonce,
-        candidate_nonce,
+        evolving,
+        candidate,
+        epoch,
+        previous_lab,
     })
 }
 
 // ── Task 3: Stake Snapshot Parser ───────────────────────────────────────────
 
-/// Pool stake and total active stake from a stake snapshot query.
-struct PoolStakeInfo {
-    /// Pool's delegated stake (lovelace) from the "set" snapshot (current) or "mark" (next).
-    pool_stake: u64,
-    /// Total active stake across all pools (lovelace).
-    total_active_stake: u64,
-}
-
-/// Parse raw MsgResult from `query_stake_snapshot()` and extract a specific pool's stake.
+/// The pool's stake and the total active stake in the `mark` snapshot, from a
+/// `GetStakeSnapshots` reply. `None` if the pool is not listed.
 ///
 /// Wire format: MsgResult [tag, HFC [array(4) [pool_map, mark_total, set_total, go_total]]]
 /// pool_map: Map<pool_hash(28B), array(3)[mark, set, go]>
-///
-/// `use_mark` controls which snapshot to use: true = mark (for --next), false = set (for --current).
-fn parse_stake_for_pool(raw: &[u8], pool_id_hex: &str, use_mark: bool) -> Result<PoolStakeInfo> {
-    let mut d = minicbor::Decoder::new(raw);
-
-    // MsgResult: array(2)[4, payload]
-    // Haskell LocalStateQuery: MsgResult tag = 4
-    let _ = d.array();
-    let tag = d.u32()?;
-    if tag != 4 {
-        anyhow::bail!("Stake snapshot query failed: expected MsgResult tag 4, got {tag}");
+fn parse_mark_stake_for_pool(raw: &[u8], pool_id: &[u8; 28]) -> Result<Option<(u64, u64)>> {
+    let mut d = enter_msg_result(raw)?;
+    if d.array()? != Some(4) {
+        anyhow::bail!("Stake snapshot: expected array(4)");
     }
 
-    // Strip HFC EitherMismatch success wrapper: array(1)[result]
-    let pos = d.position();
-    if let Ok(Some(1)) = d.array() {
-        // Success: consumed
-    } else {
-        d.set_position(pos);
-    }
-
-    // array(4) [pool_map, mark_total, set_total, go_total]
-    let _ = d.array();
-
-    // pool_map: Map<pool_hash(28B), array(3)[mark, set, go]>
-    let mut pool_stake: Option<u64> = None;
-    let pool_id_lower = pool_id_hex.to_lowercase();
-
-    // `encodeMap`: indefinite above 23 pools. A definite-only reader saw no
-    // pools at all and reported the pool as missing.
-    if !read_map_items(&mut d, |d| {
-        let pool_hash = hex::encode(d.bytes().unwrap_or(&[]));
-        let _ = d.array();
-        let mark = d.u64().unwrap_or(0);
-        let set = d.u64().unwrap_or(0);
-        let _go = d.u64().unwrap_or(0);
-
-        if pool_hash == pool_id_lower {
-            pool_stake = Some(if use_mark { mark } else { set });
+    // `encodeMap`: indefinite above 23 pools.
+    let mut mark: Result<Option<u64>> = Ok(None);
+    let is_map = read_map_items(&mut d, |d| {
+        let mut entry = || -> Result<(bool, u64)> {
+            let ours = d.bytes()? == pool_id;
+            if d.array()? != Some(3) {
+                anyhow::bail!("Stake snapshot: expected array(3) for a pool");
+            }
+            let mark = d.u64()?;
+            d.u64()?; // set
+            d.u64()?; // go
+            Ok((ours, mark))
+        };
+        match entry() {
+            Ok((true, stake)) if mark.is_ok() => mark = Ok(Some(stake)),
+            Ok(_) => {}
+            Err(e) => mark = Err(e),
         }
-    }) {
+    });
+    if !is_map {
         anyhow::bail!("Stake snapshot: expected the pool map");
     }
-
-    let total_mark = d.u64().unwrap_or(0);
-    let total_set = d.u64().unwrap_or(0);
-    let _total_go = d.u64().unwrap_or(0);
-
-    let total_active_stake = if use_mark { total_mark } else { total_set };
-
-    let pool_stake = pool_stake.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Pool {} not found in stake snapshot. Is the pool registered and has delegated stake?",
-            pool_id_hex
-        )
-    })?;
-
-    Ok(PoolStakeInfo {
-        pool_stake,
-        total_active_stake,
-    })
+    let mark = mark?;
+    let total_mark = d.u64()?;
+    Ok(mark.map(|stake| (stake, total_mark)))
 }
 
 // ── Task 4: Genesis Reader Helper ───────────────────────────────────────────
 
-/// Parameters extracted from the Shelley genesis file needed for leadership schedule.
+/// What the leadership schedule takes from the Shelley genesis file. Epoch and slot lengths
+/// are not among it: they come from the node's era history.
 struct ShelleyGenesisParams {
     /// The exact reduced `activeSlotsCoeff` ratio.
     active_slots_coeff: (u64, u64),
-    epoch_length: u64,
-    slot_length: dugite_primitives::time::GenesisSlotLength,
+    security_param: u64,
     system_start_unix: u64,
 }
 
@@ -1837,21 +1811,10 @@ fn read_shelley_genesis(path: &std::path::Path) -> Result<ShelleyGenesisParams> 
             })
         })?;
 
-    let epoch_length = genesis["epochLength"]
+    let security_param = genesis["securityParam"]
         .as_u64()
-        .ok_or_else(|| anyhow::anyhow!("Missing epochLength in genesis"))?;
-
-    // Read from the number's own text, never through an f64: a sub-second slot length such as
-    // 0.2 is valid (cardano-ledger `sgSlotLength :: NominalDiffTimeMicro`).
-    #[derive(serde::Deserialize)]
-    struct SlotLengthOnly {
-        #[serde(rename = "slotLength")]
-        slot_length: Option<dugite_primitives::time::GenesisSlotLength>,
-    }
-    let slot_length = serde_json::from_str::<SlotLengthOnly>(&content)
-        .map_err(|e| anyhow::anyhow!("Invalid slotLength in genesis: {e}"))?
-        .slot_length
-        .ok_or_else(|| anyhow::anyhow!("Missing slotLength in genesis"))?;
+        .filter(|k| *k > 0)
+        .ok_or_else(|| anyhow::anyhow!("Missing securityParam in genesis"))?;
 
     let system_start_str = genesis["systemStart"]
         .as_str()
@@ -1862,10 +1825,37 @@ fn read_shelley_genesis(path: &std::path::Path) -> Result<ShelleyGenesisParams> 
 
     Ok(ShelleyGenesisParams {
         active_slots_coeff,
-        epoch_length,
-        slot_length,
+        security_param,
         system_start_unix,
     })
+}
+
+/// The 32-byte seed of a VRF signing key file (`readFileTextEnvelope @(SigningKey VrfKey)`,
+/// which refuses any other envelope type). The payload is the seed, then the public key.
+fn read_vrf_signing_key(path: &std::path::Path) -> Result<[u8; 32]> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|e| anyhow::anyhow!("Cannot read VRF signing key '{}': {e}", path.display()))?;
+    let env: serde_json::Value = serde_json::from_str(&content)?;
+    const TYPE: &str = "VrfSigningKey_PraosVRF";
+    if env["type"] != TYPE {
+        anyhow::bail!(
+            "{}: TextEnvelope type error:  Expected: {TYPE} Actual: {}",
+            path.display(),
+            env["type"].as_str().unwrap_or("none")
+        );
+    }
+    let cbor = hex::decode(
+        env["cborHex"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("Missing cborHex in VRF skey file"))?,
+    )?;
+    let key = minicbor::Decoder::new(&cbor)
+        .bytes()
+        .map_err(|e| anyhow::anyhow!("Invalid cborHex in VRF skey file: {e}"))?;
+    match key.len() {
+        32 | 64 => Ok(key[..32].try_into().expect("32 bytes")),
+        n => anyhow::bail!("VRF secret key must be 32 or 64 bytes, got {n}"),
+    }
 }
 
 // ── Task 5: Pool ID from Cold Key ───────────────────────────────────────────
@@ -1910,7 +1900,7 @@ fn is_leap_year(y: u64) -> bool {
 /// `slot_length_micros` is the duration of each slot in microseconds, exact (1_000_000 on
 /// mainnet and the public testnets). A time with a fraction of a second is written with it,
 /// trailing zeros dropped, as aeson writes a `UTCTime` ("...T00:00:00.2Z").
-fn slot_to_utc(slot: u64, system_start_unix: u64, slot_length_micros: u64) -> String {
+pub(super) fn slot_to_utc(slot: u64, system_start_unix: u64, slot_length_micros: u64) -> String {
     let offset_micros = slot as u128 * slot_length_micros as u128;
     let unix_secs = system_start_unix + (offset_micros / 1_000_000) as u64;
     let frac_micros = (offset_micros % 1_000_000) as u64;
@@ -3762,7 +3752,7 @@ impl QueryCmd {
                 stake_pool_id,
                 cold_verification_key_file,
                 vrf_signing_key_file,
-                current,
+                current: _,
                 next,
                 output_json: _,
                 output_text,
@@ -3786,146 +3776,108 @@ impl QueryCmd {
                     socket_path
                 };
 
-                // When neither flag is supplied, default to --current behaviour.
-                let use_next = next && !current;
-
-                // Resolve pool ID from explicit hex or from the cold verification key.
-                let pool_id_hex = if let Some(ref id) = stake_pool_id {
-                    id.to_lowercase()
-                } else if let Some(ref path) = cold_verification_key_file {
-                    pool_id_from_cold_vkey(path)?
-                } else {
-                    anyhow::bail!(
-                        "Either --stake-pool-id or --cold-verification-key-file is required"
-                    );
-                };
-
-                // Load and decode the VRF signing key (Cardano text-envelope format).
-                // The `cborHex` field contains a CBOR-wrapped 32- or 64-byte secret key.
-                // We strip the CBOR wrapper and use the first 32 bytes as the VRF seed.
-                let vrf_content = std::fs::read_to_string(&vrf_signing_key_file)?;
-                let vrf_env: serde_json::Value = serde_json::from_str(&vrf_content)?;
-                let vrf_cbor_hex = vrf_env["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in VRF skey file"))?;
-                let vrf_cbor = hex::decode(vrf_cbor_hex)?;
-                // Strip the one- or two-byte CBOR bytestring header.
-                let vrf_key_bytes = if vrf_cbor.len() > 2 && vrf_cbor[0] == 0x58 {
-                    &vrf_cbor[2..]
-                } else if vrf_cbor.len() > 1 && (vrf_cbor[0] & 0xe0) == 0x40 {
-                    &vrf_cbor[1..]
-                } else {
-                    &vrf_cbor
-                };
-                let vrf_seed = match vrf_key_bytes.len() {
-                    32 => vrf_key_bytes,
-                    64 => &vrf_key_bytes[..32],
-                    n => anyhow::bail!("VRF secret key must be 32 or 64 bytes, got {n}"),
-                };
-                let mut vrf_skey = [0u8; 32];
-                vrf_skey.copy_from_slice(vrf_seed);
-
-                // Read timing parameters from the Shelley genesis file.
+                let pool_id: [u8; 28] = match &cold_verification_key_file {
+                    Some(path) => hex::decode(pool_id_from_cold_vkey(path)?)?,
+                    None => super::credential::resolve_pool_id(
+                        None,
+                        None,
+                        None,
+                        stake_pool_id.as_deref(),
+                    )?,
+                }
+                .try_into()
+                .map_err(|_| anyhow::anyhow!("a pool id is 28 bytes"))?;
+                let vrf_skey = read_vrf_signing_key(&vrf_signing_key_file)?;
                 let gp = read_shelley_genesis(&genesis)?;
 
-                // Connect to the node socket and acquire a ledger state snapshot.
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
-
-                // Query the current chain tip to determine the current epoch boundaries.
-                let tip = client
-                    .query_tip()
+                let era = client
+                    .query_era()
                     .await
-                    .map_err(|e| anyhow::anyhow!("Failed to query tip: {e}"))?;
+                    .map_err(|e| anyhow::anyhow!("Failed to query era: {e}"))?;
+                if era < leadership::FIRST_SUPPORTED_ERA {
+                    anyhow::bail!(
+                        "This query is not supported in the era: {}.\n\
+                         Please use a different query or switch to a compatible era.",
+                        era_name(era)
+                    );
+                }
+                let nonces = parse_protocol_state_nonces(
+                    &client
+                        .query_chain_dep_state()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to query chain dep state: {e}"))?,
+                )?;
+                let history = parse_era_history(
+                    &client
+                        .query_era_history()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to query era history: {e}"))?,
+                )?;
+                let epoch = client
+                    .query_epoch()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query epoch: {e}"))?;
 
-                // Slot within the current epoch and the absolute slot at epoch start.
-                let slot_in_epoch = tip.slot % gp.epoch_length;
-                let current_epoch_start = tip.slot - slot_in_epoch;
-                let epoch_start_slot = if use_next {
-                    current_epoch_start + gp.epoch_length
+                let inputs = if next {
+                    // cardano-cli reads the mark snapshot out of the whole epoch state
+                    // (`queryCurrentEpochState`); `GetStakeSnapshots` answers from the same one.
+                    let snapshots = client
+                        .query_stake_snapshots_for_pools(&[pool_id.to_vec()])
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to query stake snapshot: {e}"))?;
+                    let tip = client
+                        .query_chain_point()
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to query tip: {e}"))?;
+                    release_and_done(&mut client).await;
+                    leadership::next_epoch(
+                        &history,
+                        epoch,
+                        (!tip.hash.is_empty()).then_some(tip.slot),
+                        gp.security_param,
+                        gp.active_slots_coeff,
+                        &nonces,
+                        &pool_id,
+                        parse_mark_stake_for_pool(&snapshots, &pool_id)?,
+                    )?
                 } else {
-                    current_epoch_start
+                    let distr = client
+                        .query_pool_distr(&[pool_id.to_vec()])
+                        .await
+                        .map_err(|e| anyhow::anyhow!("Failed to query pool distribution: {e}"))?;
+                    release_and_done(&mut client).await;
+                    let sigma = parse_pool_distr(&distr)?
+                        .iter()
+                        .find(|p| p.pool_id == pool_id)
+                        .map(|p| (p.numerator, p.denominator));
+                    leadership::current_epoch(&history, epoch, &nonces, &pool_id, sigma)?
                 };
 
-                // Query the chain-dependent state (tag 13 = PraosState) to extract nonces.
-                // This is much smaller than query_protocol_state (tag 8 = full ledger dump).
-                let proto_raw = client
-                    .query_chain_dep_state()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to query chain dep state: {e}"))?;
-                let nonces = parse_protocol_state_nonces(&proto_raw)?;
-
-                // For --current use the epoch nonce; for --next use the candidate nonce
-                // (which becomes the epoch nonce at the next epoch boundary).
-                let epoch_nonce_bytes = if use_next {
-                    nonces.candidate_nonce
-                } else {
-                    nonces.epoch_nonce
-                };
-                let epoch_nonce = dugite_primitives::Hash(epoch_nonce_bytes);
-
-                // Query the stake snapshot for pool/total active stake figures.
-                let stake_raw = client
-                    .query_stake_snapshot()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to query stake snapshot: {e}"))?;
-
-                release_and_done(&mut client).await;
-
-                // use_next=true → use the "mark" snapshot; false → "set" snapshot.
-                let stake = parse_stake_for_pool(&stake_raw, &pool_id_hex, use_next)?;
-
-                // The exact genesis ratio, read from the file text.
                 let (f_num, f_den) = gp.active_slots_coeff;
-
-                // Compute the full leadership schedule for the epoch.
-                let schedule = dugite_consensus::compute_leader_schedule(
+                let slots: Vec<u64> = dugite_consensus::compute_leader_schedule(
                     &vrf_skey,
-                    &epoch_nonce,
-                    epoch_start_slot,
-                    gp.epoch_length,
-                    stake.pool_stake,
-                    stake.total_active_stake,
+                    &inputs.nonce,
+                    inputs.first_slot,
+                    inputs.last_slot - inputs.first_slot + 1,
+                    inputs.sigma.0,
+                    inputs.sigma.1,
                     f_num,
                     f_den,
-                );
+                )
+                .iter()
+                .map(|s| s.slot.0)
+                .collect();
 
-                // Build JSON entries matching cardano-cli's output format.
-                let json_entries: Vec<serde_json::Value> = schedule
-                    .iter()
-                    .map(|s| {
-                        let time =
-                            slot_to_utc(s.slot.0, gp.system_start_unix, gp.slot_length.as_micros());
-                        serde_json::json!({
-                            "slotNumber": s.slot.0,
-                            "slotTime": time,
-                        })
-                    })
-                    .collect();
-
-                // Render as human-readable text table or JSON (default).
                 let output = if output_text {
-                    let mut lines = Vec::new();
-                    lines.push(format!("{:<15} {}", "SlotNo", "UTC Time"));
-                    lines.push("-".repeat(50));
-                    for entry in &json_entries {
-                        lines.push(format!(
-                            "{:<15} {}",
-                            entry["slotNumber"],
-                            entry["slotTime"].as_str().unwrap_or("")
-                        ));
-                    }
-                    lines.join("\n")
+                    leadership::render_text(&slots, &history, gp.system_start_unix)?
                 } else {
-                    serde_json::to_string_pretty(&json_entries)?
+                    leadership::render_json(&slots, &history, gp.system_start_unix)?
                 };
-
-                if let Some(ref path) = out_file {
-                    std::fs::write(path, &output)?;
-                    eprintln!("Leadership schedule written to: {}", path.display());
-                } else {
-                    println!("{output}");
+                match out_file {
+                    Some(path) => std::fs::write(path, &output)?,
+                    None => print!("{output}"),
                 }
-
                 Ok(())
             }
             QuerySubcommand::SlotNumber {
@@ -5035,46 +4987,40 @@ mod tests {
         enc.u8(0).ok();
 
         let nonces = parse_protocol_state_nonces(&buf).unwrap();
-        assert_eq!(nonces.epoch_nonce, [0xAA; 32]);
-        assert_eq!(nonces.candidate_nonce, [0xBB; 32]);
+        assert_eq!(nonces.epoch, Some([0xAA; 32]));
+        assert_eq!(nonces.candidate, Some([0xBB; 32]));
     }
 
     // ── Task 3: Stake Snapshot Parser ───────────────────────────────────────
 
     #[test]
-    fn test_parse_stake_for_pool() {
-        let pool_id = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef01";
-        let pool_bytes = hex::decode(pool_id).unwrap();
-
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(2).ok(); // MsgResult [4, payload]
-        enc.u32(4).ok(); // tag 4 = MsgResult
-        enc.array(1).ok(); // HFC EitherMismatch success: array(1)[result]
-        enc.array(4).ok(); // stake snapshot
-
-        // pool map with 1 entry
-        enc.map(1).ok();
-        enc.bytes(&pool_bytes).ok();
-        enc.array(3).ok();
-        enc.u64(5_000_000_000).ok(); // mark
-        enc.u64(4_000_000_000).ok(); // set
-        enc.u64(3_000_000_000).ok(); // go
-
-        // totals
-        enc.u64(100_000_000_000).ok(); // mark_total
-        enc.u64(90_000_000_000).ok(); // set_total
-        enc.u64(80_000_000_000).ok(); // go_total
-
-        // --current (use set)
-        let info = parse_stake_for_pool(&buf, pool_id, false).unwrap();
-        assert_eq!(info.pool_stake, 4_000_000_000);
-        assert_eq!(info.total_active_stake, 90_000_000_000);
-
-        // --next (use mark)
-        let info = parse_stake_for_pool(&buf, pool_id, true).unwrap();
-        assert_eq!(info.pool_stake, 5_000_000_000);
-        assert_eq!(info.total_active_stake, 100_000_000_000);
+    fn mark_stake_for_pool_reads_the_mark_snapshot() {
+        let pool_id = [0xab; 28];
+        let reply = |entry_len: u64| {
+            let mut buf = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut buf);
+            enc.array(2).unwrap().u32(4).unwrap(); // MsgResult
+            enc.array(1).unwrap(); // HFC success
+            enc.array(4).unwrap(); // StakeSnapshots
+            enc.map(1).unwrap().bytes(&pool_id).unwrap();
+            enc.array(entry_len).unwrap();
+            for stake in (0..entry_len).map(|i| 5_000 - i) {
+                enc.u64(stake).unwrap(); // mark, set, go
+            }
+            for total in [100_000u32, 90_000, 80_000] {
+                enc.u32(total).unwrap(); // mark, set, go
+            }
+            buf
+        };
+        assert_eq!(
+            parse_mark_stake_for_pool(&reply(3), &pool_id).unwrap(),
+            Some((5_000, 100_000))
+        );
+        assert_eq!(
+            parse_mark_stake_for_pool(&reply(3), &[0xcd; 28]).unwrap(),
+            None
+        );
+        assert!(parse_mark_stake_for_pool(&reply(2), &pool_id).is_err());
     }
 
     // ── is_leap_year ─────────────────────────────────────────────────────────
@@ -5697,6 +5643,29 @@ mod tests {
         assert!(wallclock_to_slot(&bounded, pico(17_000)).is_err());
     }
 
+    /// Real blocks: slot and `block_time` as Koios (cardano-db-sync) reports them. Mainnet has
+    /// 208 Byron epochs, preprod 4; a Byron slot lasts 20 s.
+    #[test]
+    fn wallclock_to_slot_finds_the_slot_of_real_blocks() {
+        const MAINNET: (u64, u64) = (1_506_203_091, 208);
+        const PREPROD: (u64, u64) = (1_654_041_600, 4);
+        for ((system_start, byron_epochs), block_time, slot) in [
+            (MAINNET, 1_566_233_751, 3_001_533), // Byron
+            (MAINNET, 1_797_961_852, 206_395_561),
+            (PREPROD, 1_734_535_125, 78_851_925),
+        ] {
+            let mut h = history_for_slot_number();
+            let first = byron_epochs * 21_600;
+            h[0].end_slot = Some(first);
+            h[0].epoch_size = 21_600;
+            h[1].start_slot = first;
+            h[1].start_epoch = byron_epochs;
+            h[1].start_time_pico = u128::from(first) * 20 * 1_000_000_000_000;
+            let rel = u128::from(block_time - system_start) * 1_000_000_000_000;
+            assert_eq!(wallclock_to_slot(&h, rel).unwrap(), slot);
+        }
+    }
+
     #[test]
     fn read_seq_reads_both_forms_and_restores_on_a_non_array() {
         for n in SEQ_SIZES {
@@ -5782,19 +5751,12 @@ mod tests {
             reply.extend(framed_map(&entries));
             reply.extend([0x01, 0x02, 0x03]);
             // The LAST pool is the one a truncated read loses.
-            let last = hex::encode(pool_hash_n(n - 1));
-            let info = parse_stake_for_pool(&reply, &last, false)
-                .unwrap_or_else(|e| panic!("{n} pools: {e}"));
+            let last: [u8; 28] = pool_hash_n(n - 1)[..].try_into().unwrap();
             assert_eq!(
-                info.pool_stake,
-                1000 + (n as u64 - 1),
-                "{n} pools: set stake"
-            );
-            let info = parse_stake_for_pool(&reply, &last, true).unwrap();
-            assert_eq!(
-                info.pool_stake,
-                500 + (n as u64 - 1),
-                "{n} pools: mark stake"
+                parse_mark_stake_for_pool(&reply, &last)
+                    .unwrap_or_else(|e| panic!("{n} pools: {e}")),
+                Some((500 + (n as u64 - 1), 1)),
+                "{n} pools: mark stake and total"
             );
         }
     }
@@ -6089,10 +6051,10 @@ mod tests {
 
     #[test]
     fn test_parse_cbor_nonce_forms() {
-        // NeutralNonce: array(1)[0] → 32 zero bytes.
+        // NeutralNonce: array(1)[0], not 32 zero bytes.
         let buf = [0x81u8, 0x00];
         let mut d = minicbor::Decoder::new(&buf);
-        assert_eq!(parse_cbor_nonce(&mut d).unwrap(), [0u8; 32]);
+        assert_eq!(parse_cbor_nonce(&mut d).unwrap(), None);
 
         // Nonce: array(2)[1, bytes32].
         let mut buf = Vec::new();
@@ -6101,7 +6063,7 @@ mod tests {
         enc.u8(1).unwrap();
         enc.bytes(&[0xCD; 32]).unwrap();
         let mut d = minicbor::Decoder::new(&buf);
-        assert_eq!(parse_cbor_nonce(&mut d).unwrap(), [0xCD; 32]);
+        assert_eq!(parse_cbor_nonce(&mut d).unwrap(), Some([0xCD; 32]));
 
         // Invalid: array(2)[0, ...] is neither form.
         let mut buf = Vec::new();
@@ -6291,7 +6253,7 @@ mod tests {
     // ── read_shelley_genesis ─────────────────────────────────────────────────
 
     #[test]
-    fn test_read_shelley_genesis_extracts_timing_params() {
+    fn test_read_shelley_genesis_extracts_params() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shelley-genesis.json");
         std::fs::write(
@@ -6301,6 +6263,7 @@ mod tests {
                 "epochLength": 432000,
                 "slotLength": 1,
                 "systemStart": "2022-10-25T00:00:00Z",
+                "securityParam": 2160,
                 "networkMagic": 2
             }))
             .unwrap(),
@@ -6309,30 +6272,9 @@ mod tests {
 
         let params = read_shelley_genesis(&path).unwrap();
         assert_eq!(params.active_slots_coeff, (1, 20));
-        assert_eq!(params.epoch_length, 432000);
-        assert_eq!(params.slot_length.as_micros(), 1_000_000);
+        assert_eq!(params.security_param, 2160);
         // 2022-10-25T00:00:00Z (preview system start).
         assert_eq!(params.system_start_unix, 1666656000);
-    }
-
-    /// A sub-second slot length (cardano-ledger `sgSlotLength :: NominalDiffTimeMicro`) is read
-    /// exactly, and slot times carry the fraction.
-    #[test]
-    fn test_read_shelley_genesis_sub_second_slot_length() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("shelley-genesis.json");
-        std::fs::write(
-            &path,
-            r#"{"activeSlotsCoeff": 0.05, "epochLength": 500, "slotLength": 0.2,
-                "systemStart": "2022-10-25T00:00:00Z", "networkMagic": 42}"#,
-        )
-        .unwrap();
-        let params = read_shelley_genesis(&path).unwrap();
-        assert_eq!(params.slot_length.as_micros(), 200_000);
-        let micros = params.slot_length.as_micros();
-        assert_eq!(slot_to_utc(1, 1666656000, micros), "2022-10-25T00:00:00.2Z");
-        assert_eq!(slot_to_utc(5, 1666656000, micros), "2022-10-25T00:00:01Z");
-        assert_eq!(slot_to_utc(7, 1666656000, micros), "2022-10-25T00:00:01.4Z");
     }
 
     #[test]
@@ -6352,6 +6294,7 @@ mod tests {
         std::fs::write(
             &p,
             serde_json::to_string(&serde_json::json!({
+                "securityParam": 2160,
                 "epochLength": 432000,
                 "slotLength": 1,
                 "systemStart": "2022-10-25T00:00:00Z"
@@ -6361,11 +6304,21 @@ mod tests {
         .unwrap();
         assert!(read_shelley_genesis(&p).is_err());
 
+        // Missing securityParam.
+        let p = dir.path().join("no-k.json");
+        std::fs::write(
+            &p,
+            r#"{"activeSlotsCoeff": 0.05, "systemStart": "2022-10-25T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(read_shelley_genesis(&p).is_err());
+
         // Unparseable systemStart.
         let p = dir.path().join("bad-start.json");
         std::fs::write(
             &p,
             serde_json::to_string(&serde_json::json!({
+                "securityParam": 2160,
                 "activeSlotsCoeff": 0.05,
                 "epochLength": 432000,
                 "slotLength": 1,

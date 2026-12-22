@@ -17417,6 +17417,144 @@ mod tests {
         }
     }
 
+    /// The replies `dugite-cli query leadership-schedule` is tested against
+    /// (`dugite-cli/tests/query_n2c_commands.rs`) are this node's own encoder output,
+    /// for the query bytes cardano-node defines
+    /// (`DUGITE_REGENERATE_N2C_LEADERSHIP_REPLIES=1` rewrites them).
+    ///
+    /// The chain starts in Byron: two 400-slot epochs of 20 s slots, then 1,000-slot epochs of
+    /// 1 s slots from slot 800. The tip, slot 5,500, is in epoch 6 (slots 4,800 to 5,799), and
+    /// the history ends with epoch 7. Every nonce and every stake differs from the others.
+    #[test]
+    fn n2c_leadership_reply_fixtures_are_the_node_encoders_output() {
+        use crate::node::n2c_query::types::{
+            EraBound, EraSummary, NodeStateSnapshot, PoolDistrEntry, PoolStakeSnapshotEntry,
+            StakeSnapshotsResult,
+        };
+        const FIXTURE_DIR: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-cli/tests/fixtures/n2c_leadership_replies"
+        );
+        const POOL: [u8; 28] = [0x11; 28];
+        let shelley_start = EraBound {
+            next_peras_round: 0,
+            slot: 800,
+            epoch: 2,
+            time_pico: 16_000_000_000_000_000,
+        };
+        let era = |start: &EraBound, end, epoch_size, slot_length_ms| EraSummary {
+            start_next_peras_round: 0,
+            peras_round_length: None,
+            start_slot: start.slot,
+            start_epoch: start.epoch,
+            start_time_pico: start.time_pico,
+            end: Some(end),
+            epoch_size,
+            slot_length_ms,
+            safe_zone: 80,
+            genesis_window: 80,
+        };
+        let genesis = EraBound {
+            next_peras_round: 0,
+            slot: 0,
+            epoch: 0,
+            time_pico: 0,
+        };
+        let horizon = EraBound {
+            next_peras_round: 0,
+            slot: 6_800,
+            epoch: 8,
+            time_pico: 22_000_000_000_000_000,
+        };
+        let mut handler = super::QueryHandler::new(11);
+        handler.update_state(NodeStateSnapshot {
+            era: 6,
+            epoch: dugite_primitives::time::EpochNo(6),
+            tip: dugite_primitives::block::Tip {
+                point: dugite_primitives::block::Point::Specific(
+                    dugite_primitives::time::SlotNo(5_500),
+                    Hash32::from_bytes([0xcd; 32]),
+                ),
+                block_number: dugite_primitives::time::BlockNo(321),
+            },
+            block_number: dugite_primitives::time::BlockNo(321),
+            system_start: "2022-10-25T00:00:00Z".to_string(),
+            era_summaries: vec![
+                era(&genesis, shelley_start.clone(), 400, 20_000),
+                era(&shelley_start, horizon, 1_000, 1_000),
+            ],
+            evolving_nonce: vec![1; 32],
+            candidate_nonce: vec![2; 32],
+            epoch_nonce: vec![3; 32],
+            previous_epoch_nonce: vec![4; 32],
+            lab_nonce: vec![5; 32],
+            last_epoch_block_nonce: vec![6; 32],
+            pool_distr: vec![
+                PoolDistrEntry {
+                    pool_id: POOL.to_vec(),
+                    stake: 250_000_000,
+                    vrf_keyhash: vec![0xa1; 32],
+                    delegator_count: 1,
+                },
+                PoolDistrEntry {
+                    pool_id: vec![0x22; 28],
+                    stake: 750_000_000,
+                    vrf_keyhash: vec![0xa2; 32],
+                    delegator_count: 1,
+                },
+            ],
+            pool_distr_total_active_stake: 1_000_000_000,
+            stake_snapshots: StakeSnapshotsResult {
+                pools: vec![PoolStakeSnapshotEntry {
+                    pool_id: POOL.to_vec(),
+                    mark_stake: 400_000_000,
+                    set_stake: 250_000_000,
+                    go_stake: 100_000_000,
+                }],
+                total_mark_stake: 1_100_000_000,
+                total_set_stake: 1_000_000_000,
+                total_go_stake: 900_000_000,
+            },
+            ..Default::default()
+        });
+        // `MsgQuery [3, [0, [0, [6, body]]]]`: BlockQuery, QueryIfCurrent, Conway.
+        let conway = |body: &[u8]| [&[0x82, 3, 0x82, 0, 0x82, 0, 0x82, 6], body].concat();
+        // `Just (Set.singleton pool)`.
+        let just_pool = [&[0x81, 0xd9, 1, 2, 0x81, 0x58, 28][..], &POOL].concat();
+        let queries = [
+            ("era", vec![0x82, 3, 0x82, 0, 0x82, 2, 0x81, 1]),
+            ("history", vec![0x82, 3, 0x82, 0, 0x82, 2, 0x81, 0]),
+            ("point", vec![0x82, 3, 0x81, 3]),
+            ("epoch", conway(&[0x81, 1])),
+            ("chain_dep_state", conway(&[0x81, 13])),
+            (
+                "stake_snapshots",
+                conway(&[&[0x82, 20][..], &just_pool].concat()),
+            ),
+            (
+                "pool_distr2",
+                conway(&[&[0x82, 0x18, 36][..], &just_pool].concat()),
+            ),
+        ];
+        let dir = std::path::Path::new(FIXTURE_DIR);
+        for (name, query) in queries {
+            let reply =
+                crate::node::n2c_query::encode_query_result(&handler.handle_query_cbor(&query));
+            let line = format!("{} {}\n", hex::encode(&query), hex::encode(&reply));
+            let path = dir.join(format!("{name}.hex"));
+            if std::env::var_os("DUGITE_REGENERATE_N2C_LEADERSHIP_REPLIES").is_some() {
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(&path, &line).unwrap();
+            }
+            let committed = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+            assert_eq!(
+                committed, line,
+                "{name}: the committed fixture is not the node's reply"
+            );
+        }
+    }
+
     /// The `GetStakeDistribution2` reply `dugite-cli query stake-distribution` is tested
     /// against (`dugite-cli/tests/query_n2c_commands.rs`) is what the real server writes for
     /// the client's own query, read back through `N2CClient` after an acquire.

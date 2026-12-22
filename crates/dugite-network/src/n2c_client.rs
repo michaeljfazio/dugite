@@ -399,6 +399,24 @@ impl N2CClient {
         self.send_shelley_query(37).await
     }
 
+    /// Query the stake distribution of some pools (`GetPoolDistr2` -- Shelley query tag 36).
+    ///
+    /// Wire format of the argument: `Maybe (Set (KeyHash StakePool))`, `array(1) [tag(258)
+    /// [<pool_hash>, ...]]`. The reply has the shape of
+    /// [`query_stake_distribution`](Self::query_stake_distribution)'s, with only these pools
+    /// and the total active stake of all.
+    pub async fn query_pool_distr(
+        &mut self,
+        pool_ids: &[Vec<u8>],
+    ) -> Result<Vec<u8>, NetworkError> {
+        let mut inner = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut inner);
+        enc.array(2).map_err(cbor_err)?;
+        enc.u32(36).map_err(cbor_err)?; // GetPoolDistr2
+        encode_maybe_pool_set(&mut enc, Some(pool_ids))?;
+        self.block_query(&inner).await
+    }
+
     /// Query the set of registered stake pool IDs
     /// (`GetStakePools` -- Shelley query tag 16).
     ///
@@ -699,7 +717,7 @@ impl N2CClient {
     /// slice to request snapshots for all pools.
     ///
     /// Wire format:
-    /// `[3, [0, [0, [6, [20, tag(258) [<pool_hash>, ...]]]]]]`
+    /// `[3, [0, [0, [6, [20, [tag(258) [<pool_hash>, ...]]]]]]]`
     ///
     /// Returns raw MsgResult CBOR payload.
     pub async fn query_stake_snapshots_for_pools(
@@ -780,19 +798,7 @@ impl N2CClient {
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(19).map_err(cbor_err)?; // GetPoolState
-        match pool_ids {
-            None => {
-                enc.array(0).map_err(cbor_err)?;
-            }
-            Some(ids) => {
-                enc.array(1).map_err(cbor_err)?;
-                enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-                enc.array(ids.len() as u64).map_err(cbor_err)?;
-                for id in ids {
-                    enc.bytes(id).map_err(cbor_err)?;
-                }
-            }
-        }
+        encode_maybe_pool_set(&mut enc, pool_ids)?;
         self.block_query(&inner).await
     }
 
@@ -1368,10 +1374,10 @@ fn encode_hard_fork_query(sub_tag: u32) -> Result<Vec<u8>, NetworkError> {
 
 /// Encode the inner body of a `GetStakeSnapshots` (Shelley tag 20) query.
 ///
-/// Produces `[20, tag(258) [<pool_hash>, ...]]`. The tag(258) wrapper is
-/// always emitted, even for an empty set, because `GetStakeSnapshots` takes
-/// a mandatory `Set (KeyHash StakePool)` argument in Haskell. An empty set
-/// requests all pools.
+/// The argument is `Maybe (Set (KeyHash StakePool))` (ouroboros-consensus 88ae3dbc20
+/// `Shelley/Ledger/Query.hs` L214-216, encoded at L762-763), and cardano-binary's `encodeMaybe`
+/// writes `Nothing` as `array(0)` and `Just s` as `array(1) s`. An empty slice asks for all
+/// pools: `[20, []]`; otherwise `[20, [tag(258) [<pool_hash>, ...]]]`.
 ///
 /// Each pool ID must be a 28-byte key hash.
 pub(crate) fn encode_get_stake_snapshots_query(
@@ -1381,12 +1387,26 @@ pub(crate) fn encode_get_stake_snapshots_query(
     let mut enc = minicbor::Encoder::new(&mut inner);
     enc.array(2).map_err(cbor_err)?;
     enc.u32(20).map_err(cbor_err)?; // GetStakeSnapshots
-    enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-    enc.array(pool_ids.len() as u64).map_err(cbor_err)?;
-    for pid in pool_ids {
-        enc.bytes(pid).map_err(cbor_err)?;
-    }
+    encode_maybe_pool_set(&mut enc, (!pool_ids.is_empty()).then_some(pool_ids))?;
     Ok(inner)
+}
+
+/// `toCBOR (Maybe (Set (KeyHash StakePool)))`.
+fn encode_maybe_pool_set(
+    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
+    pool_ids: Option<&[Vec<u8>]>,
+) -> Result<(), NetworkError> {
+    let Some(ids) = pool_ids else {
+        enc.array(0).map_err(cbor_err)?;
+        return Ok(());
+    };
+    enc.array(1).map_err(cbor_err)?;
+    enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+    enc.array(ids.len() as u64).map_err(cbor_err)?;
+    for id in ids {
+        enc.bytes(id).map_err(cbor_err)?;
+    }
+    Ok(())
 }
 
 /// Encode a BlockQuery (QueryIfCurrent) in `era` with the full HFC telescope.
@@ -2893,11 +2913,12 @@ mod tests {
     // ─── GetStakeSnapshots (tag 20) query encoding (issue #406) ──────────
 
     /// Single-pool `GetStakeSnapshots` query must encode as
-    /// `[20, tag(258) [<28-byte hash>]]` exactly.
+    /// `[20, [tag(258) [<28-byte hash>]]]` exactly: `Just s` is `array(1) s`.
     ///
     /// Byte layout for a single-pool set containing 0xAA repeated 28 times:
     /// - `82`                  — array(2)
     /// - `14`                  — unsigned 20 (shelley tag)
+    /// - `81`                  — array(1), `Just`
     /// - `d9 01 02`            — tag(258)
     /// - `81`                  — array(1)
     /// - `58 1c aa..aa` (x28)  — byte string, length 28
@@ -2909,6 +2930,7 @@ mod tests {
         let mut expected: Vec<u8> = Vec::new();
         expected.push(0x82); // array(2)
         expected.push(0x14); // 20
+        expected.push(0x81); // Just
         expected.extend_from_slice(&[0xd9, 0x01, 0x02]); // tag(258)
         expected.push(0x81); // array(1)
         expected.extend_from_slice(&[0x58, 0x1c]); // bstr(28)
@@ -2921,19 +2943,16 @@ mod tests {
         );
     }
 
-    /// Empty-set (all pools) `GetStakeSnapshots` query must still emit the
-    /// tag(258) wrapper: `[20, tag(258) []]`. cardano-node rejects any form
-    /// without the tag.
+    /// `GetStakeSnapshots` for all pools is `Nothing`: `[20, []]`.
     #[test]
-    fn test_encode_get_stake_snapshots_empty_set_has_tag() {
+    fn test_encode_get_stake_snapshots_all_pools_is_nothing() {
         let bytes = encode_get_stake_snapshots_query(&[]).unwrap();
 
-        // Expected: 82 14 d9 01 02 80
-        let expected: Vec<u8> = vec![0x82, 0x14, 0xd9, 0x01, 0x02, 0x80];
+        let expected: Vec<u8> = vec![0x82, 0x14, 0x80];
         assert_eq!(
             hex::encode(&bytes),
             hex::encode(&expected),
-            "empty GetStakeSnapshots must include tag(258) wrapper"
+            "GetStakeSnapshots for all pools must be Nothing"
         );
     }
 
@@ -2948,6 +2967,7 @@ mod tests {
         let mut dec = minicbor::Decoder::new(&bytes);
         assert_eq!(dec.array().unwrap(), Some(2));
         assert_eq!(dec.u32().unwrap(), 20);
+        assert_eq!(dec.array().unwrap(), Some(1));
         assert_eq!(dec.tag().unwrap().as_u64(), 258);
         assert_eq!(dec.array().unwrap(), Some(2));
         assert_eq!(dec.bytes().unwrap(), pool_a.as_slice());

@@ -1,5 +1,6 @@
-//! `dugite-cli query stake-distribution | era-history | slot-number` against a mock node
-//! that enforces LocalStateQuery's state machine the way cardano-node does.
+//! `dugite-cli query stake-distribution | era-history | slot-number | leadership-schedule`
+//! against a mock node that enforces LocalStateQuery's state machine the way cardano-node
+//! does.
 //!
 //! The mock answers a `MsgQuery` only after a `MsgAcquire`; a query sent from `StIdle`
 //! ends the protocol (cardano-node closes the bearer, which the client reports as
@@ -347,4 +348,211 @@ fn no_query_is_sent_before_the_acquire() {
             "{args:?}: {asked:?}"
         );
     }
+}
+
+/// Query and reply of `tests/fixtures/n2c_leadership_replies/<name>.hex`, both written by
+/// `dugite-node`'s `n2c_leadership_reply_fixtures_are_the_node_encoders_output`.
+fn leadership_exchange(name: &str) -> (Vec<u8>, Vec<u8>) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/n2c_leadership_replies")
+        .join(format!("{name}.hex"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let (query, reply) = text.trim().split_once(' ').unwrap();
+    (hex::decode(query).unwrap(), hex::decode(reply).unwrap())
+}
+
+/// The `leadership-schedule` output and what the mock was asked. The VRF key is the first
+/// test key of RFC 8032; the genesis has k = 4 and f = 0.05, a stability window of 320 slots.
+fn leadership_schedule(
+    extra: &[&str],
+    key_type: &str,
+    edit: impl FnOnce(&mut Vec<(Vec<u8>, Vec<u8>)>),
+) -> (std::process::Output, Vec<String>) {
+    let dir = tempfile::tempdir().unwrap();
+    let genesis = dir.path().join("shelley-genesis.json");
+    std::fs::write(
+        &genesis,
+        r#"{"activeSlotsCoeff": 0.05, "securityParam": 4, "epochLength": 1000,
+            "slotLength": 1, "systemStart": "2022-10-25T00:00:00Z", "networkMagic": 1}"#,
+    )
+    .unwrap();
+    let vrf = dir.path().join("vrf.skey");
+    std::fs::write(
+        &vrf,
+        format!(
+            r#"{{"type": "{key_type}", "description": "", "cborHex": "5840{}{}"}}"#,
+            "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+            "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+        ),
+    )
+    .unwrap();
+    let mut script: Vec<_> = [
+        "era",
+        "history",
+        "point",
+        "epoch",
+        "chain_dep_state",
+        "stake_snapshots",
+        "pool_distr2",
+    ]
+    .map(leadership_exchange)
+    .into();
+    edit(&mut script);
+    let mut args = vec![
+        "leadership-schedule",
+        "--genesis",
+        genesis.to_str().unwrap(),
+        "--vrf-signing-key-file",
+        vrf.to_str().unwrap(),
+    ];
+    args.extend(extra);
+    run(&args, Script(script))
+}
+
+const VRF_KEY_TYPE: &str = "VrfSigningKey_PraosVRF";
+const LEADER_POOL_HEX: &str = "11111111111111111111111111111111111111111111111111111111";
+const LEADER_POOL_BECH32: &str = "pool1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zdqn7r6";
+
+/// The pool's slots in epochs 6 (slots 4,800 to 5,799) and 7 (5,800 to 6,799) of the fixture
+/// chain, whose first two epochs are Byron's. Computed outside dugite by a Python program
+/// written from the VRF draft and the Praos definition: slot `s` leads iff
+/// `blake2b-256("L" || VRF(blake2b-256(s || nonce))) / 2^256 < 1 - (1 - 0.05)^sigma`, with
+/// nonce `03..` and sigma 1/4 (the `set` snapshot) in epoch 6, and nonce
+/// `blake2b-256(02.. || 06..)` and sigma 4/11 (the `mark` snapshot) in epoch 7.
+const SLOTS_EPOCH_6: [u64; 10] = [4906, 4909, 5024, 5164, 5257, 5292, 5415, 5633, 5659, 5790];
+const SLOTS_EPOCH_7: [u64; 21] = [
+    5921, 6000, 6034, 6077, 6102, 6106, 6178, 6201, 6238, 6248, 6288, 6353, 6370, 6387, 6450, 6498,
+    6521, 6527, 6545, 6666, 6724,
+];
+
+/// Slot 800 starts 16,000 s after 2022-10-25T00:00:00Z, and slots last 1 s from there. All
+/// the slots above are on that day.
+fn fixture_time(slot: u64) -> String {
+    let secs = 16_000 + slot - 800;
+    format!("{:02}:{:02}:{:02}", secs / 3_600, secs / 60 % 60, secs % 60)
+}
+
+#[test]
+fn leadership_schedule_prints_the_slots_of_a_chain_that_starts_in_byron() {
+    for (epoch, slots) in [
+        ("--current", &SLOTS_EPOCH_6[..]),
+        ("--next", &SLOTS_EPOCH_7),
+    ] {
+        let json: Vec<String> = slots
+            .iter()
+            .map(|s| {
+                format!(
+                    "    {{\n        \"slotNumber\": {s},\n        \
+                     \"slotTime\": \"2022-10-25T{}Z\"\n    }}",
+                    fixture_time(*s)
+                )
+            })
+            .collect();
+        let json = format!("[\n{}\n]", json.join(",\n"));
+        let mut text = format!(
+            "     SlotNo                          UTC Time              \n{}\n",
+            "-".repeat(61)
+        );
+        for s in slots {
+            text += &format!(
+                "     {s}                   2022-10-25 {} UTC\n",
+                fixture_time(*s)
+            );
+        }
+        for (pool, format, expected) in [
+            (LEADER_POOL_HEX, None, &json),
+            (LEADER_POOL_BECH32, Some("--output-json"), &json),
+            (LEADER_POOL_HEX, Some("--output-text"), &text),
+        ] {
+            let mut args = vec!["--stake-pool-id", pool, epoch];
+            args.extend(format);
+            let (output, asked) = leadership_schedule(&args, VRF_KEY_TYPE, |_| {});
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{epoch} {format:?}: {stderr} ({asked:?})"
+            );
+            assert_eq!(stdout(&output), *expected, "{epoch} {format:?}");
+            assert_eq!(stderr, "", "{epoch} {format:?}");
+        }
+    }
+}
+
+/// `--out-file` holds the same bytes, and nothing is printed.
+#[test]
+fn leadership_schedule_out_file_is_silent() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("schedule.json");
+    let args = ["--stake-pool-id", LEADER_POOL_HEX, "--current"];
+    let (printed, _) = leadership_schedule(&args, VRF_KEY_TYPE, |_| {});
+    let mut args = args.to_vec();
+    args.extend(["--out-file", out.to_str().unwrap()]);
+    let (output, _) = leadership_schedule(&args, VRF_KEY_TYPE, |_| {});
+    assert!(output.status.success());
+    assert_eq!((output.stdout.len(), output.stderr.len()), (0, 0));
+    assert_eq!(std::fs::read(&out).unwrap(), printed.stdout);
+}
+
+/// Every refusal exits 1 with its reason on stderr and prints no schedule.
+#[test]
+fn leadership_schedule_refuses_without_a_schedule() {
+    let refused = |args: &[&str], key_type, edit: fn(&mut Vec<(Vec<u8>, Vec<u8>)>), why: &str| {
+        let (output, asked) = leadership_schedule(args, key_type, edit);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr} ({asked:?})");
+        assert_eq!(stdout(&output), "");
+        assert!(stderr.contains(why), "{stderr} ({asked:?})");
+    };
+    let next = ["--stake-pool-id", LEADER_POOL_HEX, "--next"];
+    // GetCurrentEra answers Babbage, era 5.
+    refused(
+        &next,
+        VRF_KEY_TYPE,
+        |script| *script[0].1.last_mut().unwrap() = 5,
+        "This query is not supported in the era: Babbage",
+    );
+    // The tip at slot 5,479 = 5,799 - 320; 5,500 is `19 15 7c`.
+    refused(
+        &next,
+        VRF_KEY_TYPE,
+        |script| {
+            let reply = &mut script[2].1;
+            let at = reply
+                .windows(3)
+                .position(|w| w == [0x19, 0x15, 0x7c])
+                .unwrap();
+            reply[at + 1..at + 3].copy_from_slice(&5_479u16.to_be_bytes());
+        },
+        "Current slot: SlotNo 5479",
+    );
+    // The evolving nonce equals the candidate: `01..` becomes `02..`.
+    refused(
+        &next,
+        VRF_KEY_TYPE,
+        |script| {
+            let reply = &mut script[4].1;
+            let at = reply.windows(32).position(|w| w == [1; 32]).unwrap();
+            reply[at..at + 32].fill(2);
+        },
+        "Candidate nonce is still evolving",
+    );
+    // A signing key of another role.
+    refused(&next, "KesSigningKey_ed25519_kes_2^6", |_| {}, VRF_KEY_TYPE);
+}
+
+/// `--current` or `--next` must be given, as in cardano-cli (`pWhichLeadershipSchedule`).
+#[test]
+fn leadership_schedule_needs_an_epoch_choice() {
+    let output = Command::new(BIN)
+        .args(["query", "leadership-schedule", "--genesis", "g"])
+        .args(["--vrf-signing-key-file", "v", "--stake-pool-id", "p"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The error itself, not only the usage line.
+    assert!(
+        stderr.contains("not provided:\n  <--current|--next>\n"),
+        "{stderr}"
+    );
 }

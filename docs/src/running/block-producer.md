@@ -180,13 +180,24 @@ dugite-cli query leadership-schedule \
   --testnet-magic 1 \
   --genesis config/preprod/shelley-genesis.json \
   --vrf-signing-key-file vrf.skey \
-  --stake-pool-id <pool-id-hex> \
+  --stake-pool-id <pool-id> \
   --current
 ```
 
-Required: `--genesis` (Shelley genesis path) and `--vrf-signing-key-file`. Identify the pool with either `--stake-pool-id` or `--cold-verification-key-file`. Choose the epoch with `--current` or `--next`. Output defaults to JSON; use `--output-text` for the human-readable table, and `--out-file` to write to disk.
+Required: `--genesis` (Shelley genesis path) and `--vrf-signing-key-file`. Identify the pool with either `--stake-pool-id` or `--cold-verification-key-file`. Choose the epoch with `--current` or `--next`; one of them is required. Output defaults to JSON; use `--output-text` for the human-readable table, and `--out-file` to write to disk.
 
 This outputs all slots where your pool is elected to produce a block in the given epoch. The nonce, epoch boundaries, and stake distribution are read from the node — they are not passed as flags.
+
+`--next` has an answer only near the end of the epoch, when the next epoch's nonce and stake
+distribution are fixed. Before that the command exits with an error that says why, as
+`cardano-cli` does:
+
+- `Error while calculating the slot range`: the node's era history does not reach the next epoch
+  yet.
+- `The current stake distribution is currently unstable`: the tip is not yet within `4k/f` slots
+  of the end of the epoch (172,800 on mainnet and preprod). The message gives the slot to wait
+  for.
+- `Candidate nonce is still evolving`: the next epoch's nonce is not fixed yet.
 
 ## KES Key Rotation
 
