@@ -7652,6 +7652,30 @@ pub(crate) mod tests {
         end.since = Some(end.since.expect("seen") - DEACTIVATE_TIMEOUT);
     }
 
+    /// Give the BlockFetch worker `n` headers of 5 MB blocks on top of `parent`.
+    /// Two of them do not fit into one range.
+    pub(crate) async fn announce_big_blocks(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+        parent: (u64, [u8; 32]),
+        n: u8,
+    ) {
+        let (slot, mut prev) = parent;
+        let mut chains = lc.candidate_chains.write().await;
+        let state = chains.entry(addr).or_default();
+        for i in 1..=n {
+            let hash = [i; 32];
+            state.pending_headers.push(PendingHeader {
+                slot: slot + u64::from(i),
+                hash,
+                header_cbor: vec![],
+                body_size: Some(5_000_000),
+                prev_hash: Some(prev),
+            });
+            prev = hash;
+        }
+    }
+
     /// Rollbacks counted after a peer's first one.
     pub(crate) fn rollbacks_counted(lc: &ConnectionLifecycleManager) -> u64 {
         let count = &lc.metrics.chainsync_rollback_messages;

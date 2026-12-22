@@ -7715,6 +7715,94 @@ mod chainsync_task_tests {
         }
     }
 
+    /// A channel to a server that never answers: what we send, and the sender that
+    /// keeps the channel open.
+    #[allow(clippy::type_complexity)]
+    fn silent_server() -> (
+        dugite_network::MuxChannel,
+        tokio::sync::mpsc::Receiver<(u16, dugite_network::Direction, tokio_util::bytes::Bytes)>,
+        tokio::sync::mpsc::Sender<tokio_util::bytes::Bytes>,
+    ) {
+        let (egress_tx, egress_rx) = tokio::sync::mpsc::channel(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(8);
+        let channel = dugite_network::MuxChannel::new(
+            2,
+            dugite_network::Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            65_536,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        (channel, egress_rx, ingress_tx)
+    }
+
+    /// `StIntersect` has the limit `shortWait`, 10 s (cardano-diffusion 1.4.1.0
+    /// `ChainSync/Codec/TimeLimits.hs`), wherever we send `MsgFindIntersect`. A
+    /// silent server has failed then.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_has_ten_seconds_to_answer_find_intersect() {
+        use crate::genesis_peer_state::{CandidateFragment, FragAnchor, PeerStateRegistry};
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+        let peer_state = PeerStateRegistry::new().register(test_addr(), FragAnchor::Origin);
+        let timed = |start: tokio::time::Instant, failed: bool, what: &str| {
+            assert!(failed, "{what}: a failure");
+            let took = start.elapsed();
+            assert!(
+                took >= LIMIT && took < LIMIT + std::time::Duration::from_millis(100),
+                "{what}: {took:?}"
+            );
+        };
+        let hour = std::time::Duration::from_secs(3600);
+
+        // The client's own intersection, also after residue of an earlier run.
+        for residue in [false, true] {
+            let (mut channel, _sent, server) = silent_server();
+            if residue {
+                let msg = enc(&ChainSyncMessage::MsgAwaitReply);
+                server.send(msg.into()).await.unwrap();
+            }
+            let metrics = crate::metrics::NodeMetrics::new();
+            let start = tokio::time::Instant::now();
+            let read = read_intersect_reply_with_tip(&mut channel, test_addr(), 8, &metrics);
+            let result = tokio::time::timeout(hour, read).await.expect("a limit");
+            timed(start, result.is_err(), "the client");
+        }
+
+        // A jump.
+        let csj = crate::csj::CsjRegistry::new(true, 100);
+        let origin = crate::genesis_peer_state::WithOrigin::Origin;
+        let dynamo: SocketAddr = "10.0.0.1:3001".parse().unwrap();
+        csj.register(dynamo, false, origin);
+        csj.update_jump_info(
+            &dynamo,
+            CandidateFragment::new(FragAnchor::Point(50, [5; 32])),
+        );
+        let notify = csj.register(test_addr(), false, origin);
+        let (mut channel, _sent, _server) = silent_server();
+        let stop = CancellationToken::new();
+        let start = tokio::time::Instant::now();
+        let jump = run_csj_jumper_loop(
+            &mut channel,
+            test_addr(),
+            &csj,
+            &notify,
+            &peer_state,
+            21_600,
+            &stop,
+        );
+        let result = tokio::time::timeout(hour, jump).await.expect("a limit");
+        timed(start, result.is_err(), "a jump");
+
+        // A promoted jumper.
+        let (_dir, chain_db) = window_test_chain();
+        let (mut channel, _sent, _server) = silent_server();
+        let start = tokio::time::Instant::now();
+        let again =
+            reintersect_promoted_peer(&mut channel, test_addr(), &chain_db, &peer_state, 40, false);
+        let result = tokio::time::timeout(hour, again).await.expect("a limit");
+        timed(start, result.is_err(), "a promoted jumper");
+    }
+
     /// Asked to stop while its jump is unanswered, a jumper collects the answer:
     /// `MsgDone` may not be sent before. Asked before that, it does not jump.
     #[tokio::test(start_paused = true)]
