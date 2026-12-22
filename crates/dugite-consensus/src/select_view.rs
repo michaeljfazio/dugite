@@ -369,4 +369,35 @@ mod tests {
             );
         }
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Small ranges, so that ties on every key are common.
+        fn arb_tip() -> impl Strategy<Value = SelectView> {
+            (0usize..7, 0u64..3, 0u64..20, 0u8..3, 0u64..3, 0u8..4).prop_map(
+                |(era, no, slot, pool, n, vrf)| tip(SHELLEY_BASED[era], no, slot, pool, n, &[vrf]),
+            )
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2000))]
+
+            /// `compare` ranks both ways round alike, a preferred candidate also
+            /// ranks higher (Haskell's "Consistency with Ord"), and no two chains
+            /// are each preferred over the other.
+            #[test]
+            fn preferring_and_ranking_agree(a in arb_tip(), b in arb_tip()) {
+                prop_assert_eq!(a.compare(&b), b.compare(&a).reverse());
+                if a.prefers(&b) {
+                    prop_assert_eq!(a.compare(&b), Ordering::Less);
+                    prop_assert!(!b.prefers(&a));
+                }
+                if a.block_no() < b.block_no() {
+                    prop_assert!(a.prefers(&b));
+                }
+            }
+        }
+    }
 }

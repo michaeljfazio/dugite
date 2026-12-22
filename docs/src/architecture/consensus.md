@@ -104,7 +104,12 @@ Where `k` is the security parameter (2160 on mainnet) and `f` is the active slot
 
 When multiple valid chains exist, Ouroboros Praos selects the chain with the most blocks (longest chain rule). Dugite implements:
 
-1. **Chain comparison** — Compare the block height of competing chains
+1. **Chain comparison** — The chain with the higher block number wins, in every era, Byron included. Between chains of equal length the era of the two tips decides, as in cardano-node:
+   - Byron: an epoch boundary block wins over a main block of the same number, otherwise the node keeps its chain.
+   - Byron against a later era: the node keeps its chain.
+   - Shelley and later: for two blocks of one pool in one slot, the higher operational certificate number wins. Otherwise the lower VRF output wins. If either tip is from Conway or later, the VRF outputs count only when the two slots are at most 5 apart.
+
+   The era is the one the block is tagged with, never the protocol version its header states.
 2. **Rollback support** — Roll back up to k=2160 blocks to switch to a longer chain
 3. **Immutability** — Blocks deeper than k are considered final
 

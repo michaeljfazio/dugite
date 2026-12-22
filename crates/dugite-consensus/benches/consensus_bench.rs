@@ -11,12 +11,8 @@ use std::hint::black_box;
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 
-use dugite_consensus::{
-    chain_selection::ChainSelection, praos::OuroborosPraos, slot_leader::is_slot_leader,
-};
-use dugite_primitives::block::{
-    BlockHeader, OperationalCert, Point, ProtocolVersion, Tip, VrfOutput,
-};
+use dugite_consensus::{praos::OuroborosPraos, slot_leader::is_slot_leader, SelectView};
+use dugite_primitives::block::{BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::time::{BlockNo, EpochLength, SlotNo};
 
@@ -76,16 +72,6 @@ fn make_header(block_no: u64, slot: u64, hash_seed: u64) -> BlockHeader {
         nonce_vrf_proof: vec![],
         header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
         prev_nonce: None,
-    }
-}
-
-fn make_tip(block_no: u64, slot: u64, hash_seed: u64) -> Tip {
-    Tip {
-        point: Point::Specific(
-            SlotNo(slot),
-            BlockHeaderHash::from_bytes(*make_hash(hash_seed).as_bytes()),
-        ),
-        block_number: BlockNo(block_no),
     }
 }
 
@@ -166,47 +152,24 @@ fn bench_validate_header_light(c: &mut Criterion) {
 fn bench_chain_selection_fork(c: &mut Criterion) {
     let mut group = c.benchmark_group("consensus/chain_selection");
 
-    // Build incumbent tip at block 1_000_000, fork tip 100 blocks ahead.
-    let mut sel = ChainSelection::new();
-    let incumbent_tip = make_tip(1_000_000, 50_000_000, 1);
-    let incumbent_header = make_header(1_000_000, 50_000_000, 1);
-    sel.set_tip(incumbent_tip);
-
-    let fork_tip = make_tip(1_000_100, 50_000_100, 2);
-    let fork_header = make_header(1_000_100, 50_000_100, 2);
-
-    // 100-block fork: caller-level decision is just length-compare in Praos,
-    // but the deterministic-tiebreak path is exercised on equal-length forks.
+    let view = |block_no, slot, seed| {
+        SelectView::of_header(
+            dugite_primitives::era::Era::Conway,
+            &make_header(block_no, slot, seed),
+            false,
+        )
+    };
+    let incumbent = view(1_000_000, 50_000_000, 1);
+    // 100 blocks ahead: the block number decides.
+    let longer = view(1_000_100, 50_000_100, 2);
     group.bench_function("longer_fork_100", |b| {
-        b.iter(|| {
-            black_box(sel.prefer_chain_with_headers(
-                black_box(&fork_tip),
-                black_box(&incumbent_header),
-                black_box(&fork_header),
-                dugite_primitives::era::Era::Conway,
-                u64::MAX,
-            ))
-        });
+        b.iter(|| black_box(black_box(&incumbent).prefers(black_box(&longer))));
     });
 
-    // Equal-length fork — exercises Praos VRF tiebreaker.
-    let equal_tip = make_tip(1_000_000, 50_000_001, 3);
-    let equal_header = make_header(1_000_000, 50_000_001, 3);
+    // Equal length: the VRF outputs decide.
+    let equal = view(1_000_000, 50_000_001, 3);
     group.bench_function("equal_length_tiebreak", |b| {
-        b.iter(|| {
-            black_box(sel.prefer_chain_with_headers(
-                black_box(&equal_tip),
-                black_box(&incumbent_header),
-                black_box(&equal_header),
-                dugite_primitives::era::Era::Conway,
-                u64::MAX,
-            ))
-        });
-    });
-
-    // Simple prefer() (no header context, no tiebreak).
-    group.bench_function("prefer_simple", |b| {
-        b.iter(|| black_box(sel.prefer(black_box(&fork_tip))));
+        b.iter(|| black_box(black_box(&incumbent).prefers(black_box(&equal))));
     });
 
     group.finish();
