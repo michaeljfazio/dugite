@@ -260,7 +260,8 @@ peers that the node has reached itself, and that have not failed since, are shar
 
 - Local roots with `advertise: true`. One that dialled this node from the address in the topology
   counts as reached.
-- Peers learned from other peers. There are none until the node asks for addresses.
+- Peers that are in no other source: those learned from other peers, of which there are none until
+  the node asks for addresses, and those that first dialled this node, once it has reached them.
 
 Local roots with `advertise: false`, bootstrap peers and ledger peers are not shared, nor are peers
 that only dialled this node. Unlike cardano-node, public roots are not shared even with

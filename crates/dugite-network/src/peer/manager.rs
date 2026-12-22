@@ -143,8 +143,9 @@ pub struct PeerInfo {
     pub last_failure_decay: Instant,
     /// When this peer was first discovered.
     pub discovered_at: Instant,
-    /// Whether we ever dialled this peer at this address and it accepted
-    /// (`knownSuccessfulConnection`).
+    /// Whether this address ever took a connection that serves us
+    /// (`knownSuccessfulConnection`): we dialled it and it accepted, or it is a
+    /// local root that dialled us from it, duplex.
     pub reached: bool,
     /// Whether this peer supports peer sharing.
     pub peer_sharing: bool,
@@ -432,7 +433,8 @@ impl PeerManager {
         self.peers.iter()
     }
 
-    /// We dialled this peer and it accepted.
+    /// This peer can be had at `addr`: we dialled it there and it accepted, or
+    /// it is a local root that dialled us from there, duplex.
     pub fn peer_reached(&mut self, addr: &SocketAddr) {
         if let Some(peer) = self.peers.get_mut(addr) {
             peer.reached = true;
