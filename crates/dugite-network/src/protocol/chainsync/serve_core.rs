@@ -265,7 +265,24 @@ impl ServeCore {
                     return Ok(());
                 }
                 Point::Specific(slot, hash) => {
-                    if let Some(actual_slot) = block_provider.canonical_point_slot(hash) {
+                    // An index that cannot be read is not a point we lack:
+                    // cardano-node's follower throws (`ChainDB/Impl/Follower.hs`
+                    // `forward`, `ImmutableDB.streamAfterPoint`).
+                    let on_chain = block_provider.canonical_point_slot(hash);
+                    let on_chain = on_chain.map_err(|source| {
+                        tracing::error!(
+                            protocol = self.protocol,
+                            slot,
+                            error = %source,
+                            "chainsync server: cannot look up an intersection point in the \
+                             local chain; ending the session"
+                        );
+                        ProtocolError::LocalBlockUnreadable {
+                            protocol: self.protocol,
+                            source,
+                        }
+                    })?;
+                    if let Some(actual_slot) = on_chain {
                         if actual_slot == *slot {
                             self.cursor_slot = *slot;
                             self.cursor_hash = *hash;

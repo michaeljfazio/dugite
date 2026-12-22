@@ -401,7 +401,7 @@ async fn a_dead_fork_snapshot_is_never_the_start_point(storage: dugite_storage::
             "control: the fork is selected"
         );
         assert_eq!(
-            chain.canonical_point_slot(&dead.1),
+            chain.canonical_point_slot(&dead.1).unwrap(),
             None,
             "control: the snapshot is on the dead fork"
         );

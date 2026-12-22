@@ -536,7 +536,7 @@ fn every_reader_notes_damage_and_no_clean_marker_follows() {
             assert!(db.get_block(&c[24].hash).unwrap().is_none())
         }),
         ("slot of a hash", |db, c| {
-            assert!(db.canonical_point_slot(&c[24].hash).is_none())
+            assert!(db.canonical_point_slot(&c[24].hash).is_err())
         }),
         ("point", |db, c| {
             assert!(db
@@ -569,7 +569,7 @@ fn every_reader_notes_damage_and_no_clean_marker_follows() {
         // Neither a hash nor a point that is not stored is damage.
         let unknown = hash(1_000);
         assert!(db.get_block(&unknown).unwrap().is_none());
-        assert!(db.canonical_point_slot(&unknown).is_none());
+        assert!(db.canonical_point_slot(&unknown).unwrap().is_none());
         db.get_next_block_after_point(SlotNo(110), &unknown)
             .unwrap();
         db.get_next_block_after_point(SlotNo(111), &chain[21].hash)

@@ -105,11 +105,14 @@ impl BlockProvider for ChainDBBlockProvider {
         })
     }
 
-    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Option<u64> {
+    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
         let block_hash = dugite_primitives::hash::Hash32::from_bytes(*hash);
         tokio::task::block_in_place(|| {
             let db = self.chain_db.blocking_read();
-            db.canonical_point_slot(&block_hash).map(|s| s.0)
+            match db.canonical_point_slot(&block_hash) {
+                Ok(slot) => Ok(slot.map(|s| s.0)),
+                Err(e) => Err(BlockLookupError(e.to_string())),
+            }
         })
     }
 

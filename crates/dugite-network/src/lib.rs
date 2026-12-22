@@ -119,11 +119,13 @@ pub trait BlockProvider: Send + Sync + 'static {
     /// typically resolves only the volatile window plus the immutable tip, so
     /// it answers `None` for the deep history that clients legitimately offer
     /// as intersection anchors.
-    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Option<u64> {
-        match self.find_chain_ancestor(hash) {
+    ///
+    /// An error is not "not on our chain": the server ends the session.
+    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
+        Ok(match self.find_chain_ancestor(hash) {
             Some((slot, found, _)) if &found == hash => Some(slot),
             _ => None,
-        }
+        })
     }
 
     /// Find the most recent ancestor of `start_hash` that is on the current
