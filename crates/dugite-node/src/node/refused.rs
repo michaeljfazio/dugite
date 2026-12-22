@@ -1,0 +1,308 @@
+//! Which refusals every start would repeat, and the removal of such blocks.
+//!
+//! cardano-node keeps an invalid block in its VolatileDB: its next start validates
+//! the chain again, from a ledger at or below the ImmutableDB tip, and goes on to the
+//! next candidate (`initialChainSelection` and `chainSelection`,
+//! ouroboros-consensus 5.5.0.0 `ChainDB/Impl/ChainSel.hs`). dugite may start above the
+//! point where the next candidate branches off, and then has to stop. A block that
+//! stayed stored would be selected and refused again at every start.
+
+use dugite_consensus::ConsensusError;
+use dugite_ledger::state::LedgerError;
+use dugite_primitives::block::Block;
+use dugite_primitives::hash::Hash32;
+use tracing::{error, warn};
+
+use super::Node;
+
+/// Whether this binary refuses the block again whenever it applies it to its
+/// parent. No `_` arm: a new error has to be placed.
+pub(super) fn by_the_ledger(error: &LedgerError) -> bool {
+    match error {
+        LedgerError::UnexpectedBlockNo { .. }
+        | LedgerError::InvalidTransaction(_)
+        | LedgerError::ValidationTagMismatch { .. }
+        | LedgerError::BlockTxValidationFailed { .. }
+        | LedgerError::WrongBlockBodySize { .. }
+        | LedgerError::Phase2CollectErrors { .. }
+        | LedgerError::ByronSignatureInvalid { .. }
+        | LedgerError::ByronBodyProofMismatch { .. }
+        | LedgerError::ByronRuleViolation { .. }
+        | LedgerError::ByronPbftInvalidSlot { .. }
+        | LedgerError::ByronPbftExceededSignThreshold { .. } => true,
+        // The ledger was on another block, the stored copy is not the block its hash
+        // names, or this node's own state is at fault.
+        LedgerError::BlockDoesNotConnect { .. }
+        | LedgerError::WrongBlockEra { .. }
+        | LedgerError::BlockBodyUnmeasurable
+        | LedgerError::UtxoError(_)
+        | LedgerError::EpochTransition(_)
+        | LedgerError::InvalidProtocolParam(_) => false,
+    }
+}
+
+/// [`by_the_ledger`] for the header rules.
+pub(super) fn by_the_header_rules(error: &ConsensusError) -> bool {
+    match error {
+        ConsensusError::InvalidBlock(_)
+        | ConsensusError::UnexpectedBlockNo { .. }
+        | ConsensusError::NotSlotLeader
+        | ConsensusError::InvalidVrfProof
+        | ConsensusError::InvalidKesSignature
+        | ConsensusError::InvalidOperationalCert
+        | ConsensusError::KesExpired { .. }
+        | ConsensusError::KesPeriodBeforeCert { .. }
+        | ConsensusError::EmptyVrfKey
+        | ConsensusError::EmptyIssuerVkey
+        | ConsensusError::CheckpointMismatch { .. }
+        | ConsensusError::VrfVerification(_)
+        | ConsensusError::OpcertSequenceRegression { .. }
+        | ConsensusError::VrfKeyMismatch
+        | ConsensusError::UnknownBlockIssuer(_)
+        | ConsensusError::OpcertCounterOverIncremented { .. }
+        | ConsensusError::HeaderProtVerTooHigh { .. }
+        | ConsensusError::UnregisteredPool { .. }
+        | ConsensusError::BlockBodyTooLarge { .. }
+        | ConsensusError::BlockHeaderTooLarge { .. }
+        | ConsensusError::NotActiveOverlaySlot { .. }
+        | ConsensusError::WrongGenesisDelegate { .. }
+        | ConsensusError::UnknownGenesisKey(_)
+        | ConsensusError::GenesisVrfKeyMismatch { .. }
+        | ConsensusError::MalformedHeaderField { .. } => true,
+        // Only an upgrade of the node changes this one, and peers have the block.
+        ConsensusError::ObsoleteNode { .. } => true,
+        // The clock, the parent, the reach of the ledger view, or the stored copy. The
+        // check of a stored block at the start returns none of the first three
+        // (`validate_stored_header_full` looks at neither the clock nor the forecast).
+        ConsensusError::FutureBlock { .. }
+        | ConsensusError::DoesNotExtendChain
+        | ConsensusError::OutsideForecast(_)
+        | ConsensusError::WrongEra(_)
+        | ConsensusError::BodyHashMismatch { .. }
+        | ConsensusError::BodyExtractionFailed => false,
+    }
+}
+
+/// The block may be valid: say what the operator has to do about it.
+pub(super) fn say_if_the_node_is_too_old(error: &ConsensusError, block: &Block) {
+    if let Some(message) = too_old(error) {
+        error!(slot = block.slot().0, hash = %block.hash().to_hex(), "{message}");
+    }
+}
+
+fn too_old(error: &ConsensusError) -> Option<String> {
+    let ConsensusError::ObsoleteNode {
+        chain_pv,
+        node_max_pv,
+    } = error
+    else {
+        return None;
+    };
+    Some(format!(
+        "This node is too old for the block: the chain is at protocol version {chain_pv}, and \
+         this version of the node supports up to {node_max_pv}. Upgrade the node. The block is \
+         not judged invalid; it is removed from the store and fetched again after the upgrade."
+    ))
+}
+
+/// The refused blocks removed from the VolatileDB, for the message of a halt.
+#[derive(Default)]
+pub(super) struct Removed {
+    /// Slot and hash of the first one refused.
+    first: Option<(u64, Hash32)>,
+    refused: usize,
+    /// With the blocks after them.
+    blocks: usize,
+}
+
+impl Removed {
+    /// What the operator is told in place of "restart the node": the next start is not
+    /// an ordinary one. `None` when nothing was removed.
+    fn advice(&self, volatile: &std::path::Path) -> Option<String> {
+        let (slot, hash) = self.first?;
+        Some(format!(
+            "The cause is stored blocks that this node refuses: {} since it started, first the one \
+             at slot {slot}, hash {hash} (the log above says why). They and the blocks after them, \
+             {} in all, were removed from {}. The next start does not meet them again and selects \
+             the best chain that is left. It resumes from a ledger snapshot on that chain, or \
+             replays from genesis if there is none: that can take hours, and must not be \
+             interrupted. Re-importing via `dugite-node mithril-import` is faster.",
+            self.refused,
+            self.blocks,
+            volatile.display(),
+            hash = hash.to_hex(),
+        ))
+    }
+}
+
+impl Node {
+    /// Halt because only a start can put the ledger on the selected chain. `remedy` is
+    /// for a halt that no refused block caused.
+    pub(super) fn halt_for_a_restart(&self, reason: &str, remedy: &str) {
+        let advice = self
+            .refused_removed
+            .lock()
+            .advice(&self.database_path.join("volatile"));
+        self.halt_ledger(reason, advice.as_deref().unwrap_or(remedy));
+    }
+
+    /// Remove the refused blocks, and the stored blocks after them, for good. Called
+    /// where the node may be about to stop, so that every start that stops has made
+    /// the store smaller. Returns false, with the ledger halted, when they could not
+    /// be removed: the next start would meet them again.
+    pub(super) async fn drop_refused_blocks(&self) -> bool {
+        let refused = std::mem::take(&mut *self.refused_blocks.lock());
+        if refused.is_empty() {
+            return true;
+        }
+        let mut db = self.chain_db.write().await;
+        let gone = db.volatile_with_descendants(&refused);
+        if gone.is_empty() {
+            return true;
+        }
+        let first = refused.iter().find_map(|h| {
+            let (slot, ..) = db.get_volatile_block_meta(h)?;
+            Some((slot.0, *h))
+        });
+        if let Err(e) = db.remove_volatile_blocks_durable(&gone) {
+            drop(db);
+            self.halt_ledger(
+                &format!(
+                    "This node cannot apply a stored block (the log above says why), and that \
+                     block and those after it ({} in all) could not be removed from the log in {}: {e}. Every start \
+                     would meet them again.",
+                    gone.len(),
+                    self.database_path.join("volatile").display()
+                ),
+                "Remove the cause (a full disk, missing permissions, a failing disk) and \
+                 start the node again.",
+            );
+            return false;
+        }
+        {
+            let mut removed = self.refused_removed.lock();
+            removed.first = removed.first.or(first);
+            removed.refused += refused.len();
+            removed.blocks += gone.len();
+        }
+        warn!(
+            refused = refused.len(),
+            blocks = gone.len(),
+            "Removed the stored blocks this node cannot apply, and those after them"
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use dugite_ledger::state::LedgerError;
+    use dugite_primitives::block::Point;
+    use dugite_primitives::era::Era;
+    use dugite_primitives::hash::Hash32;
+    use dugite_primitives::time::SlotNo;
+
+    use crate::node::era_tag_tests::{build_node, Harness};
+    use crate::node::startup_replay_tests::copy_crash_image;
+
+    /// A node that is too old asks for an upgrade and does not call the block invalid.
+    #[test]
+    fn an_obsolete_node_asks_for_an_upgrade() {
+        let error = dugite_consensus::ConsensusError::ObsoleteNode {
+            chain_pv: 12,
+            node_max_pv: 11,
+        };
+        assert!(super::by_the_header_rules(&error), "removed");
+        let message = super::too_old(&error).expect("a message");
+        for part in [
+            "version 12",
+            "up to 11",
+            "Upgrade the node",
+            "not judged invalid",
+        ] {
+            assert!(message.contains(part), "{part}: {message}");
+        }
+        assert!(super::too_old(&dugite_consensus::ConsensusError::NotSlotLeader).is_none());
+    }
+
+    /// The halt names what was removed and what the next start is like, and only when
+    /// something was removed.
+    #[test]
+    fn the_halt_says_what_was_removed_and_what_the_next_start_does() {
+        let volatile = std::path::Path::new("/data/db/volatile");
+        let hash = Hash32::from_bytes([7; 32]);
+        let removed = super::Removed {
+            first: Some((41, hash)),
+            refused: 2,
+            blocks: 5,
+        };
+        let advice = removed.advice(volatile).expect("advice");
+        for part in [
+            "refuses: 2 since",
+            "slot 41",
+            &hash.to_hex(),
+            "5 in all",
+            "/data/db/volatile",
+            "from genesis",
+            "hours",
+        ] {
+            assert!(advice.contains(part), "{part}: {advice}");
+        }
+        assert!(super::Removed::default().advice(volatile).is_none());
+    }
+
+    /// Refuse block 2 with `error`, with a block 3 stored on it, and say which of
+    /// the two a node opened on the same files has.
+    async fn stored_after(error: LedgerError) -> [bool; 2] {
+        let mut h = Harness::new(10).await;
+        let one = h.bootstrap(Era::Conway, 10).await;
+        let mut prev = one;
+        let mut blocks = Vec::new();
+        for block_no in 2..=3 {
+            let (slot, cbor) = h
+                .honest_leader_block(Era::Conway, 10, prev.0 + 1, prev.0 + 200, block_no, prev.1)
+                .await;
+            let block = h.deliver(&cbor).await;
+            prev = (slot, *block.hash());
+            blocks.push((block, cbor));
+        }
+        let parent = Point::Specific(SlotNo(one.0), one.1);
+        h.node
+            .reject_stored_block(&blocks[0].0, &blocks[0].1, &error, &parent, "test")
+            .await;
+        assert!(h.node.drop_refused_blocks().await);
+        h.node.chain_db.write().await.persist().expect("persist");
+        let image = tempfile::tempdir().expect("tempdir");
+        copy_crash_image(h.dir.path(), image.path());
+        let node = build_node(image.path(), dugite_storage::StorageConfig::default());
+        let db = node.chain_db.read().await;
+        assert!(db.has_block(&one.1), "the parent stays");
+        [0, 1].map(|i| db.has_block(blocks[i].0.hash()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_the_rules_refuse_is_removed_with_its_successors() {
+        let refused = LedgerError::BlockTxValidationFailed {
+            slot: 1,
+            tx_hash: String::new(),
+            errors: String::new(),
+        };
+        assert_eq!(stored_after(refused).await, [false, false]);
+    }
+
+    /// Nothing that is not the block's own fault removes it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failure_of_the_node_removes_nothing() {
+        for error in [
+            LedgerError::UtxoError("Too many open files".into()),
+            LedgerError::EpochTransition("no state".into()),
+            LedgerError::BlockDoesNotConnect {
+                expected: String::new(),
+                got: String::new(),
+            },
+        ] {
+            let what = error.to_string();
+            assert_eq!(stored_after(error).await, [true, true], "{what}");
+        }
+    }
+}

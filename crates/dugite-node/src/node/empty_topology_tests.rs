@@ -89,7 +89,7 @@ pub(super) fn only_sighup_test() -> std::sync::MutexGuard<'static, ()> {
 
 /// The topology file an operator writes for a node with no configured peers,
 /// written where the node's `topology_path` points and loaded as `main` loads it.
-fn empty_topology(h: &Harness) -> Topology {
+pub(super) fn empty_topology(h: &Harness) -> Topology {
     let path = h.dir.path().join("topology.json");
     std::fs::write(&path, r#"{ "localRoots": [], "publicRoots": [] }"#).expect("write");
     let topology = Topology::load(&path).expect("an empty topology is a valid topology");

@@ -275,20 +275,19 @@ impl WalWriter {
             writer.get_ref().sync_data()?;
         }
         fs::rename(&tmp_path, &self.path)?;
-        // Fsync the parent directory to ensure the rename is durable.
-        // Without this, a crash could leave the directory entry pointing
-        // at the old file.
-        if let Some(parent) = self.path.parent() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        // Re-open in append mode
+        // Re-open in append mode first: whatever fails next, appends must not go to
+        // the replaced file.
         let file = OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
         self.file = BufWriter::new(file);
+        // Fsync the parent directory to ensure the rename is durable.
+        // Without this, a crash could leave the directory entry pointing
+        // at the old file.
+        if let Some(parent) = self.path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 }
@@ -1360,7 +1359,8 @@ impl VolatileDB {
     /// Returns an error, with memory and the WAL untouched, when the WAL rewrite
     /// is refused (the flushed blocks cannot be made durable first). A caller
     /// that must stop a block being selected anyway removes it from memory with
-    /// [`Self::remove_block`].
+    /// [`Self::remove_block`]. When the rewrite itself fails, the blocks are gone
+    /// from memory and may come back at the next open.
     pub fn remove_blocks_by_hashes(&mut self, hashes: &[Hash32]) -> io::Result<()> {
         if self.refuse_while_flush_unsynced("remove_blocks_by_hashes") {
             return Err(io::Error::other(
@@ -1376,11 +1376,17 @@ impl VolatileDB {
                 .iter()
                 .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
                 .collect();
-            if let Err(e) = wal.rewrite(&remaining) {
-                warn!(error = %e, "WAL: failed to rewrite after canonical flush");
-            }
+            wal.rewrite(&remaining)?;
         }
         Ok(())
+    }
+
+    /// Those of `hashes` that are stored, and every stored block after them.
+    pub fn with_stored_descendants(&self, hashes: &[Hash32]) -> Vec<Hash32> {
+        let mut all = self.descendants_of(hashes);
+        all.extend(hashes.iter().copied());
+        all.retain(|h| self.blocks.contains_key(h));
+        all.into_iter().collect()
     }
 
     /// Flush-path block removal that DEFERS WAL reclamation to slack-gated
@@ -4750,6 +4756,44 @@ mod tests {
             &wal_before[..],
             "no rewrite happened: the flushed block's entry is still first"
         );
+    }
+
+    /// A rewrite that fails is reported, and leaves the log as it was. What a kill
+    /// leaves of a rewrite before its rename does not matter to the next one.
+    #[test]
+    fn a_failed_rewrite_is_an_error() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let tmp_file = tmp.path().join("volatile-wal.tmp");
+        let mk = |i: u8| {
+            (
+                Hash32::from_bytes([i; 32]),
+                u64::from(i) * 100,
+                u64::from(i),
+            )
+        };
+        let mut db = VolatileDB::open(tmp.path(), Durability::NoImmutableStore).unwrap();
+        for i in 1..=4u8 {
+            let (h, slot, bn) = mk(i);
+            db.add_block(h, slot, bn, mk(i - 1).0, vec![i; 8]);
+        }
+        db.sync_wal().unwrap();
+        std::fs::create_dir(&tmp_file).unwrap();
+        let gone = db.with_stored_descendants(&[mk(3).0, mk(9).0]);
+        assert_eq!(gone.len(), 2, "3 and 4, and nothing that is not stored");
+        assert!(db.remove_blocks_by_hashes(&gone).is_err());
+        drop(db);
+
+        let mut db = VolatileDB::open(tmp.path(), Durability::NoImmutableStore).unwrap();
+        assert!(db.has_block(&mk(4).0), "the log is as it was");
+        std::fs::remove_dir(&tmp_file).unwrap();
+        std::fs::write(&tmp_file, b"half a rewrite").unwrap();
+        db.remove_blocks_by_hashes(&gone).unwrap();
+        db.add_block(mk(5).0, 500, 3, mk(2).0, vec![5; 8]);
+        db.sync_wal().unwrap();
+        drop(db);
+        let db = VolatileDB::open(tmp.path(), Durability::NoImmutableStore).unwrap();
+        let stored = [1, 2, 3, 4, 5].map(|i| db.has_block(&mk(i).0));
+        assert_eq!(stored, [true, true, false, false, true]);
     }
 
     /// With an ImmutableDB to sync, the same operations go through (the sync

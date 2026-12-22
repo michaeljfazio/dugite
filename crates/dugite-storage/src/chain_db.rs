@@ -1458,7 +1458,8 @@ impl ChainDB {
     /// reopen does not bring them back. [`Self::remove_volatile_block`] is
     /// memory-only (it suits GC of blocks the WAL will drop on its own).
     ///
-    /// Errors, with memory and the WAL untouched, when the WAL rewrite is
+    /// Errors when the WAL could not be rewritten: the blocks may come back at the
+    /// next open. Memory and the WAL are untouched when the WAL rewrite is
     /// refused because the flushed blocks cannot be made durable in the
     /// ImmutableDB first. A caller that must keep the blocks from being selected
     /// anyway uses [`Self::remove_volatile_block`].
@@ -1468,6 +1469,11 @@ impl ChainDB {
     ) -> Result<(), ChainDBError> {
         self.volatile.remove_blocks_by_hashes(hashes)?;
         Ok(())
+    }
+
+    /// Those of `hashes` in the VolatileDB, and every stored block after them.
+    pub fn volatile_with_descendants(&self, hashes: &[Hash32]) -> Vec<Hash32> {
+        self.volatile.with_stored_descendants(hashes)
     }
 
     /// Flush finalized blocks from VolatileDB to ImmutableDB.
