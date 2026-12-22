@@ -287,7 +287,7 @@ fn an_empty_plutus_script_set_is_refused_from_decoder_version_9() {
         c.ws_extra.push((key, empty_set.clone()));
         let err = c.decode().expect_err(&format!("era {era} key {key}"));
         assert!(
-            err.contains("Empty list found"),
+            err.contains("Empty list of scripts"),
             "era {era} key {key}: {err}"
         );
     }
@@ -381,7 +381,8 @@ fn each_witness_field_takes_what_its_decoder_version_takes() {
                     let got = decode_field(era, key, &value);
                     let other_reason = what == "empty"
                         && era >= CONWAY
-                        && !matches!(&got, Err(e) if e.contains("Empty list found"));
+                        && !matches!(&got, Err(e) if e.contains("Empty list found")
+                            || e.contains("Empty list of scripts is not allowed"));
                     if got.is_ok() != expected || other_reason {
                         wrong.push(format!("era {era} key {key}, {what}, {form}: {got:?}"));
                     }
@@ -462,9 +463,24 @@ fn an_empty_list_haskell_takes_is_taken() {
     decode_transaction(CONWAY, &bare).unwrap_or_else(|e| panic!("inputs and outputs: {e}"));
 }
 
+/// Dijkstra's sub-transactions (body key 23): `decodeSubTransactions` (`Dijkstra/TxBody.hs`
+/// L471-475) reads them with a non-empty decoder.
+#[test]
+fn an_empty_sub_transactions_field_is_refused() {
+    for (form, empty) in [("bare", &[0x80][..]), ("bare indefinite", &[0x9f, 0xff])] {
+        let mut c = Case::new(DIJKSTRA);
+        c.extra.push((23, empty.to_vec()));
+        let err = c.decode().expect_err(form);
+        assert!(
+            err.contains("'SubTransactions' must be non-empty"),
+            "{form}: {err}"
+        );
+    }
+}
+
 /// Redeemers (key 5) in the list and the map form. `Alonzo/TxWits.hs` L566-597: an empty one of
-/// either form fails from decoder version 9; the list form fails outright from 12; neither form
-/// takes a set tag.
+/// either form fails from decoder version 9; the list form fails outright from 12, the map form
+/// below 9; neither form takes a set tag.
 #[test]
 fn empty_redeemers_are_refused_in_both_forms_from_decoder_version_9() {
     let list_item: &[u8] = &[0x84, 0x00, 0x00, 0x05, 0x82, 0x01, 0x01];
@@ -493,11 +509,11 @@ fn empty_redeemers_are_refused_in_both_forms_from_decoder_version_9() {
             }
         }
         for (form, value) in in_map(n, map) {
-            for era in [CONWAY, DIJKSTRA] {
+            for era in [ALONZO, 5, CONWAY, DIJKSTRA] {
                 let got = decode_field(era, 5, &value);
                 assert_eq!(
                     got.is_ok(),
-                    n == 1,
+                    n == 1 && era >= CONWAY,
                     "era {era}, {n} redeemers, {form}: {got:?}"
                 );
             }

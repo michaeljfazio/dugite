@@ -928,6 +928,10 @@ fn decode_sub_transactions(
         Ok(())
     })?;
 
+    // `decodeSubTransactions` (`Dijkstra/TxBody.hs:472-476`, cardano-ledger 8af7a3a915) is
+    // `decodeNonEmptySetLikeEnforceNoDuplicatesAnn`: `decodeNonEmptyList` refuses an empty one.
+    crate::decode::helpers::require_non_empty(out.is_empty(), "SubTransactions")?;
+
     Ok(out)
 }
 
@@ -2750,14 +2754,28 @@ fn read_ex_unit_field(r: &mut Reader<'_>) -> Result<u64, SerializationError> {
     crate::decode::helpers::read_uint_max(r, i64::MAX as u64, "ExUnits field (Int64)")
 }
 
-/// A witness set's list field that was supplied empty: refused from decoder version 9, taken
-/// below it (cardano-ledger 8af7a3a915, `Alonzo/TxWits.hs`).
+/// `scriptDecoderV9` (`Alonzo/TxWits.hs:759-768`): from decoder version 9 a witness set's Plutus
+/// script set of any language fails the decode when it is empty ("Empty list of scripts is not
+/// allowed"); below 9 the plain `scriptDecoder` takes an empty list.
+fn require_plutus_scripts_non_empty(
+    r: &Reader<'_>,
+    scripts: &[Vec<u8>],
+) -> Result<(), SerializationError> {
+    if r.decoder_version() >= 9 && scripts.is_empty() {
+        return Err(SerializationError::CborDecode(
+            "Empty list of scripts is not allowed".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The other list fields of a witness set, supplied empty: refused from decoder version 9,
+/// taken below it (cardano-ledger 8af7a3a915, `Alonzo/TxWits.hs`).
 ///
-/// - vkey and bootstrap witnesses (`addrWitsSetDecoder`, L629-640) and native scripts
-///   (`nativeScriptsDecoder`, L703-717): `decodeNonEmptyList` at 9 to 11,
-///   `decodeNonEmptySetLikeEnforceNoDuplicates` from 12.
-/// - datums (`TxDatsRaw`, L345-364): the same pair.
-/// - Plutus scripts (`scriptDecoderV9`, L757-769): "Empty list of scripts is not allowed".
+/// - vkey and bootstrap witnesses (`addrWitsSetDecoder`, L629-645) and native scripts
+///   (`nativeScriptsDecoder`, L703-721): `decodeNonEmptyList` at 9 to 11, a non-empty decoder
+///   without duplicates from 12.
+/// - datums (`TxDatsRaw`, L345-363): the same pair.
 ///
 /// `is_empty` is about the wire list, before a repeated element collapses. Witnesses are not
 /// part of the transaction id, so whoever relays a valid transaction can add an empty field.
@@ -2949,7 +2967,7 @@ pub(crate) fn decode_conway_witness_set(
             3 => {
                 // plutus_v1_scripts: nonempty_set<plutus_v1_script> — tag(258) in Conway
                 plutus_v1_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_witnesses_non_empty(r, plutus_v1_scripts.is_empty(), "plutus v1 scripts")?;
+                require_plutus_scripts_non_empty(r, &plutus_v1_scripts)?;
             }
             4 => {
                 // plutus_data: nonempty_set<plutus_data> — may be tag(258) on mainnet.
@@ -2983,12 +3001,12 @@ pub(crate) fn decode_conway_witness_set(
             6 => {
                 // plutus_v2_scripts: nonempty_set<plutus_v2_script> — tag(258) in Conway
                 plutus_v2_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_witnesses_non_empty(r, plutus_v2_scripts.is_empty(), "plutus v2 scripts")?;
+                require_plutus_scripts_non_empty(r, &plutus_v2_scripts)?;
             }
             7 => {
                 // plutus_v3_scripts: nonempty_set<plutus_v3_script> — tag(258) in Conway
                 plutus_v3_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_witnesses_non_empty(r, plutus_v3_scripts.is_empty(), "plutus v3 scripts")?;
+                require_plutus_scripts_non_empty(r, &plutus_v3_scripts)?;
             }
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
@@ -5574,7 +5592,7 @@ mod tests {
         // A Dijkstra body carrying keys 23 (sub_transactions), 25
         // (direct_deposits) and 26 (account_balance_intervals) — each value is
         // the minimal valid wire form — must decode cleanly.
-        // map(4) { 2: fee, 23: [], 25: {}, 26: {} }
+        // map(6) { 0: [], 1: [], 2: fee, 23: [sub-tx], 25: {..}, 26: {..} }
         //
         // Key 23 is an OMap, which Haskell encodes as a bare ARRAY of values
         // (`encodeStrictSeq encCBOR (toStrictSeq omap)`) — not a map (#936).
@@ -5586,9 +5604,11 @@ mod tests {
         data.extend(cbor_uint(2));
         data.extend(cbor_uint(7)); // fee
         data.extend(cbor_uint(23));
-        data.extend(vec![0x80]); // sub_transactions: empty OMap == empty array
-                                 // Keys 25 and 26 are `fieldGuarded`-style non-empty in Haskell
-                                 // (`Dijkstra/TxBody.hs:456-470`): one entry each.
+        // sub_transactions: one `[{0: [], 1: []}, {}, null]`; an empty array is refused
+        // (`decodeSubTransactions`, `Dijkstra/TxBody.hs:472-476`).
+        data.extend([0x81, 0x83, 0xa2, 0x00, 0x80, 0x01, 0x80, 0xa0, 0xf6]);
+        // Keys 25 and 26 are `fieldGuarded`-style non-empty in Haskell
+        // (`Dijkstra/TxBody.hs:456-470`): one entry each.
         data.extend(cbor_uint(25));
         data.push(0xa1); // direct_deposits: { reward account => coin }
         let mut account = vec![0xe1];
@@ -5606,7 +5626,7 @@ mod tests {
         let body = decode_conway_tx_body(&mut r, Era::Dijkstra)
             .expect("Dijkstra body with keys 23/25/26 must decode");
         assert_eq!(body.fee, Lovelace(7));
-        assert!(body.sub_transactions.is_empty());
+        assert_eq!(body.sub_transactions.len(), 1);
         assert_eq!(body.direct_deposits.len(), 1);
         assert_eq!(body.account_balance_intervals.len(), 1);
     }
