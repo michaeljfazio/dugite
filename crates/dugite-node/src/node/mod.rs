@@ -14349,6 +14349,8 @@ mod restart_rollback_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
+mod set_repeat_tests;
+#[cfg(test)]
 mod start_point_tests;
 #[cfg(test)]
 mod startup_replay_tests;

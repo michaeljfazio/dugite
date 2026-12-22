@@ -63,9 +63,20 @@ fn accepted_form() -> Vec<u8> {
 
 /// A spend of `input` with `value` under body key 14, signed over that body.
 fn spend_with_key_14(input: TransactionInput, value: &[u8]) -> Transaction {
+    spend_with_field(input, COIN, 14, value)
+}
+
+/// The spender's spend of `input` (its `coin`, less the fee, goes back) with `key: value` added
+/// to the body, signed over that body.
+pub(super) fn spend_with_field(
+    input: TransactionInput,
+    coin: u64,
+    key: u8,
+    value: &[u8],
+) -> Transaction {
     let sk = spender();
-    let mut tx = signed_spend(&sk, input, COIN);
-    let body = with_field(&tx.raw_body_cbor.take().expect("body bytes"), 14, value);
+    let mut tx = signed_spend(&sk, input, coin);
+    let body = with_field(&tx.raw_body_cbor.take().expect("body bytes"), key, value);
     tx.hash = blake2b_256(&body);
     tx.raw_body_cbor = Some(body);
     tx.witness_set.vkey_witnesses = vec![VKeyWitness {
