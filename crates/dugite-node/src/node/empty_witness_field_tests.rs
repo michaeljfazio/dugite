@@ -79,7 +79,7 @@ fn script_spend(input: TransactionInput, coin: u64) -> Transaction {
 }
 
 /// `wits`, a definite witness-set map, with the entry `key: value` added.
-fn with_field(wits: &[u8], key: u8, value: &[u8]) -> Vec<u8> {
+pub(super) fn with_field(wits: &[u8], key: u8, value: &[u8]) -> Vec<u8> {
     assert!((0xa0..0xb7).contains(&wits[0]), "a short definite map");
     let mut out = vec![wits[0] + 1];
     out.extend_from_slice(&wits[1..]);
@@ -89,7 +89,7 @@ fn with_field(wits: &[u8], key: u8, value: &[u8]) -> Vec<u8> {
 }
 
 /// The wire form `[body, wits, true, null]`.
-fn wire(body: &[u8], wits: &[u8]) -> Vec<u8> {
+pub(super) fn wire(body: &[u8], wits: &[u8]) -> Vec<u8> {
     [&[0x84][..], body, wits, &[0xf5, 0xf6]].concat()
 }
 
@@ -125,7 +125,7 @@ fn valid_tx(key: u8) -> (Fixture, u64, Hash32, Vec<u8>, Vec<u8>) {
 
 /// A peer offers `bytes` as the transaction `id` to the node's own N2N TxSubmission2 server.
 /// Returns once the server asked for more or ended; the error is the server's.
-async fn offer_n2n(f: &Fixture, id: Hash32, bytes: &[u8]) -> Result<(), String> {
+pub(super) async fn offer_n2n(f: &Fixture, id: Hash32, bytes: &[u8]) -> Result<(), String> {
     let (egress_tx, mut egress) = tokio::sync::mpsc::channel(64);
     let (ingress, ingress_rx) = tokio::sync::mpsc::channel(64);
     let mut channel = dugite_network::MuxChannel::new(
