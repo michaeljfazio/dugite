@@ -355,6 +355,41 @@ async fn a_server_ends_the_session_rather_than_skip_blocks() {
     assert!(matches!(ended, Some(Err(_))), "BlockFetch: {ended:?}");
 }
 
+/// A peer names a stored point whose index cannot be read. Whether the point is
+/// on our chain is then not known: the session ends, where "no intersection" and
+/// "no blocks" would say that it is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_whose_index_cannot_be_read_is_not_answered_as_unknown() {
+    let (h, chain) = node_with_a_chain(2, 5).await;
+    let (named, last) = (&chain[6], &chain[LEN as usize - 1]);
+    let point = || WirePoint::Specific(named.0, *named.1.as_bytes());
+    let db = || h.node.chain_db.clone();
+    for wire in [Wire::N2n, Wire::N2c] {
+        let (served, ended) = follow(db(), wire, point()).await;
+        assert_eq!(served.len(), LEN as usize - 7, "{wire:?}: control");
+        assert!(ended.is_none(), "{wire:?}: control: {ended:?}");
+    }
+    let (blocks, _) = fetch(db(), &chain[0], named).await;
+    assert_eq!(blocks.len(), 7, "control");
+
+    let dir = db().read().await.immutable_dir().unwrap().to_path_buf();
+    std::fs::remove_file(dir.join(format!("{:05}.secondary", named.0 / 20))).unwrap();
+    let unreadable = |ended: &Option<Result<(), ProtocolError>>| {
+        matches!(ended, Some(Err(ProtocolError::LocalBlockUnreadable { .. })))
+    };
+    for wire in [Wire::N2n, Wire::N2c] {
+        let (served, ended) = follow(db(), wire, point()).await;
+        assert!(served.is_empty(), "{wire:?}");
+        assert!(unreadable(&ended), "{wire:?}: {ended:?}");
+    }
+    let (blocks, ended) = fetch(db(), &chain[0], named).await;
+    assert!(blocks.is_empty(), "none before the end is known");
+    assert!(unreadable(&ended), "{ended:?}");
+    // The points around the chunk are answered.
+    let (blocks, ended) = fetch(db(), last, last).await;
+    assert_eq!((blocks.len(), ended.is_none()), (1, true));
+}
+
 /// A damaged block found while serving a peer or a client stops the node, as in
 /// cardano-node, and the stop leaves no clean marker. A point or a range the
 /// node does not have is not damage.

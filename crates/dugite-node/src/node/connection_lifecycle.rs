@@ -563,6 +563,78 @@ pub(crate) fn decode_fetched_block(
     dugite_serialization::decode_block_with_byron_epoch_length(block_cbor, byron_epoch_length)
 }
 
+/// The blocks of one requested range, by their ChainSync headers, in order.
+///
+/// Haskell's client compares every block with the next header it asked for and
+/// throws, which ends the connection (ouroboros-network 2.1.1.0
+/// `BlockFetch/Client.hs` L253-299): `WrongBlock` for another point, `InvalidBody`
+/// when `blockMatchesHeader` fails, `TooManyBlocks`, `TooFewBlocks`.
+/// `blockMatchesHeader` fails for a block of another era, which no hash covers.
+/// Its other half, the body hash, is checked in `apply_fetched_block`, before the
+/// block is stored too.
+pub(super) struct ExpectedBlocks<'a> {
+    left: std::slice::Iter<'a, PendingHeader>,
+}
+
+impl<'a> ExpectedBlocks<'a> {
+    pub(super) fn new(headers: &'a [PendingHeader]) -> Self {
+        Self {
+            left: headers.iter(),
+        }
+    }
+
+    /// The next block of the batch.
+    pub(super) fn check(
+        &mut self,
+        block: &Block,
+    ) -> Result<(), dugite_network::error::ProtocolError> {
+        let violation = |reason| dugite_network::error::ProtocolError::IntegrityViolation {
+            protocol: "BlockFetch",
+            reason,
+        };
+        let slot = block.slot().0;
+        let Some(header) = self.left.next() else {
+            return Err(violation(format!(
+                "block at slot {slot} after the last block of the range"
+            )));
+        };
+        if block.hash().as_bytes() != &header.hash {
+            return Err(violation(format!(
+                "block {} at slot {slot} where {} at slot {} was asked for",
+                block.hash(),
+                hex::encode(header.hash),
+                header.slot
+            )));
+        }
+        let era = wire_header_era(&header.header_cbor);
+        if era != Some(block.era) {
+            return Err(violation(format!(
+                "block at slot {slot} is of era {:?}, its header of {era:?}",
+                block.era
+            )));
+        }
+        Ok(())
+    }
+
+    /// The end of a batch.
+    pub(super) fn finish(&self) -> Result<(), dugite_network::error::ProtocolError> {
+        match self.left.len() {
+            0 => Ok(()),
+            missing => Err(dugite_network::error::ProtocolError::IntegrityViolation {
+                protocol: "BlockFetch",
+                reason: format!("the batch ended {missing} blocks before the end of the range"),
+            }),
+        }
+    }
+}
+
+/// The era a ChainSync header came with: `[era index, header]`.
+fn wire_header_era(header_cbor: &[u8]) -> Option<dugite_primitives::era::Era> {
+    let mut d = minicbor::Decoder::new(header_cbor);
+    d.array().ok()?;
+    dugite_primitives::era::Era::from_era_index(d.u16().ok()?)
+}
+
 /// #735 gross-request invariant, lock-free half: does this fetch range
 /// connect WITHOUT consulting the ChainDB?
 ///
@@ -986,13 +1058,12 @@ pub struct PendingHeader {
     /// estimate let nominal 8 MB ranges deliver 2×+ actual bytes and overrun
     /// the mux ingress queue).
     pub body_size: Option<u64>,
-    /// `prev_hash` from the decoded header (Shelley+), used for
-    /// chain-adjacency run splitting: two consecutive `pending_headers`
-    /// entries are only fetchable in ONE `MsgRequestRange` when the second
-    /// block's parent IS the first block (`pending_headers` is sparse
-    /// relative to the peer's chain — already-stored blocks are never
-    /// pushed). `None` for Byron / undecodable headers (adjacency unknown —
-    /// only filter-gap splitting applies).
+    /// `prev_hash` from the header, used for chain-adjacency run splitting: two
+    /// consecutive `pending_headers` entries are only fetchable in ONE
+    /// `MsgRequestRange` when the second block's parent IS the first block
+    /// (`pending_headers` is sparse relative to the peer's chain — already-stored
+    /// blocks are never pushed). `None` for undecodable headers, which start a
+    /// range of their own.
     pub prev_hash: Option<[u8; 32]>,
 }
 
@@ -1229,12 +1300,13 @@ where
             // deliver the gap blocks too, breaking the byte accounting
             // (observed live: 1.7-2x estimate, #747). Split whenever the
             // next header's declared parent is NOT the previous header in
-            // the run; unknown parents (Byron) keep filter-gap-only
-            // behaviour.
+            // the run. Every header that decodes names its parent; one that
+            // does not is asked for on its own, since a range that is not what
+            // we think it is now ends the connection (`ExpectedBlocks`).
             let adjacent = match (runs.last_mut().filter(|_| !gap), h.prev_hash) {
                 (Some(run), Some(prev)) => run.last().map(|p| p.hash == prev).unwrap_or(true),
-                (Some(_), None) => true, // unknown parent — don't split
-                (None, _) => true,       // fresh run anyway
+                (Some(_), None) => false,
+                (None, _) => true, // fresh run anyway
             };
             if gap || !adjacent {
                 runs.push(Vec::new());
@@ -4061,7 +4133,7 @@ impl ConnectionLifecycleManager {
                             // `blockFetchSize` analogue); Byron headers fall
                             // back to the adaptive average.
                             // Each entry: (from, to, estimated_wire_bytes,
-                            // planned_count, all_declared) — the estimate
+                            // headers, all_declared) — the estimate
                             // travels with the range so the recv path can
                             // compare it against ACTUAL delivered bytes
                             // (#747 instrumentation: residual ingress overruns
@@ -4070,7 +4142,7 @@ impl ConnectionLifecycleManager {
                             // the #751 receive-side hard abort: only ranges
                             // whose every header DECLARED its body size carry
                             // an exact estimate the peer can be held to.
-                            let ranges: Vec<(CodecPoint, CodecPoint, usize, usize, bool)> =
+                            let ranges: Vec<(CodecPoint, CodecPoint, usize, &[PendingHeader], bool)> =
                                 fetch_runs
                                     .iter()
                                     .flat_map(|run| {
@@ -4096,7 +4168,7 @@ impl ConnectionLifecycleManager {
                                                         run[end].hash,
                                                     ),
                                                     est,
-                                                    end - start + 1,
+                                                    &run[start..=end],
                                                     range_all_declared(&run[start..=end]),
                                                 )
                                             })
@@ -4163,18 +4235,6 @@ impl ConnectionLifecycleManager {
                                     CodecPoint::Specific(s, _) => *s,
                                     CodecPoint::Origin => 0,
                                 };
-                                // #875: the lower bound of the requested range.
-                                // A BlockFetch server must only stream blocks whose
-                                // point falls in the requested [from, to] span; any
-                                // block outside it is an unrequested block the peer
-                                // has no business delivering (Haskell raises
-                                // BlockFetchProtocolFailure). We reject it as a peer
-                                // fault BEFORE it is decoded into `decoded_blocks`
-                                // and pushed toward VolatileDB/apply.
-                                let range_from_slot = match &ranges[range_idx].0 {
-                                    CodecPoint::Specific(s, _) => *s,
-                                    CodecPoint::Origin => 0,
-                                };
 
                                 // Collect decoded blocks in a local Vec inside the
                                 // sync callback, then send them via `.send().await`
@@ -4213,6 +4273,7 @@ impl ConnectionLifecycleManager {
                                 // the full FETCH_RANGE_TIMEOUT (60 s) once it enters
                                 // recv_batch, which always triggers the
                                 // spsDeactivateTimeout warning and connection teardown.
+                                let mut expected = ExpectedBlocks::new(ranges[range_idx].3);
                                 let recv_batch_future = BlockFetchClient::recv_batch(
                                     &mut channel,
                                     |block_cbor| {
@@ -4231,24 +4292,10 @@ impl ConnectionLifecycleManager {
                                         match decode_fetched_block(&block_cbor, bel) {
                                             Ok(block) => {
                                                 let slot = block.slot().0;
-                                                // #875: reject blocks outside the
-                                                // requested [from, to] slot span —
-                                                // an adversarial server otherwise
-                                                // rides arbitrary blocks into the
-                                                // apply loop before higher layers
-                                                // drop them. Convict the peer.
-                                                if slot < range_from_slot || slot > range_to_slot {
-                                                    warn!(
-                                                        %addr, slot, range_from_slot, range_to_slot,
-                                                        "BlockFetch: peer delivered a block outside the requested range — rejecting"
-                                                    );
-                                                    return Err(dugite_network::error::ProtocolError::IntegrityViolation {
-                                                        protocol: "BlockFetch",
-                                                        reason: format!(
-                                                            "delivered block at slot {slot} outside requested range [{range_from_slot}, {range_to_slot}]"
-                                                        ),
-                                                    });
-                                                }
+                                                // Only the block we asked for goes on.
+                                                // An error drops the whole range and
+                                                // ends the connection.
+                                                expected.check(&block)?;
                                                 debug!(%addr, slot, block_no = block.block_number().0, "BlockFetch: block decoded");
                                                 decoded_blocks.push(FetchedBlock {
                                                     peer,
@@ -4317,6 +4364,14 @@ impl ConnectionLifecycleManager {
                                     }
                                     timed = tokio::time::timeout(FETCH_RANGE_TIMEOUT, recv_batch_future) => timed
                                 };
+                                // `0` is `MsgNoBlocks`, which is no violation.
+                                let fetch_result = fetch_result.map(|received| {
+                                    let count = received?;
+                                    if count > 0 {
+                                        expected.finish()?;
+                                    }
+                                    Ok::<_, dugite_network::error::ProtocolError>(count)
+                                });
                                 match fetch_result {
                                     Ok(Ok(count)) => {
                                         let fetch_ms = fetch_start.elapsed().as_secs_f64() * 1000.0;
@@ -4370,7 +4425,7 @@ impl ConnectionLifecycleManager {
                                             warn!(
                                                 %addr,
                                                 range_idx,
-                                                planned = ranges[range_idx].3,
+                                                planned = ranges[range_idx].3.len(),
                                                 delivered = count,
                                                 actual_bytes = range_abort.seen_bytes(),
                                                 estimated_bytes = est,
@@ -4394,7 +4449,8 @@ impl ConnectionLifecycleManager {
                                         }
                                         // #751: provable protocol violations
                                         // (mis-declared sizes, undecodable
-                                        // blocks, agency/state violations) get
+                                        // blocks, blocks we did not ask for,
+                                        // agency/state violations) get
                                         // connection teardown on top of
                                         // reputation — Haskell parity, where
                                         // every BlockFetch conviction is a
@@ -4407,6 +4463,7 @@ impl ConnectionLifecycleManager {
                                             | PE::BoundsExceeded { .. }
                                             | PE::AgencyViolation { .. }
                                             | PE::InvalidMessage { .. }
+                                            | PE::IntegrityViolation { .. }
                                             | PE::StateViolation { .. } => {
                                                 PeerFailureKind::ProtocolFault
                                             }
@@ -4557,8 +4614,8 @@ impl ConnectionLifecycleManager {
                             // BUG (#702): the previous code unconditionally inserted
                             // EVERY hash in `headers_to_fetch` into `fetched_hashes`,
                             // even ones for which the peer sent no `MsgBlock`
-                            // (e.g. when `MsgBatchDone` arrives early with fewer
-                            // blocks than requested).  Those undelivered hashes were
+                            // (now only those of a range it answered with
+                            // `MsgNoBlocks`).  Those undelivered hashes were
                             // permanently marked "fetched", so the worker never
                             // re-requested them — every downstream block became an
                             // orphan in VolatileDB (`fork unreachable —
@@ -4582,14 +4639,12 @@ impl ConnectionLifecycleManager {
                             for h in &received_hashes {
                                 fetched_hashes.insert(*h);
                             }
-                            let short_batched =
-                                received_hashes.len() < headers_to_fetch.len();
-                            if short_batched {
+                            if received_hashes.len() < headers_to_fetch.len() {
                                 info!(
                                     %addr,
                                     requested = headers_to_fetch.len(),
                                     received = received_hashes.len(),
-                                    "BlockFetch: peer short-batched; releasing fetcher so another peer can supply missing blocks"
+                                    "BlockFetch: peer no longer has some of the blocks; releasing fetcher so another peer can supply them"
                                 );
                             }
 
@@ -7824,6 +7879,14 @@ pub(crate) mod tests {
         (lc, failure_rx)
     }
 
+    /// Give the blocks that the BlockFetch workers download to the test.
+    pub(crate) fn set_fetched_blocks_tx(
+        lc: &mut ConnectionLifecycleManager,
+        tx: mpsc::Sender<FetchedBlock>,
+    ) {
+        lc.fetched_blocks_tx = tx;
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_intersection_scenario_with(
         loe_enabled: bool,
@@ -8674,7 +8737,7 @@ mod fix3_blockfetch_ingress_tests {
     #[test]
     fn fetch_runs_split_at_gaps() {
         // pending: 10 headers; 3, 4 and 7 already fetched.
-        let pending: Vec<_> = (0..10).map(|i| hdr(i, Some(10_000))).collect();
+        let pending = chained(&(0..10).collect::<Vec<_>>());
         let mut fetched = std::collections::HashSet::new();
         fetched.insert(pending[3].hash);
         fetched.insert(pending[4].hash);
@@ -8694,7 +8757,7 @@ mod fix3_blockfetch_ingress_tests {
     /// No gaps → exactly one run identical to the filtered list.
     #[test]
     fn fetch_runs_single_when_contiguous() {
-        let pending: Vec<_> = (0..5).map(|i| hdr(i, Some(10_000))).collect();
+        let pending = chained(&[0, 1, 2, 3, 4]);
         let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len(), 5);
@@ -8753,19 +8816,25 @@ mod fix3_blockfetch_ingress_tests {
         assert_eq!(runs[0].len(), 5);
     }
 
-    /// Unknown parents (Byron: prev_hash=None) never trigger adjacency
-    /// splits — filter-gap-only behaviour is preserved.
+    /// A header whose parent we cannot read may not follow the one before it, and
+    /// a range with other blocks than we expect ends the connection. (Until Byron
+    /// headers named their parent this did not split.)
     #[test]
-    fn fetch_runs_unknown_parent_no_adjacency_split() {
-        let pending: Vec<_> = (0..5).map(|i| hdr(i, Some(10_000))).collect();
+    fn fetch_runs_split_on_an_unknown_parent() {
+        let mut pending = chained(&[0, 1, 2, 3, 4]);
+        pending[2].prev_hash = None;
         let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
-        assert_eq!(runs.len(), 1, "None prev_hash must not split runs");
+        let run_slots: Vec<Vec<u64>> = runs
+            .iter()
+            .map(|r| r.iter().map(|h| h.slot).collect())
+            .collect();
+        assert_eq!(run_slots, vec![vec![0, 1], vec![2, 3, 4]]);
     }
 
     /// chain-db-known blocks split runs exactly like fetched-hash gaps.
     #[test]
     fn fetch_runs_split_on_chain_db_known() {
-        let pending: Vec<_> = (0..6).map(|i| hdr(i, Some(10_000))).collect();
+        let pending = chained(&[0, 1, 2, 3, 4, 5]);
         let runs = select_fetch_runs(
             &pending,
             |h| h[0] == 2, // slot-2 header hash starts with 2 → "known"
@@ -9459,7 +9528,8 @@ mod byron_intake_tests {
     const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
     const K: u64 = 2160;
 
-    /// `(slot, wire header)` for every block of the preprod Byron era, in order.
+    /// `(slot, wire header)` for every block of the preprod Byron era, in order, as
+    /// our own server sends it.
     fn preprod_byron_headers() -> Vec<(u64, Vec<u8>)> {
         let hex = include_str!("../../tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
         hex.lines()
@@ -9474,26 +9544,12 @@ mod byron_intake_tests {
                     PREPROD_BYRON_EPOCH_SLOTS,
                 )
                 .expect("a real preprod Byron block decodes");
-                // `[era tag, [header, body, extra]]`: the header is the first element
-                // of the inner array; era tag 0 is the EBB, 1 a main block.
-                let mut d = minicbor::Decoder::new(&bytes);
-                d.array().unwrap();
-                let tag = d.u64().unwrap();
-                d.array().unwrap();
-                let start = d.position();
-                d.skip().unwrap();
-                let header = &bytes[start..d.position()];
-                let mut out = Vec::new();
-                let mut e = minicbor::Encoder::new(&mut out);
-                e.array(2).unwrap();
-                e.u64(0).unwrap();
-                e.array(2).unwrap();
-                e.array(2).unwrap();
-                e.u64(tag).unwrap();
-                e.u64(header.len() as u64).unwrap();
-                e.tag(minicbor::data::Tag::new(24)).unwrap();
-                e.bytes(header).unwrap();
-                (block.slot().0, out)
+                let header =
+                    dugite_network::protocol::chainsync::server::extract_header_for_chainsync(
+                        &bytes,
+                    )
+                    .expect("we serve it");
+                (block.slot().0, header)
             })
             .collect()
     }

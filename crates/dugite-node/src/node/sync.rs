@@ -2856,7 +2856,7 @@ impl Node {
 /// `[0, [[isEbb, size], tag24(bstr(byron_header))]]` and the hash is
 /// `blake2b_256([0x82, isEbb, byron_header])` — see `byron_main_header_hash`
 /// / `byron_ebb_header_hash` in dugite-serialization.
-fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
+pub(super) fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
     // Byron HFC wrap: [0, [[isEbb_u8, size_uint], tag24(bytes(byron_header))]]
     if let Some((is_ebb, byron_header_bytes)) = unwrap_byron_n2n_header(header_cbor) {
         // Byron header hash = blake2b_256(cbor([isEbb_u8, byron_header])).
@@ -2882,17 +2882,11 @@ fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
     arr
 }
 
-/// Extract the DECLARED block body size from a wrapped ChainSync header.
-///
-/// Shelley+ headers carry `block_body_size`; Byron headers do not (the
-/// wrapped-header decoder rejects Byron era tags), and malformed headers
-/// return `None` — both fall back to the adaptive average estimate in the
-/// BlockFetch range builder. Used for exact in-flight byte accounting
-/// (#747), mirroring Haskell's `blockFetchSize` which schedules fetch
-/// ranges from header-declared sizes rather than estimates.
 /// Extract `(declared body size, prev_hash)` from a wrapped ChainSync header
 /// in ONE decode (both feed BlockFetch range planning, #747):
-/// - `body_size` → exact per-range byte accounting;
+/// - `body_size` → exact per-range byte accounting, as Haskell's `blockFetchSize`;
+///   `None` for Byron, whose headers have no `block_body_size`, and for malformed
+///   headers: the range builder then takes its adaptive average;
 /// - `prev_hash` → chain-adjacency run splitting. `pending_headers` can be
 ///   SPARSE relative to the peer's chain (headers whose block is already in
 ///   the ChainDB are never pushed — common right after a CSJ dynamo rotation
@@ -2900,14 +2894,18 @@ fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
 ///   not necessarily consecutive blocks; a `MsgRequestRange` spanning such a
 ///   hidden gap makes the peer deliver the gap blocks too, blowing the byte
 ///   budget (observed live: ranges delivering 1.7-2x their estimate).
-fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Option<[u8; 32]>) {
+pub(super) fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Option<[u8; 32]>) {
     match dugite_serialization::decode_wire_wrapped_block_header(header_cbor) {
         Ok(h) => {
             let mut prev = [0u8; 32];
             prev.copy_from_slice(h.prev_hash.as_ref());
             (Some(h.body_size), Some(prev))
         }
-        Err(_) => (None, None),
+        // Byron: no declared size, but the header names its parent.
+        Err(_) => (
+            None,
+            unwrap_byron_n2n_header(header_cbor).and_then(|(_, h)| byron_header_prev_hash(h)),
+        ),
     }
 }
 
@@ -3235,7 +3233,7 @@ fn extract_slot_from_wrapped_header(header_cbor: &[u8], byron_epoch_length: u64)
 /// - Byron main: `consensus_data = [[epoch, rel_slot], issuer,
 ///   [difficulty], sig]` — `difficulty` is the Byron chain length.
 /// - Byron EBB: `consensus_data = [epoch, [difficulty]]`.
-fn extract_slot_block_no_from_wrapped_header(
+pub(super) fn extract_slot_block_no_from_wrapped_header(
     header_cbor: &[u8],
     byron_epoch_length: u64,
 ) -> Option<(u64, u64)> {
@@ -3354,6 +3352,15 @@ pub(crate) fn forecast_park_timeout(
 /// shape). Inverse of "is this a Shelley+ HFC-wrapped header".
 fn is_byron_wrapped_header(header_cbor: &[u8]) -> bool {
     unwrap_byron_n2n_header(header_cbor).is_some()
+}
+
+/// A Byron header as dugite served it up to 2.8.0: `[0, #6.24(header)]`, without the
+/// `[0 | 1, size]` that `cardano-node` sends and demands. We refuse it as
+/// `cardano-node` does: whether it is a boundary block's, which its hash covers, is
+/// not in it.
+fn is_old_byron_form(header_cbor: &[u8]) -> bool {
+    unwrap_hfc_header(header_cbor).is_some()
+        && extract_era_tag_from_wrapped_header(header_cbor) == Some(0)
 }
 
 /// Extract the HFC era tag from a Shelley+ wrapped header CBOR.
@@ -5950,9 +5957,16 @@ pub async fn chainsync_client_task(
                             None => {
                                 return Err(anyhow::anyhow!(
                                     "ChainSync: {peer_addr} sent MsgRollForward with \
-                                     undecodable header slot (header len={}); \
+                                     undecodable header slot (header len={}){}; \
                                      disconnecting to prevent slot-injection",
-                                    header.len()
+                                    header.len(),
+                                    if is_old_byron_form(&header) {
+                                        ": a Byron header without the kind and size of its \
+                                         block, as dugite up to 2.8.0 serves it. Sync this \
+                                         part of the chain from another node"
+                                    } else {
+                                        ""
+                                    }
                                 ));
                             }
                         };
@@ -6118,7 +6132,7 @@ pub async fn chainsync_client_task(
                         let new_pending = if !already_have {
                             // Header-declared body size (exact range byte-accounting)
                             // + prev_hash (chain-adjacency run splitting), one decode.
-                            // (None, None) for Byron / undecodable headers.
+                            // Byron has no size, an undecodable header neither.
                             let (body_size, prev_hash) = extract_header_fetch_info(&header);
                             Some(PendingHeader {
                                 slot,
@@ -10828,27 +10842,33 @@ mod header_continuity_tests {
             .collect()
     }
 
-    /// The N2N wrapped header of a stored Byron block `[tag, [header, body, extra]]`
-    /// (tag 0 EBB, 1 main): `[0, [[tag, size], tag24(header)]]`.
+    /// The header of a stored Byron block as our own server sends it.
     fn wrap_byron_header(block: &[u8]) -> Vec<u8> {
-        let mut dec = minicbor::Decoder::new(block);
-        dec.array().unwrap();
-        let tag = dec.u64().unwrap();
-        dec.array().unwrap();
-        let start = dec.position();
-        dec.skip().unwrap();
-        let header = &block[start..dec.position()];
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(2).unwrap();
-        enc.u64(0).unwrap();
-        enc.array(2).unwrap();
-        enc.array(2).unwrap();
-        enc.u64(tag).unwrap();
-        enc.u64(header.len() as u64).unwrap();
-        enc.tag(minicbor::data::Tag::new(24)).unwrap();
-        enc.bytes(header).unwrap();
-        buf
+        dugite_network::protocol::chainsync::server::extract_header_for_chainsync(block)
+            .expect("we serve it")
+    }
+
+    /// The form dugite up to 2.8.0 served is refused, and named in the error.
+    #[test]
+    fn a_byron_header_without_its_kind_and_size_is_refused() {
+        for block in preprod_byron_era() {
+            let wire = wrap_byron_header(&block);
+            let (_, header) = unwrap_byron_n2n_header(&wire).unwrap();
+            assert!(!is_old_byron_form(&wire));
+            let mut old = Vec::new();
+            let mut enc = minicbor::Encoder::new(&mut old);
+            enc.array(2).unwrap().u64(0).unwrap();
+            enc.tag(minicbor::data::Tag::new(24)).unwrap();
+            enc.bytes(header).unwrap();
+            assert_eq!(
+                extract_slot_block_no_from_wrapped_header(&old, BYRON_EPOCH_LENGTH),
+                None,
+                "the client ends the session"
+            );
+            assert!(is_old_byron_form(&old));
+            old[1] = 1; // a Shelley header has this form
+            assert!(!is_old_byron_form(&old));
+        }
     }
 
     fn facts_of(wrapped: &[u8]) -> HeaderFacts {
@@ -10892,6 +10912,38 @@ mod header_continuity_tests {
                 .roll_forward(&f)
                 .unwrap_or_else(|e| panic!("honest header {i} refused: {e}"));
         }
+    }
+
+    /// BlockFetch puts headers in one range only if each is the parent of the
+    /// next: the peer sends every block in between too, and a block that is
+    /// already stored has no pending header. Byron headers name their parent.
+    #[test]
+    fn a_stored_byron_block_ends_the_fetch_range() {
+        use crate::node::connection_lifecycle::select_fetch_runs;
+        let pending: Vec<PendingHeader> = preprod_byron_era()
+            .iter()
+            .map(|b| {
+                let header_cbor = wrap_byron_header(b);
+                let (body_size, prev_hash) = extract_header_fetch_info(&header_cbor);
+                PendingHeader {
+                    slot: 0,
+                    hash: extract_hash_from_header(&header_cbor),
+                    header_cbor,
+                    body_size,
+                    prev_hash,
+                }
+            })
+            .collect();
+        let lengths = |pending: &[PendingHeader]| -> Vec<usize> {
+            select_fetch_runs(pending, |_| false, &std::collections::HashSet::new())
+                .iter()
+                .map(Vec::len)
+                .collect()
+        };
+        assert_eq!(lengths(&pending), [46], "boundary block and main blocks");
+        let mut sparse = pending;
+        sparse.remove(20);
+        assert_eq!(lengths(&sparse), [20, 25]);
     }
 
     fn unexpected(r: Result<(), dugite_consensus::ConsensusError>) -> (u64, u64) {

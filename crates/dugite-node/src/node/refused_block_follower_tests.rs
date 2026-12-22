@@ -318,7 +318,7 @@ impl BlockProvider for Watched {
         let _ = self.looking.send(());
         self.inner.is_on_chain(hash)
     }
-    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Option<u64> {
+    fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
         self.inner.canonical_point_slot(hash)
     }
     fn find_chain_ancestor(&self, hash: &[u8; 32]) -> Option<(u64, [u8; 32], u64)> {

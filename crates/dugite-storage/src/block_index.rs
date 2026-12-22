@@ -40,7 +40,7 @@ fn read_bytes<const N: usize>(data: &[u8], offset: usize) -> Result<[u8; N], std
 }
 
 /// Location of a block within a chunk file.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockLocation {
     pub chunk_num: u64,
     pub block_offset: u64,

@@ -55,7 +55,8 @@ const LOOKUPS: [(&str, Read); 6] = [
         db.get_block(&hash(25)).is_ok_and(|b| b.is_some())
     }),
     ("slot of a hash", |db| {
-        db.canonical_point_slot(&hash(25)).is_some()
+        db.canonical_point_slot(&hash(25))
+            .is_ok_and(|s| s.is_some())
     }),
 ];
 

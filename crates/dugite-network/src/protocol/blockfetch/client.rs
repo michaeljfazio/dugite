@@ -79,9 +79,9 @@ impl BlockFetchClient {
     /// Receive exactly one batch response — the **reply half** of a fetch:
     /// `MsgStartBatch → MsgBlock* → MsgBatchDone`, or `MsgNoBlocks`.
     ///
-    /// Returns the number of blocks streamed for this range (`0` for
-    /// `MsgNoBlocks`). Call once per outstanding `send_range_request`, in the
-    /// same order the requests were sent.
+    /// Returns the number of blocks streamed for this range, `0` only for
+    /// `MsgNoBlocks`: a batch without blocks is an error. Call once per
+    /// outstanding `send_range_request`, in the same order the requests were sent.
     pub async fn recv_batch<F>(
         channel: &mut MuxChannel,
         mut on_block: F,
@@ -166,6 +166,15 @@ impl BlockFetchClient {
                         "blockfetch: MsgBlock received"
                     );
                     on_block(data)?;
+                }
+                // A range has at least one block. This is Haskell's `TooFewBlocks`;
+                // the caller, which knows the headers, judges the other counts.
+                BlockFetchMessage::MsgBatchDone if block_count == 0 => {
+                    return Err(ProtocolError::StateViolation {
+                        protocol: "BlockFetch",
+                        expected: "MsgBlock".to_string(),
+                        actual: "MsgBatchDone".to_string(),
+                    });
                 }
                 BlockFetchMessage::MsgBatchDone => {
                     tracing::debug!(block_count, "blockfetch: batch complete");
@@ -289,6 +298,27 @@ mod tests {
 
         let count = handle.await.unwrap().unwrap();
         assert_eq!(count, 0);
+    }
+
+    /// A range has at least one block, so a peer that starts a batch and sends
+    /// none is at fault. One that has not got the range says `MsgNoBlocks`.
+    #[tokio::test]
+    async fn a_batch_without_blocks_is_an_error() {
+        let (mut channel, _egress_rx, ingress_tx) = make_test_channel();
+        for msg in [
+            BlockFetchMessage::MsgStartBatch,
+            BlockFetchMessage::MsgBatchDone,
+        ] {
+            ingress_tx
+                .send(Bytes::from(encode_message(&msg)))
+                .await
+                .unwrap();
+        }
+        let result = BlockFetchClient::recv_batch(&mut channel, |_| Ok(())).await;
+        assert!(
+            matches!(result, Err(ProtocolError::StateViolation { .. })),
+            "{result:?}"
+        );
     }
 
     /// Request pipelining: a caller keeps a bounded window of range requests

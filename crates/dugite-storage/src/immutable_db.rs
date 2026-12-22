@@ -647,7 +647,18 @@ impl ImmutableDB {
 
         if chunk_nums.is_empty() {
             debug!("ImmutableDB: no chunk files found");
-            let block_index = BlockIndex::new(config, dir)?;
+            // Rebuilt from no entries: a `hash_index.dat` left from chunks that are
+            // gone would name blocks that are not stored.
+            let block_index = match config.index_type {
+                crate::config::BlockIndexType::InMemory => BlockIndex::new(config, dir)?,
+                crate::config::BlockIndexType::Mmap => {
+                    BlockIndex::Mmap(crate::block_index::MmapBlockIndex::build_from_entries(
+                        dir,
+                        &[],
+                        config.mmap_load_factor,
+                    )?)
+                }
+            };
             return Ok(ImmutableDB {
                 dir: dir.to_path_buf(),
                 chunks: Vec::new(),
@@ -826,6 +837,11 @@ impl ImmutableDB {
                 // point at reconciled-away offsets — and the count gate
                 // alone cannot see that. Rebuilding from the just-scanned
                 // secondary entries restores ground truth.
+                //
+                // The count alone would also accept the index of another chain
+                // of the same length. With the last block of every chunk where
+                // the chunks have it, it is the same chain (a block names its
+                // parent), laid out the same.
                 let clean_shutdown = dir.join(CLEAN_MARKER).exists();
                 let mmap_path = dir.join("hash_index.dat");
                 let reuse = if mmap_path.exists() && !clean_shutdown {
@@ -837,12 +853,20 @@ impl ImmutableDB {
                     None
                 } else if mmap_path.exists() {
                     match crate::block_index::MmapBlockIndex::new(dir, config.mmap_load_factor) {
-                        Ok(idx) if idx.count_matches(total_blocks) => {
+                        Ok(idx)
+                            if idx.count_matches(total_blocks)
+                                && all_entries
+                                    .chunk_by(|a, b| a.1.chunk_num == b.1.chunk_num)
+                                    .filter_map(|chunk| chunk.last())
+                                    .all(|(hash, loc)| {
+                                        idx.lookup(hash).is_ok_and(|at| at == Some(*loc))
+                                    }) =>
+                        {
                             debug!("Reusing existing mmap block index");
                             Some(idx)
                         }
                         Ok(_) => {
-                            debug!("Mmap block index count mismatch, rebuilding");
+                            debug!("Mmap block index is not of these chunks, rebuilding");
                             None
                         }
                         Err(_) => None,
@@ -1527,53 +1551,45 @@ impl ImmutableDB {
     /// point.
     ///
     /// Resolution: the block index gives the chunk and byte offset; the chunk's
-    /// secondary index maps that offset to the slot. Both the active (unflushed)
-    /// chunk's in-memory entries and on-disk chunks are covered.
+    /// [`ChunkIndex`] maps that offset to the slot, for the chunk being written
+    /// as for a finished one.
     ///
-    /// Returns `None` for an unknown hash — including a VolatileDB-only block,
-    /// which the caller must resolve against the volatile selected chain.
+    /// `None` is an unknown hash, a VolatileDB-only block included, which the
+    /// caller must resolve against the volatile selected chain. An index that
+    /// cannot be read is an error: cardano-node's lookup of a point throws then
+    /// (`ImmutableDB/Impl/Iterator.hs` `getSlotInfo`, whose `readOffsets` and
+    /// `readEntries` are not among its `MissingBlock` answers).
     ///
-    /// Byron EBBs are excluded: per the Haskell convention the secondary index's
-    /// slot field holds the **epoch number** for an EBB, not an absolute slot,
-    /// so it is not a value a caller may compare against a wire `Point`. (The
-    /// on-disk entry does not carry the EBB flag, but an epoch number can never
-    /// equal the EBB's absolute slot for any epoch past 0, so such a point is
-    /// rejected by the caller's slot-match check anyway — the same outcome.)
-    pub fn slot_of(&self, hash: &Hash32) -> Option<u64> {
-        // Active chunk: entries are still in memory, not yet in a .secondary file.
-        if let Some(ref active) = self.active_chunk {
-            if let Some(e) = active
-                .secondary_entries
-                .iter()
-                .find(|e| &Hash32::from_bytes(e.header_hash) == hash)
-            {
-                return if e.is_ebb { None } else { Some(e.slot) };
-            }
-        }
+    /// A Byron EBB is a point like any other: its slot is the first of its epoch,
+    /// though the secondary index holds the epoch number (see [`Self::entry_slot`]).
+    pub fn slot_of(&self, hash: &Hash32) -> Result<Option<u64>, ImmutableDBError> {
+        let Some(loc) = self.block_index.lookup(hash) else {
+            return Ok(None);
+        };
+        self.noting_failure(self.indexed_slot(hash, &loc).map(Some))
+    }
 
-        let loc = self.block_index.lookup(hash)?;
-        let secondary_path = self.dir.join(format!("{:05}.secondary", loc.chunk_num));
-        let secondary_data = self
-            .noting_failure(fs::read(&secondary_path).map_err(|e| {
-                self.unreadable(
-                    loc.chunk_num,
-                    format!(".secondary file: {e}"),
-                    e.raw_os_error(),
-                )
-            }))
-            .ok()?;
-
-        let mut pos = 0;
-        while pos + SECONDARY_ENTRY_SIZE <= secondary_data.len() {
-            let entry = &secondary_data[pos..];
-            if read_be_u64(&entry[0..8]) == Some(loc.block_offset)
-                && entry[16..48] == hash.as_bytes()[..]
-            {
-                return read_be_u64(&entry[48..56]);
-            }
-            pos += SECONDARY_ENTRY_SIZE;
-        }
-        None
+    /// The slot of the block that the block index has at `loc`.
+    ///
+    /// A block that the block index has and its chunk's index lacks is a damaged
+    /// database, never a moment in a write: both change in
+    /// [`Self::append_block`] only, which has the database to itself
+    /// (`&mut self`), and an append that fails changes neither. An open builds
+    /// the block index from the chunks or checks it against them.
+    fn indexed_slot(&self, hash: &Hash32, loc: &BlockLocation) -> Result<u64, ImmutableDBError> {
+        let missing = || {
+            let reason = format!("its index has no block {hash} at byte {}", loc.block_offset);
+            self.unreadable(loc.chunk_num, reason, None)
+        };
+        let chunk = self
+            .chunks
+            .binary_search_by_key(&loc.chunk_num, |c| c.chunk_num)
+            .map_err(|_| missing())?;
+        let index = self.chunk_index(&self.chunks[chunk])?;
+        (0..index.len())
+            .find(|&i| index.block_offset(i) == loc.block_offset && index.hash(i) == *hash)
+            .map(|i| index.slot(i))
+            .ok_or_else(missing)
     }
 
     /// Total number of blocks across all chunk files.
@@ -4917,6 +4933,167 @@ mod tests {
         let primary = fs::read(dir.path().join("00005.primary")).unwrap();
         assert_eq!(read_primary_offset(&primary, 0), 0);
         assert_eq!(read_primary_offset(&primary, 1), 56);
+    }
+
+    /// The slot of a boundary block is its own, whichever index names it: a peer
+    /// that offers the block as a point names that slot.
+    #[test]
+    fn the_slot_of_a_boundary_block_is_not_its_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ImmutableDB::open_for_writing(dir.path(), 1000).unwrap();
+        let (ebb, main, later) = (
+            Hash32::from_bytes([1u8; 32]),
+            Hash32::from_bytes([2u8; 32]),
+            Hash32::from_bytes([3u8; 32]),
+        );
+        db.append_block(5000, 0, &ebb, &[0x82, 0x00, 0x83], true)
+            .unwrap();
+        db.append_block(5000, 1, &main, &[0x82, 0x01, 0x83], false)
+            .unwrap();
+        let both = |db: &ImmutableDB| [&ebb, &main].map(|h| db.slot_of(h).unwrap());
+        assert_eq!(both(&db), [Some(5000); 2], "the open chunk");
+        db.append_block(6005, 2, &later, &[0x82, 0x01, 0x83], false)
+            .unwrap();
+        db.flush().unwrap();
+        assert_eq!(both(&db), [Some(5000); 2], "a closed chunk");
+        assert_eq!(db.slot_of(&later).unwrap(), Some(6005));
+    }
+
+    fn numbered_block(n: u64) -> (Hash32, Vec<u8>) {
+        let mut cbor = vec![0x82, 0x01];
+        cbor.extend(n.to_be_bytes());
+        (Hash32::from_bytes([n as u8; 32]), cbor)
+    }
+
+    /// Append block `n` at slot `n * 5`: two blocks to a chunk of 10 slots.
+    fn append_numbered(db: &mut ImmutableDB, n: u64) -> Result<(), ImmutableDBError> {
+        let (hash, cbor) = numbered_block(n);
+        db.append_block(n * 5, n, &hash, &cbor, false)
+    }
+
+    fn index_configs() -> [ImmutableConfig; 2] {
+        use crate::config::BlockIndexType::{InMemory, Mmap};
+        [InMemory, Mmap].map(|index_type| ImmutableConfig {
+            index_type,
+            mmap_load_factor: 0.7,
+            mmap_initial_capacity: 0,
+        })
+    }
+
+    /// The block index and the chunk indexes agree after every step of a write,
+    /// a failed one included. No reader runs during one: it has `&mut self`.
+    #[test]
+    fn every_stored_block_has_a_slot_after_every_step_of_a_write() {
+        for config in index_configs() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db =
+                ImmutableDB::open_for_writing_with_config(dir.path(), &config, 10).unwrap();
+            let agree = |db: &ImmutableDB, stored: u64, step: &str| {
+                for n in 1..=stored + 1 {
+                    let slot = db.slot_of(&numbered_block(n).0).unwrap();
+                    assert_eq!(slot, (n <= stored).then_some(n * 5), "block {n} {step}");
+                }
+                assert!(db.storage_failure().borrow().is_none(), "{step}");
+            };
+            for n in 1..=9 {
+                // Blocks 2, 4, .. begin a chunk, so the one before is finished.
+                if n % 2 == 0 {
+                    db.fail_finalize_for_test = true;
+                    append_numbered(&mut db, n).unwrap_err();
+                    db.fail_finalize_for_test = false;
+                    agree(&db, n - 1, "after a chunk that could not be finished");
+                }
+                db.fail_secondary_write_for_test = true;
+                append_numbered(&mut db, n).unwrap_err();
+                agree(&db, n - 1, "after a failed write");
+                append_numbered(&mut db, n).unwrap();
+                agree(&db, n, "after an append");
+            }
+            db.flush().unwrap();
+            agree(&db, 9, "after a flush");
+        }
+    }
+
+    /// Chunks that changed while no node ran, with the clean marker of the last
+    /// stop still there: a block that is gone is an unknown hash, not damage.
+    #[test]
+    fn a_block_index_of_other_chunks_is_not_used() {
+        type Change = fn(&Path);
+        fn remove(dir: &Path, chunks: std::ops::RangeInclusive<u64>) {
+            for n in chunks {
+                for ext in ["chunk", "secondary", "primary"] {
+                    fs::remove_file(dir.join(format!("{n:05}.{ext}"))).unwrap();
+                }
+            }
+        }
+        fn damage(path: PathBuf) {
+            let mut bytes = fs::read(&path).unwrap();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+            fs::write(path, bytes).unwrap();
+        }
+        let changes: [(&str, u64, Change); 5] = [
+            ("nothing", 9, |_| {}),
+            // Block 9 is the second of the last chunk, 4.
+            ("the last block damaged", 8, |d| {
+                damage(d.join("00004.chunk"))
+            }),
+            ("the last chunks removed", 5, |d| remove(d, 3..=4)),
+            ("the last index removed", 7, |d| {
+                fs::remove_file(d.join("00004.secondary")).unwrap()
+            }),
+            ("every chunk removed", 0, |d| remove(d, 0..=4)),
+        ];
+        for (what, left, change) in changes {
+            for config in index_configs() {
+                let dir = tempfile::tempdir().unwrap();
+                let open = || ImmutableDB::open_for_writing_with_config(dir.path(), &config, 10);
+                let mut db = open().unwrap();
+                (1..=9).for_each(|n| append_numbered(&mut db, n).unwrap());
+                db.flush().unwrap();
+                drop(db);
+                assert!(dir.path().join(CLEAN_MARKER).exists(), "control");
+                change(dir.path());
+
+                let db = open().unwrap();
+                for n in 1..=9 {
+                    let hash = numbered_block(n).0;
+                    let slot = db.slot_of(&hash).unwrap();
+                    assert_eq!(slot, (n <= left).then_some(n * 5), "{what}: block {n}");
+                    assert_eq!(db.has_block(&hash), n <= left, "{what}: block {n}");
+                }
+                assert!(db.storage_failure().borrow().is_none(), "{what}");
+            }
+        }
+    }
+
+    /// As many blocks, but others: the number of entries does not show it.
+    #[test]
+    fn a_block_index_of_another_chain_of_the_same_length_is_not_used() {
+        let [_, config] = index_configs();
+        let make = |blocks: std::ops::RangeInclusive<u64>| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db =
+                ImmutableDB::open_for_writing_with_config(dir.path(), &config, 10).unwrap();
+            for (i, n) in blocks.enumerate() {
+                let (hash, cbor) = numbered_block(n);
+                let at = i as u64 + 1;
+                db.append_block(at * 5, at, &hash, &cbor, false).unwrap();
+            }
+            db.flush().unwrap();
+            dir
+        };
+        let (ours, other) = (make(1..=9), make(11..=19));
+        fs::copy(
+            other.path().join("hash_index.dat"),
+            ours.path().join("hash_index.dat"),
+        )
+        .unwrap();
+        let db = ImmutableDB::open_for_writing_with_config(ours.path(), &config, 10).unwrap();
+        for n in 1..=9 {
+            assert_eq!(db.slot_of(&numbered_block(n).0).unwrap(), Some(n * 5));
+            assert_eq!(db.slot_of(&numbered_block(n + 10).0).unwrap(), None);
+        }
     }
 
     /// dugite's primary index is BYTE-IDENTICAL to cardano-node's for the same

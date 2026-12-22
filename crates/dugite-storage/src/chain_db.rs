@@ -971,16 +971,21 @@ impl ChainDB {
     /// answered `MsgIntersectNotFound` to every well-formed deep point a peer
     /// offered — the server-side half of the #908 reconnect loop, and the
     /// reason a peer could only intersect on our live tip block.
-    pub fn canonical_point_slot(&self, hash: &BlockHeaderHash) -> Option<SlotNo> {
+    ///
+    /// An immutable index that cannot be read is an error, not "not canonical".
+    pub fn canonical_point_slot(
+        &self,
+        hash: &BlockHeaderHash,
+    ) -> Result<Option<SlotNo>, ChainDBError> {
         if self.volatile.is_on_selected_chain(hash) {
-            return self.volatile.get_block(hash).map(|b| SlotNo(b.slot));
+            return Ok(self.volatile.get_block(hash).map(|b| SlotNo(b.slot)));
         }
         if let Some((slot, immutable_tip_hash, _)) = self.immutable_tip {
             if &immutable_tip_hash == hash {
-                return Some(slot);
+                return Ok(Some(slot));
             }
         }
-        self.immutable.slot_of(hash).map(SlotNo)
+        Ok(self.immutable.slot_of(hash)?.map(SlotNo))
     }
 
     /// Find the most recent ancestor of `start_hash` that is on the current
@@ -1321,10 +1326,11 @@ impl ChainDB {
             }
         }
         match self.immutable.slot_of(&prev) {
-            Some(slot) => Point::Specific(SlotNo(slot), prev),
+            Ok(Some(slot)) => Point::Specific(SlotNo(slot), prev),
             // The predecessor is in neither store: the oldest known rollback
-            // point is the immutable tip.
-            None => immutable_or_origin(),
+            // point is the immutable tip. The same if its index cannot be read:
+            // the ImmutableDB has noted that failure, which stops the node.
+            Ok(None) | Err(_) => immutable_or_origin(),
         }
     }
 
@@ -2154,7 +2160,7 @@ mod tests {
 
         // The immutable TIP resolved before this fix too.
         assert_eq!(
-            db.canonical_point_slot(&h(immutable_tip_block_no)),
+            db.canonical_point_slot(&h(immutable_tip_block_no)).unwrap(),
             Some(SlotNo(immutable_tip_block_no * 10)),
         );
 
@@ -2167,22 +2173,26 @@ mod tests {
                  blocks — that is why it was the wrong lookup for intersections"
             );
             assert_eq!(
-                db.canonical_point_slot(&h(i)),
+                db.canonical_point_slot(&h(i)).unwrap(),
                 Some(SlotNo(i * 10)),
                 "a deep immutable block IS canonical and must yield its slot"
             );
         }
 
         // Volatile-window blocks resolve as before.
-        assert_eq!(db.canonical_point_slot(&h(total)), Some(SlotNo(total * 10)));
         assert_eq!(
-            db.canonical_point_slot(&h(immutable_tip_block_no + 1)),
+            db.canonical_point_slot(&h(total)).unwrap(),
+            Some(SlotNo(total * 10))
+        );
+        assert_eq!(
+            db.canonical_point_slot(&h(immutable_tip_block_no + 1))
+                .unwrap(),
             Some(SlotNo((immutable_tip_block_no + 1) * 10)),
         );
 
         // An unknown hash is still not canonical — the slot-poisoning guard in
         // `handle_find_intersect` keeps its teeth.
-        assert_eq!(db.canonical_point_slot(&make_hash(0xEE)), None);
+        assert_eq!(db.canonical_point_slot(&make_hash(0xEE)).unwrap(), None);
     }
 
     /// Verify that a custom security parameter k is respected by flush_to_immutable.

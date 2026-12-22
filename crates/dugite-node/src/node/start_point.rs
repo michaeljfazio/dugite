@@ -268,7 +268,9 @@ pub(crate) fn candidates_and_passed_over(
             );
             continue;
         }
-        if chain_db.canonical_point_slot(&hash) != Some(SlotNo(slot)) {
+        // An index that cannot be read passes the snapshot over too. The ChainDB
+        // has noted that failure, which stops the node once it runs.
+        if !matches!(chain_db.canonical_point_slot(&hash), Ok(Some(at)) if at == SlotNo(slot)) {
             debug!(
                 snapshot = %file.path.display(),
                 "ledger snapshot tip is not on the selected chain"
