@@ -30,6 +30,15 @@
 //!   before a gap, if its index entry is lost.
 //! - Each block's `prev_hash` is the hash of the block before it, across chunks.
 //!
+//! # What is refused, not cut
+//!
+//! If nothing could be kept although blocks are there, a wrong directory or a wrong
+//! configuration is likelier than damage. So a missing or emptied first chunk, and
+//! a first block that does not follow this network's genesis, end the start and
+//! change nothing. So do linked blocks whose slots do not increase, as in Haskell
+//! (`reconstructPrimaryIndex`, "blocks have non-increasing slot numbers"): no
+//! damage makes these.
+//!
 //! The chunk files are the source of truth: a damaged or missing index is
 //! written again from them, as in `validateChunk`.
 
@@ -59,6 +68,10 @@ pub fn shelley_body_check(block: &Block, cbor: &[u8]) -> bool {
 
 /// How often the progress is logged.
 const PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
+/// No block of any era is larger: Byron's limit was 2,000,000 bytes, and no later
+/// one came near it.
+const MAX_BLOCK_SIZE: usize = 2 << 20;
 
 /// Chunks read at the same time. Each is held in memory (up to about 100 MB on
 /// mainnet).
@@ -134,6 +147,13 @@ pub(crate) struct HeaderFacts {
     is_ebb: bool,
 }
 
+impl HeaderFacts {
+    /// An EBB has the slot of the block after it.
+    fn is_after(&self, before: &Self) -> bool {
+        self.slot > before.slot || (self.slot == before.slot && before.is_ebb && !self.is_ebb)
+    }
+}
+
 /// Read [`HeaderFacts`] without decoding the block. `None`: this is not a block
 /// in the usual encoding.
 fn read_header(cbor: &[u8], byron_epoch_length: u64) -> Option<HeaderFacts> {
@@ -205,10 +225,15 @@ struct ReadChunk {
     entries: Vec<SecondaryEntry>,
     /// Where the last of them ends.
     data_end: u64,
-    /// `prev_hash` of the first of them; the outer `None`: not known.
-    first_prev: Option<Option<Hash32>>,
+    /// What the headers of the first and the last of them say, if they could be
+    /// decoded.
+    first: Option<HeaderFacts>,
+    last: Option<HeaderFacts>,
     /// The chunk's data goes on after `data_end`, and what is there is damaged.
     damage: Option<Damage>,
+    /// The damage is what one append leaves that did not finish: at most one block,
+    /// which the index does not have.
+    unfinished_write: bool,
     /// The index on disk is not the index of `entries`.
     index_differs: bool,
     /// Blocks in the index on disk.
@@ -275,9 +300,9 @@ impl Reader<'_> {
     /// Haskell's `validateChunk`, up to what depends on the chunk before.
     fn read_chunk(&self, chunk: u64) -> Result<ReadChunk, ImmutableDBError> {
         let data = self.chunk_data(chunk)?;
-        let index = self
-            .read(&chunk_file(self.dir, chunk, "secondary"), chunk)?
-            .unwrap_or_default();
+        let index = self.read(&chunk_file(self.dir, chunk, "secondary"), chunk)?;
+        let has_index = index.is_some();
+        let index = index.unwrap_or_default();
         let raw: Vec<&[u8]> = index.chunks_exact(SECONDARY_ENTRY_SIZE).collect();
         let offset_of = |i: usize| {
             raw.get(i)
@@ -290,8 +315,10 @@ impl Reader<'_> {
             chunk,
             entries: Vec::with_capacity(raw.len()),
             data_end: 0,
-            first_prev: None,
+            first: None,
+            last: None,
             damage: None,
+            unfinished_write: false,
             index_differs: index.len() % SECONDARY_ENTRY_SIZE != 0,
             indexed: raw.len() as u64,
             undecoded: 0,
@@ -351,21 +378,18 @@ impl Reader<'_> {
                 .or_else(|| self.decoded_header(cbor).map(|(facts, _)| facts));
 
             if !proven_by_crc {
-                // An entry without a CRC32 (written before there was one) says
-                // nothing about the bytes, and what cannot be decoded cannot be
-                // checked: such a block is kept, as it always was.
-                let unchecked = crc == Some(0) && facts.is_none() && indexed_end == Some(end);
-                if !unchecked {
-                    if let Err(reason) = self.prove(chunk, cbor, facts, entry, &data, end)? {
-                        out.damage = damaged(facts.map(|f| f.slot), reason);
-                        break;
-                    }
+                // Also with an entry that has no CRC32 (zero), written before there was
+                // one: what cannot be read then is damage, as in Haskell
+                // (`ChunkErrRead`).
+                if let Err(reason) = self.prove(chunk, cbor, facts, entry, &data, end)? {
+                    out.damage = damaged(facts.map(|f| f.slot), reason);
+                    break;
                 }
             }
 
             if let Some(facts) = facts {
                 if out.entries.is_empty() {
-                    out.first_prev = Some(facts.prev);
+                    out.first = Some(facts);
                 } else if prev_hash.is_some() && facts.prev != prev_hash {
                     out.damage = damaged(
                         Some(facts.slot),
@@ -373,9 +397,13 @@ impl Reader<'_> {
                     );
                     break;
                 }
+                if let Some(before) = out.last.filter(|before| !facts.is_after(before)) {
+                    return Err(slots_do_not_increase(chunk, facts.slot, before.slot));
+                }
             } else {
                 out.undecoded += 1;
             }
+            out.last = facts;
 
             let rebuilt = self.entry(chunk, pos as u64, cbor, facts, entry);
             let Some(rebuilt) = rebuilt else {
@@ -393,6 +421,13 @@ impl Reader<'_> {
         }
         if out.entries.len() != raw.len() {
             out.index_differs = true;
+        }
+        if out.damage.is_some() {
+            let rest = &data[pos..];
+            out.unfinished_write = has_index
+                && raw.len() == out.entries.len()
+                && rest.len() <= MAX_BLOCK_SIZE
+                && skip_cbor_value(rest).map_or(true, |len| len == rest.len());
         }
         crate::progress::mark();
         Ok(out)
@@ -464,6 +499,7 @@ impl Reader<'_> {
         end: usize,
     ) -> Result<Result<(), String>, ImmutableDBError> {
         let why = match entry {
+            Some(e) if e[12..16] == [0; 4] => "has no CRC32",
             Some(_) => "fails its CRC32",
             None => "is not in the index",
         };
@@ -492,6 +528,18 @@ impl Reader<'_> {
     }
 }
 
+fn slots_do_not_increase(chunk: u64, slot: u64, before: u64) -> ImmutableDBError {
+    ImmutableDBError::NotThisChain {
+        chunk,
+        reason: format!(
+            "the block at slot {slot} names the one at slot {before} as its parent, but slots \
+             must increase along a chain. No damage does this, so nothing was changed, and \
+             every start will end here: import the chain into a new directory, and report this \
+             with the files of the chunk"
+        ),
+    }
+}
+
 /// Rewrite one chunk's index, and drop the data after its last proven block.
 struct Repair {
     chunk: u64,
@@ -507,8 +555,14 @@ pub struct Cut {
     pub chunk: u64,
     /// The first slot that is cut, if it could be told.
     pub from_slot: Option<u64>,
-    /// Blocks removed, by the indexes on disk.
+    /// Blocks removed, by the indexes on disk. Without an index they cannot be
+    /// counted, so there can be more.
     pub blocks: u64,
+    /// Bytes of blocks removed.
+    pub bytes: u64,
+    /// Nothing that was stored is lost: this is what one append leaves that did not
+    /// finish, at the end of the chain.
+    pub unfinished_write: bool,
     pub reason: String,
 }
 
@@ -528,10 +582,56 @@ pub struct Validation {
 }
 
 /// Read and check every chunk in `dir`. Writes nothing.
+///
+/// `genesis_parents`: the hashes besides the null hash of the later eras that mean
+/// "follows genesis" (the Byron genesis hash). Empty: not known, and what the first
+/// block follows is not checked.
 pub fn validate(
     dir: &Path,
     chunk_size: u64,
+    genesis_parents: &[Hash32],
     body_check: BodyCheck,
+) -> Result<Validation, ImmutableDBError> {
+    check(dir, chunk_size, genesis_parents, body_check, false)
+}
+
+/// What [`validate_excerpt`] found.
+#[derive(Debug)]
+pub struct Report {
+    pub blocks: u64,
+    pub bytes: u64,
+    /// Blocks with a correct CRC32 that could not be decoded.
+    pub undecoded: u64,
+    /// Chunks whose index is not the one dugite would write.
+    pub indexes_that_differ: usize,
+    pub cut: Option<Cut>,
+    pub elapsed: Duration,
+}
+
+/// [`validate`] for chunks from the middle of a chain. Only a report: a database
+/// without its first chunk must not be repaired.
+pub fn validate_excerpt(
+    dir: &Path,
+    chunk_size: u64,
+    body_check: BodyCheck,
+) -> Result<Report, ImmutableDBError> {
+    let found = check(dir, chunk_size, &[], body_check, true)?;
+    Ok(Report {
+        blocks: found.blocks,
+        bytes: found.bytes,
+        undecoded: found.undecoded,
+        indexes_that_differ: found.repairs.len(),
+        cut: found.cut,
+        elapsed: found.elapsed,
+    })
+}
+
+fn check(
+    dir: &Path,
+    chunk_size: u64,
+    genesis_parents: &[Hash32],
+    body_check: BodyCheck,
+    is_excerpt: bool,
 ) -> Result<Validation, ImmutableDBError> {
     let started = Instant::now();
     let numbers = chunk_numbers(dir)?;
@@ -549,7 +649,7 @@ pub fn validate(
     let Some(&last) = numbers.last() else {
         return Ok(out);
     };
-    if numbers[0] > 0 {
+    if numbers[0] > 0 && !is_excerpt {
         // Nothing could be kept. Files left out of a copy or a wrong mount are
         // likelier than damage, so this is for the operator (cardano-node would
         // delete the rest).
@@ -594,9 +694,12 @@ pub fn validate(
     let mut logged = Instant::now();
     // The hash of the last proven block, and the chunk that holds it.
     let mut tip: Option<(Hash32, u64)> = None;
+    let mut tip_facts: Option<HeaderFacts> = None;
     // Damage that stands unless the next block follows the tip all the same.
     let mut damage: Option<Damage> = None;
+    let mut unfinished_write = false;
     let mut kept_of_damaged = 0;
+    let mut data_end_of_damaged = 0;
     // The first chunk whose index names blocks while its data is gone.
     let mut emptied: Option<u64> = None;
     'chunks: for group in numbers.chunks(readers) {
@@ -628,8 +731,8 @@ pub fn validate(
                             .into(),
                     });
                 }
-                let follows = match (&tip, found.first_prev) {
-                    (Some((hash, _)), Some(prev)) => prev == Some(*hash),
+                let follows = match (&tip, found.first) {
+                    (Some((hash, _)), Some(first)) => first.prev == Some(*hash),
                     // Not known: only damage before it makes that a gap. The
                     // chunk's own damage is reported as such.
                     (_, _) => damage.is_none(),
@@ -655,16 +758,46 @@ pub fn validate(
                 }
                 // The next block follows: what was damaged was no block.
                 damage = None;
+                unfinished_write = false;
+                if let Some(first) = found.first {
+                    match (tip, tip_facts, first.prev) {
+                        (Some(_), Some(before), _) if !first.is_after(&before) => {
+                            return Err(slots_do_not_increase(
+                                found.chunk,
+                                first.slot,
+                                before.slot,
+                            ));
+                        }
+                        (None, _, Some(prev))
+                            if !genesis_parents.is_empty() && !genesis_parents.contains(&prev) =>
+                        {
+                            return Err(ImmutableDBError::NotThisChain {
+                                chunk: found.chunk,
+                                reason: format!(
+                                    "the first stored block, at slot {}, follows {prev} and not \
+                                     the genesis of the configured network. The likely cause is \
+                                     the genesis configuration or the database path of another \
+                                     network; nothing was changed",
+                                    first.slot
+                                ),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
             out.blocks += found.entries.len() as u64;
             out.undecoded += found.undecoded;
             if let Some(last) = found.entries.last() {
                 tip = Some((Hash32::from_bytes(last.header_hash), found.chunk));
+                tip_facts = found.last;
             }
             let truncate = found.damage.is_some();
             if truncate {
                 kept_of_damaged = found.entries.len() as u64;
                 damage = found.damage;
+                unfinished_write = found.unfinished_write;
+                data_end_of_damaged = found.data_end;
             }
             if truncate || (found.index_differs && found.bytes > 0) {
                 out.repairs.push(Repair {
@@ -703,17 +836,26 @@ pub fn validate(
                 .collect();
         }
         out.repairs.retain(|r| !out.remove.contains(&r.chunk));
-        let mut blocks = 0;
+        let (mut blocks, mut bytes) = (0, 0);
         for &n in &out.remove {
+            let size = chunk_size_on_disk(dir, n)?;
+            // Blocks after the damaged place were stored.
+            unfinished_write &= n == damage.chunk || size == 0;
             blocks += indexed_blocks(dir, n)?;
+            bytes += size;
         }
+        // Damage first told by a gap is in the chunk after the kept ones, which is
+        // removed as a whole.
         if !out.remove.contains(&damage.chunk) {
             blocks += indexed_blocks(dir, damage.chunk)?.saturating_sub(kept_of_damaged);
+            bytes += chunk_size_on_disk(dir, damage.chunk)?.saturating_sub(data_end_of_damaged);
         }
         out.cut = Some(Cut {
             chunk: damage.chunk,
             from_slot: damage.slot,
             blocks,
+            bytes,
+            unfinished_write: unfinished_write && blocks == 0,
             reason: damage.reason,
         });
     }
@@ -731,6 +873,10 @@ fn indexed_blocks(dir: &Path, chunk: u64) -> io::Result<u64> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e),
     }
+}
+
+fn chunk_size_on_disk(dir: &Path, chunk: u64) -> io::Result<u64> {
+    Ok(std::fs::metadata(chunk_file(dir, chunk, "chunk"))?.len())
 }
 
 fn remove_if_there(path: &Path) -> io::Result<()> {
@@ -771,9 +917,10 @@ impl Validation {
         }
         change()?;
         remove_clean_marker(&self.dir)?;
-        if let Some(cut) = self.cut.as_ref().filter(|c| c.blocks == 0) {
+        if let Some(cut) = self.cut.as_ref().filter(|c| c.unfinished_write) {
             warn!(
                 chunk = cut.chunk,
+                bytes = cut.bytes,
                 reason = %cut.reason,
                 "ImmutableDB: removing an unfinished write at the end of the chain"
             );
@@ -782,6 +929,7 @@ impl Validation {
                 chunk = cut.chunk,
                 from_slot = cut.from_slot,
                 blocks_removed = cut.blocks,
+                bytes_removed = cut.bytes,
                 chunks_removed = self.remove.len(),
                 blocks_kept = self.blocks,
                 reason = %cut.reason,
@@ -854,6 +1002,10 @@ mod tests {
     const CHUNK: u64 = 100;
     /// Blocks on the test chain: three in each of the chunks 0 to 4.
     const LEN: usize = 15;
+    /// The parent of the first of them.
+    fn genesis() -> Hash32 {
+        Hash32::from_bytes([7; 32])
+    }
 
     struct Stored {
         slot: u64,
@@ -864,6 +1016,10 @@ mod tests {
     /// A chain of real Conway blocks (header and body belong together), with the
     /// slots and parents of this chain.
     fn chain() -> Vec<Stored> {
+        chain_at(|n| n / 3 * CHUNK + 10 * (n % 3 + 1))
+    }
+
+    fn chain_at(slot_of: impl Fn(u64) -> u64) -> Vec<Stored> {
         let base = praos_fixtures::base_cbor();
         let base_slot = dugite_serialization::decode_block_minimal(&base)
             .unwrap()
@@ -875,10 +1031,10 @@ mod tests {
             b
         };
         let from = head(base_slot);
-        let mut parent = Hash32::from_bytes([7; 32]);
+        let mut parent = genesis();
         (0..LEN as u64)
             .map(|n| {
-                let slot = n / 3 * CHUNK + 10 * (n % 3 + 1);
+                let slot = slot_of(n);
                 let mut cbor = praos_fixtures::variant(parent, 0, n as u8, 0).cbor;
                 let at = cbor.windows(5).position(|w| w == from).expect("the slot");
                 cbor[at..at + 5].copy_from_slice(&head(slot));
@@ -965,7 +1121,8 @@ mod tests {
         for n in 0..LEN {
             let (dir, chain) = stored(false);
             damage(dir.path(), &chain, n);
-            let found = validate(dir.path(), CHUNK, shelley_body_check).unwrap();
+            // Also the first block: damaged, it is not one of another network.
+            let found = validate(dir.path(), CHUNK, &[genesis()], shelley_body_check).unwrap();
             let cut = found.cut.as_ref().expect("a cut");
             assert_eq!(cut.chunk, chain[n].slot / CHUNK, "block {n}");
             assert_eq!(cut.from_slot, Some(chain[n].slot), "block {n}");
@@ -1094,6 +1251,79 @@ mod tests {
         drop(db);
         assert!(!dir.path().join(CLEAN_MARKER).exists());
         assert_holds(&open(dir.path()).unwrap(), &chain, 4);
+    }
+
+    /// A cut far below the blocks in the VolatileDB leaves these without a parent. They
+    /// are not selected and not kept, so they can be fetched again, and the chain is
+    /// whole again once the removed blocks are back.
+    #[test]
+    fn a_deep_cut_leaves_no_disconnected_blocks() {
+        use crate::chain_db::ChainDB;
+        use dugite_primitives::time::{BlockNo, SlotNo};
+        let dir = tempfile::tempdir().unwrap();
+        let immutable = dir.path().join("immutable");
+        let chain = chain();
+        let open_chain = || {
+            let config = ImmutableConfig::default();
+            let parents = [genesis()];
+            ChainDB::open_with_genesis_parents(
+                dir.path(),
+                &config,
+                10,
+                CHUNK,
+                &parents,
+                shelley_body_check,
+            )
+            .unwrap()
+        };
+        std::fs::create_dir(&immutable).unwrap();
+        let mut db = open(&immutable).unwrap();
+        append(&mut db, &chain);
+        drop(db);
+        let above: Vec<Hash32> = (1..=2)
+            .map(|n| Hash32::from_bytes([0xa0 + n; 32]))
+            .collect();
+        let add_above = |db: &mut ChainDB, no: u64| {
+            let mut parent = chain[LEN - 1].hash;
+            for (n, hash) in above.iter().enumerate() {
+                let n = n as u64 + 1;
+                let (slot, no) = (SlotNo(chain[LEN - 1].slot + n), BlockNo(no + n));
+                db.add_block(*hash, slot, no, parent, b"above".to_vec())
+                    .unwrap();
+                parent = *hash;
+            }
+            assert_eq!(db.get_tip_info().unwrap().1, above[1]);
+        };
+        let mut db = open_chain();
+        let no = db.get_tip_info().unwrap().2 .0;
+        add_above(&mut db, no);
+        db.persist().unwrap();
+        drop(db);
+
+        std::fs::remove_file(immutable.join(CLEAN_MARKER)).unwrap();
+        damage(&immutable, &chain, 4);
+        for start in 1..=2 {
+            let db = open_chain();
+            assert_eq!(db.get_tip_info().unwrap().1, chain[3].hash, "start {start}");
+            for lost in chain[4..].iter().map(|b| &b.hash).chain(&above) {
+                assert!(!db.has_block(lost), "start {start}: it is fetched again");
+            }
+        }
+        let mut db = open_chain();
+        let mut no = db.get_tip_info().unwrap().2 .0;
+        for n in 4..LEN {
+            no += 1;
+            let (slot, parent) = (SlotNo(chain[n].slot), chain[n - 1].hash);
+            db.add_block(
+                chain[n].hash,
+                slot,
+                BlockNo(no),
+                parent,
+                chain[n].cbor.clone(),
+            )
+            .unwrap();
+        }
+        add_above(&mut db, no);
     }
 
     /// A read that fails is no proof of damage: the start fails and every file is
@@ -1235,8 +1465,13 @@ mod tests {
             let mut data = std::fs::read(&path).unwrap();
             data.extend_from_slice(&chain[0].cbor[..500]);
             std::fs::write(&path, data).unwrap();
-            let found = validate(dir.path(), CHUNK, shelley_body_check).unwrap();
-            assert_eq!(found.cut.map_or(0, |c| c.blocks), 0, "chunk {chunk}");
+            let found = validate(dir.path(), CHUNK, &[], shelley_body_check).unwrap();
+            assert!(
+                found
+                    .cut
+                    .is_none_or(|c| c.unfinished_write && c.blocks == 0),
+                "chunk {chunk}"
+            );
             assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
         }
     }
@@ -1254,7 +1489,13 @@ mod tests {
             opened.is_err()
         };
         type Harm = fn(&Path, &[Stored]);
-        let harms: [(&str, usize, i32, Harm); 4] = [
+        let harms: [(&str, usize, i32, Harm); 5] = [
+            (
+                "the first block of the chain",
+                0,
+                libc::EIO,
+                |dir, chain| damage(dir, chain, 0),
+            ),
             ("a block", 7, libc::ENOSPC, |dir, chain| {
                 damage(dir, chain, 7)
             }),
@@ -1278,7 +1519,7 @@ mod tests {
             ),
         ];
         for (n, (what, kept, code, harm)) in harms.into_iter().enumerate() {
-            let every_second = n == 3;
+            let every_second = n == 4;
             let (harmed, chain) = stored(false);
             harm(harmed.path(), &chain);
             let harmed = files(harmed.path());
@@ -1369,7 +1610,7 @@ mod tests {
             } else {
                 std::fs::remove_file(&index).unwrap();
             }
-            let cut = validate(dir.path(), CHUNK, shelley_body_check)
+            let cut = validate(dir.path(), CHUNK, &[], shelley_body_check)
                 .unwrap()
                 .cut
                 .expect("a cut");
@@ -1431,7 +1672,7 @@ mod tests {
             std::fs::write(chunk_file(dir.path(), chunk, "chunk"), b"").unwrap();
             std::fs::write(chunk_file(dir.path(), chunk, "secondary"), b"").unwrap();
         }
-        let found = validate(dir.path(), CHUNK, shelley_body_check).unwrap();
+        let found = validate(dir.path(), CHUNK, &[], shelley_body_check).unwrap();
         assert_eq!((found.cut, found.blocks), (None, 6));
     }
 
@@ -1442,7 +1683,7 @@ mod tests {
         crate::progress::mark();
         std::thread::sleep(Duration::from_millis(300));
         assert!(crate::progress::idle().unwrap() >= Duration::from_millis(300));
-        validate(dir.path(), CHUNK, shelley_body_check).unwrap();
+        validate(dir.path(), CHUNK, &[], shelley_body_check).unwrap();
         assert!(crate::progress::idle().unwrap() < Duration::from_millis(300));
     }
 
@@ -1498,6 +1739,339 @@ mod tests {
             open(dir.path()).unwrap();
             assert!(!dir.path().join(CLEAN_MARKER).exists(), "{harm}");
         }
+    }
+
+    /// The first block must follow the genesis of the configured network. If not,
+    /// this is another network's database: it is refused and left alone.
+    #[test]
+    fn the_first_block_must_follow_genesis() {
+        let (dir, _) = stored(false);
+        let before = files(dir.path());
+        let check = |parents: &[Hash32]| validate(dir.path(), CHUNK, parents, shelley_body_check);
+        assert!(check(&[genesis()]).unwrap().is_intact());
+        let refused = check(&[Hash32::from_bytes([8; 32])]).err();
+        assert!(
+            matches!(&refused, Some(ImmutableDBError::NotThisChain { chunk: 0, reason })
+                if reason.contains("genesis")),
+            "{refused:?}"
+        );
+        let opened = ImmutableDB::open_for_writing_checked(
+            dir.path(),
+            &ImmutableConfig::default(),
+            CHUNK,
+            &[Hash32::from_bytes([8; 32])],
+            shelley_body_check,
+        );
+        assert!(opened.is_err());
+        assert_eq!(files(dir.path()), before);
+
+        // The ChainDB hands its genesis on.
+        let db = tempfile::tempdir().unwrap();
+        let immutable = db.path().join("immutable");
+        std::fs::create_dir(&immutable).unwrap();
+        for (name, data) in &before {
+            std::fs::write(immutable.join(name), data).unwrap();
+        }
+        let opened = crate::chain_db::ChainDB::open_with_genesis_parents(
+            db.path(),
+            &ImmutableConfig::default(),
+            10,
+            CHUNK,
+            &[Hash32::from_bytes([8; 32])],
+            shelley_body_check,
+        );
+        let error = opened.err().expect("refused").to_string();
+        assert!(error.contains("genesis configuration"), "{error}");
+        assert_eq!(files(&immutable), before);
+    }
+
+    /// Blocks that name each other but whose slots do not increase, inside a chunk
+    /// and from one to the next: refused, and nothing is changed.
+    #[test]
+    fn slots_that_do_not_increase_are_refused() {
+        type Slots = fn(u64) -> u64;
+        let cases: [(&str, u64, Slots); 3] = [
+            ("inside", 1, |n| {
+                [10, 20, 30, 110, 130, 120, 210][n.min(6) as usize]
+            }),
+            ("twice", 1, |n| {
+                [10, 20, 30, 110, 120, 120, 210][n.min(6) as usize]
+            }),
+            ("next chunk", 1, |n| {
+                [10, 20, 130, 110, 120, 140, 210][n.min(6) as usize]
+            }),
+        ];
+        for (what, at, slots) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let chain = chain_at(slots);
+            for (chunk, blocks) in chain[..7].chunks(3).enumerate() {
+                let data: Vec<u8> = blocks.iter().flat_map(|b| b.cbor.clone()).collect();
+                std::fs::write(chunk_file(dir.path(), chunk as u64, "chunk"), data).unwrap();
+            }
+            let before = files(dir.path());
+            let refused = validate(dir.path(), CHUNK, &[], shelley_body_check).err();
+            assert!(
+                matches!(&refused, Some(ImmutableDBError::NotThisChain { chunk, reason })
+                    if *chunk == at && reason.contains("increase") && reason.contains("import")),
+                "{what}: {refused:?}"
+            );
+            assert_eq!(files(dir.path()), before, "{what}");
+        }
+    }
+
+    /// Only what one append leaves that did not finish is logged as harmless. A
+    /// stored block that is lost is a loss, also if no index is left to count it.
+    #[test]
+    fn a_lost_block_is_not_an_unfinished_write() {
+        let last = chunk_file(Path::new(""), 4, "chunk");
+        let index = last.with_extension("secondary");
+        type Harm = fn(&mut Vec<u8>, &mut Option<Vec<u8>>, &[Stored]);
+        const TWO: usize = 2 * SECONDARY_ENTRY_SIZE;
+        let harms: [(&str, bool, Harm); 7] = [
+            ("half a block", true, |d, _, c| {
+                d.extend_from_slice(&c[0].cbor[..500])
+            }),
+            ("a block without its entry", true, |_, i, _| {
+                i.as_mut().unwrap().truncate(TWO)
+            }),
+            ("a block with half its entry", true, |_, i, _| {
+                i.as_mut().unwrap().truncate(TWO + 9)
+            }),
+            ("two blocks more", false, |d, i, c| {
+                d.truncate(d.len() - c[14].cbor.len());
+                i.as_mut().unwrap().truncate(TWO);
+                for n in [0, 1] {
+                    d.extend_from_slice(&c[n].cbor);
+                }
+            }),
+            ("a damaged block", false, |d, _, _| {
+                let at = d.len() - 21;
+                d[at] ^= 1;
+            }),
+            ("and no index", false, |d, i, _| {
+                let at = d.len() - 21;
+                d[at] ^= 1;
+                *i = None;
+            }),
+            ("no index", false, |_, i, _| *i = None),
+        ];
+        for (what, unfinished, harm) in harms {
+            let (dir, chain) = stored(false);
+            let path = dir.path().join(&last);
+            let mut data = std::fs::read(&path).unwrap();
+            let mut entries = Some(std::fs::read(dir.path().join(&index)).unwrap());
+            harm(&mut data, &mut entries, &chain);
+            std::fs::write(&path, data).unwrap();
+            match entries {
+                Some(entries) => std::fs::write(dir.path().join(&index), entries).unwrap(),
+                None => std::fs::remove_file(dir.path().join(&index)).unwrap(),
+            }
+            let cut = validate(dir.path(), CHUNK, &[], shelley_body_check)
+                .unwrap()
+                .cut
+                .unwrap_or_else(|| panic!("{what}: a cut"));
+            assert_eq!(cut.unfinished_write, unfinished, "{what}: {cut:?}");
+            assert!(cut.bytes > 0, "{what}");
+        }
+        // A gap after an unfinished write in an older chunk loses the chunks after it.
+        let (dir, chain) = stored(false);
+        let path = chunk_file(dir.path(), 1, "chunk");
+        let mut data = std::fs::read(&path).unwrap();
+        data.extend_from_slice(&chain[0].cbor[..500]);
+        std::fs::write(&path, data).unwrap();
+        std::fs::remove_file(chunk_file(dir.path(), 2, "chunk")).unwrap();
+        for chunk in [3, 4] {
+            std::fs::remove_file(chunk_file(dir.path(), chunk, "secondary")).unwrap();
+        }
+        let found = validate(dir.path(), CHUNK, &[], shelley_body_check).unwrap();
+        assert!(!found.cut.expect("a cut").unfinished_write);
+    }
+
+    /// Put bytes that are no block in the place of block `n`. The index keeps its entry,
+    /// with the CRC32 of these bytes or with none (zero).
+    fn make_unreadable(dir: &Path, chain: &[Stored], n: usize, has_crc: bool) {
+        let path = chunk_file(dir, chain[n].slot / CHUNK, "chunk");
+        let index = path.with_extension("secondary");
+        let at: usize = chain[n - n % 3..n].iter().map(|b| b.cbor.len()).sum();
+        let len = chain[n].cbor.len();
+        let mut data = std::fs::read(&path).unwrap();
+        // One CBOR byte string: the data can be walked.
+        let content = u16::try_from(len - 3).unwrap().to_be_bytes();
+        data[at..at + 3].copy_from_slice(&[0x59, content[0], content[1]]);
+        let block = &data[at..at + len];
+        assert_eq!(skip_cbor_value(block).unwrap(), len, "control");
+        assert!(read_header(block, CHUNK).is_none(), "control");
+        let crc = if has_crc { crc32fast::hash(block) } else { 0 };
+        std::fs::write(&path, &data).unwrap();
+        let mut entries = std::fs::read(&index).unwrap();
+        let entry = n % 3 * SECONDARY_ENTRY_SIZE;
+        entries[entry + 12..entry + 16].copy_from_slice(&crc.to_be_bytes());
+        std::fs::write(&index, entries).unwrap();
+    }
+
+    /// An EBB and the block after it can have the same slot. No other two can.
+    #[test]
+    fn only_an_ebb_shares_its_slot() {
+        let facts = |slot, is_ebb| HeaderFacts {
+            hash: genesis(),
+            prev: None,
+            slot,
+            is_ebb,
+        };
+        for (before, after, follows) in [
+            ((5, false), (6, false), true),
+            ((5, true), (5, false), true),
+            ((5, false), (5, false), false),
+            ((5, false), (5, true), false),
+            ((5, true), (5, true), false),
+            ((6, true), (5, false), false),
+        ] {
+            let (b, a) = (facts(before.0, before.1), facts(after.0, after.1));
+            assert_eq!(a.is_after(&b), follows, "{before:?} {after:?}");
+        }
+    }
+
+    /// A block whose header cannot be read is kept only if a CRC32 vouches for its
+    /// bytes. Then it is this decoder that is wrong, and no file is changed. Without a
+    /// CRC32 in the index (zero) it is damage, wherever it is in its chunk.
+    #[test]
+    fn an_unreadable_block_needs_a_crc() {
+        for n in [0, 3, 4, 5, LEN - 1] {
+            for has_crc in [true, false] {
+                let (dir, chain) = stored(false);
+                make_unreadable(dir.path(), &chain, n, has_crc);
+                let before = files(dir.path());
+                let found = validate(dir.path(), CHUNK, &[genesis()], shelley_body_check).unwrap();
+                if has_crc {
+                    assert!(found.is_intact(), "block {n}: {:?}", found.cut);
+                    assert_eq!(found.undecoded, 1, "block {n}");
+                    found.apply().unwrap();
+                    assert_eq!(files(dir.path()), before, "block {n}");
+                } else {
+                    let cut = found.cut.as_ref().expect("a cut");
+                    assert_eq!(cut.from_slot, Some(chain[n].slot), "block {n}");
+                    assert!(!cut.unfinished_write, "block {n}");
+                    assert_holds(&open(dir.path()).unwrap(), &chain, n);
+                }
+            }
+        }
+    }
+
+    /// After damage, a chunk whose first block cannot be decoded does not prove that
+    /// the chain goes on: it is cut at the damage.
+    #[test]
+    fn an_undecodable_block_does_not_hide_a_gap() {
+        let (dir, chain) = stored(false);
+        make_unreadable(dir.path(), &chain, 6, true);
+        let found = validate(dir.path(), CHUNK, &[], shelley_body_check).unwrap();
+        assert_eq!(
+            (found.cut, found.undecoded),
+            (None, 1),
+            "control: it is kept"
+        );
+
+        damage(dir.path(), &chain, 4);
+        let cut = validate(dir.path(), CHUNK, &[], shelley_body_check)
+            .unwrap()
+            .cut
+            .expect("a cut");
+        assert_eq!((cut.chunk, cut.from_slot), (1, Some(chain[4].slot)));
+        assert_holds(&open(dir.path()).unwrap(), &chain, 4);
+    }
+
+    /// Byron chunk 3 of a chain with 21,600 slots per chunk: an EBB and the main
+    /// blocks after it, made of preprod's first blocks. Each with its slot.
+    fn byron_chunk() -> Vec<(u64, Hash32, Vec<u8>)> {
+        const EPOCH: u8 = 3;
+        let fixture = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/preprod_chunk0/blocks.txt"
+        );
+        let mut parents: Option<(Hash32, Hash32)> = None;
+        std::fs::read_to_string(fixture)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|line| {
+                let hex = line.split_whitespace().last().unwrap();
+                let mut cbor: Vec<u8> = (0..hex.len())
+                    .step_by(2)
+                    .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                    .collect();
+                let old = read_header(&cbor, 21_600).unwrap();
+                if let Some((from, to)) = parents {
+                    let at = cbor
+                        .windows(32)
+                        .position(|w| w == from.as_bytes())
+                        .expect("the parent");
+                    cbor[at..at + 32].copy_from_slice(to.as_bytes());
+                }
+                // The epoch follows the body proof: `[epoch, ..` in an EBB's consensus
+                // data, `[[epoch, slot], ..` in a main block's.
+                let (start, _) = dugite_serialization::block_header_span(&cbor).unwrap();
+                let mut d = minicbor::Decoder::new(&cbor[start..]);
+                d.array().unwrap();
+                d.skip().unwrap();
+                d.skip().unwrap();
+                d.skip().unwrap();
+                d.array().unwrap();
+                if !old.is_ebb {
+                    d.array().unwrap();
+                }
+                let at = start + d.position();
+                assert_eq!(cbor[at], 0, "epoch 0");
+                cbor[at] = EPOCH;
+                let new = read_header(&cbor, 21_600).unwrap();
+                assert_eq!(new.slot, old.slot + u64::from(EPOCH) * 21_600);
+                parents = Some((old.hash, new.hash));
+                (new.slot, new.hash, cbor)
+            })
+            .collect()
+    }
+
+    /// cardano-node writes the epoch in the place of an EBB's slot
+    /// (`Secondary.hs`, `BlockOrEBB`). Such an index is taken as it is, and written
+    /// the same when it is lost.
+    #[test]
+    fn a_byron_chunk_keeps_its_blocks_with_and_without_its_index() {
+        let blocks = byron_chunk();
+        assert!(blocks.len() > 3);
+        let mut data = Vec::new();
+        let mut index = Vec::new();
+        for (n, (slot, hash, cbor)) in blocks.iter().enumerate() {
+            let (start, end) = dugite_serialization::block_header_span(cbor).unwrap();
+            index.extend_from_slice(&(data.len() as u64).to_be_bytes());
+            index.extend_from_slice(&(start as u16).to_be_bytes());
+            index.extend_from_slice(&((end - start) as u16).to_be_bytes());
+            index.extend_from_slice(&crc32fast::hash(cbor).to_be_bytes());
+            index.extend_from_slice(hash.as_bytes());
+            index.extend_from_slice(&if n == 0 { 3 } else { *slot }.to_be_bytes());
+            data.extend_from_slice(cbor);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(chunk_file(dir.path(), 3, "chunk"), &data).unwrap();
+        let path = chunk_file(dir.path(), 3, "secondary");
+        std::fs::write(&path, &index).unwrap();
+        let excerpt = |check: BodyCheck| validate_excerpt(dir.path(), 21_600, check).unwrap();
+        let found = excerpt(shelley_body_check);
+        assert_eq!(found.blocks, blocks.len() as u64);
+        assert_eq!((found.cut, found.indexes_that_differ), (None, 0));
+
+        // The body check is the node's, see `byron_blocks_without_an_index_are_kept`.
+        // Only the last block goes: nothing names it any more.
+        let reader = Reader {
+            dir: dir.path(),
+            numbers: &[3],
+            chunk_size: 21_600,
+            body_check: |_, _| true,
+            fail_read: None,
+        };
+        std::fs::remove_file(&path).unwrap();
+        let read = reader.read_chunk(3).unwrap();
+        let rebuilt: Vec<u8> = read.entries.iter().flat_map(|e| e.encode(3)).collect();
+        assert_eq!(rebuilt, index[..index.len() - SECONDARY_ENTRY_SIZE]);
+        // Without a body check that knows Byron, only the EBB is proven.
+        assert_eq!(excerpt(shelley_body_check).blocks, 1);
     }
 
     /// The header reader agrees with the block decoder in every era.

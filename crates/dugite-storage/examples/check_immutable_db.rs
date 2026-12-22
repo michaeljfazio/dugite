@@ -4,6 +4,10 @@
 //! ```sh
 //! cargo run --release -p dugite-storage --example check_immutable_db -- <db>/immutable [slots-per-chunk]
 //! ```
+//!
+//! The directory may hold any run of chunks of a chain. `indexes_that_differ` is the
+//! number of chunks whose `.secondary` index an unclean start would write again: 0
+//! says that dugite and the node that wrote them agree on every entry.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().init();
@@ -12,19 +16,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .next()
         .ok_or("usage: check_immutable_db <dir> [slots-per-chunk]")?;
     let chunk_size = args.next().map_or(Ok(21_600), |s| s.parse())?;
-    let found = dugite_storage::immutable_validation::validate(
+    let found = dugite_storage::immutable_validation::validate_excerpt(
         std::path::Path::new(&dir),
         chunk_size,
         dugite_storage::immutable_validation::shelley_body_check,
     )?;
-    println!(
-        "blocks={} bytes={} undecoded={} intact={} cut={:?} elapsed={:.2?}",
-        found.blocks,
-        found.bytes,
-        found.undecoded,
-        found.is_intact(),
-        found.cut,
-        found.elapsed
-    );
+    println!("{found:#?}");
     Ok(())
 }
