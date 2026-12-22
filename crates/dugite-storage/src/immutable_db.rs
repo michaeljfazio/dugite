@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::watch;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 /// Read a CRC32 checksum from bytes 12..16 of a secondary index entry.
 ///
@@ -152,6 +152,26 @@ impl StorageFailure {
 /// the files are the ones of the last clean stop.
 pub(crate) const CLEAN_MARKER: &str = "clean";
 
+/// What the [`CLEAN_MARKER`] holds. Up to v2.8.0 it was empty and said only that the
+/// hash index was written in order. Those versions could leave blocks out of the chain
+/// they stored, and nothing looked for that, so an empty marker does not vouch for the
+/// blocks: the first start after the upgrade checks them all. So does one that finds any
+/// other content. Count up if an error is found that lets this version vouch wrongly.
+const CLEAN_MARKER_CONTENT: &[u8] = b"2";
+
+/// Whether the last stop was clean and by a version whose marker vouches for the
+/// stored blocks.
+fn has_clean_marker(dir: &Path) -> std::io::Result<bool> {
+    let marker = read_file(&dir.join(CLEAN_MARKER))?;
+    if marker.as_deref().is_some_and(|m| m != CLEAN_MARKER_CONTENT) {
+        info!(
+            "ImmutableDB: the last clean stop was by another version of dugite, whose clean \
+             marker does not vouch for the stored blocks. They are all checked once now"
+        );
+    }
+    Ok(marker.as_deref() == Some(CLEAN_MARKER_CONTENT))
+}
+
 /// Mark the ImmutableDB in `dir` as clean after an import that verified every one
 /// of its files, so that the first start does not check them all again.
 ///
@@ -165,7 +185,9 @@ pub fn mark_verified_import(dir: &Path) -> std::io::Result<()> {
         }
     }
     sync_dir(dir)?;
-    fs::File::create(dir.join(CLEAN_MARKER))?.sync_all()?;
+    let marker = dir.join(CLEAN_MARKER);
+    fs::write(&marker, CLEAN_MARKER_CONTENT)?;
+    fs::File::open(&marker)?.sync_all()?;
     sync_dir(dir)
 }
 
@@ -2144,7 +2166,7 @@ impl ImmutableDB {
             None => fs::write(&recorded_path, chunk_size.to_string())?,
         }
 
-        let clean = dir.join(CLEAN_MARKER).try_exists()?;
+        let clean = has_clean_marker(dir)?;
         if !clean {
             validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
         }
@@ -2715,7 +2737,7 @@ impl ImmutableDB {
                 // rebuild the hash index for nothing (#928).
                 self.block_index.persist()?;
                 self.may_have_clean_marker = true;
-                fs::write(self.dir.join(CLEAN_MARKER), b"")?;
+                fs::write(self.dir.join(CLEAN_MARKER), CLEAN_MARKER_CONTENT)?;
                 return Ok(());
             }
         };
@@ -2748,7 +2770,7 @@ impl ImmutableDB {
 
         // Everything durable — stamp the clean-shutdown marker (#928).
         self.may_have_clean_marker = true;
-        fs::write(self.dir.join(CLEAN_MARKER), b"")?;
+        fs::write(self.dir.join(CLEAN_MARKER), CLEAN_MARKER_CONTENT)?;
 
         debug!(
             chunk = active.chunk_num,
@@ -2949,7 +2971,7 @@ impl ImmutableDB {
     /// Returns the raw value when the chunk size is unknown (a read-only open),
     /// which is what every reader did unconditionally before #1081 — including
     /// for the cardano-node-written Byron chunks a Mithril bootstrap installs.
-    fn entry_slot(
+    pub(crate) fn entry_slot(
         chunk_size: Option<u64>,
         chunk_num: u64,
         block_or_ebb: u64,
@@ -4676,7 +4698,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         create_test_chunk(dir.path(), 0, &[(b"b1", [1u8; 32], 10)]);
         // The block has no CRC32 and is no CBOR: only a clean stop vouches for it.
-        std::fs::write(dir.path().join(CLEAN_MARKER), b"").unwrap();
+        std::fs::write(dir.path().join(CLEAN_MARKER), CLEAN_MARKER_CONTENT).unwrap();
 
         let config = ImmutableConfig {
             index_type: crate::config::BlockIndexType::Mmap,

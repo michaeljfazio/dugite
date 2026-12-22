@@ -548,6 +548,10 @@ struct Repair {
     truncate: bool,
 }
 
+/// An epoch of the later eras in chunks: a chunk is 10 k slots, an epoch 10 k / f,
+/// and f is 1/20 on the public networks.
+const EPOCH_IN_CHUNKS: u64 = 20;
+
 /// What is cut from the chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cut {
@@ -555,6 +559,8 @@ pub struct Cut {
     pub chunk: u64,
     /// The first slot that is cut, if it could be told.
     pub from_slot: Option<u64>,
+    /// The last slot that is cut, by the indexes on disk.
+    pub to_slot: Option<u64>,
     /// Blocks removed, by the indexes on disk. Without an index they cannot be
     /// counted, so there can be more.
     pub blocks: u64,
@@ -837,8 +843,10 @@ fn check(
         }
         out.repairs.retain(|r| !out.remove.contains(&r.chunk));
         let (mut blocks, mut bytes) = (0, 0);
+        let mut to_slot = None;
         for &n in &out.remove {
             let size = chunk_size_on_disk(dir, n)?;
+            to_slot = last_indexed_slot(&reader, n)?.or(to_slot);
             // Blocks after the damaged place were stored.
             unfinished_write &= n == damage.chunk || size == 0;
             blocks += indexed_blocks(dir, n)?;
@@ -847,12 +855,14 @@ fn check(
         // Damage first told by a gap is in the chunk after the kept ones, which is
         // removed as a whole.
         if !out.remove.contains(&damage.chunk) {
+            to_slot = to_slot.or(last_indexed_slot(&reader, damage.chunk)?);
             blocks += indexed_blocks(dir, damage.chunk)?.saturating_sub(kept_of_damaged);
             bytes += chunk_size_on_disk(dir, damage.chunk)?.saturating_sub(data_end_of_damaged);
         }
         out.cut = Some(Cut {
             chunk: damage.chunk,
             from_slot: damage.slot,
+            to_slot: to_slot.filter(|_| blocks > 0),
             blocks,
             bytes,
             unfinished_write: unfinished_write && blocks == 0,
@@ -873,6 +883,18 @@ fn indexed_blocks(dir: &Path, chunk: u64) -> io::Result<u64> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e),
     }
+}
+
+/// The slot of the last block in the index of chunk `chunk`.
+fn last_indexed_slot(reader: &Reader, chunk: u64) -> Result<Option<u64>, ImmutableDBError> {
+    let index = reader.read(&chunk_file(reader.dir, chunk, "secondary"), chunk)?;
+    let index = index.unwrap_or_default();
+    let mut entries = index.chunks_exact(SECONDARY_ENTRY_SIZE);
+    let is_only_entry = entries.len() == 1;
+    Ok(entries.next_back().map(|e| {
+        let slot = u64::from_be_bytes(e[48..56].try_into().expect("8 bytes"));
+        ImmutableDB::entry_slot(Some(reader.chunk_size), chunk, slot, is_only_entry)
+    }))
 }
 
 fn chunk_size_on_disk(dir: &Path, chunk: u64) -> io::Result<u64> {
@@ -925,17 +947,26 @@ impl Validation {
                 "ImmutableDB: removing an unfinished write at the end of the chain"
             );
         } else if let Some(cut) = &self.cut {
+            let from = cut.from_slot.unwrap_or(cut.chunk * self.chunk_size);
+            let slots = cut.to_slot.map_or(0, |to| to.saturating_sub(from));
+            let advice = if slots > EPOCH_IN_CHUNKS * self.chunk_size {
+                " These are the blocks of more than an epoch: a new `dugite-node \
+                 mithril-import` is faster than fetching them"
+            } else {
+                ""
+            };
             error!(
                 chunk = cut.chunk,
                 from_slot = cut.from_slot,
+                to_slot = cut.to_slot,
                 blocks_removed = cut.blocks,
                 bytes_removed = cut.bytes,
                 chunks_removed = self.remove.len(),
                 blocks_kept = self.blocks,
                 reason = %cut.reason,
                 "ImmutableDB: STORED CHAIN DAMAGED. It is cut before the first damaged block, \
-                 and the node fetches the removed blocks from its peers again. Check the disk. \
-                 If many blocks are missing, `dugite-node mithril-import` is faster"
+                 and the node fetches the removed blocks from its peers again. If there was no \
+                 upgrade from v2.8.0 or older, check the disk.{advice}"
             );
         }
         for &chunk in self.remove.iter().rev() {
@@ -1389,6 +1420,20 @@ mod tests {
                 }
             }
         }
+        // The marker of an older version stays as it is too, so the next start begins the
+        // check again.
+        let marker = dir.path().join(CLEAN_MARKER);
+        std::fs::write(&marker, b"").unwrap();
+        FAIL_READ.with(|f| *f.borrow_mut() = Some((chunk_file(dir.path(), 4, "chunk"), libc::EIO)));
+        let error = open(dir.path()).err();
+        FAIL_READ.with(|f| *f.borrow_mut() = None);
+        assert!(matches!(
+            error,
+            Some(ImmutableDBError::CannotCheck { chunk: 4, .. })
+        ));
+        assert_eq!(std::fs::read(&marker).unwrap(), b"");
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(files(dir.path()), before);
         // The same with the file system's own error.
         let path = chunk_file(dir.path(), 2, "secondary");
         let index = std::fs::read(&path).unwrap();
@@ -1482,6 +1527,110 @@ mod tests {
         }
     }
 
+    /// Versions up to v2.8.0 could leave blocks out of the chain they stored, after a
+    /// Mithril import for example. Files, indexes, checksums and `tip.meta` are all in
+    /// order, and a clean stop left an empty marker. The first start finds the gap all
+    /// the same, within a chunk and at its borders, and ends at the block before it, with
+    /// that block's number; the rest can be stored again.
+    #[test]
+    fn a_gap_left_by_an_older_version_is_cut_at_the_first_start() {
+        // Three blocks to a chunk.
+        for gone in [4..5, 5..6, 6..7, 4..6, 5..7, 3..6, 5..10, 13..14] {
+            let what = format!("blocks {gone:?} are gone");
+            let chain = chain();
+            let number = |b: &Stored| {
+                let (_, number, _) = dugite_serialization::extract_block_identity(&b.cbor).unwrap();
+                number.0
+            };
+            let store = |db: &mut ImmutableDB, blocks: &[Stored]| {
+                for b in blocks {
+                    db.append_block(b.slot, number(b), &b.hash, &b.cbor, false)
+                        .unwrap();
+                }
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open(dir.path()).unwrap();
+            store(&mut db, &chain[..gone.start]);
+            store(&mut db, &chain[gone.end..]);
+            db.flush().unwrap();
+            drop(db);
+            assert!(dir.path().join("tip.meta").exists(), "control");
+            let marker = dir.path().join(CLEAN_MARKER);
+            let of_this_version = std::fs::read(&marker).unwrap();
+            assert!(!of_this_version.is_empty(), "control");
+            std::fs::write(&marker, b"").unwrap();
+
+            let mut opened = None;
+            let log = logged(|| opened = Some(open(dir.path()).unwrap()));
+            let mut db = opened.unwrap();
+            assert!(log.contains("there is a gap"), "{what}: {log}");
+            assert_holds(&db, &chain, gone.start);
+            assert_eq!(db.tip_block_no(), number(&chain[gone.start - 1]), "{what}");
+            assert!(!marker.exists(), "{what}");
+
+            store(&mut db, &chain[gone.start..]);
+            assert_holds(&db, &chain, LEN);
+            db.flush().unwrap();
+            drop(db);
+            assert_eq!(std::fs::read(&marker).unwrap(), of_this_version, "{what}");
+            let mut opened = None;
+            let log = logged(|| opened = Some(open(dir.path()).unwrap()));
+            assert_holds(&opened.unwrap(), &chain, LEN);
+            assert!(
+                !log.contains("checking every stored block"),
+                "{what}: {log}"
+            );
+        }
+    }
+
+    /// The marker of another version costs one check, not one at every start, and no
+    /// block of a chain without a gap.
+    #[test]
+    fn the_marker_of_another_version_costs_one_check() {
+        let (dir, chain) = stored(true);
+        for content in ["", "1", "3"] {
+            std::fs::write(dir.path().join(CLEAN_MARKER), content).unwrap();
+            for checked in [true, false] {
+                let mut opened = None;
+                let log = logged(|| opened = Some(open(dir.path()).unwrap()));
+                let mut db = opened.unwrap();
+                assert_holds(&db, &chain, LEN);
+                for message in ["checking every stored block", "by another version"] {
+                    assert_eq!(log.contains(message), checked, "{message}: {log}");
+                }
+                db.flush().unwrap();
+            }
+        }
+    }
+
+    /// The operator is told how much goes, and to import again if that is more than an
+    /// epoch, 20 chunks.
+    #[test]
+    fn a_cut_names_its_slots_and_the_faster_way() {
+        for (chunks_apart, damaged, import) in [(1, 3, false), (2, 3, true), (2, 5, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let chain = chain_at(|n| n * chunks_apart * CHUNK + 10);
+            let mut db = open(dir.path()).unwrap();
+            append(&mut db, &chain);
+            drop(db);
+            let path = chunk_file(dir.path(), chain[damaged].slot / CHUNK, "chunk");
+            let mut data = std::fs::read(&path).unwrap();
+            let last = data.len() - 1;
+            data[last - 20] ^= 1;
+            std::fs::write(&path, data).unwrap();
+            let log = logged(|| assert_holds(&open(dir.path()).unwrap(), &chain, damaged));
+            let line = log.lines().find(|l| l.contains("DAMAGED")).expect(&log);
+            for field in [
+                format!("from_slot={}", chain[damaged].slot),
+                format!("to_slot={}", chain[LEN - 1].slot),
+                format!("blocks_removed={}", LEN - damaged),
+            ] {
+                assert!(line.contains(&field), "{field}: {line}");
+            }
+            assert_eq!(line.contains("mithril-import"), import, "{line}");
+        }
+    }
+
     /// Without the first chunk nothing could be kept: that is left to the operator.
     #[test]
     fn a_missing_first_chunk_changes_no_file() {
@@ -1530,8 +1679,9 @@ mod tests {
             opened.is_err()
         };
         const MISSING_AFTER_CLEAN_STOP: &str = "a missing chunk after a clean stop";
+        const OLDER_VERSION: &str = "a gap left by an older version";
         type Harm = fn(&Path, &[Stored]);
-        let harms: [(&str, usize, i32, Harm); 6] = [
+        let harms: [(&str, usize, i32, Harm); 7] = [
             (
                 "the first block of the chain",
                 0,
@@ -1562,10 +1712,15 @@ mod tests {
                     std::fs::remove_file(chunk_file(dir, 0, "secondary")).unwrap();
                 },
             ),
+            (OLDER_VERSION, 6, libc::EIO, |dir, _| {
+                std::fs::write(chunk_file(dir, 2, "chunk"), b"").unwrap();
+                std::fs::write(chunk_file(dir, 2, "secondary"), b"").unwrap();
+                std::fs::write(dir.join(CLEAN_MARKER), b"").unwrap();
+            }),
         ];
         for (n, (what, kept, code, harm)) in harms.into_iter().enumerate() {
             let every_second = n == 5;
-            let clean = what == MISSING_AFTER_CLEAN_STOP;
+            let clean = [MISSING_AFTER_CLEAN_STOP, OLDER_VERSION].contains(&what);
             let (harmed, chain) = stored(clean);
             harm(harmed.path(), &chain);
             let harmed = files(harmed.path());

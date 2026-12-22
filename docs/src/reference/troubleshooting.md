@@ -164,6 +164,10 @@ failure. `mithril-import` writes the marker once it has verified every file, so 
 with `--skip-certificate-verification`, nor if it had to copy the files because the
 download directory is on another file system.
 
+The first start after an upgrade from v2.8.0 or older makes the same check once, also
+after a graceful stop: those versions could leave blocks out of the stored chain after a
+Mithril import, and never looked for that.
+
 The node then does what cardano-node does: it reads and checks **every** stored
 block before it starts, and rebuilds the hash index. It logs the progress:
 
@@ -194,15 +198,17 @@ somewhere — check your service manager's `KillSignal` and `TimeoutStopSec`.
 ```
 ImmutableDB: STORED CHAIN DAMAGED. It is cut before the first damaged block, and
 the node fetches the removed blocks from its peers again. ...
-  chunk=4231 from_slot=91392011 blocks_removed=1204 bytes_removed=21733120
+  chunk=4231 from_slot=91392011 to_slot=91417034 blocks_removed=1204 bytes_removed=21733120
   chunks_removed=1 reason="..."
 ```
 
 The check found a block that does not match its checksum, or a gap. That block
 and everything after it was removed, as cardano-node does. The node goes on by
-itself. Check the disk. `blocks_removed` comes from the index files; if one is
-missing, more blocks were removed than it says. If `blocks_removed` is large, `dugite-node
-mithril-import` into a fresh directory is faster than fetching them from peers.
+itself. Check the disk, unless it was the first start after an upgrade from v2.8.0 or
+older: then the gap was most likely left by the old version. `blocks_removed` and
+`to_slot` come from the index files; if one is missing, more blocks were removed than it
+says. If more than an epoch was removed, the message says so: `dugite-node mithril-import`
+into a fresh directory is faster than fetching the blocks from peers.
 
 The ledger starts from a snapshot below the cut. If there is none, it is replayed
 from the first stored block.
