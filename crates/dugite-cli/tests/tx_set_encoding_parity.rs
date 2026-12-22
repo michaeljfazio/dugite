@@ -290,6 +290,33 @@ fn assembled_from_witness_files_matches_cardano_cli() {
     assert_hex_eq("assembled tx", &cbor_hex(&tx), &golden("mixed-signed.tx"));
 }
 
+/// `sign` without a signing key and `assemble` without a witness file write an
+/// empty witness set, `a0`, as cardano-cli does (checked with 11.0.0.0): never
+/// `{0: []}`, which does not decode in Conway.
+#[test]
+fn without_witnesses_the_witness_set_is_empty() {
+    let dir = scratch("unsigned");
+    let raw = dir.join("tx.raw");
+    build_raw(&["conway"], &mixed_args(), &raw);
+    let raw = raw.to_str().unwrap();
+    for verb in ["sign", "assemble"] {
+        let tx = dir.join(verb);
+        dugite(&[
+            "conway",
+            "transaction",
+            verb,
+            "--tx-body-file",
+            raw,
+            "--out-file",
+            tx.to_str().unwrap(),
+        ]);
+        let tx = cbor_hex(&tx);
+        assert_eq!(tx_part(&tx, 1), "a0", "{verb}");
+        dugite_serialization::decode_transaction(6, &hex::decode(&tx).unwrap())
+            .unwrap_or_else(|e| panic!("{verb}: {e}"));
+    }
+}
+
 /// Proposal procedures with a duplicate, given in an order that is not the
 /// ascending one (p2's bytes sort first): tagged, insertion order, first
 /// occurrence kept. The proposal files are cardano-cli's own

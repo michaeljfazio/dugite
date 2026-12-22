@@ -768,6 +768,65 @@ async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
         other => panic!("expected WrongEra, got {other:?}"),
     }
 
+    // The same for an empty vkey witness list, which only the decoders below version 9 take.
+    let mut empty_vkeys = readable.clone();
+    let witnesses = empty_vkeys.len() - 3;
+    assert_eq!(empty_vkeys[witnesses..], [0xa0, 0xf5, 0xf6]);
+    empty_vkeys.splice(witnesses..=witnesses, [0xa1, 0x00, 0x80]);
+    match v.validate_tx(babbage, &empty_vkeys) {
+        Err(TxValidationError::HardForkApplyTxErrWrongEra {
+            tx_era_index,
+            ledger_era_index,
+            ..
+        }) => assert_eq!((tx_era_index, ledger_era_index), (5, 6)),
+        other => panic!("expected WrongEra, got {other:?}"),
+    }
+
+    // The same for an empty script list of a Plutus version the tagged era does not have.
+    let alonzo = Era::Alonzo.to_era_index() as u16;
+    for (tagged, key) in [(alonzo, 6u8), (alonzo, 7), (babbage, 7)] {
+        let mut later_script = readable.clone();
+        later_script.splice(witnesses..=witnesses, [0xa1, key, 0x80]);
+        match v.validate_tx(tagged, &later_script) {
+            Err(TxValidationError::HardForkApplyTxErrWrongEra {
+                tx_era_index,
+                ledger_era_index,
+                ..
+            }) => assert_eq!((tx_era_index, ledger_era_index), (tagged as u8, 6)),
+            other => panic!("tagged era {tagged} key {key}: expected WrongEra, got {other:?}"),
+        }
+    }
+
+    // A Mary tx has three parts. Conway reads those too, as a tx whose `isValid` flag was left
+    // out (`Alonzo/Tx.hs` L592-600), so the ledger judges it. With an empty vkey witness list
+    // only Mary reads it: WrongEra. With a script field in its witness set Mary's own decoder
+    // refuses it, which is a codec failure.
+    let mary = Era::Mary.to_era_index() as u16;
+    let mary_tx = |ws: &[u8]| [&[0x83][..], &readable[1..witnesses], ws, &[0xf6]].concat();
+    match v.validate_tx(mary, &mary_tx(&[0xa0])) {
+        Err(TxValidationError::Multiple(failures)) => assert!(
+            failures
+                .iter()
+                .any(|e| matches!(e, TxValidationError::BadInputsUTxO { .. })),
+            "{failures:?}"
+        ),
+        other => panic!("a Mary tx: expected the ledger's verdict, got {other:?}"),
+    }
+    match v.validate_tx(mary, &mary_tx(&[0xa1, 0x00, 0x80])) {
+        Err(TxValidationError::HardForkApplyTxErrWrongEra {
+            tx_era_index,
+            ledger_era_index,
+            ..
+        }) => assert_eq!((tx_era_index, ledger_era_index), (3, 6)),
+        other => panic!("a Mary tx with no vkey witness: expected WrongEra, got {other:?}"),
+    }
+    match v.validate_tx(mary, &mary_tx(&[0xa1, 0x03, 0x80])) {
+        Err(TxValidationError::DecodeFailed { reason }) => {
+            assert!(reason.contains("unknown key 3"), "{reason}");
+        }
+        other => panic!("a Mary tx with key 3: expected a codec failure, got {other:?}"),
+    }
+
     // Tagged era 3 (Mary): its decoder refuses a Babbage-shaped tx with an update field.
     for era in [3u16, 8, 200] {
         match v.validate_tx(era, &unreadable) {

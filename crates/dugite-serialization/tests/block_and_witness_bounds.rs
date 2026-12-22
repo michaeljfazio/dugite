@@ -9,9 +9,14 @@
 //! `Babbage/TxOut.hs:672-675` (`requiredFields`); `Shelley/BlockBody/Internal.hs:232-245`
 //! (`auxDataSeqDecoder`) and `Alonzo/BlockBody/Internal.hs:241-247` (`all inRange isValIdxs`).
 
-use dugite_serialization::{decode_block, decode_transaction};
+use dugite_primitives::hash::blake2b_256;
+use dugite_primitives::transaction::Transaction;
+use dugite_serialization::{compute_block_body_hash, decode_block, decode_transaction};
 
+const ALLEGRA: u16 = 2;
+const MARY: u16 = 3;
 const ALONZO: u16 = 4;
+const BABBAGE: u16 = 5;
 const CONWAY: u16 = 6;
 const DIJKSTRA: u16 = 7;
 
@@ -166,10 +171,12 @@ impl Case {
         tx
     }
 
+    fn decode_tx(&self) -> Result<Transaction, String> {
+        decode_transaction(self.era, &self.cbor()).map_err(|e| e.to_string())
+    }
+
     fn decode(&self) -> Result<(), String> {
-        decode_transaction(self.era, &self.cbor())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.decode_tx().map(|_| ())
     }
 }
 
@@ -309,8 +316,10 @@ enum Repeats {
     Fail,
 }
 
-/// Every set-like witness field: key, one element, first era that has it, repeats at Conway.
-fn witness_fields() -> Vec<(u8, Vec<u8>, u16, Repeats)> {
+/// Every set-like witness field: key, one element, first era that has it, first era that takes
+/// an element, repeats at Conway. Keys 6 and 7 are fields of every Alonzo-family witness set
+/// (`txWitnessField`, L691-692), but an element needs a script language of the era.
+fn witness_fields() -> Vec<(u8, Vec<u8>, u16, u16, Repeats)> {
     let vkey = [vec![0x82], bytes(&[0x41; 32]), bytes(&[0x42; 64])].concat();
     let bootstrap = [
         vec![0x84],
@@ -323,13 +332,13 @@ fn witness_fields() -> Vec<(u8, Vec<u8>, u16, Repeats)> {
     let native = [vec![0x82, 0x00], bytes(&[0x44; 28])].concat();
     let plutus = bytes(&[0x01, 0x00]);
     vec![
-        (0, vkey, 1, Repeats::Collapse),
-        (1, native, 1, Repeats::Collapse),
-        (2, bootstrap, 1, Repeats::Collapse),
-        (3, plutus.clone(), ALONZO, Repeats::Fail),
-        (4, vec![0x05], ALONZO, Repeats::Collapse),
-        (6, plutus.clone(), 5, Repeats::Fail),
-        (7, plutus, CONWAY, Repeats::Fail),
+        (0, vkey, 1, 1, Repeats::Collapse),
+        (1, native, 1, 1, Repeats::Collapse),
+        (2, bootstrap, 1, 1, Repeats::Collapse),
+        (3, plutus.clone(), ALONZO, ALONZO, Repeats::Fail),
+        (4, vec![0x05], ALONZO, ALONZO, Repeats::Collapse),
+        (6, plutus.clone(), ALONZO, BABBAGE, Repeats::Fail),
+        (7, plutus, ALONZO, CONWAY, Repeats::Fail),
     ]
 }
 
@@ -356,7 +365,7 @@ fn decode_field(era: u16, key: u8, value: &[u8]) -> Result<(), String> {
 /// Every set-like witness field, empty, single and repeated, in every wire form and era.
 ///
 /// `Alonzo/TxWits.hs` (cardano-ledger 8af7a3a915): below decoder version 9 the plain
-/// `decodeList` (L640-645, L356, L716, L776-782) takes an empty list and a repeat, and no tag;
+/// `decodeList` (L676, L686, L357, L716, L771-779) takes an empty list and a repeat, and no tag;
 /// at 9 to 11 `decodeNonEmptyList` (keys 0, 2: L632-636; 1: L711-714; 4: L351-355) refuses an
 /// empty one and collapses a repeat, while `scriptDecoderV9` (keys 3, 6, 7: L757-769) refuses
 /// both; from 12 every field refuses both.
@@ -364,16 +373,17 @@ fn decode_field(era: u16, key: u8, value: &[u8]) -> Result<(), String> {
 fn each_witness_field_takes_what_its_decoder_version_takes() {
     let mut checked = 0;
     let mut wrong = Vec::new();
-    for (key, item, first_era, repeats) in witness_fields() {
+    for (key, item, first_era, first_element, repeats) in witness_fields() {
         for era in first_era..=DIJKSTRA {
             let none: &[&[u8]] = &[];
             for (what, items, taken) in [
                 ("empty", none, era < CONWAY),
-                ("single", &[&item[..]][..], true),
+                ("single", &[&item[..]][..], era >= first_element),
                 (
                     "repeated",
                     &[&item[..], &item[..]][..],
-                    era < CONWAY || (era == CONWAY && repeats == Repeats::Collapse),
+                    era >= first_element
+                        && (era < CONWAY || (era == CONWAY && repeats == Repeats::Collapse)),
                 ),
             ] {
                 for (tagged, form, value) in list_forms(items) {
@@ -391,14 +401,153 @@ fn each_witness_field_takes_what_its_decoder_version_takes() {
             }
         }
     }
-    // Keys 0 to 2 in 7 eras, 3 and 4 in 4, 6 in 3, 7 in 2; 3 contents in 4 forms.
-    assert_eq!(checked, (3 * 7 + 2 * 4 + 3 + 2) * 12);
+    // Keys 0 to 2 in 7 eras, 3, 4, 6 and 7 in 4; 3 contents in 4 forms.
+    assert_eq!(checked, (3 * 7 + 4 * 4) * 12);
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// An Alonzo or Babbage transaction whose witness set has an empty list of a later Plutus
+/// language: decoded, the empty field kept in the transaction's witness bytes. A key no Alonzo-family
+/// witness set has is still refused with the same empty list.
+#[test]
+fn an_empty_script_list_of_a_later_language_is_taken_before_conway() {
+    for (era, key) in [(ALONZO, 6u8), (ALONZO, 7), (BABBAGE, 7)] {
+        for list in [&[0x80][..], &[0x9f, 0xff]] {
+            let ws = [&[0xa1, key][..], list].concat();
+            let mut c = Case::new(era);
+            c.ws = Some(ws.clone());
+            let tx = c
+                .decode_tx()
+                .unwrap_or_else(|e| panic!("era {era}, {ws:02x?}: {e}"));
+            assert_eq!(tx.raw_witness_cbor.as_deref(), Some(&ws[..]), "era {era}");
+            assert!(tx.witness_set.plutus_v2_scripts.is_empty());
+            assert!(tx.witness_set.plutus_v3_scripts.is_empty());
+        }
+        for unknown in [8u8, 9] {
+            assert!(
+                decode_field(era, unknown, &[0x80]).is_err(),
+                "era {era}, key {unknown}"
+            );
+        }
+    }
+}
+
+/// Shelley, Allegra and Mary witness sets have keys 0 to 2 only (`Shelley/TxWits.hs` L242-265),
+/// so scripts, datums and redeemers are unknown keys there, empty or not. Alonzo takes the same
+/// values under keys 3 to 5.
+#[test]
+fn a_plutus_witness_key_is_unknown_before_alonzo() {
+    let script = [&[0x81u8, 0x41][..], &[0x2a]].concat();
+    let datum = vec![0x81, 0x01];
+    let redeemer = vec![0x81, 0x84, 0x00, 0x00, 0x01, 0x82, 0x00, 0x00];
+    for era in 1..ALONZO {
+        for (key, filled) in [
+            (3u8, &script),
+            (4, &datum),
+            (5, &redeemer),
+            (6, &script),
+            (7, &script),
+        ] {
+            for value in [&[0x80][..], &[0x9f, 0xff], &filled[..]] {
+                let err = decode_field(era, key, value).expect_err("refused");
+                assert!(
+                    err.contains(&format!("unknown key {key}")),
+                    "era {era} key {key}: {err}"
+                );
+            }
+        }
+        decode_field(era, 1, &[0x80]).unwrap_or_else(|e| panic!("era {era} key 1: {e}"));
+    }
+    for (key, filled) in [(3, &script), (4, &datum), (5, &redeemer)] {
+        for value in [&[0x80][..], &[0x9f, 0xff], &filled[..]] {
+            decode_field(ALONZO, key, value).unwrap_or_else(|e| panic!("Alonzo key {key}: {e}"));
+        }
+    }
+}
+
+/// The same fields in an indefinite witness-set map, and a repeated key, which `SparseKeyed`
+/// refuses in every era.
+#[test]
+fn the_later_plutus_keys_in_an_indefinite_map_and_repeated() {
+    let decode = |era, ws: &[u8]| {
+        let mut c = Case::new(era);
+        c.ws = Some(ws.to_vec());
+        c.decode()
+    };
+    for (era, key) in [(ALONZO, 6u8), (ALONZO, 7), (BABBAGE, 7)] {
+        for list in [&[0x80][..], &[0x9f, 0xff]] {
+            let entry = [&[key][..], list].concat();
+            decode(era, &[&[0xbf][..], &entry, &[0xff]].concat())
+                .unwrap_or_else(|e| panic!("era {era} key {key}, indefinite map: {e}"));
+            for repeated in [
+                [&[0xa2][..], &entry, &entry].concat(),
+                [&[0xbf][..], &entry, &entry, &[0xff]].concat(),
+            ] {
+                let err = decode(era, &repeated).expect_err("a repeated key");
+                assert!(
+                    err.to_lowercase().contains("duplicate"),
+                    "era {era} key {key}: {err}"
+                );
+            }
+        }
+    }
+    for era in [ALLEGRA, MARY] {
+        for key in 3u8..=7 {
+            let err = decode(era, &[0xbf, key, 0x80, 0xff]).expect_err("refused");
+            assert!(
+                err.contains(&format!("unknown key {key}")),
+                "era {era} key {key}: {err}"
+            );
+        }
+    }
+}
+
+/// The same fields in a whole block, through `decode_block`. The body hash covers the witness
+/// bytes as they were written, so the decoded transactions must give the header's hash back.
+#[test]
+fn a_block_with_a_plutus_field_of_another_era_is_taken_or_refused_as_a_whole() {
+    for (era, key) in [(ALONZO, 6u8), (ALONZO, 7), (BABBAGE, 7)] {
+        for ws in [
+            &[0xa1, key, 0x80][..],
+            &[0xa1, key, 0x9f, 0xff],
+            &[0xbf, key, 0x80, 0xff],
+        ] {
+            let decoded = decode_block(&block(era, ws, &[0xa0], &[0x80]))
+                .unwrap_or_else(|e| panic!("era {era}, {ws:02x?}: {e}"));
+            assert_eq!(
+                decoded.transactions[0].raw_witness_cbor.as_deref(),
+                Some(ws)
+            );
+            assert_eq!(
+                compute_block_body_hash(&decoded.transactions),
+                decoded.header.body_hash,
+                "era {era}, {ws:02x?}"
+            );
+        }
+        let script = [0xa1, key, 0x81, 0x41, 0x2a];
+        let err = decode_block(&block(era, &script, &[0xa0], &[0x80]))
+            .expect_err("a script")
+            .to_string();
+        assert!(err.contains("no such Plutus language"), "era {era}: {err}");
+    }
+    for era in [ALLEGRA, MARY] {
+        decode_block(&block(era, &[0xa0], &[0xa0], &[]))
+            .unwrap_or_else(|e| panic!("era {era}, no witnesses: {e}"));
+        for key in 3u8..=7 {
+            let err = decode_block(&block(era, &[0xa1, key, 0x80], &[0xa0], &[]))
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                err.contains(&format!("unknown key {key}")),
+                "era {era} key {key}: {err}"
+            );
+        }
+    }
 }
 
 /// The lists, sets and maps of a Conway transaction that Haskell reads with a plain decoder,
@@ -550,60 +699,73 @@ fn a_map_form_output_without_a_value_is_refused() {
 
 // ── block body index ranges ─────────────────────────────────────────────────────────────────
 
-/// A Conway block with one transaction; `aux` and `invalid` are the raw CBOR of the
-/// auxiliary-data map and the invalid-transaction list.
-fn conway_block(aux: &[u8], invalid: &[u8]) -> Vec<u8> {
+/// A block of `era` with one transaction. `ws`, `aux` and `invalid` are the raw CBOR of its
+/// witness set, the auxiliary-data map and the invalid-transaction list (`invalid` is empty
+/// before Alonzo, whose blocks have none). The header holds the hash of the body.
+fn block(era: u16, ws: &[u8], aux: &[u8], invalid: &[u8]) -> Vec<u8> {
     let mut addr = vec![0x61];
     addr.extend([0x11u8; 28]);
-    // transaction body {0: [[txid, 0]], 1: [[addr, coin]], 2: fee}
-    let mut body = vec![0xa3, 0x00, 0x81, 0x82];
-    body.extend(bytes(&[0x01; 32]));
-    body.push(0x00);
-    body.extend([0x01, 0x81, 0x82]);
-    body.extend(bytes(&addr));
-    body.extend(uint(3_000_000));
-    body.push(0x02);
-    body.extend(uint(200_000));
+    // transaction bodies [{0: [[txid, 0]], 1: [[addr, coin]], 2: fee}]
+    let mut bodies = vec![0x81, 0xa3, 0x00, 0x81, 0x82];
+    bodies.extend(bytes(&[0x01; 32]));
+    bodies.push(0x00);
+    bodies.extend([0x01, 0x81, 0x82]);
+    bodies.extend(bytes(&addr));
+    bodies.extend(uint(3_000_000));
+    bodies.push(0x02);
+    bodies.extend(uint(200_000));
+    let witness_sets = [&[0x81][..], ws].concat();
+    let mut segments = vec![&bodies[..], &witness_sets, aux];
+    if era >= ALONZO {
+        segments.push(invalid);
+    }
+    let hashes: Vec<u8> = segments
+        .iter()
+        .flat_map(|s| *blake2b_256(s).as_bytes())
+        .collect();
 
-    let mut hb = vec![0x8a];
+    let vrf_cert = [vec![0x82], bytes(&[0x23; 64]), bytes(&[0x24; 80])].concat();
+    let tpraos = era < BABBAGE;
+    let mut hb = vec![if tpraos { 0x8f } else { 0x8a }];
     hb.extend(uint(1)); // block number
     hb.extend(uint(10)); // slot
     hb.push(0xf6); // prev hash: genesis
     hb.extend(bytes(&[0x21; 32])); // issuer vkey
     hb.extend(bytes(&[0x22; 32])); // vrf vkey
-    hb.push(0x82); // vrf cert
-    hb.extend(bytes(&[0x23; 64]));
-    hb.extend(bytes(&[0x24; 80]));
+    hb.extend(&vrf_cert);
+    if tpraos {
+        hb.extend(&vrf_cert); // one for the nonce, one for the leader
+    }
     hb.extend(uint(100)); // body size
-    hb.extend(bytes(&[0x25; 32])); // body hash
-    hb.push(0x84); // operational cert
+    hb.extend(bytes(blake2b_256(&hashes).as_bytes()));
+    if !tpraos {
+        hb.push(0x84); // the operational certificate is a record from Babbage on
+    }
     hb.extend(bytes(&[0x26; 32]));
     hb.extend(uint(0));
     hb.extend(uint(0));
     hb.extend(bytes(&[0x27; 64]));
-    hb.extend([0x82, 0x09, 0x00]); // protocol version
+    if !tpraos {
+        hb.push(0x82); // and so is the protocol version
+    }
+    hb.extend([0x09, 0x00]);
 
-    let mut block = vec![0x85, 0x82];
+    // the hard-fork envelope: Byron has tags 0 and 1
+    let mut block = vec![0x82, era as u8 + 1, 0x80 | (segments.len() as u8 + 1), 0x82];
     block.extend(hb);
     block.extend(bytes(&[0x28; 448])); // KES signature
-    block.extend([0x81]);
-    block.extend(body);
-    block.extend([0x81, 0xa0]); // one empty witness set
-    block.extend(aux);
-    block.extend(invalid);
-
-    let mut env = vec![0x82, 0x07];
-    env.extend(block);
-    env
+    block.extend(segments.concat());
+    block
 }
 
 #[test]
 fn a_block_with_an_auxiliary_data_or_is_valid_index_past_its_transactions_is_refused() {
     let aux_at = |ix: u8| vec![0xa1, ix, 0xa1, 0x00, 0x01];
     let invalid_at = |ix: u8| vec![0x81, ix];
-    decode_block(&conway_block(&[0xa0], &[0x80])).expect("a block with no extras");
-    decode_block(&conway_block(&aux_at(0), &invalid_at(0))).expect("indices inside the block");
-    let err = decode_block(&conway_block(&aux_at(1), &[0x80]))
+    decode_block(&block(CONWAY, &[0xa0], &[0xa0], &[0x80])).expect("a block with no extras");
+    decode_block(&block(CONWAY, &[0xa0], &aux_at(0), &invalid_at(0)))
+        .expect("indices inside the block");
+    let err = decode_block(&block(CONWAY, &[0xa0], &aux_at(1), &[0x80]))
         .expect_err("auxiliary data past the last transaction")
         .to_string();
     assert!(
@@ -612,14 +774,14 @@ fn a_block_with_an_auxiliary_data_or_is_valid_index_past_its_transactions_is_ref
     );
     // 2^32 must not wrap to transaction 0 (a truncating cast attached it to the first one).
     let wrapped = vec![0xa1, 0x1b, 0, 0, 0, 1, 0, 0, 0, 0, 0xa1, 0x00, 0x01];
-    let err = decode_block(&conway_block(&wrapped, &[0x80]))
+    let err = decode_block(&block(CONWAY, &[0xa0], &wrapped, &[0x80]))
         .expect_err("an auxiliary-data key of 2^32")
         .to_string();
     assert!(
         err.contains("Auxiliarydata index is not in the range"),
         "{err}"
     );
-    let err = decode_block(&conway_block(&[0xa0], &invalid_at(1)))
+    let err = decode_block(&block(CONWAY, &[0xa0], &[0xa0], &invalid_at(1)))
         .expect_err("an IsValid index past the last transaction")
         .to_string();
     assert!(err.contains("IsValid index is not in the range"), "{err}");
