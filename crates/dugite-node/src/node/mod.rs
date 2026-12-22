@@ -1516,8 +1516,9 @@ pub struct Node {
     /// `None` until `run()` creates the channel.
     peer_failure_tx: Option<mpsc::Sender<(SocketAddr, PeerFailureKind)>>,
     /// Set, with the reason, when the ledger can no longer follow the selected
-    /// chain in this process (see [`Node::halt_ledger`]). The run loop shuts
-    /// down on it and `run` returns the reason as an error.
+    /// chain in this process (see [`Node::halt_ledger`]), or a stored block cannot
+    /// be read (see [`Node::halt_if_unreadable`]). The run loop shuts down on it
+    /// and `run` returns the reason as an error.
     ledger_halt: watch::Sender<Option<String>>,
     /// Which peer served each block this node stored recently (bounded), so a
     /// block rejected LATER (fork replay) can still be traced to its server.
@@ -1931,7 +1932,23 @@ pub(crate) fn should_build_overlay_context(
     era.uses_tpraos() && pv_major < 7 && forecast_d_numerator > 0 && has_genesis_delegates
 }
 
-/// See [`Node::halt_if_unreadable`]. The first reason to halt is kept.
+/// Halt the node for `reason`. The first reason is kept, as a later one is mostly
+/// its consequence: a ledger that cannot read the chain falls behind it.
+fn halt_node(halt: &watch::Sender<Option<String>>, reason: String) -> bool {
+    halt.send_if_modified(|halt| {
+        let first = halt.is_none();
+        halt.get_or_insert(reason);
+        first
+    })
+}
+
+/// See [`Node::halt_ledger`].
+fn halt_for_ledger(halt: &watch::Sender<Option<String>>, reason: &str, remedy: &str) {
+    error!("LEDGER HALT: {reason} Shutting down. {remedy}");
+    halt_node(halt, format!("ledger halted: {reason} {remedy}"));
+}
+
+/// See [`Node::halt_if_unreadable`].
 fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &StorageFailure) {
     let remedy = if failure.out_of_file_descriptors() {
         "The stored block is probably fine: no file descriptor was left to read it with. Raise \
@@ -1948,14 +1965,9 @@ fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &Stor
             failure.chunk
         )
     };
-    halt.send_if_modified(|halt| {
-        let first = halt.is_none();
-        if first {
-            error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
-            *halt = Some(format!("{failure}. {remedy}"));
-        }
-        first
-    });
+    if halt_node(halt, format!("storage failure: {failure}. {remedy}")) {
+        error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
+    }
 }
 
 // ─── Node impl: new() ────────────────────────────────────────────────────────
@@ -4692,9 +4704,7 @@ impl Node {
         }
 
         if let Some(reason) = self.ledger_halted() {
-            return Err(anyhow::anyhow!(
-                "ledger halted during startup replay: {reason}"
-            ));
+            return Err(anyhow::anyhow!("halted during startup replay: {reason}"));
         }
         if *shutdown_rx.borrow() {
             info!("Shutdown requested during replay, exiting");
@@ -4706,9 +4716,7 @@ impl Node {
         // below, so the counters describe the chain that is kept.
         self.settle_chain_db_with_ledger(&shutdown_rx).await;
         if let Some(reason) = self.ledger_halted() {
-            return Err(anyhow::anyhow!(
-                "ledger halted after startup replay: {reason}"
-            ));
+            return Err(anyhow::anyhow!("halted after startup replay: {reason}"));
         }
         #[cfg(test)]
         if self.stop_run_after_replay_for_test {
@@ -7594,10 +7602,14 @@ impl Node {
         // never integrity — but 120 s makes that practically unreachable.
         // After a ledger halt the ledger is on a tip the chain has left. Saving
         // it would rotate the UTxO store's snapshots onto that tip and could
-        // drop the older pair the next start recovers from.
+        // drop the older pair the next start recovers from. After a storage
+        // failure the snapshot is skipped as well: cardano-node takes none when
+        // it closes (`closeDB`, ChainDB/Impl.hs L430-457, and `implCloseDB`,
+        // LedgerDB/V2.hs L443-459, ouroboros-consensus 5.5.0.0), and the chain it
+        // cuts at the next start may end below the ledger's tip.
         if let Some(reason) = self.ledger_halted() {
-            warn!("Skipping the shutdown snapshot: the ledger was halted");
-            return Err(anyhow::anyhow!("ledger halted: {reason}"));
+            warn!("Skipping the shutdown snapshot: the node was halted");
+            return Err(anyhow::anyhow!("{reason}"));
         }
         let save_result = tokio::time::timeout(
             std::time::Duration::from_secs(120),
@@ -7934,9 +7946,7 @@ impl Node {
     /// LedgerDB initialises from a snapshot. `remedy` says what the operator
     /// can do if that start cannot recover either.
     pub(crate) fn halt_ledger(&self, reason: &str, remedy: &str) {
-        error!("LEDGER HALT: {reason} Shutting down. {remedy}");
-        self.ledger_halt
-            .send_replace(Some(format!("{reason} {remedy}")));
+        halt_for_ledger(&self.ledger_halt, reason, remedy);
     }
 
     /// Stop the node if `error` is a stored block that cannot be read. Returns
@@ -8138,8 +8148,7 @@ impl Node {
                                  would reproduce this: re-import via \
                                  `dugite-node mithril-import`."
                             };
-                            error!("LEDGER HALT: {reason} Shutting down. {remedy}");
-                            halt.send_replace(Some(format!("{reason} {remedy}")));
+                            halt_for_ledger(&halt, &reason, remedy);
                             break;
                         }
                     }
@@ -8180,6 +8189,10 @@ impl Node {
         }
         if let Err(e) = db.persist() {
             error!("Failed to persist ChainDB on shutdown: {e}");
+        }
+        // Damage that was found this late, by the flush or by a last reader.
+        if let Some(failure) = db.storage_failure().borrow().as_ref() {
+            halt_for_storage_failure(&self.ledger_halt, failure);
         }
     }
 

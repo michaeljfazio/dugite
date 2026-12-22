@@ -1514,10 +1514,10 @@ impl ChainDB {
             }
             // Skip blocks already present in ImmutableDB (e.g. Mithril
             // import). Verified-by-read (#928): a stale index entry whose
-            // backing bytes are missing or corrupt must NOT suppress the
-            // re-flush — the volatile copy is discarded below, so a false
-            // "present" here permanently loses the block.
-            if self.immutable.has_verified_block(&hash) {
+            // backing bytes are missing or corrupt must NOT count as present.
+            // Nor can the block be appended again behind the tip, so the flush
+            // stops with the damage as its error and the volatile copy stays.
+            if self.immutable.has_verified_block(&hash)? {
                 continue;
             }
             if let Some(cbor) = self.volatile.get_block_cbor(&hash) {
@@ -3391,6 +3391,37 @@ mod tests {
         // Should be a no-op
         assert!(removed.is_empty());
         assert_eq!(db.tip_slot(), SlotNo(3));
+    }
+
+    /// A block in both stores whose immutable copy is damaged: the flush says so.
+    /// It used to append the block again, which is refused as not newer than the
+    /// tip, on every flush, with nothing to say that the stored copy is damaged.
+    #[test]
+    fn a_flush_over_a_damaged_immutable_copy_is_a_storage_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db =
+            ChainDB::open_with_chunk_size(dir.path(), &ImmutableConfig::default(), 2, 3).unwrap();
+        build_chain(&mut db, 9);
+        // Slots 1-2 and 3-5 are finished chunks, 6-7 the open one.
+        for i in 1..=7u8 {
+            let cbor = format!("block{i}").into_bytes();
+            let n = u64::from(i);
+            db.immutable
+                .append_block(n, n, &make_hash(i), &cbor, false)
+                .unwrap();
+        }
+        assert_eq!(db.flush_to_immutable().unwrap(), 0, "control: all there");
+        assert!(db.storage_failure().borrow().is_none());
+
+        let path = dir.path().join("immutable/00001.chunk");
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[8] ^= 1; // in block 4
+        std::fs::write(&path, bytes).unwrap();
+        let err = db.flush_to_immutable().expect_err("block 4 is damaged");
+        let failure = err.storage_failure().expect("a storage failure").clone();
+        assert_eq!(failure.chunk, 1);
+        assert_eq!(*db.storage_failure().borrow(), Some(failure));
+        assert_eq!(db.volatile.len(), 9, "the volatile copies stay");
     }
 
     #[test]

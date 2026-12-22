@@ -1461,6 +1461,15 @@ impl ImmutableDB {
         }
     }
 
+    fn not_newer_than_tip(&self, slot: u64, hash: &Hash32) -> ImmutableDBError {
+        ImmutableDBError::NotNewerThanTip {
+            slot,
+            hash: hash.to_hex(),
+            tip_slot: self.tip_slot,
+            tip: self.tip_hash.to_hex(),
+        }
+    }
+
     fn pending_block(&self, hash: &Hash32) -> Option<&Vec<u8>> {
         self.active_chunk.as_ref()?.pending_blocks.get(hash)
     }
@@ -1499,14 +1508,14 @@ impl ImmutableDB {
     /// stale index gets wrong: the flush path used it to skip re-flushing
     /// blocks whose immutable copy was unreachable, silently dropping them
     /// when the volatile copy was then discarded. This variant reads the
-    /// block and CRC-verifies it (as [`Self::get_block`], but an unreadable copy
-    /// is an answer here, not a [`StorageFailure`]) — a phantom index
-    /// entry or corrupt backing bytes count as absent, so the caller
-    /// re-appends the block instead of losing it. Costs one block read; use
-    /// on decision paths where a false "present" loses data, not on hot
-    /// serving paths.
-    pub fn has_verified_block(&self, hash: &Hash32) -> bool {
-        matches!(self.read_block(hash), Ok(Some(_)))
+    /// block and CRC-verifies it, as [`Self::get_block`]. An indexed copy that
+    /// cannot be read is an error, not "absent": the block is behind the tip, so
+    /// it cannot be appended again, and the caller must keep the copy it has.
+    /// Costs one block read; use on decision paths where a false "present" loses
+    /// data, not on hot serving paths.
+    pub fn has_verified_block(&self, hash: &Hash32) -> Result<bool, ImmutableDBError> {
+        self.noting_failure(self.read_block(hash))
+            .map(|block| block.is_some())
     }
 
     /// Absolute slot of an immutable block, by header hash (#908).
@@ -2355,14 +2364,8 @@ impl ImmutableDB {
         // cardano-node compares the slot, then "an EBB comes before the block of
         // its slot" (`CompareTip`), and refuses what is not after its tip
         // (`appendBlockImpl`). The slot lookups binary-search on that order.
-        let not_newer = ImmutableDBError::NotNewerThanTip {
-            slot,
-            hash: hash.to_hex(),
-            tip_slot: self.tip_slot,
-            tip: self.tip_hash.to_hex(),
-        };
         if self.total_blocks > 0 && slot < self.tip_slot {
-            return Err(not_newer);
+            return Err(self.not_newer_than_tip(slot, hash));
         }
         self.roll_to_chunk(target, chunk_size)?;
 
@@ -2374,7 +2377,7 @@ impl ImmutableDB {
         if self.total_blocks > 0 && slot == self.tip_slot {
             let after_ebb = active.secondary_entries.last().is_some_and(|e| e.is_ebb);
             if is_ebb || !after_ebb {
-                return Err(not_newer);
+                return Err(self.not_newer_than_tip(slot, hash));
             }
         }
 
@@ -3360,7 +3363,11 @@ mod tests {
 
         let db2 = ImmutableDB::open(dir.path()).unwrap();
         assert!(db2.has_block(&hash));
-        assert!(db2.has_verified_block(&hash), "intact block verifies");
+        assert!(
+            db2.has_verified_block(&hash).unwrap(),
+            "intact block verifies"
+        );
+        assert!(!db2.has_verified_block(&Hash32::ZERO).unwrap());
 
         // Bit rot AFTER open: flip one payload byte on disk.
         let chunk_path = dir.path().join("00000.chunk");
@@ -3370,9 +3377,13 @@ mod tests {
 
         assert!(db2.has_block(&hash), "the index still claims the block");
         assert!(
-            !db2.has_verified_block(&hash),
+            matches!(
+                db2.has_verified_block(&hash),
+                Err(ImmutableDBError::UnreadableChunk(_))
+            ),
             "corrupt backing data must not count as present"
         );
+        assert!(db2.storage_failure().borrow().is_some(), "and is noted");
     }
 
     /// #926: tail-grade reconciliation cascades below removed empty tail

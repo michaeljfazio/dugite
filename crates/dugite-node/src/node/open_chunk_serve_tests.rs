@@ -457,10 +457,35 @@ async fn run_returns_the_storage_failure() {
     assert!(h.node.ledger_halted().is_none(), "nothing watches yet");
     let run = tokio::time::timeout(Duration::from_secs(60), h.node.run());
     let err = run.await.expect("the node stops").expect_err("on an error");
-    assert!(
-        err.to_string().contains(&format!("chunk {chunk:05}")),
-        "{err}"
-    );
+    let err = err.to_string();
+    assert!(err.contains(&format!("chunk {chunk:05}")), "{err}");
+    assert!(err.contains("storage failure: "), "{err}");
+    assert!(!err.contains("ledger halted"), "{err}");
+}
+
+/// Damage found by the last reader before a stop is still the reason of the stop.
+/// A ledger halt that follows does not replace it, nor the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_reason_to_halt_is_kept() {
+    for ledger_first in [false, true] {
+        let (h, chain) = node_with_a_chain(2, 5).await;
+        if ledger_first {
+            h.node.halt_ledger("It is stuck.", "Do this.");
+        }
+        let (_, first) = damage_a_block(&h, &chain).await;
+        let read = h.node.chain_db.read().await.get_block(&chain[first].1);
+        assert!(read.unwrap().is_none());
+        // Nothing watches: the shutdown flush itself looks.
+        h.node.flush_chain_db_for_shutdown().await;
+        h.node.halt_ledger("It fell behind.", "Do that.");
+        let reason = h.node.ledger_halted().expect("a reason");
+        let kept = if ledger_first {
+            "ledger halted: It is stuck. Do this."
+        } else {
+            "storage failure: "
+        };
+        assert!(reason.starts_with(kept), "{reason}");
+    }
 }
 
 /// A flush that fails part-way has still moved blocks: the chain fragment must
