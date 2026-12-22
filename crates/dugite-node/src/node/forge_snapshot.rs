@@ -339,6 +339,7 @@ pub(crate) fn forge_snapshot(
         &ls.utxo.utxo_set,
         mempool.virtual_utxo_snapshot(),
     );
+    let era = ls.era_at_slot_after_tick(forge_slot.0);
     forge_snapshot_by(
         mempool,
         ls,
@@ -351,7 +352,12 @@ pub(crate) fn forge_snapshot(
             max_block_ex_steps,
         ),
         |tx, params, rerun| {
-            pooled_tx_verdict(tx, &view, params, forge_slot.0, slot_config, &ctx, rerun)
+            pooled_tx_verdict(tx, &view, params, forge_slot.0, slot_config, &ctx, rerun)?;
+            // `txNonDistinctRefScriptsSize` over the state the tx applies to: every input of an
+            // accepted tx resolves in `view`, and an outpoint names one output for ever, so this
+            // is what the block rule counts (or, below PV 11, no less: that rule does not see
+            // the outputs of the block's own txs). `0` before Conway.
+            Ok(dugite_mempool::capacity::ref_scripts_bytes(tx, &view, era))
         },
     )
 }
@@ -370,7 +376,9 @@ fn ticked_params_and_rerun(
 }
 
 /// [`forge_snapshot`] with the per-tx verdict injected (`tx`, the TICKED parameters, whether
-/// to re-run Phase-2).
+/// to re-run Phase-2; the bytes of reference scripts the tx is charged). The block's
+/// reference-script limit is the ticked era's and parameters' (`blockCapacityConwayMeasure`,
+/// ouroboros-consensus `Shelley/Ledger/Mempool.hs` L739-753); an era before Conway has none.
 fn forge_snapshot_by(
     mempool: &dugite_mempool::Mempool,
     ls: &LedgerState,
@@ -381,17 +389,21 @@ fn forge_snapshot_by(
         &Transaction,
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
-    ) -> Result<(), PooledTxRefusal>,
+    ) -> Result<u64, PooledTxRefusal>,
 ) -> Vec<Transaction> {
     let started = std::time::Instant::now();
     let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
     let on_chain = |i: &TransactionInput| ls.utxo.utxo_set.contains(i);
+    let max_ref_scripts =
+        dugite_mempool::capacity::block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0))
+            .ref_scripts_bytes;
     let (txs, dropped) = select(
         mempool,
         forge_slot,
         &ticked,
         rerun_phase2,
         limits,
+        max_ref_scripts,
         on_chain,
         verdict,
     );
@@ -419,7 +431,8 @@ fn forge_snapshot_by(
 }
 
 /// The selection loop of [`forge_snapshot`], with the verdict injected: the FIFO prefix that
-/// fits `limits` (count, body bytes, ExUnits mem, steps), restricted to the txs whose inputs
+/// fits `limits` (count, body bytes, ExUnits mem, steps) and `max_ref_scripts` (the bytes
+/// `verdict` returns for each tx it accepts), restricted to the txs whose inputs
 /// resolve against `on_chain` plus the txs accepted before them ([`BlockUtxoDelta`]) and that
 /// `verdict` accepts. A refused tx (a TTL expiry included: the verdict at the forging slot
 /// judges it) produces nothing, so every tx spending its outputs is left out too. Returns the
@@ -431,16 +444,18 @@ fn select(
     ticked: &dugite_primitives::protocol_params::ProtocolParameters,
     rerun_phase2: bool,
     limits: (usize, usize, u64, u64),
+    max_ref_scripts: u64,
     on_chain: impl Fn(&TransactionInput) -> bool,
     mut verdict: impl FnMut(
         &Transaction,
         &dugite_primitives::protocol_params::ProtocolParameters,
         bool,
-    ) -> Result<(), PooledTxRefusal>,
+    ) -> Result<u64, PooledTxRefusal>,
 ) -> (Vec<Transaction>, usize) {
     let mut block = BlockUtxoDelta::default();
     let mut dropped = 0usize;
-    let txs = mempool.get_txs_for_block_filtered(limits.0, limits.1, limits.2, limits.3, |tx| {
+    let (count, bytes, mem, steps) = limits;
+    let accept = |tx: &Transaction| {
         if let Some(input) = block.unresolved(tx, &on_chain) {
             tracing::warn!(
                 target: "forge",
@@ -451,14 +466,14 @@ fn select(
                  earlier tx of the block — left out of the block (kept in the pool)"
             );
             dropped += 1;
-            return false;
+            return None;
         }
         match verdict(tx, ticked, rerun_phase2) {
-            Ok(()) => {
+            Ok(ref_scripts) => {
                 // Accepted before the budget check: a tx that does not fit ends the selection
                 // (a strict prefix), so nothing after it reads this record.
                 block.record(tx);
-                true
+                Some(ref_scripts)
             }
             Err(why) => {
                 tracing::warn!(
@@ -470,15 +485,16 @@ fn select(
                      to the forging slot — left out of the block (kept in the pool)"
                 );
                 dropped += 1;
-                false
+                None
             }
         }
-    });
+    };
+    let txs = mempool.get_txs_for_block_filtered(count, bytes, mem, steps, max_ref_scripts, accept);
     (txs, dropped)
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use dugite_ledger::byron_fixture;
     use dugite_primitives::era::Era;
@@ -753,6 +769,167 @@ mod tests {
             ),
             "the capacity is recomputed from the rolled-back ledger"
         );
+    }
+
+    /// Put `ls`'s tip at block 10, in epoch 4, and return a later slot of that epoch to forge at.
+    pub(in crate::node) fn with_tip_in_epoch_4(ls: &mut LedgerState) -> u64 {
+        use dugite_primitives::block::{Point, Tip};
+        ls.epoch = dugite_primitives::time::EpochNo(4);
+        let first = ls.first_slot_of_epoch(4);
+        ls.tip = Tip {
+            point: Point::Specific(SlotNo(first + 5), Hash32::from_bytes([0xAA; 32])),
+            block_number: dugite_primitives::time::BlockNo(10),
+        };
+        first + 10
+    }
+
+    /// A block of `transactions` at `slot` extending the tip of `ls`, in its era and protocol
+    /// version. The header is not a valid Praos header: only the ledger reads this block.
+    pub(in crate::node) fn block_on(
+        ls: &LedgerState,
+        slot: u64,
+        transactions: Vec<Transaction>,
+    ) -> dugite_primitives::block::Block {
+        use dugite_primitives::block::*;
+        Block {
+            header: BlockHeader {
+                header_hash: Hash32::from_bytes([0xBB; 32]),
+                prev_hash: *ls.tip.point.hash().expect("a tip"),
+                issuer_vkey: vec![],
+                vrf_vkey: vec![],
+                vrf_result: VrfOutput {
+                    output: vec![],
+                    proof: vec![],
+                },
+                nonce_vrf_output: vec![],
+                nonce_vrf_proof: vec![],
+                header_protocol: HeaderProtocol::Praos,
+                prev_nonce: None,
+                block_number: dugite_primitives::time::BlockNo(ls.tip.block_number.0 + 1),
+                slot: SlotNo(slot),
+                epoch_nonce: Hash32::ZERO,
+                body_size: 0,
+                body_hash: Hash32::ZERO,
+                operational_cert: OperationalCert {
+                    hot_vkey: vec![],
+                    sequence_number: 0,
+                    kes_period: 0,
+                    sigma: vec![],
+                },
+                protocol_version: ProtocolVersion {
+                    major: ls.epochs.protocol_params.protocol_version_major,
+                    minor: 0,
+                },
+                kes_signature: vec![],
+            },
+            transactions,
+            era: ls.era,
+            raw_cbor: None,
+            byron: None,
+        }
+    }
+
+    /// Forge at `slot` through the production snapshot, then apply the block to a clone of `ls`
+    /// with full validation. Returns the forged tx ids and the ledger's verdict.
+    pub(in crate::node) fn forge_and_apply(
+        pool: &dugite_mempool::Mempool,
+        ls: &LedgerState,
+        slot: u64,
+    ) -> (Vec<Hash32>, Result<(), dugite_ledger::state::LedgerError>) {
+        let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let forged = forge_snapshot(
+            pool,
+            ls,
+            &slot_config(),
+            SlotNo(slot),
+            Some(&basis),
+            500,
+            90_000,
+            u64::MAX,
+            u64::MAX,
+        );
+        let hashes = forged.iter().map(|t| t.hash).collect();
+        let verdict = ls.clone().apply_block(
+            &block_on(ls, slot, forged),
+            dugite_ledger::state::BlockValidationMode::ValidateAll,
+        );
+        (hashes, verdict)
+    }
+
+    const SCRIPT_200_KIB: usize = 200 * 1024;
+
+    /// Six txs, each with its own on-chain input, reading `script_at` as a reference input.
+    fn six_readers(ls: &mut LedgerState, script_at: &TransactionInput) -> Vec<Transaction> {
+        (0xC1u8..=0xC6)
+            .map(|tag| {
+                ls.utxo
+                    .utxo_set
+                    .insert(outpoint(tag, 0), output(20_000_000));
+                let mut t = tx(tag - 0x40, outpoint(tag, 0), 20_000_000, 10_000_000);
+                t.era = ls.era;
+                t.body.reference_inputs = vec![script_at.clone()];
+                t
+            })
+            .collect()
+    }
+
+    /// From protocol version 11 the block rule also counts a reference script created by an
+    /// EARLIER tx of the block (`totalRefScriptSizeInBlock`, cardano-ledger 95b369053f
+    /// `Conway/Rules/Bbody.hs` L371-384), so the selection must measure against the state the
+    /// selected txs leave, not against the chain's UTxO alone (#1889).
+    #[test]
+    fn a_reference_script_created_in_the_block_counts_against_the_block_limit() {
+        let mut ls = ledger();
+        ls.epochs.protocol_params.protocol_version_major = 11;
+        ls.epochs.protocol_params.max_tx_size = 1_000_000;
+        let slot = with_tip_in_epoch_4(&mut ls);
+        ls.utxo
+            .utxo_set
+            .insert(outpoint(0xB1, 0), output(2_000_000_000));
+        let mut parent = tx(0x71, outpoint(0xB1, 0), 2_000_000_000, 20_000_000);
+        // A script an output CREATES must be well-formed (`MalformedReferenceScripts`).
+        let script = {
+            use dugite_uplc::term::{Constant, Term};
+            dugite_uplc::Program {
+                version: dugite_uplc::Program::version_triple(1, 0, 0),
+                term: Term::Const(Constant::ByteString(vec![0x4d; 200_000])),
+            }
+            .to_cbor()
+            .expect("encode script")
+        };
+        assert!((200_000..=SCRIPT_200_KIB).contains(&script.len()));
+        parent.body.outputs[0].script_ref = Some(ScriptRef::PlutusV2(script));
+        let mut txs = vec![parent];
+        txs.extend(six_readers(&mut ls, &outpoint(0x71, 0)));
+        let expected: Vec<_> = txs.iter().take(6).map(|t| t.hash).collect();
+        let (forged, verdict) = forge_and_apply(&pool(txs), &ls, slot);
+        verdict.expect("the forged block applies");
+        assert_eq!(
+            forged, expected,
+            "the parent and 5 of the 6 readers fit in 1 MiB"
+        );
+    }
+
+    /// Babbage has reference scripts but no per-block limit on them (`TxMeasure` of the Babbage
+    /// era is `AlonzoMeasure`), so none is applied to the selection.
+    #[test]
+    fn babbage_selection_has_no_reference_script_limit() {
+        let mut ls = ledger();
+        ls.era = Era::Babbage;
+        ls.epochs.protocol_params.protocol_version_major = 8;
+        let slot = with_tip_in_epoch_4(&mut ls);
+        ls.utxo.utxo_set.insert(
+            outpoint(0xB2, 0),
+            TransactionOutput {
+                script_ref: Some(ScriptRef::PlutusV2(vec![0x4d; SCRIPT_200_KIB])),
+                ..output(10_000_000)
+            },
+        );
+        let txs = six_readers(&mut ls, &outpoint(0xB2, 0));
+        let expected: Vec<_> = txs.iter().map(|t| t.hash).collect();
+        let (forged, verdict) = forge_and_apply(&pool(txs), &ls, slot);
+        verdict.expect("the forged block applies");
+        assert_eq!(forged, expected);
     }
 
     /// `tx`'s output 0 read as a reference input by a tx that spends its own on-chain input
@@ -1402,7 +1579,7 @@ mod tests {
                 (500, 90_000, u64::MAX, u64::MAX),
                 |_, params, rerun| {
                     calls.push((params.protocol_version_major, rerun));
-                    Ok(())
+                    Ok(0)
                 },
             );
             assert_eq!(txs.len(), 1);
@@ -1519,7 +1696,7 @@ mod tests {
             SlotNo(ls.first_slot_of_epoch(4) + 10),
             Some(&basis),
             (500, 90_000, u64::MAX, u64::MAX),
-            |_, _, _| Ok(()),
+            |_, _, _| Ok(0),
         )
         .iter()
         .map(|t| t.hash)

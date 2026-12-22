@@ -2069,6 +2069,7 @@ impl Mempool {
             max_size,
             max_block_ex_mem,
             max_block_ex_steps,
+            u64::MAX,
             |tx| {
                 // TTL guard at forge-slot. Haskell `inInterval`
                 // (`Cardano.Ledger.Shelley.Rules.Utxo`): the tx is valid only
@@ -2089,16 +2090,16 @@ impl Mempool {
                             slot = slot.0,
                             "TraceForgeDropTtlExpired: tx dropped from block (TTL expired at forge slot)",
                         );
-                        false
+                        None
                     }
-                    _ => true,
+                    _ => Some(0),
                 }
             },
         )
     }
 
     /// [`Self::get_txs_for_block_with_ex_units_at`] with a verdict per candidate: a tx for
-    /// which `accept` returns `false` is SKIPPED (it counts against no budget and is not
+    /// which `accept` returns `None` is SKIPPED (it counts against no budget and is not
     /// removed from the pool), and later candidates are still considered.
     ///
     /// This is the forge-time snapshot of Haskell's `implGetSnapshotFor` (ouroboros-consensus
@@ -2108,6 +2109,11 @@ impl Mempool {
     /// under any mempool lock (a verdict may take a Plutus evaluation; admission goes on). It
     /// judges every candidate before the size and ExUnit budgets are checked, so a verdict that
     /// refuses a tx (an expired TTL included) lets the caller exclude its dependents.
+    ///
+    /// For a tx it takes, `accept` returns the bytes of reference scripts the tx is charged
+    /// (`txMeasureRefScripts`, ouroboros-consensus `Shelley/Ledger/Mempool.hs` L755-778). Only
+    /// the caller has the ledger state to measure them in; the running total is bounded by
+    /// `max_block_ref_scripts` like every other dimension of the block (#1889).
     #[allow(clippy::too_many_arguments)]
     pub fn get_txs_for_block_filtered(
         &self,
@@ -2115,7 +2121,8 @@ impl Mempool {
         max_size: usize,
         max_block_ex_mem: u64,
         max_block_ex_steps: u64,
-        mut accept: impl FnMut(&Transaction) -> bool,
+        max_block_ref_scripts: u64,
+        mut accept: impl FnMut(&Transaction) -> Option<u64>,
     ) -> Vec<Transaction> {
         // The FIFO order, tombstones dropped, copied out so no lock is held across `accept`.
         let order: Vec<TransactionHash> = {
@@ -2131,6 +2138,7 @@ impl Mempool {
         let mut total_size = 0;
         let mut total_ex_mem: u64 = 0;
         let mut total_ex_steps: u64 = 0;
+        let mut total_ref_scripts: u64 = 0;
         let mut seen = std::collections::HashSet::new();
         // Txs left out below (refused by `accept`, e.g. TTL expired at the
         // forge slot). A tx needing one of their outputs as a spending,
@@ -2159,10 +2167,10 @@ impl Mempool {
                     left_out.insert(*tx_hash);
                     continue;
                 }
-                if !accept(&entry.tx) {
+                let Some(ref_scripts) = accept(&entry.tx) else {
                     left_out.insert(*tx_hash);
                     continue;
-                }
+                };
                 if total_size + entry.size_bytes > max_size {
                     // Block is full by size — stop (strict prefix, no skipping)
                     debug!(
@@ -2197,7 +2205,20 @@ impl Mempool {
                     break;
                 }
 
+                if total_ref_scripts.saturating_add(ref_scripts) > max_block_ref_scripts {
+                    debug!(
+                        target: "forge",
+                        tx             = %tx_hash,
+                        tx_ref_scripts = ref_scripts,
+                        used           = total_ref_scripts,
+                        max            = max_block_ref_scripts,
+                        "TraceForgeBlockRefScriptsLimit: block reference-script budget reached, remaining txs not included",
+                    );
+                    break;
+                }
+
                 result.push(entry.tx.clone());
+                total_ref_scripts = total_ref_scripts.saturating_add(ref_scripts);
                 total_size += entry.size_bytes;
                 total_ex_mem = total_ex_mem.saturating_add(tx_mem);
                 total_ex_steps = total_ex_steps.saturating_add(tx_steps);
@@ -4512,7 +4533,9 @@ mod tests {
         mempool.add_tx(c_h, c, 100).unwrap();
 
         let picked =
-            mempool.get_txs_for_block_filtered(10, 1_000_000, u64::MAX, u64::MAX, |_| true);
+            mempool.get_txs_for_block_filtered(10, 1_000_000, u64::MAX, u64::MAX, u64::MAX, |_| {
+                Some(0)
+            });
         let hashes: Vec<_> = picked.iter().map(|tx| tx.hash).collect();
         assert_eq!(hashes, vec![p_h, c_h]);
     }
