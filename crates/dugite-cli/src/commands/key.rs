@@ -201,9 +201,9 @@ fn load_byron_key_bytes(path: &Path, accepted: &[&str]) -> Result<Vec<u8>> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
         .decode(trimmed)
-        .map_err(|e| {
+        .map_err(|_| {
             anyhow::anyhow!(
-                "'{}' is neither a JSON text envelope nor a valid Base64 Byron key: {e}",
+                "'{}' is neither a JSON text envelope nor a valid Base64 Byron key",
                 path.display()
             )
         })

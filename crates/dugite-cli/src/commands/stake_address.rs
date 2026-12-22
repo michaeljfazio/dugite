@@ -431,19 +431,7 @@ impl StakeAddressCmd {
                     .read_hash(&stake_verification_key_file)?
                     .to_vec();
 
-                // Parse pool ID (bech32 or hex)
-                let pool_hash = if stake_pool_id.starts_with("pool") {
-                    let (_, bytes) = bech32::decode(&stake_pool_id)?;
-                    bytes
-                } else {
-                    hex::decode(&stake_pool_id)?
-                };
-                if pool_hash.len() != 28 {
-                    anyhow::bail!(
-                        "Invalid pool ID length: {} bytes (expected 28)",
-                        pool_hash.len()
-                    );
-                }
+                let pool_hash = super::credential::parse_pool_id(&stake_pool_id)?;
 
                 // StakeDelegation (cert type 2) = [2, credential, pool_hash]
                 let mut cert_cbor = Vec::new();

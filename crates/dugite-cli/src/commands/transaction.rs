@@ -86,27 +86,26 @@ struct BuildArgs {
         value_parser = tx_metadata::parse_metadata_cbor_file_arg
     )]
     metadata_cbor_file: Vec<tx_metadata::MetadataFileArg>,
-    /// Plutus script file to attach to the most recently specified --tx-in.
+    /// Plutus script file for an input. The Nth one goes to the Nth --tx-in.
     ///
     /// Must be a text-envelope file whose `type` begins with "PlutusScriptV1",
-    /// "PlutusScriptV2", or "PlutusScriptV3".  Each occurrence is matched to
-    /// the `--tx-in` that immediately precedes it on the command line by
-    /// position (both lists are iterated in declaration order by clap, so the
-    /// i-th `--tx-in-script-file` is paired with the i-th `--tx-in`).
+    /// "PlutusScriptV2", or "PlutusScriptV3".  So give the inputs that a script
+    /// locks before all others.  cardano-cli is different: there a script
+    /// belongs to the `--tx-in` before it.
     #[arg(long)]
     tx_in_script_file: Vec<PathBuf>,
-    /// Datum JSON file to attach to the script-bearing input at the same
-    /// position.  Uses the cardano-cli JSON PlutusData schema
+    /// Datum JSON file for the `--tx-in-script-file` with the same number.
+    /// Uses the cardano-cli JSON PlutusData schema
     /// (`{"int": N}` / `{"bytes": "hex"}` / `{"list": [...]}` /
     ///  `{"map": [...]}` / `{"constructor": N, "fields": [...]}`).
     #[arg(long)]
     tx_in_datum_file: Vec<PathBuf>,
-    /// Redeemer JSON file for the script-bearing input at the same position.
+    /// Redeemer JSON file for the `--tx-in-script-file` with the same number.
     /// Same JSON schema as `--tx-in-datum-file`.
     #[arg(long)]
     tx_in_redeemer_file: Vec<PathBuf>,
-    /// Execution units budget for the script-bearing input at the same
-    /// position.  Format: `mem,steps`  (e.g. `1000000,500000000`).
+    /// Execution units budget for the `--tx-in-script-file` with the same
+    /// number.  Format: `mem,steps`  (e.g. `1000000,500000000`).
     #[arg(long)]
     tx_in_execution_units: Vec<String>,
     /// Collateral inputs for Plutus scripts (format: tx_hash#index)
@@ -1934,7 +1933,7 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
 
     let required_signers: Vec<Vec<u8>> = required_signer_hash
         .iter()
-        .map(|s| hex::decode(s).map_err(|e| anyhow::anyhow!("Invalid signer hash: {e}")))
+        .map(|hash| key_file::parse_hash28(hash, None, "--required-signer-hash"))
         .collect::<Result<_>>()?;
 
     let parsed_mint = parse_mint_args(&mint)?;
@@ -1943,9 +1942,10 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
     //
     // The four `--tx-in-script-file`, `--tx-in-datum-file`,
     // `--tx-in-redeemer-file`, and `--tx-in-execution-units` arguments are
-    // matched by position: the i-th occurrence of each corresponds to the i-th
-    // script-bearing `--tx-in`.  cardano-cli uses the same positional pairing
-    // convention.
+    // matched by count: the i-th occurrence of each goes to the i-th `--tx-in`,
+    // whether a script locks that input or not.  cardano-cli gives them to the
+    // `--tx-in` before them, so a command line with a key input first has
+    // another meaning there.
     //
     // Validation: if any script file is given, a matching datum, redeemer, and
     // execution units argument must also be present at the same index.

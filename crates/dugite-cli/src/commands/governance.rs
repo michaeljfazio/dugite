@@ -1247,8 +1247,11 @@ impl GovernanceCmd {
                     // element once).
                     let mut removals: Vec<Vec<u8>> = remove_cc_cold_verification_key_hash
                         .iter()
-                        .map(hex::decode)
-                        .collect::<Result<_, _>>()?;
+                        .map(|hash| {
+                            let option = "--remove-cc-cold-verification-key-hash";
+                            key_file::parse_hash28(hash, None, option)
+                        })
+                        .collect::<Result<_>>()?;
                     removals.sort();
                     removals.dedup();
                     enc.tag(minicbor::data::Tag::new(258))?;
@@ -1270,7 +1273,9 @@ impl GovernanceCmd {
                                 "Invalid add member format: '{entry}'. Expected key_hash,expiry_epoch"
                             );
                         }
-                        additions.insert(hex::decode(parts[0])?, parts[1].parse()?);
+                        let option = "--add-cc-cold-verification-key-hash";
+                        let hash = key_file::parse_hash28(parts[0], None, option)?;
+                        additions.insert(hash, parts[1].parse()?);
                     }
                     enc.map(additions.len() as u64)?;
                     for (hash_bytes, expiry) in &additions {

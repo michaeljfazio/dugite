@@ -46,6 +46,48 @@ fn an_inline_datum_has_the_bytes_of_cardano_cli() {
     assert_eq!(accepted, 69);
 }
 
+/// The whole transaction: the script data hash in the body and the datum and redeemer in the witness
+/// set are over the same bytes, for lists of 0, 1 and 24 elements, nested and in fields and maps.
+#[test]
+fn a_transaction_with_lists_in_datum_and_redeemer_is_that_of_cardano_cli() {
+    let recorded: Value =
+        serde_json::from_str(include_str!("fixtures/plutus_spend/cardano-cli-11.7.json")).unwrap();
+    let params = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/tx-set-encoding/pp.json"
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let cases = recorded["cases"].as_array().unwrap();
+    assert_eq!(cases.len(), 25);
+    for case in cases {
+        let script =
+            json!({"type": case["script"], "description": "", "cborHex": "46450101002499"});
+        let data = |part: &str| &recorded["data"][case[part].as_str().unwrap()];
+        for (name, content) in [
+            ("script", &script),
+            ("datum", data("datum")),
+            ("redeemer", data("redeemer")),
+        ] {
+            std::fs::write(dir.path().join(name), content.to_string()).unwrap();
+        }
+        let args = "--tx-in-script-file script --tx-in-datum-file datum --tx-in-redeemer-file \
+                    redeemer --tx-in-execution-units 22,11 --fee 5";
+        let mut args: Vec<&str> = args.split_whitespace().collect();
+        args.extend(["--protocol-params-file", params, "--tx-out", TX_OUT]);
+        build_raw(dir.path(), &args).unwrap();
+        let ours: Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join("tx")).unwrap()).unwrap();
+        let part = |field: &str| ours[field].as_str().unwrap();
+        // cardano-cli writes [body, witness set, valid, no auxiliary data]
+        let ours = format!(
+            "84{}{}f5f6",
+            part("cborHex"),
+            part("plutusWitnessesCborHex")
+        );
+        assert_eq!(ours, case["tx"].as_str().unwrap(), "{case}");
+    }
+}
+
 /// The datum and the redeemer that go with an input: lists without a length, and chunks of 64
 /// bytes.
 #[test]

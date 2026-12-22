@@ -215,16 +215,31 @@ impl TextEnvelope {
             path: path.display().to_string(),
             source: e,
         })?;
-        serde_json::from_str(&content).map_err(|e| TextEnvelopeError::Json {
+        Self::from_json(&content).map_err(|problem| TextEnvelopeError::Json {
             path: path.display().to_string(),
-            source: e,
+            problem,
+        })
+    }
+
+    /// Parse an envelope's JSON.
+    ///
+    /// The error says where the text is wrong and never repeats any of it: the file may hold a
+    /// signing key, and serde_json's own text quotes the value that it did not expect.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| {
+            let problem = if e.is_data() {
+                "not an object with the strings type, description and cborHex"
+            } else {
+                "not JSON"
+            };
+            format!("{problem}, line {} column {}", e.line(), e.column())
         })
     }
 
     /// Decode the `cborHex` field and unwrap the outer CBOR byte string header,
     /// returning the raw payload bytes.
     pub fn raw_cbor_bytes(&self) -> Result<Vec<u8>, TextEnvelopeError> {
-        let cbor = hex::decode(&self.cbor_hex).map_err(TextEnvelopeError::Hex)?;
+        let cbor = hex::decode(&self.cbor_hex).map_err(|_| TextEnvelopeError::Hex)?;
         Ok(unwrap_cbor_bytestring(&cbor).to_vec())
     }
 
@@ -263,13 +278,10 @@ pub enum TextEnvelopeError {
         path: String,
         source: std::io::Error,
     },
-    /// JSON parse error.
-    Json {
-        path: String,
-        source: serde_json::Error,
-    },
+    /// JSON parse error. `problem` has none of the file's content.
+    Json { path: String, problem: String },
     /// Hex decode error.
-    Hex(hex::FromHexError),
+    Hex,
     /// Envelope type doesn't match expected key type.
     TypeMismatch { expected: String, actual: String },
 }
@@ -278,10 +290,10 @@ impl std::fmt::Display for TextEnvelopeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io { path, source } => write!(f, "failed to read {path}: {source}"),
-            Self::Json { path, source } => {
-                write!(f, "invalid text envelope JSON in {path}: {source}")
+            Self::Json { path, problem } => {
+                write!(f, "invalid text envelope JSON in {path}: {problem}")
             }
-            Self::Hex(e) => write!(f, "invalid cborHex: {e}"),
+            Self::Hex => write!(f, "cborHex is not hex"),
             Self::TypeMismatch { expected, actual } => {
                 write!(
                     f,
@@ -393,6 +405,31 @@ mod small_order_tests {
             vk.verify(b"a completely different message", &sig).is_err(),
             "the same degenerate pair must not verify for a second message either"
         );
+    }
+
+    /// serde_json quotes a value that it did not expect, and here that may be a signing key.
+    #[test]
+    fn an_envelope_error_has_nothing_of_the_file() {
+        let secret = "dummy-dummy-dummy";
+        for text in [
+            format!("\"{secret}\""),
+            format!("[\"{secret}\"]"),
+            format!("{{\"type\":\"\",\"description\":\"\",\"cborHex\":[\"{secret}\"]}}"),
+            format!("{{\"type\":{{\"{secret}\":1}}}}"),
+            format!("{{\"{secret}\":\"{secret}\"}}"),
+            secret.to_owned(),
+        ] {
+            let said = TextEnvelope::from_json(&text).unwrap_err();
+            assert!(!said.contains("dummy"), "{text}: {said}");
+            assert!(said.contains("line 1 column"), "{text}: {said}");
+        }
+        let envelope = TextEnvelope {
+            type_: String::new(),
+            description: String::new(),
+            cbor_hex: "zz".to_owned(),
+        };
+        let error = envelope.raw_cbor_bytes().unwrap_err();
+        assert!(!format!("{error} {error:?}").contains('z'), "{error:?}");
     }
 
     /// The strictness must not cost us real signatures.

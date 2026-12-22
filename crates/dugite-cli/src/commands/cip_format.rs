@@ -57,7 +57,7 @@
 //! cannot read.
 
 use super::key_file::{self, KeyKind};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::{
@@ -193,11 +193,12 @@ fn resolve_file(path: &Path, kind: &KeyKind) -> Result<[u8; 32]> {
     let looks_hex = !trimmed.is_empty()
         && trimmed.len().is_multiple_of(2)
         && trimmed.bytes().all(|b| b.is_ascii_hexdigit());
-    if looks_hex {
+    let key = if looks_hex {
         resolve_hex(trimmed)
     } else {
         kind.parse(trimmed)
-    }
+    };
+    key.with_context(|| path.display().to_string())
 }
 
 /// Resolve the exactly-one-of-three selector shared by `drep` /

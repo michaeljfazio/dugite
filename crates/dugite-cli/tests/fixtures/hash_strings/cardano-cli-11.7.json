@@ -1,0 +1,126 @@
+{
+ "cardano_cli": "cardano-cli 11.7.0.0 - darwin-aarch64 - ghc-9.6 git rev 206291115de9cc2c6661827e60748468062f421b",
+ "hash": "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+ "options": {
+  "--stake-pool-id": {
+   "accepted": [
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jccyhtnv",
+    "POOL1ZYFPX9Q4ZCT3SXG6RVWP68SLYQSJYGEYY5NZW2PF9G4JCCYHTNV",
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191A1B1C1D1E1F202122232425262728292A2B2C"
+   ],
+   "refused": [
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jccyhtnV",
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcdc88kw",
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4je9jr7w7",
+    "pool_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jc763zqa",
+    "pool_vk1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jc2j33zm",
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4sfwq4mv",
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcqgr7sk0y",
+    "pool1ygg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9y4zktqwe9kke",
+    "12131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c00",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcryv25k",
+    " 1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "",
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jccyhtnq"
+   ]
+  },
+  "--drep-key-hash": {
+   "accepted": [
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcryv25k",
+    "DREP1ZYFPX9Q4ZCT3SXG6RVWP68SLYQSJYGEYY5NZW2PF9G4JCRYV25K",
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191A1B1C1D1E1F202122232425262728292A2B2C"
+   ],
+   "refused": [
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcryv25K",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jckcux35",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4je7jclfy",
+    "drep_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jc9rhhav",
+    "drep_vk1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jc3vww4r",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4sd62vuy",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcqgv6r6vv",
+    "drep1ygg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9y4zktqpak643",
+    "12131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c00",
+    "pool1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jccyhtnv",
+    " 1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcryv25q"
+   ]
+  },
+  "--required-signer-hash": {
+   "accepted": [
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191A1B1C1D1E1F202122232425262728292A2B2C"
+   ],
+   "refused": [
+    "addr_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcelzz8y",
+    "ADDR_VKH1ZYFPX9Q4ZCT3SXG6RVWP68SLYQSJYGEYY5NZW2PF9G4JCELZZ8Y",
+    "addr_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcelzz8Y",
+    "addr_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcvrjwzx",
+    "addr_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jeyfkh6k",
+    "addr_vkh_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcesskwx",
+    "addr_vkh_vk1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcag2c5m",
+    "addr_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4sva8kp2",
+    "addr_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcqguvjxpn",
+    "addr_vkh1ygg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9y4zktq3t8xcw",
+    "12131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c00",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcryv25k",
+    " 1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "",
+    "addr_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcelzz8q"
+   ]
+  },
+  "--add-cc-cold-verification-key-hash": {
+   "accepted": [
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191A1B1C1D1E1F202122232425262728292A2B2C"
+   ],
+   "refused": [
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcflt3ms",
+    "CC_COLD1ZYFPX9Q4ZCT3SXG6RVWP68SLYQSJYGEYY5NZW2PF9G4JCFLT3MS",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcflt3mS",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcurma7j",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4je5flyxz",
+    "cc_cold_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jc6gam3u",
+    "cc_cold_vk1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcrtj0d7",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4ssfc3qj",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcqgn2gv4g",
+    "cc_cold1ygg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9y4zktq7davv4",
+    "12131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c00",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcryv25k",
+    " 1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcflt3mq"
+   ]
+  },
+  "--remove-cc-cold-verification-key-hash": {
+   "accepted": [
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191A1B1C1D1E1F202122232425262728292A2B2C"
+   ],
+   "refused": [
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcflt3ms",
+    "CC_COLD1ZYFPX9Q4ZCT3SXG6RVWP68SLYQSJYGEYY5NZW2PF9G4JCFLT3MS",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcflt3mS",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcurma7j",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4je5flyxz",
+    "cc_cold_vkh1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jc6gam3u",
+    "cc_cold_vk1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcrtj0d7",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4ssfc3qj",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcqgn2gv4g",
+    "cc_cold1ygg3yyc5z5tpwxqergd3c8g7ruszzg3rysjjvfeg9y4zktq7davv4",
+    "12131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c00",
+    "drep1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcryv25k",
+    " 1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c",
+    "",
+    "cc_cold1zyfpx9q4zct3sxg6rvwp68slyqsjygeyy5nzw2pf9g4jcflt3mq"
+   ]
+  }
+ }
+}

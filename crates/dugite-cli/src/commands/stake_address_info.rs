@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 
+use super::key_file;
 use anyhow::{bail, Context, Result};
 use dugite_primitives::governance::{encode_drep_cip129, CredKind};
 use dugite_primitives::hash::Hash28;
@@ -26,11 +27,9 @@ impl StakeAddress {
     }
 
     fn parse_bech32(text: &str) -> Option<Self> {
-        let parsed =
-            bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(text).ok()?;
-        let bytes: [u8; 29] = parsed.byte_iter().collect::<Vec<_>>().try_into().ok()?;
+        let (prefix, bytes) = key_file::bech32_strict(text)?;
         let address = Self::from_bytes(&bytes)?;
-        (parsed.hrp().to_lowercase() == address.prefix()).then_some(address)
+        (prefix == address.prefix()).then_some(address)
     }
 
     /// Header `0b111c_nnnn`: `c` is set for a script, `nnnn` is 1 for mainnet and 0 for a

@@ -38,10 +38,10 @@ transaction build-raw` work unchanged.
 
 | Argument | Description |
 |----------|-------------|
-| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) to attach to the most recently specified `--tx-in`. The Nth occurrence pairs with the Nth `--tx-in` by declaration order |
-| `--tx-in-datum-file` | Datum JSON file in the detailed schema, `{"int": 42}`, for the script-bearing input at the same position |
-| `--tx-in-redeemer-file` | Redeemer JSON file (same schema) for the script-bearing input at the same position |
-| `--tx-in-execution-units` | Execution units budget for the script-bearing input, format `mem,steps` |
+| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) for an input. The Nth one goes to the Nth `--tx-in`, see below |
+| `--tx-in-datum-file` | Datum JSON file in the detailed schema, `{"int": 42}`, for the `--tx-in-script-file` with the same number |
+| `--tx-in-redeemer-file` | Redeemer JSON file (same schema) for the `--tx-in-script-file` with the same number |
+| `--tx-in-execution-units` | Execution units budget for the `--tx-in-script-file` with the same number, format `mem,steps` |
 | `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |
@@ -52,6 +52,11 @@ transaction build-raw` work unchanged.
 | `--vote-file` | Vote file to include (Conway governance, can be repeated) |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
+
+**The `--tx-in-*` options are counted, not placed.** The first `--tx-in-script-file` goes to the
+first `--tx-in`, wherever it stands, and so on. Give the inputs that a script locks before all
+others. In cardano-cli the options belong to the `--tx-in` before them, so the same command line can
+mean another input there.
 
 The three `--tx-out-*` options belong to the `--tx-out` before them, as in
 cardano-cli:

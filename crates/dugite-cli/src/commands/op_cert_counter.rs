@@ -6,6 +6,7 @@
 //! number to assume.
 
 use anyhow::{bail, Context, Result};
+use dugite_crypto::keys::TextEnvelope;
 use std::path::Path;
 
 const TYPE: &str = "NodeOperationalCertificateIssueCounter";
@@ -26,20 +27,13 @@ impl IssueCounter {
     }
 
     fn parse(text: &str) -> Result<Self> {
-        #[derive(serde::Deserialize)]
-        struct Envelope {
-            #[serde(rename = "type")]
-            kind: String,
-            #[serde(rename = "description")]
-            _description: String,
-            #[serde(rename = "cborHex")]
-            cbor_hex: String,
+        // The error has none of the file's content: it may be the cold signing key by mistake.
+        let envelope = TextEnvelope::from_json(text).map_err(|problem| anyhow::anyhow!(problem))?;
+        if envelope.type_ != TYPE {
+            bail!("expected type {TYPE}, found {}", envelope.type_);
         }
-        let envelope: Envelope = serde_json::from_str(text)?;
-        if envelope.kind != TYPE {
-            bail!("expected type {TYPE}, found {}", envelope.kind);
-        }
-        let cbor = hex::decode(&envelope.cbor_hex).context("cborHex")?;
+        let cbor =
+            hex::decode(&envelope.cbor_hex).map_err(|_| anyhow::anyhow!("cborHex is not hex"))?;
         let mut d = minicbor::Decoder::new(&cbor);
         if d.array()? != Some(2) {
             bail!("expected the CBOR list [number, cold key]");

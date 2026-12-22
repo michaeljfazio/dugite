@@ -215,6 +215,8 @@ pub(crate) const BYRON_GENESIS_TYPES: &[&str] = &[BYRON_GENESIS_VKEY];
 /// The one place where a key file is read: its type, one of `accepted`, and the key.
 ///
 /// The payload is one CBOR byte string of the length that the type has, and nothing after it.
+///
+/// No error repeats anything of the file but the envelope's `type`: it may be a signing key.
 pub(crate) fn read_key(path: &Path, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("cannot read the key file {}", path.display()))?;
@@ -222,7 +224,8 @@ pub(crate) fn read_key(path: &Path, accepted: &[&str]) -> Result<(String, Vec<u8
 }
 
 fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
-    let envelope: TextEnvelope = serde_json::from_str(text).context("not a key envelope")?;
+    let envelope = TextEnvelope::from_json(text)
+        .map_err(|problem| anyhow::anyhow!("not a key envelope: {problem}"))?;
     let kind = envelope.type_;
     if !accepted.contains(&kind.as_str()) {
         let note = if kind.contains("SigningKey") && kind.ends_with("_bip32") {
@@ -235,7 +238,8 @@ fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
             accepted.join(" or ")
         );
     }
-    let cbor = hex::decode(&envelope.cbor_hex).context("cborHex")?;
+    let cbor =
+        hex::decode(&envelope.cbor_hex).map_err(|_| anyhow::anyhow!("cborHex is not hex"))?;
     let mut decoder = minicbor::Decoder::new(&cbor);
     let key = decoder.bytes().context("cborHex is not a byte string")?;
     if decoder.position() != cbor.len() {
@@ -296,9 +300,8 @@ impl KeyKind {
                 prefixes.join(" or ")
             ),
             (Err(_), prefixes) => {
-                let (prefix, bytes) = bech32::decode(text)
-                    .map_err(|e| anyhow::anyhow!("a key that is neither hex nor bech32: {e}"))?;
-                let prefix = prefix.to_lowercase();
+                let (prefix, bytes) =
+                    bech32_strict(text).context("a key that is neither hex nor bech32")?;
                 if !prefixes.contains(&prefix.as_str()) {
                     bail!(
                         "a key with the bech32 prefix {prefix}, expected {}",
@@ -323,6 +326,23 @@ impl KeyKind {
     }
 }
 
+/// Decode BIP-173 bech32 (not bech32m), as the Haskell `bech32` library
+/// cardano-api uses does. Returns the lower-cased HRP and the data.
+///
+/// The data must re-encode to the same string: that refuses non-zero
+/// padding bits and surplus padding, which cardano-cli 11.7.0.0 refuses
+/// with `invalid address` (golden `badaddr/nonzero-padding`) but the
+/// `bech32` crate's byte iterator silently drops.
+pub(crate) fn bech32_strict(s: &str) -> Option<(String, Vec<u8>)> {
+    let c = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(s).ok()?;
+    let bytes: Vec<u8> = c.byte_iter().collect();
+    let again = bech32::encode::<bech32::Bech32>(c.hrp(), &bytes).ok()?;
+    if again != s.to_ascii_lowercase() {
+        return None;
+    }
+    Some((c.hrp().as_str().to_ascii_lowercase(), bytes))
+}
+
 /// A key or script hash in a `STRING` option: 28 bytes in hex, or in bech32 with `prefix` where
 /// cardano-cli takes that.
 pub(crate) fn parse_hash28(text: &str, prefix: Option<&str>, option: &str) -> Result<Vec<u8>> {
@@ -330,9 +350,9 @@ pub(crate) fn parse_hash28(text: &str, prefix: Option<&str>, option: &str) -> Re
         (Ok(bytes), _) => bytes,
         (Err(e), None) => bail!("{option} takes a hash in hex: {e}"),
         (Err(_), Some(expected)) => {
-            let (found, bytes) = bech32::decode(text)
-                .map_err(|e| anyhow::anyhow!("{option}: neither hex nor bech32: {e}"))?;
-            if found.to_lowercase() != expected {
+            let (found, bytes) =
+                bech32_strict(text).with_context(|| format!("{option}: neither hex nor bech32"))?;
+            if found != expected {
                 bail!("{option}: the bech32 prefix is {found}, expected {expected}");
             }
             bytes

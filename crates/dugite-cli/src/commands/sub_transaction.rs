@@ -30,8 +30,8 @@
 //! it: dugite-cli writes nothing rather than an output that could differ from
 //! cardano-cli's.
 
-use super::key_file;
-use anyhow::{anyhow, bail, Result};
+use super::key_file::{self, bech32_strict};
+use anyhow::{anyhow, bail, Context, Result};
 use minicbor::data::Type;
 use minicbor::{Decoder, Encoder};
 use std::collections::BTreeMap;
@@ -614,28 +614,13 @@ fn parse_u64(flag: &str, s: &str) -> Result<u64> {
         .map_err(|_| anyhow!("{flag}: '{s}' is not a non-negative integer"))
 }
 
-/// Payment key hash of a `--guard-verification-key[-file]`.
-fn payment_vkey_hash(vk: &[u8]) -> Vec<u8> {
-    dugite_primitives::hash::blake2b_224(vk).as_bytes().to_vec()
-}
-
 fn guard_vkey_file(path: &str) -> Result<Vec<u8>> {
     Ok(key_file::GUARD.read_hash(Path::new(path))?.to_vec())
 }
 
 fn guard_vkey_inline(s: &str) -> Result<Vec<u8>> {
-    let raw = if let Some((hrp, data)) = bech32_strict(s) {
-        if hrp != "addr_vk" {
-            bail!("--guard-verification-key: expected an addr_vk bech32 key");
-        }
-        data
-    } else {
-        hex::decode(s).map_err(|e| anyhow!("--guard-verification-key: {e}"))?
-    };
-    if raw.len() != 32 {
-        bail!("--guard-verification-key: a payment verification key is 32 bytes");
-    }
-    Ok(payment_vkey_hash(&raw))
+    let hash = key_file::GUARD.parse_hash(s);
+    Ok(hash.context("--guard-verification-key")?.to_vec())
 }
 
 fn parse_build_raw(args: &[String]) -> Result<BuildRaw> {
@@ -754,23 +739,6 @@ fn parse_value(s: &str) -> Result<(u64, MultiAsset)> {
     }
     assets.retain(|_, m| !m.is_empty());
     Ok((coin, assets))
-}
-
-/// Decode BIP-173 bech32 (not bech32m), as the Haskell `bech32` library
-/// cardano-api uses does. Returns the lower-cased HRP and the data.
-///
-/// The data must re-encode to the same string: that refuses non-zero
-/// padding bits and surplus padding, which cardano-cli 11.7.0.0 refuses
-/// with `invalid address` (golden `badaddr/nonzero-padding`) but the
-/// `bech32` crate's byte iterator silently drops.
-fn bech32_strict(s: &str) -> Option<(String, Vec<u8>)> {
-    let c = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32>(s).ok()?;
-    let bytes: Vec<u8> = c.byte_iter().collect();
-    let again = bech32::encode::<bech32::Bech32>(c.hrp(), &bytes).ok()?;
-    if again != s.to_ascii_lowercase() {
-        return None;
-    }
-    Some((c.hrp().as_str().to_ascii_lowercase(), bytes))
 }
 
 /// cardano-cli's optparse error for an address its parser rejects.
