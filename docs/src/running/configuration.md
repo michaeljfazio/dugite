@@ -194,7 +194,7 @@ the upstream defaults.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `CheckpointsFile` | string | none | Path to a lightweight-checkpoints JSON file (`{"checkpoints":[{"blockNo":N,"hash":"<hex>"},...]}`), resolved relative to the config file's directory. dugite loads and hash-checks the file but does **not** enforce it yet (cardano-node rejects a header whose block number is checkpointed and whose hash differs); startup logs a warning saying so |
+| `CheckpointsFile` | string | none | Path to a lightweight-checkpoints JSON file (`{"checkpoints":[{"blockNo":N,"hash":"<hex>"},...]}`), resolved relative to the config file's directory. A header whose block number is listed and whose hash differs is refused, in every era and in both consensus modes, and the peer that sent it is disconnected, as in cardano-node. The mainnet and preview configs ship cardano-node's file. An unreadable or malformed file, or a duplicate block number, is a fatal startup error |
 | `CheckpointsFileHash` | string | none | Blake2b-256 hex of the checkpoints file bytes. A mismatch is a fatal startup error |
 
 ### Connection Management

@@ -1063,7 +1063,8 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
                       ({\"checkpoints\":[{\"blockNo\":N,\"hash\":hex},...]}). \
                       Resolved relative to the config file's directory. When present, \
                       the node enforces every listed checkpoint on header validation in \
-                      both Praos and Genesis consensus modes — a mismatch is fatal. \
+                      both Praos and Genesis consensus modes: a header with another \
+                      hash is refused and its peer disconnected. \
                       A hash mismatch with CheckpointsFileHash is also a fatal startup error.",
         tuning_hint: "Leave empty unless you are using a known-good checkpoint list to \
                       speed up or harden initial sync. A wrong checkpoint will prevent \
