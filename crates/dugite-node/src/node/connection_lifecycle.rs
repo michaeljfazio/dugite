@@ -2665,7 +2665,9 @@ impl ConnectionLifecycleManager {
         for cid in dead_cids {
             let addr = cid.remote;
 
+            let mut was_hot = false;
             if let Some(mut conn) = self.take_connection(&cid) {
+                was_hot = conn.has_hot_protocols();
                 // Best-effort shutdown (mux is already dead, but clean up tasks).
                 conn.shutdown().await;
             }
@@ -2697,7 +2699,14 @@ impl ConnectionLifecycleManager {
                 peer_manager.peer_failed(&addr);
                 warn!(%cid, "removed dead connection (last to peer) — recording peer failure for backoff");
             } else {
-                warn!(%cid, "removed dead connection (peer still has another)");
+                warn!(%cid, was_hot, "removed dead connection (peer still has another)");
+                // Its hot protocols have ended with it, asked to or not:
+                // `settle_clean_ends` makes the peer warm on the other one.
+                // cardano-node has no such case. Its governor knows one
+                // connection per peer, whose loss makes the peer cold.
+                if let Some(end) = self.clean_ends.get(&addr).filter(|_| was_hot) {
+                    end.stop.cancel();
+                }
             }
         }
         self.settle_clean_ends(peer_manager).await;
