@@ -263,6 +263,71 @@ async fn a_restart_ranks_tips_whatever_version_they_state() {
     assert!(wrong.is_empty(), "{wrong:?}");
 }
 
+/// The first block to arrive after a restart is compared with a tip that was only
+/// read from disk: the same rules hold.
+#[tokio::test]
+async fn a_tip_read_from_disk_is_compared_like_any_other() {
+    let mut wrong = Vec::new();
+    for major in STATED {
+        for at in [-6i32, -5, 5, 6] {
+            let r = root();
+            let a = block(Era::Conway, r.hash, 1, 50, 2, 0x80, major);
+            let net = Net::on(reopened_with(&[&r, &a]));
+            assert_eq!(net.tip().await, a.hash);
+            let b = block(Era::Conway, r.hash, 1, (50 + at) as u32, 3, 0x10, 9);
+            net.submit(&b).await;
+            let expected = at.abs() <= 5;
+            if (net.tip().await == b.hash) != expected {
+                wrong.push((major, at, expected));
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "(major, distance, should switch): {wrong:?}"
+    );
+}
+
+/// Bytes that do not decode give no view. Such a tip never wins a tie: at a
+/// restart the tip that decodes is taken, whichever is enumerated first, and a
+/// tip we already have stays. A longer chain still wins by its stored length.
+#[tokio::test]
+async fn a_tip_that_does_not_decode_never_wins_a_tie() {
+    let r = root();
+    let good = block(Era::Conway, r.hash, 1, 50, 2, 0x80, 9);
+    assert!(good.hash > Hash32::from_bytes([1; 32]) && good.hash < Hash32::from_bytes([0xff; 32]));
+    for bad_hash in [Hash32::from_bytes([1; 32]), Hash32::from_bytes([0xff; 32])] {
+        let store_bad = |db: &mut ChainDB, block_no: u64| {
+            db.add_block(
+                bad_hash,
+                SlotNo(good.slot),
+                BlockNo(block_no),
+                r.hash,
+                vec![0],
+            )
+            .unwrap()
+        };
+        let dir = reopened_with(&[&r, &good]);
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        store_bad(&mut db, good.block_no);
+        drop(db);
+        let net = Net::on(dir);
+        assert_eq!(net.tip().await, good.hash, "at a restart");
+
+        // Ours does not decode: a new block of the same length does not replace it.
+        let dir = reopened_with(&[&r]);
+        let mut db = ChainDB::open(dir.path()).unwrap();
+        assert!(store_bad(&mut db, good.block_no));
+        drop(db);
+        let net = Net::on(dir);
+        assert_eq!(net.submit(&good).await, AddBlockResult::StoredAsFork);
+        assert_eq!(net.tip().await, bad_hash);
+        let next = block(Era::Conway, good.hash, 2, 60, 2, 0x80, 9);
+        net.submit(&next).await;
+        assert_eq!(net.tip().await, next.hash, "a longer chain replaces it");
+    }
+}
+
 /// A Byron epoch boundary block.
 fn boundary(parent: Hash32, epoch: u32, block_no: u32) -> Fixture {
     // [0, [[magic, prev, proof, [epoch, [number]], [{}]], [], [{}]]]

@@ -474,7 +474,7 @@ async fn run_selection_pass(
 
     // Whether the chain ending in `cand` beats the one ending in `best`. The block
     // numbers decide first; between chains of equal length the `SelectView`s do.
-    // When a view is missing, `best` stands.
+    // When a stored block does not decode there is no view, and `best` stands.
     //
     // `preferring` picks one of the two comparisons Haskell uses
     // (ouroboros-consensus 5.5.0.0):
@@ -484,7 +484,12 @@ async fn run_selection_pass(
     //    `compareAnchoredFragments` (`Util/AnchoredFragment.hs`), which is the
     //    total `Ord`: `comparePraos UnrestrictedVRFTiebreaker`. The restricted
     //    relation is not transitive, so it cannot order a set.
-    fn beats(best: (&Hash32, u64), cand: (&Hash32, u64), db: &ChainDB, preferring: bool) -> bool {
+    fn beats(
+        best: (&Hash32, u64),
+        cand: (&Hash32, u64),
+        db: &mut ChainDB,
+        preferring: bool,
+    ) -> bool {
         if cand.1 != best.1 {
             return cand.1 > best.1;
         }
@@ -492,9 +497,9 @@ async fn run_selection_pass(
             return false;
         };
         if preferring {
-            best.prefers(cand)
+            best.prefers(&cand)
         } else {
-            best.compare(cand) == std::cmp::Ordering::Less
+            best.compare(&cand) == std::cmp::Ordering::Less
         }
     }
 
@@ -506,7 +511,9 @@ async fn run_selection_pass(
             .into_iter()
             .filter(
                 |(h, bn, _)| match (prefer_praos, current_tip_hash.as_ref()) {
-                    (true, Some(cur)) => beats((cur, current_tip_block_no), (h, bn.0), &db, true),
+                    (true, Some(cur)) => {
+                        beats((cur, current_tip_block_no), (h, bn.0), &mut db, true)
+                    }
                     _ => bn.0 > current_tip_block_no,
                 },
             )
@@ -527,7 +534,7 @@ async fn run_selection_pass(
     fn pick_best(
         cands: &[(Hash32, BlockNo, SlotNo)],
         incumbent: Option<Hash32>,
-        db: &ChainDB,
+        db: &mut ChainDB,
     ) -> Option<usize> {
         if cands.is_empty() {
             return None;
@@ -556,7 +563,7 @@ async fn run_selection_pass(
     }
 
     let mut remaining = preferred;
-    while let Some(i) = pick_best(&remaining, incumbent, &db) {
+    while let Some(i) = pick_best(&remaining, incumbent, &mut db) {
         let (fork_hash, fork_bn, fork_slot) = remaining.remove(i);
         info!(
             fork_hash = %fork_hash.to_hex(),

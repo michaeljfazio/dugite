@@ -1020,12 +1020,36 @@ impl VolatileDB {
         self.add_block_gated(hash, slot, block_no, prev_hash, cbor, allow_extend)
     }
 
-    /// The view kept when the block was stored.
+    /// What the chain order reads from a stored block: the view kept when it was
+    /// stored, else (after a restart) decoded from its bytes now and kept. Only
+    /// tips of equal length are ever asked for, so opening a full volatile window
+    /// decodes none of the blocks below them.
     ///
-    /// `None` for a block stored without one (`add_block`, or before a restart),
-    /// for ImmutableDB blocks, and for blocks that have been GC'd.
-    pub fn cached_view(&self, hash: &Hash32) -> Option<&SelectView> {
-        self.views.get(hash)
+    /// `None` if the block is not stored here or its bytes do not decode. The
+    /// second is logged, because the caller then cannot break a tie by the rules.
+    pub fn view_of(&mut self, hash: &Hash32) -> Option<SelectView> {
+        if let Some(view) = self.views.get(hash) {
+            return Some(view.clone());
+        }
+        let block = self.blocks.get(hash)?;
+        match dugite_serialization::decode_block_minimal(&block.cbor) {
+            Ok(decoded) => {
+                let view = SelectView::of_block(&decoded);
+                self.views.insert(*hash, view.clone());
+                Some(view)
+            }
+            Err(e) => {
+                warn!(
+                    hash = %hash.to_hex(),
+                    slot = block.slot,
+                    block_no = block.block_no,
+                    error = %e,
+                    "VolatileDB: a stored block does not decode; it cannot win against \
+                     a chain of the same length"
+                );
+                None
+            }
+        }
     }
 
     /// Internal block insertion (no WAL write).
@@ -2307,24 +2331,15 @@ impl VolatileDB {
         })
     }
 
-    /// The view of a stored block: the kept one, else decoded from its bytes.
-    /// `None` if the bytes do not decode.
-    fn view_of(&self, hash: &Hash32) -> Option<SelectView> {
-        if let Some(view) = self.views.get(hash) {
-            return Some(view.clone());
-        }
-        dugite_serialization::decode_block_minimal(&self.blocks.get(hash)?.cbor)
-            .ok()
-            .map(|b| SelectView::of_block(&b))
-    }
-
     /// Whether the chain ending in `cand` ranks above the one ending in `best`,
     /// for two tips of the same block number. Recovery has no current chain, so
-    /// this is the ranking of candidates, `compareAnchoredFragments`.
-    fn ranks_above(&self, cand: &Hash32, best: &Hash32) -> bool {
+    /// this is the ranking of candidates, `compareAnchoredFragments`. A tip that
+    /// does not decode ranks below one that does: it could not be applied.
+    fn ranks_above(&mut self, cand: &Hash32, best: &Hash32) -> bool {
         match (self.view_of(best), self.view_of(cand)) {
             (Some(best), Some(cand)) => best.compare(&cand) == std::cmp::Ordering::Less,
-            _ => false,
+            (None, Some(_)) => true,
+            (_, None) => false,
         }
     }
 
@@ -5100,7 +5115,7 @@ mod tests {
 
     /// The restart path itself. The blocks are real Conway blocks that differ only
     /// in the fields `comparePraos` reads, written to a WAL and read back through
-    /// `VolatileDB::open`: the header cache is empty after a restart, so the order
+    /// `VolatileDB::open`: no view is kept across a restart, so the order
     /// comes from decoding the stored CBOR. Two pools, one parent, one height;
     /// the lower VRF block has the LARGER hash and arrives second, so neither
     /// the enumeration order of a full tie nor arrival order yields it: only
@@ -5132,10 +5147,6 @@ mod tests {
             );
         }
         let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
-        assert!(
-            db.cached_view(&low.hash).is_none(),
-            "no cached view after a restart"
-        );
         assert_eq!(
             db.get_tip().map(|t| t.1),
             Some(low.hash),

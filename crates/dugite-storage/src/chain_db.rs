@@ -615,9 +615,13 @@ impl ChainDB {
             .map(|b| (SlotNo(b.slot), BlockNo(b.block_no), b.prev_hash))
     }
 
-    /// What the chain order reads from a VolatileDB block.
-    pub fn volatile_view(&self, hash: &BlockHeaderHash) -> Option<&dugite_consensus::SelectView> {
-        self.volatile.cached_view(hash)
+    /// What the chain order reads from a VolatileDB block, see
+    /// [`VolatileDB::view_of`].
+    pub fn volatile_view(
+        &mut self,
+        hash: &BlockHeaderHash,
+    ) -> Option<dugite_consensus::SelectView> {
+        self.volatile.view_of(hash)
     }
 
     /// Store multiple blocks in a batch (all go to VolatileDB).
