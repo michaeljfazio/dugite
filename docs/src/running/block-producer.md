@@ -118,7 +118,25 @@ dugite-node run \
 
 When all three arguments are provided, the node enters block production mode. Without them, it operates as a relay-only node.
 
-`StartAsNonProducingNode: true` in the config keeps the node from forging even when all three are given. This is cardano-node's setting for a standby producer. The credentials are still loaded and checked at startup, so a broken key file is still refused. Unlike cardano-node, dugite does not switch forging on or off on SIGHUP: changing the setting takes a restart.
+### Standby Producers: Switching Forging with SIGHUP
+
+`StartAsNonProducingNode: true` in the config starts the node without forging even when all three are given. This is cardano-node's setting for a standby producer. The credentials are still loaded and checked at startup, so a broken key file is still refused.
+
+> **Warning: any `SIGHUP` starts a standby whose credential files are in place.** It does not matter why the signal was sent: a topology change, a log-level change and `Ctrl+R` in `dugite-config` all start it forging, and two nodes then forge for one pool. Keep a standby's key files somewhere else until it should forge. `StartAsNonProducingNode` does not prevent this: it is read at startup only, so setting it to `true` and sending `SIGHUP` does not stop a producer either.
+>
+> **Do not send `SIGHUP` while the node is still starting.** Until startup has finished (snapshot load and replay can take many minutes) dugite does not handle the signal, and it ends the process. cardano-node handles it from early in startup; dugite does not yet.
+
+As in cardano-node, every `SIGHUP` re-reads the three credential files from the paths given on the command line:
+
+| Credential files at the SIGHUP | Result |
+|--------------------------------|--------|
+| All present and valid | Forging is **enabled** with what was read, on a standby too |
+| Any one missing | Forging is **disabled** |
+| Present but unreadable, malformed or mismatched | Nothing changes; the error is logged |
+
+To demote a producer, move, rename or delete one of the files, send `SIGHUP`, and wait for `block forging is disabled` in the log. From that line on the node runs no leadership check and forges no block, one in progress included. To promote a standby, put the files in place and send `SIGHUP`. A rotated KES key and certificate are picked up the same way.
+
+`dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. If `dugite_forging_stopped` is 1, the node stopped forging after a chain-selection outcome it cannot handle; a `SIGHUP` does not resume it and logs an error saying so. Restart the node.
 
 An optional fourth flag, `--shelley-cold-key <FILE>`, points at the cold *signing* key and is used only to derive the pool ID for logging and the `dugite_pool_id_info` metric. It is not required for forging — and on a properly secured setup the cold key lives on an air-gapped machine, so most operators leave it unset.
 

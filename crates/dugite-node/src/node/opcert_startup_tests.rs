@@ -14,7 +14,7 @@ use super::era_tag_tests::{shelley_genesis_json, try_build_node_with_credentials
 use super::NodeConfig;
 
 /// CBOR byte string holding `data` (all lengths here are under 65536).
-fn cbor_bytes(data: &[u8]) -> Vec<u8> {
+pub(super) fn cbor_bytes(data: &[u8]) -> Vec<u8> {
     let mut out = match data.len() {
         n @ 0..=23 => vec![0x40 | n as u8],
         n @ 24..=255 => vec![0x58, n as u8],
@@ -27,7 +27,7 @@ fn cbor_bytes(data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn text_envelope(dir: &Path, name: &str, type_: &str, cbor: &[u8]) -> PathBuf {
+pub(super) fn text_envelope(dir: &Path, name: &str, type_: &str, cbor: &[u8]) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(
         &path,
@@ -107,7 +107,7 @@ fn start(credentials: impl FnOnce(&Path) -> [PathBuf; 3]) -> anyhow::Result<bool
         config,
         Some(credentials),
     )
-    .map(|node| node.block_producer.is_some())
+    .map(|node| node.forging.is_enabled())
 }
 
 /// A certificate that names the supplied KES key: the node starts and forges.

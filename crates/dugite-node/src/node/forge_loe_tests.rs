@@ -372,7 +372,7 @@ async fn praos_mode_forged_blocks_past_k_are_adopted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn presyncing_a_fetched_block_past_k_is_stored_and_not_adopted() {
     let (mut h, tip) = producer().await;
-    h.node.block_producer = None;
+    h.node.forging.replace(None).await;
     publish_loe(&h, presyncing_loe(&h).await);
 
     let Point::Specific(_, mut prev) = h.ledger_tip_point().await else {
@@ -777,6 +777,7 @@ async fn a_forge_outcome_with_no_handling_stops_forging() {
         "nothing is forged after an unhandled outcome"
     );
     assert_eq!(h.chain_db_tip_point().await, before);
+    assert_eq!(counter(&h.node.metrics.is_block_producer), 0);
 }
 
 /// The fork-switch verdict when the replay left the ledger off the ChainDB

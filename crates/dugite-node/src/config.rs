@@ -531,7 +531,8 @@ pub struct NodeConfig {
     /// "true suppresses block production even with credentials present".
     /// cardano-node 11.2.3 `Run.hs` L262-266 starts with
     /// `DisabledBlockForging` when it is set. The credentials are still
-    /// loaded and checked, so a broken key file is still refused.
+    /// loaded and checked, so a broken key file is still refused. It applies at
+    /// startup only: a SIGHUP enables forging (see `node::forging_control`).
     #[serde(default)]
     pub start_as_non_producing_node: bool,
 
@@ -1282,6 +1283,24 @@ impl NodeConfig {
         self.network_magic.unwrap_or_else(|| self.network.magic())
     }
 
+    /// The Dijkstra genesis file and hash cardano-node reads: neither, unless
+    /// `ExperimentalHardForksEnabled` is on (cardano-node 11.2.4
+    /// `Configuration/POM.hs` L361):
+    ///
+    /// ```text
+    /// (if npcExperimentalHardForksEnabled hfp then Just <$> parseDijkstraProtocol v else pure Nothing)
+    /// ```
+    ///
+    /// cardano-node's own `testnet-template-config.json` names a file with the
+    /// flag off. Everything that reads these two keys goes through here.
+    pub fn dijkstra_genesis(&self) -> (&Option<String>, &Option<String>) {
+        if self.experimental_hard_forks_enabled {
+            (&self.dijkstra_genesis_file, &self.dijkstra_genesis_hash)
+        } else {
+            (&None, &None)
+        }
+    }
+
     /// Resolve effective peer sharing setting.
     ///
     /// If `peer_sharing` is explicitly set in the config, returns that value.
@@ -1355,6 +1374,7 @@ impl NodeConfig {
             self.sync_target_number_of_known_big_ledger_peers,
         )?;
 
+        let (dijkstra_file, dijkstra_hash) = self.dijkstra_genesis();
         let genesis_files: &[(&str, &Option<String>, &Option<String>)] = &[
             ("Byron", &self.byron_genesis_file, &self.byron_genesis_hash),
             (
@@ -1372,11 +1392,7 @@ impl NodeConfig {
                 &self.conway_genesis_file,
                 &self.conway_genesis_hash,
             ),
-            (
-                "Dijkstra",
-                &self.dijkstra_genesis_file,
-                &self.dijkstra_genesis_hash,
-            ),
+            ("Dijkstra", dijkstra_file, dijkstra_hash),
         ];
 
         for (era, file_opt, hash_opt) in genesis_files {
@@ -1870,9 +1886,37 @@ mod tests {
         );
     }
 
+    /// With `ExperimentalHardForksEnabled` off cardano-node parses neither
+    /// Dijkstra key (`POM.hs` L361): a missing file, a wrong hash and a string
+    /// that is no hash are all passed over.
+    #[test]
+    fn the_dijkstra_genesis_keys_are_not_checked_with_experimental_hard_forks_off() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("dijkstra.json"), "{ not json").unwrap();
+        let wrong = "00".repeat(32);
+        for (file, hash) in [
+            ("absent.json", None),
+            ("dijkstra.json", Some(wrong.as_str())),
+            ("dijkstra.json", Some("deadbeef")),
+        ] {
+            let mut config = NodeConfig {
+                dijkstra_genesis_file: Some(file.to_string()),
+                dijkstra_genesis_hash: hash.map(str::to_string),
+                ..NodeConfig::default()
+            };
+            config
+                .validate(dir.path())
+                .unwrap_or_else(|e| panic!("{file} {hash:?}: {e:#}"));
+            config.experimental_hard_forks_enabled = true;
+            let err = config.validate(dir.path()).expect_err(file).to_string();
+            assert!(err.contains("Dijkstra genesis"), "{file} {hash:?}: {err}");
+        }
+    }
+
     #[test]
     fn test_validate_invalid_dijkstra_genesis_hash() {
         let config = NodeConfig {
+            experimental_hard_forks_enabled: true,
             dijkstra_genesis_hash: Some("deadbeef".to_string()),
             ..NodeConfig::default()
         };
@@ -1886,6 +1930,7 @@ mod tests {
     #[test]
     fn test_validate_missing_dijkstra_genesis_file() {
         let config = NodeConfig {
+            experimental_hard_forks_enabled: true,
             dijkstra_genesis_file: Some("nonexistent-dijkstra-genesis.json".to_string()),
             ..NodeConfig::default()
         };
