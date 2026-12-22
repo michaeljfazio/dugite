@@ -272,8 +272,11 @@ fn free_addr() -> SocketAddr {
 }
 
 /// Run a node with no configured peers, and `peers` against it.
-pub(super) fn with_node<F, Fut>(name: &'static str, configure: fn(&mut NodeConfig), peers: F)
-where
+pub(super) fn with_node<F, Fut>(
+    name: &'static str,
+    configure: impl FnOnce(&mut NodeConfig) + Send + 'static,
+    peers: F,
+) where
     F: FnOnce(Target) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
 {

@@ -420,6 +420,57 @@ mod tests {
         (channel, egress_rx, ingress_tx)
     }
 
+    /// Drive a server to the state after `replies`, then say nothing. Returns
+    /// how long it waited, or `None` if it was still waiting after an hour.
+    async fn silence_after(replies: Vec<TxSubmissionMessage>) -> Option<u64> {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let server = tokio::spawn(async move {
+            TxSubmissionServer::run(
+                &mut channel,
+                |_| false,
+                id_of,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Accepted },
+            )
+            .await
+        });
+        for reply in replies {
+            ingress_tx
+                .send(Bytes::from(encode_message(&reply)))
+                .await
+                .unwrap();
+            egress_rx.recv().await.expect("the next request");
+        }
+        let start = tokio::time::Instant::now();
+        match tokio::time::timeout(std::time::Duration::from_secs(3600), server).await {
+            Ok(end) => {
+                assert!(end.unwrap().is_err());
+                Some(start.elapsed().as_secs())
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// `timeLimitsTxSubmission2` (ouroboros-network 2.1.1.0
+    /// `TxSubmission2/Codec.hs` L83-87): `StTxs` has 10 s, a blocking
+    /// `StTxIds` no limit. (A non-blocking request is never sent while
+    /// everything held is acknowledged at once.)
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_that_withholds_requested_txs_is_given_10_seconds() {
+        let ids = TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
+            era_id: 6,
+            tx_id: padded(b"tx"),
+            size_in_bytes: 2,
+        }]);
+        assert_eq!(
+            silence_after(vec![TxSubmissionMessage::MsgInit, ids]).await,
+            Some(10)
+        );
+        assert_eq!(
+            silence_after(vec![TxSubmissionMessage::MsgInit]).await,
+            None
+        );
+    }
+
     #[tokio::test]
     async fn server_blocking_mode_matches_haskell_invariants() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
