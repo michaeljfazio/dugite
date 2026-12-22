@@ -456,6 +456,12 @@ fn leadership_schedule_prints_what_cardano_cli_prints() {
             Some("--output-text"),
             "current.txt",
         ),
+        (
+            LEADER_POOL_HEX,
+            "--current",
+            Some("--output-yaml"),
+            "current.yaml",
+        ),
         (LEADER_POOL_HEX, "--next", None, "next.json"),
         (
             LEADER_POOL_BECH32,
@@ -464,6 +470,12 @@ fn leadership_schedule_prints_what_cardano_cli_prints() {
             "next.json",
         ),
         (LEADER_POOL_HEX, "--next", Some("--output-text"), "next.txt"),
+        (
+            LEADER_POOL_HEX,
+            "--next",
+            Some("--output-yaml"),
+            "next.yaml",
+        ),
     ] {
         let mut args = vec!["--stake-pool-id", pool, epoch];
         args.extend(format);
@@ -512,6 +524,8 @@ fn leadership_schedule_covers_the_epoch_from_its_first_slot_to_its_last() {
 #[test]
 fn leadership_schedule_takes_the_pool_from_its_cold_key() {
     const COLD_KEY: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    const COLD_KEY_BECH32: &str =
+        "pool_vk16adfsqvzky9t042tlmfujeq88g8wzuhnm2nzxfd0qgdx3ac82ydq4ar4y4";
     const POOL: &str = "35dedd2982a03cf39e7dce03c839994ffdec2ec6b04f1cf2d40e61a3";
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("cold.vkey");
@@ -523,7 +537,14 @@ fn leadership_schedule_takes_the_pool_from_its_cold_key() {
         ),
     )
     .unwrap();
-    for selector in [["--cold-verification-key-file", file.to_str().unwrap()]] {
+    // An extended key is the key and its chain code; the pool id is the key's alone.
+    let extended = format!("{COLD_KEY}{}", "07".repeat(32));
+    for selector in [
+        ["--cold-verification-key-file", file.to_str().unwrap()],
+        ["--stake-pool-verification-key", COLD_KEY],
+        ["--stake-pool-verification-key", COLD_KEY_BECH32],
+        ["--stake-pool-verification-extended-key", &extended],
+    ] {
         for (epoch, expected) in [("--current", "current.json"), ("--next", "next.json")] {
             let args = [selector[0], selector[1], epoch];
             let (output, asked) = leadership_schedule(&args, |script| {
@@ -662,6 +683,7 @@ fn leadership_schedule_needs_an_epoch_choice() {
 fn leadership_schedule_refuses_two_formats_or_two_pools() {
     for (first, second) in [
         (vec!["--output-json"], vec!["--output-text"]),
+        (vec!["--output-text"], vec!["--output-yaml"]),
         (
             vec!["--stake-pool-id", LEADER_POOL_HEX],
             vec!["--cold-verification-key-file", "cold.vkey"],

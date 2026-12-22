@@ -184,7 +184,7 @@ dugite-cli query leadership-schedule \
   --current
 ```
 
-Required: `--genesis` (Shelley genesis path) and `--vrf-signing-key-file`. Identify the pool with either `--stake-pool-id` or `--cold-verification-key-file`. Choose the epoch with `--current` or `--next`; one of them is required. Output defaults to JSON; use `--output-text` for the human-readable table, and `--out-file` to write to disk.
+Required: `--genesis` (Shelley genesis path) and `--vrf-signing-key-file`. Identify the pool with `--stake-pool-id`, `--cold-verification-key-file` or `--stake-pool-verification-key`. Choose the epoch with `--current` or `--next`; one of them is required. Output defaults to JSON; use `--output-text` for the human-readable table or `--output-yaml`, and `--out-file` to write to disk.
 
 This outputs all slots where your pool is elected to produce a block in the given epoch. The nonce, epoch boundaries, and stake distribution are read from the node — they are not passed as flags.
 
@@ -198,6 +198,10 @@ distribution are fixed. Before that the command exits with an error that says wh
   of the end of the epoch (172,800 on mainnet and preprod). The message gives the slot to wait
   for.
 - `Candidate nonce is still evolving`: the next epoch's nonce is not fixed yet.
+
+With either option, `The stake pool: "..." has no stake` means that the pool is not in that epoch's
+stake distribution, so it leads no slot. For `--next` the command also says this for a pool that has
+delegators who together hold nothing; `cardano-cli` prints an empty schedule for such a pool.
 
 ## KES Key Rotation
 

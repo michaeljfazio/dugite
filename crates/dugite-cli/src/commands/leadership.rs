@@ -191,6 +191,24 @@ pub(super) fn render_json(
     Ok(format!("[\n{}\n]", entries.join(",\n")))
 }
 
+/// The JSON value through `Data.Yaml`.
+pub(super) fn render_yaml(
+    slots: &[u64],
+    history: &[EraSummaryView],
+    system_start_unix: u64,
+) -> Result<String> {
+    if slots.is_empty() {
+        return Ok("[]\n".to_string());
+    }
+    slots
+        .iter()
+        .map(|slot| {
+            let time = slot_time(history, system_start_unix, *slot)?;
+            Ok(format!("- slotNumber: {slot}\n  slotTime: {time}\n"))
+        })
+        .collect()
+}
+
 /// `leadershipScheduleToText`: a time is `show UTCTime`, `2022-10-25 00:00:00 UTC`.
 pub(super) fn render_text(
     slots: &[u64],

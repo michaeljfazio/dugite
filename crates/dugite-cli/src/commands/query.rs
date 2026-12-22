@@ -286,6 +286,12 @@ enum QuerySubcommand {
         /// Stake pool ID (either Bech32-encoded or hex-encoded)
         #[arg(long, group = "pool")]
         stake_pool_id: Option<String>,
+        /// Stake pool verification key (Bech32 or hex-encoded)
+        #[arg(long, group = "pool")]
+        stake_pool_verification_key: Option<String>,
+        /// Stake pool verification extended key (Bech32 or hex-encoded)
+        #[arg(long, group = "pool")]
+        stake_pool_verification_extended_key: Option<String>,
         /// Filepath of the cold verification key
         #[arg(long, group = "pool")]
         cold_verification_key_file: Option<PathBuf>,
@@ -304,6 +310,9 @@ enum QuerySubcommand {
         /// Format output to TEXT
         #[arg(long, group = "output_format")]
         output_text: bool,
+        /// Format output to YAML
+        #[arg(long, group = "output_format")]
+        output_yaml: bool,
         /// Optional output file. Default is stdout.
         #[arg(long)]
         out_file: Option<PathBuf>,
@@ -3743,12 +3752,15 @@ impl QueryCmd {
                 testnet_magic,
                 genesis,
                 stake_pool_id,
+                stake_pool_verification_key,
+                stake_pool_verification_extended_key,
                 cold_verification_key_file,
                 vrf_signing_key_file,
                 current: _,
                 next,
                 output_json: _,
                 output_text,
+                output_yaml,
                 out_file,
             } => {
                 // Resolve network magic: --mainnet wins, otherwise use --testnet-magic.
@@ -3772,8 +3784,8 @@ impl QueryCmd {
                 let pool_id: [u8; 28] = match &cold_verification_key_file {
                     Some(path) => hex::decode(pool_id_from_cold_vkey(path)?)?,
                     None => super::credential::resolve_pool_id(
-                        None,
-                        None,
+                        stake_pool_verification_key.as_deref(),
+                        stake_pool_verification_extended_key.as_deref(),
                         None,
                         stake_pool_id.as_deref(),
                     )?,
@@ -3864,6 +3876,8 @@ impl QueryCmd {
 
                 let output = if output_text {
                     leadership::render_text(&slots, &history, gp.system_start_unix)?
+                } else if output_yaml {
+                    leadership::render_yaml(&slots, &history, gp.system_start_unix)?
                 } else {
                     leadership::render_json(&slots, &history, gp.system_start_unix)?
                 };
