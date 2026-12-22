@@ -194,7 +194,7 @@ async fn forged_first_block_of_a_pv9_to_pv10_conway_fork_applies() {
 /// `futurePParams` alone changes what the tick forecasts and nothing in the ledger. The ledger
 /// must have crossed a boundary already, or there is no pulser. The pool also gets its stake back
 /// in `mark`, which that boundary rotated and the next epoch's leaders are elected from.
-async fn enact_at_the_next_boundary(
+pub(super) async fn enact_at_the_next_boundary(
     h: &Harness,
     action: dugite_primitives::transaction::GovAction,
     change: impl FnOnce(&mut dugite_primitives::protocol_params::ProtocolParameters),
@@ -244,53 +244,77 @@ async fn enact_at_the_next_boundary(
     pulser.ratify_state.cur_pparams = next;
 }
 
-/// A pool holding one signed spend (fee 400_000, valid under the tip's parameters) on a ledger
-/// whose queued next-epoch parameters raise `min_fee_b` to 5_000_000: valid now, refused by the
-/// ledger the next boundary produces.
-async fn pool_with_a_tx_the_next_boundary_refuses(h: &mut Harness) -> Hash32 {
+/// A producer with a block in epoch 1 and a pool holding one signed spend (fee 400_000, valid
+/// under the tip's parameters), whose next boundary raises `min_fee_b` to 5_000_000: valid now,
+/// refused by the ledger the next boundary produces. Returns the tip's slot and the tx.
+async fn pool_with_a_tx_the_next_boundary_refuses(h: &mut Harness) -> (u64, Hash32) {
     use super::startup_replay_tests::{output_to, signed_spend, spender};
-    use dugite_primitives::transaction::TransactionInput;
+    use dugite_primitives::transaction::{GovAction, ProtocolParamUpdate, TransactionInput};
+    let _parent = h.bootstrap(Era::Conway, 10).await;
+    h.enable_forging().await;
+    let (tip, _) = h
+        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 50)
+        .await
+        .expect("an epoch 1 block applies");
     let sk = spender();
     let input = TransactionInput {
         transaction_id: Hash32::from_bytes([0x4b; 32]),
         index: 0,
     };
-    {
-        let mut ls = h.node.ledger_state.write().await;
-        ls.utxo
-            .utxo_set
-            .insert(input.clone(), output_to(&sk, 10_000_000));
-        let mut next = ls.epochs.protocol_params.clone();
-        next.min_fee_b = 5_000_000;
-        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
-            FuturePParams::DefinitePParamsUpdate(Box::new(next));
-    }
+    h.node
+        .ledger_state
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(input.clone(), output_to(&sk, 10_000_000));
+    enact_at_the_next_boundary(
+        h,
+        GovAction::ParameterChange {
+            prev_action_id: None,
+            protocol_param_update: Box::new(ProtocolParamUpdate {
+                min_fee_b: Some(5_000_000),
+                ..Default::default()
+            }),
+            policy_hash: None,
+        },
+        |next| next.min_fee_b = 5_000_000,
+    )
+    .await;
     let tx = signed_spend(&sk, input, 10_000_000);
     let hash = tx.hash;
     h.node.mempool.add_tx(hash, tx, 200).expect("pooled");
-    hash
+    (tip, hash)
 }
 
-/// The forger asks for the pool as the ledger TICKED to the forging slot sees it: a tx that the
-/// parameters of the boundary refuse is left out of the first block after it (and stays in the
-/// pool), where the pool as it stood would have put it in a block the node's own apply rejects.
-/// Passing the tip's slot instead of the forging slot to the snapshot fails this.
+/// The boundary enacts a minimum fee the pooled tx does not pay: the first block after it does
+/// not hold the tx, applies, and its sync with the new parameters evicts the tx.
 #[tokio::test(flavor = "multi_thread")]
 async fn forged_first_block_after_a_boundary_leaves_out_a_tx_the_new_parameters_refuse() {
     let mut h = Harness::new(10).await;
-    let _parent = h.bootstrap(Era::Conway, 10).await;
-    h.enable_forging().await;
-    let hash = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
+    let (_, hash) = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
 
     let (_, block_hash) = h
-        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+        .forge_first_block_in(2 * EPOCH_LENGTH, 2 * EPOCH_LENGTH + 100)
         .await
         .expect("a block without the refused tx applies");
     assert!(
         h.stored_block(&block_hash).await.transactions.is_empty(),
         "the tx the new minimum fee refuses is not in the block"
     );
-    assert!(h.node.mempool.contains(&hash), "the pool is not touched");
+    let min_fee_b = h
+        .node
+        .ledger_state
+        .read()
+        .await
+        .epochs
+        .protocol_params
+        .min_fee_b;
+    assert_eq!(min_fee_b, 5_000_000, "the boundary enacted the change");
+    assert!(
+        !h.node.mempool.contains(&hash),
+        "the sync judges the pool under the new parameters"
+    );
 }
 
 /// Control: the same pool and the same tx, forged INSIDE the ledger's epoch (no tick), where the
@@ -298,13 +322,11 @@ async fn forged_first_block_after_a_boundary_leaves_out_a_tx_the_new_parameters_
 #[tokio::test(flavor = "multi_thread")]
 async fn forged_block_inside_the_epoch_keeps_a_tx_the_next_boundary_would_refuse() {
     let mut h = Harness::new(10).await;
-    let parent = h.bootstrap(Era::Conway, 10).await;
-    h.enable_forging().await;
-    let hash = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
+    let (tip, hash) = pool_with_a_tx_the_next_boundary_refuses(&mut h).await;
     let (_, block_hash) = h
-        .forge_first_block_in(parent.0 + 1, EPOCH_LENGTH - 1)
+        .forge_first_block_in(tip + 1, 2 * EPOCH_LENGTH - 1)
         .await
-        .expect("a block inside epoch 0 applies");
+        .expect("a block inside epoch 1 applies");
     let txs = h.stored_block(&block_hash).await.transactions;
     assert_eq!(txs.iter().map(|t| t.hash).collect::<Vec<_>>(), vec![hash]);
 }
