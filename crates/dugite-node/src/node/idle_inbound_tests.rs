@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 
 use dugite_network::MuxChannel;
 
-use super::connection_lifecycle::ConnectionLifecycleManager;
-use super::networking::{NodePeerManager, PeerManagerConfig};
-use super::peer_connection::PeerConnection;
+use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleManager};
+use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
+use super::peer_connection::{PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn};
 use crate::config::{AcceptedConnectionsLimit, NodeConfig};
 
 const PING: [u8; 3] = [0x82, 0x00, 0x07];
@@ -174,7 +174,7 @@ fn protocol_idle_timeout_is_configurable() {
     });
 }
 
-/// Our node, with an initiator-only connection that a peer opened to it.
+/// Our node, with a connection that a peer opened to it.
 struct Accepted {
     lc: ConnectionLifecycleManager,
     pm: NodePeerManager,
@@ -182,14 +182,14 @@ struct Accepted {
     remote: PeerConnection,
 }
 
-async fn accepted() -> Accepted {
+async fn accepted(initiator_only: bool) -> Accepted {
     const MAGIC: u64 = 764_824_073;
     let mut lc = ConnectionLifecycleManager::new_for_test();
     let mut pm = NodePeerManager::new(PeerManagerConfig::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (remote, (peer, conn)) = tokio::join!(
-        PeerConnection::connect(addr, MAGIC, true, true, None, None),
+        PeerConnection::connect(addr, MAGIC, initiator_only, true, None, None),
         async {
             let (stream, peer) = listener.accept().await.unwrap();
             let conn = PeerConnection::accept(stream, peer, MAGIC, false, true).await;
@@ -227,7 +227,7 @@ async fn closed_after(remote: &PeerConnection, limit: u64) -> Option<u64> {
 #[tokio::test]
 async fn a_message_begun_and_never_finished_is_given_97_seconds() {
     for protocol in ["chainsync", "blockfetch", "txsubmission", "peersharing"] {
-        let mut net = accepted().await;
+        let mut net = accepted(true).await;
         let channel = match protocol {
             "chainsync" => net.remote.chainsync_client_channel.take(),
             "blockfetch" => net.remote.blockfetch_client_channel.take(),
@@ -245,4 +245,145 @@ async fn a_message_begun_and_never_finished_is_given_97_seconds() {
         );
         tokio::time::resume();
     }
+}
+
+/// The peer ends KeepAlive and leaves another mini-protocol waiting in a state
+/// that has no time limit. cardano-node 11.2.4 keeps this connection, and so do
+/// we: a responder is running, so it is not `RemoteIdle`, and the restarted
+/// KeepAlive waits for a message or for another responder to start
+/// (`StatusStartOnDemandAny`, network-mux 1.2.0.0 `Mux.hs` L966-970). Once one
+/// starts, the 97 s count again.
+#[tokio::test]
+async fn ending_keepalive_ends_its_time_limit_as_in_cardano_node() {
+    let mut net = accepted(true).await;
+    let mut keepalive = net.remote.keepalive_client_channel.take().unwrap();
+    ping(&mut keepalive).await;
+    let blockfetch = net.remote.blockfetch_client_channel.take().unwrap();
+    blockfetch.send(vec![0x82]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    keepalive.send(KEEPALIVE_DONE.to_vec()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    tokio::time::pause();
+    for _ in 0..6 {
+        assert_eq!(closed_after(&net.remote, 100).await, None);
+        net.lc.close_idle_connections(&mut net.pm).await;
+        assert!(net.lc.has_connection(&net.peer));
+    }
+    tokio::time::resume();
+
+    let txsubmission = net.remote.txsubmission_client_channel.take().unwrap();
+    txsubmission.send(vec![0x82]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::pause();
+    let closed = closed_after(&net.remote, 600).await;
+    assert!(
+        closed.is_some_and(|secs| (90..=110).contains(&secs)),
+        "closed after {closed:?} s"
+    );
+}
+
+/// Whether the sweep leaves a silent inbound peer's connection open.
+async fn stays(local_root: bool, initiator_only: bool, promoted: bool) -> bool {
+    let Accepted {
+        mut lc,
+        mut pm,
+        peer,
+        remote: _remote,
+    } = accepted(initiator_only).await;
+    lc.set_idle_timeout(Duration::ZERO);
+    if local_root {
+        pm.add_local_root_group(LocalRootGroupInfo {
+            name: "neighbour".into(),
+            addrs: vec![peer],
+            hot_valency: 1,
+            warm_valency: 1,
+            diffusion_mode: None,
+            behind_firewall: false,
+            advertise: false,
+            trustable: true,
+        });
+    }
+    if promoted {
+        lc.promote_to_hot(peer, &mut pm).await.unwrap();
+    }
+    lc.close_idle_connections(&mut pm).await;
+    assert_eq!(
+        lc.inbound_connection_count(),
+        usize::from(lc.has_connection(&peer))
+    );
+    lc.has_connection(&peer)
+}
+
+/// A connection our own governor uses is its to give up (`CommitRemote`
+/// answers `KeepTr`): one it promoted, or a duplex one to a local root.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_connection_that_we_use_stays() {
+    assert!(!stays(false, false, false).await, "nobody uses it");
+    assert!(stays(false, false, true).await, "promoted to hot");
+    assert!(stays(true, false, false).await, "a local root");
+    assert!(
+        !stays(true, true, false).await,
+        "our clients cannot run on an initiator-only connection"
+    );
+}
+
+/// A connection we dialled stays open for as long as the peer answers our
+/// pings, although it runs no mini-protocol of its own: neither the idle
+/// timeout nor the time limits of our responders (97 s for KeepAlive, 3373 s
+/// for ChainSync) apply to a peer that has nothing to ask of us.
+#[tokio::test]
+async fn a_dialled_connection_on_which_the_peer_runs_nothing_stays() {
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (dialled, accepted) = tokio::join!(
+        PeerConnection::connect(addr, 764_824_073, false, false, None, None),
+        async {
+            let (stream, peer) = listener.accept().await.unwrap();
+            PeerConnection::accept(stream, peer, 764_824_073, false, false).await
+        }
+    );
+    let mut remote = accepted.unwrap();
+    let parked = || -> ServerProtocolTaskFn {
+        std::sync::Arc::new(|_channel, cancel| {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                ServerProtocolOutcome::Cancelled
+            })
+        })
+    };
+    remote
+        .start_server_protocols(
+            parked(),
+            parked(),
+            parked(),
+            keepalive_server_task(addr),
+            parked(),
+        )
+        .unwrap();
+    lc.register_warm_connection(addr, dialled.unwrap(), 1.0, &mut pm)
+        .unwrap();
+
+    // An hour, in steps short enough for the pings to be answered: the clock
+    // is ours, the sockets are real.
+    tokio::time::pause();
+    for step in 1..=720 {
+        tokio::time::advance(Duration::from_secs(5)).await;
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_micros(250));
+            for _ in 0..70 {
+                tokio::task::yield_now().await;
+            }
+        }
+        lc.close_idle_connections(&mut pm).await;
+        assert!(
+            lc.has_connection(&addr) && remote.is_alive(),
+            "closed after {} s",
+            step * 5
+        );
+    }
+    lc.cleanup_dead_connections(&mut pm).await;
+    assert!(lc.has_connection(&addr), "our end is dead");
 }

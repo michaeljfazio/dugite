@@ -6205,6 +6205,11 @@ impl Node {
                     .unwrap_or(10.0),
             ),
         );
+        lifecycle.set_idle_timeout(
+            // Not a valid duration: no wait, as a Haskell timer has none for it.
+            Duration::try_from_secs_f64(self.config.protocol_idle_timeout)
+                .unwrap_or(Duration::ZERO),
+        );
         // Outbound connections share the listen address only when this node is
         // also a responder; an InitiatorOnly node has none to share.
         if let Some(local) = outbound_pairing_addr(self.config.diffusion_mode, self.listen_addr) {
@@ -7050,6 +7055,7 @@ impl Node {
                         let mut pm = peer_manager.write().await;
                         // NOTE: cleanup to debug connection deaths
                         lifecycle.cleanup_dead_connections(&mut pm).await;
+                        lifecycle.close_idle_connections(&mut pm).await;
 
                         // Update metrics after removing dead connections.
                         self.update_peer_metrics(&pm);

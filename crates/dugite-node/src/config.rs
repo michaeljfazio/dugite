@@ -616,12 +616,9 @@ pub struct NodeConfig {
     /// Inbound connection limits (hard/soft/delay).
     #[serde(default)]
     pub accepted_connections_limit: Option<AcceptedConnectionsLimit>,
-    /// Idle mini-protocol prune timeout (seconds).
-    ///
-    /// Accepted for cardano-node config-file compatibility but NOT currently
-    /// enforced: dugite prunes idle connections via the connection manager's
-    /// own tuned `INBOUND_IDLE_TIMEOUT` (300 s), and mini-protocol lifetimes
-    /// are governed by the per-protocol drivers. Reserved for a future release.
+    /// How long a peer that connected to us may leave the connection unused, at
+    /// its start or after its last mini-protocol ended, before it is closed
+    /// (seconds).
     #[serde(default = "default_protocol_idle_timeout")]
     pub protocol_idle_timeout: f64,
     /// Connection TIME_WAIT duration after close (seconds).

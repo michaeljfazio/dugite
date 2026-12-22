@@ -63,6 +63,9 @@ pub(crate) struct ServeCore {
     /// uniformly from `[CHAINSYNC_MUST_REPLY_TIMEOUT_MIN, CHAINSYNC_MUST_REPLY_TIMEOUT_MAX]`.
     /// Mirrors Haskell's per-connection timeout draw (#701).
     must_reply_timeout: Duration,
+    /// How long the client has to send its next request (`StIdle`). `None` on
+    /// N2C, whose protocols have no time limits.
+    pub(crate) idle_time_limit: Option<Duration>,
     /// Encodes the `MsgRollForward` payload from raw block CBOR — the only
     /// point of divergence between N2N ChainSync and N2C LocalChainSync.
     payload_encoder: PayloadEncoder,
@@ -89,6 +92,7 @@ impl ServeCore {
             cursor_initialized: false,
             cursor_at_origin: false,
             must_reply_timeout,
+            idle_time_limit: None,
             payload_encoder,
             protocol,
         }
@@ -137,15 +141,21 @@ impl ServeCore {
                 cursor_at_origin = self.cursor_at_origin,
                 "chainsync server: awaiting next client message"
             );
-            let msg_bytes = channel.recv().await.map_err(|e| {
+            let received = match self.idle_time_limit {
+                Some(limit) => {
+                    crate::protocol::recv_within(channel, self.protocol, "StIdle", limit).await
+                }
+                None => channel.recv().await.map_err(ProtocolError::from),
+            };
+            let msg_bytes = received.map_err(|e| {
                 tracing::info!(
                     task_id,
                     protocol = self.protocol,
                     error = %e,
                     cursor_slot = self.cursor_slot,
-                    "chainsync server: channel.recv() failed — task exiting"
+                    "chainsync server: no further client message — task exiting"
                 );
-                ProtocolError::from(e)
+                e
             })?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: self.protocol,

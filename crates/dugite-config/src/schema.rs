@@ -1229,7 +1229,7 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         section: "Advanced",
         param_type: ParamType::U64 { min: 1, max: 3600 },
         default: "5",
-        description: "Time in seconds before an idle mini-protocol connection is pruned.",
+        description: "Seconds an inbound connection may go unused by its peer before it is closed.",
         tuning_hint: "5 seconds (default) matches Haskell. Increase if peers have high \
                       latency and idle connections are being pruned prematurely.",
         reloadability: Reloadability::Restart,
