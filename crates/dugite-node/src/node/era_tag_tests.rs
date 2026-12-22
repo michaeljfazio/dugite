@@ -1748,3 +1748,33 @@ async fn first_block_of_next_epoch_elected_under_set_but_not_mark_is_refused() {
     assert!(is_leader_value_refusal(&err), "{err:?}");
     deliver_expecting_refusal(&mut h, &cbor, parent).await;
 }
+
+/// A Praos header of the next epoch is checked without the extra entropy the ledger holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_conway_header_is_accepted_whatever_extra_entropy_the_ledger_holds() {
+    let mut h = Harness::new(10).await;
+    let candidate = {
+        let mut ledger = h.node.ledger_state.write().await;
+        ledger.consensus.extra_entropy = Hash32::from_bytes([0xe7; 32]);
+        assert_eq!(ledger.consensus.last_epoch_block_nonce, Hash32::ZERO);
+        ledger.consensus.candidate_nonce
+    };
+    let (slot, cbor) = h
+        .honest_leader_block(
+            Era::Conway,
+            10,
+            EPOCH_LENGTH,
+            2 * EPOCH_LENGTH,
+            1,
+            Hash32::ZERO,
+        )
+        .await;
+    // What it was forged with is the candidate nonce alone ...
+    let ledger = h.node.ledger_state.read().await;
+    assert_eq!(ledger.epoch_nonce_for_slot(slot), candidate);
+    drop(ledger);
+    // ... and header validation expects the same.
+    let block = h.decode(&cbor).expect("decodes");
+    h.node.skip_block_no_check_for_test = true;
+    h.validate_strict(&block).await.expect("a valid header");
+}

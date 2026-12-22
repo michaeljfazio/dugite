@@ -10857,6 +10857,109 @@ fn test_epoch_nonce_for_slot_matches_transition_result() {
     );
 }
 
+/// The forecast folds `extraEntropy` for a boundary into Shelley to Alonzo and not into
+/// Babbage or later, by the era the boundary leads to: at the Alonzo to Babbage fork the
+/// ledger is still in Alonzo and holds a value the new epoch's nonce must leave out.
+#[test]
+fn the_nonce_forecast_folds_extra_entropy_by_the_era_of_the_next_epoch() {
+    use dugite_primitives::hash::blake2b_256;
+    let (candidate, prev, extra) = ([0xBB; 32], [0xCC; 32], [0xE7; 32]);
+    let two = blake2b_256(&[candidate, prev].concat());
+    let three = blake2b_256(&[*two.as_bytes(), extra].concat());
+    for (era, pv, fork, expected) in [
+        (Era::Shelley, 2, None, three),
+        (Era::Alonzo, 6, None, three),
+        (Era::Alonzo, 6, Some(Era::Babbage), two),
+        (Era::Babbage, 8, None, two),
+        (Era::Conway, 10, None, two),
+    ] {
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = pv;
+        let mut state = LedgerState::new(params);
+        state.era = era;
+        state.tip.point = Point::Specific(SlotNo(1050), Hash32::from_bytes([1; 32]));
+        state.epoch = EpochNo(10);
+        state.epoch_length = 100;
+        state.shelley_transition_epoch = 0;
+        state.byron_epoch_length = 0;
+        state.consensus.candidate_nonce = Hash32::from_bytes(candidate);
+        state.consensus.last_epoch_block_nonce = Hash32::from_bytes(prev);
+        state.consensus.extra_entropy = Hash32::from_bytes(extra);
+        if let Some(to) = fork {
+            state.hard_fork_triggers.insert(to, 11);
+        }
+        assert_eq!(
+            state.epoch_nonce_for_slot(1100),
+            expected,
+            "{era:?} {fork:?}"
+        );
+    }
+}
+
+/// Mainnet epoch 259 (Mary), the one boundary where a public network had an extra entropy.
+/// The candidate and previous-hash nonces are the ones mainnet had; the result is its public
+/// epoch 259 nonce. The value enters the same way whether the ledger already holds it, as
+/// from a genesis, or a quorum-voted update brings it at this boundary, as on mainnet; and
+/// the forecast for the first block's header equals what applying that block computes.
+#[test]
+fn mainnet_epoch_259_nonce_from_a_held_and_from_a_voted_extra_entropy() {
+    let h = |hex: &str| Hash32::from_hex(hex).unwrap();
+    let candidate = h("d1340a9c1491f0face38d41fd5c82953d0eb48320d65e952414a0c5ebaf87587");
+    let prev_hash = h("ee91d679b0a6ce3015b894c575c799e971efac35c7a8cbdc2b3f579005e69abd");
+    let entropy = h("d982e06fd33e7440b43cefad529b7ecafbaa255e38178ad4189a37e4ce9bf1fa");
+    let epoch_259 = h("0022cfa563a5328c4fb5c8017121329e964c26ade5d167b1bd9b2ec967772b60");
+    const SLOT: u64 = 25_900;
+    for voted in [false, true] {
+        let mut params = ProtocolParameters::mainnet_defaults();
+        params.protocol_version_major = 4;
+        let mut state = LedgerState::new(params);
+        let parent = Hash32::from_bytes([1; 32]);
+        state.era = Era::Mary;
+        state.tip = Tip {
+            point: Point::Specific(SlotNo(SLOT - 50), parent),
+            block_number: BlockNo(1),
+        };
+        state.epoch = EpochNo(258);
+        state.epoch_length = 100;
+        state.shelley_transition_epoch = 0;
+        state.byron_epoch_length = 0;
+        state.epochs.needs_stake_rebuild = false;
+        state.update_quorum = 5;
+        state.consensus.candidate_nonce = candidate;
+        state.consensus.last_epoch_block_nonce = prev_hash;
+        if voted {
+            let update = ProtocolParamUpdate {
+                extra_entropy: Some(entropy),
+                ..Default::default()
+            };
+            let votes = (0..5).map(|i| (Hash32::from_bytes([i; 32]), update.clone()));
+            let pending = &mut state.epochs.pending_pp_updates;
+            pending.insert(EpochNo(258), votes.collect());
+        } else {
+            state.consensus.extra_entropy = entropy;
+        }
+
+        assert_eq!(
+            state.epoch_nonce_for_slot(SLOT),
+            epoch_259,
+            "voted: {voted}"
+        );
+        assert_eq!(
+            state.epoch_nonce_for_slot_in(SLOT, Era::Mary),
+            epoch_259,
+            "voted: {voted}"
+        );
+        let mut block = make_empty_block(SLOT, 2, parent);
+        block.era = Era::Mary;
+        state
+            .apply_block(&block, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        assert_eq!(state.epoch, EpochNo(259));
+        assert_eq!(state.consensus.epoch_nonce, epoch_259, "voted: {voted}");
+        assert_eq!(state.consensus.extra_entropy, entropy, "voted: {voted}");
+    }
+}
+
 /// NeutralNonce identity in epoch nonce combine: when prevHashNonce is zero
 /// (NeutralNonce), epoch_nonce = candidate_nonce (identity element).
 #[test]
