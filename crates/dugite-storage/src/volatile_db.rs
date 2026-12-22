@@ -2032,6 +2032,104 @@ impl VolatileDB {
         result
     }
 
+    /// The tips of the maximal chains that contain the stored block `from`
+    /// (Haskell `extendWithSuccessors` / `maximalCandidates`, `Impl/Paths.hs`
+    /// L85-140): every path through its stored successors, followed until a
+    /// block has none. `from` itself when it has none. Successors in `skip`
+    /// (the known-invalid blocks) are not followed (`ignoreInvalidSuc`,
+    /// `Impl/ChainSel.hs` L1411-1420).
+    pub fn maximal_candidates(&self, from: &Hash32, skip: Option<&HashSet<Hash32>>) -> Vec<Hash32> {
+        let mut tips = Vec::new();
+        let mut seen: HashSet<Hash32> = HashSet::from([*from]);
+        let mut stack = vec![*from];
+        while let Some(cur) = stack.pop() {
+            let mut leaf = true;
+            for next in self.successors.get(&cur).into_iter().flatten() {
+                if !self.blocks.contains_key(next) || skip.is_some_and(|s| s.contains(next)) {
+                    continue;
+                }
+                // Each block has one parent, so only a cycle repeats one.
+                if seen.insert(*next) {
+                    leaf = false;
+                    stack.push(*next);
+                }
+            }
+            if leaf {
+                tips.push(cur);
+            }
+        }
+        tips
+    }
+
+    /// Whether the stored block `hash` follows the end of the selected chain:
+    /// its tip, or, with nothing selected, `immutable_tip`, or genesis when the
+    /// ImmutableDB is empty too (`castHash (AF.headHash curChain) == prevHash`,
+    /// `Impl/ChainSel.hs` L742-744).
+    pub fn fits_on_selection(&self, hash: &Hash32, immutable_tip: Option<&Hash32>) -> bool {
+        let Some(prev) = self.blocks.get(hash).map(|b| b.prev_hash) else {
+            return false;
+        };
+        match (self.selected_chain.last(), immutable_tip) {
+            (Some(tip), _) => prev == *tip,
+            (None, Some(imm)) => prev == *imm,
+            (None, None) => self.is_genesis_parent(hash, &prev),
+        }
+    }
+
+    /// Whether a block of `invalid` lies between the stored block `hash` and
+    /// the selected chain, `hash` itself aside: such a block is not reachable
+    /// (`isReachable` over `ignoreInvalid`, `Impl/ChainSel.hs` L728, L758).
+    pub fn has_invalid_ancestor_off_selection(
+        &self,
+        hash: &Hash32,
+        invalid: &HashSet<Hash32>,
+    ) -> bool {
+        let selected: HashSet<&Hash32> = self.selected_chain.iter().collect();
+        let mut seen: HashSet<Hash32> = HashSet::from([*hash]);
+        let mut cur = *hash;
+        while let Some(prev) = self.blocks.get(&cur).map(|b| b.prev_hash) {
+            if selected.contains(&prev) || !seen.insert(prev) {
+                return false;
+            }
+            if invalid.contains(&prev) {
+                return true;
+            }
+            cur = prev;
+        }
+        false
+    }
+
+    /// Whether the stored chain ending at `tip` contains `block`.
+    pub fn chain_contains(&self, tip: &Hash32, block: &Hash32) -> bool {
+        let Some(floor) = self.blocks.get(block).map(|b| b.block_no) else {
+            return false;
+        };
+        let mut seen: HashSet<Hash32> = HashSet::new();
+        let mut cur = *tip;
+        while let Some(b) = self.blocks.get(&cur) {
+            if cur == *block {
+                return true;
+            }
+            if b.block_no < floor || !seen.insert(cur) {
+                return false;
+            }
+            cur = b.prev_hash;
+        }
+        false
+    }
+
+    /// Select the stored block `hash`, which follows the end of the selected
+    /// chain ([`Self::fits_on_selection`]).
+    pub fn extend_selection_with(&mut self, hash: &Hash32) {
+        let Some((slot, block_no)) = self.blocks.get(hash).map(|b| (b.slot, b.block_no)) else {
+            return;
+        };
+        self.gc_schedule.remove(hash);
+        self.selected_chain.push(*hash);
+        self.block_no_index.insert(block_no, *hash);
+        self.tip = Some((slot, *hash, block_no));
+    }
+
     /// Switch the selected chain to end at `new_tip_hash`.
     /// Returns a `SwitchPlan` with blocks to rollback/apply.
     ///

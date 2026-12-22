@@ -820,6 +820,7 @@ async fn assert_fork_replay_stops_at(copy: Option<Vec<u8>>) {
 
     h.node
         .apply_fork_switch_plan(
+            None,
             tip.1,
             SlotNo(tip.0),
             Vec::new(),
@@ -914,6 +915,7 @@ async fn fork_replay_reselects_after_a_byron_body_proof_failure() {
 
     h.node
         .apply_fork_switch_plan(
+            None,
             chain[2].1,
             SlotNo(chain[2].0),
             vec![chain[3].1],

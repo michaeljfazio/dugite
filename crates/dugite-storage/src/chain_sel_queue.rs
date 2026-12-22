@@ -28,7 +28,7 @@
 //! * Blocks are stored to VolatileDB **before** any chain-selection logic runs.
 //! * Once a block is in the invalid-block cache, it can never become valid.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -76,23 +76,53 @@ pub enum ChainSelMessage {
 
     /// Re-run chain selection with no new block — Haskell
     /// `ChainSelReprocessLoEBlocks`. Sent when the Limit on Eagerness
-    /// advances (or the GSM enters CaughtUp) so blocks whose adoption was
+    /// changes (or the GSM enters CaughtUp) so blocks whose adoption was
     /// deferred by `trimToLoE` get re-evaluated even when no further block
     /// arrives. Returns the selection outcome: `TriggeredFork` when a
     /// deferred candidate is now adoptable, `StoredAsFork` when nothing
     /// changed.
     ReprocessLoE {
-        /// The tip of the chain that was selected before a fork switch that
-        /// has since FAILED (`None` for a plain LoE reprocess). Haskell's
-        /// current chain is never replaced by a candidate that is merely
-        /// equal to it, and after a failed switch dugite's selected chain has
-        /// been rolled back to the intersection, so the previous tip has to be
-        /// named here to keep its incumbent standing over an equally good
-        /// candidate (see `run_selection_pass`).
-        incumbent: Option<BlockHeaderHash>,
+        /// The rest of a selection whose best candidate was refused (`None` for
+        /// a plain reprocess).
+        failed: Option<FailedSwitch>,
         /// Fulfillment channel for the selection outcome.
         result_tx: oneshot::Sender<AddBlockResult>,
     },
+}
+
+/// A selection that has to go on because the replay of the candidate it chose
+/// was refused (Haskell `chainSelection`'s `go`, `Impl/ChainSel.hs` L1115-1188:
+/// the candidates are cut before the refused block, `truncateRejectedBlocks`,
+/// and those still preferable to the CURRENT chain are tried).
+///
+/// Haskell validates a candidate before it replaces the current chain. dugite
+/// has switched the selection by then and rolled it back to the intersection,
+/// so the chain that was selected has to be named to compete as the current
+/// one, and with it the candidates of that selection.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FailedSwitch {
+    /// The block whose arrival started the selection: only candidates containing
+    /// it are considered. `None` for a reprocess, which considers all.
+    pub trigger: Option<BlockHeaderHash>,
+    /// The tip of the chain selected before the switch, `None` when the switch
+    /// only extended the selection. A candidate must be strictly preferred over
+    /// it.
+    pub incumbent: Option<BlockHeaderHash>,
+    /// The blocks of each plan tried so far, oldest first. A refused block may
+    /// be gone from the store, which cuts the candidates it was in off from
+    /// `trigger`; what precedes it is still a candidate.
+    pub tried: Vec<Vec<BlockHeaderHash>>,
+}
+
+/// Which stored chains a selection pass looks at.
+enum Candidates {
+    /// Those containing this block, which was just stored
+    /// (`chainSelectionForBlock`).
+    Containing(BlockHeaderHash),
+    /// All (`ChainSelReprocessLoEBlocks`).
+    All,
+    /// Those of a selection that goes on.
+    After(FailedSwitch),
 }
 
 /// Result returned to the caller after `AddBlock` is processed.
@@ -171,6 +201,9 @@ pub struct InvalidBlockCache {
     ttl: Duration,
     /// Insertion-order queue for FIFO eviction (oldest first).
     order: std::collections::VecDeque<BlockHeaderHash>,
+    /// Stored blocks whose slot has not come yet, with that slot. They are not
+    /// invalid: chain selection passes over them until they are released.
+    early: HashMap<BlockHeaderHash, SlotNo>,
 }
 
 impl InvalidBlockCache {
@@ -196,6 +229,7 @@ impl InvalidBlockCache {
             entries: HashMap::new(),
             ttl,
             order: std::collections::VecDeque::new(),
+            early: HashMap::new(),
         }
     }
 
@@ -277,6 +311,39 @@ impl InvalidBlockCache {
     pub fn hash_set(&self) -> std::collections::HashSet<BlockHeaderHash> {
         self.entries.keys().copied().collect()
     }
+
+    /// Keep the stored block `hash` out of chain selection until its slot comes.
+    ///
+    /// Haskell never adds such a block: its ChainSync client waits for the slot
+    /// or drops the peer (`InFutureCheck`). dugite finds out when it applies the
+    /// block, which is stored by then.
+    pub fn hold_early(&mut self, hash: BlockHeaderHash, slot: SlotNo) {
+        self.early.insert(hash, slot);
+    }
+
+    /// The blocks held until their slot comes.
+    pub fn early(&self) -> &HashMap<BlockHeaderHash, SlotNo> {
+        &self.early
+    }
+
+    /// Let chain selection have the held blocks `release` accepts. Returns
+    /// whether there was one.
+    pub fn release_early(&mut self, release: impl Fn(&BlockHeaderHash, SlotNo) -> bool) -> bool {
+        let before = self.early.len();
+        self.early.retain(|hash, slot| !release(hash, *slot));
+        self.early.len() < before
+    }
+
+    /// The blocks no candidate may contain now: the invalid ones and those held
+    /// until their slot comes. `None` when there are none.
+    pub fn excluded(&self) -> Option<HashSet<BlockHeaderHash>> {
+        if self.is_empty() && self.early.is_empty() {
+            return None;
+        }
+        let mut excluded = self.hash_set();
+        excluded.extend(self.early.keys());
+        Some(excluded)
+    }
 }
 
 impl Default for InvalidBlockCache {
@@ -298,9 +365,10 @@ impl Default for InvalidBlockCache {
 ///
 /// 1. Check VolatileDB and ImmutableDB — return `AlreadyKnown` if present.
 /// 2. Check the invalid-block cache — return `Invalid` if previously rejected.
-/// 3. Write to VolatileDB (captures `extended_tip` bool from `insert_block_internal`).
-/// 4. Run chain selection — switch to any strictly-longer fork found in VolatileDB.
-/// 5. Return `AddedAsTip` if the block extended the selected chain, else `StoredAsFork`.
+/// 3. Write to VolatileDB, leaving the selection alone.
+/// 4. Run chain selection over the stored chains that contain the block.
+/// 5. Return `AddedAsTip` if the selection was extended with the block alone,
+///    `TriggeredFork` for any other change, else `StoredAsFork`.
 ///
 /// # Arguments
 ///
@@ -355,26 +423,16 @@ pub async fn add_block_runner(
                     trace!(hash = %hash.to_hex(), "add_block_runner: result receiver dropped");
                 }
             }
-            ChainSelMessage::ReprocessLoE {
-                incumbent,
-                result_tx,
-            } => {
-                let invalid_snapshot: Option<std::collections::HashSet<Hash32>> = {
-                    let cache = invalid_cache.write().await;
-                    if cache.is_empty() {
-                        None
-                    } else {
-                        Some(cache.hash_set())
-                    }
-                };
+            ChainSelMessage::ReprocessLoE { failed, result_tx } => {
+                let invalid_snapshot = invalid_cache.read().await.excluded();
+                let candidates = failed.map_or(Candidates::All, Candidates::After);
                 let result = run_selection_pass(
-                    &chain_db,
-                    &invalid_snapshot,
+                    &mut *ChangingChainDb::lock(&chain_db).await,
+                    candidates,
+                    invalid_snapshot.as_ref(),
                     true,
-                    &ledger_can_reach_origin,
-                    incumbent,
+                    ledger_can_reach_origin.load(std::sync::atomic::Ordering::Relaxed),
                 )
-                .await
                 .unwrap_or(AddBlockResult::StoredAsFork);
                 if result_tx.send(result).is_err() {
                     trace!("add_block_runner: ReprocessLoE receiver dropped");
@@ -386,26 +444,96 @@ pub async fn add_block_runner(
     debug!("add_block_runner: channel closed, exiting");
 }
 
-/// One chain-selection evaluation over the current VolatileDB fork tips
-/// (Haskell `chainSelectionForBlock` / `ChainSelReprocessLoEBlocks`).
+/// The tips of the stored chains a pass over `candidates` looks at, before the
+/// LoE trims them, cut before the first block of `invalid` (the known-invalid
+/// blocks and those held until their slot comes, [`InvalidBlockCache::excluded`]).
 ///
-/// Applies `trimToLoE` to every candidate (identity when the LoE is
-/// disabled — the praos fast path), then the Praos preference order, the
-/// known-invalid-ancestry guard, and finally `switch_to_fork`.
+/// - `Containing(b)`: `constructPreferableCandidates` (`Impl/ChainSel.hs`
+///   L739-771, ouroboros-consensus 5.5.0.0). `b` fits on the current chain or
+///   is reachable from it through no invalid block, and is followed through its
+///   stored, not invalid successors to the end. A chain without `b` is not a
+///   candidate, however good; and `b` with an invalid block under it has none.
+/// - `All`: `ChainSelReprocessLoEBlocks` (L377-418) does the same for every
+///   successor of a block of the current chain, which is every stored chain
+///   that leaves it. A stored chain is reached from its last block here, and
+///   one that does not connect is refused by `switch_to_fork`.
+/// - `After(failed)`: the candidates of the pass that chose the refused chain,
+///   each cut before its first invalid block (`truncateRejectedBlocks`), and
+///   the chain selected before it.
+fn candidate_tips(
+    db: &ChainDB,
+    candidates: &Candidates,
+    invalid: Option<&HashSet<Hash32>>,
+) -> Vec<Hash32> {
+    let cut = |tip: Hash32| match invalid {
+        None => Some(tip),
+        Some(inv) => db.valid_prefix_tip(&tip, inv),
+    };
+    let all = || -> Vec<Hash32> {
+        db.get_all_fork_tips()
+            .into_iter()
+            .filter_map(|(tip, _, _)| cut(tip))
+            .collect()
+    };
+    match candidates {
+        Candidates::Containing(block) => {
+            if invalid.is_some_and(|inv| {
+                inv.contains(block) || db.has_invalid_ancestor_off_selection(block, inv)
+            }) {
+                debug!(
+                    hash = %block.to_hex(),
+                    "chain_sel: the block is, or follows, one no candidate may contain"
+                );
+                return Vec::new();
+            }
+            db.maximal_candidates(block, invalid)
+        }
+        Candidates::All => all(),
+        Candidates::After(failed) => {
+            let mut tips = match &failed.trigger {
+                None => all(),
+                Some(block) if db.get_volatile_block_meta(block).is_some() => db
+                    .maximal_candidates(block, None)
+                    .into_iter()
+                    .filter_map(cut)
+                    .collect(),
+                Some(_) => Vec::new(),
+            };
+            for plan in &failed.tried {
+                let kept = plan
+                    .iter()
+                    .take_while(|hash| {
+                        db.get_volatile_block_meta(hash).is_some()
+                            && !invalid.is_some_and(|inv| inv.contains(*hash))
+                    })
+                    .last();
+                tips.extend(kept);
+            }
+            tips
+        }
+    }
+}
+
+/// One chain selection (Haskell `chainSelectionForBlock` /
+/// `ChainSelReprocessLoEBlocks`) over the stored chains `candidates` names.
+///
+/// Applies `trimToLoE` to every candidate (identity when the LoE is disabled —
+/// the praos fast path), keeps those preferred over the current chain, and
+/// selects the best that connects to it.
 ///
 /// Returns:
-/// - `Some(AddBlockResult::TriggeredFork{..})` — a candidate was adopted;
-/// - `None` — no preferred candidate (or the fork is currently unreachable);
-///   the caller falls through to its non-switch path.
-async fn run_selection_pass(
-    chain_db: &Arc<RwLock<ChainDB>>,
-    invalid_snapshot: &Option<std::collections::HashSet<Hash32>>,
+/// - `Some(AddedAsTip{..})` — the selection was extended with the added block
+///   and nothing else;
+/// - `Some(TriggeredFork{..})` — any other change of selection, for the caller
+///   to replay on the ledger;
+/// - `None` — the selection stands.
+fn run_selection_pass(
+    db: &mut ChainDB,
+    candidates: Candidates,
+    invalid: Option<&HashSet<Hash32>>,
     prefer_praos: bool,
-    ledger_can_reach_origin: &Arc<std::sync::atomic::AtomicBool>,
-    incumbent: Option<BlockHeaderHash>,
+    ledger_can_reach_origin: bool,
 ) -> Option<AddBlockResult> {
-    let mut db = ChangingChainDb::lock(chain_db).await;
-
     let current_tip_info = db.get_tip_info();
     let current_tip_block_no: u64 = current_tip_info
         .as_ref()
@@ -414,63 +542,35 @@ async fn run_selection_pass(
 
     let current_tip_hash = current_tip_info.as_ref().map(|(_, h, _)| *h);
 
-    // `trimToLoE` (Ouroboros Genesis): refresh the published LoE and
-    // trim every candidate. `Allowed` passes through; `TrimmedTo`
-    // candidates participate as their trimmed ancestor (Haskell adopts
-    // `candPrefix ++ takeOldest k candSuffix`); `Deferred` candidates
-    // are invisible to this pass and re-enter when the LoE advances.
-    // With the LoE disabled (praos) this is the identity.
+    // The added block, when it fits on the current chain.
+    let extension = match &candidates {
+        Candidates::Containing(block) if db.fits_on_selection(block) => Some(*block),
+        _ => None,
+    };
+    let incumbent = match &candidates {
+        Candidates::After(failed) => failed.incumbent,
+        _ => None,
+    };
+
+    // `trimToLoE` (Ouroboros Genesis): refresh the published LoE and trim every
+    // candidate. `Allowed` passes through; `TrimmedTo` candidates participate as
+    // their trimmed ancestor; `Deferred` candidates are invisible to this pass
+    // and re-enter when the LoE changes. With the LoE disabled (praos) this is
+    // the identity. The incumbent is the current chain, which is not trimmed.
     db.refresh_loe_view();
-    let fork_tips: Vec<(Hash32, BlockNo, SlotNo)> = db
-        .get_all_fork_tips()
+    let fork_tips: Vec<(Hash32, BlockNo, SlotNo)> = candidate_tips(db, &candidates, invalid)
         .into_iter()
-        .filter_map(|(h, bn, slot)| match db.loe_verdict(&h) {
-            crate::loe_trim::LoeVerdict::Allowed => Some((h, bn, slot)),
-            crate::loe_trim::LoeVerdict::TrimmedTo(t) => db
-                .get_volatile_block_meta(&t)
-                .map(|(t_slot, t_bn)| (t, t_bn, t_slot)),
+        .filter_map(|tip| match db.loe_verdict(&tip) {
+            crate::loe_trim::LoeVerdict::Allowed => Some(tip),
+            crate::loe_trim::LoeVerdict::TrimmedTo(ancestor) => Some(ancestor),
             crate::loe_trim::LoeVerdict::Deferred => None,
         })
+        .chain(incumbent)
+        .filter_map(|tip| {
+            db.get_volatile_block_meta(&tip)
+                .map(|(slot, block_no)| (tip, block_no, slot))
+        })
         .collect();
-
-    // Haskell `truncateRejectedBlocks` (ouroboros-consensus `82ecba32`,
-    // `Storage/ChainDB/Impl/ChainSel.hs`):
-    //   newCandidates = map (Diff.takeWhileOldest (not . isRejected) . fst) cands
-    //   ... [ (chain, reason) | chain <- newCandidates
-    //       , ShouldSwitch reason <- [preferAnchoredCandidate ... chain] ]
-    // A candidate is cut back to the prefix before its oldest known-invalid
-    // block, and that prefix competes like any other candidate (it is kept
-    // only if still preferred over the current chain). Never adopting a
-    // chain through an invalid block stops the loop of re-adopting and
-    // re-failing a fork a peer keeps extending. Selection goes on over the
-    // other candidates: returning early when the BEST candidate was
-    // poisoned answered `StoredAsFork` for a block that had just extended
-    // the selected chain (a sibling's descendant was the longer, poisoned
-    // tip), so the caller skipped its ledger apply and the ledger fell
-    // behind the ChainDB tip. Gated on a non-empty invalid cache, so this
-    // is a no-op during normal sync.
-    let fork_tips: Vec<(Hash32, BlockNo, SlotNo)> = match invalid_snapshot.as_ref() {
-        None => fork_tips,
-        Some(inv) => fork_tips
-            .into_iter()
-            .filter_map(|(h, bn, slot)| {
-                let prefix = db.valid_prefix_tip(&h, inv);
-                if prefix == Some(h) {
-                    return Some((h, bn, slot));
-                }
-                debug!(
-                    fork_hash = %h.to_hex(),
-                    fork_block_no = bn.0,
-                    truncated_to = ?prefix.map(|p| p.to_hex()),
-                    "chain_sel: candidate fork contains a known-invalid block — \
-                     truncated before it"
-                );
-                let p = prefix?;
-                db.get_volatile_block_meta(&p)
-                    .map(|(p_slot, p_bn)| (p, p_bn, p_slot))
-            })
-            .collect(),
-    };
 
     // Whether the chain ending in `cand` beats the one ending in `best`. The block
     // numbers decide first; between chains of equal length the `SelectView`s do.
@@ -507,17 +607,27 @@ async fn run_selection_pass(
     // Haskell's `constructPreferableCandidates` / `preferAnchoredCandidate`
     // filter them. Callers that submit without a view get the length rule alone.
     let preferred: Vec<(Hash32, BlockNo, SlotNo)> = {
-        let mut out: Vec<(Hash32, BlockNo, SlotNo)> = fork_tips
-            .into_iter()
-            .filter(
-                |(h, bn, _)| match (prefer_praos, current_tip_hash.as_ref()) {
-                    (true, Some(cur)) => {
-                        beats((cur, current_tip_block_no), (h, bn.0), &mut db, true)
-                    }
+        let mut out: Vec<(Hash32, BlockNo, SlotNo)> = Vec::new();
+        for (h, bn, slot) in &fork_tips {
+            // A chain that contains the current one and goes on is preferred over
+            // it, also where the block number does not say so: the first block
+            // of a chain (number 0) and a Byron EBB (its parent's number).
+            let extends = match (&current_tip_info, &extension) {
+                (None, _) => true,
+                (Some(_), Some(block)) => db.stored_chain_contains(h, block),
+                (Some((_, tip, _)), None) => db
+                    .get_volatile_block_link(h)
+                    .is_some_and(|(_, _, prev)| prev == *tip),
+            };
+            let wins = extends
+                || match (prefer_praos, current_tip_hash.as_ref()) {
+                    (true, Some(cur)) => beats((cur, current_tip_block_no), (h, bn.0), db, true),
                     _ => bn.0 > current_tip_block_no,
-                },
-            )
-            .collect();
+                };
+            if wins {
+                out.push((*h, *bn, *slot));
+            }
+        }
         // A fixed order, so ties between equally good candidates resolve the
         // same way on every run (the fork-tip set is a hash map).
         out.sort_by_key(|(h, _, _)| *h.as_bytes());
@@ -563,20 +673,25 @@ async fn run_selection_pass(
     }
 
     let mut remaining = preferred;
-    while let Some(i) = pick_best(&remaining, incumbent, &mut db) {
+    while let Some(i) = pick_best(&remaining, incumbent, db) {
         let (fork_hash, fork_bn, fork_slot) = remaining.remove(i);
+        if extension == Some(fork_hash) {
+            db.extend_selection_with(&fork_hash);
+            return Some(AddBlockResult::AddedAsTip {
+                tip_hash: fork_hash,
+                tip_slot: fork_slot,
+                tip_block_no: fork_bn,
+            });
+        }
         info!(
             fork_hash = %fork_hash.to_hex(),
             fork_block_no = fork_bn.0,
             fork_slot = fork_slot.0,
             current_tip_block_no,
-            "chain_sel: switching to longer fork"
+            "chain_sel: switching to a preferred chain"
         );
 
-        if let Some(plan) = db.switch_to_fork(
-            &fork_hash,
-            ledger_can_reach_origin.load(std::sync::atomic::Ordering::Relaxed),
-        ) {
+        if let Some(plan) = db.switch_to_fork(&fork_hash, ledger_can_reach_origin) {
             return Some(AddBlockResult::TriggeredFork {
                 intersection_hash: plan.intersection,
                 intersection_slot: SlotNo(plan.intersection_slot),
@@ -607,8 +722,7 @@ async fn run_selection_pass(
             fork_block_no = fork_bn.0,
             fork_slot = fork_slot.0,
             current_tip_block_no,
-            ledger_can_reach_origin =
-                ledger_can_reach_origin.load(std::sync::atomic::Ordering::Relaxed),
+            ledger_can_reach_origin,
             immutable_anchored = db.get_immutable_tip_point().is_some(),
             volatile_selected_len = db.volatile_selected_chain_count(),
             "chain_sel: fork unreachable — StoreButDontChange"
@@ -658,7 +772,7 @@ async fn process_add_block(
     // known-invalid block (Haskell `truncateRejectedBlocks`). The snapshot is
     // `None` whenever the cache is empty — the normal case — so the ancestry
     // check is a zero-cost no-op during healthy sync.
-    let invalid_snapshot: Option<std::collections::HashSet<Hash32>> = {
+    let invalid_snapshot: Option<HashSet<Hash32>> = {
         let mut cache = invalid_cache.write().await;
         if let Some(reason) = cache.get(hash) {
             debug!(
@@ -668,68 +782,32 @@ async fn process_add_block(
             );
             return AddBlockResult::Invalid(reason.to_owned());
         }
-        if cache.is_empty() {
-            None
-        } else {
-            Some(cache.hash_set())
-        }
+        cache.excluded()
     };
 
     // --- Step 3: Write to VolatileDB ---------------------------------------
-    let extended_tip;
-    {
-        let mut db = ChangingChainDb::lock(chain_db).await;
-        let add_result = match view {
-            Some(v) => {
-                db.add_block_with_view(hash.to_owned(), slot, block_no, prev_hash, cbor, v.clone())
-            }
-            None => db.add_block(hash.to_owned(), slot, block_no, prev_hash, cbor),
-        };
-        match add_result {
-            Ok(did_extend) => {
-                extended_tip = did_extend;
-            }
-            Err(e) => {
-                warn!(
-                    hash = %hash.to_hex(),
-                    error = %e,
-                    "chain_sel: failed to write block to VolatileDB"
-                );
-                return AddBlockResult::Invalid(format!("storage write failed: {e}"));
-            }
-        }
-    }
-
     // --- Step 4: Chain selection (Haskell `chainSelectionForBlock`) ---------
     //
-    // Factored into `run_selection_pass` so the LoE reprocess path
-    // (`ChainSelMessage::ReprocessLoE`) can re-run selection without a new
-    // block. See that function for the full Haskell-parity notes.
-    if let Some(result) = run_selection_pass(
-        chain_db,
-        &invalid_snapshot,
+    // `chainSelSync` writes the block and then selects among the chains that
+    // contain it (`Impl/ChainSel.hs` L451-457). Under one lock: nobody sees the
+    // block stored and not yet considered.
+    let mut db = ChangingChainDb::lock(chain_db).await;
+    db.store_block(
+        hash.to_owned(),
+        slot,
+        block_no,
+        prev_hash,
+        cbor,
+        view.cloned(),
+    );
+    run_selection_pass(
+        &mut db,
+        Candidates::Containing(*hash),
+        invalid_snapshot.as_ref(),
         view.is_some(),
-        ledger_can_reach_origin,
-        None,
+        ledger_can_reach_origin.load(std::sync::atomic::Ordering::Relaxed),
     )
-    .await
-    {
-        return result;
-    }
-
-    // If the block extended our selected_chain, surface the new tip.
-    if extended_tip {
-        let db = chain_db.read().await;
-        if let Some((tip_slot, tip_hash, tip_block_no)) = db.get_tip_info() {
-            return AddBlockResult::AddedAsTip {
-                tip_hash,
-                tip_slot,
-                tip_block_no,
-            };
-        }
-    }
-
-    AddBlockResult::StoredAsFork
+    .unwrap_or(AddBlockResult::StoredAsFork)
 }
 
 // ---------------------------------------------------------------------------
@@ -853,9 +931,11 @@ impl ChainSelHandle {
     /// genesis-rooted `SwitchPlan` the ledger cannot execute — doing so relocates
     /// the #1057 wedge from BlockFetch to the ledger rollback, which was measured
     /// live and reverted.
-    pub fn set_ledger_can_reach_origin(&self, at_origin: bool) {
+    ///
+    /// Returns what was published before.
+    pub fn set_ledger_can_reach_origin(&self, at_origin: bool) -> bool {
         self.ledger_can_reach_origin
-            .store(at_origin, std::sync::atomic::Ordering::Relaxed);
+            .swap(at_origin, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Re-run chain selection after the Limit on Eagerness advanced
@@ -869,25 +949,16 @@ impl ChainSelHandle {
         self.reprocess(None).await
     }
 
-    /// Re-run chain selection after a fork switch FAILED and the selected
-    /// chain was rolled back to the intersection. `incumbent` is the tip of
-    /// the chain that was selected before the switch: it competes as the
-    /// current chain, so it stays selected unless a candidate (including the
-    /// failed candidate's valid prefix) is strictly preferred over it.
-    pub async fn reselect_after_failed_fork(
-        &self,
-        incumbent: Option<BlockHeaderHash>,
-    ) -> Option<AddBlockResult> {
-        self.reprocess(incumbent).await
+    /// Go on with a selection whose chosen candidate was refused, after the
+    /// selected chain was rolled back to the intersection. See [`FailedSwitch`].
+    pub async fn reselect_after_failed_fork(&self, failed: FailedSwitch) -> Option<AddBlockResult> {
+        self.reprocess(Some(failed)).await
     }
 
-    async fn reprocess(&self, incumbent: Option<BlockHeaderHash>) -> Option<AddBlockResult> {
+    async fn reprocess(&self, failed: Option<FailedSwitch>) -> Option<AddBlockResult> {
         let (result_tx, result_rx) = oneshot::channel();
         self.tx
-            .send(ChainSelMessage::ReprocessLoE {
-                incumbent,
-                result_tx,
-            })
+            .send(ChainSelMessage::ReprocessLoE { failed, result_tx })
             .await
             .ok()?;
         result_rx.await.ok()
@@ -1084,14 +1155,19 @@ mod tests {
 
     /// The first block after the tip was refused and its children were not (one
     /// range of a peer that altered one body). Once the first block arrives, the
-    /// whole chain is selected, and it can be copied.
+    /// whole chain is selected in one step, from the immutable tip or genesis, and
+    /// it can be copied.
     #[tokio::test]
     async fn the_children_of_a_refused_first_block_are_selected_once_it_arrives() {
         let h = |n: u8| Hash32::from_bytes([n; 32]);
-        for (imported, parent) in [(true, h(3)), (false, h(0xBB))] {
+        for (imported, parent, intersection, slot) in
+            [(true, h(3), h(3), 30), (false, h(0xBB), Hash32::ZERO, 0)]
+        {
             let dir = tempfile::tempdir().unwrap();
             let chain_db = without_volatile_blocks(dir.path(), imported);
             let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+            // As the node publishes it: a ledger at genesis, or an imported one.
+            handle.set_ledger_can_reach_origin(!imported);
             tokio::spawn(runner);
             for n in 5..=9u8 {
                 let r = submit(&handle, n, h(n - 1)).await;
@@ -1099,10 +1175,10 @@ mod tests {
             }
             let r = submit(&handle, 4, parent).await;
             let expected = AddBlockResult::TriggeredFork {
-                intersection_hash: h(4),
-                intersection_slot: SlotNo(40),
+                intersection_hash: intersection,
+                intersection_slot: SlotNo(slot),
                 rollback: vec![],
-                apply: (5..=9).map(h).collect(),
+                apply: (4..=9).map(h).collect(),
             };
             assert_eq!(r, expected);
             let mut db = chain_db.write().await;
@@ -1706,7 +1782,10 @@ mod tests {
                 .unwrap();
         }
         let r = handle
-            .reselect_after_failed_fork(incumbent.map(|b| Hash32::from_bytes([b; 32])))
+            .reselect_after_failed_fork(FailedSwitch {
+                incumbent: incumbent.map(|b| Hash32::from_bytes([b; 32])),
+                ..Default::default()
+            })
             .await
             .unwrap();
         match r {
@@ -1797,7 +1876,10 @@ mod tests {
                 .unwrap();
         }
         let r = handle
-            .reselect_after_failed_fork(incumbent.map(|b| Hash32::from_bytes([b; 32])))
+            .reselect_after_failed_fork(FailedSwitch {
+                incumbent: incumbent.map(|b| Hash32::from_bytes([b; 32])),
+                ..Default::default()
+            })
             .await
             .unwrap();
         match r {
@@ -1931,9 +2013,11 @@ mod tests {
         assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, h(0xC3));
     }
 
-    /// Haskell `truncateRejectedBlocks` keeps the valid PREFIX of a poisoned
-    /// candidate when that prefix is still preferred: the fork is cut back to
-    /// the parent of its oldest invalid block and adopted up to there.
+    /// A stored fork with an invalid block in it is a candidate up to the parent
+    /// of that block, for a pass over the stored chains
+    /// (`ChainSelReprocessLoEBlocks` follows `ignoreInvalidSuc`, `ChainSel.hs`
+    /// L377-418). A block ADDED above the invalid one brings nothing in: it is
+    /// not reachable (`ignoreInvalid`, L728 and L771).
     #[tokio::test]
     async fn test_poisoned_fork_is_adopted_up_to_its_valid_prefix() {
         let dir = tempfile::tempdir().unwrap();
@@ -1980,6 +2064,10 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(r, AddBlockResult::StoredAsFork, "b5 is not reachable");
+        assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, a2);
+
+        let r = handle.reprocess_loe().await.unwrap();
         match r {
             AddBlockResult::TriggeredFork { apply, .. } => {
                 assert_eq!(

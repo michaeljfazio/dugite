@@ -594,6 +594,63 @@ impl ChainDB {
         Ok(extended)
     }
 
+    /// Write a block to the VolatileDB and leave the selection alone (Haskell
+    /// `VolatileDB.putBlock`): chain selection decides what to do with it. The
+    /// caller has checked that the block is not stored yet.
+    pub fn store_block(
+        &mut self,
+        hash: BlockHeaderHash,
+        slot: SlotNo,
+        block_no: BlockNo,
+        prev_hash: BlockHeaderHash,
+        cbor: Vec<u8>,
+        view: Option<dugite_consensus::SelectView>,
+    ) {
+        match view {
+            Some(view) => self
+                .volatile
+                .add_block_with_view_gated(hash, slot.0, block_no.0, prev_hash, cbor, view, false),
+            None => self
+                .volatile
+                .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, false),
+        };
+    }
+
+    /// See [`VolatileDB::fits_on_selection`].
+    pub fn fits_on_selection(&self, hash: &BlockHeaderHash) -> bool {
+        let immutable_tip = self.immutable_tip.as_ref().map(|(_, hash, _)| hash);
+        self.volatile.fits_on_selection(hash, immutable_tip)
+    }
+
+    /// See [`VolatileDB::maximal_candidates`].
+    pub fn maximal_candidates(
+        &self,
+        from: &BlockHeaderHash,
+        skip: Option<&std::collections::HashSet<BlockHeaderHash>>,
+    ) -> Vec<BlockHeaderHash> {
+        self.volatile.maximal_candidates(from, skip)
+    }
+
+    /// See [`VolatileDB::has_invalid_ancestor_off_selection`].
+    pub fn has_invalid_ancestor_off_selection(
+        &self,
+        hash: &BlockHeaderHash,
+        invalid: &std::collections::HashSet<BlockHeaderHash>,
+    ) -> bool {
+        self.volatile
+            .has_invalid_ancestor_off_selection(hash, invalid)
+    }
+
+    /// See [`VolatileDB::chain_contains`].
+    pub fn stored_chain_contains(&self, tip: &BlockHeaderHash, block: &BlockHeaderHash) -> bool {
+        self.volatile.chain_contains(tip, block)
+    }
+
+    /// See [`VolatileDB::extend_selection_with`].
+    pub fn extend_selection_with(&mut self, hash: &BlockHeaderHash) {
+        self.volatile.extend_selection_with(hash);
+    }
+
     /// Install the LoE handle published by the Genesis governor.
     ///
     /// Absent handle (or a published `LoeState::Disabled`) keeps chain
@@ -606,18 +663,20 @@ impl ChainDB {
         self.loe_view = None;
     }
 
-    /// Refresh the cached LoE view if the governor republished.
+    /// Refresh the cached LoE view if the governor republished or the immutable
+    /// tip moved.
     pub fn refresh_loe_view(&mut self) {
         let Some(handle) = &self.loe_handle else {
             return;
         };
         let current = handle.load_full();
+        let immutable_tip = self.immutable_tip.map(|(_, hash, _)| hash);
         if !self
             .loe_view
             .as_ref()
-            .is_some_and(|v| v.is_view_of(&current))
+            .is_some_and(|v| v.is_view_of(&current, immutable_tip))
         {
-            self.loe_view = Some(crate::loe_trim::LoeView::build(current));
+            self.loe_view = Some(crate::loe_trim::LoeView::build(current, immutable_tip));
         }
     }
 
