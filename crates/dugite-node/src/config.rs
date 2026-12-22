@@ -1343,6 +1343,12 @@ impl NodeConfig {
     /// `config_dir` is the directory containing the config file, used to resolve
     /// relative genesis file paths.
     pub fn validate(&self, config_dir: &Path) -> Result<()> {
+        self.validate_values()?;
+        self.validate_genesis_files(config_dir)
+    }
+
+    /// The part of [`NodeConfig::validate`] that needs no other file.
+    pub fn validate_values(&self) -> Result<()> {
         // The mempool timeouts are all-or-none (`POM.hs` L939-946): refused here, at startup.
         self.mempool_timeouts()?;
         // ── Peer target sanity checks (Haskell: sanePeerSelectionTargets) ─────
@@ -1372,8 +1378,11 @@ impl NodeConfig {
             self.sync_target_number_of_active_big_ledger_peers,
             self.sync_target_number_of_established_big_ledger_peers,
             self.sync_target_number_of_known_big_ledger_peers,
-        )?;
+        )
+    }
 
+    /// The part of [`NodeConfig::validate`] that reads the genesis files.
+    pub fn validate_genesis_files(&self, config_dir: &Path) -> Result<()> {
         let (dijkstra_file, dijkstra_hash) = self.dijkstra_genesis();
         let genesis_files: &[(&str, &Option<String>, &Option<String>)] = &[
             ("Byron", &self.byron_genesis_file, &self.byron_genesis_hash),

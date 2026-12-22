@@ -19,18 +19,25 @@ cp target/release/dugite-config /usr/local/bin/
 |---------|-------------|
 | `edit` | Launch the full-screen TUI editor, optionally attaching to a running node |
 | `init` | Write a default configuration file for a named network |
-| `validate` | Validate a configuration file against the parameter schema |
+| `validate` | Check a configuration file against the parameter schema and the node's own reader |
 | `get` | Print the value of a single parameter |
 | `set` | Set the value of a single parameter non-interactively |
 
 > **Argument shape:** `get` and `set` take the key (and value) as **positional**
 > arguments and the file as a `--config` flag — not the other way round.
 
-> **Shipped configs.** The files under `config/<network>/` are cardano-node's
-> `cardano-config` envelope (`{"Version": 2, "Configuration": {...}}`), which
-> the editor does not read: it works on the flat form, whose keys sit at the top
-> level. Use it on a flat config, or on an envelope's flat equivalent; do not
-> save over a shipped file, which `config/cardano-node-release.manifest` pins.
+> **Both config forms.** The editor reads and writes the flat form, whose keys
+> sit at the top level, and cardano-node's `cardano-config` envelope
+> (`{"Version": 2, "Configuration": {...}}`), which the files under
+> `config/<network>/` use. Parameters have the flat names in both: in an
+> envelope `TargetNumberOfActivePeers` is written as
+> `Configuration.Network.DeadlineTargetNumberOfActivePeers`. A save changes the
+> edited values and nothing else: key order, formatting and unknown keys stay.
+> `Network`, `NetworkMagic` and `Protocol` do not exist in an envelope.
+> A file that gives a section under both its current and its old name (`Network`
+> and `NetworkConfig`) is refused, because the node ignores the old one.
+> `config/cardano-node-release.manifest` pins the shipped files, so in a checkout
+> of this repository edit a copy.
 
 ### edit
 
@@ -71,7 +78,8 @@ dugite-config init --network mainnet
 
 ### validate
 
-Check a configuration file against the schema without modifying it. Exits 0 when
+Check a configuration file against the schema, and as `dugite-node` reads it,
+without modifying it. Exits 0 when
 valid and 1 when it contains errors, so it drops straight into CI:
 
 ```bash
@@ -82,6 +90,22 @@ Known keys are validated against their declared type and range. Keys that are
 not in the schema are reported as **warnings**, not errors — this is how a stray
 `EnableP2P` or a typo'd key name gets surfaced, since the node itself ignores
 unknown keys silently.
+
+The file is also read with the node's own code, so what the node refuses at
+startup is an error here: an unsupported `Version`, a missing genesis file name
+or hash, `LowLevelGenesisOptions` without `GenesisMode`, peer targets out of
+order. If the genesis files are there, they must have the hashes the config
+gives. If one is not, that is a warning and no genesis hash is checked. What only
+a block producer refuses is a warning too: its defaults for the root and known
+peer targets differ from a relay's, and the file does not say which it is for.
+
+It also warns of an `AcceptedConnectionsLimit` that `dugite-node` accepts and
+`cardano-node` refuses: in a flat file one without all three members, and in an
+envelope one whose soft limit is above its hard limit, defaults included.
+
+`validate` does not check everything the node does at startup. It does not decode
+the genesis files, open the checkpoints file or the TLS certificate and key, or
+check that `Rpc.ListenAddr` is an address.
 
 Output on success (written to stderr):
 
@@ -115,7 +139,7 @@ dugite-config set TargetNumberOfActivePeers 30 --config config.json
 
 `set` validates the new value against the schema before writing, and coerces it
 to the JSON type the schema declares. A key that is in the schema but absent
-from the file is appended; a key in neither is rejected.
+from the file is added where that form keeps it; a key in neither is rejected.
 
 Only **top-level** keys are addressable. There is no dotted-path syntax, so
 nested values such as `TraceOptions.TraceForge` or `Rpc.Port` must be edited in
@@ -178,8 +202,22 @@ Validation runs on confirmation against the schema's declared type and range.
 
 Every save — from `Ctrl+S`, `Ctrl+R`, or the `set` subcommand — first copies the
 original file to `<path>.bak`. Only one level of backup is kept; the previous
-`.bak` is overwritten. Files are written with 4-space indentation and a trailing
-newline, matching the official Cardano config files.
+`.bak` is overwritten. Only the values you changed are rewritten; the rest of the
+file, its key order and its formatting stay as they were. Setting a nested value
+replaces all of it: a member the new value lacks is removed.
+
+If the file has changed since the editor read it, the save is refused: open it
+again and repeat the edit. It is refused as well if the file is gone. This is
+checked at the start of a save; a change another tool makes in the moment between
+the check and the end of the save is not noticed and is lost.
+
+In a flat file `AcceptedConnectionsLimit` is written with all three of its
+members when one is set, because `cardano-node` refuses it otherwise.
+
+If the path is a symbolic link, the file it names is rewritten and the link
+stays. The file keeps its owner, group and mode. When the owner cannot be kept,
+or a group that has access only through the group bits, the save fails and the
+file is not changed; run `dugite-config` as that user or as root.
 
 Parameters that are absent from the file are shown in the tree seeded from their
 schema default, and are only written out if you actually change them — so saving

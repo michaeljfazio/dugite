@@ -97,7 +97,8 @@ pub fn draw(frame: &mut Frame, app: &App) {
         area,
     );
 
-    // Vertical split: header | [search bar] | body | footer.
+    // Vertical split: header | [search bar] | body | [message] | footer.
+    let message = message_height(app, area.width);
     let rows = if app.search_active {
         Layout::default()
             .direction(Direction::Vertical)
@@ -105,6 +106,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 Constraint::Length(1), // header
                 Constraint::Length(1), // search bar
                 Constraint::Min(0),    // body
+                Constraint::Length(message),
                 Constraint::Length(1), // footer
             ])
             .split(area)
@@ -115,6 +117,7 @@ pub fn draw(frame: &mut Frame, app: &App) {
                 Constraint::Length(1), // header
                 Constraint::Length(0), // (no search bar)
                 Constraint::Min(0),    // body
+                Constraint::Length(message),
                 Constraint::Length(1), // footer
             ])
             .split(area)
@@ -123,13 +126,15 @@ pub fn draw(frame: &mut Frame, app: &App) {
     let header_area = rows[0];
     let search_area = rows[1];
     let body_area = rows[2];
-    let footer_area = rows[3];
+    let message_area = rows[3];
+    let footer_area = rows[4];
 
     draw_header(frame, app, header_area);
     if app.search_active {
         draw_search_bar(frame, app, search_area);
     }
     draw_body(frame, app, body_area);
+    draw_message(frame, app, message_area);
     draw_footer(frame, app, footer_area);
 
     // Overlays rendered last (highest z-order).
@@ -137,6 +142,30 @@ pub fn draw(frame: &mut Frame, app: &App) {
         draw_diff_overlay(frame, app, area);
     } else if app.quit_prompt {
         draw_quit_overlay(frame, area);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Message
+// ---------------------------------------------------------------------------
+
+/// The rows the message needs: none without one, and one to spare for the
+/// breaks between words when it takes more than one.
+fn message_height(app: &App, width: u16) -> u16 {
+    let length = app.feedback.as_ref().map_or(0, |m| m.chars().count());
+    match length.div_ceil(width.max(1) as usize) {
+        rows @ (0 | 1) => rows as u16,
+        rows => (rows as u16).saturating_add(1).min(6),
+    }
+}
+
+/// The outcome of the last key, such as why a save was refused.
+fn draw_message(frame: &mut Frame, app: &App, area: Rect) {
+    if let Some(message) = &app.feedback {
+        let message = Paragraph::new(message.as_str())
+            .wrap(Wrap { trim: true })
+            .style(Style::default().bg(C_BG).fg(C_HINT));
+        frame.render_widget(message, area);
     }
 }
 

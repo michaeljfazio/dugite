@@ -49,3 +49,13 @@ slow-timeout = { period = "120s", terminate-after = 6, grace-period = "10s" }
 [[profile.ci.overrides]]
 filter = 'test(a_layered_dag_cascades_in_linear_time)'
 slow-timeout = { period = "180s", terminate-after = 6, grace-period = "10s" }
+
+# These two dugite-config tests cannot check anything for a user in one group only, or for root, and
+# say so. Show what they print although they pass.
+[[profile.default.overrides]]
+filter = 'test(=a_save_keeps_the_group_of_the_file) | test(=config::tests::a_file_whose_owner_cannot_be_kept_is_not_replaced)'
+success-output = "immediate"
+
+[[profile.ci.overrides]]
+filter = 'test(=a_save_keeps_the_group_of_the_file) | test(=config::tests::a_file_whose_owner_cannot_be_kept_is_not_replaced)'
+success-output = "immediate"
