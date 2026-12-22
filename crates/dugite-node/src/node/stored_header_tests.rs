@@ -869,3 +869,133 @@ async fn replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_t
         "and its copy stays"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The fork-switch replay reports the sender
+// ---------------------------------------------------------------------------
+
+/// A block stored as a side fork is first judged when a later block makes its
+/// branch win. A bad header found there is reported to the peer that delivered
+/// it: not to the one that offered the same block again, nor to the one whose
+/// block started the switch.
+async fn assert_fork_replay_reports_the_sender(spoil: fn(&[u8], &Harness) -> Vec<u8>) {
+    let (mut h, tip) = harness().await;
+    h.node.consensus.set_strict_verification(true);
+    // A rollback rebuilds the ledger from the LedgerSeq anchor, which lacks the
+    // stake the harness seeded after `Node::new`.
+    {
+        let ls = h.node.ledger_state.read().await;
+        let anchor = ls.clone_without_utxos();
+        h.node.ledger_seq.write().await.reset_anchor(anchor);
+    }
+    let peer = |port: u16| std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let (sender, repeater, extender) = (peer(4001), peer(4002), peer(4003));
+
+    // The branch's first block, honest but for the spoilt field.
+    let honest = honest_on(&mut h, tip, 2).await;
+    let bad = spoil(&honest, &h);
+    let bad_block = h.decode(&bad).unwrap();
+    let refused = h.validate_strict(&bad_block).await;
+    assert!(refused.is_err(), "control: the header is bad");
+    let control = h.decode(&honest).unwrap();
+    h.validate_strict(&control)
+        .await
+        .expect("control: without the spoilt field it is good");
+
+    // The selected chain, one block longer than the branch so far.
+    let mut x = (bad_block.slot().0, tip.1);
+    for block_no in [2, 3] {
+        let (_, cbor) = h
+            .honest_leader_block(Era::Conway, PV, x.0 + 1, x.0 + 200, block_no, x.1)
+            .await;
+        let block = h.deliver(&cbor).await;
+        x = (block.slot().0, *block.hash());
+        assert_eq!(h.ledger_tip_point().await, point(x), "control: X applied");
+    }
+    let x = point(x);
+
+    h.deliver_from(sender, &bad).await;
+    h.deliver_from(repeater, &bad).await;
+    assert!(
+        h.node.chain_db.read().await.has_block(bad_block.hash()),
+        "control: stored as a side fork"
+    );
+    assert!(
+        h.peer_rx.try_recv().is_err(),
+        "control: nothing judged it yet"
+    );
+
+    // Two more blocks make the branch the longer one, whatever a tie decides.
+    let mut parent = (bad_block.slot().0, *bad_block.hash());
+    for block_no in [3, 4] {
+        let cbor = h
+            .forge_at(Era::Conway, PV, parent.0 + 1, block_no, parent.1)
+            .await;
+        let block = h.deliver_from(extender, &cbor).await;
+        parent = (block.slot().0, *block.hash());
+    }
+
+    assert!(h.is_marked_invalid(bad_block.hash()).await);
+    assert_eq!(h.ledger_tip_point().await, x, "the good chain is kept");
+    assert_eq!(h.chain_db_tip_point().await, x);
+    assert_eq!(
+        h.peer_rx.try_recv().ok(),
+        Some((sender, PeerFailureKind::ProtocolFault)),
+        "the peer that delivered the bad header is reported"
+    );
+    assert!(h.peer_rx.try_recv().is_err(), "and nobody else");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_replay_reports_the_sender_of_a_bad_kes_signature() {
+    assert_fork_replay_reports_the_sender(bad_kes).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_replay_reports_the_sender_of_a_bad_vrf_proof() {
+    assert_fork_replay_reports_the_sender(bad_vrf).await;
+}
+
+/// A block whose header is good and whose body the ledger refuses is cached as
+/// invalid, but its sender is not reported: with diffusion pipelining an honest
+/// relay passes a block on before it has checked the body.
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_replay_does_not_report_the_sender_of_a_bad_body() {
+    let (mut h, tip) = harness().await;
+    h.node.consensus.set_strict_verification(true);
+    let honest = honest_on(&mut h, tip, 2).await;
+    let slot = h.decode(&honest).unwrap().slot().0;
+    let spend = super::body_binding_tests::missing_input_spend();
+    let bad = super::body_binding_tests::forge_with(&mut h, slot, 2, tip.1, vec![spend]).await;
+    let block = h.decode(&bad).unwrap();
+    h.validate_strict(&block)
+        .await
+        .expect("control: the header is good");
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(
+            *block.hash(),
+            block.slot(),
+            block.block_number(),
+            *block.prev_hash(),
+            bad.clone(),
+        )
+        .expect("store the block");
+        db.rollback_to_point(&point(tip)).unwrap();
+    }
+    h.node
+        .stored_block_peers
+        .lock()
+        .record(block.hash(), &bad, server());
+
+    h.node
+        .apply_fork_switch_plan(tip.1, SlotNo(tip.0), Vec::new(), vec![*block.hash()])
+        .await;
+
+    assert!(
+        h.is_marked_invalid(block.hash()).await,
+        "control: the ledger refused it"
+    );
+    assert_eq!(h.ledger_tip_point().await, point(tip));
+    assert!(h.peer_rx.try_recv().is_err(), "the sender is not reported");
+}
