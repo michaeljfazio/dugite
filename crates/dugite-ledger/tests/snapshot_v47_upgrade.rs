@@ -7,6 +7,11 @@
 //! `f64`. A node upgraded to version 48 must refuse that file on its version byte, before any
 //! decode, quarantine it so it is not retried, and rebuild the ledger by replaying the
 //! ImmutableDB chunks. It must never read the old layout as the new one.
+//!
+//! The same holds for version 48 -> 49 (`PulsingSnapshot.pool_distr`, the SPO voting stake
+//! with proposal deposits). A version-48 pulser holds a ratification plan decided without the
+//! deposits, which the next boundary would apply, so replaying is also the only correct way
+//! to repair it.
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -34,11 +39,6 @@ fn quarantined(path: &Path, version: u8) -> PathBuf {
 
 #[test]
 fn a_version_47_snapshot_is_refused_quarantined_and_replayed() {
-    assert_eq!(
-        LedgerState::snapshot_version(),
-        48,
-        "this test pins the 47 -> 48 upgrade"
-    );
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger-snapshot-epoch500-slot123.bin");
     std::fs::write(&path, framed(47, &v47_payload())).unwrap();
@@ -48,7 +48,10 @@ fn a_version_47_snapshot_is_refused_quarantined_and_replayed() {
         .to_string();
     assert!(
         err.contains("Snapshot version 47")
-            && err.contains("SNAPSHOT_VERSION 48")
+            && err.contains(&format!(
+                "SNAPSHOT_VERSION {}",
+                LedgerState::snapshot_version()
+            ))
             && err.contains("replaying ImmutableDB chunks"),
         "the refusal names both versions and the replay: {err}"
     );
@@ -66,18 +69,80 @@ fn a_version_47_snapshot_is_refused_quarantined_and_replayed() {
     assert!(moved.exists());
 }
 
-/// Defence in depth for this fixture: even with the version byte forged to 48, the version-48
-/// decoder does not read the v47 payload as a ledger (the coefficient grew from 8 to 16 bytes,
+/// Defence in depth for this fixture: even with the version byte forged to the current
+/// version, the decoder does not read the v47 payload as a ledger (the coefficient grew from 8 to 16 bytes,
 /// so the positional decode runs off the end). The version byte above is the guarantee; this
 /// only shows that this real v47 file is not silently misread either way.
 #[test]
-fn the_version_48_decoder_does_not_read_a_v47_payload() {
+fn the_current_decoder_does_not_read_a_v47_payload() {
     use dugite_ledger::state::snapshot_format::decode_snapshot_payload;
     assert!(decode_snapshot_payload(&v47_payload()).is_err());
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("forged.bin");
-    std::fs::write(&path, framed(48, &v47_payload())).unwrap();
+    std::fs::write(
+        &path,
+        framed(LedgerState::snapshot_version(), &v47_payload()),
+    )
+    .unwrap();
     assert!(LedgerState::load_snapshot(&path).is_err());
+}
+
+/// The canonical fixture as version 48 wrote it: today's payload without the bytes of
+/// `pool_distr`. Checked against the hash main published for version 48, so this is that
+/// version's own layout and not a guess at it.
+fn v48_payload() -> Vec<u8> {
+    use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let pool_distr = &state
+        .gov
+        .governance
+        .pulsing_snapshot()
+        .expect("the fixture carries a pulser")
+        .pool_distr;
+    assert!(pool_distr.individual.len() >= 2);
+    let field = bincode::serialize(pool_distr).unwrap();
+    let now = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
+    let at: Vec<usize> = (0..=now.len() - field.len())
+        .filter(|&i| now[i..].starts_with(&field))
+        .collect();
+    assert_eq!(at.len(), 1, "pool_distr is written exactly once");
+    let mut old = now;
+    old.drain(at[0]..at[0] + field.len());
+    let hash: String = dugite_primitives::hash::blake2b_256(&old)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        hash, "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960",
+        "the layout hash published for SNAPSHOT_VERSION 48"
+    );
+    old
+}
+
+#[test]
+fn a_version_48_snapshot_is_refused_quarantined_and_replayed() {
+    let old = v48_payload();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger-snapshot-epoch500-slot123.bin");
+    std::fs::write(&path, framed(48, &old)).unwrap();
+    let err = LedgerState::load_snapshot(&path)
+        .expect_err("a version-48 snapshot has no SPO voting stake")
+        .to_string();
+    assert!(
+        err.contains("Snapshot version 48") && err.contains("replaying ImmutableDB chunks"),
+        "{err}"
+    );
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read(quarantined(&path, 48)).unwrap(),
+        framed(48, &old)
+    );
+
+    // With the version byte forged it does not decode either.
+    let forged = dir.path().join("forged.bin");
+    std::fs::write(&forged, framed(LedgerState::snapshot_version(), &old)).unwrap();
+    assert!(LedgerState::load_snapshot(&forged).is_err());
 }
 
 /// Positive control: the same framing around a payload of the CURRENT layout loads, so the

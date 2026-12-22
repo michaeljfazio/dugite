@@ -19573,6 +19573,7 @@ fn expiry_snapshot(capture: u64, entries: &[(Hash32, u64)]) -> PulsingSnapshot {
         drep_abstain: 0,
         drep_no_confidence_delegated: false,
         drep_abstain_delegated: false,
+        pool_distr: Default::default(),
     }
 }
 
@@ -23378,6 +23379,47 @@ mod gov_import {
             state.gov.governance.last_expired.contains(&expired[0]),
             "the boundary reports it as expired"
         );
+    }
+
+    /// #1762, on real bytes: `psPoolDistr` of a completed Haskell pulser already
+    /// holds the proposal deposits (`finishDRepPulser`, `DRepPulser.hs` L398). The
+    /// import takes it as it is: adding the deposits again, or rebuilding it from
+    /// the imported mark, would both be wrong until the next boundary.
+    #[test]
+    fn the_imported_spo_voting_stake_is_the_pulsers_own() {
+        let data = include_bytes!(
+            "../../../dugite-serialization/test_fixtures/preview_govstate_e1259.cbor"
+        );
+        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+        let wire = gov.drep_pulsing.as_ref().unwrap().ps_pool_distr.clone();
+        assert!(wire.len() > 1, "the fixture's pulser carries pools");
+        // A live proposal whose return account is registered and delegated to one
+        // of those pools: the shape in which a second addition would show.
+        let proposal = gov.drep_pulsing.as_ref().unwrap().ps_proposals[0].clone();
+        assert!(proposal.procedure.deposit.0 > 0);
+        let account = crate::eras::common::reward_account_to_hash(&proposal.procedure.return_addr);
+
+        let mut hs = base_hs();
+        hs.epoch = EpochNo(1259);
+        hs.new_epoch_state.epoch = EpochNo(1259);
+        hs.new_epoch_state.cur_pparams = gov.cur_pparams.clone();
+        hs.new_epoch_state.prev_pparams = gov.prev_pparams.clone();
+        hs.new_epoch_state.gov_state = gov;
+        let mut state = LedgerState::from_haskell_snapshot(&hs);
+        state.certs.reward_accounts.insert(account, Lovelace(0));
+        state.certs.delegations.insert(account, wire[0].0);
+
+        let frozen = &state
+            .gov
+            .governance
+            .pulsing_snapshot()
+            .expect("the import carries the pulser")
+            .pool_distr;
+        let got: Vec<_> = frozen.individual.iter().map(|(p, s)| (*p, *s)).collect();
+        let mut want = wire.clone();
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(frozen.total, wire.iter().map(|(_, s)| s).sum::<u64>());
     }
 
     /// #1133: each `FuturePParams` arm survives the import, and the consumer

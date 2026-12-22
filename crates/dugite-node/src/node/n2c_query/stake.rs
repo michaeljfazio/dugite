@@ -244,8 +244,16 @@ pub(crate) fn handle_pool_distr2(
 ///
 /// NOTE: This is NOT the same as GetStakeDistribution (tag 5) which uses
 /// IndividualPoolStake (rational + VRF hash). GetSPOStakeDistr returns a plain
-/// map from pool key hash to absolute stake in lovelace, used for governance
-/// vote tallying.
+/// map from pool key hash to absolute stake in lovelace: the stake RATIFY counts,
+/// frozen in the DRep pulser with the proposal deposits in it
+/// (cardano-ledger 95b369053f, `Api/State/Query.hs` L288-299):
+///
+/// ```haskell
+/// querySPOStakeDistr nes keys
+///   | null keys = Map.map fromCompact distr
+///   | otherwise = Map.map fromCompact $ distr `Map.restrictKeys` keys
+///   where distr = psPoolDistr . fst $ finishedPulserState nes
+/// ```
 pub(crate) fn handle_spo_stake_distr(
     state: &NodeStateSnapshot,
     decoder: &mut minicbor::Decoder<'_>,
@@ -265,19 +273,12 @@ pub(crate) fn handle_spo_stake_distr(
         Err(e) => return *e,
     };
     let entries: Vec<(Vec<u8>, u64)> = match filter_pools {
-        None => state
-            .stake_pools
-            .iter()
-            .map(|p| (p.pool_id.clone(), p.stake))
-            .collect(),
+        None => state.spo_voting_stake.clone(),
         Some(ids) => restrict_keys(
-            &state.stake_pools,
+            &state.spo_voting_stake,
             ids.iter().map(|id| id.as_slice()),
-            |p| p.pool_id.as_slice(),
-        )
-        .into_iter()
-        .map(|p| (p.pool_id, p.stake))
-        .collect(),
+            |(pool, _)| pool.as_slice(),
+        ),
     };
     QueryResult::SPOStakeDistr(entries)
 }
@@ -683,6 +684,9 @@ mod tests {
                 },
             ],
             pool_distr_total_active_stake: total_active_stake,
+            // Pool 1 carries a 100 ADA proposal deposit, so an answer taken from
+            // `stake_pools` or `pool_distr` is visibly wrong.
+            spo_voting_stake: vec![(vec![1u8; 28], 700_000_000), (vec![2u8; 28], 400_000_000)],
             pool_params_entries: vec![
                 PoolParamsSnapshot {
                     pool_id: vec![1u8; 28],
@@ -872,7 +876,7 @@ mod tests {
                 assert_eq!(entries.len(), 2);
                 // Should be (pool_hash, stake_lovelace) pairs
                 assert_eq!(entries[0].0, vec![1u8; 28]);
-                assert_eq!(entries[0].1, 600_000_000);
+                assert_eq!(entries[0].1, 700_000_000);
                 assert_eq!(entries[1].0, vec![2u8; 28]);
                 assert_eq!(entries[1].1, 400_000_000);
             }
@@ -897,7 +901,7 @@ mod tests {
             QueryResult::SPOStakeDistr(entries) => {
                 assert_eq!(entries.len(), 1);
                 assert_eq!(entries[0].0, vec![1u8; 28]);
-                assert_eq!(entries[0].1, 600_000_000);
+                assert_eq!(entries[0].1, 700_000_000);
             }
             _ => panic!("Expected SPOStakeDistr"),
         }

@@ -938,6 +938,18 @@ pub(crate) fn build_stake_deleg_deposits(
         .collect()
 }
 
+/// `psPoolDistr` of the frozen pulser, in pool-id order. See
+/// [`NodeStateSnapshot::spo_voting_stake`].
+fn build_spo_voting_stake(ls: &dugite_ledger::LedgerState) -> Vec<(Vec<u8>, u64)> {
+    ls.gov
+        .governance
+        .pulsing_snapshot()
+        .iter()
+        .flat_map(|snap| snap.pool_distr.individual.iter())
+        .map(|(pool, stake)| (pool.as_ref().to_vec(), *stake))
+        .collect()
+}
+
 /// `GetDRepStakeDistr` rows from the FROZEN pulser's `psDRepDistr` (#950).
 /// A script DRep's key has byte 28 = `0x01` and is reported as `DRepScriptHash`.
 pub(crate) fn build_drep_stake_distr(
@@ -1739,6 +1751,7 @@ impl Node {
             stake_snapshots,
             pool_distr,
             pool_distr_total_active_stake,
+            spo_voting_stake: build_spo_voting_stake(&ls),
             snap_mark,
             snap_set,
             snap_go,
@@ -2561,6 +2574,36 @@ mod tests {
         } else {
             (tag, None)
         }
+    }
+
+    /// `GetSPOStakeDistr` answers from the frozen pulser (`psPoolDistr`), so the
+    /// proposal deposits are in it and live delegation is not.
+    #[test]
+    fn spo_stake_distr_reports_the_frozen_voting_stake() {
+        use crate::node::n2c_query::{
+            stake::handle_spo_stake_distr, NodeStateSnapshot, QueryResult,
+        };
+        let reply = |ls: &LedgerState| {
+            let state = NodeStateSnapshot {
+                spo_voting_stake: super::build_spo_voting_stake(ls),
+                ..Default::default()
+            };
+            // `[]`: no filter.
+            match handle_spo_stake_distr(&state, &mut minicbor::Decoder::new(&[0x80])) {
+                QueryResult::SPOStakeDistr(entries) => entries,
+                other => panic!("unexpected reply {other:?}"),
+            }
+        };
+        let ls = dugite_ledger::state::test_fixtures::populated_ledger_state();
+        assert_eq!(
+            reply(&ls),
+            vec![(vec![0x43; 28], 3_000_000u64), (vec![0x44; 28], 4_000_000)]
+        );
+        // `finishedPulserState` of `DRComplete def def` is empty.
+        assert_eq!(
+            reply(&LedgerState::new(ProtocolParameters::mainnet_defaults())),
+            vec![]
+        );
     }
 
     fn committee_ledger_with_member(cold: &Credential) -> LedgerState {

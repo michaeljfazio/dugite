@@ -16,7 +16,7 @@ pub(crate) mod encoding;
 mod filter;
 pub(crate) mod governance;
 pub(crate) mod protocol;
-mod stake;
+pub(crate) mod stake;
 pub mod types;
 mod utxo;
 

@@ -58,6 +58,7 @@ use super::{
     DRepPulsingState, DRepRegistration, EnactedGovTerms, EpochSnapshots, GovRelation,
     GovernanceState, Likelihood, NonMyopic, PEdges, PGraph, PendingRewardUpdate, PoolRegistration,
     ProposalState, PulsedRatifyState, PulsingSnapshot, StakeDistributionState, StakeSnapshot,
+    VotingStakePoolDistr,
 };
 use crate::plutus::SlotConfig;
 use crate::utxo::UtxoSet;
@@ -1091,6 +1092,8 @@ pub struct PulsingSnapshotWire {
     pub drep_abstain: u64,
     pub drep_no_confidence_delegated: bool,
     pub drep_abstain_delegated: bool,
+    /// Ordered already, so it needs no mirror.
+    pub pool_distr: VotingStakePoolDistr,
 }
 
 impl From<&PulsingSnapshot> for PulsingSnapshotWire {
@@ -1128,6 +1131,7 @@ impl From<&PulsingSnapshot> for PulsingSnapshotWire {
             drep_abstain: p.drep_abstain,
             drep_no_confidence_delegated: p.drep_no_confidence_delegated,
             drep_abstain_delegated: p.drep_abstain_delegated,
+            pool_distr: p.pool_distr.clone(),
         }
     }
 }
@@ -1167,6 +1171,7 @@ impl From<PulsingSnapshotWire> for PulsingSnapshot {
             drep_abstain: p.drep_abstain,
             drep_no_confidence_delegated: p.drep_no_confidence_delegated,
             drep_abstain_delegated: p.drep_abstain_delegated,
+            pool_distr: p.pool_distr,
         }
     }
 }

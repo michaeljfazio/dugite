@@ -690,7 +690,16 @@ impl LedgerState {
     //     quarantined (the ledger is rebuilt by replay), like every older version:
     //     the 47 rule above stands, with no special case re-admitting an older
     //     snapshot, the DRep-expiry rejection (#1744, #1749) included.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 48;
+    //
+    // 49 (#1762): LAYOUT CHANGE. `PulsingSnapshot.pool_distr`, the SPO voting
+    //     stake frozen with the DRep pulser (mark plus proposal deposits), after
+    //     `drep_abstain_delegated`. Not backfillable: the proposals, accounts and
+    //     pool delegations it was computed from at the boundary may have moved by
+    //     the time a snapshot is written. It must not be re-admitted by a special
+    //     case either, because an older snapshot also carries a ratification
+    //     RESULT decided without the deposits (`PulsedRatifyState`), which the
+    //     next boundary would apply as it stands. The ledger is rebuilt by replay.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 49;
 
     /// The current on-disk snapshot layout version.
     ///
@@ -1727,6 +1736,7 @@ mod tests {
             (46, Era::Conway),
             (47, Era::Conway),
             (47, Era::Byron),
+            (48, Era::Conway),
         ] {
             let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
             state.era = era;

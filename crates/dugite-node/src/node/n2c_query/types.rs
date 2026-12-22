@@ -1567,6 +1567,12 @@ pub struct NodeStateSnapshot {
     /// `pdTotalActiveStake` — the `set` snapshot's own `ssTotalActiveStake`,
     /// and the denominator of every `individualPoolStake` above.
     pub pool_distr_total_active_stake: u64,
+    /// `psPoolDistr`: the SPO voting stake frozen in the DRep pulser, proposal
+    /// deposits included, as `(pool id, lovelace)`. Answers `GetSPOStakeDistr`
+    /// (tag 30). Empty without a pulser, like Haskell's `DRComplete def def`.
+    /// Neither `stake_pools` (live) nor `pool_distr` (the set snapshot) is a
+    /// substitute.
+    pub spo_voting_stake: Vec<(Vec<u8>, u64)>,
     /// DRep registration data
     pub drep_entries: Vec<DRepSnapshot>,
     /// Governance proposals — LIVE view, embedded in `GetGovState`'s
@@ -1752,6 +1758,7 @@ impl Default for NodeStateSnapshot {
             stake_pools: Vec::new(),
             pool_distr: Vec::new(),
             pool_distr_total_active_stake: 0,
+            spo_voting_stake: Vec::new(),
             drep_entries: Vec::new(),
             governance_proposals: Vec::new(),
             governance_proposals_frozen: Vec::new(),

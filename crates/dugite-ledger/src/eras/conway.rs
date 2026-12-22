@@ -6343,8 +6343,8 @@ mod tests {
                 .insert(stake_key, Lovelace(1_000_000_000));
         }
         // Prime the mark snapshot with this SPO stake so ratification's SPO
-        // denominator matches (ratify_proposals_impl reads `snapshots.set`
-        // for total_spo_stake; absent that, falls back to live).
+        // denominator matches (the pulser freezes it from the mark built at
+        // each boundary).
         let mark_pool_stake: HashMap<Hash28, Lovelace> = (0..5u8)
             .map(|i| (Hash28::from_bytes([100u8 + i; 28]), Lovelace(1_000_000_000)))
             .collect();
@@ -6822,8 +6822,8 @@ mod tests {
         }
 
         // Prime the mark/set snapshots with SPO stake so the ratification
-        // denominator is populated (ratify_proposals_impl reads snapshots.set
-        // for total_spo_stake; absent that, falls back to live state).
+        // denominator is populated (the pulser freezes it from the mark built
+        // at each boundary).
         let mark_pool_stake: HashMap<Hash28, Lovelace> = (0..5u8)
             .map(|i| (Hash28::from_bytes([100u8 + i; 28]), Lovelace(1_000_000_000)))
             .collect();
