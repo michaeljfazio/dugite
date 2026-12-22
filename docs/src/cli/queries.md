@@ -455,8 +455,9 @@ dugite-cli query kes-period-info \
   --op-cert-file opcert.cert
 ```
 
-The output is cardano-cli's: a verdict on the KES period and one on the counter, then JSON.
-`--out-file` writes the JSON to a file; the verdict still goes to stdout.
+The output is cardano-cli's: a verdict on the KES period and one on the counter, then JSON,
+or YAML with `--output-yaml`. `--out-file` writes the JSON or YAML to a file; the verdict still
+goes to stdout.
 
 ```
 ✓ Operational certificate's KES period is within the correct KES period interval
@@ -479,6 +480,9 @@ A certificate is valid from `qKesStartKesInterval` up to, but not including,
 The certificate's counter must equal the node's or be one higher; the node's is `null` until
 the pool's first block. The exit code is 0 in all these cases, as in cardano-cli: read the
 verdict, not the exit code.
+
+The verdict is relative to the node's tip: a node that is still syncing can show an expired
+certificate as valid. The KES signing key on disk is not compared with the certificate.
 
 ## Leadership Schedule
 
@@ -565,6 +569,7 @@ dugite-cli query protocol-state \
 | Flag | Description |
 |------|-------------|
 | `--output-json` | JSON, as cardano-cli prints it (default) |
+| `--output-yaml` | The same as YAML |
 | `--output-cbor-hex` | The state's CBOR, base16 |
 | `--output-cbor-bin` | The state's CBOR |
 | `--out-file` | Optional output file. Default is stdout |

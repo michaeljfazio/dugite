@@ -792,7 +792,7 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
 
 /// `kes-period-info` and `protocol-state` against hand-made node states. The certificates, the
 /// states and the expected output are not dugite's: `cardano_cli_11.json` holds what cardano-cli
-/// 11.7.0.0 (git rev 206291115de9cc2c6661827e60748468062f421b) printed for the same replies.
+/// 11.7.0.0 printed for the same replies (`fixtures/README.md` says how it was made).
 #[test]
 fn kes_period_info_and_protocol_state_print_what_cardano_cli_prints() {
     let golden: serde_json::Value =
@@ -860,7 +860,7 @@ fn kes_period_info_and_protocol_state_print_what_cardano_cli_prints() {
         names.push(name.to_string());
     }
     // Every case of the fixture ran; the ones #1992 names are among them.
-    assert_eq!(names.len(), 28);
+    assert_eq!(names.len(), 41);
     for wanted in [
         "valid",
         "last_period",

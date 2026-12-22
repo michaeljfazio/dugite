@@ -9,6 +9,7 @@ pub mod friendly;
 pub mod genesis;
 pub mod governance;
 pub mod hash;
+mod haskell_json;
 pub(crate) mod kes_period_info;
 pub mod key;
 mod key_file;

@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use super::{credential, kes_period_info, key_file, leadership, stake_address_info};
+use super::{credential, haskell_json, kes_period_info, key_file, leadership, stake_address_info};
 
 #[derive(Args, Debug)]
 pub struct QueryCmd {
@@ -351,8 +351,8 @@ enum QuerySubcommand {
     ///
     /// Compares the certificate's KES period interval with the node's tip and genesis, and its
     /// counter with the one in the node's protocol state. Matches
-    /// `cardano-cli query kes-period-info`: two lines of verdict, then JSON. The exit code is 0
-    /// for an expired certificate too, as in cardano-cli.
+    /// `cardano-cli query kes-period-info`: two lines of verdict, then JSON or YAML. The
+    /// exit code is 0 for an expired certificate too, as in cardano-cli.
     #[command(name = "kes-period-info")]
     KesPeriodInfo {
         /// Operational certificate file (text envelope)
@@ -362,10 +362,13 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         testnet_magic: Option<u64>,
-        /// Format output as JSON (the default, and the only format)
-        #[arg(long)]
+        /// Format output as JSON (default)
+        #[arg(long, group = "kes_period_info_format")]
         output_json: bool,
-        /// Optional output file for the JSON. The verdict goes to stdout either way.
+        /// Format output as YAML
+        #[arg(long, group = "kes_period_info_format")]
+        output_yaml: bool,
+        /// Optional output file for the JSON or YAML. The verdict goes to stdout either way.
         #[arg(long)]
         out_file: Option<PathBuf>,
     },
@@ -413,6 +416,9 @@ enum QuerySubcommand {
         /// Format output as JSON (default)
         #[arg(long, group = "protocol_state_format")]
         output_json: bool,
+        /// Format output as YAML
+        #[arg(long, group = "protocol_state_format")]
+        output_yaml: bool,
         /// Format output as base16 CBOR
         #[arg(long, group = "protocol_state_format")]
         output_cbor_hex: bool,
@@ -1342,23 +1348,48 @@ struct DRepEntry {
 
 /// Strip the LocalStateQuery MsgResult + HFC era wrappers off a query response,
 /// returning the decoder positioned at the inner payload.
+///
+/// The result of an era's query is `[result]`, or `[query era, ledger era]` if the node is in
+/// another era, each era an `[index, name]` (`encodeEitherMismatch`, ouroboros-consensus
+/// `HardFork/Combinator/Serialisation/Common.hs`). `[1, result]` is an older form of the first.
 fn enter_msg_result<'a>(raw: &'a [u8]) -> Result<minicbor::Decoder<'a>> {
     let mut decoder = minicbor::Decoder::new(raw);
-    let _ = decoder.array();
-    let tag = decoder.u32().unwrap_or(999);
+    match decoder.array() {
+        Ok(Some(2)) => {}
+        other => anyhow::bail!("Expected MsgResult array(2), got {other:?}"),
+    }
+    let tag = decoder
+        .u32()
+        .map_err(|e| anyhow::anyhow!("Expected MsgResult tag 4: {e}"))?;
     if tag != 4 {
         anyhow::bail!("Expected MsgResult tag 4, got {tag}");
     }
     let pos = decoder.position();
-    if let Ok(Some(2)) = decoder.array() {
-        let _ = decoder.u64(); // HFC success tag (1)
-    } else if let Ok(Some(1)) = {
-        decoder.set_position(pos);
-        decoder.array()
-    } {
-        // single-arm wrapper, already consumed
-    } else {
-        decoder.set_position(pos);
+    match decoder.array() {
+        Ok(Some(1)) => {}
+        Ok(Some(2)) => {
+            if decoder.datatype().ok() == Some(minicbor::data::Type::Array) {
+                let mut era = || -> Result<String> {
+                    match (decoder.array()?, decoder.u32()?) {
+                        (Some(2), _) => Ok(decoder.str()?.to_string()),
+                        other => anyhow::bail!("an era is not [index, name]: {other:?}"),
+                    }
+                };
+                let (query, ledger) = era()
+                    .and_then(|query| Ok((query, era()?)))
+                    .map_err(|e| anyhow::anyhow!("Unreadable reply of two eras: {e}"))?;
+                anyhow::bail!(
+                    "The query's era is not the node's.\nSpecified query era: {query}\n\
+                     Current ledger era: {ledger}"
+                );
+            }
+            match decoder.u64() {
+                Ok(1) => {}
+                other => anyhow::bail!("Expected a query result, got a pair with {other:?}"),
+            }
+        }
+        // Not wrapped.
+        _ => decoder.set_position(pos),
     }
     Ok(decoder)
 }
@@ -1684,24 +1715,7 @@ fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
 /// cardano-node 11.x encodes 8 fields (`praosStatePreviousEpochNonce` sits at [5], see
 /// #902); 10.x encoded 7. `praosStateLastEpochBlockNonce` is the last field of both.
 fn parse_protocol_state(raw: &[u8]) -> Result<PraosState> {
-    let mut d = minicbor::Decoder::new(raw);
-
-    // MsgResult: array(2)[4, payload]
-    // Haskell LocalStateQuery codec: MsgResult tag = 4 (not 6, which is MsgReAcquire)
-    let _ = d.array();
-    let tag = d.u32()?;
-    if tag != 4 {
-        anyhow::bail!("Protocol state query failed: expected MsgResult tag 4, got {tag}");
-    }
-
-    // Strip HFC EitherMismatch success wrapper: array(1)[payload]
-    // Discriminant is array LENGTH (1=success, 2=mismatch), not a leading integer.
-    let pos = d.position();
-    if let Ok(Some(1)) = d.array() {
-        // Success: wrapper consumed
-    } else {
-        d.set_position(pos);
-    }
+    let mut d = enter_msg_result(raw)?;
 
     // Versioned wrapper: array(2)[0, payload]
     let _ = d.array();
@@ -1768,39 +1782,26 @@ fn parse_protocol_state(raw: &[u8]) -> Result<PraosState> {
     })
 }
 
-/// cardano-api 11.12.0.0's `ToJSON PraosState` (`Internal/Orphans/Serialisation.hs` L365-375)
-/// through `Json.encodeJson`: 4 spaces, sorted keys, no final newline.
-fn render_protocol_state(state: &PraosState) -> String {
-    let nonce = |n: &Nonce| {
-        n.map_or_else(
-            || "null".to_string(),
-            |bytes| format!("\"{}\"", hex::encode(bytes)),
-        )
-    };
-    let counters = if state.op_cert_counters.is_empty() {
-        "{}".to_string()
-    } else {
-        let entries: Vec<String> = state
-            .op_cert_counters
-            .iter()
-            .map(|(issuer, counter)| format!("        \"{}\": {counter}", hex::encode(issuer)))
-            .collect();
-        format!("{{\n{}\n    }}", entries.join(",\n"))
-    };
+/// cardano-api 11.12.0.0's `ToJSON PraosState` (`Internal/Orphans/Serialisation.hs` L365-375).
+fn protocol_state_json(state: &PraosState) -> serde_json::Value {
+    let nonce = |n: &Nonce| n.map(hex::encode);
+    let counters: std::collections::BTreeMap<String, u64> = state
+        .op_cert_counters
+        .iter()
+        .map(|(issuer, counter)| (hex::encode(issuer), *counter))
+        .collect();
     let last_slot = state
         .last_slot
-        .map_or_else(|| "\"origin\"".to_string(), |slot| slot.to_string());
-    let fields = [
-        ("candidateNonce", nonce(&state.nonces.candidate)),
-        ("epochNonce", nonce(&state.nonces.epoch)),
-        ("evolvingNonce", nonce(&state.nonces.evolving)),
-        ("labNonce", nonce(&state.lab)),
-        ("lastEpochBlockNonce", nonce(&state.nonces.previous_lab)),
-        ("lastSlot", last_slot),
-        ("oCertCounters", counters),
-    ]
-    .map(|(key, value)| format!("    \"{key}\": {value}"));
-    format!("{{\n{}\n}}", fields.join(",\n"))
+        .map_or_else(|| serde_json::json!("origin"), |slot| slot.into());
+    serde_json::json!({
+        "candidateNonce": nonce(&state.nonces.candidate),
+        "epochNonce": nonce(&state.nonces.epoch),
+        "evolvingNonce": nonce(&state.nonces.evolving),
+        "labNonce": nonce(&state.lab),
+        "lastEpochBlockNonce": nonce(&state.nonces.previous_lab),
+        "lastSlot": last_slot,
+        "oCertCounters": counters,
+    })
 }
 
 /// `supportedEra` (cardano-cli 11.7.0.0 `Query/Run.hs` L2115-2121).
@@ -2585,9 +2586,9 @@ impl QueryCmd {
                 }
                 .to_json(&address)?;
                 let output = if output_yaml {
-                    stake_address_info::render_yaml(&info)
+                    haskell_json::encode_yaml(&info)
                 } else {
-                    stake_address_info::render_json(&info)?
+                    haskell_json::encode_json(&info)
                 };
                 match out_file {
                     Some(path) => std::fs::write(path, output)?,
@@ -3913,6 +3914,7 @@ impl QueryCmd {
                 socket_path,
                 testnet_magic,
                 output_json: _,
+                output_yaml,
                 out_file,
             } => {
                 let cert = kes_period_info::read_op_cert(&op_cert_file)?;
@@ -3945,9 +3947,14 @@ impl QueryCmd {
                     &parse_protocol_state(&state)?.op_cert_counters,
                 )?;
                 print!("{}", info.render_diagnostics(&op_cert_file));
+                let output = if output_yaml {
+                    haskell_json::encode_yaml(&info.to_json())
+                } else {
+                    haskell_json::encode_json(&info.to_json())
+                };
                 match out_file {
-                    Some(path) => std::fs::write(path, info.render_json())?,
-                    None => print!("{}", info.render_json()),
+                    Some(path) => std::fs::write(path, output)?,
+                    None => print!("{output}"),
                 }
                 Ok(())
             }
@@ -3984,6 +3991,7 @@ impl QueryCmd {
                 out_file,
                 testnet_magic,
                 output_json: _,
+                output_yaml,
                 output_cbor_hex,
                 output_cbor_bin,
             } => {
@@ -4004,7 +4012,12 @@ impl QueryCmd {
                         hex::encode(cbor).into_bytes()
                     }
                 } else {
-                    render_protocol_state(&parse_protocol_state(&raw)?).into_bytes()
+                    let state = protocol_state_json(&parse_protocol_state(&raw)?);
+                    if output_yaml {
+                        haskell_json::encode_yaml(&state).into_bytes()
+                    } else {
+                        haskell_json::encode_json(&state).into_bytes()
+                    }
                 };
                 match out_file {
                     Some(path) => std::fs::write(path, output)?,
@@ -5759,6 +5772,35 @@ mod tests {
         enc.u64(999).unwrap();
         let mut d = enter_msg_result(&buf).unwrap();
         assert_eq!(d.u64().unwrap(), 999, "bare payload must be left in place");
+    }
+
+    /// `encodeEitherMismatch`: a Conway query to a node in Dijkstra.
+    #[test]
+    fn enter_msg_result_names_the_eras_of_a_mismatch() {
+        let mut raw = vec![0x82, 0x04, 0x82, 0x82, 0x06, 0x66];
+        raw.extend(b"Conway");
+        raw.extend([0x82, 0x07, 0x68]);
+        raw.extend(b"Dijkstra");
+        let error = enter_msg_result(&raw).unwrap_err().to_string();
+        assert!(error.contains("Specified query era: Conway\n"), "{error}");
+        assert!(error.ends_with("Current ledger era: Dijkstra"), "{error}");
+        for end in 0..raw.len() {
+            // `82 04` alone is a header whose payload is missing: the reader of the payload says so.
+            assert_eq!(enter_msg_result(&raw[..end]).is_ok(), end == 2, "{end}");
+        }
+    }
+
+    #[test]
+    fn enter_msg_result_refuses_a_header_that_is_not_one() {
+        // no array; one of another length; no tag; a pair that is neither eras nor `[1, result]`
+        for raw in [
+            &[0x04, 0x81, 0x00][..],
+            &[0x83, 0x04, 0x81, 0x00],
+            &[0x82, 0x61, 0x34, 0x81, 0x00],
+            &[0x82, 0x04, 0x82, 0x00, 0x00],
+        ] {
+            assert!(enter_msg_result(raw).is_err(), "{raw:02x?}");
+        }
     }
 
     // ── parse_drep_state ─────────────────────────────────────────────────────

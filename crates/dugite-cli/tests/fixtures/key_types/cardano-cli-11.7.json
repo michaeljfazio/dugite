@@ -1,4 +1,5 @@
 {
+ "cardano_cli": "cardano-cli 11.7.0.0 - darwin-aarch64 - ghc-9.6 git rev 206291115de9cc2c6661827e60748468062f421b",
  "keys": {
   "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size": "58202b3268e1b3367ae7dd8d8604322b24916088e63b5dd81d18c9ed8151fdd90330",
   "BlsVerificationKey_bls12-381-BLS-Signature-Mininimal-Signature-Size": "5860b5db856cbe47994b00cf4ebc2e7fb04844e9b663a54a7b96ce0c7fcb3f34ec8f0831a2ddc700652511c96fda6a16cdbc03ccb0909ae5d9cb3c7174fde9d610dcbd3b2bbac8fc21ec3a0c1999d3f657d7f43f496d71a119478f8b78ed62a4e1fb",

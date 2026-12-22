@@ -1,4 +1,5 @@
 {
+ "cardano_cli": "cardano-cli 11.7.0.0 - darwin-aarch64 - ghc-9.6 git rev 206291115de9cc2c6661827e60748468062f421b",
  "value": [
   {
    "input": "42",

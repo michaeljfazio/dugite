@@ -1,0 +1,29 @@
+# Answers recorded from cardano-cli 11.7.0.0
+
+These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each names the version and git rev in its `cardano_cli` field. No dugite code took part in making them.
+
+| File | Test |
+|---|---|
+| `kes_period_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
+| `stake_address_info/cardano_cli_11.json` | `query_n2c_commands.rs` |
+| `key_types/cardano-cli-11.7.json` | `key_types.rs` |
+| `script_data/cardano-cli-11.7.json` | `script_data.rs`, `datum_bytes.rs` |
+| `tx_outs/cardano-cli-11.7.json` | `tx_outs.rs` |
+
+## The two query files
+
+No node ran. The replies are made by hand from the ledger's encodings (`GenesisConfig`, `PraosState`, the era history, the delegation maps, `GovActionState`), and a small responder served them to cardano-cli over a Unix socket. It speaks three of the node-to-client protocols:
+
+- Handshake (0): it accepts the highest version offered, which for this cardano-cli is 23.
+- Chain sync (5): cardano-cli reads the tip here, not with a query. `MsgFindIntersect` is answered with `MsgIntersectNotFound` (`[6, tip]`) and `MsgRequestNext` with `MsgRollBackward` to the origin (`[3, [], tip]`). `tip_slot` is that tip's slot, `null` for a chain at genesis.
+- Local state query (7): every acquire is granted, and a query is answered by looking up its bytes. A query without a reply closes the connection.
+
+cardano-cli wraps the era queries in `GetCBOR` (`[9, query]`) and gets the reply in a CBOR tag 24. dugite-cli sends the plain query, so the files hold the plain query and reply, with the same bytes inside.
+
+`stdout`, `exit` and `out_file` are cardano-cli's own. `error` is its message without the call stack and the usage text.
+
+## The three files without a node
+
+- `key_types`: `keys` has one key file of each type, made with cardano-cli's own commands or by giving their bytes another type. `commands` has, for each command line, the key types that cardano-cli accepted and what it printed. Option names are dugite-cli's where they differ.
+- `script_data`: `hash` is the output of `transaction hash-script-data`, `null` where it refused the input. `inline_datum` is the datum that `transaction build-raw` put into the output.
+- `tx_outs`: `outputs` is the output list in the body that `transaction build-raw` wrote, `null` where it refused the command line.

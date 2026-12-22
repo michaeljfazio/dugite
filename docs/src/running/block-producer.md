@@ -99,6 +99,11 @@ dugite-cli query kes-period-info \
 
 This reads the opcert, decodes its counter and issue period, takes the KES parameters, the tip and the counter the chain holds for your pool from the node, and reports whether the certificate is valid, expired, or not yet valid, and whether its counter is one the chain accepts. The output is that of `cardano-cli query kes-period-info`; the exit code is 0 even for an expired certificate.
 
+Two things it does not tell you:
+
+- The verdict is relative to the node's own tip. A node that is still syncing measures against an old slot and can report an expired certificate as valid, so check `dugite-cli query tip` first.
+- It reads the certificate only. It does not compare the KES signing key on disk with the certificate's KES key, so a certificate next to the wrong `kes.skey` still looks valid.
+
 ## Running as Block Producer
 
 Pass the key and certificate paths when starting the node:
@@ -217,6 +222,8 @@ dugite-cli query kes-period-info \
   --socket-path ./node.sock \
   --testnet-magic 1
 ```
+
+Run it against a node that is in sync: the answer is relative to the node's tip.
 
 Plan the rotation about two weeks before the expiry period. Missing it is not a soft failure: once the current KES period reaches `startPeriod + 62`, the node can no longer sign headers and the pool silently stops producing blocks.
 

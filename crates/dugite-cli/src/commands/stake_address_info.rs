@@ -279,57 +279,6 @@ fn drep_json(kind: CredKind, header: u8, name: &str, hash: &[u8; 28]) -> Result<
     }))
 }
 
-/// `Json.encodeJson`: aeson-pretty, 4 spaces, sorted keys, no final newline.
-pub(super) fn render_json(value: &Value) -> Result<String> {
-    let mut out = Vec::new();
-    let format = serde_json::ser::PrettyFormatter::with_indent(b"    ");
-    let mut serializer = serde_json::Serializer::with_formatter(&mut out, format);
-    serde::Serialize::serialize(value, &mut serializer)?;
-    Ok(String::from_utf8(out)?)
-}
-
-/// `Json.encodeYaml` for the values of [`StakeAddressInfo::to_json`].
-pub(super) fn render_yaml(value: &Value) -> String {
-    match value.as_array().map(Vec::as_slice) {
-        Some([Value::Object(info)]) => {
-            let mut out = String::new();
-            yaml_fields(&mut out, info, 1);
-            // The first field stands behind the list's dash.
-            format!("- {}", out.trim_start())
-        }
-        _ => "[]\n".to_string(),
-    }
-}
-
-fn yaml_fields(out: &mut String, fields: &serde_json::Map<String, Value>, depth: usize) {
-    for (key, value) in fields {
-        out.push_str(&"  ".repeat(depth));
-        out.push_str(key);
-        out.push(':');
-        match value {
-            Value::Object(inner) if !inner.is_empty() => {
-                out.push('\n');
-                yaml_fields(out, inner, depth + 1);
-            }
-            Value::String(text) if reads_as_number(text) => {
-                out.push_str(&format!(" '{text}'\n"));
-            }
-            Value::String(text) => out.push_str(&format!(" {text}\n")),
-            other => out.push_str(&format!(" {other}\n")),
-        }
-    }
-}
-
-/// A hash in hex that YAML would read as a number, which `Data.Yaml` puts in quotes: digits
-/// only, or with one `e` between them.
-fn reads_as_number(text: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    match text.split_once('e') {
-        None => digits(text),
-        Some((mantissa, exponent)) => digits(mantissa) && digits(exponent),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
