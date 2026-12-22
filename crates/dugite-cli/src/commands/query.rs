@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use super::{kes_period_info, leadership, stake_address_info};
+use super::{credential, kes_period_info, key_file, leadership, stake_address_info};
 
 #[derive(Args, Debug)]
 pub struct QueryCmd {
@@ -1627,37 +1627,6 @@ fn read_container<'b>(
     }
 }
 
-/// Load a 28-byte DRep key hash from a `DRepVerificationKey_ed25519` text-envelope
-/// file. The envelope's `cborHex` field is `0x5820 ++ <32-byte vkey>`; the hash
-/// is blake2b-224 of the raw key bytes.
-fn load_drep_key_hash_from_envelope(path: &std::path::Path) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    let cbor_hex = env
-        .get("cborHex")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing cborHex in {}", path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex.trim())
-        .map_err(|e| anyhow::anyhow!("bad cborHex in {}: {e}", path.display()))?;
-    // 32-byte vkey is CBOR-wrapped as `0x5820 ++ raw32`; strip the 2-byte prefix.
-    let key_bytes: &[u8] =
-        if cbor_bytes.len() == 34 && cbor_bytes[0] == 0x58 && cbor_bytes[1] == 0x20 {
-            &cbor_bytes[2..]
-        } else {
-            &cbor_bytes
-        };
-    if key_bytes.len() != 32 {
-        anyhow::bail!(
-            "expected 32-byte verification key in {}, got {} bytes",
-            path.display(),
-            key_bytes.len()
-        );
-    }
-    Ok(dugite_primitives::hash::blake2b_224(key_bytes)
-        .as_bytes()
-        .to_vec())
-}
-
 // ── Task 2: Protocol State CBOR Parser ──────────────────────────────────────
 
 /// A ledger `Nonce`: `None` is `NeutralNonce`, the identity of `⭒`, which is not the same as
@@ -1942,61 +1911,51 @@ fn read_shelley_genesis(path: &std::path::Path) -> Result<ShelleyGenesisParams> 
     })
 }
 
-/// The 32-byte seed of a VRF signing key file (`readFileTextEnvelope @(SigningKey VrfKey)`,
-/// which refuses any other envelope type). The payload is the seed, then the public key.
-fn read_vrf_signing_key(path: &std::path::Path) -> Result<[u8; 32]> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Cannot read VRF signing key '{}': {e}", path.display()))?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    const TYPE: &str = "VrfSigningKey_PraosVRF";
-    if env["type"] != TYPE {
-        anyhow::bail!(
-            "{}: TextEnvelope type error:  Expected: {TYPE} Actual: {}",
-            path.display(),
-            env["type"].as_str().unwrap_or("none")
-        );
-    }
-    let cbor = hex::decode(
-        env["cborHex"]
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("Missing cborHex in VRF skey file"))?,
-    )?;
-    let key = minicbor::Decoder::new(&cbor)
-        .bytes()
-        .map_err(|e| anyhow::anyhow!("Invalid cborHex in VRF skey file: {e}"))?;
-    match key.len() {
-        32 | 64 => Ok(key[..32].try_into().expect("32 bytes")),
-        n => anyhow::bail!("VRF secret key must be 32 or 64 bytes, got {n}"),
+/// The DRep that a query is about: 0 and the hash of a key, or 1 and that of a script.
+fn drep_credential(
+    script_hash: Option<&str>,
+    verification_key: Option<&str>,
+    verification_key_file: Option<&std::path::Path>,
+    key_hash: Option<&str>,
+) -> Result<(u8, Vec<u8>)> {
+    use credential::DRepSelector;
+    match credential::resolve_drep_selector(
+        script_hash,
+        verification_key,
+        verification_key_file,
+        key_hash,
+        false,
+        false,
+    )? {
+        DRepSelector::Key(hash) => Ok((0, hash)),
+        DRepSelector::Script(hash) => Ok((1, hash)),
+        DRepSelector::AlwaysAbstain | DRepSelector::AlwaysNoConfidence => {
+            anyhow::bail!("this DRep has no credential")
+        }
     }
 }
 
-// ── Task 5: Pool ID from Cold Key ───────────────────────────────────────────
+/// The stake pool of the `--spo-*` options.
+fn spo_key_hash_of(
+    verification_key: Option<&str>,
+    verification_key_file: Option<&std::path::Path>,
+    key_hash: Option<&str>,
+) -> Result<Vec<u8>> {
+    match (verification_key, verification_key_file, key_hash) {
+        (Some(key), _, _) => Ok(key_file::SPO.parse_hash(key)?.to_vec()),
+        (None, Some(path), _) => Ok(key_file::SPO.read_hash(path)?.to_vec()),
+        (None, None, Some(hash)) => key_file::parse_hash28(hash, Some("pool"), "--spo-key-hash"),
+        (None, None, None) => anyhow::bail!(
+            "missing SPO selector: pass --spo-verification-key, --spo-verification-key-file or \
+             --spo-key-hash"
+        ),
+    }
+}
 
-/// Derive pool ID (hex) from a cold verification key file.
-///
-/// The key file is a Cardano text envelope with `cborHex` containing a CBOR-wrapped
-/// Ed25519 public key (32 bytes). The pool ID is Blake2b-224 of the raw key bytes.
-fn pool_id_from_cold_vkey(path: &std::path::Path) -> Result<String> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Cannot read cold key file '{}': {e}", path.display()))?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in cold verification key file"))?;
-    let cbor_bytes = hex::decode(cbor_hex)?;
-
-    // Unwrap the CBOR wrapper only when the payload is exactly a CBOR
-    // bytes(32) — a RAW 32-byte key whose first byte happens to fall in
-    // 0x40..=0x5F must never have a byte stripped (#934). Shared with the
-    // other three envelope readers so there is one rule, not four (#935).
-    let key_bytes =
-        crate::commands::envelope::unwrap_key_bytes(&cbor_bytes, 32, "Cold verification key")?;
-
-    // Pool ID = Blake2b-224(vkey)
-    use blake2::digest::{consts::U28, Digest};
-    type Blake2b224 = blake2::Blake2b<U28>;
-    let hash = Blake2b224::digest(key_bytes);
-    Ok(hex::encode(hash))
+/// The 32-byte seed of a VRF signing key file, which comes first in it.
+fn read_vrf_signing_key(path: &std::path::Path) -> Result<[u8; 32]> {
+    let (_, key) = key_file::read_key(path, key_file::VRF_SIGNING_TYPES)?;
+    Ok(key[..32].try_into()?)
 }
 
 // ── Task 6: Slot-to-UTC helper ──────────────────────────────────────────────
@@ -2871,43 +2830,14 @@ impl QueryCmd {
                 // kind: 0 = keyHash, 1 = scriptHash, None = no type filter (all).
                 let (filter_kind, filter_hash): (Option<u8>, Option<Vec<u8>>) = if all_dreps {
                     (None, None)
-                } else if let Some(hex_str) = drep_key_hash.as_ref() {
-                    let bytes = hex::decode(hex_str.trim())
-                        .map_err(|e| anyhow::anyhow!("--drep-key-hash must be 28-byte hex: {e}"))?;
-                    if bytes.len() != 28 {
-                        anyhow::bail!("--drep-key-hash must be 28 bytes (got {})", bytes.len());
-                    }
-                    (Some(0), Some(bytes))
-                } else if let Some(hex_str) = drep_script_hash.as_ref() {
-                    let bytes = hex::decode(hex_str.trim()).map_err(|e| {
-                        anyhow::anyhow!("--drep-script-hash must be 28-byte hex: {e}")
-                    })?;
-                    if bytes.len() != 28 {
-                        anyhow::bail!("--drep-script-hash must be 28 bytes (got {})", bytes.len());
-                    }
-                    (Some(1), Some(bytes))
-                } else if let Some(vk_hex) = drep_verification_key.as_ref() {
-                    let vk_bytes = hex::decode(vk_hex.trim())
-                        .map_err(|e| anyhow::anyhow!("--drep-verification-key must be hex: {e}"))?;
-                    if vk_bytes.len() != 32 {
-                        anyhow::bail!(
-                            "--drep-verification-key must be 32 bytes (got {})",
-                            vk_bytes.len()
-                        );
-                    }
-                    let hash = dugite_primitives::hash::blake2b_224(&vk_bytes)
-                        .as_bytes()
-                        .to_vec();
-                    (Some(0), Some(hash))
-                } else if let Some(path) = drep_verification_key_file.as_ref() {
-                    let hash = load_drep_key_hash_from_envelope(path)?;
-                    (Some(0), Some(hash))
                 } else {
-                    anyhow::bail!(
-                        "missing DRep selector: pass --all-dreps, --drep-key-hash, \
-                         --drep-script-hash, --drep-verification-key, or \
-                         --drep-verification-key-file"
-                    );
+                    let (kind, hash) = drep_credential(
+                        drep_script_hash.as_deref(),
+                        drep_verification_key.as_deref(),
+                        drep_verification_key_file.as_deref(),
+                        drep_key_hash.as_deref(),
+                    )?;
+                    (Some(kind), Some(hash))
                 };
 
                 if output_yaml {
@@ -3474,16 +3404,7 @@ impl QueryCmd {
                 // pool is a set of every pool id, ~30 bytes each).
                 let wanted: Option<Vec<Vec<u8>>> = match stake_pool_id.as_deref() {
                     None => None,
-                    Some(id) => {
-                        let bytes = crate::commands::credential::decode_hex_or_bech32(id)?;
-                        if bytes.len() != 28 {
-                            anyhow::bail!(
-                                "--stake-pool-id: a pool id is 28 bytes, '{id}' is {}",
-                                bytes.len()
-                            );
-                        }
-                        Some(vec![bytes])
-                    }
+                    Some(id) => Some(vec![credential::parse_pool_id(id)?]),
                 };
                 let wanted_hex = wanted.as_ref().map(|w| hex::encode(&w[0]));
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
@@ -3845,15 +3766,12 @@ impl QueryCmd {
                     socket_path
                 };
 
-                let pool_id: [u8; 28] = match &cold_verification_key_file {
-                    Some(path) => hex::decode(pool_id_from_cold_vkey(path)?)?,
-                    None => super::credential::resolve_pool_id(
-                        stake_pool_verification_key.as_deref(),
-                        stake_pool_verification_extended_key.as_deref(),
-                        None,
-                        stake_pool_id.as_deref(),
-                    )?,
-                }
+                let pool_id: [u8; 28] = super::credential::resolve_pool_id(
+                    stake_pool_verification_key.as_deref(),
+                    stake_pool_verification_extended_key.as_deref(),
+                    cold_verification_key_file.as_deref(),
+                    stake_pool_id.as_deref(),
+                )?
                 .try_into()
                 .map_err(|_| anyhow::anyhow!("a pool id is 28 bytes"))?;
                 let vrf_skey = read_vrf_signing_key(&vrf_signing_key_file)?;
@@ -4273,34 +4191,14 @@ impl QueryCmd {
                 }
                 let filter: Vec<(u8, Option<Vec<u8>>)> = if all_dreps {
                     Vec::new()
-                } else if let Some(h) = ds_drep_key_hash.as_ref() {
-                    let bytes = hex::decode(h.trim())
-                        .map_err(|e| anyhow::anyhow!("--drep-key-hash must be 28-byte hex: {e}"))?;
-                    if bytes.len() != 28 {
-                        anyhow::bail!("--drep-key-hash must be 28 bytes (got {})", bytes.len());
-                    }
-                    vec![(0, Some(bytes))]
-                } else if let Some(h) = ds_drep_script_hash.as_ref() {
-                    let bytes = hex::decode(h.trim()).map_err(|e| {
-                        anyhow::anyhow!("--drep-script-hash must be 28-byte hex: {e}")
-                    })?;
-                    if bytes.len() != 28 {
-                        anyhow::bail!("--drep-script-hash must be 28 bytes (got {})", bytes.len());
-                    }
-                    vec![(1, Some(bytes))]
-                } else if let Some(vk_hex) = ds_drep_verification_key.as_ref() {
-                    let vk_bytes = crate::commands::credential::decode_hex_or_bech32(vk_hex)?;
-                    let hash = crate::commands::credential::vkey_bytes_to_hash(&vk_bytes);
-                    vec![(0, Some(hash))]
-                } else if let Some(path) = ds_drep_verification_key_file.as_ref() {
-                    let hash = load_drep_key_hash_from_envelope(path)?;
-                    vec![(0, Some(hash))]
                 } else {
-                    anyhow::bail!(
-                        "missing DRep selector: pass --all-dreps, --drep-key-hash, \
-                         --drep-script-hash, --drep-verification-key, or \
-                         --drep-verification-key-file"
-                    );
+                    let (kind, hash) = drep_credential(
+                        ds_drep_script_hash.as_deref(),
+                        ds_drep_verification_key.as_deref(),
+                        ds_drep_verification_key_file.as_deref(),
+                        ds_drep_key_hash.as_deref(),
+                    )?;
+                    vec![(kind, Some(hash))]
                 };
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
@@ -4450,7 +4348,7 @@ impl QueryCmd {
                 }
                 let pool_ids: Vec<Vec<u8>> = ps_stake_pool_id
                     .iter()
-                    .map(|id| crate::commands::credential::decode_hex_or_bech32(id))
+                    .map(|id| credential::parse_pool_id(id))
                     .collect::<Result<_>>()?;
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
@@ -4543,23 +4441,12 @@ impl QueryCmd {
                 }
                 let pool_ids: Vec<Vec<u8>> = if all_spos {
                     Vec::new()
-                } else if let Some(vk) = spo_verification_key.as_ref() {
-                    vec![crate::commands::credential::vkey_string_to_hash(vk)?]
-                } else if let Some(path) = spo_verification_key_file.as_ref() {
-                    vec![crate::commands::credential::load_vkey_hash_from_envelope(
-                        path,
-                    )?]
-                } else if let Some(id) = spo_key_hash.as_ref() {
-                    let bytes = crate::commands::credential::decode_hex_or_bech32(id)?;
-                    if bytes.len() != 28 {
-                        anyhow::bail!("--spo-key-hash must be 28 bytes, got {}", bytes.len());
-                    }
-                    vec![bytes]
                 } else {
-                    anyhow::bail!(
-                        "missing selector: pass --all-spos, --spo-verification-key, \
-                         --spo-verification-key-file, or --spo-key-hash"
-                    );
+                    vec![spo_key_hash_of(
+                        spo_verification_key.as_deref(),
+                        spo_verification_key_file.as_deref(),
+                        spo_key_hash.as_deref(),
+                    )?]
                 };
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
@@ -4598,22 +4485,11 @@ impl QueryCmd {
                 if output_yaml {
                     anyhow::bail!("--output-yaml is not yet supported (JSON only)");
                 }
-                let pool_id: Vec<u8> = if let Some(vk) = spo_verification_key.as_ref() {
-                    crate::commands::credential::vkey_string_to_hash(vk)?
-                } else if let Some(path) = spo_verification_key_file.as_ref() {
-                    crate::commands::credential::load_vkey_hash_from_envelope(path)?
-                } else if let Some(id) = spo_key_hash.as_ref() {
-                    let bytes = crate::commands::credential::decode_hex_or_bech32(id)?;
-                    if bytes.len() != 28 {
-                        anyhow::bail!("--spo-key-hash must be 28 bytes, got {}", bytes.len());
-                    }
-                    bytes
-                } else {
-                    anyhow::bail!(
-                        "missing selector: pass --spo-verification-key, \
-                         --spo-verification-key-file, or --spo-key-hash"
-                    );
-                };
+                let pool_id = spo_key_hash_of(
+                    spo_verification_key.as_deref(),
+                    spo_verification_key_file.as_deref(),
+                    spo_key_hash.as_deref(),
+                )?;
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
                 let raw = client
@@ -6088,181 +5964,6 @@ mod tests {
         enc.bytes(&[0u8; 32]).unwrap();
         let mut d = minicbor::Decoder::new(&buf);
         assert!(parse_cbor_nonce(&mut d).is_err());
-    }
-
-    // ── load_drep_key_hash_from_envelope ─────────────────────────────────────
-
-    #[test]
-    fn test_load_drep_key_hash_wrapped_and_raw() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = [0x42u8; 32];
-        let expected = dugite_primitives::hash::blake2b_224(&key)
-            .as_bytes()
-            .to_vec();
-
-        // 0x5820-wrapped form (what cardano-cli writes).
-        let wrapped = dir.path().join("drep-wrapped.vkey");
-        std::fs::write(
-            &wrapped,
-            serde_json::to_string(&serde_json::json!({
-                "type": "DRepVerificationKey_ed25519",
-                "description": "",
-                "cborHex": format!("5820{}", hex::encode(key))
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            load_drep_key_hash_from_envelope(&wrapped).unwrap(),
-            expected
-        );
-
-        // Raw 32-byte form (no CBOR wrapper) must hash identically.
-        let raw = dir.path().join("drep-raw.vkey");
-        std::fs::write(
-            &raw,
-            serde_json::to_string(&serde_json::json!({
-                "type": "DRepVerificationKey_ed25519",
-                "description": "",
-                "cborHex": hex::encode(key)
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(load_drep_key_hash_from_envelope(&raw).unwrap(), expected);
-    }
-
-    #[test]
-    fn test_load_drep_key_hash_error_paths() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Missing cborHex.
-        let p = dir.path().join("no-hex.vkey");
-        std::fs::write(&p, r#"{"type": "DRepVerificationKey_ed25519"}"#).unwrap();
-        assert!(load_drep_key_hash_from_envelope(&p).is_err());
-
-        // Non-hex cborHex.
-        let p = dir.path().join("bad-hex.vkey");
-        std::fs::write(&p, r#"{"cborHex": "not hex"}"#).unwrap();
-        assert!(load_drep_key_hash_from_envelope(&p).is_err());
-
-        // Wrong key length (30 bytes).
-        let p = dir.path().join("short.vkey");
-        std::fs::write(
-            &p,
-            serde_json::to_string(&serde_json::json!({
-                "cborHex": hex::encode([0u8; 30])
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(load_drep_key_hash_from_envelope(&p).is_err());
-    }
-
-    // ── pool_id_from_cold_vkey ───────────────────────────────────────────────
-
-    #[test]
-    fn test_pool_id_from_cold_vkey_matches_blake2b224() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = [0x7Fu8; 32];
-        let path = dir.path().join("cold.vkey");
-        std::fs::write(
-            &path,
-            serde_json::to_string(&serde_json::json!({
-                "type": "StakePoolVerificationKey_ed25519",
-                "description": "",
-                "cborHex": format!("5820{}", hex::encode(key))
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-
-        let pool_id = pool_id_from_cold_vkey(&path).unwrap();
-        assert_eq!(pool_id.len(), 56, "pool ID is 28 bytes = 56 hex chars");
-        assert_eq!(
-            pool_id,
-            hex::encode(dugite_primitives::hash::blake2b_224(&key).as_bytes())
-        );
-    }
-
-    /// A RAW (unwrapped) 32-byte key must be hashed as-is, even when its
-    /// first byte falls in 0x40..=0x5F — the old heuristic stripped one
-    /// byte whenever `(bytes[0] & 0xe0) == 0x40` and silently derived a
-    /// pool ID from a corrupted 31-byte key (#934).
-    #[test]
-    fn test_pool_id_from_cold_vkey_raw32_high_first_byte_not_stripped() {
-        let dir = tempfile::tempdir().unwrap();
-        for (i, first_two) in [[0x40u8, 0x7F], [0x41, 0x7F], [0x58, 0x20], [0x5F, 0x7F]]
-            .iter()
-            .enumerate()
-        {
-            let mut key = [0x7Fu8; 32];
-            key[0] = first_two[0];
-            key[1] = first_two[1]; // [0x58, 0x20]: worst case, looks like a bytes(32) header
-            let path = dir.path().join(format!("raw{i}.vkey"));
-            std::fs::write(
-                &path,
-                serde_json::to_string(&serde_json::json!({
-                    "type": "StakePoolVerificationKey_ed25519",
-                    "description": "",
-                    "cborHex": hex::encode(key)
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-
-            let pool_id = pool_id_from_cold_vkey(&path).unwrap_or_else(|e| {
-                panic!(
-                    "raw 32-byte key with first byte {:#04x} must be accepted: {e}",
-                    key[0]
-                )
-            });
-            assert_eq!(
-                pool_id,
-                hex::encode(dugite_primitives::hash::blake2b_224(&key).as_bytes()),
-                "first byte {:#04x}: pool ID must hash all 32 raw bytes",
-                key[0]
-            );
-        }
-    }
-
-    /// A cborHex that CLAIMS bytes(32) (0x5820 header) but carries a short
-    /// payload must be rejected, not partially unwrapped.
-    #[test]
-    fn test_pool_id_from_cold_vkey_truncated_bytes32_wrapper_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("truncated.vkey");
-        std::fs::write(
-            &p,
-            serde_json::to_string(&serde_json::json!({
-                "cborHex": format!("5820{}", hex::encode([0u8; 31]))
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(pool_id_from_cold_vkey(&p).is_err());
-    }
-
-    #[test]
-    fn test_pool_id_from_cold_vkey_error_paths() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Missing cborHex.
-        let p = dir.path().join("no-hex.vkey");
-        std::fs::write(&p, r#"{"type": "StakePoolVerificationKey_ed25519"}"#).unwrap();
-        assert!(pool_id_from_cold_vkey(&p).is_err());
-
-        // Wrong key length (16 bytes, 0x50-wrapped).
-        let p = dir.path().join("short.vkey");
-        std::fs::write(
-            &p,
-            serde_json::to_string(&serde_json::json!({
-                "cborHex": format!("50{}", hex::encode([0u8; 16]))
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        assert!(pool_id_from_cold_vkey(&p).is_err());
     }
 
     // ── read_shelley_genesis ─────────────────────────────────────────────────

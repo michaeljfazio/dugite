@@ -1445,7 +1445,6 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bech32",
- "blake2 0.10.6",
  "blake2b_simd",
  "blst",
  "bs58",

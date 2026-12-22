@@ -1,3 +1,4 @@
+use super::key_file;
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -2727,21 +2728,8 @@ impl TransactionCmd {
 
                 // Sign with each key
                 let mut witnesses = Vec::new();
-                for key_file in &signing_key_file {
-                    let key_content = std::fs::read_to_string(key_file)?;
-                    let key_env: serde_json::Value = serde_json::from_str(&key_content)?;
-                    let key_cbor_hex = key_env["cborHex"]
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in key file"))?;
-                    let key_cbor = hex::decode(key_cbor_hex)?;
-                    // Skip CBOR wrapper (2 bytes for byte string header)
-                    let key_bytes = if key_cbor.len() > 2 {
-                        &key_cbor[2..]
-                    } else {
-                        &key_cbor
-                    };
-
-                    let sk = dugite_crypto::keys::PaymentSigningKey::from_bytes(key_bytes)?;
+                for path in &signing_key_file {
+                    let (_, sk) = key_file::read_signing_key(path, key_file::SIGNING_TYPES)?;
                     let vk = sk.verification_key();
                     let signature = sk.sign(tx_hash.as_bytes());
 
@@ -3150,19 +3138,8 @@ impl TransactionCmd {
                 let hash = dugite_crypto::signing::hash_transaction(&body_cbor);
                 let hash_bytes = hash.to_vec();
 
-                let key_content = std::fs::read_to_string(&signing_key_file)?;
-                let key_env: serde_json::Value = serde_json::from_str(&key_content)?;
-                let key_cbor_hex = key_env["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in signing key"))?;
-                let key_cbor = hex::decode(key_cbor_hex)?;
-                let key_bytes = if key_cbor.len() > 2 {
-                    &key_cbor[2..]
-                } else {
-                    &key_cbor
-                };
-
-                let sk = dugite_crypto::keys::PaymentSigningKey::from_bytes(key_bytes)?;
+                let (_, sk) =
+                    key_file::read_signing_key(&signing_key_file, key_file::SIGNING_TYPES)?;
                 let vk = sk.verification_key();
                 let signature = sk.sign(&hash_bytes);
 

@@ -18,7 +18,7 @@
 //! and already in use; they are additive and can never change the behaviour of
 //! a cardano-cli-compatible invocation.
 
-use crate::commands::credential::load_vkey_bytes_from_envelope;
+use super::key_file;
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_crypto::keys::{PaymentSigningKey, TextEnvelope};
@@ -29,24 +29,6 @@ pub struct KeyCmd {
     #[command(subcommand)]
     command: KeySubcommand,
 }
-
-/// Envelope `type` values `key verification-key-hash` accepts: the
-/// non-extended Ed25519 verification-key types dugite-cli itself writes,
-/// plus the cardano-cli conventional ones with the same 32-byte payload and
-/// blake2b-224 hash. Signing keys are NEVER accepted, and neither are
-/// KES/VRF verification keys (VRF key hashes are blake2b-256, printed by
-/// `node key-hash-VRF`).
-const ACCEPTED_VKEY_TYPES: [&str; 9] = [
-    "PaymentVerificationKeyShelley_ed25519",
-    "StakeVerificationKeyShelley_ed25519",
-    "StakePoolVerificationKey_ed25519",
-    "GenesisVerificationKey_ed25519",
-    "GenesisDelegateVerificationKey_ed25519",
-    "GenesisUTxOVerificationKey_ed25519",
-    "DRepVerificationKey_ed25519",
-    "ConstitutionalCommitteeColdVerificationKey_ed25519",
-    "ConstitutionalCommitteeHotVerificationKey_ed25519",
-];
 
 #[derive(Subcommand, Debug)]
 enum KeySubcommand {
@@ -160,16 +142,9 @@ enum KeySubcommand {
     ///
     /// #1091. The truncation itself (drop the trailing 32-byte chain code,
     /// keep the leading 32-byte pubkey) is the SAME operation
-    /// `credential::vkey_bytes_to_hash` already performs when hashing an
-    /// extended key elsewhere in this crate. The output `type` name is
-    /// derived by removing `"Extended"` from the input type — inferred
-    /// from cardano-cli's own naming convention (e.g. the
-    /// `PaymentExtendedVerificationKeyShelley_ed25519_bip32` family this
-    /// session's `key convert-byron-key` work established), NOT
-    /// independently re-verified against a live capture: producing a real
-    /// extended verification key needs BIP-32 derivation tooling this
-    /// session did not implement, so there was no live fixture to test
-    /// against.
+    /// `key_file::KeyKind` performs when hashing an
+    /// extended key elsewhere in this crate. The output `type` name is the
+    /// input's without `Extended` and `_bip32`, as cardano-cli 11.7 writes it.
     NonExtendedKey {
         #[arg(long = "extended-verification-key-file", value_name = "FILEPATH")]
         extended_verification_key_file: PathBuf,
@@ -204,11 +179,11 @@ fn convert_byron_key_output_type(
 /// produces/consumes (verified: `byron key to-verification --to FILE`
 /// writes a bare Base64 string, no JSON) alongside dugite-cli's own
 /// text-envelope convention (`type`/`cborHex`, the shape
-/// `credential::load_vkey_bytes_from_envelope` already reads for every
-/// other command in this crate):
-///   1. JSON text envelope — `cborHex`'s CBOR byte-string payload, AS-IS
-///      (no length normalization: cardano-cli passes 96- and 128-byte
-///      payloads through unchanged, confirmed empirically).
+/// `key_file::read_key` reads for every other command in this crate):
+///   1. JSON text envelope of one of the types in `accepted` — `cborHex`'s
+///      CBOR byte-string payload, AS-IS (no length normalization:
+///      cardano-cli passes 96- and 128-byte payloads through unchanged,
+///      confirmed empirically).
 ///   2. A bare Base64 string as the file's entire trimmed content.
 ///
 /// Real cardano-cli's Byron `--secret`/native on-disk format (raw CBOR
@@ -216,12 +191,12 @@ fn convert_byron_key_output_type(
 /// itself writes) is NOT accepted; `byron key keygen` is a WONTFIX ceremony
 /// command dugite-cli does not implement, so no dugite tooling ever
 /// produces that shape either.
-fn load_byron_key_bytes(path: &Path) -> Result<Vec<u8>> {
+fn load_byron_key_bytes(path: &Path, accepted: &[&str]) -> Result<Vec<u8>> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", path.display()))?;
     let trimmed = content.trim();
     if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
-        return load_vkey_bytes_from_envelope(path);
+        return Ok(key_file::read_key(path, accepted)?.1);
     }
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
@@ -292,33 +267,9 @@ impl KeyCmd {
             KeySubcommand::VerificationKeyHash {
                 verification_key_file,
             } => {
-                let content = std::fs::read_to_string(&verification_key_file)?;
-                let envelope: TextEnvelope = serde_json::from_str(&content)?;
-
-                // cardano-cli validates the envelope type; hashing whatever
-                // 32-byte payload arrives would silently hash SIGNING keys
-                // (printing a value nothing on chain matches) and KES/VRF
-                // keys (which use different hash conventions) (#934).
-                if !ACCEPTED_VKEY_TYPES.contains(&envelope.type_.as_str()) {
-                    anyhow::bail!(
-                        "envelope type \"{}\" is not an accepted verification key type; \
-                         accepted types: {}",
-                        envelope.type_,
-                        ACCEPTED_VKEY_TYPES.join(", ")
-                    );
-                }
-
-                let cbor_bytes = hex::decode(&envelope.cbor_hex)?;
-                // Extract the raw key bytes from CBOR wrapper
-                let key_bytes = if cbor_bytes.len() > 2 {
-                    &cbor_bytes[2..] // Skip CBOR byte string header
-                } else {
-                    &cbor_bytes
-                };
-
-                let vk = dugite_crypto::keys::PaymentVerificationKey::from_bytes(key_bytes)?;
-                let hash = vk.hash();
-
+                // KES and VRF keys are not accepted: a VRF key's hash is another one, printed by
+                // `node key-hash-VRF`.
+                let hash = key_file::ANY_ED25519.read_hash(&verification_key_file)?;
                 println!("{}", hash.to_hex());
                 Ok(())
             }
@@ -371,9 +322,15 @@ impl KeyCmd {
                 let is_genesis_delegate = byron_genesis_delegate_key_type;
 
                 let (bytes, is_verification) = if let Some(path) = byron_signing_key_file {
-                    (load_byron_key_bytes(&path)?, false)
+                    (
+                        load_byron_key_bytes(&path, key_file::BYRON_SIGNING_TYPES)?,
+                        false,
+                    )
                 } else if let Some(path) = byron_verification_key_file {
-                    (load_byron_key_bytes(&path)?, true)
+                    (
+                        load_byron_key_bytes(&path, key_file::BYRON_VERIFICATION_TYPES)?,
+                        true,
+                    )
                 } else {
                     bail!(
                         "missing selector: pass one of --byron-signing-key-file or \
@@ -427,37 +384,11 @@ impl KeyCmd {
                 signing_key_file,
                 verification_key_file,
             } => {
-                let content = std::fs::read_to_string(&signing_key_file).map_err(|e| {
-                    anyhow::anyhow!("failed to read '{}': {e}", signing_key_file.display())
-                })?;
-                let envelope: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
-                    anyhow::anyhow!("'{}' is not valid JSON: {e}", signing_key_file.display())
-                })?;
-                let type_str = envelope
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| anyhow::anyhow!("missing 'type' in signing key envelope"))?;
-                if !type_str.contains("SigningKey") {
-                    bail!(
-                        "'{}' does not look like a signing-key envelope (type '{type_str}')",
-                        signing_key_file.display()
-                    );
-                }
-                let sk_bytes = load_vkey_bytes_from_envelope(&signing_key_file)?;
-                if sk_bytes.len() != 32 {
-                    bail!(
-                        "extended (BIP32-derived, {}-byte) signing keys are not supported by \
-                         dugite-cli's `key verification-key` yet — only standard 32-byte \
-                         Ed25519 keys",
-                        sk_bytes.len()
-                    );
-                }
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&sk_bytes);
-                let sk = PaymentSigningKey::from_bytes(&arr)?;
+                let (kind, sk) =
+                    key_file::read_signing_key(&signing_key_file, key_file::SIGNING_TYPES)?;
                 let vk_bytes = sk.verification_key().to_bytes();
 
-                let out_type = type_str.replacen("SigningKey", "VerificationKey", 1);
+                let out_type = kind.replacen("SigningKey", "VerificationKey", 1);
                 let envelope = serde_json::json!({
                     "type": out_type,
                     "description": "",
@@ -476,39 +407,13 @@ impl KeyCmd {
                 extended_verification_key_file,
                 verification_key_file,
             } => {
-                let content =
-                    std::fs::read_to_string(&extended_verification_key_file).map_err(|e| {
-                        anyhow::anyhow!(
-                            "failed to read '{}': {e}",
-                            extended_verification_key_file.display()
-                        )
-                    })?;
-                let envelope: serde_json::Value = serde_json::from_str(&content).map_err(|e| {
-                    anyhow::anyhow!(
-                        "'{}' is not valid JSON: {e}",
-                        extended_verification_key_file.display()
-                    )
-                })?;
-                let type_str = envelope
-                    .get("type")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("missing 'type' in verification key envelope")
-                    })?;
-                let bytes = load_vkey_bytes_from_envelope(&extended_verification_key_file)?;
-                if bytes.len() != 64 {
-                    bail!(
-                        "expected a 64-byte extended verification key (pubkey || chain code), \
-                         got {} bytes",
-                        bytes.len()
-                    );
-                }
-                let pubkey = &bytes[..32];
-                let out_type = type_str.replacen("Extended", "", 1);
+                let (kind, pubkey) =
+                    key_file::EXTENDED.read_typed(&extended_verification_key_file)?;
+                let out_type = kind.replacen("Extended", "", 1).replace("_bip32", "");
                 let envelope = serde_json::json!({
                     "type": out_type,
                     "description": "",
-                    "cborHex": hex::encode(cbor_wrap_bytes(pubkey)),
+                    "cborHex": hex::encode(cbor_wrap_bytes(&pubkey)),
                 });
                 std::fs::write(
                     &verification_key_file,
@@ -767,7 +672,7 @@ mod tests {
     #[test]
     fn verification_key_hash_accepts_all_ed25519_vkey_types() {
         let dir = tempfile::tempdir().unwrap();
-        for (i, type_) in ACCEPTED_VKEY_TYPES.iter().enumerate() {
+        for (i, type_) in key_file::ANY_ED25519.types.iter().enumerate() {
             let path = write_typed_envelope(dir.path(), &format!("k{i}.vkey"), type_);
             KeyCmd {
                 command: KeySubcommand::VerificationKeyHash {
@@ -1126,7 +1031,7 @@ mod tests {
         let env = serde_json::json!({
             "type": "PaymentExtendedSigningKeyShelley_ed25519_bip32",
             "description": "",
-            "cborHex": format!("5860{}", hex::encode([0x22u8; 96])),
+            "cborHex": format!("5880{}", hex::encode([0x22u8; 128])),
         });
         std::fs::write(&path, serde_json::to_string(&env).unwrap()).unwrap();
         let vk_path = dir.path().join("out.vkey");
@@ -1138,7 +1043,7 @@ mod tests {
         }
         .run()
         .unwrap_err();
-        assert!(err.to_string().contains("extended"));
+        assert!(format!("{err:#}").contains("Extended"));
     }
 
     #[test]
@@ -1159,7 +1064,7 @@ mod tests {
         }
         .run()
         .unwrap_err();
-        assert!(err.to_string().contains("does not look like"));
+        assert!(format!("{err:#}").contains("TextEnvelope type error"));
     }
 
     #[test]
@@ -1186,8 +1091,8 @@ mod tests {
         let content = std::fs::read_to_string(&out_path).unwrap();
         let env: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(
-            env["type"], "PaymentVerificationKeyShelley_ed25519_bip32",
-            "'Extended' must be stripped from the type name"
+            env["type"], "PaymentVerificationKeyShelley_ed25519",
+            "the type of the key that cardano-cli 11.7 writes"
         );
         assert_eq!(
             env["cborHex"],
@@ -1214,6 +1119,9 @@ mod tests {
         }
         .run()
         .unwrap_err();
-        assert!(err.to_string().contains("64-byte"));
+        assert!(
+            format!("{err:#}").contains("[64] bytes, this one has 32"),
+            "{err:#}"
+        );
     }
 }

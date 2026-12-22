@@ -1,0 +1,461 @@
+//! Reading keys: from a text envelope file, or from a bech32 or hex string.
+//!
+//! A key's bytes do not tell what the key is for. The envelope's `type` and the bech32 prefix do,
+//! and cardano-cli refuses a key of another kind: an address made from a KES key can receive funds
+//! that nobody can spend. So every command names the kinds that it takes, here, and there is one
+//! function that reads the file.
+//!
+//! The lists are those of cardano-cli 11.7.0.0; `tests/key_types.rs` compares them for every
+//! command and every type.
+
+use anyhow::{bail, Context, Result};
+use dugite_crypto::keys::{PaymentSigningKey, TextEnvelope};
+use dugite_primitives::hash::{blake2b_224, Hash28};
+use std::path::Path;
+
+/// The keys that one option takes.
+#[derive(Debug)]
+pub(crate) struct KeyKind {
+    /// Accepted envelope types.
+    pub types: &'static [&'static str],
+    /// Accepted bech32 prefixes.
+    prefixes: &'static [&'static str],
+}
+
+const ADDRESS_VKEY: &str = "PaymentVerificationKeyShelley_ed25519";
+const ADDRESS_XVKEY: &str = "PaymentExtendedVerificationKeyShelley_ed25519_bip32";
+const BYRON_VKEY: &str = "PaymentVerificationKeyByron_ed25519_bip32";
+const STAKE_VKEY: &str = "StakeVerificationKeyShelley_ed25519";
+const STAKE_XVKEY: &str = "StakeExtendedVerificationKeyShelley_ed25519_bip32";
+const POOL_VKEY: &str = "StakePoolVerificationKey_ed25519";
+const POOL_XVKEY: &str = "StakePoolExtendedVerificationKey_ed25519_bip32";
+const DREP_VKEY: &str = "DRepVerificationKey_ed25519";
+const DREP_XVKEY: &str = "DRepExtendedVerificationKey_ed25519_bip32";
+const CC_COLD_VKEY: &str = "ConstitutionalCommitteeColdVerificationKey_ed25519";
+const CC_COLD_XVKEY: &str = "ConstitutionalCommitteeColdExtendedVerificationKey_ed25519_bip32";
+const CC_HOT_VKEY: &str = "ConstitutionalCommitteeHotVerificationKey_ed25519";
+const CC_HOT_XVKEY: &str = "ConstitutionalCommitteeHotExtendedVerificationKey_ed25519_bip32";
+const GENESIS_VKEY: &str = "GenesisVerificationKey_ed25519";
+const GENESIS_XVKEY: &str = "GenesisExtendedVerificationKey_ed25519_bip32";
+const GENESIS_DELEGATE_VKEY: &str = "GenesisDelegateVerificationKey_ed25519";
+const GENESIS_UTXO_VKEY: &str = "GenesisUTxOVerificationKey_ed25519";
+const VRF_VKEY: &str = "VrfVerificationKey_PraosVRF";
+const VRF_SKEY: &str = "VrfSigningKey_PraosVRF";
+const KES_VKEY: &str = "KesVerificationKey_ed25519_kes_2^6";
+/// `byron.rs` writes and reads this type; cardano-cli has no envelope for the key.
+const BYRON_GENESIS_VKEY: &str = "ByronGenesisVerificationKey";
+
+/// `address build --payment-verification-key*`. cardano-cli also takes a Byron key, for which it
+/// makes a Byron address. dugite-cli would make a Shelley one, so the key is refused.
+pub(crate) const PAYMENT: KeyKind = KeyKind {
+    types: &[ADDRESS_VKEY, ADDRESS_XVKEY, GENESIS_UTXO_VKEY],
+    prefixes: &["addr_vk", "addr_xvk"],
+};
+/// `--guard-verification-key-file` of a sub-transaction
+pub(crate) const GUARD: KeyKind = KeyKind {
+    types: &[ADDRESS_VKEY],
+    prefixes: &["addr_vk"],
+};
+/// `address key-hash`: any key whose hash is 28 bytes, but for the genesis (delegate) keys. The
+/// hash of a Byron key is another one, with its chain code, and is not supported.
+pub(crate) const HASHABLE: KeyKind = KeyKind {
+    types: &[
+        ADDRESS_VKEY,
+        ADDRESS_XVKEY,
+        GENESIS_UTXO_VKEY,
+        GENESIS_XVKEY,
+        STAKE_VKEY,
+        STAKE_XVKEY,
+        POOL_VKEY,
+        POOL_XVKEY,
+        DREP_VKEY,
+        DREP_XVKEY,
+        CC_COLD_VKEY,
+        CC_COLD_XVKEY,
+        CC_HOT_VKEY,
+        CC_HOT_XVKEY,
+    ],
+    prefixes: &[],
+};
+pub(crate) const STAKE: KeyKind = KeyKind {
+    types: &[STAKE_VKEY],
+    prefixes: &["stake_vk"],
+};
+pub(crate) const POOL: KeyKind = KeyKind {
+    types: &[POOL_VKEY, POOL_XVKEY],
+    prefixes: &["pool_vk"],
+};
+/// `--stake-pool-verification-extended-key`, a string only
+pub(crate) const POOL_EXTENDED: KeyKind = KeyKind {
+    types: &[],
+    prefixes: &["pool_xvk"],
+};
+/// `query ... --spo-verification-key*`: a `VerificationKeyOrFile StakePoolKey`
+pub(crate) const SPO: KeyKind = KeyKind {
+    types: &[POOL_VKEY],
+    prefixes: &["pool_vk"],
+};
+pub(crate) const DREP: KeyKind = KeyKind {
+    types: &[DREP_VKEY],
+    prefixes: &["drep_vk"],
+};
+pub(crate) const CC_COLD: KeyKind = KeyKind {
+    types: &[CC_COLD_VKEY],
+    prefixes: &["cc_cold_vk"],
+};
+pub(crate) const CC_HOT: KeyKind = KeyKind {
+    types: &[CC_HOT_VKEY],
+    prefixes: &["cc_hot_vk"],
+};
+/// `governance committee key-hash`
+pub(crate) const COMMITTEE: KeyKind = KeyKind {
+    types: &[CC_COLD_VKEY, CC_COLD_XVKEY, CC_HOT_VKEY, CC_HOT_XVKEY],
+    prefixes: &["cc_cold_vk", "cc_cold_xvk", "cc_hot_vk", "cc_hot_xvk"],
+};
+/// `cip-format cip-129 ...`
+pub(crate) const CIP129_DREP: KeyKind = KeyKind {
+    types: &[DREP_VKEY, DREP_XVKEY],
+    prefixes: &["drep_vk", "drep_xvk"],
+};
+pub(crate) const CIP129_CC_COLD: KeyKind = KeyKind {
+    types: &[CC_COLD_VKEY, CC_COLD_XVKEY],
+    prefixes: &["cc_cold_vk", "cc_cold_xvk"],
+};
+pub(crate) const CIP129_CC_HOT: KeyKind = KeyKind {
+    types: &[CC_HOT_VKEY, CC_HOT_XVKEY],
+    prefixes: &["cc_hot_vk", "cc_hot_xvk"],
+};
+pub(crate) const VRF: KeyKind = KeyKind {
+    types: &[VRF_VKEY],
+    prefixes: &["vrf_vk"],
+};
+pub(crate) const KES: KeyKind = KeyKind {
+    types: &[KES_VKEY],
+    prefixes: &["kes_vk"],
+};
+/// `node new-counter`
+pub(crate) const BLOCK_ISSUER: KeyKind = KeyKind {
+    types: &[POOL_VKEY, POOL_XVKEY, GENESIS_DELEGATE_VKEY],
+    prefixes: &["pool_vk"],
+};
+/// `genesis key-hash`
+pub(crate) const GENESIS_HASHABLE: KeyKind = KeyKind {
+    types: &[GENESIS_VKEY, GENESIS_DELEGATE_VKEY, GENESIS_UTXO_VKEY],
+    prefixes: &[],
+};
+pub(crate) const GENESIS: KeyKind = KeyKind {
+    types: &[GENESIS_VKEY],
+    prefixes: &[],
+};
+pub(crate) const GENESIS_UTXO: KeyKind = KeyKind {
+    types: &[GENESIS_UTXO_VKEY],
+    prefixes: &[],
+};
+/// `key verification-key-hash`, a command that cardano-cli does not have
+pub(crate) const ANY_ED25519: KeyKind = KeyKind {
+    types: &[
+        ADDRESS_VKEY,
+        STAKE_VKEY,
+        POOL_VKEY,
+        GENESIS_VKEY,
+        GENESIS_DELEGATE_VKEY,
+        GENESIS_UTXO_VKEY,
+        DREP_VKEY,
+        CC_COLD_VKEY,
+        CC_HOT_VKEY,
+    ],
+    prefixes: &[],
+};
+/// `key non-extended-key`
+pub(crate) const EXTENDED: KeyKind = KeyKind {
+    types: &[
+        ADDRESS_XVKEY,
+        STAKE_XVKEY,
+        POOL_XVKEY,
+        GENESIS_XVKEY,
+        DREP_XVKEY,
+        CC_COLD_XVKEY,
+        CC_HOT_XVKEY,
+    ],
+    prefixes: &[],
+};
+
+/// `issue-op-cert --cold-signing-key-file`. cardano-cli also takes the extended keys of both.
+pub(crate) const COLD_SIGNING_TYPES: &[&str] = &[
+    "StakePoolSigningKey_ed25519",
+    "GenesisDelegateSigningKey_ed25519",
+];
+/// `transaction sign` and `transaction witness`, `key verification-key`. cardano-cli also takes
+/// the extended and the Byron keys, which dugite-cli cannot sign with.
+pub(crate) const SIGNING_TYPES: &[&str] = &[
+    "PaymentSigningKeyShelley_ed25519",
+    "StakeSigningKeyShelley_ed25519",
+    "StakePoolSigningKey_ed25519",
+    "GenesisSigningKey_ed25519",
+    "GenesisDelegateSigningKey_ed25519",
+    "GenesisUTxOSigningKey_ed25519",
+    "DRepSigningKey_ed25519",
+    "ConstitutionalCommitteeColdSigningKey_ed25519",
+    "ConstitutionalCommitteeHotSigningKey_ed25519",
+];
+pub(crate) const VRF_SIGNING_TYPES: &[&str] = &[VRF_SKEY];
+pub(crate) const BLS_SIGNING_TYPES: &[&str] = &[super::bls_registration::BLS_SKEY_TYPE];
+
+/// Keys of the `byron key` and `key convert-byron-key` commands. The first type is cardano-cli's,
+/// the others are dugite-cli's own: cardano-cli has no envelope for the files that it reads there.
+pub(crate) const BYRON_SIGNING_TYPES: &[&str] = &[
+    "PaymentSigningKeyByron_ed25519_bip32",
+    "ByronSigningKey",
+    "ByronLegacySigningKey",
+    "ByronSigningKeyLegacy",
+];
+pub(crate) const BYRON_VERIFICATION_TYPES: &[&str] = &[BYRON_VKEY, BYRON_GENESIS_VKEY];
+pub(crate) const BYRON_GENESIS_TYPES: &[&str] = &[BYRON_GENESIS_VKEY];
+
+/// The one place where a key file is read: its type, one of `accepted`, and the key.
+///
+/// The payload is one CBOR byte string of the length that the type has, and nothing after it.
+pub(crate) fn read_key(path: &Path, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read the key file {}", path.display()))?;
+    parse_key(&text, accepted).with_context(|| path.display().to_string())
+}
+
+fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8>)> {
+    let envelope: TextEnvelope = serde_json::from_str(text).context("not a key envelope")?;
+    let kind = envelope.type_;
+    if !accepted.contains(&kind.as_str()) {
+        let note = if kind.contains("SigningKey") && kind.ends_with("_bip32") {
+            " (dugite-cli cannot sign with an extended key)"
+        } else {
+            ""
+        };
+        bail!(
+            "TextEnvelope type error: expected {}, found {kind}{note}",
+            accepted.join(" or ")
+        );
+    }
+    let cbor = hex::decode(&envelope.cbor_hex).context("cborHex")?;
+    let mut decoder = minicbor::Decoder::new(&cbor);
+    let key = decoder.bytes().context("cborHex is not a byte string")?;
+    if decoder.position() != cbor.len() {
+        bail!("cborHex goes on after the key");
+    }
+    let lengths = key_lengths(&kind);
+    if !lengths.contains(&key.len()) {
+        bail!("a {kind} has {lengths:?} bytes, this one has {}", key.len());
+    }
+    Ok((kind, key.to_vec()))
+}
+
+fn key_lengths(kind: &str) -> &'static [usize] {
+    match kind {
+        // cardano-cli's has the public key too; dugite-cli writes the seed alone
+        VRF_SKEY => &[32, 64],
+        "ByronSigningKey" => &[96],
+        "ByronLegacySigningKey" | "ByronSigningKeyLegacy" => &[128],
+        BYRON_GENESIS_VKEY => &[64],
+        _ if kind.contains("SigningKey") && kind.ends_with("_bip32") => &[128],
+        _ if kind.ends_with("_bip32") => &[64],
+        _ => &[32],
+    }
+}
+
+/// A standard Ed25519 signing key, and the type of its file.
+pub(crate) fn read_signing_key(
+    path: &Path,
+    accepted: &[&str],
+) -> Result<(String, PaymentSigningKey)> {
+    let (kind, key) = read_key(path, accepted)?;
+    Ok((kind, PaymentSigningKey::from_bytes(&key)?))
+}
+
+impl KeyKind {
+    /// The public key and the type of its file. An extended key is the public key and a 32-byte
+    /// chain code; only the public key counts, for its hash too.
+    pub fn read_typed(&self, path: &Path) -> Result<(String, [u8; 32])> {
+        let (kind, key) = read_key(path, self.types)?;
+        Ok((kind, key[..32].try_into()?))
+    }
+
+    pub fn read(&self, path: &Path) -> Result<[u8; 32]> {
+        Ok(self.read_typed(path)?.1)
+    }
+
+    pub fn read_hash(&self, path: &Path) -> Result<Hash28> {
+        Ok(blake2b_224(&self.read(path)?))
+    }
+
+    /// The public key in a `STRING` option: bech32 with one of the kind's prefixes, or hex. Hex
+    /// says nothing of the kind of key, so it is refused where the option takes several.
+    pub fn parse(&self, text: &str) -> Result<[u8; 32]> {
+        let (prefix, bytes) = match (hex::decode(text), self.prefixes) {
+            (Ok(bytes), [prefix]) => ((*prefix).to_owned(), bytes),
+            (Ok(_), prefixes) => bail!(
+                "a key in hex does not tell its kind, give it in bech32 with the prefix {}",
+                prefixes.join(" or ")
+            ),
+            (Err(_), prefixes) => {
+                let (prefix, bytes) = bech32::decode(text)
+                    .map_err(|e| anyhow::anyhow!("a key that is neither hex nor bech32: {e}"))?;
+                let prefix = prefix.to_lowercase();
+                if !prefixes.contains(&prefix.as_str()) {
+                    bail!(
+                        "a key with the bech32 prefix {prefix}, expected {}",
+                        prefixes.join(" or ")
+                    );
+                }
+                (prefix, bytes)
+            }
+        };
+        let expected = if prefix.ends_with("_xvk") { 64 } else { 32 };
+        if bytes.len() != expected {
+            bail!(
+                "a {prefix} key has {expected} bytes, this one has {}",
+                bytes.len()
+            );
+        }
+        Ok(bytes[..32].try_into()?)
+    }
+
+    pub fn parse_hash(&self, text: &str) -> Result<Hash28> {
+        Ok(blake2b_224(&self.parse(text)?))
+    }
+}
+
+/// A key or script hash in a `STRING` option: 28 bytes in hex, or in bech32 with `prefix` where
+/// cardano-cli takes that.
+pub(crate) fn parse_hash28(text: &str, prefix: Option<&str>, option: &str) -> Result<Vec<u8>> {
+    let bytes = match (hex::decode(text), prefix) {
+        (Ok(bytes), _) => bytes,
+        (Err(e), None) => bail!("{option} takes a hash in hex: {e}"),
+        (Err(_), Some(expected)) => {
+            let (found, bytes) = bech32::decode(text)
+                .map_err(|e| anyhow::anyhow!("{option}: neither hex nor bech32: {e}"))?;
+            if found.to_lowercase() != expected {
+                bail!("{option}: the bech32 prefix is {found}, expected {expected}");
+            }
+            bytes
+        }
+    };
+    if bytes.len() != 28 {
+        bail!("{option} must be 28 bytes, got {}", bytes.len());
+    }
+    Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bech32(prefix: &str, bytes: &[u8]) -> String {
+        bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(prefix).unwrap(), bytes).unwrap()
+    }
+
+    fn envelope(kind: &str, cbor_hex: &str) -> String {
+        serde_json::json!({"type": kind, "description": "", "cborHex": cbor_hex}).to_string()
+    }
+
+    #[test]
+    fn only_the_named_types_are_read() {
+        let good = envelope(STAKE_VKEY, &format!("5820{}", "42".repeat(32)));
+        let (kind, key) = parse_key(&good, STAKE.types).unwrap();
+        assert_eq!((kind.as_str(), key), (STAKE_VKEY, vec![0x42; 32]));
+        for kinds in [PAYMENT.types, POOL.types, DREP.types, SIGNING_TYPES] {
+            assert!(parse_key(&good, kinds).is_err(), "{kinds:?}");
+        }
+    }
+
+    /// Each as cardano-cli 11.7 answers it for `stake-address key-hash`.
+    #[test]
+    fn a_key_is_one_byte_string_in_a_whole_envelope() {
+        let key = "42".repeat(32);
+        let read = |cbor_hex: &str| parse_key(&envelope(STAKE_VKEY, cbor_hex), STAKE.types);
+        for good in [
+            format!("5820{key}"),
+            format!("590020{key}"),
+            format!("5820{key}").to_uppercase(),
+        ] {
+            assert_eq!(read(&good).unwrap().1, [0x42; 32], "{good}");
+        }
+        for bad in [
+            key.clone(),
+            format!("5820{key}00"),
+            format!("5f5820{key}ff"),
+            format!("581f{}", &key[2..]),
+            format!("5821{key}00"),
+            format!(" 5820{key}"),
+            String::new(),
+        ] {
+            assert!(read(&bad).is_err(), "{bad}");
+        }
+        for bad in [
+            String::new(),
+            "{}".to_owned(),
+            format!(r#"{{"description":"","cborHex":"5820{key}"}}"#),
+            format!(r#"{{"type":"{STAKE_VKEY}","cborHex":"5820{key}"}}"#),
+            format!(r#"{{"type":"{STAKE_VKEY}","description":""}}"#),
+        ] {
+            assert!(parse_key(&bad, STAKE.types).is_err(), "{bad}");
+        }
+    }
+
+    /// The chain code is not part of the key, so not of its hash either.
+    #[test]
+    fn an_extended_key_is_its_first_half() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("k");
+        let cbor_hex = format!("5840{}{}", "aa".repeat(32), "bb".repeat(32));
+        std::fs::write(&path, envelope(POOL_XVKEY, &cbor_hex)).unwrap();
+        assert_eq!(POOL.read(&path).unwrap(), [0xaa; 32]);
+        assert_eq!(POOL.read_hash(&path).unwrap(), blake2b_224(&[0xaa; 32]));
+        // 64 bytes under a standard key's type, and 32 under an extended key's
+        std::fs::write(&path, envelope(POOL_VKEY, &cbor_hex)).unwrap();
+        assert!(POOL.read(&path).is_err());
+        let half = format!("5820{}", "aa".repeat(32));
+        std::fs::write(&path, envelope(POOL_XVKEY, &half)).unwrap();
+        assert!(POOL.read(&path).is_err());
+    }
+
+    #[test]
+    fn a_key_string_names_its_kind_by_its_prefix() {
+        let key = [0x42; 32];
+        for kind in [STAKE, POOL, DREP, VRF, CC_COLD, CC_HOT] {
+            assert_eq!(kind.parse(&bech32(kind.prefixes[0], &key)).unwrap(), key);
+            assert_eq!(kind.parse(&hex::encode(key)).unwrap(), key);
+            for prefix in ["addr_vk", "kes_vk", "stake_sk", "pool"] {
+                assert!(kind.parse(&bech32(prefix, &key)).is_err(), "{prefix}");
+            }
+            assert!(kind.parse(&bech32(kind.prefixes[0], &key[1..])).is_err());
+            for length in [0, 1, 31, 33, 64] {
+                assert!(kind.parse(&"42".repeat(length)).is_err(), "{length}");
+            }
+        }
+        let extended = [[0x42; 32], [0x43; 32]].concat();
+        assert_eq!(
+            POOL_EXTENDED.parse(&bech32("pool_xvk", &extended)).unwrap(),
+            key
+        );
+        assert_eq!(POOL_EXTENDED.parse(&hex::encode(&extended)).unwrap(), key);
+        assert!(POOL_EXTENDED.parse(&hex::encode(key)).is_err());
+        assert!(POOL_EXTENDED.parse(&bech32("pool_vk", &key)).is_err());
+        // Several kinds, so only the prefix can tell which one it is
+        assert_eq!(PAYMENT.parse(&bech32("addr_xvk", &extended)).unwrap(), key);
+        assert_eq!(PAYMENT.parse(&bech32("addr_vk", &key)).unwrap(), key);
+        assert!(PAYMENT.parse(&hex::encode(key)).is_err());
+    }
+
+    #[test]
+    fn a_hash_string_names_its_kind_by_its_prefix() {
+        let hash = [0x11; 28];
+        let parse = |text: &str| parse_hash28(text, Some("drep"), "--drep-key-hash");
+        assert_eq!(parse(&hex::encode(hash)).unwrap(), hash);
+        assert_eq!(parse(&bech32("drep", &hash)).unwrap(), hash);
+        assert!(parse(&bech32("pool", &hash)).is_err());
+        assert!(parse(&bech32("drep", &[0x22; 29])).is_err());
+        assert!(parse(&"11".repeat(27)).is_err());
+        assert!(parse("").is_err());
+        assert!(parse_hash28(&bech32("drep", &hash), None, "--drep-script-hash").is_err());
+        assert_eq!(parse_hash28(&hex::encode(hash), None, "").unwrap(), hash);
+    }
+}

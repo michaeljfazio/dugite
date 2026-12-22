@@ -1,3 +1,4 @@
+use super::key_file;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -119,18 +120,6 @@ fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {
     }
     result.extend_from_slice(data);
     result
-}
-
-/// Decode the raw key bytes from a CBOR-wrapped text-envelope `cborHex`.
-/// Strips the leading CBOR bytestring header (1 or 2 bytes).
-fn decode_key_bytes(cbor_bytes: &[u8]) -> &[u8] {
-    if cbor_bytes.len() > 2 && cbor_bytes[0] == 0x58 {
-        &cbor_bytes[2..] // 0x58 <len1> <bytes>
-    } else if cbor_bytes.len() > 1 && (cbor_bytes[0] & 0xe0) == 0x40 {
-        &cbor_bytes[1..] // 0x4N <bytes> (short form)
-    } else {
-        cbor_bytes
-    }
 }
 
 // ── Key-pair generation helpers ────────────────────────────────────────────
@@ -397,13 +386,13 @@ fn create_genesis_bundle(params: GenesisParams) -> Result<()> {
         let vk_cbor = hex::encode(simple_cbor_wrap(&kp.vk_bytes));
         write_envelope(
             &stake_deleg_dir.join(format!("{name}.skey")),
-            "StakeSigningKey_ed25519",
+            "StakeSigningKeyShelley_ed25519",
             "Stake Signing Key",
             &sk_cbor,
         )?;
         write_envelope(
             &stake_deleg_dir.join(format!("{name}.vkey")),
-            "StakeVerificationKey_ed25519",
+            "StakeVerificationKeyShelley_ed25519",
             "Stake Verification Key",
             &vk_cbor,
         )?;
@@ -562,14 +551,7 @@ impl GenesisCmd {
             GenesisSubcommand::KeyHash {
                 verification_key_file,
             } => {
-                let content = std::fs::read_to_string(&verification_key_file)?;
-                let env: serde_json::Value = serde_json::from_str(&content)?;
-                let cbor_hex = env["cborHex"].as_str().ok_or_else(|| {
-                    anyhow::anyhow!("Missing cborHex in {}", verification_key_file.display())
-                })?;
-                let cbor_bytes = hex::decode(cbor_hex)?;
-                let key_bytes = decode_key_bytes(&cbor_bytes);
-                let hash = dugite_primitives::hash::blake2b_224(key_bytes);
+                let hash = key_file::GENESIS_HASHABLE.read_hash(&verification_key_file)?;
                 println!("{}", hash.to_hex());
                 Ok(())
             }
@@ -578,35 +560,15 @@ impl GenesisCmd {
                 drep_verification_key_file,
                 out_file,
             } => {
-                let genesis_content = std::fs::read_to_string(&genesis_verification_key_file)?;
-                let genesis_env: serde_json::Value = serde_json::from_str(&genesis_content)?;
-                let genesis_cbor_hex = genesis_env["cborHex"].as_str().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Missing cborHex in {}",
-                        genesis_verification_key_file.display()
-                    )
-                })?;
-                let genesis_cbor = hex::decode(genesis_cbor_hex)?;
-                let genesis_key_bytes = decode_key_bytes(&genesis_cbor);
-                let genesis_hash = dugite_primitives::hash::blake2b_224(genesis_key_bytes);
-
-                let drep_content = std::fs::read_to_string(&drep_verification_key_file)?;
-                let drep_env: serde_json::Value = serde_json::from_str(&drep_content)?;
-                let drep_cbor_hex = drep_env["cborHex"].as_str().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Missing cborHex in {}",
-                        drep_verification_key_file.display()
-                    )
-                })?;
-                let drep_cbor = hex::decode(drep_cbor_hex)?;
-                let drep_key_bytes = decode_key_bytes(&drep_cbor);
+                let genesis_hash = key_file::GENESIS.read_hash(&genesis_verification_key_file)?;
+                let drep_key_bytes = key_file::DREP.read(&drep_verification_key_file)?;
 
                 let mut cert_cbor = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut cert_cbor);
                 enc.array(4)?;
                 enc.u32(3)?; // GenesisDelegation certificate type
                 enc.bytes(genesis_hash.as_bytes())?;
-                enc.bytes(drep_key_bytes)?;
+                enc.bytes(&drep_key_bytes)?;
                 enc.u64(0)?; // epoch (placeholder)
 
                 let cert_env = serde_json::json!({
@@ -626,17 +588,7 @@ impl GenesisCmd {
                 genesis_utxo_verify_key_file,
                 out_file,
             } => {
-                let content = std::fs::read_to_string(&genesis_utxo_verify_key_file)?;
-                let env: serde_json::Value = serde_json::from_str(&content)?;
-                let cbor_hex = env["cborHex"].as_str().ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Missing cborHex in {}",
-                        genesis_utxo_verify_key_file.display()
-                    )
-                })?;
-                let cbor_bytes = hex::decode(cbor_hex)?;
-                let key_bytes = decode_key_bytes(&cbor_bytes);
-                let hash = dugite_primitives::hash::blake2b_224(key_bytes);
+                let hash = key_file::GENESIS_UTXO.read_hash(&genesis_utxo_verify_key_file)?;
 
                 let mut output = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut output);
@@ -724,21 +676,6 @@ mod tests {
         // 1h 1m 1s = 3661 seconds
         let s = unix_to_iso8601(3661);
         assert!(s.contains("01:01:01"), "got: {s}");
-    }
-
-    #[test]
-    fn test_decode_key_bytes_short() {
-        // 0x41 <1 byte> = CBOR bytestring length 1 (major 2 short form)
-        let cbor = [0x41u8, 0xAB];
-        assert_eq!(decode_key_bytes(&cbor), &[0xABu8]);
-    }
-
-    #[test]
-    fn test_decode_key_bytes_two_byte_header() {
-        // 0x58 <len> <bytes> form for 32-byte key
-        let mut cbor = vec![0x58u8, 32];
-        cbor.extend_from_slice(&[0u8; 32]);
-        assert_eq!(decode_key_bytes(&cbor), &[0u8; 32]);
     }
 
     #[test]

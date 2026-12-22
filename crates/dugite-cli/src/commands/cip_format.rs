@@ -56,7 +56,7 @@
 //! dugite-cli matches this rather than inventing a shape upstream itself
 //! cannot read.
 
-use crate::commands::credential::{load_vkey_hash_from_envelope, vkey_bytes_to_hash};
+use super::key_file::{self, KeyKind};
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -172,40 +172,23 @@ fn validate_vkey_len(bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve `--*-hex` to a Blake2b-224 verification-key hash. Takes the RAW
-/// key bytes, not an already-hashed key hash — see the module doc.
-fn resolve_hex(hex_str: &str) -> Result<Vec<u8>> {
+/// Resolve `--*-hex` to the public key. Takes the RAW key bytes, not an already-hashed key hash
+/// — see the module doc.
+fn resolve_hex(hex_str: &str) -> Result<[u8; 32]> {
     let bytes =
         hex::decode(hex_str.trim()).map_err(|e| anyhow::anyhow!("invalid hex '{hex_str}': {e}"))?;
     validate_vkey_len(&bytes)?;
-    Ok(vkey_bytes_to_hash(&bytes))
-}
-
-/// Resolve `--*-bech32` to a Blake2b-224 verification-key hash, requiring
-/// the HRP to be one of the standard (non-identifier) verification-key
-/// forms — see the module doc for why this validation matters.
-fn resolve_bech32(s: &str, vk_hrp: &str, xvk_hrp: &str) -> Result<Vec<u8>> {
-    let (hrp, bytes) =
-        bech32::decode(s.trim()).map_err(|e| anyhow::anyhow!("invalid bech32 '{s}': {e}"))?;
-    let hrp_str = hrp.as_str();
-    if hrp_str != vk_hrp && hrp_str != xvk_hrp {
-        bail!(
-            "unexpected Bech32 prefix: the actual prefix is \"{hrp_str}\", but it was expected \
-             to be \"{vk_hrp}\" or \"{xvk_hrp}\""
-        );
-    }
-    validate_vkey_len(&bytes)?;
-    Ok(vkey_bytes_to_hash(&bytes))
+    Ok(bytes[..32].try_into()?)
 }
 
 /// Resolve `--*-file`: a text-envelope JSON, or a raw hex/bech32 string as
 /// the file's entire trimmed content.
-fn resolve_file(path: &Path, vk_hrp: &str, xvk_hrp: &str) -> Result<Vec<u8>> {
+fn resolve_file(path: &Path, kind: &KeyKind) -> Result<[u8; 32]> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", path.display()))?;
     let trimmed = content.trim();
     if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
-        return load_vkey_hash_from_envelope(path);
+        return kind.read(path);
     }
     let looks_hex = !trimmed.is_empty()
         && trimmed.len().is_multiple_of(2)
@@ -213,7 +196,7 @@ fn resolve_file(path: &Path, vk_hrp: &str, xvk_hrp: &str) -> Result<Vec<u8>> {
     if looks_hex {
         resolve_hex(trimmed)
     } else {
-        resolve_bech32(trimmed, vk_hrp, xvk_hrp)
+        kind.parse(trimmed)
     }
 }
 
@@ -224,26 +207,22 @@ fn resolve_vkey_hash(
     file: Option<&Path>,
     hex: Option<&str>,
     bech32_str: Option<&str>,
-    vk_hrp: &str,
-    xvk_hrp: &str,
+    kind: &KeyKind,
     flag_prefix: &str,
 ) -> Result<Hash28> {
-    let bytes = if let Some(p) = file {
-        resolve_file(p, vk_hrp, xvk_hrp)?
+    let key = if let Some(p) = file {
+        resolve_file(p, kind)?
     } else if let Some(h) = hex {
         resolve_hex(h)?
     } else if let Some(b) = bech32_str {
-        resolve_bech32(b, vk_hrp, xvk_hrp)?
+        kind.parse(b)?
     } else {
         bail!(
             "missing selector: pass one of --{flag_prefix}-file, --{flag_prefix}-hex, or \
              --{flag_prefix}-bech32"
         );
     };
-    // `vkey_bytes_to_hash`/blake2b-224 always returns 28 bytes.
-    let mut arr = [0u8; 28];
-    arr.copy_from_slice(&bytes);
-    Ok(Hash28::from_bytes(arr))
+    Ok(dugite_primitives::hash::blake2b_224(&key))
 }
 
 /// Parse cardano-cli's `TxIn`-like `<64-hex-char txid>#<index>` literal —
@@ -290,8 +269,7 @@ impl Cip129Subcommand {
                     drep_file.as_deref(),
                     drep_hex.as_deref(),
                     drep_bech32.as_deref(),
-                    "drep_vk",
-                    "drep_xvk",
+                    &key_file::CIP129_DREP,
                     "drep",
                 )?;
                 let encoded = encode_drep_cip129(&hash, CredKind::Key)?;
@@ -307,8 +285,7 @@ impl Cip129Subcommand {
                     committee_hot_key_file.as_deref(),
                     committee_hot_key_hex.as_deref(),
                     committee_hot_key_bech32.as_deref(),
-                    "cc_hot_vk",
-                    "cc_hot_xvk",
+                    &key_file::CIP129_CC_HOT,
                     "committee-hot-key",
                 )?;
                 let encoded = encode_cc_hot_cip129(&hash, CredKind::Key)?;
@@ -324,8 +301,7 @@ impl Cip129Subcommand {
                     committee_cold_key_file.as_deref(),
                     committee_cold_key_hex.as_deref(),
                     committee_cold_key_bech32.as_deref(),
-                    "cc_cold_vk",
-                    "cc_cold_xvk",
+                    &key_file::CIP129_CC_COLD,
                     "committee-cold-key",
                 )?;
                 let encoded = encode_cc_cold_cip129(&hash, CredKind::Key)?;
@@ -387,7 +363,7 @@ mod tests {
         };
         let path = write_envelope(dir.path(), "drep.vkey", "DRepVerificationKey_ed25519", raw);
         let hash =
-            resolve_vkey_hash(Some(&path), None, None, "drep_vk", "drep_xvk", "drep").unwrap();
+            resolve_vkey_hash(Some(&path), None, None, &key_file::CIP129_DREP, "drep").unwrap();
         let encoded = encode_drep_cip129(&hash, CredKind::Key).unwrap();
         assert_eq!(
             encoded,
@@ -404,8 +380,7 @@ mod tests {
             None,
             Some("7ac01e00e6c0de3c1ab41f0e49e1b74615d3f826daa67b6214c8f1a323c3b573"),
             None,
-            "drep_vk",
-            "drep_xvk",
+            &key_file::CIP129_DREP,
             "drep",
         )
         .unwrap();
@@ -425,8 +400,7 @@ mod tests {
             None,
             None,
             Some("drep1e0s2mfsg27n7t0t5htdrtl7vwt6hcvupsqztnd9gr4m0z7pkgj4"),
-            "drep_vk",
-            "drep_xvk",
+            &key_file::CIP129_DREP,
             "drep",
         )
         .unwrap_err();
@@ -438,14 +412,14 @@ mod tests {
 
     #[test]
     fn drep_hex_wrong_length_rejected() {
-        let err = resolve_vkey_hash(None, Some("aabbcc"), None, "drep_vk", "drep_xvk", "drep")
+        let err = resolve_vkey_hash(None, Some("aabbcc"), None, &key_file::CIP129_DREP, "drep")
             .unwrap_err();
         assert!(err.to_string().contains("32 bytes"));
     }
 
     #[test]
     fn drep_no_selector_rejected() {
-        let err = resolve_vkey_hash(None, None, None, "drep_vk", "drep_xvk", "drep").unwrap_err();
+        let err = resolve_vkey_hash(None, None, None, &key_file::CIP129_DREP, "drep").unwrap_err();
         assert!(err.to_string().contains("missing selector"));
     }
 
@@ -455,8 +429,7 @@ mod tests {
             None,
             Some("0d5af06e5efee66003d780ecc3df2b395f49ea72a0f56c7e6fda6e3491a6cf26"),
             None,
-            "cc_cold_vk",
-            "cc_cold_xvk",
+            &key_file::CIP129_CC_COLD,
             "committee-cold-key",
         )
         .unwrap();
@@ -473,8 +446,7 @@ mod tests {
             None,
             Some("2b75f251deefeafd202885843a7fcb6ce10a1d762d928331f976d152d4739a90"),
             None,
-            "cc_hot_vk",
-            "cc_hot_xvk",
+            &key_file::CIP129_CC_HOT,
             "committee-hot-key",
         )
         .unwrap();

@@ -23,6 +23,7 @@
 //! `libs/cardano-ledger-core/src/Cardano/Ledger/State/StakePool.hs`
 //! `withStakePoolParamsFlatEncoding`).
 
+use super::key_file;
 use anyhow::{anyhow, bail, Result};
 use std::path::Path;
 
@@ -47,24 +48,7 @@ pub fn bls_key_from_secret(sk_bytes: &[u8]) -> Result<([u8; 96], [u8; 48])> {
 }
 
 fn read_bls_signing_key(path: &Path) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path).map_err(|e| anyhow!("{}: {e}", path.display()))?;
-    let env: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow!("{}: not a text envelope: {e}", path.display()))?;
-    let ty = env["type"].as_str().unwrap_or_default();
-    if ty != BLS_SKEY_TYPE {
-        bail!(
-            "{}: TextEnvelope type error:  Expected: {BLS_SKEY_TYPE} Actual: {ty}",
-            path.display()
-        );
-    }
-    let cbor = hex::decode(env["cborHex"].as_str().unwrap_or_default())
-        .map_err(|e| anyhow!("{}: invalid cborHex: {e}", path.display()))?;
-    let mut d = minicbor::Decoder::new(&cbor);
-    let raw = d.bytes().map_err(|e| anyhow!("{}: {e}", path.display()))?;
-    if raw.len() != 32 || d.position() != cbor.len() {
-        bail!("{}: a BLS signing key is 32 bytes", path.display());
-    }
-    Ok(raw.to_vec())
+    Ok(key_file::read_key(path, key_file::BLS_SIGNING_TYPES)?.1)
 }
 
 fn bls_vk_bech32(pk: &[u8]) -> Result<String> {

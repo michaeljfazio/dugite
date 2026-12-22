@@ -59,10 +59,13 @@ impl StakeAddress {
         }
     }
 
-    fn to_bech32(&self) -> Result<String> {
+    pub(super) fn to_bytes(&self) -> Vec<u8> {
         let header = 0xe0 | u8::from(self.is_script) << 4 | u8::from(self.mainnet);
-        let bytes = [&[header][..], &self.hash].concat();
-        bech32_text(self.prefix(), &bytes)
+        [&[header][..], &self.hash].concat()
+    }
+
+    fn to_bech32(&self) -> Result<String> {
+        bech32_text(self.prefix(), &self.to_bytes())
     }
 
     /// `StakeAddressNetworkIdMismatchError`. No magic is `--mainnet`.

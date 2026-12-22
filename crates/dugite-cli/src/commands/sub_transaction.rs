@@ -30,6 +30,7 @@
 //! it: dugite-cli writes nothing rather than an output that could differ from
 //! cardano-cli's.
 
+use super::key_file;
 use anyhow::{anyhow, bail, Result};
 use minicbor::data::Type;
 use minicbor::{Decoder, Encoder};
@@ -345,20 +346,6 @@ fn witvkey(d: &mut Decoder<'_>) -> Result<(Vec<u8>, Vec<u8>)> {
 
 // ─── Signing keys ────────────────────────────────────────────────────────────
 
-/// Shelley-era normal Ed25519 signing-key envelope types (cardano-cli
-/// `readWitnessSigningData`).
-const ED25519_SKEY_TYPES: &[&str] = &[
-    "PaymentSigningKeyShelley_ed25519",
-    "StakeSigningKeyShelley_ed25519",
-    "StakePoolSigningKey_ed25519",
-    "GenesisSigningKey_ed25519",
-    "GenesisDelegateSigningKey_ed25519",
-    "GenesisUTxOSigningKey_ed25519",
-    "DRepSigningKey_ed25519",
-    "ConstitutionalCommitteeColdSigningKey_ed25519",
-    "ConstitutionalCommitteeHotSigningKey_ed25519",
-];
-
 /// The envelope type cardano-cli writes for a Byron signing key
 /// (`address key-gen --byron-key`; cardano-api `AsSigningKey AsByronKey`).
 const BYRON_SKEY_TYPE: &str = "PaymentSigningKeyByron_ed25519_bip32";
@@ -374,41 +361,14 @@ enum SigningKey {
     Ed25519(Box<dugite_crypto::keys::PaymentSigningKey>),
 }
 
-fn read_signing_key(skey_path: &Path) -> Result<SigningKey> {
-    let env: serde_json::Value = serde_json::from_str(&read_text(skey_path)?)
-        .map_err(|e| anyhow!("{}: not a text envelope: {e}", skey_path.display()))?;
-    let ty = env["type"].as_str().unwrap_or_default();
-    let cbor = hex::decode(env["cborHex"].as_str().unwrap_or_default())
-        .map_err(|e| anyhow!("{}: invalid cborHex: {e}", skey_path.display()))?;
-    let mut d = Decoder::new(&cbor);
-    let raw = d
-        .bytes()
-        .map_err(|e| anyhow!("{}: {e}", skey_path.display()))?;
-    let whole = d.position() == cbor.len();
-    if ty == BYRON_SKEY_TYPE {
-        // An extended key: 64-byte secret, 32-byte public key, 32-byte
-        // chain code.
-        if raw.len() != 128 || !whole {
-            bail!("{}: a Byron signing key is 128 bytes", skey_path.display());
-        }
+fn read_signing_key(path: &Path) -> Result<SigningKey> {
+    let accepted = [key_file::SIGNING_TYPES, &[BYRON_SKEY_TYPE]].concat();
+    let (kind, key) = key_file::read_key(path, &accepted)?;
+    if kind == BYRON_SKEY_TYPE {
         return Ok(SigningKey::Byron);
     }
-    if !ED25519_SKEY_TYPES.contains(&ty) {
-        bail!(
-            "{}: signing key type {ty} is not supported by dugite-cli for sub-transactions \
-             (supported: {}); no output written",
-            skey_path.display(),
-            ED25519_SKEY_TYPES.join(", ")
-        );
-    }
-    if raw.len() != 32 || !whole {
-        bail!(
-            "{}: an Ed25519 signing key is 32 bytes",
-            skey_path.display()
-        );
-    }
     Ok(SigningKey::Ed25519(Box::new(
-        dugite_crypto::keys::PaymentSigningKey::from_bytes(raw)?,
+        dugite_crypto::keys::PaymentSigningKey::from_bytes(&key)?,
     )))
 }
 
@@ -660,21 +620,7 @@ fn payment_vkey_hash(vk: &[u8]) -> Vec<u8> {
 }
 
 fn guard_vkey_file(path: &str) -> Result<Vec<u8>> {
-    let env: serde_json::Value = serde_json::from_str(&read_text(Path::new(path))?)
-        .map_err(|e| anyhow!("{path}: not a text envelope: {e}"))?;
-    let ty = env["type"].as_str().unwrap_or_default();
-    if ty != "PaymentVerificationKeyShelley_ed25519" {
-        bail!(
-            "{path}: TextEnvelope type error:  Expected: PaymentVerificationKeyShelley_ed25519 Actual: {ty}"
-        );
-    }
-    let cbor = hex::decode(env["cborHex"].as_str().unwrap_or_default())?;
-    let mut d = Decoder::new(&cbor);
-    let raw = d.bytes()?;
-    if raw.len() != 32 || d.position() != cbor.len() {
-        bail!("{path}: a payment verification key is 32 bytes");
-    }
-    Ok(payment_vkey_hash(raw))
+    Ok(key_file::GUARD.read_hash(Path::new(path))?.to_vec())
 }
 
 fn guard_vkey_inline(s: &str) -> Result<Vec<u8>> {

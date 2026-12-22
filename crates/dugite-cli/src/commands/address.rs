@@ -1,6 +1,6 @@
+use super::key_file;
 use anyhow::Result;
 use clap::{Args, Subcommand};
-use dugite_crypto::keys::{PaymentVerificationKey, TextEnvelope};
 use dugite_primitives::address::{Address, BaseAddress, EnterpriseAddress};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::network::NetworkId;
@@ -118,8 +118,7 @@ impl AddressCmd {
             AddressSubcommand::KeyHash {
                 payment_verification_key_file,
             } => {
-                let vk = load_verification_key(&payment_verification_key_file)?;
-                let hash = vk.hash();
+                let hash = key_file::HASHABLE.read_hash(&payment_verification_key_file)?;
                 println!("{}", hash.to_hex());
                 Ok(())
             }
@@ -147,15 +146,8 @@ impl AddressCmd {
 
                 let payment_hash = match (&payment_verification_key_file, &payment_verification_key)
                 {
-                    (Some(f), _) => load_verification_key(f)?.hash(),
-                    (None, Some(s)) => {
-                        let bytes = crate::commands::envelope::parse_inline_verification_key(
-                            s,
-                            32,
-                            "payment verification key",
-                        )?;
-                        PaymentVerificationKey::from_bytes(&bytes)?.hash()
-                    }
+                    (Some(path), _) => key_file::PAYMENT.read_hash(path)?,
+                    (None, Some(text)) => key_file::PAYMENT.parse_hash(text)?,
                     (None, None) => anyhow::bail!(
                         "one of --payment-verification-key-file or \
                              --payment-verification-key is required"
@@ -164,15 +156,8 @@ impl AddressCmd {
                 let payment_cred = Credential::VerificationKey(payment_hash);
 
                 let stake_hash = match (&stake_verification_key_file, &stake_verification_key) {
-                    (Some(f), _) => Some(load_verification_key(f)?.hash()),
-                    (None, Some(s)) => {
-                        let bytes = crate::commands::envelope::parse_inline_verification_key(
-                            s,
-                            32,
-                            "stake verification key",
-                        )?;
-                        Some(PaymentVerificationKey::from_bytes(&bytes)?.hash())
-                    }
+                    (Some(path), _) => Some(key_file::STAKE.read_hash(path)?),
+                    (None, Some(text)) => Some(key_file::STAKE.parse_hash(text)?),
                     (None, None) => None,
                 };
 
@@ -259,17 +244,6 @@ impl AddressCmd {
     }
 }
 
-fn load_verification_key(path: &PathBuf) -> Result<PaymentVerificationKey> {
-    let content = std::fs::read_to_string(path)?;
-    let envelope: TextEnvelope = serde_json::from_str(&content)?;
-    let cbor_bytes = hex::decode(&envelope.cbor_hex)?;
-    // Strict exact-match unwrap (#935 item 6): the old unconditional `[2..]`
-    // corrupted every already-raw 32-byte key it was handed.
-    let key_bytes =
-        crate::commands::envelope::unwrap_key_bytes(&cbor_bytes, 32, "verification key")?;
-    Ok(PaymentVerificationKey::from_bytes(key_bytes)?)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,68 +271,21 @@ mod tests {
         }
     }
 
-    // ── load_verification_key ────────────────────────────────────────────────
-
     /// Write a text envelope for the given raw cborHex string.
     fn write_envelope(dir: &std::path::Path, name: &str, cbor_hex: &str) -> PathBuf {
         let path = dir.join(name);
+        let kind = if name.starts_with("stake") {
+            "StakeVerificationKeyShelley_ed25519"
+        } else {
+            "PaymentVerificationKeyShelley_ed25519"
+        };
         let env = serde_json::json!({
-            "type": "PaymentVerificationKeyShelley_ed25519",
-            "description": "Payment Verification Key",
+            "type": kind,
+            "description": "",
             "cborHex": cbor_hex
         });
         std::fs::write(&path, serde_json::to_string_pretty(&env).unwrap()).unwrap();
         path
-    }
-
-    #[test]
-    fn load_verification_key_roundtrips_generated_key() {
-        let dir = tempfile::tempdir().unwrap();
-        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
-        let vk = sk.verification_key();
-        let path = write_envelope(
-            dir.path(),
-            "gen.vkey",
-            &hex::encode(simple_cbor_wrap(&vk.to_bytes())),
-        );
-
-        let loaded = load_verification_key(&path).unwrap();
-        assert_eq!(loaded.to_bytes(), vk.to_bytes());
-        assert_eq!(loaded.hash().as_bytes(), vk.hash().as_bytes());
-    }
-
-    #[test]
-    fn load_verification_key_missing_file_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("nope.vkey");
-        assert!(load_verification_key(&path).is_err());
-    }
-
-    #[test]
-    fn load_verification_key_invalid_json_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("garbage.vkey");
-        std::fs::write(&path, "{{{{").unwrap();
-        assert!(load_verification_key(&path).is_err());
-    }
-
-    #[test]
-    fn load_verification_key_bad_hex_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_envelope(dir.path(), "badhex.vkey", "zz-not-hex");
-        assert!(load_verification_key(&path).is_err());
-    }
-
-    #[test]
-    fn load_verification_key_wrong_length_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        // CBOR bytes(16): too short for an Ed25519 verification key.
-        let path = write_envelope(
-            dir.path(),
-            "short.vkey",
-            &format!("5810{}", hex::encode([0u8; 16])),
-        );
-        assert!(load_verification_key(&path).is_err());
     }
 
     // ── AddressCmd::run flows via temp files ────────────────────────────────
@@ -576,12 +503,12 @@ mod tests {
 
         // The generated vkey file must load back through the same helper the
         // build command uses, and correspond to the generated skey.
-        let vk = load_verification_key(&vk_path).unwrap();
+        let vk = key_file::PAYMENT.read(&vk_path).unwrap();
         let sk_content = std::fs::read_to_string(&sk_path).unwrap();
-        let sk_env: TextEnvelope = serde_json::from_str(&sk_content).unwrap();
+        let sk_env: dugite_crypto::keys::TextEnvelope = serde_json::from_str(&sk_content).unwrap();
         assert_eq!(sk_env.type_, "PaymentSigningKeyShelley_ed25519");
         let sk_cbor = hex::decode(&sk_env.cbor_hex).unwrap();
         let sk = dugite_crypto::keys::PaymentSigningKey::from_bytes(&sk_cbor[2..]).unwrap();
-        assert_eq!(sk.verification_key().to_bytes(), vk.to_bytes());
+        assert_eq!(sk.verification_key().to_bytes(), vk);
     }
 }

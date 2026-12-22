@@ -11,6 +11,7 @@ pub mod governance;
 pub mod hash;
 pub(crate) mod kes_period_info;
 pub mod key;
+mod key_file;
 pub(crate) mod leadership;
 pub mod node;
 pub(crate) mod op_cert_counter;

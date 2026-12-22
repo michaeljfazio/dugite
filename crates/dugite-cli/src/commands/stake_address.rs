@@ -1,3 +1,4 @@
+use super::key_file;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -166,12 +167,14 @@ impl StakeCredentialArgs {
             return crate::commands::credential::stake_address_to_credential(addr);
         }
         crate::commands::credential::resolve_credential_5way(
+            &key_file::STAKE,
             self.stake_verification_key.as_deref(),
             self.stake_verification_key_file.as_deref(),
             self.stake_key_hash.as_deref(),
             None,
             self.stake_script_file.as_deref(),
             "--stake-",
+            "--stake-key-hash",
         )
     }
 }
@@ -259,22 +262,6 @@ fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {
 }
 
 /// Load a verification key file and return the blake2b-224 hash
-fn load_key_hash(path: &PathBuf) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex)?;
-    let key_bytes = if cbor_bytes.len() > 2 {
-        &cbor_bytes[2..]
-    } else {
-        &cbor_bytes
-    };
-    let hash = dugite_primitives::hash::blake2b_224(key_bytes);
-    Ok(hash.as_bytes().to_vec())
-}
-
 /// Encode a stake credential as CBOR: [0, key_hash]
 fn encode_stake_credential(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
@@ -324,7 +311,9 @@ impl StakeAddressCmd {
                 network,
                 out_file,
             } => {
-                let key_hash = load_key_hash(&stake_verification_key_file)?;
+                let key_hash = key_file::STAKE
+                    .read_hash(&stake_verification_key_file)?
+                    .to_vec();
 
                 // Reward address: header byte + key hash
                 // Header: 0xe0 (testnet) or 0xe1 (mainnet) for stake key hash
@@ -352,7 +341,9 @@ impl StakeAddressCmd {
                 key_reg_deposit_amt,
                 out_file,
             } => {
-                let key_hash = load_key_hash(&stake_verification_key_file)?;
+                let key_hash = key_file::STAKE
+                    .read_hash(&stake_verification_key_file)?
+                    .to_vec();
 
                 let mut cert_cbor = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut cert_cbor);
@@ -393,7 +384,9 @@ impl StakeAddressCmd {
                 key_reg_deposit_amt,
                 out_file,
             } => {
-                let key_hash = load_key_hash(&stake_verification_key_file)?;
+                let key_hash = key_file::STAKE
+                    .read_hash(&stake_verification_key_file)?
+                    .to_vec();
 
                 let mut cert_cbor = Vec::new();
                 let mut enc = minicbor::Encoder::new(&mut cert_cbor);
@@ -434,7 +427,9 @@ impl StakeAddressCmd {
                 stake_pool_id,
                 out_file,
             } => {
-                let key_hash = load_key_hash(&stake_verification_key_file)?;
+                let key_hash = key_file::STAKE
+                    .read_hash(&stake_verification_key_file)?
+                    .to_vec();
 
                 // Parse pool ID (bech32 or hex)
                 let pool_hash = if stake_pool_id.starts_with("pool") {
@@ -478,7 +473,9 @@ impl StakeAddressCmd {
                 always_no_confidence,
                 out_file,
             } => {
-                let key_hash = load_key_hash(&stake_verification_key_file)?;
+                let key_hash = key_file::STAKE
+                    .read_hash(&stake_verification_key_file)?
+                    .to_vec();
 
                 // Conway VoteDelegation (cert type 9) = [9, credential, drep]
                 let mut cert_cbor = Vec::new();
@@ -495,7 +492,7 @@ impl StakeAddressCmd {
                     enc.array(1)?;
                     enc.u32(3)?;
                 } else if let Some(ref drep_file) = drep_verification_key_file {
-                    let drep_hash = load_key_hash(drep_file)?;
+                    let drep_hash = key_file::DREP.read_hash(drep_file)?.to_vec();
                     enc.array(2)?;
                     enc.u32(0)?;
                     enc.bytes(&drep_hash)?;
@@ -521,7 +518,9 @@ impl StakeAddressCmd {
             StakeAddressSubcommand::KeyHash {
                 stake_verification_key_file,
             } => {
-                let key_hash = load_key_hash(&stake_verification_key_file)?;
+                let key_hash = key_file::STAKE
+                    .read_hash(&stake_verification_key_file)?
+                    .to_vec();
                 println!("{}", hex::encode(&key_hash));
                 Ok(())
             }

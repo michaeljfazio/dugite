@@ -1,0 +1,438 @@
+{
+ "keys": {
+  "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size": "58202b3268e1b3367ae7dd8d8604322b24916088e63b5dd81d18c9ed8151fdd90330",
+  "BlsVerificationKey_bls12-381-BLS-Signature-Mininimal-Signature-Size": "5860b5db856cbe47994b00cf4ebc2e7fb04844e9b663a54a7b96ce0c7fcb3f34ec8f0831a2ddc700652511c96fda6a16cdbc03ccb0909ae5d9cb3c7174fde9d610dcbd3b2bbac8fc21ec3a0c1999d3f657d7f43f496d71a119478f8b78ed62a4e1fb",
+  "ConstitutionalCommitteeColdExtendedSigningKey_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "ConstitutionalCommitteeColdExtendedVerificationKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "ConstitutionalCommitteeColdSigningKey_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "ConstitutionalCommitteeColdVerificationKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "ConstitutionalCommitteeHotExtendedSigningKey_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "ConstitutionalCommitteeHotExtendedVerificationKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "ConstitutionalCommitteeHotSigningKey_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "ConstitutionalCommitteeHotVerificationKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "DRepExtendedSigningKey_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "DRepExtendedVerificationKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "DRepSigningKey_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "DRepVerificationKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "GenesisDelegateExtendedSigningKey_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "GenesisDelegateExtendedVerificationKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "GenesisDelegateSigningKey_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "GenesisDelegateVerificationKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "GenesisExtendedSigningKey_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "GenesisExtendedVerificationKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "GenesisSigningKey_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "GenesisUTxOSigningKey_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "GenesisUTxOVerificationKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "GenesisVerificationKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "KesSigningKey_ed25519_kes_2^6": "59026021b087d04796d32c37f635ed239fd4a3271e56e1ecfbe9f6d218958843a61eb297db5d2da7f9964d2a9b1b4b82611f2959a3432e8460d18ea571a53fc4a8ab6b18e0aa884b38bc668c147509c7d018ee4f79a242eaea31796037100022258086241b6356b0fb14017fc5a12cbb390eadabdb373261aa0da1a32ce6012613d74e84bacb510d26b46ac94bcd076434ff682c7402a7e8ae8efd5002f2d362d8ce052a9d8aad36ada4946feb8f0e4a88426e5ba05ffd6d06fb34330218a063d389d4a5ed0d989dda73ccefee7144aaaf8cd91a4c1bdfc2904d04a8000d425d94ef55cbcb9b9eac06676c93e80add4173fee72f722bd1bc6c8b76dbd482171e56a471dc3aebaae7cd5a8cb69dfa917700114034086a5adfde9c4f56ba962ca2cc0327b2d8c08bbf5b59510d8e9123575a27324ad71e02e4dbb271116f90cf3d47a5fef25520afd8980265d2a60249661ef72e28b5ad655a2d1fa3ff05461a91526b7c903b3fc42cc8f8903190b5ab2278bd6ac4a25cd7fc9c736cc33934038e79b099dccafb86769e38fc4063f666b13e3a33c182a406553aaa60c8dbdee6f6d0068fcae1e10034dc3b8a5dc33e9e3c1a5525208ea2b82faa2db5d98ac5cc755063a8df36cb22bb4c9fea63ad5b095eb1b2413cf776fa1c649afdc86078178251d2d988c097591a9da36438938a6c37c2d2738fb713f8de8c79a759f7649e173a565c8ae7c73cdf723aeed55f3bcafa462fe3b5583b342e8ab3cfc8196391655442187e6ee538d2a4e91521f47ac13763de6beea1e896a55ba618566fab33c3e8daf54a36facde69620f8fb04373f6163124fefd77f3712bc63681704c0a02541f028",
+  "KesVerificationKey_ed25519_kes_2^6": "5820bf14e10bc5db7f4840492cf947d90fb70237591892b646d80906d3cddebbad57",
+  "PaymentExtendedSigningKeyShelley_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "PaymentExtendedVerificationKeyShelley_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "PaymentSigningKeyByronLegacy_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "PaymentSigningKeyByron_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "PaymentSigningKeyShelley_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "PaymentVerificationKeyByronLegacy_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "PaymentVerificationKeyByron_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "PaymentVerificationKeyShelley_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "StakeExtendedSigningKeyShelley_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "StakeExtendedVerificationKeyShelley_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "StakePoolExtendedSigningKey_ed25519_bip32": "588020aa5c3609484c16832188ca060ad79b18895de9adfbba4879c7d4be7b9df248c7b51e780d3d90f493c9f6ab56d3d2bda789f2a62a856e45be7163e82590c7e39efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "StakePoolExtendedVerificationKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+  "StakePoolSigningKey_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "StakePoolVerificationKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "StakeSigningKeyShelley_ed25519": "5820acdba1d3c0f70ba9b25cbc6b32fbed1110b0dcd2bd871c1589340d24d52e5f19",
+  "StakeVerificationKeyShelley_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+  "VrfSigningKey_PraosVRF": "58403e5cc2633d88c1671b13992b21becc49594c2893c3802c4f26af9d550aed4ce30aed65c3dc5bcc91d94291792de77f3bb343b19d7438bc01873902520d4e9678",
+  "VrfVerificationKey_PraosVRF": "58200aed65c3dc5bcc91d94291792de77f3bb343b19d7438bc01873902520d4e9678"
+ },
+ "commands": [
+  {
+   "command": "address key-hash",
+   "args": "address key-hash --payment-verification-key-file KEY",
+   "accepted": {
+    "ConstitutionalCommitteeColdExtendedVerificationKey_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "ConstitutionalCommitteeColdVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "ConstitutionalCommitteeHotExtendedVerificationKey_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "ConstitutionalCommitteeHotVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "DRepExtendedVerificationKey_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "DRepVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "GenesisExtendedVerificationKey_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "GenesisUTxOVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "PaymentExtendedVerificationKeyShelley_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "PaymentVerificationKeyByron_ed25519_bip32": "a41c5160577a297a826a491a5ce962a21cb8a1e003e5c829d57422b5",
+    "PaymentVerificationKeyShelley_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "StakeExtendedVerificationKeyShelley_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "StakePoolVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "StakeVerificationKeyShelley_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "address build payment",
+   "args": "address build --payment-verification-key-file KEY --testnet-magic 2",
+   "accepted": {
+    "GenesisUTxOVerificationKey_ed25519": "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
+    "PaymentExtendedVerificationKeyShelley_ed25519_bip32": "addr_test1vqp4kpvatlvhzlmtfl06y6jknvx3dl2qezefc8sxa5wfa0s2mf5ev",
+    "PaymentVerificationKeyByron_ed25519_bip32": "FHnt4NL7yPXkrWnZgURZqAYyzZMKzwew8SgrjRBbZyECDWYSTKLTHDAuQrSRbJF",
+    "PaymentVerificationKeyShelley_ed25519": "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe"
+   }
+  },
+  {
+   "command": "address build stake",
+   "args": "address build --payment-verification-key-file PaymentVerificationKeyShelley_ed25519 --stake-verification-key-file KEY --testnet-magic 2",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "addr_test1qrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpkxgf4ddxhunp975zpx2he0qpfz5l43cmq7lk7p3f70fkrqwzxtlt"
+   }
+  },
+  {
+   "command": "key verification-key",
+   "args": "key verification-key --signing-key-file KEY --verification-key-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeColdExtendedSigningKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "ConstitutionalCommitteeColdSigningKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "ConstitutionalCommitteeHotExtendedSigningKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "ConstitutionalCommitteeHotSigningKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "DRepExtendedSigningKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "DRepSigningKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "GenesisDelegateExtendedSigningKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "GenesisDelegateSigningKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "GenesisExtendedSigningKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "GenesisSigningKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "GenesisUTxOSigningKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "KesSigningKey_ed25519_kes_2^6": "5820bf14e10bc5db7f4840492cf947d90fb70237591892b646d80906d3cddebbad57",
+    "PaymentExtendedSigningKeyShelley_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "PaymentSigningKeyByron_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "PaymentSigningKeyShelley_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "StakeExtendedSigningKeyShelley_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "StakePoolExtendedSigningKey_ed25519_bip32": "58409efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b",
+    "StakePoolSigningKey_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "StakeSigningKeyShelley_ed25519": "58201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "VrfSigningKey_PraosVRF": "58200aed65c3dc5bcc91d94291792de77f3bb343b19d7438bc01873902520d4e9678"
+   }
+  },
+  {
+   "command": "key non-extended-key",
+   "args": "key non-extended-key --extended-verification-key-file KEY --verification-key-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeColdExtendedVerificationKey_ed25519_bip32": "58209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "ConstitutionalCommitteeHotExtendedVerificationKey_ed25519_bip32": "58209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "DRepExtendedVerificationKey_ed25519_bip32": "58209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "GenesisExtendedVerificationKey_ed25519_bip32": "58209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "PaymentExtendedVerificationKeyShelley_ed25519_bip32": "58209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "StakeExtendedVerificationKeyShelley_ed25519_bip32": "58209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "58209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6"
+   }
+  },
+  {
+   "command": "stake-address key-hash",
+   "args": "stake-address key-hash --stake-verification-key-file KEY",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "stake-address build",
+   "args": "stake-address build --stake-verification-key-file KEY --network testnet",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "stake_test1urryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsx5g8qn"
+   }
+  },
+  {
+   "command": "stake-address registration",
+   "args": "stake-address registration-certificate --stake-verification-key-file KEY --key-reg-deposit-amt 1 --out-file OUT",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "83078200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8601"
+   }
+  },
+  {
+   "command": "stake-address deregistration",
+   "args": "stake-address deregistration-certificate --stake-verification-key-file KEY --key-reg-deposit-amt 1 --out-file OUT",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "83088200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8601"
+   }
+  },
+  {
+   "command": "stake-delegation stake",
+   "args": "stake-address stake-delegation-certificate --stake-verification-key-file KEY --stake-pool-id 11111111111111111111111111111111111111111111111111111111 --out-file OUT",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "83028200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86581c11111111111111111111111111111111111111111111111111111111"
+   }
+  },
+  {
+   "command": "stake-and-vote pool",
+   "args": "stake-address stake-and-vote-delegation-certificate --stake-verification-key-file StakeVerificationKeyShelley_ed25519 --cold-verification-key-file KEY --always-abstain --out-file OUT",
+   "accepted": {
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "840a8200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86581c035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe8102",
+    "StakePoolVerificationKey_ed25519": "840a8200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d868102"
+   }
+  },
+  {
+   "command": "stake-and-vote drep",
+   "args": "stake-address stake-and-vote-delegation-certificate --stake-verification-key-file StakeVerificationKeyShelley_ed25519 --stake-pool-id 11111111111111111111111111111111111111111111111111111111 --drep-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "DRepVerificationKey_ed25519": "840a8200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86581c111111111111111111111111111111111111111111111111111111118200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "vote-delegation drep",
+   "args": "stake-address vote-delegation-certificate --stake-verification-key-file StakeVerificationKeyShelley_ed25519 --drep-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "DRepVerificationKey_ed25519": "83098200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d868200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "stake-pool id",
+   "args": "stake-pool id --cold-verification-key-file KEY",
+   "accepted": {
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "pool1qddst82lm9ch7660m73x545mp5t06sxgk2wpuphdrj0tuy8xlxt",
+    "StakePoolVerificationKey_ed25519": "pool1cepx4456ljvyh6sgye2l9uq9y2n7k8rvrm7mcx98eaxcvy2mgye"
+   }
+  },
+  {
+   "command": "stake-pool deregistration",
+   "args": "stake-pool deregistration-certificate --cold-verification-key-file KEY --epoch 5 --out-file OUT",
+   "accepted": {
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "8304581c035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe05",
+    "StakePoolVerificationKey_ed25519": "8304581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8605"
+   }
+  },
+  {
+   "command": "pool registration cold",
+   "args": "stake-pool registration-certificate --cold-verification-key-file KEY --vrf-verification-key-file VrfVerificationKey_PraosVRF --pledge 0 --cost 1 --margin 0 --reward-account-verification-key-file StakeVerificationKeyShelley_ed25519 --pool-owner-verification-key-file StakeVerificationKeyShelley_ed25519 --testnet --out-file OUT",
+   "accepted": {
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "8a03581c035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe58205f16c42f51cbf499d910f89ba5423c6dc3ed92e9d4b77a59afa5a17dd67f68c30001d81e820001581de0c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86d9010281581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8680f6",
+    "StakePoolVerificationKey_ed25519": "8a03581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8658205f16c42f51cbf499d910f89ba5423c6dc3ed92e9d4b77a59afa5a17dd67f68c30001d81e820001581de0c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86d9010281581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8680f6"
+   }
+  },
+  {
+   "command": "pool registration vrf",
+   "args": "stake-pool registration-certificate --cold-verification-key-file StakePoolVerificationKey_ed25519 --vrf-verification-key-file KEY --pledge 0 --cost 1 --margin 0 --reward-account-verification-key-file StakeVerificationKeyShelley_ed25519 --pool-owner-verification-key-file StakeVerificationKeyShelley_ed25519 --testnet --out-file OUT",
+   "accepted": {
+    "VrfVerificationKey_PraosVRF": "8a03581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8658205f16c42f51cbf499d910f89ba5423c6dc3ed92e9d4b77a59afa5a17dd67f68c30001d81e820001581de0c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86d9010281581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8680f6"
+   }
+  },
+  {
+   "command": "pool registration reward",
+   "args": "stake-pool registration-certificate --cold-verification-key-file StakePoolVerificationKey_ed25519 --vrf-verification-key-file VrfVerificationKey_PraosVRF --pledge 0 --cost 1 --margin 0 --reward-account-verification-key-file KEY --pool-owner-verification-key-file StakeVerificationKeyShelley_ed25519 --testnet --out-file OUT",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "8a03581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8658205f16c42f51cbf499d910f89ba5423c6dc3ed92e9d4b77a59afa5a17dd67f68c30001d81e820001581de0c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86d9010281581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8680f6"
+   }
+  },
+  {
+   "command": "pool registration owner",
+   "args": "stake-pool registration-certificate --cold-verification-key-file StakePoolVerificationKey_ed25519 --vrf-verification-key-file VrfVerificationKey_PraosVRF --pledge 0 --cost 1 --margin 0 --reward-account-verification-key-file StakeVerificationKeyShelley_ed25519 --pool-owner-verification-key-file KEY --testnet --out-file OUT",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "8a03581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8658205f16c42f51cbf499d910f89ba5423c6dc3ed92e9d4b77a59afa5a17dd67f68c30001d81e820001581de0c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86d9010281581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8680f6"
+   }
+  },
+  {
+   "command": "drep id",
+   "args": "governance drep id --drep-verification-key-file KEY",
+   "accepted": {
+    "DRepVerificationKey_ed25519": "drep1cepx4456ljvyh6sgye2l9uq9y2n7k8rvrm7mcx98eaxcvl2qfrr"
+   }
+  },
+  {
+   "command": "drep registration",
+   "args": "governance drep registration-certificate --drep-verification-key-file KEY --key-reg-deposit-amt 1 --out-file OUT",
+   "accepted": {
+    "DRepVerificationKey_ed25519": "84108200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8601f6"
+   }
+  },
+  {
+   "command": "drep retirement",
+   "args": "governance drep retirement-certificate --drep-verification-key-file KEY --deposit-amt 1 --out-file OUT",
+   "accepted": {
+    "DRepVerificationKey_ed25519": "83118200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8601"
+   }
+  },
+  {
+   "command": "drep update",
+   "args": "governance drep update-certificate --drep-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "DRepVerificationKey_ed25519": "83128200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86f6"
+   }
+  },
+  {
+   "command": "vote drep",
+   "args": "governance vote create --vote yes --governance-action-tx-id 3333333333333333333333333333333333333333333333333333333333333333 --governance-action-index 0 --drep-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "DRepVerificationKey_ed25519": "a18202581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86a18258203333333333333333333333333333333333333333333333333333333333333333008201f6"
+   }
+  },
+  {
+   "command": "vote pool",
+   "args": "governance vote create --vote yes --governance-action-tx-id 3333333333333333333333333333333333333333333333333333333333333333 --governance-action-index 0 --cold-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "a18204581c035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebea18258203333333333333333333333333333333333333333333333333333333333333333008201f6",
+    "StakePoolVerificationKey_ed25519": "a18204581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86a18258203333333333333333333333333333333333333333333333333333333333333333008201f6"
+   }
+  },
+  {
+   "command": "vote committee",
+   "args": "governance vote create --vote yes --governance-action-tx-id 3333333333333333333333333333333333333333333333333333333333333333 --governance-action-index 0 --cc-hot-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeHotVerificationKey_ed25519": "a18200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86a18258203333333333333333333333333333333333333333333333333333333333333333008201f6"
+   }
+  },
+  {
+   "command": "committee key-hash",
+   "args": "governance committee key-hash --verification-key-file KEY",
+   "accepted": {
+    "ConstitutionalCommitteeColdExtendedVerificationKey_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "ConstitutionalCommitteeColdVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "ConstitutionalCommitteeHotExtendedVerificationKey_ed25519_bip32": "035b059d5fd9717f6b4fdfa26a569b0d16fd40c8b29c1e06ed1c9ebe",
+    "ConstitutionalCommitteeHotVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "committee authorize cold",
+   "args": "governance committee create-hot-key-authorization-certificate --cold-verification-key-file KEY --hot-verification-key-file ConstitutionalCommitteeHotVerificationKey_ed25519 --out-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeColdVerificationKey_ed25519": "830e8200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d868200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "committee authorize hot",
+   "args": "governance committee create-hot-key-authorization-certificate --cold-verification-key-file ConstitutionalCommitteeColdVerificationKey_ed25519 --hot-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeHotVerificationKey_ed25519": "830e8200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d868200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "committee resign",
+   "args": "governance committee create-cold-key-resignation-certificate --cold-verification-key-file KEY --out-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeColdVerificationKey_ed25519": "830f8200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86f6"
+   }
+  },
+  {
+   "command": "node key-hash-VRF",
+   "args": "node key-hash-VRF --verification-key-file KEY",
+   "accepted": {
+    "VrfVerificationKey_PraosVRF": "5f16c42f51cbf499d910f89ba5423c6dc3ed92e9d4b77a59afa5a17dd67f68c3"
+   }
+  },
+  {
+   "command": "node new-counter",
+   "args": "node new-counter --cold-verification-key-file KEY --counter-value 5 --operational-certificate-issue-counter-file OUT",
+   "accepted": {
+    "GenesisDelegateVerificationKey_ed25519": "820558201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "StakePoolExtendedVerificationKey_ed25519_bip32": "820558209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "StakePoolVerificationKey_ed25519": "820558201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0"
+   }
+  },
+  {
+   "command": "issue-op-cert kes",
+   "args": "node issue-op-cert --kes-verification-key-file KEY --cold-signing-key-file StakePoolSigningKey_ed25519 --operational-certificate-issue-counter-file CTR --kes-period 1 --out-file OUT",
+   "accepted": {
+    "KesVerificationKey_ed25519_kes_2^6": "82845820bf14e10bc5db7f4840492cf947d90fb70237591892b646d80906d3cddebbad570701584072dc808bc0b275e988f83075f210d9ad5d85ab759c6334efe5795ea50c8d384f1a8462b1c68992ed286121042a33de34288daf05688b48c5d89a9dd70e497f0058201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0"
+   }
+  },
+  {
+   "command": "issue-op-cert cold",
+   "args": "node issue-op-cert --kes-verification-key-file KesVerificationKey_ed25519_kes_2^6 --cold-signing-key-file KEY --operational-certificate-issue-counter-file CTR --kes-period 1 --out-file OUT",
+   "accepted": {
+    "GenesisDelegateExtendedSigningKey_ed25519_bip32": "82845820bf14e10bc5db7f4840492cf947d90fb70237591892b646d80906d3cddebbad570701584018c8afa34cd4d91de30b396c12c253a6d2ebdf2ebf8186a8f7be98684040fa557b372d92494405dd03c92ddae22e4e56dff93e6e59c78fb9b5748a92b4ac920658209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "GenesisDelegateSigningKey_ed25519": "82845820bf14e10bc5db7f4840492cf947d90fb70237591892b646d80906d3cddebbad570701584072dc808bc0b275e988f83075f210d9ad5d85ab759c6334efe5795ea50c8d384f1a8462b1c68992ed286121042a33de34288daf05688b48c5d89a9dd70e497f0058201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0",
+    "StakePoolExtendedSigningKey_ed25519_bip32": "82845820bf14e10bc5db7f4840492cf947d90fb70237591892b646d80906d3cddebbad570701584018c8afa34cd4d91de30b396c12c253a6d2ebdf2ebf8186a8f7be98684040fa557b372d92494405dd03c92ddae22e4e56dff93e6e59c78fb9b5748a92b4ac920658209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6",
+    "StakePoolSigningKey_ed25519": "82845820bf14e10bc5db7f4840492cf947d90fb70237591892b646d80906d3cddebbad570701584072dc808bc0b275e988f83075f210d9ad5d85ab759c6334efe5795ea50c8d384f1a8462b1c68992ed286121042a33de34288daf05688b48c5d89a9dd70e497f0058201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e0"
+   }
+  },
+  {
+   "command": "genesis key-hash",
+   "args": "genesis key-hash --verification-key-file KEY",
+   "accepted": {
+    "GenesisDelegateVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "GenesisUTxOVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86",
+    "GenesisVerificationKey_ed25519": "c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86"
+   }
+  },
+  {
+   "command": "genesis initial-txin",
+   "args": "genesis initial-txin --genesis-utxo-verify-key-file KEY --out-file OUT",
+   "accepted": {
+    "GenesisUTxOVerificationKey_ed25519": "63c030627e221fa3f71f14ff17e9ad60a933804aaec97e98d2ef17f5c74c2457#0"
+   }
+  },
+  {
+   "command": "cip-129 drep",
+   "args": "cip-format cip-129 drep --drep-file KEY --output-text",
+   "accepted": {
+    "DRepExtendedVerificationKey_ed25519_bip32": "drep1ygp4kpvatlvhzlmtfl06y6jknvx3dl2qezefc8sxa5wfa0sejayg5",
+    "DRepVerificationKey_ed25519": "drep1ytryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mps44z0xp"
+   }
+  },
+  {
+   "command": "cip-129 hot",
+   "args": "cip-format cip-129 committee-hot-key --committee-hot-key-file KEY --output-text",
+   "accepted": {
+    "ConstitutionalCommitteeHotExtendedVerificationKey_ed25519_bip32": "cc_hot1qgp4kpvatlvhzlmtfl06y6jknvx3dl2qezefc8sxa5wfa0stx0wme",
+    "ConstitutionalCommitteeHotVerificationKey_ed25519": "cc_hot1qtryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mps8ps94v"
+   }
+  },
+  {
+   "command": "cip-129 cold",
+   "args": "cip-format cip-129 committee-cold-key --committee-cold-key-file KEY --output-text",
+   "accepted": {
+    "ConstitutionalCommitteeColdExtendedVerificationKey_ed25519_bip32": "cc_cold1zgp4kpvatlvhzlmtfl06y6jknvx3dl2qezefc8sxa5wfa0sa6mjps",
+    "ConstitutionalCommitteeColdVerificationKey_ed25519": "cc_cold1ztryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mps3aye09"
+   }
+  },
+  {
+   "command": "treasury withdrawal receiver",
+   "args": "governance action create-treasury-withdrawal --anchor-url https://a.b/c --anchor-data-hash 2222222222222222222222222222222222222222222222222222222222222222 --deposit 1 --return-addr stake_test1urryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsx5g8qn --funds-receiving-stake-verification-key-file KEY --transfer 5 --out-file OUT",
+   "accepted": {
+    "StakeVerificationKeyShelley_ed25519": "8401581de0c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d868302a1581de0c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8605f6826d68747470733a2f2f612e622f6358202222222222222222222222222222222222222222222222222222222222222222"
+   }
+  },
+  {
+   "command": "transaction sign",
+   "args": "transaction sign --tx-body-file TX --signing-key-file KEY --out-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeColdExtendedSigningKey_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "ConstitutionalCommitteeColdSigningKey_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "ConstitutionalCommitteeHotExtendedSigningKey_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "ConstitutionalCommitteeHotSigningKey_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "DRepExtendedSigningKey_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "DRepSigningKey_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "GenesisDelegateExtendedSigningKey_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "GenesisDelegateSigningKey_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "GenesisExtendedSigningKey_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "GenesisSigningKey_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "GenesisUTxOSigningKey_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "PaymentExtendedSigningKeyShelley_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "PaymentSigningKeyByron_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a102d90102818458209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d005820623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b44a1024102f5f6",
+    "PaymentSigningKeyShelley_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "StakeExtendedSigningKeyShelley_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "StakePoolExtendedSigningKey_ed25519_bip32": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00f5f6",
+    "StakePoolSigningKey_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6",
+    "StakeSigningKeyShelley_ed25519": "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a100d90102818258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00f5f6"
+   }
+  },
+  {
+   "command": "transaction witness",
+   "args": "transaction witness --tx-body-file TX --signing-key-file KEY --out-file OUT",
+   "accepted": {
+    "ConstitutionalCommitteeColdExtendedSigningKey_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "ConstitutionalCommitteeColdSigningKey_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "ConstitutionalCommitteeHotExtendedSigningKey_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "ConstitutionalCommitteeHotSigningKey_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "DRepExtendedSigningKey_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "DRepSigningKey_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "GenesisDelegateExtendedSigningKey_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "GenesisDelegateSigningKey_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "GenesisExtendedSigningKey_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "GenesisSigningKey_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "GenesisUTxOSigningKey_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "PaymentExtendedSigningKeyShelley_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "PaymentSigningKeyByron_ed25519_bip32": "8458209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d005820623878e36eefb0d27d8f649ae8ec47ad889f974577e31be65190c727f874099b44a1024102",
+    "PaymentSigningKeyShelley_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "StakeExtendedSigningKeyShelley_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "StakePoolExtendedSigningKey_ed25519_bip32": "8258209efe5d76ee776fb96034fd0971fe432607f59016f528c37c61bfa365591c26d6584069e57b6e4bd85e9860d3b5f2a6bceac1ee2c51347329b973ba90b1b799fd4b6d10641ca749ae9ed65064bef914e74df7087df27c758bceeeda2d7740e6022d00",
+    "StakePoolSigningKey_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00",
+    "StakeSigningKeyShelley_ed25519": "8258201fd2012454fba0265a4b88eebe7328dbcff422a87c5691e332c2b1de5741e1e05840e5cfc414ef4fe9acb9edb6acade13823ce263cf49c1645a13f2c8106ae03051a6d19b7018be0ce46e8596e79e9a761b39b1c832a2923c98b88627e6947949e00"
+   }
+  }
+ ]
+}

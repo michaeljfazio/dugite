@@ -39,6 +39,7 @@
 //! address       = base58(wire)
 //! ```
 
+use super::key_file;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use std::path::{Path, PathBuf};
@@ -229,43 +230,15 @@ fn cmd_signing_key_public(secret_path: &Path) -> Result<()> {
 
 /// `migrate-delegate-key-from` — re-wrap a Byron (or legacy) delegate key.
 fn cmd_migrate_delegate_key_from(from_path: &Path, to_path: &Path, is_legacy: bool) -> Result<()> {
-    let content = std::fs::read_to_string(from_path)
-        .with_context(|| format!("reading {}", from_path.display()))?;
-    let envelope: serde_json::Value = serde_json::from_str(&content)
-        .with_context(|| format!("parsing JSON in {}", from_path.display()))?;
-
-    let cbor_hex = envelope["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", from_path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex)
-        .with_context(|| format!("decoding cborHex in {}", from_path.display()))?;
-
-    // Extract the raw 96-byte (or 128-byte legacy) payload.
-    let raw = unwrap_cbor_bytestring(&cbor_bytes);
-
-    let canonical_96 = if is_legacy || raw.len() == 128 {
-        // Legacy format: 128 bytes; canonical = first 64 bytes || bytes 96..128.
-        if raw.len() < 128 {
-            bail!(
-                "Expected 128-byte legacy key payload, got {} bytes in {}",
-                raw.len(),
-                from_path.display()
-            );
-        }
-        let mut key = [0u8; 96];
-        key[..64].copy_from_slice(&raw[..64]); // extended scalar || nonce
-        key[64..].copy_from_slice(&raw[96..128]); // chain code (last 32 bytes)
-        key
-    } else if raw.len() == 96 {
-        raw.try_into()
-            .map_err(|_| anyhow::anyhow!("unexpected raw key length"))?
-    } else {
+    let (kind, raw) = key_file::read_key(from_path, key_file::BYRON_SIGNING_TYPES)?;
+    if is_legacy && raw.len() != 128 {
         bail!(
-            "Unrecognised Byron signing key payload length {} in {}",
-            raw.len(),
+            "{}: a legacy key has 128 bytes, a {kind} has not",
             from_path.display()
         );
-    };
+    }
+    let (sk, chain_code) = split_byron_signing_key(&raw)?;
+    let canonical_96 = [&sk[..], &chain_code].concat();
 
     // Write out as `ByronSigningKey` with a CBOR-wrapped 96-byte payload.
     let out_envelope = serde_json::json!({
@@ -307,26 +280,7 @@ fn cmd_convert_byron_key(from_path: &Path, out_path: &Path) -> Result<()> {
 
 /// `convert-byron-genesis-vkey` — convert a Byron genesis vkey to the Shelley format.
 fn cmd_convert_byron_genesis_vkey(from_path: &Path, out_path: &Path) -> Result<()> {
-    let content = std::fs::read_to_string(from_path)
-        .with_context(|| format!("reading {}", from_path.display()))?;
-    let envelope: serde_json::Value = serde_json::from_str(&content)
-        .with_context(|| format!("parsing JSON in {}", from_path.display()))?;
-
-    let cbor_hex = envelope["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", from_path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex)
-        .with_context(|| format!("decoding cborHex in {}", from_path.display()))?;
-
-    // Byron genesis vkey CBOR payload is 64 bytes: pubkey (32) || chain_code (32).
-    let raw = unwrap_cbor_bytestring(&cbor_bytes);
-    if raw.len() < 32 {
-        bail!(
-            "Expected at least 32 bytes in Byron genesis vkey, got {} in {}",
-            raw.len(),
-            from_path.display()
-        );
-    }
+    let (_, raw) = key_file::read_key(from_path, key_file::BYRON_GENESIS_TYPES)?;
 
     // Shelley `GenesisUTxOVerificationKey_ed25519` uses only the 32-byte pubkey
     // (not the chain code).
@@ -359,56 +313,14 @@ fn cmd_convert_byron_genesis_vkey(from_path: &Path, out_path: &Path) -> Result<(
 /// - `ByronSigningKey`         — 96-byte payload (current format)
 /// - `ByronLegacySigningKey`   — 128-byte payload (cardano-sl legacy)
 fn load_byron_signing_key(path: &Path) -> Result<([u8; 64], [u8; 32])> {
-    let content =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-    let envelope: serde_json::Value = serde_json::from_str(&content)
-        .with_context(|| format!("parsing JSON in {}", path.display()))?;
+    let (_, raw) = key_file::read_key(path, key_file::BYRON_SIGNING_TYPES)?;
+    split_byron_signing_key(&raw)
+}
 
-    let type_str = envelope["type"].as_str().unwrap_or("(missing type)");
-    let cbor_hex = envelope["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", path.display()))?;
-    let cbor_bytes =
-        hex::decode(cbor_hex).with_context(|| format!("decoding cborHex in {}", path.display()))?;
-
-    let raw = unwrap_cbor_bytestring(&cbor_bytes);
-
-    match type_str {
-        "ByronSigningKey" => {
-            if raw.len() != 96 {
-                bail!(
-                    "Expected 96-byte ByronSigningKey payload, got {} in {}",
-                    raw.len(),
-                    path.display()
-                );
-            }
-            let mut sk = [0u8; 64];
-            let mut cc = [0u8; 32];
-            sk.copy_from_slice(&raw[..64]);
-            cc.copy_from_slice(&raw[64..96]);
-            Ok((sk, cc))
-        }
-        "ByronLegacySigningKey" | "ByronSigningKeyLegacy" => {
-            if raw.len() != 128 {
-                bail!(
-                    "Expected 128-byte ByronLegacySigningKey payload, got {} in {}",
-                    raw.len(),
-                    path.display()
-                );
-            }
-            let mut sk = [0u8; 64];
-            let mut cc = [0u8; 32];
-            sk.copy_from_slice(&raw[..64]);
-            // Legacy format: bytes 96..128 hold the chain code.
-            cc.copy_from_slice(&raw[96..128]);
-            Ok((sk, cc))
-        }
-        other => bail!(
-            "Unsupported Byron signing key type '{}' in {}; expected ByronSigningKey or ByronLegacySigningKey",
-            other,
-            path.display()
-        ),
-    }
+/// The extended secret key comes first and the chain code last; a key of 128 bytes has its public
+/// key between the two.
+fn split_byron_signing_key(raw: &[u8]) -> Result<([u8; 64], [u8; 32])> {
+    Ok((raw[..64].try_into()?, raw[raw.len() - 32..].try_into()?))
 }
 
 // ---------------------------------------------------------------------------
@@ -537,39 +449,6 @@ fn byron_pubkey_address(
 // CBOR helpers
 // ---------------------------------------------------------------------------
 
-/// Unwrap a CBOR byte string header, returning the payload bytes.
-/// If the data doesn't start with a recognized CBOR byte string prefix, returns
-/// it unchanged (defensive: some old tooling omits the wrapper).
-///
-/// CBOR major type 2 (byte string) headers:
-///   0x40..0x57  — tiny (length 0-23 in low 5 bits), 1-byte header
-///   0x58 LL     — 1-byte length (0-255), 2-byte header
-///   0x59 HH LL  — 2-byte big-endian length, 3-byte header
-///   0x5a ..     — 4-byte big-endian length, 5-byte header
-fn unwrap_cbor_bytestring(data: &[u8]) -> &[u8] {
-    if data.is_empty() {
-        return data;
-    }
-    match data[0] {
-        // tiny (0x40..0x57): length encoded in low 5 bits — must NOT include 0x58+
-        b @ 0x40..=0x57 if data.len() > 1 => {
-            let payload_len = (b & 0x1f) as usize;
-            if payload_len < data.len() {
-                &data[1..]
-            } else {
-                data
-            }
-        }
-        // 0x58 LL — 1-byte length
-        0x58 if data.len() > 2 => &data[2..],
-        // 0x59 HH LL — 2-byte length
-        0x59 if data.len() > 3 => &data[3..],
-        // 0x5a HH HH LL LL — 4-byte length
-        0x5a if data.len() > 5 => &data[5..],
-        _ => data,
-    }
-}
-
 /// Wrap bytes in a CBOR byte string (major type 2).
 fn cbor_wrap(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -596,6 +475,10 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    fn unwrap_cbor_bytestring(cbor: &[u8]) -> &[u8] {
+        minicbor::Decoder::new(cbor).bytes().unwrap()
+    }
 
     // -----------------------------------------------------------------------
     // Helper: write a synthetic ByronSigningKey envelope to a tempfile.
