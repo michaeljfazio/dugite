@@ -30,6 +30,16 @@ env:
   # ones. The matrix went 41 -> 58 targets while total nightly compute went
   # ~41h (41 x 3600s) -> ~19h (58 x 1200s). The weekly deep run keeps a long
   # uninterrupted search in the schedule for the targets that benefit.
+  # The PINNED compiler with nightly features unlocked, not nightly (#1874).
+  #
+  # curve25519-dalek 4.1.3's build.rs sets cfg(nightly) when `rustc -vV` reports the
+  # nightly channel, and under that cfg `get_selected_backend()` prefers AVX-512 IFMA
+  # over AVX2 (src/backend/mod.rs). A nightly fuzz build therefore ran scalar
+  # multiplication code that no shipped build contains, and never the code they do
+  # contain. RUSTC_BOOTSTRAP=1 gives cargo-fuzz the `-Z sanitizer` it needs while the
+  # channel stays stable, so every target runs the backend production selects: AVX2
+  # detected at run time on x86_64, with the serial fallback.
+  RUSTC_BOOTSTRAP: 1
   FUZZ_SECONDS: ${{ github.event.inputs.max_total_time || (github.event.schedule == '0 2 * * 0' && '3600' || '1200') }}
 
 jobs:
@@ -38,6 +48,8 @@ jobs:
     # Hard ceiling per target: build + fuzz + cmin. Well inside the 6-hour
     # GitHub Actions job limit even on a cold cache and a deep Sunday run.
     timeout-minutes: 180
+    env:
+      RUSTFLAGS: --cfg curve25519_dalek_backend="${{ matrix.dalek_backend }}"
     strategy:
       fail-fast: false
       matrix:
@@ -135,6 +147,10 @@ jobs:
           - topology_parse
           - n2c_pparams_encode
           - cli_envelope
+        # Which curve25519-dalek backend is compiled. `simd` is the x86_64 default
+        # (AVX2 at run time); `serial` is what aarch64 builds and x86_64 hosts
+        # without AVX2 run, so the targets that do curve arithmetic get it too.
+        dalek_backend: [simd]
         # Per-target -max_len overrides. The global default below is 4096, set
         # deliberately: nothing about mutating raw wire bytes needs more, and a
         # smaller cap keeps the in-memory corpus small over an hour.
@@ -164,10 +180,22 @@ jobs:
           # Real genesis documents run to ~9.5 KB (the Alonzo cost models).
           - target: genesis_parse
             max_len: 16384
+          # `dalek_backend` differs from the matrix value, so each of these is an
+          # extra job rather than a change to the target's simd job.
+          - target: vrf_verify
+            dalek_backend: serial
+          - target: ed25519_verify
+            dalek_backend: serial
+          - target: kes_verify
+            dalek_backend: serial
+          - target: opcert_verify
+            dalek_backend: serial
+          - target: byron_block_decode
+            dalek_backend: serial
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@1.97.0
 
       - name: Install protoc
         # dugite-rpc's build.rs invokes tonic-build → prost-build → protoc to
@@ -190,9 +218,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             fuzz/target
-          key: ${{ runner.os }}-fuzz-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-fuzz-pinned-${{ matrix.dalek_backend }}-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-fuzz-${{ matrix.target }}-
+            ${{ runner.os }}-fuzz-pinned-${{ matrix.dalek_backend }}-${{ matrix.target }}-
 
       - name: Install cargo-fuzz
         uses: taiki-e/install-action@v2
@@ -237,7 +265,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: fuzz/corpus/fuzz_${{ matrix.target }}
-          key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-${{ matrix.dalek_backend }}-${{ github.run_id }}
           restore-keys: |
             fuzz-corpus-v1-${{ matrix.target }}-
 
@@ -258,7 +286,25 @@ jobs:
         # the tail (libFuzzer finishing the in-flight unit, cmin, corpus I/O)
         # so a wedged run fails visibly instead of burning six hours.
         timeout-minutes: 90
-        run: cargo +nightly fuzz run fuzz_${{ matrix.target }} --target x86_64-unknown-linux-gnu -- -max_total_time=${{ env.FUZZ_SECONDS }} -rss_limit_mb=12288 -max_len=${{ matrix.max_len || 4096 }}
+        run: cargo fuzz run fuzz_${{ matrix.target }} --target x86_64-unknown-linux-gnu -- -max_total_time=${{ env.FUZZ_SECONDS }} -rss_limit_mb=12288 -max_len=${{ matrix.max_len || 4096 }}
+
+      # Which backend was fuzzed, from the build script's own output. Fails when a
+      # toolchain or dependency change brings back code production never runs.
+      - name: Check the curve25519-dalek backend
+        if: always()
+        run: |
+          outputs=$(find fuzz/target/x86_64-unknown-linux-gnu -path '*/build/curve25519-dalek-*/output')
+          test -n "$outputs"
+          for output in $outputs; do
+            echo "$output"
+            grep 'rustc-cfg' "$output"
+            grep -q 'curve25519_dalek_backend="${{ matrix.dalek_backend }}"' "$output"
+            if grep -q 'rustc-cfg=nightly' "$output"; then
+              echo "cfg(nightly) is set: the AVX-512 IFMA backend was compiled" >&2
+              exit 1
+            fi
+          done
+          echo "host has avx2: $(grep -qw avx2 /proc/cpuinfo && echo yes || echo no)"
 
       # Bound the corpus before caching it — an hour of libFuzzer output is
       # mostly redundant inputs, and an unbounded corpus would eventually
@@ -266,20 +312,20 @@ jobs:
       - name: Minimize corpus
         if: always()
         timeout-minutes: 20
-        run: cargo +nightly fuzz cmin fuzz_${{ matrix.target }} --target x86_64-unknown-linux-gnu -- -rss_limit_mb=12288
+        run: cargo fuzz cmin fuzz_${{ matrix.target }} --target x86_64-unknown-linux-gnu -- -rss_limit_mb=12288
 
       - name: Save corpus for the next nightly run
         if: always()
         uses: actions/cache/save@v6
         with:
           path: fuzz/corpus/fuzz_${{ matrix.target }}
-          key: fuzz-corpus-v1-${{ matrix.target }}-${{ github.run_id }}
+          key: fuzz-corpus-v1-${{ matrix.target }}-${{ matrix.dalek_backend }}-${{ github.run_id }}
 
       - name: Upload corpus
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: corpus-${{ matrix.target }}
+          name: corpus-${{ matrix.target }}-${{ matrix.dalek_backend }}
           path: fuzz/corpus/fuzz_${{ matrix.target }}/
           if-no-files-found: ignore
 
@@ -287,6 +333,6 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: crashes-${{ matrix.target }}
+          name: crashes-${{ matrix.target }}-${{ matrix.dalek_backend }}
           path: fuzz/artifacts/fuzz_${{ matrix.target }}/
           if-no-files-found: ignore

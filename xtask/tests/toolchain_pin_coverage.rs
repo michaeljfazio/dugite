@@ -27,12 +27,12 @@ use std::path::{Path, PathBuf};
 ///
 /// Adding an entry here is the documented way to opt out. A workflow that
 /// pins something else without appearing here fails this test.
-const DOCUMENTED_EXCEPTIONS: &[(&str, &str)] = &[(
-    "fuzz.yml",
-    "cargo-fuzz requires nightly (`-Z sanitizer`); the job invokes `cargo \
-     +nightly fuzz`, and `+toolchain` outranks rust-toolchain.toml in rustup's \
-     precedence, so the pin does not interfere",
-)];
+///
+/// Empty, and that is the intended steady state. `fuzz.yml` was here while it ran
+/// on nightly; it now runs the pinned compiler with `RUSTC_BOOTSTRAP=1`, because a
+/// nightly compiler makes curve25519-dalek select a backend production never runs
+/// (#1874).
+const DOCUMENTED_EXCEPTIONS: &[(&str, &str)] = &[];
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -16,9 +16,9 @@
 [advisories]
 ignore = [
     # curve25519-dalek 4.1.3, AVX-512 IFMA scalar-mult bug. The IFMA backend is
-    # compiled only under cfg(nightly); all shipped builds are stable.
-    # Owners: https://github.com/michaeljfazio/dugite/issues/1880 (upgrade to 5.1+),
-    #         https://github.com/michaeljfazio/dugite/issues/1874 (nightly fuzz build).
+    # compiled only under cfg(nightly); shipped builds and fuzz.yml both report the
+    # stable channel, and fuzz.yml fails if that changes.
+    # Owner: https://github.com/michaeljfazio/dugite/issues/1880 (upgrade to 5.1+)
     "RUSTSEC-2026-0620",
 
     # crypto-bigint 0.5.5, timing variability. Used only by Plutus secp256k1

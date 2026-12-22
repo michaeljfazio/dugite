@@ -57,6 +57,18 @@ for target in fuzz_decode_block fuzz_decode_transaction fuzz_mux_segment fuzz_no
 done
 ```
 
+### Reproducing the CI build
+
+CI does not fuzz on nightly. A nightly compiler makes curve25519-dalek select its
+AVX-512 IFMA backend, which no shipped build contains, so `fuzz.yml` runs the
+toolchain pinned in `rust-toolchain.toml` with nightly features unlocked:
+
+```bash
+# x86_64 default: AVX2 at run time. "serial" is what aarch64 builds run.
+RUSTC_BOOTSTRAP=1 RUSTFLAGS='--cfg curve25519_dalek_backend="serial"' \
+  cargo fuzz run fuzz_vrf_verify -- -max_total_time=300
+```
+
 ## Corpus Management
 
 Two directories, and the distinction matters:
