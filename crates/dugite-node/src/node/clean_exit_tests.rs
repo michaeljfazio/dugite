@@ -1,16 +1,17 @@
-//! A peer more than k blocks behind us loses our ChainSync client, not its
-//! connection.
+//! Hot protocols that end cleanly leave the peer warm, on the same connection.
 //!
-//! `ForkTooDeep` is a clean end of ChainSync (ouroboros-consensus 5.5.0.0
-//! `ChainSync/Client.hs` L1079-1081). `peerMonitoringLoop` (ouroboros-network
+//! `ChainSyncClientResult` (ouroboros-consensus 5.5.0.0 `ChainSync/Client.hs`)
+//! lists the clean ends of ChainSync. `peerMonitoringLoop` (ouroboros-network
 //! 2.1.1.0 `PeerStateActions.hs` L744-748) answers the clean end of a hot
 //! protocol with `deactivatePeerConnection`: the other hot protocols get to
 //! their `Done` states and the peer is warm, with a delay before its next
-//! promotion and no failure. Our responders are not touched. These tests run
-//! the node's own tasks against a remote over a real duplex TCP connection.
+//! promotion and no failure. A demotion by the governor runs the same function.
+//! Our responders are not touched. These tests run the node's own tasks against
+//! a remote over a real duplex TCP connection.
 
 use super::connection_lifecycle::tests::{
-    has_candidate, lifecycle_on, rollbacks_counted, use_up_the_deactivate_timeout,
+    has_candidate, lifecycle_on, rollbacks_counted, set_active_slots_and_csj,
+    use_up_the_deactivate_timeout,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::networking::{NodePeerManager, PeerManagerConfig};
@@ -31,7 +32,7 @@ use tokio::sync::RwLock;
 
 const MAGIC: u64 = 764_824_073;
 const K: u64 = 40;
-/// Our chain: blocks 1..=100, slot = block number.
+/// Our chain: blocks 1..=100.
 const OUR_LEN: u64 = 100;
 
 fn hash(n: u64) -> Hash32 {
@@ -55,11 +56,28 @@ enum Opened {
     ByThem,
 }
 
+/// The slot of block `n`. Blocks 30 and 40 end a chunk (21,600 slots) of the
+/// ImmutableDB: the ChainSync client also offers the last block of older chunks.
+fn slot(n: u64) -> u64 {
+    let chunk = match n {
+        0..=30 => 0,
+        31..=40 => 1,
+        _ => 2,
+    };
+    chunk * 21_600 + n
+}
+
+fn point(n: u64) -> Point {
+    Point::Specific(slot(n), *hash(n).as_bytes())
+}
+
 struct Us {
     lc: ConnectionLifecycleManager,
     failures: tokio::sync::mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     pm: NodePeerManager,
     chain: Arc<RwLock<dugite_storage::ChainDB>>,
+    /// The peers that the Genesis rules look at.
+    registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
     _db: tempfile::TempDir,
 }
 
@@ -73,43 +91,54 @@ struct Remote {
 
 impl Us {
     fn new() -> Self {
-        Self::with_chain(OUR_LEN)
+        Self::with_chain(OUR_LEN, 0)
     }
 
-    fn with_chain(len: u64) -> Self {
+    /// `len` blocks, the first `immutable` of them in the ImmutableDB.
+    fn with_chain(len: u64, immutable: u64) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut db = dugite_storage::ChainDB::open(dir.path()).unwrap();
-        for n in 1..=len {
+        let old: Vec<_> = (1..=immutable).map(|n| (hash(n), block(n))).collect();
+        let batch: Vec<_> = old
+            .iter()
+            .zip(1..)
+            .map(|((h, cbor), n)| (SlotNo(slot(n)), h, BlockNo(n), cbor.as_slice(), false))
+            .collect();
+        db.put_blocks_batch(&batch).unwrap();
+        for n in immutable + 1..=len {
             let prev = if n == 1 { Hash32::ZERO } else { hash(n - 1) };
-            db.add_block(hash(n), SlotNo(n), BlockNo(n), prev, block(n))
+            db.add_block(hash(n), SlotNo(slot(n)), BlockNo(n), prev, block(n))
                 .unwrap();
         }
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
         ledger.tip = dugite_primitives::block::Tip {
-            point: dugite_primitives::block::Point::Specific(SlotNo(len), hash(len)),
+            point: dugite_primitives::block::Point::Specific(SlotNo(slot(len)), hash(len)),
             block_number: BlockNo(len),
         };
         let chain = Arc::new(RwLock::new(db));
+        let registry = crate::genesis_peer_state::PeerStateRegistry::new();
         let (lc, failures) = lifecycle_on(
             chain.clone(),
             Arc::new(RwLock::new(ledger)),
-            crate::genesis_peer_state::PeerStateRegistry::new(),
+            registry.clone(),
             K,
-            true,
+            false,
         );
         Self {
             lc,
             failures,
             pm: NodePeerManager::new(PeerManagerConfig::default()),
             chain,
+            registry,
             _db: dir,
         }
     }
 
-    /// A hot peer whose responders the test plays.
-    async fn hot_peer(&mut self, opened: Opened) -> (SocketAddr, Remote) {
+    /// A duplex connection: the end that dialled, with the address it dialled,
+    /// and the end that accepted, with the address it sees.
+    async fn connect() -> ((SocketAddr, PeerConnection), (SocketAddr, PeerConnection)) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let listen = listener.local_addr().unwrap();
         let accept = async {
@@ -119,11 +148,16 @@ impl Us {
                 .unwrap();
             (peer, conn)
         };
-        let (dialled, (peer, accepted)) = tokio::join!(
+        let (dialled, accepted) = tokio::join!(
             PeerConnection::connect(listen, MAGIC, false, true, None, None),
             accept
         );
-        let dialled = dialled.unwrap();
+        ((listen, dialled.unwrap()), accepted)
+    }
+
+    /// A hot peer whose responders the test plays.
+    async fn hot_peer(&mut self, opened: Opened) -> (SocketAddr, Remote) {
+        let ((listen, dialled), (peer, accepted)) = Self::connect().await;
         let (addr, mut conn) = match opened {
             Opened::ByUs => {
                 self.pm.inner.add_peer(listen, PeerSource::Ledger);
@@ -151,17 +185,27 @@ impl Us {
     }
 
     /// Take the reports of our protocols and sweep the connections, as
-    /// `Node::run` does, until the peer can be promoted again some day or its
-    /// connection is gone.
+    /// `Node::run` does.
+    async fn sweep(&mut self) {
+        while let Ok((from, kind)) = self.failures.try_recv() {
+            self.lc.peer_reported(from, kind, &mut self.pm).await;
+        }
+        self.lc.cleanup_dead_connections(&mut self.pm).await;
+        self.lc.close_idle_connections(&mut self.pm).await;
+    }
+
+    /// Sweep until the peer can be promoted again some day or its connection is
+    /// gone.
     async fn settle(&mut self, addr: SocketAddr) {
+        self.settle_within(addr, Duration::from_secs(5)).await;
+    }
+
+    async fn settle_within(&mut self, addr: SocketAddr, limit: Duration) {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            while let Ok((from, kind)) = self.failures.try_recv() {
-                self.lc.peer_reported(from, kind, &mut self.pm).await;
-            }
-            self.lc.cleanup_dead_connections(&mut self.pm).await;
-            self.lc.close_idle_connections(&mut self.pm).await;
-            if !self.lc.has_connection(&addr) || self.promotes_after(addr, Duration::from_secs(131))
+        while start.elapsed() < limit {
+            self.sweep().await;
+            if !self.lc.has_connection(&addr)
+                || self.promotes_after(addr, Duration::from_secs(1000))
             {
                 return;
             }
@@ -181,10 +225,16 @@ impl Us {
     /// Whether the governor promotes `addr`, a local root below its hot
     /// valency, `after` from now.
     fn promotes_after(&self, addr: SocketAddr, after: Duration) -> bool {
+        self.promoted_of(&[addr], 1, after) == [addr]
+    }
+
+    /// Which of the local roots `members`, of which `hot` are to be hot, the
+    /// governor promotes `after` from now.
+    fn promoted_of(&self, members: &[SocketAddr], hot: usize, after: Duration) -> Vec<SocketAddr> {
         let group = LocalRootGroupTarget {
-            members: [addr].into_iter().collect(),
-            warm_valency: 1,
-            hot_valency: 1,
+            members: members.iter().copied().collect(),
+            warm_valency: members.len(),
+            hot_valency: hot,
         };
         Governor::new(GovernorConfig::default())
             .compute_actions_with_blp_at(
@@ -197,7 +247,21 @@ impl Us {
                 &Default::default(),
             )
             .iter()
-            .any(|a| matches!(a, GovernorAction::PromoteToHot(p) if *p == addr))
+            .filter_map(|a| match a {
+                GovernorAction::PromoteToHot(p) => Some(*p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn demote(&mut self, addr: SocketAddr) {
+        self.lc
+            .handle_governor_action(GovernorAction::DemoteToWarm(addr), &mut self.pm)
+            .await;
+    }
+
+    fn state(&self, addr: SocketAddr) -> PeerState {
+        self.pm.inner.get_peer(&addr).unwrap().state
     }
 }
 
@@ -237,6 +301,50 @@ impl Remote {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// Agree on our block `n`, with a chain of our blocks up to `tip`.
+    async fn intersect_at(&mut self, n: u64, tip: u64) {
+        self.send_chainsync(ChainSyncMessage::MsgIntersectFound {
+            point: point(n),
+            tip_slot: slot(tip),
+            tip_hash: *hash(tip).as_bytes(),
+            tip_block_number: tip,
+        })
+        .await;
+    }
+
+    async fn roll_back_to(&mut self, n: u64, tip: u64) {
+        self.send_chainsync(ChainSyncMessage::MsgRollBackward {
+            point: point(n),
+            tip_slot: slot(tip),
+            tip_hash: *hash(tip).as_bytes(),
+            tip_block_number: tip,
+        })
+        .await;
+    }
+
+    /// The requests our client sends now.
+    async fn count_requests(&mut self) -> usize {
+        let mut n = 0;
+        while let Ok(msg) =
+            tokio::time::timeout(Duration::from_millis(300), self.chainsync.recv()).await
+        {
+            let msg = decode_message(&msg.unwrap()).unwrap();
+            assert!(matches!(msg, ChainSyncMessage::MsgRequestNext), "{msg:?}");
+            n += 1;
+        }
+        n
+    }
+
+    /// Follow our chain to a tip `ahead` of ours and roll back to the
+    /// intersection, our tip. Returns how many requests are unanswered.
+    async fn stream_from_our_tip(&mut self, ahead: u64) -> usize {
+        self.expect_find_intersect().await;
+        self.intersect_at(OUR_LEN, OUR_LEN + ahead).await;
+        assert_eq!(self.count_requests().await, 1);
+        self.roll_back_to(OUR_LEN, OUR_LEN + ahead).await;
+        self.count_requests().await
     }
 
     async fn expect_chainsync_done(&mut self) {
@@ -416,7 +524,7 @@ async fn our_server_starts_with_a_rollback_to_the_intersection() {
         let mut sync = remote.conn.chainsync_client_channel.take().unwrap();
         let point = match n {
             0 => Point::Origin,
-            _ => Point::Specific(n, *hash(n).as_bytes()),
+            _ => point(n),
         };
         let find = ChainSyncMessage::MsgFindIntersect(vec![point.clone()]);
         sync.send(encode_message(&find)).await.unwrap();
@@ -442,8 +550,8 @@ async fn our_client_does_not_count_the_first_rollback() {
     let mut us = Us::new();
     let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
     remote.expect_find_intersect().await;
-    let point = Point::Specific(OUR_LEN, *hash(OUR_LEN).as_bytes());
-    let (tip_slot, tip_hash) = (OUR_LEN, *hash(OUR_LEN).as_bytes());
+    let point = point(OUR_LEN);
+    let (tip_slot, tip_hash) = (slot(OUR_LEN), *hash(OUR_LEN).as_bytes());
     let tip_block_number = OUR_LEN;
     remote
         .send_chainsync(ChainSyncMessage::MsgIntersectFound {
@@ -478,7 +586,7 @@ async fn our_client_does_not_count_the_first_rollback() {
 /// would otherwise never sync from each other.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_at_genesis_is_followed_within_k_blocks_of_it() {
-    let mut us = Us::with_chain(K - 1);
+    let mut us = Us::with_chain(K - 1, 0);
     let (addr, mut remote) = us.hot_peer(Opened::ByThem).await;
     remote.expect_find_intersect().await;
     remote
@@ -493,4 +601,262 @@ async fn a_peer_at_genesis_is_followed_within_k_blocks_of_it() {
     assert!(matches!(msg, ChainSyncMessage::MsgRequestNext), "{msg:?}");
     assert!(has_candidate(&us.lc, addr).await);
     assert!(us.failures.try_recv().is_err());
+}
+
+/// A peer below our immutable tip, whatever the mode: Haskell offers only the
+/// last k blocks, so it finds no intersection. The rollback to an intersection
+/// down there, with which every server starts, closed the connection and counted
+/// a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_below_our_immutable_tip_is_left_warm() {
+    let mut us = Us::with_chain(OUR_LEN, 50);
+    let (addr, mut remote) = us.hot_peer(Opened::ByThem).await;
+    let below = remote
+        .expect_find_intersect()
+        .await
+        .into_iter()
+        .find_map(|p| match p {
+            Point::Specific(s, _) if s <= 30 => Some(s),
+            _ => None,
+        })
+        .expect("test setup: a point below the immutable tip is offered");
+    remote.intersect_at(below, below).await;
+    let msg = decode_message(&recv(&mut remote.chainsync).await).unwrap();
+    if matches!(msg, ChainSyncMessage::MsgRequestNext) {
+        remote.roll_back_to(below, below).await;
+        remote.expect_chainsync_done().await;
+    } else {
+        assert!(matches!(msg, ChainSyncMessage::MsgDone), "{msg:?}");
+    }
+    remote.expect_the_others_done().await;
+    us.settle(addr).await;
+    us.assert_warm_on_the_same_connection(addr, &remote);
+    assert!(!us.promotes_after(addr, Duration::from_secs(115)));
+    assert!(us.promotes_after(addr, Duration::from_secs(131)));
+}
+
+/// `RolledBackPastIntersection`: below our immutable tip, and more than k blocks
+/// back. The client collects every outstanding reply before `MsgDone`
+/// (`terminateAfterDrain`), and the peer waits 180 s. Meanwhile it is no
+/// candidate, neither for chain selection nor for the Genesis rules or CSJ.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_past_the_intersection_leaves_the_peer_warm_for_three_minutes() {
+    for (immutable, back_to) in [(50, 30), (0, 10)] {
+        let mut us = Us::with_chain(OUR_LEN, immutable);
+        let csj = crate::csj::CsjRegistry::new(true, 1000);
+        // One block per slot: more than 2k slots back is too far.
+        set_active_slots_and_csj(&mut us.lc, (1, 1), csj.clone());
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        let outstanding = remote.stream_from_our_tip(10).await;
+        assert!(outstanding > 2, "test setup: requests in flight");
+        assert!(has_candidate(&us.lc, addr).await);
+        assert!(us.registry.get(&addr).is_some());
+        assert!(csj.role_of(&addr).is_some());
+
+        remote.roll_back_to(back_to, OUR_LEN + 10).await;
+        for _ in 0..outstanding - 2 {
+            remote.roll_back_to(OUR_LEN, OUR_LEN + 10).await;
+        }
+        assert_eq!(remote.count_requests().await, 0, "one reply is missing");
+        us.sweep().await;
+        assert_eq!(us.state(addr), PeerState::Hot, "until the client returns");
+        assert!(!has_candidate(&us.lc, addr).await);
+        assert!(us.registry.get(&addr).is_none());
+        assert!(csj.role_of(&addr).is_none());
+
+        remote.roll_back_to(OUR_LEN, OUR_LEN + 10).await;
+        remote.expect_chainsync_done().await;
+        remote.expect_the_others_done().await;
+        us.settle(addr).await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(!us.promotes_after(addr, Duration::from_secs(175)));
+        assert!(us.promotes_after(addr, Duration::from_secs(191)));
+    }
+}
+
+/// Several hot peers roll back past the intersection at once, as after a long
+/// fork of our own. Those that answer are warm at once, and those that keep
+/// silent lose their connection after 10 s, the limit for a reply in Haskell
+/// (`timeLimitsChainSync`, `shortWait`). Either way the governor fills their
+/// places with others.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_peers_take_the_places_of_those_that_rolled_back_too_far() {
+    for silent in [false, true] {
+        let mut us = Us::with_chain(OUR_LEN, 50);
+        let (a, mut remote_a) = us.hot_peer(Opened::ByUs).await;
+        let (b, mut remote_b) = us.hot_peer(Opened::ByUs).await;
+        let (c, _remote_c) = us.hot_peer(Opened::ByUs).await;
+        us.pm.inner.demote_to_warm(&c);
+        let promoted = |us: &Us| us.promoted_of(&[a, b, c], 2, Duration::ZERO);
+        assert!(promoted(&us).is_empty(), "test setup: a and b are hot");
+
+        let mut unanswered = Vec::new();
+        for remote in [&mut remote_a, &mut remote_b] {
+            unanswered.push(remote.stream_from_our_tip(10).await - 1);
+            remote.roll_back_to(30, OUR_LEN + 10).await;
+        }
+        let start = Instant::now();
+        if !silent {
+            for (remote, n) in [&mut remote_a, &mut remote_b].into_iter().zip(unanswered) {
+                for _ in 0..n {
+                    remote.roll_back_to(OUR_LEN, OUR_LEN + 10).await;
+                }
+                remote.expect_chainsync_done().await;
+            }
+        }
+        while promoted(&us) != [c] || silent && [a, b].iter().any(|addr| us.lc.has_connection(addr))
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(if silent { 13 } else { 5 }),
+                "the places of a and b are not filled"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            us.sweep().await;
+        }
+        for addr in [a, b] {
+            assert_eq!(us.lc.has_connection(&addr), !silent);
+            let failures = us.pm.inner.get_peer(&addr).unwrap().failure_count;
+            assert_eq!(failures, u32::from(silent));
+        }
+        if silent {
+            assert!(start.elapsed() > Duration::from_secs(9), "not at once");
+        }
+    }
+}
+
+/// A demotion by the governor waits for the answer a peer at the tip owes us,
+/// which comes with its next block. The peer is warm on the same connection,
+/// also when the peer opened it, and needs no delay.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_governor_demotion_waits_for_the_peer_at_the_tip() {
+    for opened in [Opened::ByUs, Opened::ByThem] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(opened).await;
+        assert_eq!(remote.stream_from_our_tip(0).await, 1);
+        remote.send_chainsync(ChainSyncMessage::MsgAwaitReply).await;
+        us.demote(addr).await;
+        remote.expect_the_others_done().await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        us.sweep().await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(!has_candidate(&us.lc, addr).await);
+        // Nothing may be started on it yet, and trying does no harm.
+        assert!(!us.promotes_after(addr, Duration::from_secs(1000)));
+        us.lc
+            .handle_governor_action(GovernorAction::PromoteToHot(addr), &mut us.pm)
+            .await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+
+        remote.roll_back_to(OUR_LEN, OUR_LEN).await;
+        remote.expect_chainsync_done().await;
+        us.settle(addr).await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(us.promotes_after(addr, Duration::ZERO));
+        us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+        remote.expect_find_intersect().await;
+    }
+}
+
+/// A demotion by the governor that fails makes the peer cold, and counts no
+/// failure against it (`Governor/ActivePeers.hs` `jobDemoteActivePeer`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_governor_demotion_counts_no_failure() {
+    for how in ["bad TxSubmission2", "bad ChainSync", "silent"] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        assert_eq!(remote.stream_from_our_tip(0).await, 1);
+        us.demote(addr).await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        match how {
+            "bad TxSubmission2" => {
+                // Undecodable, where a request may come.
+                remote.tx.send(vec![0x81, 0x18, 0x63]).await.unwrap();
+                remote.roll_back_to(OUR_LEN, OUR_LEN).await;
+            }
+            // The client's message, where it waits for a reply.
+            "bad ChainSync" => remote.send_chainsync(ChainSyncMessage::MsgDone).await,
+            _ => use_up_the_deactivate_timeout(&mut us.lc, addr),
+        }
+        us.settle(addr).await;
+        assert!(!us.lc.has_connection(&addr), "the connection is gone");
+        assert!(!matches!(us.state(addr), PeerState::Warm | PeerState::Hot));
+        let failures = us.pm.inner.get_peer(&addr).unwrap().failure_count;
+        assert_eq!(failures, 0, "{how}");
+    }
+}
+
+/// The governor demotes a peer whose client has just given up on it, before and
+/// while the other protocols stop. The delay of `ForkTooDeep` stands, and so
+/// does the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_governor_demotion_while_the_protocols_stop_changes_nothing() {
+    for seen in [false, true] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        remote.refuse_every_point().await;
+        assert_eq!(recv(&mut remote.blockfetch).await, [0x81, 0x01]);
+        if seen {
+            us.sweep().await;
+        }
+        us.demote(addr).await;
+        us.sweep().await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(!us.promotes_after(addr, Duration::from_secs(1000)));
+
+        assert_eq!(recv(&mut remote.tx).await, [0x81, 0x06], "MsgInit");
+        remote
+            .tx
+            .send(vec![0x84, 0x00, 0xf5, 0x00, 0x03])
+            .await
+            .unwrap();
+        assert_eq!(recv(&mut remote.tx).await, [0x81, 0x04], "MsgDone");
+        us.settle(addr).await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(!us.promotes_after(addr, Duration::from_secs(115)));
+        assert!(us.promotes_after(addr, Duration::from_secs(131)));
+    }
+}
+
+/// `MsgDone` is the client's message. From the server it ends the connection as
+/// a failure; the ChainSync client ended and left the peer hot without one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_done_from_the_server_is_a_failure() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    assert_eq!(remote.stream_from_our_tip(0).await, 1);
+    remote.send_chainsync(ChainSyncMessage::MsgDone).await;
+    us.settle(addr).await;
+    assert!(!us.lc.has_connection(&addr));
+    assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 1);
+}
+
+/// Two dugite nodes. Ours has made blocks immutable that the other does not
+/// have yet, so the intersection is more than k blocks back and below our
+/// immutable tip. The other's server starts with a rollback to it, which our
+/// client took for a failure, and so cut off a node that was catching up from us.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dugite_node_far_behind_us_keeps_its_connection() {
+    let mut us = Us::with_chain(OUR_LEN, 50);
+    let mut them = Us::with_chain(30, 0);
+    let ((addr, dialled), (peer, accepted)) = Us::connect().await;
+    us.pm.inner.add_peer(addr, PeerSource::Ledger);
+    us.lc
+        .register_warm_connection(addr, dialled, 1.0, &mut us.pm)
+        .unwrap();
+    them.lc
+        .register_inbound_connection(peer, accepted, 1.0, &mut them.pm)
+        .await
+        .unwrap();
+    // The second time on the same connection.
+    for _ in 0..2 {
+        us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+        us.settle_within(addr, Duration::from_secs(20)).await;
+        them.sweep().await;
+        assert!(us.lc.has_connection(&addr), "our end is kept");
+        assert!(them.lc.has_connection(&peer), "their end is kept");
+        assert_eq!(us.state(addr), PeerState::Warm);
+        assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 0);
+        assert!(!us.promotes_after(addr, Duration::from_secs(115)));
+        assert!(us.promotes_after(addr, Duration::from_secs(131)));
+    }
 }

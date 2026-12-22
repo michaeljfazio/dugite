@@ -7665,6 +7665,8 @@ pub(crate) mod tests {
         Unsuitable,
     }
 
+    const FORK_TOO_DEEP: IntersectionOutcome = IntersectionOutcome::Unsuitable;
+
     /// Our chain is blocks `1..=our_len` (chain 0, slot = block number); blocks
     /// `1..=immutable_len` are in the ImmutableDB, the rest volatile, and the
     /// ledger is at our tip. The peer's chain shares our blocks `1..=shared`
@@ -7758,27 +7760,6 @@ pub(crate) mod tests {
         .await
     }
 
-    /// [`run_intersection_against_peer`] with the Limit on Eagerness on.
-    async fn run_intersection_against_peer_with_loe(
-        k: u64,
-        our_len: u64,
-        immutable_len: u64,
-        shared: u64,
-        peer_extra: u64,
-    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
-        run_intersection_scenario_with(
-            true,
-            k,
-            our_len,
-            immutable_len,
-            shared,
-            peer_extra,
-            None,
-            false,
-        )
-        .await
-    }
-
     /// The peer manager that the servers of `lc` read.
     pub(crate) fn servers_peer_manager(
         lc: &ConnectionLifecycleManager,
@@ -7795,6 +7776,16 @@ pub(crate) mod tests {
     ) {
         let end = lc.clean_ends.get_mut(&addr).expect("a clean end begun");
         end.since = Some(end.since.expect("seen") - DEACTIVATE_TIMEOUT);
+    }
+
+    /// Set the active slots coefficient and turn CSJ on.
+    pub(crate) fn set_active_slots_and_csj(
+        lc: &mut ConnectionLifecycleManager,
+        active_slots_coeff: (u64, u64),
+        csj: Arc<crate::csj::CsjRegistry>,
+    ) {
+        lc.active_slots_coeff = active_slots_coeff;
+        lc.csj = Some(csj);
     }
 
     /// Whether there is a candidate chain of `addr` to select from.
@@ -8124,7 +8115,7 @@ pub(crate) mod tests {
     async fn chainsync_fork_deeper_than_k_is_fork_too_deep() {
         // No ImmutableDB: the peer shares only Origin.
         let (_, outcome) = run_intersection_against_peer(40, 100, 0, 59, 60).await;
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        assert_eq!(outcome, FORK_TOO_DEEP);
         // Blocks 1..=10 immutable: the peer shares our immutable tip, below the
         // k window. Its chain cannot be switched to.
         let (offered, outcome) = run_intersection_against_peer(40, 100, 10, 59, 60).await;
@@ -8135,72 +8126,54 @@ pub(crate) mod tests {
             )),
             "the immutable tip is still offered: {offered:?}"
         );
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        assert_eq!(outcome, FORK_TOO_DEEP);
     }
 
-    /// #552 is kept: a peer BEHIND our k window, whose tip is on our chain,
-    /// still intersects at our immutable tip and is followed.
+    /// A peer BEHIND our k window ends its ChainSync as in Haskell, although its
+    /// tip is on our chain: Haskell offers only the window (Client.hs
+    /// L1056-1064) and terminates on `MsgIntersectNotFound` (L1079-1081), in
+    /// Praos mode as in Genesis mode.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_peer_behind_the_k_window_is_still_followed() {
-        use dugite_network::codec::Point as CP;
+    async fn chainsync_ends_with_a_peer_behind_the_k_window() {
         let (_, outcome) = run_intersection_against_peer(40, 100, 10, 30, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
-        );
-    }
-
-    /// With the Limit on Eagerness on, a peer BEHIND our k window ends its
-    /// ChainSync as in Haskell, although its tip is on our chain: Haskell
-    /// offers only the window (Client.hs L1056-1064) and terminates on
-    /// `MsgIntersectNotFound` (L1077-1079). Kept, its fragment never reaches our
-    /// immutable tip and holds the Genesis LoE there. Praos mode keeps #552
-    /// (the test above).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_with_the_loe_on_ends_a_peer_behind_the_k_window() {
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 10, 30, 0).await;
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
+        assert_eq!(outcome, FORK_TOO_DEEP);
         // Its tip at our immutable tip, below the window (50 volatile blocks).
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 50, 50, 0).await;
-        assert_eq!(outcome, IntersectionOutcome::Unsuitable);
-    }
-
-    /// With the Limit on Eagerness on, a peer whose intersection is in our k
-    /// window is followed as before: a fork 15 deep, a peer behind us within
-    /// the window, and a peer at our immutable tip when the window reaches it
-    /// (at most k volatile blocks, so the anchor is offered, as in Haskell).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_with_the_loe_on_follows_a_peer_within_the_k_window() {
-        use dugite_network::codec::Point as CP;
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 316, 0, 301, 22).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(295, *fork_test_hash(0, 295).as_bytes()))
-        );
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 100, 50, 95, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(95, *fork_test_hash(0, 95).as_bytes()))
-        );
-        let (_, outcome) = run_intersection_against_peer_with_loe(40, 80, 50, 50, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
-        );
-    }
-
-    /// A peer behind us whose tip is in the ImmutableDB (not the VolatileDB)
-    /// intersects at our immutable tip and is followed: its tip is on our chain.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_peer_behind_with_tip_in_immutable_db_is_followed() {
-        use dugite_network::codec::Point as CP;
-        // Blocks 1..=50 immutable, 51..=100 volatile; the peer's chain ends
-        // at our immutable tip, block 50.
         let (_, outcome) = run_intersection_against_peer(40, 100, 50, 50, 0).await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
-        );
+        assert_eq!(outcome, FORK_TOO_DEEP);
+    }
+
+    /// A peer whose intersection is in our k window is followed: a fork 15 deep,
+    /// a peer behind us within the window, and a peer at our immutable tip when
+    /// the window reaches it (at most k volatile blocks, so the anchor is
+    /// offered, as in Haskell).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_follows_a_peer_within_the_k_window() {
+        use dugite_network::codec::Point as CP;
+        for (our_len, immutable_len, shared, peer_extra, at) in [
+            (316, 0, 301, 22, 295),
+            (100, 50, 95, 0, 95),
+            (80, 50, 50, 0, 50),
+        ] {
+            let (_, outcome) =
+                run_intersection_against_peer(40, our_len, immutable_len, shared, peer_extra).await;
+            assert_eq!(
+                outcome,
+                IntersectionOutcome::Streaming(CP::Specific(at, *fork_test_hash(0, at).as_bytes()))
+            );
+        }
+    }
+
+    /// In the two states where our ledger is recovering, a peer that has nothing
+    /// beyond our own chain cannot help it, and is held to the k window too: the
+    /// ledger behind the immutable tip, and the ledger off the stored chain.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chainsync_ends_with_a_peer_behind_the_window_while_the_ledger_recovers() {
+        let behind = Some((30, fork_test_hash(0, 30), 30));
+        let (_, outcome) = run_intersection_scenario(40, 100, 50, 50, 0, behind, false).await;
+        assert_eq!(outcome, FORK_TOO_DEEP);
+        let diverged = Some((50, fork_test_hash(9, 50), 50));
+        let (_, outcome) = run_intersection_scenario(40, 100, 10, 30, 0, diverged, true).await;
+        assert_eq!(outcome, FORK_TOO_DEEP);
     }
 
     /// #927 state: the ledger (block 30) is behind the immutable tip (block 50)

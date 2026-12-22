@@ -7640,23 +7640,17 @@ mod chainsync_task_tests {
         "127.0.0.1:3001".parse().unwrap()
     }
 
-    /// The CSJ promoted-peer re-intersection offers the selected tip, then
-    /// Haskell's `mkOffsets` points over the k window, then the immutable tip.
-    /// The expected offsets are built from the quoted formula
-    /// (`[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`, ouroboros-consensus
-    /// 5.4.0.1 `MiniProtocol/ChainSync/Client.hs` L2045-2049), not from
-    /// `mk_offsets`.
-    #[tokio::test]
-    async fn csj_reintersect_offers_the_mkoffsets_window() {
-        use dugite_network::{Direction, MuxChannel};
+    fn window_test_hash(n: u64) -> dugite_primitives::hash::Hash32 {
+        let mut b = [0u8; 32];
+        b[24..].copy_from_slice(&n.to_be_bytes());
+        dugite_primitives::hash::Hash32::from_bytes(b)
+    }
+
+    /// Blocks 1..=10 immutable, 11..=100 volatile, slot = block number.
+    fn window_test_chain() -> (tempfile::TempDir, Arc<RwLock<dugite_storage::ChainDB>>) {
         use dugite_primitives::hash::Hash32;
         use dugite_primitives::time::{BlockNo, SlotNo};
-        type Bytes = tokio_util::bytes::Bytes;
-        let h = |n: u64| {
-            let mut b = [0u8; 32];
-            b[24..].copy_from_slice(&n.to_be_bytes());
-            Hash32::from_bytes(b)
-        };
+        let h = window_test_hash;
         let dir = tempfile::tempdir().unwrap();
         let mut db = dugite_storage::ChainDB::open(dir.path()).unwrap();
         let imm: Vec<Hash32> = (1..=10).map(h).collect();
@@ -7673,8 +7667,21 @@ mod chainsync_task_tests {
             db.add_block(h(n), SlotNo(n), BlockNo(n), h(n - 1), vec![0])
                 .unwrap();
         }
-        let chain_db = Arc::new(RwLock::new(db));
+        (dir, Arc::new(RwLock::new(db)))
+    }
 
+    /// The CSJ promoted-peer re-intersection offers the selected tip, then
+    /// Haskell's `mkOffsets` points over the k window, then the immutable tip.
+    /// The expected offsets are built from the quoted formula
+    /// (`[0] ++ takeWhile (< l) [fib n | n <- [2 ..]] ++ [l]`, ouroboros-consensus
+    /// 5.4.0.1 `MiniProtocol/ChainSync/Client.hs` L2045-2049), not from
+    /// `mk_offsets`.
+    #[tokio::test]
+    async fn csj_reintersect_offers_the_mkoffsets_window() {
+        use dugite_network::{Direction, MuxChannel};
+        type Bytes = tokio_util::bytes::Bytes;
+        let (_dir, chain_db) = window_test_chain();
+        let h = window_test_hash;
         let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel::<(u16, Direction, Bytes)>(8);
         let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel::<Bytes>(8);
         ingress_tx
@@ -7729,6 +7736,102 @@ mod chainsync_task_tests {
             .collect();
         expected.push(CodecPoint::Specific(10, *h(10).as_bytes()));
         assert_eq!(offered, expected);
+    }
+
+    /// A promoted peer that shares no block within k of our tip any more is
+    /// Haskell's `NoMoreIntersection`, not a failure: it answers
+    /// `MsgIntersectNotFound`, or finds the immutable tip, which dugite offers
+    /// too, below the window.
+    #[tokio::test]
+    async fn csj_reintersect_ends_without_an_intersection_within_k() {
+        let (_dir, chain_db) = window_test_chain();
+        let immutable = CodecPoint::Specific(10, *window_test_hash(10).as_bytes());
+        let found = |tip_hash| ChainSyncMessage::MsgIntersectFound {
+            point: immutable.clone(),
+            tip_slot: 120,
+            tip_hash,
+            tip_block_number: 120,
+        };
+        let not_found = ChainSyncMessage::MsgIntersectNotFound {
+            tip_slot: 120,
+            tip_hash: [9; 32],
+            tip_block_number: 120,
+        };
+        for reply in [not_found, found([9; 32])] {
+            let (mut channel, _egress) = preload_chainsync_channel_with_egress(vec![enc(&reply)]);
+            let peer_state = crate::genesis_peer_state::PeerStateRegistry::new()
+                .register(test_addr(), crate::genesis_peer_state::FragAnchor::Origin);
+            let point = reintersect_promoted_peer(
+                &mut channel,
+                test_addr(),
+                &chain_db,
+                &peer_state,
+                40,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("the peer did not fail");
+            assert_eq!(point, None, "{reply:?}");
+        }
+    }
+
+    /// Asked to stop while its jump is unanswered, a jumper collects the answer:
+    /// `MsgDone` may not be sent before. Asked before that, it does not jump.
+    #[tokio::test(start_paused = true)]
+    async fn a_jumper_asked_to_stop_collects_the_answer_to_its_jump() {
+        use crate::genesis_peer_state::{CandidateFragment, FragAnchor, PeerStateRegistry};
+        use dugite_network::{Direction, MuxChannel};
+        let csj = crate::csj::CsjRegistry::new(true, 100);
+        let origin = crate::genesis_peer_state::WithOrigin::Origin;
+        let dynamo: SocketAddr = "10.0.0.1:3001".parse().unwrap();
+        csj.register(dynamo, false, origin);
+        csj.update_jump_info(
+            &dynamo,
+            CandidateFragment::new(FragAnchor::Point(50, [5; 32])),
+        );
+        let notify = csj.register(test_addr(), false, origin);
+        let peer_state = PeerStateRegistry::new().register(test_addr(), FragAnchor::Origin);
+        let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(8);
+        let mut channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            65_536,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let stop = CancellationToken::new();
+        let answered = std::sync::atomic::AtomicBool::new(false);
+        let server = async {
+            let _find = egress_rx.recv().await.expect("the jump");
+            stop.cancel();
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            answered.store(true, std::sync::atomic::Ordering::SeqCst);
+            ingress_tx
+                .send(tokio_util::bytes::Bytes::from(enc(
+                    &ChainSyncMessage::MsgIntersectNotFound {
+                        tip_slot: 40,
+                        tip_hash: [4; 32],
+                        tip_block_number: 40,
+                    },
+                )))
+                .await
+                .unwrap();
+        };
+        let client = run_csj_jumper_loop(
+            &mut channel,
+            test_addr(),
+            &csj,
+            &notify,
+            &peer_state,
+            21_600,
+            &stop,
+        );
+        let (exit, ()) = tokio::join!(client, server);
+        assert_eq!(exit.unwrap(), JumperExit::Done);
+        assert!(answered.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(egress_rx.try_recv().is_err(), "no further jump");
     }
 
     fn enc(msg: &ChainSyncMessage) -> Vec<u8> {
