@@ -490,26 +490,9 @@ pub async fn import_snapshot(
     }
     let dest_immutable = database_path.join("immutable");
     info!("Moving chunk files to permanent storage");
-    // What is there from now on is not clean until this import says so, also if
-    // the removal below stops half-way.
-    dugite_storage::immutable_db::remove_clean_marker(&dest_immutable)
-        .context("removing the clean marker of the old immutable directory")?;
-    // Remove any pre-existing immutable directory so stale chunk files from a
-    // prior run cannot pollute the new import (hash_index.dat is rebuilt on open).
-    let mut only_verified_files = true;
-    if dest_immutable.exists() {
-        if let Err(e) = fs::remove_dir_all(&dest_immutable) {
-            only_verified_files = false;
-            warn!(error = %e, "Failed to remove old immutable directory before import");
-        }
-    }
-    if let Err(e) = fs::rename(&src_immutable, &dest_immutable) {
-        // rename can fail across filesystems (e.g. tmpfs -> APFS); fall back to copy.
-        warn!(error = %e, "rename failed, falling back to copy");
-        copy_dir_recursive(&src_immutable, &dest_immutable)?;
-        // The verified files were the ones that were copied.
-        only_verified_files = false;
-    }
+    let only_verified_files = replace_immutable(&src_immutable, &dest_immutable, |from, to| {
+        fs::rename(from, to)
+    })?;
 
     // Step 7: Place the Haskell ledger state so Node::new can deserialise it
     // directly and skip the full block-replay path.
@@ -589,9 +572,50 @@ pub async fn import_snapshot(
     // were verified in Step 5 against the certificate; the chunk after them comes
     // with the signed ancillary archive, and as the last chunk it is checked block by
     // block at every start.
-    if certificate.is_some() && only_verified_files {
+    mark_if_verified(
+        &dest_immutable,
+        certificate.is_some() && only_verified_files,
+    )?;
+
+    info!("Mithril import complete");
+    Ok(())
+}
+
+/// Put the chunk files of the import in the place of the old ones. Returns whether
+/// the database now holds the files of the import themselves and nothing else.
+fn replace_immutable(
+    src: &Path,
+    dest: &Path,
+    rename: impl Fn(&Path, &Path) -> std::io::Result<()>,
+) -> Result<bool> {
+    // What is there from now on is not clean until this import says so, also if
+    // the removal below stops half-way.
+    dugite_storage::immutable_db::remove_clean_marker(dest)
+        .context("removing the clean marker of the old immutable directory")?;
+    // Remove any pre-existing immutable directory so stale chunk files from a
+    // prior run cannot pollute the new import (hash_index.dat is rebuilt on open).
+    let mut only_these_files = true;
+    if dest.exists() {
+        if let Err(e) = fs::remove_dir_all(dest) {
+            only_these_files = false;
+            warn!(error = %e, "Failed to remove old immutable directory before import");
+        }
+    }
+    if let Err(e) = rename(src, dest) {
+        // rename can fail across filesystems (e.g. tmpfs -> APFS); fall back to copy.
+        warn!(error = %e, "rename failed, falling back to copy");
+        copy_dir_recursive(src, dest)?;
+        // The verified files were the ones that were copied.
+        only_these_files = false;
+    }
+    Ok(only_these_files)
+}
+
+/// Write the clean marker if the files in `immutable` are the ones that were verified.
+fn mark_if_verified(immutable: &Path, verified: bool) -> Result<()> {
+    if verified {
         info!("Writing the imported files through to the disk");
-        dugite_storage::immutable_db::mark_verified_import(&dest_immutable)
+        dugite_storage::immutable_db::mark_verified_import(immutable)
             .context("writing the clean marker of the imported immutable directory")?;
     } else {
         warn!(
@@ -599,8 +623,6 @@ pub async fn import_snapshot(
              start of the node checks every stored block"
         );
     }
-
-    info!("Mithril import complete");
     Ok(())
 }
 
@@ -2402,6 +2424,38 @@ mod tests {
         let import = import_snapshot(0xdead, dir.path(), None, None, true, false, false);
         let err = format!("{:#}", import.await.unwrap_err());
         assert!(err.contains("in use"), "{err}");
+    }
+
+    /// The clean marker says that nobody has to look for damage. It is written over the
+    /// verified files only, not over copies of them, and an old one never stays.
+    #[test]
+    fn copied_files_get_no_clean_marker() {
+        for rename_works in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (src, dest) = (dir.path().join("src"), dir.path().join("immutable"));
+            for (at, name) in [
+                (&src, "00000.chunk"),
+                (&dest, "00001.chunk"),
+                (&dest, "clean"),
+            ] {
+                fs::create_dir_all(at).unwrap();
+                fs::write(at.join(name), b"data").unwrap();
+            }
+            let verified = replace_immutable(&src, &dest, |from, to| {
+                assert!(!dest.join("clean").exists(), "the old marker went first");
+                if rename_works {
+                    fs::rename(from, to)
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+                }
+            })
+            .unwrap();
+            assert_eq!(verified, rename_works);
+            mark_if_verified(&dest, verified).unwrap();
+            assert_eq!(fs::read(dest.join("00000.chunk")).unwrap(), b"data");
+            assert!(!dest.join("00001.chunk").exists(), "the old files are gone");
+            assert_eq!(dest.join("clean").exists(), rename_works);
+        }
     }
 
     /// Preprod's first Byron chunk after an unclean stop, checked with the node's own
