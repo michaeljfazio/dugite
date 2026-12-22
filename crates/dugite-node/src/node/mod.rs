@@ -8976,6 +8976,7 @@ impl Node {
                                     WrongEraCulprit::StoredBytes(&cbor),
                                 )
                                 .await;
+                                abandoned = true;
                                 break;
                             }
 
