@@ -50,7 +50,7 @@ fn block(n: u64) -> Vec<u8> {
 }
 
 /// Who opened the connection. An inbound duplex one runs the same clients.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Opened {
     ByUs,
     ByThem,
@@ -156,8 +156,21 @@ impl Us {
 
     /// A hot peer whose responders the test plays.
     async fn hot_peer(&mut self, opened: Opened) -> (SocketAddr, Remote) {
+        let (addr, mut conn) = self.warm_peer(opened).await;
+        self.lc.promote_to_hot(addr, &mut self.pm).await.unwrap();
+        let remote = Remote {
+            chainsync: conn.chainsync_server_channel.take().unwrap(),
+            blockfetch: conn.blockfetch_server_channel.take().unwrap(),
+            tx: conn.txsubmission_server_channel.take().unwrap(),
+            conn,
+        };
+        (addr, remote)
+    }
+
+    /// A warm peer, and its end of the connection.
+    async fn warm_peer(&mut self, opened: Opened) -> (SocketAddr, PeerConnection) {
         let ((listen, dialled), (peer, accepted)) = Self::connect().await;
-        let (addr, mut conn) = match opened {
+        match opened {
             Opened::ByUs => {
                 self.pm.inner.add_peer(listen, PeerSource::Ledger);
                 self.lc
@@ -172,15 +185,22 @@ impl Us {
                     .unwrap();
                 (peer, dialled)
             }
-        };
-        self.lc.promote_to_hot(addr, &mut self.pm).await.unwrap();
-        let remote = Remote {
-            chainsync: conn.chainsync_server_channel.take().unwrap(),
-            blockfetch: conn.blockfetch_server_channel.take().unwrap(),
-            tx: conn.txsubmission_server_channel.take().unwrap(),
-            conn,
-        };
-        (addr, remote)
+        }
+    }
+
+    /// The peer's end `old` hangs up, and before we notice the peer connects
+    /// again with the same addresses. Returns its new end.
+    async fn reconnect(&mut self, addr: SocketAddr, old: &mut PeerConnection) -> PeerConnection {
+        let before = self.lc.connection_count();
+        old.shutdown().await;
+        let ((_, theirs), (_, mut ours)) = Self::connect().await;
+        ours.local_addr = old.addr;
+        self.lc
+            .register_inbound_connection(addr, ours, 1.0, &mut self.pm)
+            .await
+            .unwrap();
+        assert_eq!(self.lc.connection_count(), before, "the same addresses");
+        theirs
     }
 
     /// Take the reports of our protocols and sweep the connections, as
@@ -988,6 +1008,98 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
         let find = decode_message(&recv(&mut chainsync).await).unwrap();
         assert!(matches!(find, ChainSyncMessage::MsgFindIntersect(_)));
     }
+}
+
+/// What a peer was when it connected again with the addresses of a connection
+/// that we had not swept yet.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Was {
+    Warm,
+    Hot,
+    /// Its hot protocols were stopping: the governor had asked them to.
+    Demoted,
+    /// Its hot protocols were stopping: ChainSync had ended with `ForkTooDeep`.
+    ForkTooDeep,
+}
+
+/// The old connection is settled as if it had been swept: whatever the peer was,
+/// it is warm on the new connection, nothing of the old client is left, and the
+/// new connection takes the next run of the hot protocols.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_connects_again_from_the_same_port_starts_as_warm() {
+    for opened in [Opened::ByUs, Opened::ByThem] {
+        for was in [Was::Warm, Was::Hot, Was::Demoted, Was::ForkTooDeep] {
+            let case = format!("{was:?}, opened by us: {}", opened == Opened::ByUs);
+            let mut us = Us::new();
+            let csj = crate::csj::CsjRegistry::new(true, 1000);
+            set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+            let (addr, mut new) = if was == Was::Warm {
+                let (addr, mut old) = us.warm_peer(opened).await;
+                (addr, us.reconnect(addr, &mut old).await)
+            } else {
+                let (addr, mut remote) = us.hot_peer(opened).await;
+                if was == Was::ForkTooDeep {
+                    remote.refuse_every_point().await;
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    us.sweep().await;
+                } else {
+                    assert_eq!(remote.stream_from_our_tip(0).await, 1);
+                    assert!(has_candidate(&us.lc, addr).await, "test setup");
+                }
+                if was == Was::Demoted {
+                    us.demote(addr).await;
+                }
+                assert_eq!(us.state(addr) == PeerState::Hot, was == Was::Hot);
+                assert!(
+                    !us.promotes_after(addr, Duration::from_secs(1000)),
+                    "test setup: {case}"
+                );
+                (addr, us.reconnect(addr, &mut remote.conn).await)
+            };
+
+            // Also after whatever the old protocols report.
+            for _ in 0..2 {
+                assert_eq!(us.state(addr), PeerState::Warm, "{case}");
+                assert_eq!(us.pm.hot_peer_count(), 0, "{case}");
+                assert!(!has_candidate(&us.lc, addr).await, "{case}");
+                assert!(us.registry.get(&addr).is_none(), "{case}");
+                assert!(csj.role_of(&addr).is_none(), "{case}");
+                assert!(us.lc.has_connection(&addr) && new.is_alive(), "{case}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                us.sweep().await;
+            }
+            let failures = u32::from(was != Was::Demoted);
+            assert_eq!(us.failures_of(addr), failures, "as in the sweep: {case}");
+
+            assert!(us.promotes_after(addr, Duration::ZERO), "{case}");
+            us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+            assert_eq!(us.pm.hot_peer_count(), 1, "{case}");
+            let mut chainsync = new.chainsync_server_channel.take().unwrap();
+            let find = decode_message(&recv(&mut chainsync).await).unwrap();
+            assert!(
+                matches!(find, ChainSyncMessage::MsgFindIntersect(_)),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// With a second connection to the peer, which lives on, it is no failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_replaces_the_hot_connection_of_two_is_warm() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    let other = us.pair_with(addr).await;
+    assert_eq!(remote.stream_from_our_tip(0).await, 1);
+    let new = us.reconnect(addr, &mut remote.conn).await;
+    assert_eq!(us.state(addr), PeerState::Warm);
+    assert_eq!(us.pm.hot_peer_count(), 0);
+    assert_eq!(us.failures_of(addr), 0);
+    assert!(!has_candidate(&us.lc, addr).await);
+    assert!(other.is_alive() && new.is_alive());
+    assert!(us.promotes_after(addr, Duration::ZERO));
+    us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+    assert_eq!(us.pm.hot_peer_count(), 1);
 }
 
 /// The loss of the other one changes nothing: the client goes on.
