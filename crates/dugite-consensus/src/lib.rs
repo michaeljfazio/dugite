@@ -10,6 +10,7 @@ pub mod loe;
 pub mod overlay;
 pub mod peras_wire;
 pub mod praos;
+pub mod select_view;
 pub mod slot_leader;
 
 pub use chain_selection::{
@@ -23,6 +24,7 @@ pub use peras_wire::{
     PerasWireError,
 };
 pub use praos::{ConsensusError, CryptoVerificationParams, OuroborosPraos, ValidationMode};
+pub use select_view::SelectView;
 pub use slot_leader::{compute_leader_schedule, LeaderSlot};
 
 /// Compute the stability window in slots: `ceil(3 * k / f)`.

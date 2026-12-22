@@ -36,8 +36,7 @@
 //! that position, we treat the file as legacy. A one-time warning is logged
 //! and `prev_hash` is set to `Hash32::ZERO` for all legacy entries.
 
-use dugite_consensus::chain_selection::{ChainPreference, ChainSelection};
-use dugite_primitives::block::{Point, Tip};
+use dugite_consensus::SelectView;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -676,14 +675,10 @@ pub struct VolatileDB {
     selected_chain: Vec<Hash32>,
     /// Blocks scheduled for garbage collection (orphaned fork blocks).
     gc_schedule: HashMap<Hash32, Instant>,
-    /// Cached block headers, populated only by `add_block_with_header`.
-    ///
-    /// Used by `ChainSelQueue::process_add_block` to run the Haskell
-    /// `comparePraos` tiebreaker (issue #497).  When a block has no cached
-    /// header (Byron, legacy callers, tests with synthetic CBOR) the
-    /// comparator falls back to the strict-greater block_no rule, preserving
-    /// existing behavior.
-    headers: HashMap<Hash32, dugite_primitives::block::BlockHeader>,
+    /// What the chain order reads from each block, for the blocks stored through
+    /// `add_block_with_view`. In memory only: after a restart a view is decoded
+    /// again from the stored bytes, whose envelope holds the era.
+    views: HashMap<Hash32, SelectView>,
 }
 
 impl VolatileDB {
@@ -705,7 +700,7 @@ impl VolatileDB {
             durability,
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
-            headers: HashMap::new(),
+            views: HashMap::new(),
         }
     }
 
@@ -740,7 +735,7 @@ impl VolatileDB {
             durability,
             selected_chain: Vec::new(),
             gc_schedule: HashMap::new(),
-            headers: HashMap::new(),
+            views: HashMap::new(),
         };
 
         // Rebuild in-memory state from WAL, using the recovered prev_hash.
@@ -992,51 +987,45 @@ impl VolatileDB {
         self.insert_block_internal(hash, slot, block_no, prev_hash, cbor, false)
     }
 
-    /// Variant of [`add_block`] that also caches the block's `BlockHeader`
-    /// for later use by the chain-selection Praos tiebreaker.
-    ///
-    /// Bug D (issue #497): when an incoming block carries header info, we
-    /// stash it so that `ChainSelQueue::process_add_block` can call
-    /// `dugite_consensus::ChainSelection::prefer_chain_with_headers` instead
-    /// of the strict-greater fallback.  Behaves identically to `add_block`
-    /// for storage purposes.
-    pub fn add_block_with_header(
+    /// Variant of [`add_block`] that also keeps the block's [`SelectView`] for
+    /// chain selection (issue #497). Stores exactly what `add_block` stores.
+    pub fn add_block_with_view(
         &mut self,
         hash: Hash32,
         slot: u64,
         block_no: u64,
         prev_hash: Hash32,
         cbor: Vec<u8>,
-        header: dugite_primitives::block::BlockHeader,
+        view: SelectView,
     ) -> bool {
-        self.headers.insert(hash, header);
+        self.views.insert(hash, view);
         // Reuse the existing WAL + insert path so byte-for-byte storage
         // behavior is identical to `add_block`.
         self.add_block(hash, slot, block_no, prev_hash, cbor)
     }
 
-    /// [`add_block_with_header`] with the LoE extension gate.
+    /// [`add_block_with_view`] with the LoE extension gate.
     #[allow(clippy::too_many_arguments)]
-    pub fn add_block_with_header_gated(
+    pub fn add_block_with_view_gated(
         &mut self,
         hash: Hash32,
         slot: u64,
         block_no: u64,
         prev_hash: Hash32,
         cbor: Vec<u8>,
-        header: dugite_primitives::block::BlockHeader,
+        view: SelectView,
         allow_extend: bool,
     ) -> bool {
-        self.headers.insert(hash, header);
+        self.views.insert(hash, view);
         self.add_block_gated(hash, slot, block_no, prev_hash, cbor, allow_extend)
     }
 
-    /// Look up a previously cached header (Bug D Praos tiebreaker).
+    /// The view kept when the block was stored.
     ///
-    /// Returns `None` for any block stored via the legacy `add_block` path,
+    /// `None` for a block stored without one (`add_block`, or before a restart),
     /// for ImmutableDB blocks, and for blocks that have been GC'd.
-    pub fn get_header(&self, hash: &Hash32) -> Option<&dugite_primitives::block::BlockHeader> {
-        self.headers.get(hash)
+    pub fn cached_view(&self, hash: &Hash32) -> Option<&SelectView> {
+        self.views.get(hash)
     }
 
     /// Internal block insertion (no WAL write).
@@ -1245,7 +1234,7 @@ impl VolatileDB {
             }
             self.selected_chain.retain(|h| h != hash);
             self.gc_schedule.remove(hash);
-            self.headers.remove(hash);
+            self.views.remove(hash);
             self.note_leaf_removal(hash, &block.prev_hash);
         }
     }
@@ -1454,7 +1443,7 @@ impl VolatileDB {
                     }
                 }
                 self.gc_schedule.remove(hash);
-                self.headers.remove(hash);
+                self.views.remove(hash);
                 self.note_leaf_removal(hash, &block.prev_hash);
             }
         }
@@ -1493,7 +1482,7 @@ impl VolatileDB {
                         self.note_leaf_removal(&hash, &block.prev_hash);
                     }
                     self.gc_schedule.remove(&hash);
-                    self.headers.remove(&hash);
+                    self.views.remove(&hash);
                     removed_set.insert(hash);
                     removed.push(hash);
                 }
@@ -1639,7 +1628,7 @@ impl VolatileDB {
                         self.note_leaf_removal(&hash, &block.prev_hash);
                     }
                     self.gc_schedule.remove(&hash);
-                    self.headers.remove(&hash);
+                    self.views.remove(&hash);
                     removed.push(hash);
                 }
             }
@@ -1676,7 +1665,7 @@ impl VolatileDB {
         self.leaves.clear();
         self.selected_chain.clear();
         self.gc_schedule.clear();
-        self.headers.clear();
+        self.views.clear();
         self.tip = None;
         self.wal_size_floor = 0;
 
@@ -2318,43 +2307,25 @@ impl VolatileDB {
         })
     }
 
-    /// How Haskell's chain order ranks two equal-length tips, or `None` when it
-    /// cannot say: a Byron tip (no VRF), or a header neither cached nor decodable.
-    ///
-    /// ouroboros-consensus 5.4.0.1 orders equal-length chains by `comparePraos`
-    /// (`Protocol/Praos/Common.hs`): the opcert issue number when both tips come
-    /// from one pool in one slot, otherwise the lower VRF output. There is no
-    /// hash tiebreak. Recovery has no incumbent, so it uses the unrestricted
-    /// order, as `compareAnchoredFragments` does for the candidates of a
-    /// selection (`Util/AnchoredFragment.hs`).
-    fn praos_compare(&self, best: &Hash32, cand: &Hash32) -> Option<ChainPreference> {
-        let header_of = |h: &Hash32| -> Option<dugite_primitives::block::BlockHeader> {
-            if let Some(hdr) = self.headers.get(h) {
-                return Some(hdr.clone());
-            }
-            let block = self.blocks.get(h)?;
-            dugite_serialization::decode_block_minimal(&block.cbor)
-                .ok()
-                .map(|b| b.header)
-        };
-        let (best_h, cand_h) = (header_of(best)?, header_of(cand)?);
-        let era = best_h.protocol_version.era();
-        // Neither side may be Byron: a Byron header has no VRF output.
-        if era == dugite_primitives::era::Era::Byron
-            || cand_h.protocol_version.era() == dugite_primitives::era::Era::Byron
-        {
-            return None;
+    /// The view of a stored block: the kept one, else decoded from its bytes.
+    /// `None` if the bytes do not decode.
+    fn view_of(&self, hash: &Hash32) -> Option<SelectView> {
+        if let Some(view) = self.views.get(hash) {
+            return Some(view.clone());
         }
-        let mut sel = ChainSelection::new();
-        sel.set_tip(Tip {
-            point: Point::Specific(best_h.slot, best_h.header_hash),
-            block_number: best_h.block_number,
-        });
-        let cand_tip = Tip {
-            point: Point::Specific(cand_h.slot, cand_h.header_hash),
-            block_number: cand_h.block_number,
-        };
-        Some(sel.prefer_chain_with_headers(&cand_tip, &best_h, &cand_h, era, u64::MAX))
+        dugite_serialization::decode_block_minimal(&self.blocks.get(hash)?.cbor)
+            .ok()
+            .map(|b| SelectView::of_block(&b))
+    }
+
+    /// Whether the chain ending in `cand` ranks above the one ending in `best`,
+    /// for two tips of the same block number. Recovery has no current chain, so
+    /// this is the ranking of candidates, `compareAnchoredFragments`.
+    fn ranks_above(&self, cand: &Hash32, best: &Hash32) -> bool {
+        match (self.view_of(best), self.view_of(cand)) {
+            (Some(best), Some(cand)) => best.compare(&cand) == std::cmp::Ordering::Less,
+            _ => false,
+        }
     }
 
     /// Whether a block whose recorded parent is `prev` follows GENESIS: the one
@@ -2428,7 +2399,7 @@ impl VolatileDB {
     /// tip), enumerated depth-first with each block's successors in `Set.toList`
     /// order, which is ascending hash. The candidates are then ordered by the
     /// unrestricted chain order (`compareAnchoredFragments`: block number, then
-    /// [`Self::praos_compare`]) with a STABLE sort, best first, and the head
+    /// [`Self::ranks_above`]) with a STABLE sort, best first, and the head
     /// wins. On a full tie the first enumerated candidate therefore wins. There
     /// is no arrival-order, depth or hash tiebreak beyond that enumeration.
     ///
@@ -2484,9 +2455,7 @@ impl VolatileDB {
                 let better = match best_tip_hash {
                     None => true,
                     Some(_) if tip_block_no > best_block_no => true,
-                    Some(best) if tip_block_no == best_block_no => {
-                        self.praos_compare(&best, &next) == Some(ChainPreference::PreferCandidate)
-                    }
+                    Some(best) if tip_block_no == best_block_no => self.ranks_above(&next, &best),
                     Some(_) => false,
                 };
                 if better {
@@ -2540,7 +2509,7 @@ impl VolatileDB {
                             self.successors.remove(&block.prev_hash);
                         }
                     }
-                    self.headers.remove(hash);
+                    self.views.remove(hash);
                     self.note_leaf_removal(hash, &block.prev_hash);
                 }
             }
@@ -4952,17 +4921,20 @@ mod tests {
     fn a_byron_candidate_is_not_ranked_by_vrf() {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
-        db.add_block_with_header(
+        db.add_block_with_view(
             h(0x20),
             20,
             2,
             h(0x01),
             vec![2],
-            praos_hdr(0x20, 0x01, 20, 2, 7, 0, 0x90),
+            praos_view(0x20, 0x01, 20, 2, 7, 0, 0x90),
         );
-        let mut byron = praos_hdr(0x30, 0x01, 21, 2, 8, 0, 0x10);
-        byron.protocol_version = dugite_primitives::block::ProtocolVersion { major: 1, minor: 0 };
-        db.add_block_with_header(h(0x30), 21, 2, h(0x01), vec![3], byron);
+        let byron = SelectView::of_header(
+            dugite_primitives::era::Era::Byron,
+            &praos_hdr(0x30, 0x01, 21, 2, 8, 0, 0x10),
+            false,
+        );
+        db.add_block_with_view(h(0x30), 21, 2, h(0x01), vec![3], byron);
         db.reselect_selected_chain();
         assert_eq!(db.get_tip(), Some((20, h(0x20), 2)));
     }
@@ -5008,6 +4980,22 @@ mod tests {
             header_protocol: HeaderProtocol::Praos,
             prev_nonce: None,
         }
+    }
+
+    fn praos_view(
+        hash: u8,
+        parent: u8,
+        slot: u64,
+        block_no: u64,
+        pool: u8,
+        opcert: u64,
+        vrf: u8,
+    ) -> SelectView {
+        SelectView::of_header(
+            dugite_primitives::era::Era::Conway,
+            &praos_hdr(hash, parent, slot, block_no, pool, opcert, vrf),
+            false,
+        )
     }
 
     /// A full tie (same pool, slot, opcert counter and VRF output) is decided by
@@ -5061,22 +5049,22 @@ mod tests {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
         // First to arrive and larger hash, but the higher VRF output.
-        db.add_block_with_header(
+        db.add_block_with_view(
             h(0xF0),
             20,
             2,
             h(0x01),
             vec![2],
-            praos_hdr(0xF0, 0x01, 20, 2, 7, 0, 0x90),
+            praos_view(0xF0, 0x01, 20, 2, 7, 0, 0x90),
         );
         // Later, smaller hash, lower VRF output: preferred.
-        db.add_block_with_header(
+        db.add_block_with_view(
             h(0x20),
             21,
             2,
             h(0x01),
             vec![3],
-            praos_hdr(0x20, 0x01, 21, 2, 8, 0, 0x10),
+            praos_view(0x20, 0x01, 21, 2, 8, 0, 0x10),
         );
         db.rebuild_selected_chain();
         assert_eq!(db.get_tip(), Some((21, h(0x20), 2)));
@@ -5088,21 +5076,21 @@ mod tests {
     fn recovery_prefers_the_higher_opcert_counter_for_one_pool_and_slot() {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(0x01), 10, 1, Hash32::ZERO, vec![1]);
-        db.add_block_with_header(
+        db.add_block_with_view(
             h(0xF0),
             20,
             2,
             h(0x01),
             vec![2],
-            praos_hdr(0xF0, 0x01, 20, 2, 7, 3, 0x50),
+            praos_view(0xF0, 0x01, 20, 2, 7, 3, 0x50),
         );
-        db.add_block_with_header(
+        db.add_block_with_view(
             h(0x20),
             20,
             2,
             h(0x01),
             vec![3],
-            praos_hdr(0x20, 0x01, 20, 2, 7, 4, 0x50),
+            praos_view(0x20, 0x01, 20, 2, 7, 4, 0x50),
         );
         db.rebuild_selected_chain();
         assert_eq!(db.get_tip(), Some((20, h(0x20), 2)));
@@ -5145,8 +5133,8 @@ mod tests {
         }
         let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert!(
-            db.get_header(&low.hash).is_none(),
-            "no cached header after a restart"
+            db.cached_view(&low.hash).is_none(),
+            "no cached view after a restart"
         );
         assert_eq!(
             db.get_tip().map(|t| t.1),

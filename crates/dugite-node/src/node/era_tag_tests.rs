@@ -800,13 +800,13 @@ async fn byron_ebb_is_admitted_by_chain_selection_as_the_tip() {
     let ebb = h.decode(&ebb_cbor).unwrap();
     let handle = h.node.chain_sel_handle.clone().expect("chain sel");
     let verdict = handle
-        .submit_block_with_header(
+        .submit_block_with_view(
             *ebb.hash(),
             ebb.slot(),
             ebb.block_number(),
             *ebb.prev_hash(),
             ebb_cbor,
-            ebb.header.clone(),
+            dugite_consensus::SelectView::of_block(&ebb),
         )
         .await;
     assert!(

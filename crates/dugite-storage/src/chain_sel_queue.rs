@@ -35,9 +35,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, info, trace, warn};
 
-use dugite_consensus::chain_selection::{ChainPreference, ChainSelection};
-use dugite_primitives::block::{Point, Tip};
-use dugite_primitives::era::Era;
+use dugite_consensus::SelectView;
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 
@@ -69,10 +67,9 @@ pub enum ChainSelMessage {
         prev_hash: BlockHeaderHash,
         /// Raw CBOR bytes of the complete block.
         cbor: Vec<u8>,
-        /// Block header for the Praos chain-selection tiebreaker (Bug D, #497).
-        /// `None` for legacy callers and Byron blocks; comparator falls back to
-        /// strict-greater block_no in that case.
-        header: Option<dugite_primitives::block::BlockHeader>,
+        /// What the chain order reads from the block (#497). `None` for callers
+        /// that have none; then only a longer chain is preferred.
+        view: Option<SelectView>,
         /// Fulfillment channel for the processing result.
         result_tx: oneshot::Sender<AddBlockResult>,
     },
@@ -328,7 +325,7 @@ pub async fn add_block_runner(
                 block_no,
                 prev_hash,
                 cbor,
-                header,
+                view,
                 result_tx,
             } => {
                 let result = process_add_block(
@@ -337,7 +334,7 @@ pub async fn add_block_runner(
                     block_no,
                     prev_hash,
                     cbor,
-                    header.as_ref(),
+                    view.as_ref(),
                     &chain_db,
                     &invalid_cache,
                     &ledger_can_reach_origin,
@@ -415,12 +412,7 @@ async fn run_selection_pass(
         .map(|(_slot, _hash, bn)| bn.0)
         .unwrap_or(0);
 
-    // For the Praos tiebreaker we need: (a) the current tip's BlockHeader,
-    // (b) each fork-tip's BlockHeader.  All come from the in-memory cache
-    // populated by `add_block_with_header`.
-    let current_tip_header = current_tip_info
-        .as_ref()
-        .and_then(|(_, h, _)| db.get_volatile_header(h).cloned());
+    let current_tip_hash = current_tip_info.as_ref().map(|(_, h, _)| *h);
 
     // `trimToLoE` (Ouroboros Genesis): refresh the published LoE and
     // trim every candidate. `Allowed` passes through; `TrimmedTo`
@@ -480,113 +472,51 @@ async fn run_selection_pass(
             .collect(),
     };
 
-    // Praos slot window for the VRF tiebreaker of the era a header is in.
-    fn slot_window_for(era: Era) -> u64 {
-        match era {
-            Era::Conway | Era::Dijkstra => 5, // RestrictedVRFTiebreaker 5
-            // Byron uses density, not Praos; `prefer_chain_with_headers`
-            // short-circuits to `compare_density` and never consults the
-            // window. Pre-Conway Praos is unrestricted.
-            _ => u64::MAX,
+    // Whether the chain ending in `cand` beats the one ending in `best`. The block
+    // numbers decide first; between chains of equal length the `SelectView`s do.
+    // When a view is missing, `best` stands.
+    //
+    // `preferring` picks one of the two comparisons Haskell uses
+    // (ouroboros-consensus 5.5.0.0):
+    //  - against the current chain it is `preferAnchoredCandidate`, which
+    //    restricts the VRF comparison to tips 5 slots apart from Conway on;
+    //  - the ORDER among eligible candidates is `sortCandidates` via
+    //    `compareAnchoredFragments` (`Util/AnchoredFragment.hs`), which is the
+    //    total `Ord`: `comparePraos UnrestrictedVRFTiebreaker`. The restricted
+    //    relation is not transitive, so it cannot order a set.
+    fn beats(best: (&Hash32, u64), cand: (&Hash32, u64), db: &ChainDB, preferring: bool) -> bool {
+        if cand.1 != best.1 {
+            return cand.1 > best.1;
+        }
+        let (Some(best), Some(cand)) = (db.volatile_view(best.0), db.volatile_view(cand.0)) else {
+            return false;
+        };
+        if preferring {
+            best.prefers(cand)
+        } else {
+            best.compare(cand) == std::cmp::Ordering::Less
         }
     }
 
     // Candidates preferred over the CURRENT chain (the selected tip), as
     // Haskell's `constructPreferableCandidates` / `preferAnchoredCandidate`
-    // filter them. Candidates whose header is not cached are judged on length
-    // alone (legacy callers and the Byron path).
+    // filter them. Callers that submit without a view get the length rule alone.
     let preferred: Vec<(Hash32, BlockNo, SlotNo)> = {
-        let mut out: Vec<(Hash32, BlockNo, SlotNo)> = Vec::new();
-        for (h, bn, slot) in &fork_tips {
-            let longer = bn.0 > current_tip_block_no;
-            let wins = match (prefer_praos, current_tip_header.as_ref()) {
-                (true, Some(cur_h)) => match db.get_volatile_header(h) {
-                    Some(cand_header) => {
-                        let era = cur_h.protocol_version.era();
-                        let mut sel = ChainSelection::new();
-                        sel.set_tip(Tip {
-                            point: Point::Specific(cur_h.slot, cur_h.header_hash),
-                            block_number: cur_h.block_number,
-                        });
-                        let cand_tip = Tip {
-                            point: Point::Specific(cand_header.slot, cand_header.header_hash),
-                            block_number: cand_header.block_number,
-                        };
-                        matches!(
-                            sel.prefer_chain_with_headers(
-                                &cand_tip,
-                                cur_h,
-                                cand_header,
-                                era,
-                                slot_window_for(era),
-                            ),
-                            ChainPreference::PreferCandidate
-                        ) || longer
-                    }
-                    None => longer,
+        let mut out: Vec<(Hash32, BlockNo, SlotNo)> = fork_tips
+            .into_iter()
+            .filter(
+                |(h, bn, _)| match (prefer_praos, current_tip_hash.as_ref()) {
+                    (true, Some(cur)) => beats((cur, current_tip_block_no), (h, bn.0), &db, true),
+                    _ => bn.0 > current_tip_block_no,
                 },
-                _ => longer,
-            };
-            if wins {
-                out.push((*h, *bn, *slot));
-            }
-        }
+            )
+            .collect();
         // A fixed order, so ties between equally good candidates resolve the
         // same way on every run (the fork-tip set is a hash map).
         out.sort_by_key(|(h, _, _)| *h.as_bytes());
         out.dedup_by_key(|(h, _, _)| *h);
         out
     };
-
-    // Whether `cand` is preferred over `best`: longer chain first, then, between
-    // chains of equal length, `comparePraos` on the two tips. When a header is
-    // not cached the length decides and `best` stands.
-    //
-    // `restricted` picks the VRF flavour. Haskell uses two comparisons
-    // (ouroboros-consensus 5.4.0.1):
-    //  - ELIGIBILITY against the current chain is `preferAnchoredCandidate`
-    //    (`ChainSel.hs` l. 1134, 1184, 1246), which uses the config's
-    //    `RestrictedVRFTiebreaker` (the 5-slot window in Conway);
-    //  - the ORDER among eligible candidates is `sortCandidates`
-    //    (`ChainSel.hs` l. 1146-1148) via `compareAnchoredFragments`, which is
-    //    the total `Ord` (`Util/AnchoredFragment.hs` l. 138-142):
-    //    `comparePraos UnrestrictedVRFTiebreaker`. The restricted relation is
-    //    not transitive, so it cannot order a set.
-    fn beats(
-        best: &(Hash32, BlockNo, SlotNo),
-        cand: &(Hash32, BlockNo, SlotNo),
-        db: &ChainDB,
-        restricted: bool,
-    ) -> bool {
-        if cand.1 .0 != best.1 .0 {
-            return cand.1 .0 > best.1 .0;
-        }
-        let (Some(best_h), Some(cand_h)) = (
-            db.get_volatile_header(&best.0),
-            db.get_volatile_header(&cand.0),
-        ) else {
-            return false;
-        };
-        let era = best_h.protocol_version.era();
-        let window = if restricted {
-            slot_window_for(era)
-        } else {
-            u64::MAX
-        };
-        let mut sel = ChainSelection::new();
-        sel.set_tip(Tip {
-            point: Point::Specific(best_h.slot, best_h.header_hash),
-            block_number: best_h.block_number,
-        });
-        let cand_tip = Tip {
-            point: Point::Specific(cand_h.slot, cand_h.header_hash),
-            block_number: cand_h.block_number,
-        };
-        matches!(
-            sel.prefer_chain_with_headers(&cand_tip, best_h, cand_h, era, window),
-            ChainPreference::PreferCandidate
-        )
-    }
 
     // The best of `cands`. With an `incumbent` (the tip of the chain selected
     // before a failed switch, the current chain in Haskell's terms) among them,
@@ -602,11 +532,12 @@ async fn run_selection_pass(
         if cands.is_empty() {
             return None;
         }
+        let tip = |i: usize| (&cands[i].0, cands[i].1 .0);
         let inc = incumbent.and_then(|inc| cands.iter().position(|c| c.0 == inc));
         let eligible: Vec<usize> = match inc {
             Some(inc) => {
                 let e: Vec<usize> = (0..cands.len())
-                    .filter(|&i| i != inc && beats(&cands[inc], &cands[i], db, true))
+                    .filter(|&i| i != inc && beats(tip(inc), tip(i), db, true))
                     .collect();
                 if e.is_empty() {
                     return Some(inc);
@@ -617,7 +548,7 @@ async fn run_selection_pass(
         };
         let mut best = eligible[0];
         for &i in &eligible[1..] {
-            if beats(&cands[best], &cands[i], db, false) {
+            if beats(tip(best), tip(i), db, false) {
                 best = i;
             }
         }
@@ -690,7 +621,7 @@ async fn process_add_block(
     block_no: BlockNo,
     prev_hash: BlockHeaderHash,
     cbor: Vec<u8>,
-    header: Option<&dugite_primitives::block::BlockHeader>,
+    view: Option<&SelectView>,
     chain_db: &Arc<RwLock<ChainDB>>,
     invalid_cache: &Arc<RwLock<InvalidBlockCache>>,
     // #1057 half A: gates `switch_chain`'s genesis-anchor arm.
@@ -741,15 +672,10 @@ async fn process_add_block(
     let extended_tip;
     {
         let mut db = chain_db.write().await;
-        let add_result = match header {
-            Some(h) => db.add_block_with_header(
-                hash.to_owned(),
-                slot,
-                block_no,
-                prev_hash,
-                cbor,
-                h.clone(),
-            ),
+        let add_result = match view {
+            Some(v) => {
+                db.add_block_with_view(hash.to_owned(), slot, block_no, prev_hash, cbor, v.clone())
+            }
             None => db.add_block(hash.to_owned(), slot, block_no, prev_hash, cbor),
         };
         match add_result {
@@ -775,7 +701,7 @@ async fn process_add_block(
     if let Some(result) = run_selection_pass(
         chain_db,
         &invalid_snapshot,
-        header.is_some(),
+        view.is_some(),
         ledger_can_reach_origin,
         None,
     )
@@ -989,7 +915,7 @@ impl ChainSelHandle {
                 block_no,
                 prev_hash,
                 cbor,
-                header: None, // legacy path, no Praos tiebreak
+                view: None, // length only
                 result_tx,
             })
             .await
@@ -999,20 +925,20 @@ impl ChainSelHandle {
     }
 
     /// Variant of [`submit_block`] that also forwards the block's
-    /// `BlockHeader` so chain selection can run the Praos tiebreaker
-    /// (Bug D / issue #497).
+    /// [`SelectView`], so that chain selection can choose between chains of equal
+    /// length (issue #497). Build it with [`SelectView::of_block`].
     ///
     /// Production callers (live BlockFetch path, forge path) should call this
     /// method.  The legacy [`submit_block`] is retained as a thin wrapper for
-    /// tests and any code that cannot easily obtain a header.
-    pub async fn submit_block_with_header(
+    /// tests.
+    pub async fn submit_block_with_view(
         &self,
         hash: BlockHeaderHash,
         slot: SlotNo,
         block_no: BlockNo,
         prev_hash: BlockHeaderHash,
         cbor: Vec<u8>,
-        header: dugite_primitives::block::BlockHeader,
+        view: SelectView,
     ) -> Option<AddBlockResult> {
         let (result_tx, result_rx) = oneshot::channel();
 
@@ -1023,7 +949,7 @@ impl ChainSelHandle {
                 block_no,
                 prev_hash,
                 cbor,
-                header: Some(header),
+                view: Some(view),
                 result_tx,
             })
             .await
@@ -1040,6 +966,7 @@ impl ChainSelHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dugite_primitives::block::Point;
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
     use std::path::Path;
@@ -1522,30 +1449,30 @@ mod tests {
 
         let (a, b, c, d) = ([0xC0u8; 32], [0xB2u8; 32], [0xC2u8; 32], [0xD3u8; 32]);
         let hh = |x: [u8; 32]| Hash32::from_bytes(x);
-        let a_header = praos_header(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9);
+        let a_view = praos_view(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9);
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 hh(a),
                 SlotNo(100),
                 BlockNo(1),
                 Hash32::ZERO,
                 fake_cbor(&hh(a)),
-                a_header,
+                a_view,
             )
             .await
             .unwrap();
 
         // B (lowest VRF, within the 5-slot window of C) is adopted, then rejected:
         // the selected chain rolls back to A and B stays as a fork tip.
-        let b_header = praos_header(b, a, 110, 2, vec![0xBB; 32], 1, vec![0x00; 32], 9);
+        let b_view = praos_view(b, a, 110, 2, vec![0xBB; 32], 1, vec![0x00; 32], 9);
         let r = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 hh(b),
                 SlotNo(110),
                 BlockNo(2),
                 hh(a),
                 fake_cbor(&hh(b)),
-                b_header,
+                b_view,
             )
             .await
             .unwrap();
@@ -1563,15 +1490,15 @@ mod tests {
         assert_eq!(chain_db.read().await.get_tip_info().unwrap().1, hh(a));
 
         // C: honest sibling of B, higher VRF, so B wins the tiebreak against it.
-        let c_header = praos_header(c, a, 112, 2, vec![0xCC; 32], 1, vec![0xFF; 32], 9);
+        let c_view = praos_view(c, a, 112, 2, vec![0xCC; 32], 1, vec![0xFF; 32], 9);
         let r = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 hh(c),
                 SlotNo(112),
                 BlockNo(2),
                 hh(a),
                 fake_cbor(&hh(c)),
-                c_header,
+                c_view,
             )
             .await
             .unwrap();
@@ -1580,15 +1507,15 @@ mod tests {
             "c extended the selected chain and must be reported AddedAsTip, got: {r:?}"
         );
 
-        let d_header = praos_header(d, c, 120, 3, vec![0xCC; 32], 2, vec![0xFF; 32], 9);
+        let d_view = praos_view(d, c, 120, 3, vec![0xCC; 32], 2, vec![0xFF; 32], 9);
         let r = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 hh(d),
                 SlotNo(120),
                 BlockNo(3),
                 hh(c),
                 fake_cbor(&hh(d)),
-                d_header,
+                d_view,
             )
             .await
             .unwrap();
@@ -1620,13 +1547,13 @@ mod tests {
 
         let a = [0xC0u8; 32];
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(a),
                 SlotNo(100),
                 BlockNo(1),
                 Hash32::ZERO,
                 fake_cbor(&Hash32::from_bytes(a)),
-                praos_header(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9),
+                praos_view(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9),
             )
             .await
             .unwrap();
@@ -1638,13 +1565,13 @@ mod tests {
                 (hi, 110u64, 0xFFu8, 0xBBu8),
                 (lo, 110 + slot_gap, 0x00, 0xCC),
             ] {
-                db.add_block_with_header(
+                db.add_block_with_view(
                     Hash32::from_bytes(h),
                     SlotNo(slot),
                     BlockNo(2),
                     Hash32::from_bytes(a),
                     fake_cbor(&Hash32::from_bytes(h)),
-                    praos_header(h, a, slot, 2, vec![vkey; 32], 1, vec![vrf; 32], 9),
+                    praos_view(h, a, slot, 2, vec![vkey; 32], 1, vec![vrf; 32], 9),
                 )
                 .unwrap();
             }
@@ -1707,13 +1634,13 @@ mod tests {
 
         let a = [0xC0u8; 32];
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(a),
                 SlotNo(100),
                 BlockNo(1),
                 Hash32::ZERO,
                 fake_cbor(&Hash32::from_bytes(a)),
-                praos_header(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9),
+                praos_view(a, [0u8; 32], 100, 1, vec![0xAA; 32], 0, vec![0xFF; 32], 9),
             )
             .await
             .unwrap();
@@ -1721,13 +1648,13 @@ mod tests {
             let mut db = chain_db.write().await;
             for (i, (hb, slot, vrf)) in forks.iter().enumerate() {
                 let h = [*hb; 32];
-                db.add_block_with_header(
+                db.add_block_with_view(
                     Hash32::from_bytes(h),
                     SlotNo(*slot),
                     BlockNo(2),
                     Hash32::from_bytes(a),
                     fake_cbor(&Hash32::from_bytes(h)),
-                    praos_header(
+                    praos_view(
                         h,
                         a,
                         *slot,
@@ -2404,10 +2331,11 @@ mod tests {
     // The legacy tests in this module pass `None` for the header via
     // `submit_block`, so they exercise the strict-greater fallback unchanged.
     // The tests below pass synthesized `BlockHeader`s via the new
-    // `submit_block_with_header` method, so they exercise the Praos
+    // `submit_block_with_view` method, so they exercise the Praos
     // `comparePraos` tiebreaker imported from dugite-consensus.
 
     use dugite_primitives::block::{BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
+    use dugite_primitives::era::Era;
     use dugite_primitives::time::{BlockNo as PrimBlockNo, SlotNo as PrimSlotNo};
 
     /// Construct a minimal BlockHeader for tiebreaker tests.
@@ -2420,7 +2348,7 @@ mod tests {
     /// `protocol_major` selects the era: 9..=11 → Conway (5-slot window),
     /// 12+ → Dijkstra, 7..=8 → Babbage (unrestricted), etc.
     #[allow(clippy::too_many_arguments)]
-    fn praos_header(
+    fn praos_view(
         hash_bytes: [u8; 32],
         prev_hash_bytes: [u8; 32],
         slot: u64,
@@ -2429,8 +2357,8 @@ mod tests {
         opcert_seq: u64,
         vrf_output: Vec<u8>,
         protocol_major: u64,
-    ) -> BlockHeader {
-        BlockHeader {
+    ) -> SelectView {
+        let header = BlockHeader {
             header_hash: Hash32::from_bytes(hash_bytes),
             prev_hash: Hash32::from_bytes(prev_hash_bytes),
             issuer_vkey,
@@ -2459,7 +2387,9 @@ mod tests {
             nonce_vrf_proof: vec![],
             header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
             prev_nonce: None,
-        }
+        };
+        // These tests name an era by its protocol major.
+        SelectView::of_header(Era::from_protocol_major(protocol_major), &header, false)
     }
 
     /// Bug D regression: equal block_no + lower VRF on candidate + within the
@@ -2477,7 +2407,7 @@ mod tests {
 
         // Common parent at slot 100, block_no 1 (Conway era, protocol_major 9).
         let common_bytes = [0xC0u8; 32];
-        let common_header = praos_header(
+        let common_view = praos_view(
             common_bytes,
             [0u8; 32],
             100,
@@ -2488,20 +2418,20 @@ mod tests {
             9,
         );
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(common_bytes),
                 SlotNo(100),
                 BlockNo(1),
                 Hash32::ZERO,
                 fake_cbor(&Hash32::from_bytes(common_bytes)),
-                common_header,
+                common_view,
             )
             .await
             .expect("runner alive");
 
         // Current tip: pool A forges at slot 110, block_no 2, vrf=0xFF.
         let a_bytes = [0xA2u8; 32];
-        let a_header = praos_header(
+        let a_view = praos_view(
             a_bytes,
             common_bytes,
             110,
@@ -2512,13 +2442,13 @@ mod tests {
             9,
         );
         let r = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(a_bytes),
                 SlotNo(110),
                 BlockNo(2),
                 Hash32::from_bytes(common_bytes),
                 fake_cbor(&Hash32::from_bytes(a_bytes)),
-                a_header,
+                a_view,
             )
             .await
             .expect("runner alive");
@@ -2528,7 +2458,7 @@ mod tests {
         // block_no 2 (same as A), vrf=0x00 (strictly lower than A's 0xFF).
         // Praos tiebreaker: lower VRF wins → MUST switch to B.
         let b_bytes = [0xB2u8; 32];
-        let b_header = praos_header(
+        let b_view = praos_view(
             b_bytes,
             common_bytes,
             112,
@@ -2539,13 +2469,13 @@ mod tests {
             9,
         );
         let r = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(b_bytes),
                 SlotNo(112),
                 BlockNo(2),
                 Hash32::from_bytes(common_bytes),
                 fake_cbor(&Hash32::from_bytes(b_bytes)),
-                b_header,
+                b_view,
             )
             .await
             .expect("runner alive");
@@ -2572,7 +2502,7 @@ mod tests {
         // Same setup as above, but candidate slot is 120 vs current tip slot
         // 110 (gap of 10, exceeds the Conway window of 5).
         let common_bytes = [0xC0u8; 32];
-        let common_header = praos_header(
+        let common_view = praos_view(
             common_bytes,
             [0u8; 32],
             100,
@@ -2583,19 +2513,19 @@ mod tests {
             9,
         );
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(common_bytes),
                 SlotNo(100),
                 BlockNo(1),
                 Hash32::ZERO,
                 fake_cbor(&Hash32::from_bytes(common_bytes)),
-                common_header,
+                common_view,
             )
             .await
             .unwrap();
 
         let a_bytes = [0xA2u8; 32];
-        let a_header = praos_header(
+        let a_view = praos_view(
             a_bytes,
             common_bytes,
             110,
@@ -2606,20 +2536,20 @@ mod tests {
             9,
         );
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(a_bytes),
                 SlotNo(110),
                 BlockNo(2),
                 Hash32::from_bytes(common_bytes),
                 fake_cbor(&Hash32::from_bytes(a_bytes)),
-                a_header,
+                a_view,
             )
             .await
             .unwrap();
 
         // Candidate B at slot 120 (>5 from A's slot 110), block_no 2, lower VRF.
         let b_bytes = [0xB2u8; 32];
-        let b_header = praos_header(
+        let b_view = praos_view(
             b_bytes,
             common_bytes,
             120,
@@ -2630,13 +2560,13 @@ mod tests {
             9,
         );
         let r = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(b_bytes),
                 SlotNo(120),
                 BlockNo(2),
                 Hash32::from_bytes(common_bytes),
                 fake_cbor(&Hash32::from_bytes(b_bytes)),
-                b_header,
+                b_view,
             )
             .await
             .unwrap();
@@ -2663,7 +2593,7 @@ mod tests {
         let _runner_task = tokio::spawn(runner);
 
         let common_bytes = [0xC0u8; 32];
-        let common_header = praos_header(
+        let common_view = praos_view(
             common_bytes,
             [0u8; 32],
             100,
@@ -2674,19 +2604,19 @@ mod tests {
             9,
         );
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(common_bytes),
                 SlotNo(100),
                 BlockNo(1),
                 Hash32::ZERO,
                 fake_cbor(&Hash32::from_bytes(common_bytes)),
-                common_header,
+                common_view,
             )
             .await
             .unwrap();
 
         let a_bytes = [0xA2u8; 32];
-        let a_header = praos_header(
+        let a_view = praos_view(
             a_bytes,
             common_bytes,
             110,
@@ -2697,13 +2627,13 @@ mod tests {
             9,
         );
         handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(a_bytes),
                 SlotNo(110),
                 BlockNo(2),
                 Hash32::from_bytes(common_bytes),
                 fake_cbor(&Hash32::from_bytes(a_bytes)),
-                a_header,
+                a_view,
             )
             .await
             .unwrap();
@@ -2714,7 +2644,7 @@ mod tests {
         // block_no 3 (strictly greater) MUST trigger a switch under both
         // the legacy strict-greater rule and the Praos comparator path.
         let b2_bytes = [0xB2u8; 32];
-        let b2_header = praos_header(
+        let b2_view = praos_view(
             b2_bytes,
             common_bytes,
             115,
@@ -2725,13 +2655,13 @@ mod tests {
             9,
         );
         let b2_result = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(b2_bytes),
                 SlotNo(115),
                 BlockNo(2),
                 Hash32::from_bytes(common_bytes),
                 fake_cbor(&Hash32::from_bytes(b2_bytes)),
-                b2_header,
+                b2_view,
             )
             .await
             .unwrap();
@@ -2747,7 +2677,7 @@ mod tests {
         );
 
         let b3_bytes = [0xB3u8; 32];
-        let b3_header = praos_header(
+        let b3_view = praos_view(
             b3_bytes,
             b2_bytes,
             117,
@@ -2758,13 +2688,13 @@ mod tests {
             9,
         );
         let r = handle
-            .submit_block_with_header(
+            .submit_block_with_view(
                 Hash32::from_bytes(b3_bytes),
                 SlotNo(117),
                 BlockNo(3),
                 Hash32::from_bytes(b2_bytes),
                 fake_cbor(&Hash32::from_bytes(b3_bytes)),
-                b3_header,
+                b3_view,
             )
             .await
             .unwrap();
@@ -3059,7 +2989,7 @@ mod tests {
 
     #[tokio::test]
     async fn header_carrying_blocks_obey_the_loe_like_any_other() {
-        // The forge submits its own block through `submit_block_with_header`,
+        // The forge submits its own block through `submit_block_with_view`,
         // the call BlockFetch uses (Haskell: `addBlockAsync`, with no
         // exemption for the node's own block). LoE empty@Origin, k = 2:
         // blocks 1 and 2 are adopted, every later block is stored and not
@@ -3073,13 +3003,13 @@ mod tests {
         for i in 1..=6u8 {
             let prev = if i == 1 { Hash32::ZERO } else { h(i - 1) };
             let r = handle
-                .submit_block_with_header(
+                .submit_block_with_view(
                     h(i),
                     SlotNo(i as u64 * 10),
                     BlockNo(i as u64),
                     prev,
                     vec![i],
-                    praos_header(
+                    praos_view(
                         *h(i).as_bytes(),
                         if i == 1 {
                             [0u8; 32]

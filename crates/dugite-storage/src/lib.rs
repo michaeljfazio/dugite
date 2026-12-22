@@ -9,6 +9,8 @@ pub mod immutable_db;
 pub mod loe_trim;
 #[cfg(test)]
 mod praos_fixtures;
+#[cfg(test)]
+mod tip_era_tests;
 pub mod volatile_db;
 
 pub use chain_db::ChainDB;

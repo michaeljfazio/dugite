@@ -9588,13 +9588,13 @@ impl Node {
         let storage_succeeded = if let Some(ref handle) = self.chain_sel_handle {
             let cbor = block.raw_cbor.clone().unwrap_or_default();
             let result = handle
-                .submit_block_with_header(
+                .submit_block_with_view(
                     block_hash,
                     block_slot,
                     block_number,
                     *block.prev_hash(),
                     cbor,
-                    block.header.clone(),
+                    dugite_consensus::SelectView::of_block(&block),
                 )
                 .await;
             // Record the server only when THESE bytes were actually stored
@@ -13435,13 +13435,13 @@ impl Node {
                 // fall back to the direct ChainDB write path for correctness.
                 let chain_sel_verdict = if let Some(ref handle) = self.chain_sel_handle {
                     handle
-                        .submit_block_with_header(
+                        .submit_block_with_view(
                             *block.hash(),
                             block.slot(),
                             block.block_number(),
                             *block.prev_hash(),
                             cbor,
-                            block.header.clone(),
+                            dugite_consensus::SelectView::of_block(&block),
                         )
                         .await
                 } else {
