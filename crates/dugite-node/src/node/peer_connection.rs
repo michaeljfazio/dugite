@@ -512,9 +512,7 @@ pub type ServerProtocolTaskFn = Arc<
 ///
 /// Legitimate Hot->Warm->Hot churn runs at roughly one demotion per tens of
 /// seconds. A peer that can make us re-arm a route hundreds of times a second
-/// is spamming `MsgDone`, and each re-arm allocates a fresh ingress channel.
-/// Upstream needs no such guard because its re-arm is lazy (`StartOnDemand`
-/// costs nothing until a byte arrives); dugite's spawns a task, so it does.
+/// is spamming `MsgDone`. Upstream has no such guard.
 const SERVER_RESTART_BURST: u32 = 64;
 
 /// How long after its end the KeepAlive responder does not start with another
@@ -1204,9 +1202,8 @@ impl PeerConnection {
     /// and an orphaned ingress queue eventually overruns and kills the mux
     /// anyway.
     ///
-    /// Re-arming uses [`MuxHandle::resubscribe`], the same mechanism already
-    /// used for initiator-side Hot->Warm recovery; only the responder half was
-    /// missing.
+    /// The responder gets its channel back for the next run, with what the peer
+    /// has sent meanwhile ([`MuxChannel::lend`]).
     pub fn start_server_protocols(
         &mut self,
         chainsync_server_fn: ServerProtocolTaskFn,
@@ -1259,7 +1256,6 @@ impl PeerConnection {
                 protocol_id,
                 factory,
                 channel,
-                self.mux_resubscribe.clone(),
                 task_token.clone(),
                 self.cancel.clone(),
                 self.mux_handle.abort_handle(),
@@ -1294,7 +1290,6 @@ impl PeerConnection {
         protocol_id: u16,
         factory: ServerProtocolTaskFn,
         initial_channel: MuxChannel,
-        mux_resubscribe: MuxHandle,
         task_token: CancellationToken,
         conn_cancel: CancellationToken,
         mux_abort: tokio::task::AbortHandle,
@@ -1345,7 +1340,8 @@ impl PeerConnection {
                     remote.running += 1;
                     remote.starts += u64::from(by_peer);
                 });
-                let outcome = (factory)(channel, task_token.clone()).await;
+                let (lent, mut returned) = channel.lend();
+                let outcome = (factory)(lent, task_token.clone()).await;
                 remote_use.send_modify(|remote| {
                     remote.running -= 1;
                     if remote.running == 0 {
@@ -1398,25 +1394,21 @@ impl PeerConnection {
                             return;
                         }
 
-                        // Between the responder returning and the swap below,
-                        // frames for this route land on the dropped receiver
-                        // and are discarded. The window is a few microseconds
-                        // and the peer has just said it is done with this
-                        // mini-protocol, so it cannot legitimately be sending;
-                        // upstream's `StartOnDemand` re-arm has the same shape.
-                        match mux_resubscribe.resubscribe(protocol_id, Direction::ResponderDir) {
-                            Some(fresh) => {
+                        // What the peer has sent after its `MsgDone` starts
+                        // the next run.
+                        match returned.try_recv() {
+                            Ok(same) => {
                                 debug!(
                                     %addr,
                                     protocol = label,
                                     "responder re-armed after client MsgDone \
                                      (InboundGovernor TrResponderRestarted)"
                                 );
-                                channel = fresh;
+                                channel = same;
                             }
-                            None => {
-                                // The route is not registered, so it cannot be
-                                // re-armed and would be silent from here on.
+                            Err(_) => {
+                                // The responder has kept the channel, so the
+                                // route would be silent from here on.
                                 // Silence is the one outcome that is never
                                 // acceptable: kill the connection instead.
                                 warn!(
