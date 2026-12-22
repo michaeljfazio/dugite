@@ -19,6 +19,7 @@
 // its own audit rather than a drive-by fix here.
 #[allow(dead_code)]
 pub(crate) mod connection_lifecycle;
+mod current_chain;
 pub(crate) mod epoch;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;

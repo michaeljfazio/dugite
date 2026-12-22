@@ -4304,7 +4304,30 @@ pub(crate) async fn drain_pipeline_and_terminate(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     mut outstanding: usize,
-    awaiting_since: Option<tokio::time::Instant>,
+    mut awaiting_since: Option<tokio::time::Instant>,
+) -> Result<usize, anyhow::Error> {
+    let discarded =
+        drain_pipeline(channel, peer_addr, &mut outstanding, &mut awaiting_since).await?;
+    // Depth is now Z — `MsgDone` is legal (and, in Haskell, only now
+    // constructible). Sending it leaves the server's responder idle so the mux
+    // can host a fresh ChainSync instance after the next Warm→Hot promotion.
+    channel
+        .send(cs_encode(&ChainSyncMessage::MsgDone))
+        .await
+        .map_err(|e| anyhow::anyhow!("ChainSync drain MsgDone send failed: {e}"))?;
+    Ok(discarded)
+}
+
+/// Collect and discard the replies to all `outstanding` requests (`drainThePipe`),
+/// within the time limits above. Returns the number of frames.
+///
+/// Dropped between two replies, it leaves `outstanding` and `awaiting_since` as
+/// they are then: a client that is asked to stop goes on from there.
+async fn drain_pipeline(
+    channel: &mut MuxChannel,
+    peer_addr: SocketAddr,
+    outstanding: &mut usize,
+    awaiting_since: &mut Option<tokio::time::Instant>,
 ) -> Result<usize, anyhow::Error> {
     use dugite_network::protocol::chainsync::server::{
         CHAINSYNC_MUST_REPLY_TIMEOUT_MAX, CHAINSYNC_MUST_REPLY_TIMEOUT_MIN,
@@ -4317,13 +4340,12 @@ pub(crate) async fn drain_pipeline_and_terminate(
             )
     };
     let mut discarded = 0usize;
-    let mut awaiting = awaiting_since.is_some();
     let short = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
     // The client does not hold the server to these limits while it streams, so
     // the longer one may have passed already.
     let mut deadline = awaiting_since.map_or(short, |since| must_reply_by(since).max(short));
 
-    while outstanding > 0 {
+    while *outstanding > 0 {
         let data = tokio::time::timeout_at(deadline, channel.recv())
             .await
             .map_err(|_| {
@@ -4338,15 +4360,16 @@ pub(crate) async fn drain_pipeline_and_terminate(
         discarded += 1;
         match msg {
             ChainSyncMessage::MsgRollForward { .. } | ChainSyncMessage::MsgRollBackward { .. } => {
-                outstanding -= 1;
-                awaiting = false;
+                *outstanding -= 1;
+                *awaiting_since = None;
                 deadline = tokio::time::Instant::now() + CHAINSYNC_CAN_AWAIT_TIMEOUT;
             }
             // Server has no block yet; it still owes us the reply for this
             // request, so the depth is unchanged. It may say so once.
-            ChainSyncMessage::MsgAwaitReply if !awaiting => {
-                awaiting = true;
-                deadline = must_reply_by(tokio::time::Instant::now());
+            ChainSyncMessage::MsgAwaitReply if awaiting_since.is_none() => {
+                let now = tokio::time::Instant::now();
+                *awaiting_since = Some(now);
+                deadline = must_reply_by(now);
             }
             other => {
                 return Err(anyhow::anyhow!(
@@ -4357,13 +4380,6 @@ pub(crate) async fn drain_pipeline_and_terminate(
         }
     }
 
-    // Depth is now Z — `MsgDone` is legal (and, in Haskell, only now
-    // constructible). Sending it leaves the server's responder idle so the mux
-    // can host a fresh ChainSync instance after the next Warm→Hot promotion.
-    channel
-        .send(cs_encode(&ChainSyncMessage::MsgDone))
-        .await
-        .map_err(|e| anyhow::anyhow!("ChainSync drain MsgDone send failed: {e}"))?;
     Ok(discarded)
 }
 
@@ -5045,6 +5061,12 @@ pub(crate) async fn chainsync_client_task(
             }
         }
     }
+    let mut our_chain = super::current_chain::CurrentChainCheck::new(
+        chain_db.clone(),
+        peer_state.clone(),
+        gsm_snapshot_rx.clone(),
+        security_param,
+    );
     let mut _csj_guard = CsjGuard {
         registered: None,
         addr: peer_addr,
@@ -5594,7 +5616,8 @@ pub(crate) async fn chainsync_client_task(
                             // loop-top reconcile re-pauses afterwards if the
                             // wire-level throttle is engaged.
                             lop_bucket.pause(std::time::Instant::now());
-                            let park_result = forecast_park_with_window(
+                            let our_changes = ledger_tip_rx.clone();
+                            let park = forecast_park_with_window(
                                 &peer_addr,
                                 slot,
                                 &ledger_view,
@@ -5609,10 +5632,101 @@ pub(crate) async fn chainsync_client_task(
                                 // Byron headers are bounded by 2k slots (Haskell's Byron
                                 // forecast); every other era by 3k/f.
                                 is_byron_wrapped_header(&header).then_some(security_param),
-                            )
-                            .await;
+                            );
+                            // The wait can be dropped where it stands: it reads
+                            // nothing from the channel, and the bucket is resumed
+                            // right below however it ends.
+                            let parked = tokio::select! {
+                                biased;
+                                () = our_chain.no_longer_intersects(our_changes) => None,
+                                result = park => Some(result),
+                            };
                             lop_bucket.resume(std::time::Instant::now());
-                            park_result?;
+                            // The last change of our chain can have ended the wait too.
+                            let parked = match parked {
+                                Some(result) if our_chain.intersects().await => Some(result),
+                                _ => None,
+                            };
+                            if parked.is_none() && !cancel.is_cancelled() {
+                                // `NoLongerIntersects` (`Client.hs` L1500-1515): the
+                                // header is dropped, the replies on their way are
+                                // collected, and the peer is asked again.
+                                info!(
+                                    %peer_addr,
+                                    slot,
+                                    outstanding,
+                                    "ChainSync: the peer's chain left ours before our last \
+                                     k blocks; looking for a new intersection",
+                                );
+                                tokio::select! {
+                                    biased;
+                                    _ = cancel.cancelled() => {
+                                        return Ok(ChainSyncClientResult::AskedToTerminate
+                                            .with_outstanding(outstanding, awaiting_since));
+                                    }
+                                    drained = drain_pipeline(
+                                        channel,
+                                        peer_addr,
+                                        &mut outstanding,
+                                        &mut awaiting_since,
+                                    ) => drained?,
+                                };
+                                let found = find_intersection(
+                                    channel,
+                                    peer_addr,
+                                    &chain_db,
+                                    security_param,
+                                    0,
+                                    &metrics,
+                                )
+                                .await?;
+                                let Some(point) = found else {
+                                    return Ok(ChainSyncClientResult::NoMoreIntersection
+                                        .with_outstanding(0, None));
+                                };
+                                // From here on the session is one from `point`.
+                                intersection = point;
+                                let (tip_slot, tip_hash) = slot_and_hash(&intersection);
+                                {
+                                    let mut chains = candidate_chains.write().await;
+                                    let Some(entry) = chains.get_mut(&peer_addr) else {
+                                        return Err(anyhow::anyhow!(
+                                            "ChainSync: the connection to {peer_addr} was closed"
+                                        ));
+                                    };
+                                    *entry = CandidateChainState {
+                                        intersected: true,
+                                        tip_slot,
+                                        tip_hash,
+                                        ..Default::default()
+                                    };
+                                }
+                                peer_state.set_anchor(fragment_anchor_at(&intersection));
+                                our_chain.start_again();
+                                peer_headers =
+                                    PeerHeaderChain::new(chain_db.read().await.genesis_parents());
+                                seed_peer_headers(
+                                    &mut peer_headers,
+                                    &chain_db,
+                                    &intersection,
+                                    byron_epoch_length,
+                                )
+                                .await;
+                                shadow.anchor(&from_codec_point(&intersection));
+                                initial_rollback = true;
+                                throttled = false;
+                                channel
+                                    .send(cs_encode(&ChainSyncMessage::MsgRequestNext))
+                                    .await
+                                    .map_err(|e| {
+                                        anyhow::anyhow!("ChainSync request send failed: {e}")
+                                    })?;
+                                outstanding = 1;
+                                continue;
+                            }
+                            if let Some(result) = parked {
+                                result?;
+                            }
                             // The park also ends when we are asked to stop. The
                             // header may then still be out of range.
                             if cancel.is_cancelled() {

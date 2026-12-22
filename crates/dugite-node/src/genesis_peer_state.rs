@@ -35,8 +35,10 @@
 //!   `MsgRollForward` AND `MsgRollBackward` (Haskell calls `idlingStop` in
 //!   both receive arms — audit finding lop-historicity-03).
 //!
-//! The governor side (GSM actor) prunes fragments behind the advancing
-//! immutable tip via `reanchor_to_immutable_tip`.
+//! While `Syncing` the governor side (GSM actor) prunes fragments behind the
+//! advancing immutable tip via `reanchor_to_immutable_tip`; in the other states the
+//! ChainSync client drops what is before our last k blocks
+//! (`node/current_chain.rs`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -146,15 +148,17 @@ impl CandidateFragment {
                 return true;
             }
         }
+        self.position(slot, hash).is_some()
+    }
+
+    /// The index of the entry `(slot, hash)`.
+    pub fn position(&self, slot: u64, hash: &[u8; 32]) -> Option<usize> {
         // Entries are slot-sorted: binary search the first entry at `slot`.
         // Same-slot entries cannot occur post-Byron (and Byron EBB/main pairs
         // share a slot only at era boundaries) — scan the narrow window.
-        let idx = lower_bound(&self.entries, slot);
-        self.entries
-            .iter()
-            .skip(idx)
-            .take_while(|e| e.slot == slot)
-            .any(|e| e.hash == *hash)
+        (lower_bound(&self.entries, slot)..self.entries.len())
+            .take_while(|i| self.entries[*i].slot == slot)
+            .find(|i| self.entries[*i].hash == *hash)
     }
 
     /// Truncate the fragment so its head becomes `(slot, hash)`.
@@ -310,27 +314,25 @@ impl PeerChainState {
     ///   returns `false`; the caller treats the candidate as empty-at-tip
     ///   for LoE purposes but keeps the state for GDD signals.
     pub fn reanchor_to_immutable_tip(&self, imm_slot: u64, imm_hash: &[u8; 32]) -> bool {
+        self.reanchor_to(imm_slot, imm_hash)
+    }
+
+    /// Drop the fragment's entries up to the point, which becomes its anchor.
+    /// `false`, with nothing changed, when the point is not on the fragment.
+    pub fn reanchor_to(&self, slot: u64, hash: &[u8; 32]) -> bool {
         let mut frag = self.fragment.lock().expect("peer fragment lock");
         if let FragAnchor::Point(a_slot, a_hash) = frag.anchor {
-            if a_slot == imm_slot && a_hash == *imm_hash {
+            if a_slot == slot && a_hash == *hash {
                 return true;
             }
         }
-        let idx = lower_bound(&frag.entries, imm_slot);
-        for i in idx..frag.entries.len() {
-            let e = frag.entries[i];
-            if e.slot != imm_slot {
-                break;
-            }
-            if e.hash == *imm_hash {
-                // Keep entries strictly after the immutable tip.
-                let kept = frag.entries.skip(i + 1);
-                frag.entries = kept;
-                frag.anchor = FragAnchor::Point(imm_slot, *imm_hash);
-                return true;
-            }
-        }
-        false
+        let Some(i) = frag.position(slot, hash) else {
+            return false;
+        };
+        let kept = frag.entries.skip(i + 1);
+        frag.entries = kept;
+        frag.anchor = FragAnchor::Point(slot, *hash);
+        true
     }
 }
 
