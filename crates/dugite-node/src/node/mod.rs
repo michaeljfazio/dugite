@@ -8638,7 +8638,7 @@ impl Node {
 
         // The wire header carries no epoch nonce — inject it (TICKN-correct for
         // a block that is the first of the next epoch).
-        let epoch_nonce = ls.epoch_nonce_for_slot(block.slot().0);
+        let epoch_nonce = ls.epoch_nonce_for_slot_in(block.slot().0, block.era);
         let mut header_with_nonce = block.header.clone();
         header_with_nonce.epoch_nonce = epoch_nonce;
 

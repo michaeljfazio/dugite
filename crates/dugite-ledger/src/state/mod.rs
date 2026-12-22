@@ -3244,7 +3244,19 @@ impl LedgerState {
         pool_stake
     }
 
+    /// The epoch nonce for `slot`, in the era the ledger's own schedule gives it.
     pub fn epoch_nonce_for_slot(&self, slot: u64) -> Hash32 {
+        self.epoch_nonce_for_slot_in(slot, self.era_at_slot_after_tick(slot))
+    }
+
+    /// The epoch nonce for a block of `era` at `slot`. A block supplies its own era: a ledger
+    /// at `Origin` has none.
+    ///
+    /// Shelley to Alonzo run `TICKN`, `ηc ⭒ ηh ⭒ extraEntropy` (cardano-ledger 8af7a3a915,
+    /// `Cardano/Protocol/TPraos/Rules/Tickn.hs` L78); Babbage and later run Praos,
+    /// `candidateNonce ⭒ lastEpochBlockNonce` (ouroboros-consensus 5.5.0.0,
+    /// `Ouroboros/Consensus/Protocol/Praos.hs` L462-463).
+    pub fn epoch_nonce_for_slot_in(&self, slot: u64, era: Era) -> Hash32 {
         let block_epoch = self.epoch_of_slot(slot);
         if block_epoch <= self.epoch.0 {
             // Same epoch (or behind, should not happen at tip): use current nonce.
@@ -3252,17 +3264,19 @@ impl LedgerState {
         }
         if block_epoch == self.epoch.0.saturating_add(1) {
             // Block is in the immediately following epoch.  Pre-compute the TICKN
-            // nonce: epochNonce' = candidate ⭒ lastEpochBlockNonce ⭒ extraEntropy.
-            // This mirrors process_epoch_transition Step 1 exactly — including
-            // the extraEntropy term, which must be FORECAST from the pending PP
+            // nonce: epochNonce' = candidate ⭒ lastEpochBlockNonce, and ⭒ extraEntropy
+            // from Shelley to Alonzo only, by the same function as the boundary.
+            // The extraEntropy term must be FORECAST from the pending PP
             // update that will be enacted at the boundary (mainnet's one-time
             // epoch-259 entropy is set this way). Omitting it would reject every
             // valid first-of-epoch block whose VRF seed uses the new nonce.
             let candidate = self.consensus.candidate_nonce;
             let prev_hash_nonce = self.consensus.last_epoch_block_nonce;
             let extra = self.forecast_extra_entropy_for_epoch(block_epoch);
-            return crate::eras::common::combine_nonce(
-                crate::eras::common::combine_nonce(candidate, prev_hash_nonce),
+            return crate::eras::common::compute_epoch_boundary_nonce(
+                crate::eras::common::EpochNonceMode::for_era(era),
+                candidate,
+                prev_hash_nonce,
                 extra,
             );
         }
