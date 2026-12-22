@@ -71,6 +71,8 @@ const REVIEWED: &[(&str, Kind)] = &[
     ("DUGITE_DUMP_LEDGER_PROBE", Kind::Diagnostic),
     ("DUGITE_POST_APPLY_TIMING", Kind::Diagnostic),
     ("RUST_LOG", Kind::Diagnostic),
+    // dugite-node, child_test.rs: only in the test binary (`#[cfg(test)] mod child_test;`).
+    ("DUGITE_TEST_CHILD_DIR", Kind::Operational),
 ];
 
 /// Names read through a constant (`env::var(ENV_OUTPUT_DIR)`), which the textual scan cannot see.

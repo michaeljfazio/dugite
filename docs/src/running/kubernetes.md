@@ -345,12 +345,32 @@ helm install dugite-producer ./charts/dugite-node \
 When `role=producer`, the chart automatically creates a `NetworkPolicy` that:
 
 - Restricts N2N ingress to pods labeled `app.kubernetes.io/component: relay` **in the same namespace** — the rule uses a bare `podSelector` with no `namespaceSelector`, so a relay deployed to a different namespace will be blocked.
-- Allows metrics scraping (and, when `rpc.enabled` and `rpc.service` are both true, RPC) from anywhere in the cluster.
+- Allows metrics scraping (and, when `rpc.enabled` and `rpc.service` are both true, RPC) from any source: the rule names the port and no `from`, so it does not keep out traffic from outside the cluster.
 - Declares `policyTypes: [Ingress]` only, so egress stays unrestricted and the BP can reach its relay(s).
 
 Set `networkPolicy.enabled=false` to skip it — for example on a cluster with no NetworkPolicy controller, where an unenforced policy gives false assurance.
 
 Block producers should **never** be exposed directly to the internet.
+
+### Metrics port exposure
+
+The liveness and readiness probes use the metrics port. Keep it away from the
+public network, and inside the cluster put it behind a NetworkPolicy that admits
+only your Prometheus: a client that floods it with connections can make probes fail.
+A lost probe or two does not restart the pod. With the chart's values the kubelet
+restarts it after 5 failed liveness probes in a row, 30 seconds apart, and takes it
+out of its Services after 3 failed readiness probes, 10 seconds apart. Do not lower
+`failureThreshold` to 1.
+
+- The Service carries the metrics port beside the N2N port. With `service.type`
+  `LoadBalancer` or `NodePort`, to make a relay reachable, **the metrics port is
+  published as well**. Restrict it at the load balancer or firewall, or keep the
+  chart's Service at `ClusterIP` and publish the N2N port with a Service of your own.
+- The chart makes no NetworkPolicy for a relay, and the one for the producer
+  admits every source to the metrics port. To restrict it, add a policy of your
+  own that admits your Prometheus pods. For a producer also set
+  `networkPolicy.enabled=false` and take over its N2N rule: policies add up, so a
+  second one cannot narrow the first.
 
 ### Producer + Relay architecture
 
