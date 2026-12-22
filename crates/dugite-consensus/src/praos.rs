@@ -2,6 +2,7 @@ use dugite_crypto::keys::PaymentVerificationKey;
 use dugite_primitives::block::{BlockHeader, HeaderProtocol, Tip};
 use dugite_primitives::hash::{blake2b_224, blake2b_256, Hash28, Hash32};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use thiserror::Error;
 
 use crate::overlay::{self, OBftSlot, OverlayContext};
@@ -242,7 +243,10 @@ pub struct OuroborosPraos {
     /// Lightweight checkpoints: block number to the header hash it must have.
     /// Loaded from the config's `CheckpointsFile` (shipped for mainnet and
     /// preview), empty without one. See [`Self::validate_if_checkpoint`].
-    pub checkpoints: HashMap<u64, Hash32>,
+    ///
+    /// Shared, because an engine is made for every header validated
+    /// ([`Self::with_counters`]) and mainnet's map has 2767 entries.
+    pub checkpoints: Arc<HashMap<u64, Hash32>>,
     /// Maximum major protocol version the node supports (matches Haskell's `MaxMajorProtVer`).
     /// If the ledger's current protocol version exceeds this, the node is obsolete and must
     /// be upgraded. Currently 10 (Conway).
@@ -325,7 +329,7 @@ impl OuroborosPraos {
             max_kes_evolutions: MAX_KES_EVOLUTIONS,
             tip: Tip::origin(),
             strict_verification: false,
-            checkpoints: HashMap::new(),
+            checkpoints: Arc::default(),
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
             opcert_upper_bound_advisory: false,
@@ -346,7 +350,7 @@ impl OuroborosPraos {
             max_kes_evolutions: MAX_KES_EVOLUTIONS,
             tip: Tip::origin(),
             strict_verification: false,
-            checkpoints: HashMap::new(),
+            checkpoints: Arc::default(),
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
             opcert_upper_bound_advisory: false,
@@ -369,7 +373,7 @@ impl OuroborosPraos {
             max_kes_evolutions,
             tip: Tip::origin(),
             strict_verification: false,
-            checkpoints: HashMap::new(),
+            checkpoints: Arc::default(),
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
             opcert_upper_bound_advisory: false,
@@ -1074,6 +1078,26 @@ impl OuroborosPraos {
         Ok(())
     }
 
+    /// This engine with other opcert counters. Constant cost: the checkpoints are
+    /// shared and this engine's own counters are left behind.
+    fn with_counters(&self, opcert_counters: HashMap<Hash28, u64>) -> Self {
+        // Every field is named so a field added to the struct is a compile
+        // error here, not a silently defaulted one.
+        OuroborosPraos {
+            active_slot_coeff_rational: self.active_slot_coeff_rational,
+            security_param: self.security_param,
+            epoch_length: self.epoch_length,
+            slots_per_kes_period: self.slots_per_kes_period,
+            max_kes_evolutions: self.max_kes_evolutions,
+            tip: self.tip.clone(),
+            strict_verification: self.strict_verification,
+            checkpoints: Arc::clone(&self.checkpoints),
+            max_major_prot_ver: self.max_major_prot_ver,
+            opcert_counters,
+            opcert_upper_bound_advisory: false,
+        }
+    }
+
     /// Eager per-peer header validation variant of [`Self::validate_header_full`]
     /// (issue #654 — Phase 1 of #652).
     ///
@@ -1086,16 +1110,12 @@ impl OuroborosPraos {
     /// fork-switch that abandons the peer's prefix, the per-peer state is
     /// reset without affecting anything else.
     ///
-    /// Implementation: clone `self`, swap its `opcert_counters` with
-    /// `peer_counters` (`std::mem::take`), run validation, swap back. The
-    /// clone is O(struct size) — a few hundred bytes plus the counter
-    /// map's allocation — and there's no nested clone of the map because
-    /// `mem::take` moves rather than copies.
+    /// Implementation: `peer_counters` is moved into an engine that is otherwise
+    /// this one ([`Self::with_counters`]), and moved back after. The caller holds
+    /// the `candidate_chains` write lock, so nothing here may grow with a map:
+    /// neither the checkpoints nor this engine's own counters are copied.
     ///
-    /// Read-only against `self`: `self.opcert_counters` is restored to its
-    /// original empty state at the end (the original counters live in the
-    /// clone which is dropped); `self.tip`, `self.checkpoints` etc are
-    /// observed via Clone but never mutated externally.
+    /// Read-only against `self`.
     #[allow(clippy::too_many_arguments)]
     pub fn validate_header_full_with_counters(
         &self,
@@ -1108,8 +1128,7 @@ impl OuroborosPraos {
         envelope_pv_major: Option<u64>,
         ledger_tip_slot: Option<SlotNo>,
     ) -> Result<(), ConsensusError> {
-        let mut temp = self.clone();
-        temp.opcert_counters = std::mem::take(peer_counters);
+        let mut temp = self.with_counters(std::mem::take(peer_counters));
         // #911: `temp.opcert_counters` is a single peer's reconstruction, not the
         // authoritative `currentIssueNo`, so the opcert UPPER bound here is
         // advisory — see `opcert_upper_bound_advisory`.
@@ -1161,30 +1180,16 @@ impl OuroborosPraos {
         envelope_pv_major: Option<u64>,
         ledger_tip_slot: Option<SlotNo>,
     ) -> Result<(), ConsensusError> {
-        // Every field is named so a field added to the struct is a compile
-        // error here, not a silently defaulted one.
-        let mut temp = OuroborosPraos {
-            active_slot_coeff_rational: self.active_slot_coeff_rational,
-            security_param: self.security_param,
-            epoch_length: self.epoch_length,
-            slots_per_kes_period: self.slots_per_kes_period,
-            max_kes_evolutions: self.max_kes_evolutions,
-            tip: self.tip.clone(),
-            strict_verification: strict,
-            checkpoints: self.checkpoints.clone(),
-            max_major_prot_ver: self.max_major_prot_ver,
-            // Only the issuer's entry is read by the opcert check (and the one
-            // written back is discarded), so copy that one instead of the whole
-            // map, which the caller holds the ledger lock for.
-            opcert_counters: {
-                let pool_id = blake2b_224(&header.issuer_vkey);
-                chain_dep_counters
-                    .get(&pool_id)
-                    .map(|n| HashMap::from([(pool_id, *n)]))
-                    .unwrap_or_default()
-            },
-            opcert_upper_bound_advisory: false,
-        };
+        // Only the issuer's entry is read by the opcert check (and the one
+        // written back is discarded), so copy that one instead of the whole
+        // map, which the caller holds the ledger lock for.
+        let pool_id = blake2b_224(&header.issuer_vkey);
+        let counters = chain_dep_counters
+            .get(&pool_id)
+            .map(|n| HashMap::from([(pool_id, *n)]))
+            .unwrap_or_default();
+        let mut temp = self.with_counters(counters);
+        temp.strict_verification = strict;
         temp.validate_header_full(
             header,
             current_slot,
@@ -1946,7 +1951,7 @@ impl OuroborosPraos {
     /// Install the lightweight checkpoint map (block number to header hash),
     /// cardano-node's `CheckpointsMap`. See [`Self::validate_if_checkpoint`].
     pub fn set_checkpoints(&mut self, checkpoints: HashMap<u64, Hash32>) {
-        self.checkpoints = checkpoints;
+        self.checkpoints = Arc::new(checkpoints);
     }
 
     /// Replace the opcert counters map wholesale.
@@ -4261,7 +4266,7 @@ mod tests {
     fn test_checkpoint_match_passes() {
         let mut praos = OuroborosPraos::new(11);
         let expected_hash = Hash32::from_bytes([0xAA; 32]);
-        praos.checkpoints.insert(1000, expected_hash);
+        praos.set_checkpoints(HashMap::from([(1000, expected_hash)]));
 
         let mut header = make_valid_header(5000);
         header.block_number = BlockNo(1000);
@@ -4274,9 +4279,7 @@ mod tests {
     #[test]
     fn test_checkpoint_mismatch_rejected() {
         let mut praos = OuroborosPraos::new(11);
-        praos
-            .checkpoints
-            .insert(1000, Hash32::from_bytes([0xAA; 32]));
+        praos.set_checkpoints(HashMap::from([(1000, Hash32::from_bytes([0xAA; 32]))]));
 
         let mut header = make_valid_header(5000);
         header.block_number = BlockNo(1000);
@@ -4357,15 +4360,28 @@ mod tests {
     #[test]
     fn test_no_checkpoint_at_block_passes() {
         let mut praos = OuroborosPraos::new(11);
-        praos
-            .checkpoints
-            .insert(2000, Hash32::from_bytes([0xAA; 32]));
+        praos.set_checkpoints(HashMap::from([(2000, Hash32::from_bytes([0xAA; 32]))]));
 
         let mut header = make_valid_header(5000);
         header.block_number = BlockNo(1500); // No checkpoint here
 
         let result = praos.validate_header(&header, SlotNo(10000), ValidationMode::Replay, Some(9));
         assert!(result.is_ok());
+    }
+
+    /// Validating a header makes an engine; it must not copy the checkpoints.
+    #[test]
+    fn an_engine_with_other_counters_shares_the_checkpoints() {
+        let mut praos = OuroborosPraos::new(11);
+        praos.set_checkpoints(HashMap::from([(1000, Hash32::from_bytes([0xAA; 32]))]));
+        praos.set_strict_verification(true);
+        let pool = Hash28::from_bytes([1; 28]);
+        praos.set_opcert_counters(HashMap::from([(Hash28::from_bytes([2; 28]), 7)]));
+
+        let temp = praos.with_counters(HashMap::from([(pool, 3)]));
+        assert!(Arc::ptr_eq(&temp.checkpoints, &praos.checkpoints));
+        assert_eq!(temp.opcert_counters, HashMap::from([(pool, 3)]));
+        assert!(temp.strict_verification && !temp.opcert_upper_bound_advisory);
     }
 
     #[test]
