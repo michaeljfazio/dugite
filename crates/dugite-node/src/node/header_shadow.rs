@@ -455,6 +455,13 @@ impl HeaderShadow {
         }
     }
 
+    /// Whether a header in `epoch` on our own chain can be judged.
+    #[cfg(test)]
+    pub(super) fn has_view(&self, epoch: u64) -> bool {
+        let own = self.shared.own.load_full();
+        own.is_some_and(|own| own.era_of(EpochNo(epoch)).is_some())
+    }
+
     /// The number of headers whose results are kept.
     #[cfg(test)]
     pub(super) fn kept(&self) -> usize {

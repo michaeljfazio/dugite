@@ -539,3 +539,45 @@ fn both_admission_paths_build_their_validator_through_the_node_constructor() {
         "the N2C and N2N paths each build their validator through the node constructor"
     );
 }
+
+/// The bridge goes over whole epochs. A peer's chain can leave ours in any of them,
+/// so the header check needs the view of each, and only a ledger in it has that.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bridge_shows_the_header_check_every_epoch_it_goes_over() {
+    // The pool has no stake after two epochs. The views are what this is about, so
+    // the bridge applies the blocks without judging them.
+    std::env::set_var("DUGITE_TRUSTED_CATCHUP", "1");
+    let (mut h, tip) = harness().await;
+    let at_tip = h.node.ledger_state.read().await.clone();
+    let mut last = tip;
+    for (number, slot) in [(2, 110), (3, 210), (4, 310)] {
+        let cbor = h.forge_at(Era::Conway, PV, slot, number, last.1).await;
+        let block = h.decode(&cbor).expect("decodes");
+        h.node
+            .ledger_state
+            .write()
+            .await
+            .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
+            .expect("applies");
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(
+            *block.hash(),
+            SlotNo(slot),
+            block.block_number(),
+            last.1,
+            cbor,
+        )
+        .expect("store");
+        last = (slot, *block.hash());
+    }
+    *h.node.ledger_state.write().await = at_tip;
+    let shadow = h.node.header_shadow.clone();
+    let shown = || (0..6).map(|e| shadow.has_view(e)).collect::<Vec<_>>();
+    assert_eq!(
+        shown(),
+        [true, true, false, false, false, false],
+        "control: the ledger was in epoch 0 when it was last shown"
+    );
+    assert!(h.node.handle_ledger_rollback(&point(last)).await);
+    assert_eq!(shown(), [true, true, true, true, true, false]);
+}

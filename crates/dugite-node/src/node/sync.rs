@@ -953,6 +953,7 @@ impl Node {
             // Looked up before the ledger lock is taken.
             let tip_is_ebb = volatile && self.tip_is_byron_ebb_for(&block).await;
             let mut ls = self.ledger_state.write().await;
+            let epoch = ls.epoch;
             if validate {
                 // The locks are released between blocks so the apply path is not
                 // starved over a long window (the alternative, holding the ledger
@@ -1121,6 +1122,10 @@ impl Node {
                 }
                 // No delta was pushed: the window no longer ends at this state.
                 seq_anchored = false;
+            }
+            if ls.epoch != epoch {
+                // Only a ledger in this epoch can give the header check its view.
+                self.header_shadow.publish(&ls);
             }
             drop(ls);
             replayed += 1;
