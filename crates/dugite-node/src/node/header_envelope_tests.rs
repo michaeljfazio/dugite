@@ -462,6 +462,15 @@ async fn a_fork_replay_refuses_a_stored_header_over_the_limit() {
         h.is_marked_invalid(b_long_block.hash()).await,
         "a header refusal on the fork marks B' invalid"
     );
+
+    // Before the node halts it removes what was refused, and the blocks after it.
+    let e = h.decode(&e_cbor).unwrap();
+    assert!(h.node.chain_db.read().await.has_block(b_long_block.hash()));
+    assert!(h.node.drop_refused_blocks().await);
+    let db = h.node.chain_db.read().await;
+    assert!(!db.has_block(b_long_block.hash()), "B' is still stored");
+    assert!(!db.has_block(e.hash()), "E is still stored");
+    assert!(db.has_block(x.hash()), "X stays");
 }
 
 /// TPraos through the real path: a REAL Mary block (a TPraos header declaring
