@@ -990,6 +990,44 @@ pub(crate) fn first_slot_of_shelley_epoch(
     )
 }
 
+/// The nonce part of [`compute_shelley_nonce`]: what one header does to the
+/// evolving, candidate and LAB nonces. The ledger apply and the header state a
+/// ChainSync peer's chain is judged by (`state::header_state`) share it.
+pub(crate) fn fold_header_nonce(
+    header: &BlockHeader,
+    block_slot: u64,
+    first_slot_of_next_epoch: u64,
+    stability_window: u64,
+    evolving_nonce: &mut Hash32,
+    candidate_nonce: &mut Hash32,
+    lab_nonce: &mut Hash32,
+) {
+    // Every block folds its nonce contribution, whatever the output's length:
+    // Haskell's `bnonce = mkNonceFromOutputVRF . certifiedOutput . bheaderEta`
+    // (cardano-ledger 95b369053f `TPraos/BlockHeader.hs` L468-469) hashes the
+    // output bytes, and UPDN folds the result unconditionally. That an output is
+    // the proof's 64 bytes is the header check's business, which runs before the
+    // block is applied; skipping the fold here would leave a nonce no other node
+    // has. Byron headers never come here: the Byron rules do not call this.
+    //
+    // eta = blake2b_256(nonce_vrf_output), evolving' = blake2b_256(evolving || eta).
+    let eta_hash = blake2b_256(&header.nonce_vrf_output);
+    let mut data = Vec::with_capacity(64);
+    data.extend_from_slice(evolving_nonce.as_bytes());
+    data.extend_from_slice(eta_hash.as_bytes());
+    *evolving_nonce = blake2b_256(&data);
+
+    // Candidate nonce tracks evolving nonce outside the stability window.
+    if block_slot.saturating_add(stability_window) < first_slot_of_next_epoch {
+        *candidate_nonce = *evolving_nonce;
+    }
+
+    // lab_nonce = prevHashToNonce(block.prevHash).
+    // prevHashToNonce: GenesisHash -> NeutralNonce; BlockHash h -> Nonce(h).
+    // castHash is a type-reinterpret (no rehashing).
+    *lab_nonce = header.prev_hash;
+}
+
 /// Evolve nonce state after processing a Shelley+ block header.
 ///
 /// Implements Haskell's `reupdateChainDepState` nonce state machine:
@@ -1038,30 +1076,15 @@ pub(crate) fn compute_shelley_nonce(
     d_den: u64,
     consensus: &mut ConsensusSubState,
 ) {
-    // Every block folds its nonce contribution, whatever the output's length:
-    // Haskell's `bnonce = mkNonceFromOutputVRF . certifiedOutput . bheaderEta`
-    // (cardano-ledger 95b369053f `TPraos/BlockHeader.hs` L468-469) hashes the
-    // output bytes, and UPDN folds the result unconditionally. That an output is
-    // the proof's 64 bytes is the header check's business, which runs before the
-    // block is applied; skipping the fold here would leave a nonce no other node
-    // has. Byron headers never come here: the Byron rules do not call this.
-    //
-    // eta = blake2b_256(nonce_vrf_output), evolving' = blake2b_256(evolving || eta).
-    let eta_hash = blake2b_256(&header.nonce_vrf_output);
-    let mut data = Vec::with_capacity(64);
-    data.extend_from_slice(consensus.evolving_nonce.as_bytes());
-    data.extend_from_slice(eta_hash.as_bytes());
-    consensus.evolving_nonce = blake2b_256(&data);
-
-    // Candidate nonce tracks evolving nonce outside the stability window.
-    if block_slot.saturating_add(stability_window) < first_slot_of_next_epoch {
-        consensus.candidate_nonce = consensus.evolving_nonce;
-    }
-
-    // lab_nonce = prevHashToNonce(block.prevHash).
-    // prevHashToNonce: GenesisHash -> NeutralNonce; BlockHash h -> Nonce(h).
-    // castHash is a type-reinterpret (no rehashing).
-    consensus.lab_nonce = header.prev_hash;
+    fold_header_nonce(
+        header,
+        block_slot,
+        first_slot_of_next_epoch,
+        stability_window,
+        &mut consensus.evolving_nonce,
+        &mut consensus.candidate_nonce,
+        &mut consensus.lab_nonce,
+    );
 
     // Track block production by pool (issuer vkey hash).
     //

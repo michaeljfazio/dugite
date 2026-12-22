@@ -272,6 +272,20 @@ pub struct OuroborosPraos {
     /// defers to the authoritative body-apply check — the eager layer never
     /// rejects on this bound.
     opcert_upper_bound_advisory: bool,
+    /// Log why a header is refused at `debug!`, whatever its level is otherwise.
+    refusals_at_debug: bool,
+}
+
+/// Log why a header is refused: at `$level`, or at `debug` for an engine whose
+/// verdict decides nothing ([`OuroborosPraos::log_refusals_at_debug`]).
+macro_rules! refusal {
+    ($at_debug:expr, $level:ident, $($log:tt)*) => {
+        if $at_debug {
+            debug!($($log)*);
+        } else {
+            $level!($($log)*);
+        }
+    };
 }
 
 /// A VRF certificate of a block header.
@@ -333,6 +347,7 @@ impl OuroborosPraos {
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
             opcert_upper_bound_advisory: false,
+            refusals_at_debug: false,
         }
     }
 
@@ -354,6 +369,7 @@ impl OuroborosPraos {
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
             opcert_upper_bound_advisory: false,
+            refusals_at_debug: false,
         }
     }
 
@@ -377,7 +393,14 @@ impl OuroborosPraos {
             max_major_prot_ver,
             opcert_counters: HashMap::new(),
             opcert_upper_bound_advisory: false,
+            refusals_at_debug: false,
         }
+    }
+
+    /// Log every refusal of this engine at `debug!`. For a check that decides
+    /// nothing, of headers a peer can send as many of as it likes.
+    pub fn log_refusals_at_debug(&mut self) {
+        self.refusals_at_debug = true;
     }
 
     /// Check if strict verification mode is enabled.
@@ -567,7 +590,9 @@ impl OuroborosPraos {
         // treat as a transient/deferred condition — NOT a permanent
         // invalidation.
         if header.slot.0 > current_slot.0.saturating_add(CLOCK_SKEW_SLOTS) {
-            warn!(
+            refusal!(
+                self.refusals_at_debug,
+                warn,
                 block_slot = header.slot.0,
                 current_slot = current_slot.0,
                 skew_slots = CLOCK_SKEW_SLOTS,
@@ -581,13 +606,17 @@ impl OuroborosPraos {
 
         // Issuer verification key must be present (32 bytes for Ed25519)
         if header.issuer_vkey.is_empty() {
-            warn!("Praos: empty issuer verification key");
+            refusal!(
+                self.refusals_at_debug,
+                warn,
+                "Praos: empty issuer verification key"
+            );
             return Err(ConsensusError::EmptyIssuerVkey);
         }
 
         // VRF key must be present
         if header.vrf_vkey.is_empty() {
-            warn!("Praos: empty VRF key");
+            refusal!(self.refusals_at_debug, warn, "Praos: empty VRF key");
             return Err(ConsensusError::EmptyVrfKey);
         }
 
@@ -619,7 +648,9 @@ impl OuroborosPraos {
         // fork is announced.
         if let Some(pv_major) = envelope_pv_major {
             if pv_major > self.max_major_prot_ver {
-                warn!(
+                refusal!(
+                    self.refusals_at_debug,
+                    warn,
                     chain_pv = pv_major,
                     node_max = self.max_major_prot_ver,
                     "Praos: node is obsolete — chain protocol version exceeds node maximum"
@@ -757,7 +788,9 @@ impl OuroborosPraos {
         // validate_header_full for the cross-reference).
         if let Some(pv_major) = envelope_pv_major {
             if pv_major > self.max_major_prot_ver {
-                warn!(
+                refusal!(
+                    self.refusals_at_debug,
+                    warn,
                     chain_pv = pv_major,
                     node_max = self.max_major_prot_ver,
                     "Praos: node is obsolete — chain protocol version exceeds node maximum"
@@ -957,7 +990,9 @@ impl OuroborosPraos {
         if issuer_info.is_none() {
             let pool_id = dugite_primitives::hash::blake2b_224(&header.issuer_vkey);
             if self.strict_verification {
-                warn!(
+                refusal!(
+                    self.refusals_at_debug,
+                    warn,
                     slot = header.slot.0,
                     pool = %pool_id,
                     "Praos: block from unregistered pool — rejecting"
@@ -978,7 +1013,9 @@ impl OuroborosPraos {
             let header_vrf_hash = blake2b_256(&header.vrf_vkey);
             if *header_vrf_hash.as_bytes() != *info.vrf_keyhash.as_bytes() {
                 if self.strict_verification {
-                    warn!(
+                    refusal!(
+                        self.refusals_at_debug,
+                        warn,
                         slot = header.slot.0,
                         pool = %blake2b_224(&header.issuer_vkey),
                         expected = %info.vrf_keyhash,
@@ -1095,6 +1132,7 @@ impl OuroborosPraos {
             max_major_prot_ver: self.max_major_prot_ver,
             opcert_counters,
             opcert_upper_bound_advisory: false,
+            refusals_at_debug: self.refusals_at_debug,
         }
     }
 
@@ -1300,9 +1338,13 @@ impl OuroborosPraos {
         // Body size is declared by the block producer in the header body and
         // must not exceed the protocol-parameter limit.
         if body_size > max_block_body_size {
-            warn!(
+            refusal!(
+                self.refusals_at_debug,
+                warn,
                 slot = slot.0,
-                body_size, max_block_body_size, "Praos: block body size exceeds protocol limit"
+                body_size,
+                max_block_body_size,
+                "Praos: block body size exceeds protocol limit"
             );
             return Err(ConsensusError::BlockBodyTooLarge {
                 body_size,
@@ -1313,7 +1355,9 @@ impl OuroborosPraos {
         // Header CBOR size is checked only when the raw bytes are available.
         if let Some(header_size) = header_cbor_size {
             if header_size > max_block_header_size {
-                warn!(
+                refusal!(
+                    self.refusals_at_debug,
+                    warn,
                     slot = slot.0,
                     header_size,
                     max_block_header_size,
@@ -1392,7 +1436,9 @@ impl OuroborosPraos {
                 // (Cardano.Protocol.TPraos.Rules.OCert + Praos
                 // doValidateKESSignature both check `m <= n`).
                 if self.strict_verification {
-                    warn!(
+                    refusal!(
+                        self.refusals_at_debug,
+                        warn,
                         slot = header.slot.0,
                         pool = %pool_id,
                         got = n,
@@ -1441,7 +1487,9 @@ impl OuroborosPraos {
                     });
                 }
                 if self.strict_verification {
-                    warn!(
+                    refusal!(
+                        self.refusals_at_debug,
+                        warn,
                         slot = header.slot.0,
                         pool = %pool_id,
                         got = n,
@@ -1554,7 +1602,12 @@ impl OuroborosPraos {
             return Self::check_certified_output_sizes(header, self.strict_verification);
         }
         for &certificate in VrfCertificate::all(header) {
-            Self::verify_vrf_certificate(self.strict_verification, header, certificate)?;
+            Self::verify_vrf_certificate(
+                self.strict_verification,
+                self.refusals_at_debug,
+                header,
+                certificate,
+            )?;
         }
         Ok(())
     }
@@ -1568,6 +1621,7 @@ impl OuroborosPraos {
     /// logged and tolerated.
     fn verify_vrf_certificate(
         strict: bool,
+        refusals_at_debug: bool,
         header: &BlockHeader,
         certificate: VrfCertificate,
     ) -> Result<(), ConsensusError> {
@@ -1622,7 +1676,9 @@ impl OuroborosPraos {
             }
             Err(e) => {
                 if strict {
-                    error!(
+                    refusal!(
+                        refusals_at_debug,
+                        error,
                         slot = header.slot.0,
                         certificate = field,
                         proto_major = header.protocol_version.major,
@@ -1654,7 +1710,12 @@ impl OuroborosPraos {
     /// The KES key must not have expired: the block's KES period must be
     /// >= the cert's start period and < start + max_evolutions.
     fn validate_kes_period(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
-        Self::validate_kes_period_with(self.slots_per_kes_period, self.max_kes_evolutions, header)
+        Self::validate_kes_period_with(
+            self.slots_per_kes_period,
+            self.max_kes_evolutions,
+            self.refusals_at_debug,
+            header,
+        )
     }
 
     /// The one KES-period check behind [`Self::validate_kes_period`] and the
@@ -1662,6 +1723,7 @@ impl OuroborosPraos {
     fn validate_kes_period_with(
         slots_per_kes_period: u64,
         max_kes_evolutions: u64,
+        refusals_at_debug: bool,
         header: &BlockHeader,
     ) -> Result<(), ConsensusError> {
         // Issue #545 E8 defense-in-depth: slots_per_kes_period is validated at genesis
@@ -1691,9 +1753,12 @@ impl OuroborosPraos {
 
         // Block's KES period must be >= the operational cert's KES period
         if block_kes_period < cert_kes_period {
-            warn!(
+            refusal!(
+                refusals_at_debug,
+                warn,
                 block_kes_period,
-                cert_kes_period, "Praos: KES period before cert start"
+                cert_kes_period,
+                "Praos: KES period before cert start"
             );
             return Err(ConsensusError::KesPeriodBeforeCert {
                 block_period: block_kes_period,
@@ -1704,7 +1769,9 @@ impl OuroborosPraos {
         // KES key must not have expired
         let kes_evolutions = block_kes_period - cert_kes_period;
         if kes_evolutions >= max_kes_evolutions {
-            warn!(
+            refusal!(
+                refusals_at_debug,
+                warn,
                 kes_evolutions,
                 max = max_kes_evolutions,
                 "Praos: KES key expired"
@@ -1988,13 +2055,14 @@ impl OuroborosPraos {
         Self::check_header_field_sizes(header, params.strict_verification)?;
         let vrf_stage = || {
             VrfCertificate::all(header).iter().try_for_each(|&c| {
-                Self::verify_vrf_certificate(params.strict_verification, header, c)
+                Self::verify_vrf_certificate(params.strict_verification, false, header, c)
             })
         };
         let kes_stage = || {
             Self::validate_kes_period_with(
                 params.slots_per_kes_period,
                 params.max_kes_evolutions,
+                false,
                 header,
             )?;
             Self::validate_operational_cert_with(params.strict_verification, header)?;
@@ -4243,7 +4311,8 @@ mod tests {
 
         // The Praos certificate by itself: `validate_header` would refuse the dummy
         // KES signature before it.
-        let result = OuroborosPraos::verify_vrf_certificate(true, &header, VrfCertificate::Leader);
+        let result =
+            OuroborosPraos::verify_vrf_certificate(true, false, &header, VrfCertificate::Leader);
         assert!(
             matches!(result, Err(ConsensusError::VrfVerification(_))),
             "Expected VrfVerification error for invalid proof in strict mode, got: {result:?}"
@@ -4879,6 +4948,7 @@ mod tests {
         }
         OuroborosPraos::verify_vrf_certificate(
             praos.strict_verification,
+            false,
             header,
             VrfCertificate::Nonce,
         )

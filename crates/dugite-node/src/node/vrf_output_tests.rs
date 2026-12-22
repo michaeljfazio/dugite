@@ -45,7 +45,7 @@ fn point(p: (u64, Hash32)) -> Point {
 
 /// The storage bytes of an empty block at `slot`, its header changed by `edit`
 /// and THEN signed with the pool's KES key, so the signature covers the edit.
-async fn signed_block(
+pub(super) async fn signed_block(
     h: &Harness,
     (era, pv, tag): (Era, u64, u8),
     slot: u64,
@@ -348,7 +348,7 @@ async fn every_entry_point_accepts_the_honest_header() {
 }
 
 /// The header of a storage block as ChainSync carries it: `[6, #6.24(bytes)]`.
-fn conway_wire_header(cbor: &[u8]) -> Vec<u8> {
+pub(super) fn conway_wire_header(cbor: &[u8]) -> Vec<u8> {
     let mut d = minicbor::Decoder::new(cbor);
     d.array().unwrap();
     d.u8().unwrap();

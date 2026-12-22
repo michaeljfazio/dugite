@@ -23,6 +23,12 @@ slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
 filter = 'test(=ledger_rules_replay_report)'
 slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
 
+# The real-chain header test (ignored, needs a preprod database) replays the chain from genesis: up
+# to 200 epochs. 70 minutes.
+[[profile.default.overrides]]
+filter = 'test(=node::real_chain_header_tests::real_preprod_headers_are_accepted_at_every_distance)'
+slow-timeout = { period = "120s", terminate-after = 35, grace-period = "10s" }
+
 [profile.ci]
 # CI runs all tests even if some fail
 fail-fast = false

@@ -760,3 +760,171 @@ async fn substituted_copy_after_a_valid_prefix_blacklists_neither_block_and_the_
     );
     assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
 }
+
+// ---------------------------------------------------------------------------
+// The fork-switch replay stops at a block it cannot read
+// ---------------------------------------------------------------------------
+
+/// Going on would judge the child of the unreadable block against the state of
+/// another block: the honest child would be cached invalid and its sender
+/// reported. `copy` is what the store holds under the first block's hash.
+async fn assert_fork_replay_stops_at(copy: Option<Vec<u8>>) {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    let (_, first) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
+        .await;
+    let first_block = h.decode(&first).unwrap();
+    let first_at = (first_block.slot().0, *first_block.hash());
+    let (_, child) = h
+        .honest_leader_block(
+            Era::Conway,
+            PV,
+            first_at.0 + 1,
+            first_at.0 + 200,
+            3,
+            first_at.1,
+        )
+        .await;
+    let child_block = h.decode(&child).unwrap();
+    let child_hash = *child_block.hash();
+
+    let stored = copy.map(|bytes| (&first_block, bytes));
+    if let Some((_, bytes)) = &stored {
+        assert!(h.decode(bytes).is_err(), "control: undecodable");
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        for (block, bytes) in stored.into_iter().chain([(&child_block, child.clone())]) {
+            db.add_block(
+                *block.hash(),
+                block.slot(),
+                block.block_number(),
+                *block.prev_hash(),
+                bytes,
+            )
+            .expect("store the block");
+        }
+        db.rollback_to_point(&point(tip)).unwrap();
+    }
+    h.node
+        .stored_block_peers
+        .lock()
+        .record(&child_hash, &child, "127.0.0.1:3001".parse().unwrap());
+
+    h.node
+        .apply_fork_switch_plan(
+            tip.1,
+            SlotNo(tip.0),
+            Vec::new(),
+            vec![first_at.1, child_hash],
+        )
+        .await;
+
+    assert_eq!(h.ledger_tip_point().await, point(tip));
+    assert_eq!(h.chain_db_tip_point().await, point(tip));
+    assert!(
+        !h.is_marked_invalid(&child_hash).await,
+        "the child was not judged"
+    );
+    assert!(!h.is_marked_invalid(&first_at.1).await);
+    assert!(
+        !h.node.chain_db.read().await.has_block(&first_at.1),
+        "the unreadable copy is gone"
+    );
+    assert!(h.peer_rx.try_recv().is_err(), "nobody is reported");
+
+    // The honest block, fetched again, is adopted.
+    h.deliver(&first).await;
+    assert_ne!(h.ledger_tip_point().await, point(tip));
+    assert!(h.peer_rx.try_recv().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_replay_stops_at_an_undecodable_stored_block() {
+    assert_fork_replay_stops_at(Some(vec![0x82, 0x07, 0xff])).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_replay_stops_at_a_block_missing_from_the_store() {
+    assert_fork_replay_stops_at(None).await;
+}
+
+/// A Byron block whose stored body is not the one its header's proof commits to
+/// ends the replay, and chain selection then runs again: the chain selected
+/// before the switch comes back at once, not when another block arrives.
+///
+/// There is one real Byron chain, so the plan is made up: from block 3 back to
+/// block 2, then the bad copy of block 4. The body proof is the first check a
+/// Byron block meets, so its parent is not looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn fork_replay_reselects_after_a_byron_body_proof_failure() {
+    let mut h = super::block_no_tests::preprod_harness().await;
+    {
+        let ls = h.node.ledger_state.read().await;
+        let anchor = ls.clone_without_utxos();
+        h.node.ledger_seq.write().await.reset_anchor(anchor);
+    }
+    let raw = super::block_no_tests::preprod_byron_era();
+    let mut chain = Vec::new();
+    for cbor in &raw[..4] {
+        let block = h.deliver(cbor).await;
+        chain.push((block.slot().0, *block.hash()));
+    }
+    assert_eq!(h.ledger_tip_point().await, point(chain[3]), "control");
+
+    let honest = h.decode(&raw[4]).expect("decodes");
+    // The body ends with an empty delegation payload, an empty update payload and
+    // `extra`: put one delegation certificate into the first.
+    let tail = [0x9f, 0xff, 0x82, 0x80, 0x9f, 0xff, 0x81, 0xa0];
+    let (before, end) = raw[4].split_at(raw[4].len() - tail.len());
+    assert_eq!(end, tail);
+    let mut bad = before.to_vec();
+    bad.extend([0x9f, 0x84, 0x00]);
+    for _ in 0..3 {
+        bad.extend([0x58, 0x40]);
+        bad.extend([0x11; 64]);
+    }
+    bad.push(0xff);
+    bad.extend(&tail[2..]);
+    let changed = h.decode(&bad).expect("decodes");
+    assert_eq!(changed.hash(), honest.hash(), "control: the same header");
+    assert!(matches!(
+        super::byron_body_proof_check(&changed),
+        Some(Err(_))
+    ));
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *honest.hash(),
+            honest.slot(),
+            honest.block_number(),
+            *honest.prev_hash(),
+            bad,
+        )
+        .expect("store the bad copy");
+
+    h.node
+        .apply_fork_switch_plan(
+            chain[2].1,
+            SlotNo(chain[2].0),
+            vec![chain[3].1],
+            vec![*honest.hash()],
+        )
+        .await;
+
+    assert!(
+        !h.node.chain_db.read().await.has_block(honest.hash()),
+        "control: the bad copy is removed"
+    );
+    assert!(!h.is_marked_invalid(honest.hash()).await);
+    assert_eq!(
+        h.ledger_tip_point().await,
+        point(chain[3]),
+        "the chain selected before the switch is back"
+    );
+    assert_eq!(h.chain_db_tip_point().await, point(chain[3]));
+}
