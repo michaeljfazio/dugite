@@ -81,13 +81,33 @@ Pass `--require-metrics` to make a bind failure a fatal startup error instead of
 
 ### Who can reach it
 
-The server listens on all interfaces, without authentication. That lets
-Prometheus scrape it from another host or from outside a container, but
-cardano-node's own server listens on `127.0.0.1` in its shipped configs.
+The server has no authentication. By default it listens on `127.0.0.1`, as
+cardano-node's does, so only programs on the same host can connect. Set another
+address if Prometheus or a health probe runs elsewhere:
 
-**Keep the port away from the public network.** Let a firewall admit only your
-monitoring hosts, or turn the server off with `--no-metrics`. In Kubernetes, see
-[Metrics port exposure](./kubernetes.md#metrics-port-exposure).
+| Where the node runs | What to set |
+|---------------------|-------------|
+| Directly on a host, scraped from the same host | nothing |
+| Directly on a host, scraped from another one, or from a container on it | `--metrics-host 0.0.0.0`, or the address of one interface |
+| The container image | nothing: it sets `DUGITE_METRICS_HOST=0.0.0.0`, and only a port you publish with `-p` is reachable. With `--network host` set it to `127.0.0.1` |
+| The Helm chart | nothing: it sets `metrics.host` to `0.0.0.0` for the probes. See [Metrics port exposure](./kubernetes.md#metrics-port-exposure) |
+
+Resolution order, highest priority first:
+
+1. `--metrics-host <ADDRESS>`
+2. The environment variable `DUGITE_METRICS_HOST`
+3. `MetricsHost` in the config JSON
+4. The host in the `PrometheusSimple [suffix] <host> <port>` backend of the config
+   JSON (`127.0.0.1` in the shipped configs). The port there is cardano-node's and
+   does not count.
+5. `127.0.0.1`
+
+The address in force is in the startup log, in the line `Metrics`. After an upgrade
+from v2.8.0 or earlier, where the server listened on all interfaces, a scrape from
+another host fails with "connection refused" until this is set.
+
+**Keep the port away from the public network.** With another address than
+`127.0.0.1`, let a firewall admit only your monitoring hosts.
 
 What a client can take from the node is limited:
 
@@ -405,7 +425,7 @@ scrape_configs:
           node: 'relay-1'
 ```
 
-A ready-made config is committed at `config/monitoring/prometheus.yml`. It scrapes every well-known dugite port so the dashboard works regardless of which `just run-{bp,relay} <network>` recipe is active — down targets simply show as DOWN in `/targets`:
+A ready-made config is committed at `config/monitoring/prometheus.yml`. It scrapes every well-known dugite port so the dashboard works regardless of which `just run-{bp,relay} <network>` recipe is active — down targets simply show as DOWN in `/targets`. Prometheus runs in a container there. On Linux it reaches the host through a bridge, so start the node with `--metrics-host 0.0.0.0` or the bridge's address:
 
 | Port | Role |
 |------|------|

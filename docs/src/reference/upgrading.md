@@ -74,6 +74,16 @@ an effect: the only code that read it was never called. A node started with it
 still starts and logs one warning. Take it out of your service file; a later
 release will refuse it.
 
+**The metrics server listens on `127.0.0.1` by default**, as cardano-node's does.
+Before, it listened on all interfaces. If Prometheus, a health probe or a dashboard
+on another host uses the port, start the node with `--metrics-host 0.0.0.0` or set
+`MetricsHost` in the config file, and let a firewall admit only that host. Without
+that the scrape fails with "connection refused". The container image and the Helm
+chart set the address themselves, but the chart no longer publishes the port on a
+`LoadBalancer` or `NodePort` Service, and limits who may connect to a producer's. See
+[Who can reach it](../running/monitoring.md#who-can-reach-it) and
+[Metrics port exposure](../running/kubernetes.md#metrics-port-exposure).
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

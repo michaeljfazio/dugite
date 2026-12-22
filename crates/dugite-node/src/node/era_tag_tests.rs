@@ -242,6 +242,7 @@ pub(super) fn try_build_node_with_credentials(
         shelley_operational_certificate: opcert,
         _shelley_cold_key: None,
         rpc_config: None,
+        metrics_host: "127.0.0.1".to_string(),
         metrics_port: 0,
         require_metrics: false,
         compat_metrics: false,

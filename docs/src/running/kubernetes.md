@@ -115,6 +115,8 @@ Match this to `resources.limits.memory`: `high-memory` ≈ 16 GiB, `low-memory` 
 metrics:
   enabled: true
   port: 12796                # 12796 keeps dugite from colliding with cardano-node (12798)
+  host: "0.0.0.0"            # the probes and Prometheus connect to the pod's address
+  public: false              # publish it on a LoadBalancer or NodePort Service as well
   compat: false              # emit cardano_node_metrics_* aliases for legacy dashboards
   require: false             # treat metrics bind failure as fatal startup error
   serviceMonitor:
@@ -249,6 +251,8 @@ volumes at `/data/db`, `/ipc`, and `/tmp`.
 ```yaml
 networkPolicy:
   enabled: true    # only takes effect when role=producer
+  metricsFrom:     # who may connect to the metrics port
+    - namespaceSelector: {}    # every pod in the cluster
 ```
 
 Set to `false` if your cluster has no NetworkPolicy controller — otherwise
@@ -345,7 +349,8 @@ helm install dugite-producer ./charts/dugite-node \
 When `role=producer`, the chart automatically creates a `NetworkPolicy` that:
 
 - Restricts N2N ingress to pods labeled `app.kubernetes.io/component: relay` **in the same namespace** — the rule uses a bare `podSelector` with no `namespaceSelector`, so a relay deployed to a different namespace will be blocked.
-- Allows metrics scraping (and, when `rpc.enabled` and `rpc.service` are both true, RPC) from any source: the rule names the port and no `from`, so it does not keep out traffic from outside the cluster.
+- Allows metrics scraping from the sources in `networkPolicy.metricsFrom`, by default every pod in the cluster.
+- Allows RPC, when `rpc.enabled` and `rpc.service` are both true, from any source: that rule names no `from`, so it does not keep out traffic from outside the cluster.
 - Declares `policyTypes: [Ingress]` only, so egress stays unrestricted and the BP can reach its relay(s).
 
 Set `networkPolicy.enabled=false` to skip it — for example on a cluster with no NetworkPolicy controller, where an unenforced policy gives false assurance.
@@ -362,15 +367,35 @@ restarts it after 5 failed liveness probes in a row, 30 seconds apart, and takes
 out of its Services after 3 failed readiness probes, 10 seconds apart. Do not lower
 `failureThreshold` to 1.
 
-- The Service carries the metrics port beside the N2N port. With `service.type`
-  `LoadBalancer` or `NodePort`, to make a relay reachable, **the metrics port is
-  published as well**. Restrict it at the load balancer or firewall, or keep the
-  chart's Service at `ClusterIP` and publish the N2N port with a Service of your own.
-- The chart makes no NetworkPolicy for a relay, and the one for the producer
-  admits every source to the metrics port. To restrict it, add a policy of your
-  own that admits your Prometheus pods. For a producer also set
-  `networkPolicy.enabled=false` and take over its N2N rule: policies add up, so a
-  second one cannot narrow the first.
+- With `service.type` `LoadBalancer` or `NodePort`, to make a relay reachable, that
+  Service carries the N2N port only. A second Service of type `ClusterIP`,
+  `<name>-metrics`, carries the metrics port, and the `ServiceMonitor` finds it
+  there. Set `metrics.public=true` to publish the metrics port as well, and then
+  restrict it at the load balancer or firewall.
+- The producer's NetworkPolicy admits the sources in `networkPolicy.metricsFrom`.
+  To admit only the namespace of your Prometheus:
+
+  ```yaml
+  networkPolicy:
+    metricsFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: monitoring
+  ```
+
+  An empty list (`[]`) admits nobody. The kubelet's probes always get through:
+  Kubernetes does not apply a NetworkPolicy to traffic from the pod's own node.
+- The chart makes no NetworkPolicy for a relay. To restrict its metrics port in
+  the cluster, add a policy of your own. It must admit the N2N port too.
+
+What to change when you upgrade from a chart before this:
+
+| You have | Do |
+|----------|----|
+| Prometheus in the cluster that scrapes `<name>:12796`, and `service.type` `LoadBalancer` or `NodePort` | Scrape `<name>-metrics:12796`. Nothing with a `ServiceMonitor` |
+| Prometheus outside of the cluster that scrapes a relay's public Service | `metrics.public=true` |
+| Prometheus outside of the cluster, or with `hostNetwork`, that scrapes a producer | An `ipBlock` with its address in `networkPolicy.metricsFrom` |
+| Anything else | Nothing |
 
 ### Producer + Relay architecture
 
@@ -492,6 +517,8 @@ grpcurl -plaintext localhost:50051 list
 | `persistence.existingClaim` | `""` | Use an existing PVC instead of creating one |
 | `metrics.enabled` | `true` | Enable Prometheus metrics |
 | `metrics.port` | `12796` | Metrics port (avoids cardano-node's 12798) |
+| `metrics.host` | `0.0.0.0` | Address the metrics server listens on in the pod |
+| `metrics.public` | `false` | Publish the metrics port on a `LoadBalancer` or `NodePort` Service as well |
 | `metrics.compat` | `false` | Emit `cardano_node_metrics_*` aliases |
 | `metrics.serviceMonitor.enabled` | `false` | Create a `ServiceMonitor` |
 | `rpc.enabled` | `false` | Enable UTxO RPC (gRPC) server |
@@ -503,6 +530,7 @@ grpcurl -plaintext localhost:50051 list
 | `producer.existingSecret` | `""` | Secret with `kes.skey` / `vrf.skey` / `node.cert` |
 | `producer.kesKey` / `vrfKey` / `operationalCertificate` | `""` | Inline key material (chart creates the Secret). Prefer `existingSecret`. |
 | `networkPolicy.enabled` | `true` | Create the producer NetworkPolicy (`role=producer` only) |
+| `networkPolicy.metricsFrom` | every pod in the cluster | Sources admitted to the producer's metrics port |
 | `peerGovernor.churnIntervalNormalSecs` | unset (3300) | Churn interval in steady state |
 | `peerGovernor.churnIntervalSyncSecs` | unset (900) | Churn interval while syncing |
 | `service.type` | `ClusterIP` | |

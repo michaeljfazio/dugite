@@ -30,7 +30,8 @@ dugite-node run [OPTIONS]
 | `--socket-path` | `node.sock` | Unix domain socket path for N2C (local client) connections |
 | `--port` | `3001` | TCP port for N2N (node-to-node) connections |
 | `--host-addr` | `0.0.0.0` | Host address to bind to |
-| `--metrics-port` | | Prometheus metrics port. If omitted, the config file's `MetricsPort` is used; if neither is set, defaults to `12798` |
+| `--metrics-port` | | Prometheus metrics port. If omitted, the config file's `MetricsPort` is used; if neither is set, defaults to `12796` |
+| `--metrics-host` | | Address the metrics server listens on. If omitted, `DUGITE_METRICS_HOST`, `MetricsHost` or the `PrometheusSimple` host in the config file is used, else `127.0.0.1`. `0.0.0.0` lets other hosts connect |
 | `--no-metrics` | `false` | Disable the Prometheus metrics server entirely. Equivalent to `--metrics-port 0` |
 | `--require-metrics` | `false` | Make a metrics bind failure a fatal startup error (default: node continues if the port can't be bound) |
 | `--rpc-host` | | UTxO RPC (gRPC) server bind address. Overrides `Rpc.ListenAddr` from the config file. Defaults to `127.0.0.1` when the server is enabled |

@@ -20,9 +20,17 @@ spec:
       ports:
         - port: {{ .Values.network.port }}
           protocol: TCP
-    # Allow metrics scraping from anywhere in the cluster
-    {{- if .Values.metrics.enabled }}
-    - ports:
+    {{- $from := .Values.networkPolicy.metricsFrom }}
+    {{- if not (hasKey .Values.networkPolicy "metricsFrom") }}
+    {{- /* `helm upgrade --reuse-values` from a chart without the value */}}
+    {{- $from = list (dict "namespaceSelector" dict) }}
+    {{- end }}
+    {{- if and .Values.metrics.enabled $from }}
+    # Allow metrics scraping. An empty `from` would admit everyone, so without a
+    # source there is no rule.
+    - from:
+        {{- toYaml $from | nindent 8 }}
+      ports:
         - port: {{ .Values.metrics.port }}
           protocol: TCP
     {{- end }}

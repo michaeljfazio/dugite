@@ -13,6 +13,8 @@
 # Prometheus: http://localhost:9090
 #
 # The Dugite node must be running with metrics on port 12798 (default).
+# On Linux the container reaches the host over a bridge, so start the node with
+# `--metrics-host 0.0.0.0`: by default it listens on 127.0.0.1.
 
 set -euo pipefail
 

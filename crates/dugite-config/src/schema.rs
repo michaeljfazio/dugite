@@ -1169,6 +1169,19 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         reloadability: Reloadability::Restart,
     },
     ParamDef {
+        key: "MetricsHost",
+        section: "Logging",
+        param_type: ParamType::String,
+        default: "127.0.0.1",
+        description: "Address the Prometheus metrics endpoint listens on. When unset, the \
+                      host of cardano-node's PrometheusSimple backend counts, else \
+                      127.0.0.1. --metrics-host and DUGITE_METRICS_HOST take precedence.",
+        tuning_hint: "127.0.0.1 admits this host only. For a Prometheus or health probe on \
+                      another host set 0.0.0.0, and keep the port away from the public \
+                      network: it has no authentication.",
+        reloadability: Reloadability::Restart,
+    },
+    ParamDef {
         key: "MetricsPort",
         section: "Logging",
         param_type: ParamType::U64 { min: 0, max: 65535 },
