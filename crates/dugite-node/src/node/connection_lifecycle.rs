@@ -7766,6 +7766,13 @@ pub(crate) mod tests {
             chain_db: chain_db.clone(),
         });
         lc.chain_db = chain_db;
+        lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
+            super::super::ledger_view::LedgerView::from_state(
+                &ledger_state
+                    .try_read()
+                    .expect("nobody else has the ledger yet"),
+            ),
+        ));
         lc.ledger_state = ledger_state;
         lc.peer_registry = peer_registry;
         lc.security_param = k;

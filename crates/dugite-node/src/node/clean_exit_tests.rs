@@ -739,7 +739,8 @@ async fn other_peers_take_the_places_of_those_that_rolled_back_too_far() {
         let mut us = Us::with_chain(OUR_LEN, 50);
         let (a, mut remote_a) = us.hot_peer(Opened::ByUs).await;
         let (b, mut remote_b) = us.hot_peer(Opened::ByUs).await;
-        let (c, _remote_c) = us.hot_peer(Opened::ByUs).await;
+        let (c, mut remote_c) = us.hot_peer(Opened::ByUs).await;
+        assert_eq!(remote_c.stream_from_our_tip(0).await, 1);
         us.pm.inner.demote_to_warm(&c);
         let promoted = |us: &Us| us.promoted_of(&[a, b, c], 2, Duration::ZERO);
         assert!(promoted(&us).is_empty(), "test setup: a and b are hot");
@@ -1038,7 +1039,12 @@ async fn a_report_about_the_hot_connection_of_two_makes_the_peer_cold() {
         assert!(!matches!(us.state(addr), PeerState::Warm | PeerState::Hot));
         assert_eq!(us.failures_of(addr), 1);
         assert!(!has_candidate(&us.lc, addr).await);
-        assert!(us.registry.get(&addr).is_none());
+        // The connections of a failed peer shut down in the background.
+        let start = Instant::now();
+        while us.registry.get(&addr).is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5), "still registered");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 }
 
