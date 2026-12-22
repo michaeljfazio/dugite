@@ -9,8 +9,8 @@
 #
 # rustup precedence puts this file (#4) above the `rustup default` (#5) that
 # `dtolnay/rust-toolchain` sets, so CI honours it. It does NOT override a
-# `+toolchain` shorthand (#1), so `cargo +nightly fuzz run` in fuzz.yml keeps
-# working on nightly as fuzzing requires.
+# `+toolchain` shorthand (#1), so a local `cargo +nightly fuzz run` still works.
+# fuzz.yml uses the pinned toolchain too, with RUSTC_BOOTSTRAP=1 for `-Z sanitizer`.
 #
 # `.github/workflows/*.yml` pin the same version so the action installs
 # components and cross-compile targets onto THIS toolchain rather than a
