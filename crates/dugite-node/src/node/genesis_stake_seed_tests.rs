@@ -86,7 +86,8 @@ pub(super) fn genesis_json_with_supply(
                         "metadata": null,
                         "owners": ["{stake_hex}"],
                         "pledge": 0,
-                        "publicKey": "{vrf}",
+                        "poolId": "{pool_hex}",
+                        "vrf": "{vrf}",
                         "relays": [],
                         "rewardAccount": {{
                             "credential": {{ "keyHash": "{stake_hex}" }},
@@ -113,9 +114,9 @@ pub(super) fn genesis_json_with_supply(
             "maxLovelaceSupply": {supply},
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 1,
+            "genDelegs": {{}}, "updateQuorum": 1,
             "protocolParams": {{
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": {{ "tag": "NeutralNonce" }}, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                 "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
                 "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
@@ -354,7 +355,7 @@ fn a_genesis_delegation_to_an_unlisted_pool_is_refused() {
     let mut genesis = devnet_genesis();
     let staking = genesis.staking.as_mut().expect("the devnet genesis stakes");
     assert!(!staking.stake.is_empty());
-    staking.pools.clear();
+    staking.pools = Default::default();
     ledger_for(&genesis, DEVNET_MAGIC);
 }
 

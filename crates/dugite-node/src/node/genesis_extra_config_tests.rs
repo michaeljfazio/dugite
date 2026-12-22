@@ -106,7 +106,7 @@ fn assert_refused(err: &str, reason: &str) {
 async fn startup_refuses_extra_config_conflicting_with_a_legacy_field() {
     let json = fixture_with(|v| {
         v["initialFunds"] = serde_json::json!({
-            "addr_test1vztc80na8320zymhjekl40yjsnxkcvhu58x59mc2fuwvgkc332vxv": 1
+            "6000000000000000000000000000000000000000000000000000000001": 1
         });
     });
     assert_refused(
@@ -123,7 +123,7 @@ async fn startup_refuses_injection_on_mainnet() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn startup_refuses_an_injection_file_with_the_wrong_hash() {
-    let funds = br#"{"addr_test1vztc80na8320zymhjekl40yjsnxkcvhu58x59mc2fuwvgkc332vxv": 5}"#;
+    let funds = br#"{"6000000000000000000000000000000000000000000000000000000001": 5}"#;
     let json = fixture_with(|v| {
         v["extraConfig"]["initialFunds"] = serde_json::json!({
             "file": ["funds.json"],

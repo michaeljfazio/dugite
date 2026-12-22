@@ -1172,6 +1172,8 @@ pub struct ShelleyPParamsSnapshot {
     /// decentralization parameter (d) -- 0 in Conway
     pub d_num: u64,
     pub d_den: u64,
+    /// `extraEntropy`; `None` is `NeutralNonce`
+    pub extra_entropy: Option<Vec<u8>>,
     /// protocol version major
     pub protocol_version_major: u64,
     /// protocol version minor

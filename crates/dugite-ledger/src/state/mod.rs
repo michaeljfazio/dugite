@@ -3729,8 +3729,20 @@ impl LedgerState {
     /// `total_stake_key_deposits` is left alone; the first epoch boundary
     /// recomputes it from the stored deposits, as Haskell's `totalObligation`
     /// does.
-    pub fn seed_genesis_delegation(&mut self, stake_credential: Hash32, pool_id: Hash28) {
+    ///
+    /// `pointer` is the certificate pointer the credential is registered at: the
+    /// Shelley-to-Babbage `injectStakeCredentials` gives each one its own
+    /// (`indexToPtr`), the Conway one (`Conway/Transition.hs` L207-235) none.
+    pub fn seed_genesis_delegation(
+        &mut self,
+        stake_credential: Hash32,
+        pool_id: Hash28,
+        pointer: Option<dugite_primitives::credentials::Pointer>,
+    ) {
         self.certs.delegations.insert(stake_credential, pool_id);
+        if let Some(pointer) = pointer {
+            self.certs.pointer_map.insert(pointer, stake_credential);
+        }
         // Register stake credential in reward accounts if not present.
         self.certs
             .reward_accounts
@@ -3800,6 +3812,18 @@ impl LedgerState {
             *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += total;
             if total.0 > 0 {
                 snapshot_stake.insert(*cred_hash, total);
+            }
+        }
+
+        // `resetStakeDistribution` takes the mark from the same instant stake as SNAP, so
+        // a pointer-addressed fund counts toward the credential its pointer names.
+        for (pointer, coin) in &self.epochs.ptr_stake {
+            let Some(cred_hash) = self.certs.pointer_map.get(pointer) else {
+                continue;
+            };
+            if let (true, Some(pool_id)) = (*coin > 0, self.certs.delegations.get(cred_hash)) {
+                *pool_stake.entry(*pool_id).or_insert(Lovelace(0)) += Lovelace(*coin);
+                *snapshot_stake.entry(*cred_hash).or_insert(Lovelace(0)) += Lovelace(*coin);
             }
         }
 

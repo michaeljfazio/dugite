@@ -1731,6 +1731,7 @@ fn deregistering_a_genesis_staked_credential_refunds_the_key_deposit() {
             l.seed_genesis_delegation(
                 witnessed_cred().to_typed_hash32(),
                 Hash28::from_bytes([0x55; 28]),
+                None,
             )
         };
         let good = valid_key_tx(row, vec![cert.clone()], kd as i64);

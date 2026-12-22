@@ -43,8 +43,7 @@ fn point(t: (u64, Hash32)) -> Point {
 
 /// The node configuration, with a Byron genesis whose `protocolConsts.k` is
 /// `byron_k` (`None`: no Byron genesis). The Shelley genesis carries k = `K`.
-/// Real networks have both, with the same k; the ChainDB must run on the
-/// Shelley k (consensus's) whatever the Byron one says.
+/// Real networks have both, with the same k, and startup refuses any other pair.
 fn node_config_with(dir: &std::path::Path, byron_k: Option<u64>) -> crate::config::NodeConfig {
     let mut config = crate::config::NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
@@ -363,7 +362,7 @@ async fn kill_part_way_through_the_shutdown_flush_loses_no_block() {
 }
 
 /// The ChainDB's window is consensus's k (the Shelley genesis `securityParam`)
-/// whatever the Byron genesis says: after the shutdown flush the ImmutableDB
+/// with or without a Byron genesis: after the shutdown flush the ImmutableDB
 /// ends exactly Shelley-k blocks below the tip. Haskell's ChainDB has the one
 /// k of its consensus config (`configSecurityParam cdbTopLevelConfig`,
 /// `ChainDB/Impl/Query.hs` L185). The Byron k fixes only the chunk size.
@@ -384,13 +383,8 @@ async fn shutdown_keeps_shelley_k(byron_k: Option<u64>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn shutdown_keeps_shelley_k_when_the_byron_k_is_larger() {
-    shutdown_keeps_shelley_k(Some(K + 2)).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn shutdown_keeps_shelley_k_when_the_byron_k_is_smaller() {
-    shutdown_keeps_shelley_k(Some(K - 1)).await;
+async fn shutdown_keeps_shelley_k_with_a_byron_genesis() {
+    shutdown_keeps_shelley_k(Some(K)).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -398,8 +392,8 @@ async fn shutdown_keeps_shelley_k_without_a_byron_genesis() {
     shutdown_keeps_shelley_k(None).await;
 }
 
-/// The fork-switch rollback bound is consensus's k too, whatever the Byron
-/// genesis says (`switch_to_fork` passes the ChainDB's k to the VolatileDB).
+/// The fork-switch rollback bound is consensus's k too, with or without a Byron
+/// genesis (`switch_to_fork` passes the ChainDB's k to the VolatileDB).
 /// On a running node, every block still volatile: a longer fork rolling back
 /// exactly Shelley-k blocks is adopted, and one rolling back Shelley-k + 1 is
 /// refused. Each case on its own node, so the first switch cannot move the
@@ -455,13 +449,35 @@ async fn rollback_bound_is_shelley_k(byron_k: Option<u64>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn rollback_bound_is_shelley_k_when_the_byron_k_is_larger() {
-    rollback_bound_is_shelley_k(Some(K + 2)).await;
+async fn rollback_bound_is_shelley_k_with_a_byron_genesis() {
+    rollback_bound_is_shelley_k(Some(K)).await;
 }
 
+/// A Byron genesis with another k, larger or smaller, does not start: Haskell has one k,
+/// `assert (kByron == kShelley) kByron` (ouroboros-consensus 5.5.0.0 `Cardano/Node.hs`
+/// L790-791).
 #[tokio::test(flavor = "multi_thread")]
-async fn rollback_bound_is_shelley_k_when_the_byron_k_is_smaller() {
-    rollback_bound_is_shelley_k(Some(K - 1)).await;
+async fn startup_refuses_a_byron_k_that_is_not_the_shelley_k() {
+    for byron_k in [K + 2, K - 1, K] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("shelley-genesis.json"),
+            super::era_tag_tests::shelley_genesis_json(PV, K),
+        )
+        .expect("write");
+        let config = node_config_with(dir.path(), Some(byron_k));
+        let started = try_build_node_with_config(dir.path(), in_memory(), config);
+        match started {
+            Ok(_) => assert_eq!(byron_k, K, "a different Byron k must be refused"),
+            Err(e) => {
+                assert_ne!(byron_k, K, "equal k must start: {e:#}");
+                let want = format!(
+                    "protocolConsts.k is {byron_k} but the Shelley genesis securityParam is {K}"
+                );
+                assert!(format!("{e:#}").contains(&want), "{e:#}");
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

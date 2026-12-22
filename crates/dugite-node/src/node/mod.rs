@@ -2028,12 +2028,7 @@ impl Node {
         let genesis_pools: std::collections::HashSet<dugite_primitives::hash::Hash28> =
             shelley_genesis
                 .and_then(|g| g.staking.as_ref())
-                .map(|s| {
-                    s.pools
-                        .keys()
-                        .filter_map(|id| dugite_primitives::hash::Hash28::from_hex(id).ok())
-                        .collect()
-                })
+                .map(|s| s.pools.iter().map(|(id, _)| *id).collect())
                 .unwrap_or_default();
         let genesis_pool_deposit = shelley_genesis
             .map(|g| g.protocol_params.pool_deposit)
@@ -2228,6 +2223,9 @@ impl Node {
             } else {
                 (None, None)
             };
+        if let (Some(byron), Some(shelley)) = (&byron_genesis_loaded, &shelley_genesis) {
+            crate::genesis::check_one_security_param(byron, shelley)?;
+        }
 
         // The ChainDB's rollback window (the k its flush keeps volatile and its
         // fork switch may roll back) is consensus's k: the Shelley genesis
@@ -12233,10 +12231,11 @@ impl Node {
         // 2 starts in Babbage and keeps counting pointer stake until its own
         // transition. An existing database written before this fix keeps
         // flag=false and has to be wiped.
-        if chain_starts_in_conway(
+        let starts_in_conway = chain_starts_in_conway(
             protocol_params.protocol_version_major,
             &genesis_config.hard_fork_triggers,
-        ) {
+        );
+        if starts_in_conway {
             ledger.epochs.ptr_stake_excluded = true;
         }
         let shelley_transition_epoch = genesis_config.shelley_transition_epoch;
@@ -12287,6 +12286,9 @@ impl Node {
         // Seed Shelley genesis initial funds and staking (used by custom devnets;
         // empty on mainnet/preview/preprod).
         if let Some(genesis) = shelley_genesis {
+            // The initial parameters' `ppExtraEntropy`. It stays until an update replaces it;
+            // only Shelley to Alonzo fold it into the epoch nonce.
+            ledger.consensus.extra_entropy = genesis.protocol_params.extra_entropy.0;
             let shelley_utxos = genesis.initial_utxos();
             if !shelley_utxos.is_empty() {
                 let tuples: Vec<(Vec<u8>, u64)> = shelley_utxos
@@ -12298,25 +12300,24 @@ impl Node {
 
             if let Some(ref staking) = genesis.staking {
                 // Seed pool registrations
-                for (pool_id_hex, pool) in &staking.pools {
-                    if let Some(reg) = parse_genesis_pool(pool_id_hex, pool) {
-                        ledger.seed_genesis_pool(reg);
-                    }
+                for (pool_id, pool) in staking.pools.iter() {
+                    ledger.seed_genesis_pool(genesis_pool_registration(*pool_id, pool));
                 }
-                // Seed stake delegations
-                for (stake_cred_hex, pool_id_hex) in &staking.stake {
-                    if let Some((cred, pool_id)) =
-                        parse_genesis_delegation(stake_cred_hex, pool_id_hex)
-                    {
-                        // As cardano-node: `error $ delegationInvariantMsg`
-                        // (cardano-ledger `Shelley/Transition.hs` L299, L586).
-                        assert!(
-                            ledger.certs.pool_params.contains_key(&pool_id),
-                            "Shelley genesis delegates stake key {stake_cred_hex} to pool \
-                             {pool_id_hex}, which the genesis does not register"
-                        );
-                        ledger.seed_genesis_delegation(cred, pool_id);
-                    }
+                // Seed stake delegations. Before Conway each credential is also
+                // registered at a pointer, in the order of the list; the Conway
+                // `injectStakeCredentials` registers none.
+                for (index, (cred, pool_id)) in staking.stake.iter().enumerate() {
+                    // As cardano-node: `error $ delegationInvariantMsg`
+                    // (cardano-ledger `Shelley/Transition.hs` L299, L586).
+                    // `ShelleyGenesis::load_with_hash` has refused such a file;
+                    // this covers a genesis that was not loaded by it.
+                    assert!(
+                        ledger.certs.pool_params.contains_key(pool_id),
+                        "Shelley genesis delegates stake key {cred} to pool {pool_id}, \
+                         which the genesis does not register"
+                    );
+                    let pointer = (!starts_in_conway).then(|| genesis_stake_pointer(index));
+                    ledger.seed_genesis_delegation(cred.to_hash32_padded(), *pool_id, pointer);
                 }
             }
         }
@@ -12411,98 +12412,43 @@ fn chain_starts_in_conway(
     }
 }
 
-/// Parse a Shelley genesis pool entry into a `PoolRegistration`.
-///
-/// Returns `None` if the pool ID or VRF key hex is invalid.
-fn parse_genesis_pool(
-    pool_id_hex: &str,
+/// The registration of a Shelley genesis pool, under the key of its `staking.pools` entry.
+fn genesis_pool_registration(
+    pool_id: dugite_primitives::hash::Hash28,
     pool: &crate::genesis::ShelleyGenesisPool,
-) -> Option<dugite_ledger::state::PoolRegistration> {
-    use dugite_primitives::hash::{Hash28, Hash32};
+) -> dugite_ledger::state::PoolRegistration {
     use dugite_primitives::value::Lovelace;
-
-    let pool_id = Hash28::from_hex(pool_id_hex).ok()?;
-    let vrf_keyhash = Hash32::from_hex(&pool.public_key).ok()?;
-
-    // `margin` is a `UnitInterval`, read exactly (or refused) when the genesis is parsed.
-    let (margin_num, margin_den) = (pool.margin.numerator(), pool.margin.denominator());
-
-    let owners: Vec<Hash28> = pool
-        .owners
-        .iter()
-        .filter_map(|h| Hash28::from_hex(h).ok())
-        .collect();
-
-    // Build a minimal reward account from the JSON
-    let reward_account = parse_genesis_reward_account(&pool.reward_account);
-
-    Some(dugite_ledger::state::PoolRegistration {
+    dugite_ledger::state::PoolRegistration {
         pool_id,
-        vrf_keyhash,
+        vrf_keyhash: pool.vrf,
         pledge: Lovelace(pool.pledge),
         cost: Lovelace(pool.cost),
-        margin_numerator: margin_num,
-        margin_denominator: margin_den,
-        reward_account,
-        owners,
-        relays: Vec::new(),
-        metadata_url: None,
-        metadata_hash: None,
-    })
+        margin_numerator: pool.margin.numerator(),
+        margin_denominator: pool.margin.denominator(),
+        reward_account: pool.account_address.to_bytes(),
+        owners: pool.owners.iter().copied().collect(),
+        relays: pool.relays.iter().map(|r| r.to_ledger()).collect(),
+        metadata_url: pool.metadata.as_ref().map(|m| m.url.clone()),
+        metadata_hash: pool.metadata.as_ref().map(|m| m.hash.clone()),
+    }
 }
 
-/// Parse a genesis reward account JSON value into raw address bytes.
+/// The pointer of the `index`th genesis-staked credential, `indexToPtr` (cardano-ledger
+/// 95b369053fd3, `Shelley/Transition.hs` L276-296, `injectStakeCredentials`):
 ///
-/// The Shelley genesis format uses:
-/// ```json
-/// { "credential": { "keyHash": "hex" }, "network": "Testnet" }
+/// ```haskell
+/// certIxRange = fromIntegral (unCertIx maxBound) + 1 :: Int
+/// indexToPtr i =
+///   Ptr minBound (TxIx (fromIntegral (i `div` certIxRange))) (CertIx (fromIntegral (i `mod` certIxRange)))
 /// ```
-fn parse_genesis_reward_account(value: &serde_json::Value) -> Vec<u8> {
-    let network_byte: u8 = if value
-        .get("network")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Testnet")
-        == "Mainnet"
-    {
-        0xe1 // reward address header, mainnet
-    } else {
-        0xe0 // reward address header, testnet
-    };
-
-    let cred_hex = value
-        .get("credential")
-        .and_then(|c| c.get("keyHash").or_else(|| c.get("scriptHash")))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-
-    if let Ok(cred_bytes) = hex::decode(cred_hex) {
-        if cred_bytes.len() == 28 {
-            let mut addr = Vec::with_capacity(29);
-            addr.push(network_byte);
-            addr.extend_from_slice(&cred_bytes);
-            return addr;
-        }
+fn genesis_stake_pointer(index: usize) -> dugite_primitives::credentials::Pointer {
+    let cert_ix_range = usize::from(u16::MAX) + 1;
+    dugite_primitives::credentials::Pointer {
+        slot: 0,
+        // `fromIntegral` to `Word16`.
+        tx_index: u64::from((index / cert_ix_range) as u16),
+        cert_index: (index % cert_ix_range) as u64,
     }
-
-    Vec::new()
-}
-
-/// Parse a genesis stake delegation: credential hex → pool ID hex.
-fn parse_genesis_delegation(
-    stake_cred_hex: &str,
-    pool_id_hex: &str,
-) -> Option<(dugite_primitives::Hash32, dugite_primitives::hash::Hash28)> {
-    use dugite_primitives::hash::{Hash28, Hash32};
-
-    let pool_id = Hash28::from_hex(pool_id_hex).ok()?;
-    let cred_bytes = hex::decode(stake_cred_hex).ok()?;
-    if cred_bytes.len() != 28 {
-        return None;
-    }
-    // Pad 28-byte credential to 32 bytes (matching ledger convention)
-    let mut padded = [0u8; 32];
-    padded[..28].copy_from_slice(&cred_bytes);
-    Some((Hash32::from_bytes(padded), pool_id))
 }
 
 /// Compute the `BlockNo` of the block we are about to forge given the
@@ -14552,6 +14498,8 @@ mod genesis_stake_seed_tests;
 #[cfg(test)]
 mod genesis_startup_tests;
 #[cfg(test)]
+mod genesis_strictness_tests;
+#[cfg(test)]
 mod genesis_supply_restore_tests;
 #[cfg(test)]
 mod gsm_startup_tests;
@@ -14745,9 +14693,9 @@ mod tests {
             "systemStart": "2024-01-01T00:00:00Z", "activeSlotsCoeff": 0.05,
             "securityParam": 10, "epochLength": 500, "slotLength": 1,
             "maxLovelaceSupply": 45000000000000000, "maxKESEvolutions": 62,
-            "slotsPerKESPeriod": 129600, "updateQuorum": 5,
+            "slotsPerKESPeriod": 129600, "genDelegs": {{}}, "initialFunds": {{}}, "updateQuorum": 5,
             "protocolParams": {{
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": {{ "tag": "NeutralNonce" }}, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                 "poolDeposit": 777000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
                 "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
@@ -14755,11 +14703,12 @@ mod tests {
             }},
             "staking": {{ "pools": {{ "{}": {{
                 "cost": 340000000, "margin": 0.02, "metadata": null, "owners": [],
-                "pledge": 1, "publicKey": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
+                "pledge": 1, "poolId": "{}", "vrf": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
                 "relays": [],
-                "rewardAccount": {{ "credential": {{ "keyHash": "00000000000000000000000000000099" }}, "network": "Testnet" }}
+                "rewardAccount": {{ "credential": {{ "keyHash": "00000000000000000000000000000000000000000000000000000099" }}, "network": "Testnet" }}
             }} }}, "stake": {{}} }}
         }}"#,
+            genesis_pool.to_hex(),
             genesis_pool.to_hex()
         );
         let genesis: crate::genesis::ShelleyGenesis = serde_json::from_str(&json).unwrap();
@@ -18628,9 +18577,9 @@ mod tests {
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 5,
+            "genDelegs": {{}}, "initialFunds": {{}}, "updateQuorum": 5,
             "protocolParams": {{
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": {{ "tag": "NeutralNonce" }}, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                 "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
                 "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
@@ -18644,6 +18593,7 @@ mod tests {
                         "metadata": null,
                         "owners": ["{owner}"],
                         "pledge": 0,
+                        "poolId": "{pool_id}",
                         "vrf": "{vrf}",
                         "relays": [],
                         "accountAddress": {{

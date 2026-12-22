@@ -49,9 +49,9 @@ pub(super) fn shelley_genesis_json(pv_major: u64, security_param: u64) -> String
   "maxLovelaceSupply": 60000000000000000,
   "maxKESEvolutions": 62,
   "slotsPerKESPeriod": {SLOTS_PER_KES_PERIOD},
-  "updateQuorum": 2,
+  "genDelegs": {{}}, "initialFunds": {{}}, "updateQuorum": 2,
   "protocolParams": {{
-    "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 90112,
+    "extraEntropy": {{ "tag": "NeutralNonce" }}, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 90112,
     "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
     "poolDeposit": 500000000, "minPoolCost": 340000000, "eMax": 18,
     "nOpt": 500, "a0": 0.3, "rho": 0.003, "tau": 0.2,

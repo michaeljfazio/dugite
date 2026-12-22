@@ -59,7 +59,7 @@ mod genesis;
 use genesis::{AlonzoGenesis, ByronGenesis, ConwayGenesis, ShelleyGenesis};
 use libfuzzer_sys::fuzz_target;
 use serde_json::value::RawValue;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
@@ -377,12 +377,13 @@ fn check_ratio_fields(
     );
     // genesis staking pools' `margin :: UnitInterval`
     if let Some(pools) = raw_literal(text, &["staking", "pools"]) {
-        if let Ok(map) = serde_json::from_str::<HashMap<String, Box<RawValue>>>(&pools) {
-            for id in map.keys() {
+        if let Ok(map) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(&pools) {
+            // `ListMap` keeps the pools in ascending order of the raw key too.
+            for (i, id) in map.keys().enumerate() {
                 let got = s
                     .and_then(|g| g.staking.as_ref())
-                    .and_then(|st| st.pools.get(id))
-                    .map(|p| r(&p.margin));
+                    .and_then(|st| st.pools.iter().nth(i))
+                    .map(|(_, p)| r(&p.margin));
                 judge(
                     &["staking", "pools", id.as_str(), "margin"],
                     Unit,
