@@ -321,6 +321,16 @@ pub enum ProtocolError {
         /// Human-readable description of the violation.
         reason: String,
     },
+    /// The peer had the turn and sent no complete message within the time limit
+    /// of the state (Haskell's `ExceededTimeLimit`). Fatal to the connection.
+    ExceededTimeLimit {
+        /// Name of the mini-protocol.
+        protocol: &'static str,
+        /// The state the peer was to leave.
+        state: &'static str,
+        /// The time it had.
+        limit: std::time::Duration,
+    },
     /// KeepAlive response timed out repeatedly, indicating an unresponsive peer.
     ///
     /// After `consecutive_failures` consecutive pong timeouts (default threshold: 3),
@@ -417,6 +427,17 @@ impl fmt::Display for ProtocolError {
                     f,
                     "{protocol}: the peer replied with a transaction we did not ask for ({})",
                     tx_id.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                )
+            }
+            Self::ExceededTimeLimit {
+                protocol,
+                state,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "{protocol}: the peer sent nothing in state {state} for {} s",
+                    limit.as_secs()
                 )
             }
             Self::KeepAliveTimeout {

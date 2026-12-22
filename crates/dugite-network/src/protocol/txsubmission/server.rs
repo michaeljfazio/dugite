@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::recv_within;
 
 use super::{
     check_message_size, decode_message, encode_message, TxAdmission, TxIdAndSize,
@@ -32,6 +33,12 @@ const MAX_TX_IDS_PER_REQUEST: u16 = 10;
 /// it holds in each request, so `unacked` is empty when it asks and a request of
 /// [`MAX_TX_IDS_PER_REQUEST`] sits exactly on the limit.
 const MAX_UNACKED: usize = 10;
+
+/// How long the peer has to answer a non-blocking `MsgRequestTxIds`, and a
+/// `MsgRequestTxs`: `shortWait` in `timeLimitsTxSubmission2` (ouroboros-network
+/// 2.1.1.0 `TxSubmission2/Codec.hs` L78-88). `StInit` and a blocking `StTxIds`
+/// have no limit.
+const REPLY_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// TxSubmission2 server that requests transactions from remote peers.
 pub struct TxSubmissionServer;
@@ -158,7 +165,11 @@ impl TxSubmissionServer {
             channel.send(req).await.map_err(ProtocolError::from)?;
 
             // Receive reply
-            let reply_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+            let reply_bytes = if blocking {
+                channel.recv().await.map_err(ProtocolError::from)?
+            } else {
+                recv_within(channel, "TxSubmission2", "StTxIds", REPLY_TIME_LIMIT).await?
+            };
             check_message_size(TxSubmissionState::StTxIds { blocking }, reply_bytes.len())?;
             let reply = decode_message(&reply_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "TxSubmission2",
@@ -252,7 +263,8 @@ impl TxSubmissionServer {
                         encode_message(&TxSubmissionMessage::MsgRequestTxs(to_fetch.clone()));
                     channel.send(req_txs).await.map_err(ProtocolError::from)?;
 
-                    let txs_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+                    let txs_bytes =
+                        recv_within(channel, "TxSubmission2", "StTxs", REPLY_TIME_LIMIT).await?;
                     check_message_size(TxSubmissionState::StTxs, txs_bytes.len())?;
                     let txs_reply =
                         decode_message(&txs_bytes).map_err(|e| ProtocolError::CborDecode {

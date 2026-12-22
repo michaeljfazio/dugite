@@ -5,6 +5,7 @@
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::recv_within;
 
 use super::{decode_message, encode_message, KeepAliveMessage};
 
@@ -20,6 +21,10 @@ use super::{decode_message, encode_message, KeepAliveMessage};
 /// Value: 10 pings/min × 60 min × 24 h = 14,400 per day.  We allow 10× that
 /// (144,000) so a stuck but non-malicious peer is not unfairly disconnected.
 const MAX_PINGS_PER_SESSION: u64 = 144_000;
+
+/// How long the client has for its next message: `timeLimitsKeepAlive`
+/// `SingClient = Just 97` (ouroboros-network 2.1.1.0 `KeepAlive/Codec.hs` L114).
+const CLIENT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(97);
 
 /// KeepAlive server that echoes ping cookies.
 pub struct KeepAliveServer;
@@ -41,7 +46,8 @@ impl KeepAliveServer {
         );
 
         loop {
-            let msg_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+            let msg_bytes =
+                recv_within(channel, "KeepAlive", "StClient", CLIENT_TIME_LIMIT).await?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "KeepAlive",
                 reason: e,

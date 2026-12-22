@@ -92,6 +92,36 @@ impl MuxChannel {
             .map_err(|_| MuxError::ChannelClosed)
     }
 
+    /// Wait until the peer has sent something on this channel, and keep it for
+    /// [`Self::recv`]: the moment network-mux starts a `StartOnDemand`
+    /// responder. Cancel-safe.
+    pub async fn wait_for_data(&mut self) -> Result<(), MuxError> {
+        if self.reassembly_buf.is_empty() {
+            self.read_chunk().await?;
+        }
+        Ok(())
+    }
+
+    /// Append the next chunk from ingress to the reassembly buffer.
+    async fn read_chunk(&mut self) -> Result<(), MuxError> {
+        let chunk = self.ingress_rx.recv().await.ok_or(MuxError::BearerClosed)?;
+        // Decrement the shared byte counter now that we have consumed this
+        // chunk from the channel. This unblocks the IngressTask from sending
+        // more data without triggering a false overrun.
+        self.bytes_in_flight
+            .fetch_sub(chunk.len(), Ordering::Relaxed);
+        self.reassembly_buf.extend_from_slice(&chunk);
+        // Check buffer limit to prevent unbounded growth from malformed data
+        if self.reassembly_buf.len() > self.ingress_limit {
+            return Err(MuxError::IngressQueueOverrun {
+                protocol_id: self.protocol_id,
+                bytes: self.reassembly_buf.len(),
+                limit: self.ingress_limit,
+            });
+        }
+        Ok(())
+    }
+
     /// Receive a complete CBOR message from the multiplexer.
     ///
     /// Blocks until a complete CBOR data item has been assembled from ingress
@@ -112,25 +142,7 @@ impl MuxChannel {
             }
 
             // Need more data — read next chunk from ingress
-            match self.ingress_rx.recv().await {
-                Some(chunk) => {
-                    // Decrement the shared byte counter now that we have consumed
-                    // this chunk from the channel. This unblocks the IngressTask
-                    // from sending more data without triggering a false overrun.
-                    self.bytes_in_flight
-                        .fetch_sub(chunk.len(), Ordering::Relaxed);
-                    self.reassembly_buf.extend_from_slice(&chunk);
-                    // Check buffer limit to prevent unbounded growth from malformed data
-                    if self.reassembly_buf.len() > self.ingress_limit {
-                        return Err(MuxError::IngressQueueOverrun {
-                            protocol_id: self.protocol_id,
-                            bytes: self.reassembly_buf.len(),
-                            limit: self.ingress_limit,
-                        });
-                    }
-                }
-                None => return Err(MuxError::BearerClosed),
-            }
+            self.read_chunk().await?;
         }
     }
 

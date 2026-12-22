@@ -33,6 +33,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -408,6 +409,36 @@ pub struct PeerConnection {
     /// Server protocol tasks (ChainSync, BlockFetch, TxSubmission2, KeepAlive, PeerSharing responders).
     /// Always populated — server protocols run on all connections so remote peers can pull blocks.
     server_tasks: Vec<(&'static str, JoinHandle<()>, CancellationToken)>,
+
+    /// What the peer does with the connection.
+    remote_use: Arc<watch::Sender<RemoteUse>>,
+
+    /// Our governor has taken this connection: we dialled it, or promoted the
+    /// peer to hot on it (`acquireOutboundConnection` in Haskell). It is then
+    /// the governor's to give up, whether or not the peer uses it.
+    pub(crate) in_our_use: bool,
+}
+
+/// What the peer does with a connection, as the inbound governor counts it
+/// (ouroboros-network 2.1.1.0 `InboundGovernor.hs` `inboundGovernorMuxTracer`):
+/// a responder runs from its start, on the first bytes the peer sends, to its
+/// clean end.
+struct RemoteUse {
+    running: usize,
+    /// How many times the peer has started a responder.
+    starts: u64,
+    /// Since when `running` is 0 (`RemoteIdle`, the initial state).
+    idle_since: tokio::time::Instant,
+}
+
+impl RemoteUse {
+    fn new() -> Arc<watch::Sender<Self>> {
+        Arc::new(watch::Sender::new(Self {
+            running: 0,
+            starts: 0,
+            idle_since: tokio::time::Instant::now(),
+        }))
+    }
 }
 
 impl Drop for PeerConnection {
@@ -691,6 +722,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: true,
         })
     }
 
@@ -893,6 +926,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: false,
         })
     }
 
@@ -1194,6 +1229,9 @@ impl PeerConnection {
             ),
         ];
 
+        // The peer's idle time counts from when it can be served.
+        self.remote_use
+            .send_modify(|remote| remote.idle_since = tokio::time::Instant::now());
         for (label, protocol_id, factory, channel) in specs {
             let channel = channel.ok_or(PeerConnectionError::ChannelUnavailable(label))?;
             let task_token = self.server_cancel.child_token();
@@ -1207,6 +1245,7 @@ impl PeerConnection {
                 self.cancel.clone(),
                 self.mux_handle.abort_handle(),
                 self.addr,
+                Arc::clone(&self.remote_use),
             );
             self.server_tasks.push((label, handle, task_token));
         }
@@ -1241,14 +1280,53 @@ impl PeerConnection {
         conn_cancel: CancellationToken,
         mux_abort: tokio::task::AbortHandle,
         addr: SocketAddr,
+        remote_use: Arc<watch::Sender<RemoteUse>>,
     ) -> JoinHandle<()> {
+        let mut any_started = remote_use.subscribe();
         tokio::spawn(async move {
             let mut channel = initial_channel;
             let mut window_start = Instant::now();
             let mut restarts_in_window: u32 = 0;
+            // The starts KeepAlive has seen: none, even if another responder
+            // has started before this task first runs.
+            let mut seen = 0;
 
             loop {
-                match (factory)(channel, task_token.clone()).await {
+                // Responders start on demand (cardano-diffusion 1.4.1.0
+                // `NodeToNode.hs` L268-335): on the peer's first bytes, and
+                // KeepAlive, a `StartOnDemandAny`, also when any other one
+                // starts. A time limit on the peer's first message therefore
+                // does not run while the peer runs nothing.
+                let on_any = protocol_id == PROTOCOL_N2N_KEEPALIVE;
+                let by_peer = tokio::select! {
+                    biased;
+                    _ = task_token.cancelled() => return,
+                    data = channel.wait_for_data() => {
+                        if let Err(e) = data {
+                            debug!(%addr, protocol = label, error = %e, "connection closed");
+                            conn_cancel.cancel();
+                            mux_abort.abort();
+                            return;
+                        }
+                        true
+                    }
+                    () = async {
+                        let _ = any_started.wait_for(|remote| remote.starts != seen).await;
+                    }, if on_any => false,
+                };
+                remote_use.send_modify(|remote| {
+                    remote.running += 1;
+                    remote.starts += u64::from(by_peer);
+                });
+                let outcome = (factory)(channel, task_token.clone()).await;
+                remote_use.send_modify(|remote| {
+                    remote.running -= 1;
+                    if remote.running == 0 {
+                        remote.idle_since = tokio::time::Instant::now();
+                    }
+                    seen = remote.starts;
+                });
+                match outcome {
                     ServerProtocolOutcome::Cancelled => {
                         debug!(%addr, protocol = label, "server protocol cancelled");
                         return;
@@ -1400,6 +1478,13 @@ impl PeerConnection {
         // Abort the mux task (drops the bearer, closing the TCP connection).
         self.mux_handle.abort();
         let _ = (&mut self.mux_handle).await;
+    }
+
+    /// Whether neither side uses this connection, and the peer has not for
+    /// `idle_timeout`.
+    pub(crate) fn unused_for(&self, idle_timeout: Duration) -> bool {
+        let remote = self.remote_use.borrow();
+        !self.in_our_use && remote.running == 0 && remote.idle_since.elapsed() >= idle_timeout
     }
 
     /// Check if the underlying mux is still running.
@@ -1563,6 +1648,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: direction == PeerConnectionDirection::Outbound,
         }
     }
 
@@ -1630,6 +1717,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: true,
         }
     }
 
@@ -1699,6 +1788,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: false,
         }
     }
 
@@ -1793,6 +1884,8 @@ impl PeerConnection {
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
+            remote_use: RemoteUse::new(),
+            in_our_use: direction == PeerConnectionDirection::Outbound,
         }
     }
 }
