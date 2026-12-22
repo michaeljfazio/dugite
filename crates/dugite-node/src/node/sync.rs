@@ -2432,7 +2432,10 @@ impl Node {
                 .unwrap_or(dugite_primitives::hash::Hash32::ZERO)
         };
         // The header check needs the views of the epochs before the tip's too, which
-        // only a ledger in them can give.
+        // only a ledger in them can give. The chunk replay before this one has
+        // published the state we start from. It is published here too, so that the
+        // views do not depend on that call: without the first epoch's, an honest
+        // peer that forks there would wait.
         let mut published_epoch = {
             let ls = self.ledger_state.read().await;
             self.header_shadow.publish(&ls);
