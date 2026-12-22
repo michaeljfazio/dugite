@@ -232,6 +232,28 @@ pub(crate) fn txsubmission_server_task(
     })
 }
 
+/// The PeerSharing responder of a connection without PeerSharing. cardano-node
+/// does not have the mini-protocol there (cardano-diffusion 1.4.1.0
+/// `NodeToNode.hs` L324-333), and its mux ends the connection on the first
+/// bytes for it (`UnknownMiniProtocol`, `Network/Mux/Ingress.hs` L130). This
+/// one fails on the first message, which ends the connection too.
+fn peersharing_not_agreed() -> ServerProtocolTaskFn {
+    Arc::new(|mut channel, cancel| {
+        Box::pin(async move {
+            tokio::select! {
+                message = channel.recv() => match message {
+                    Ok(_) => ServerProtocolOutcome::Failed(
+                        "peer sharing was not agreed on".to_string(),
+                    ),
+                    // The connection ended.
+                    Err(_) => ServerProtocolOutcome::Cancelled,
+                },
+                _ = cancel.cancelled() => ServerProtocolOutcome::Cancelled,
+            }
+        })
+    })
+}
+
 /// The N2N KeepAlive responder.
 pub(crate) fn keepalive_server_task(addr: SocketAddr) -> ServerProtocolTaskFn {
     Arc::new(move |mut channel, cancel: CancellationToken| {
@@ -1973,6 +1995,7 @@ impl ConnectionLifecycleManager {
         if !self.has_any_to(addr) {
             peer_manager.peer_connected(&addr, ConnectionDirection::Outbound);
         }
+        peer_manager.inner.peer_reached(&addr);
 
         // Start the PeerSharing client task for this warm connection.
         // The channel is taken from `conn` here; subsequent requests arrive
@@ -2149,6 +2172,7 @@ impl ConnectionLifecycleManager {
         if !self.has_any_to(addr) {
             peer_manager.peer_connected(&addr, ConnectionDirection::Outbound);
         }
+        peer_manager.inner.peer_reached(&addr);
 
         // Start the PeerSharing client task.
         let cancel = conn.cancel_token().clone();
@@ -4771,32 +4795,23 @@ impl ConnectionLifecycleManager {
 
     /// Create the PeerSharing server task closure.
     ///
-    /// Reads connected peer addresses from the shared peer manager and serves
-    /// them to downstream peers in response to `MsgShareRequest`.
-    ///
-    /// Only peers that are advertisable are included in the response. Peers in
-    /// local root topology groups with `advertise: false` are excluded, matching
-    /// Haskell's `NodeToNodeVersion` peer sharing filter that respects the
-    /// `LocalRootPeers` `advertise` field (see `Ouroboros.Network.PeerSelection.State`).
+    /// Each `MsgShareRequest` is answered with the peers that may be shared at
+    /// that moment ([`NodePeerManager::peers_to_share`]).
     fn make_peersharing_server_task(&self, addr: SocketAddr) -> ServerProtocolTaskFn {
         let peer_manager = self.peer_manager_for_servers.clone();
 
         Arc::new(move |mut channel, cancel: CancellationToken| {
             let peer_manager = peer_manager.clone();
             Box::pin(async move {
-                // Snapshot only advertisable connected peer addresses at task start.
-                // Peers in local root groups with `advertise: false` are excluded so
-                // private relays or block producers are never leaked to the network.
-                let peers: Vec<SocketAddr> = {
-                    let pm = peer_manager.read().await;
-                    pm.connected_peer_addrs()
-                        .into_iter()
-                        .filter(|a| pm.is_advertisable(a))
-                        .filter(|a| !crate::node::networking::is_non_public_ip(a.ip()))
-                        .collect()
+                let share = |amount| {
+                    let peer_manager = peer_manager.clone();
+                    async move {
+                        let pm = peer_manager.read().await;
+                        pm.peers_to_share(amount, std::time::Instant::now())
+                    }
                 };
                 tokio::select! {
-                    result = dugite_network::protocol::peersharing::server::PeerSharingServer::run(&mut channel, &peers) => {
+                    result = dugite_network::protocol::peersharing::server::PeerSharingServer::run(&mut channel, share) => {
                         match result {
                             Ok(()) => {
                                 debug!(%addr, "peersharing server: client done");
@@ -4834,7 +4849,11 @@ impl ConnectionLifecycleManager {
         let bf = self.make_blockfetch_server_task(addr);
         let tx = self.make_txsubmission_server_task(addr);
         let ka = self.make_keepalive_server_task(addr);
-        let ps = self.make_peersharing_server_task(addr);
+        let ps = if conn.peer_sharing {
+            self.make_peersharing_server_task(addr)
+        } else {
+            peersharing_not_agreed()
+        };
         conn.start_server_protocols(cs, bf, tx, ka, ps)
     }
 
@@ -4948,7 +4967,8 @@ impl ConnectionLifecycleManager {
         // `InitiatorOnly`) must NEVER receive an unsolicited `MsgKeepAlive` —
         // that peer's minimal client has no responder logic and #1102's
         // reproduction showed it resets the connection.
-        if conn.negotiated_duplex {
+        let duplex = conn.negotiated_duplex;
+        if duplex {
             let keepalive_fn = self.make_keepalive_task(addr);
             conn.start_warm_protocols(keepalive_fn)?;
         } else {
@@ -4968,6 +4988,10 @@ impl ConnectionLifecycleManager {
             info!(%cid, "duplex pair established (existing connection to peer)");
         } else {
             peer_manager.peer_connected(&addr, ConnectionDirection::Inbound);
+            // It listens where the topology says it does, and serves us.
+            if duplex && peer_manager.is_local_root(&addr) {
+                peer_manager.inner.peer_reached(&addr);
+            }
         }
 
         // Start the PeerSharing client task for inbound duplex connections.
@@ -7753,6 +7777,13 @@ pub(crate) mod tests {
             false,
         )
         .await
+    }
+
+    /// The peer manager that the servers of `lc` read.
+    pub(crate) fn servers_peer_manager(
+        lc: &ConnectionLifecycleManager,
+    ) -> Arc<RwLock<NodePeerManager>> {
+        lc.peer_manager_for_servers.clone()
     }
 
     /// A lifecycle manager whose ChainSync client runs on these stores and

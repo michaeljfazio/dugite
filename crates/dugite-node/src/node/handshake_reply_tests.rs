@@ -111,7 +111,16 @@ async fn propose(msg: &[u8]) -> (TcpStream, std::io::Result<Vec<u8>>, Accepted) 
 }
 
 /// As [`propose`], doing `then` with the result at once.
-pub(super) async fn propose_then<R>(
+async fn propose_then<R>(
+    msg: &[u8],
+    then: impl FnOnce(Accepted) -> R,
+) -> (TcpStream, std::io::Result<Vec<u8>>, R) {
+    propose_to(false, msg, then).await
+}
+
+/// As [`propose_then`]; `peer_sharing` is our side's.
+pub(super) async fn propose_to<R>(
+    peer_sharing: bool,
     msg: &[u8],
     then: impl FnOnce(Accepted) -> R,
 ) -> (TcpStream, std::io::Result<Vec<u8>>, R) {
@@ -126,7 +135,8 @@ pub(super) async fn propose_then<R>(
         },
         async {
             let (stream, peer) = listener.accept().await.unwrap();
-            then(PeerConnection::accept(stream, peer, u64::from(MAGIC), false, false).await)
+            let magic = u64::from(MAGIC);
+            then(PeerConnection::accept(stream, peer, magic, false, peer_sharing).await)
         }
     );
     (stream, reply, accepted)

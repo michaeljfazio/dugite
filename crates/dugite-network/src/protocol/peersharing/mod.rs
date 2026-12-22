@@ -57,9 +57,15 @@ pub fn encode_message(msg: &PeerSharingMessage) -> Vec<u8> {
         PeerSharingMessage::MsgSharePeers(addrs) => {
             enc.array(2).expect("infallible");
             enc.u64(TAG_SHARE_PEERS).expect("infallible");
-            enc.array(addrs.len() as u64).expect("infallible");
-            for addr in addrs {
-                encode_address(&mut enc, addr);
+            // As cardano-node's `encodeListWith`: only an empty list has a length.
+            if addrs.is_empty() {
+                enc.array(0).expect("infallible");
+            } else {
+                enc.begin_array().expect("infallible");
+                for addr in addrs {
+                    encode_address(&mut enc, addr);
+                }
+                enc.end().expect("infallible");
             }
         }
         PeerSharingMessage::MsgDone => {
@@ -136,12 +142,21 @@ pub fn decode_message(data: &[u8]) -> Result<PeerSharingMessage, String> {
 }
 
 /// Encode a socket address as CBOR: `[0, ipv4, port]` or `[1, w0, w1, w2, w3, port]`.
+///
+/// `ipv4` is Haskell's `HostAddress` as it stands in memory
+/// (`encodeRemoteAddress`, ouroboros-network 2.1.1.0 `PeerSharing/Codec.hs`
+/// L29-43): the address in network byte order, read as a word of the host. The
+/// peers run on little-endian machines, where the first octet is the lowest
+/// byte: `1.2.3.4` = `0x04030201`. We write and read that order on every
+/// platform, and not the order of our own host, because it is what the peers
+/// use. The IPv6 words are plain numbers.
 fn encode_address(enc: &mut Encoder<&mut Vec<u8>>, addr: &SocketAddr) {
     match addr.ip() {
         IpAddr::V4(ip) => {
             enc.array(3).expect("infallible");
             enc.u8(0).expect("infallible"); // IPv4 tag
-            enc.u32(u32::from(ip)).expect("infallible");
+            enc.u32(u32::from_le_bytes(ip.octets()))
+                .expect("infallible");
             enc.u16(addr.port()).expect("infallible");
         }
         IpAddr::V6(ip) => {
@@ -171,7 +186,7 @@ fn decode_address(dec: &mut Decoder<'_>) -> Result<SocketAddr, String> {
             // IPv4: u32 + port
             let ip_u32 = dec.u32().map_err(|e| e.to_string())?;
             let port = dec.u16().map_err(|e| e.to_string())?;
-            let ip = Ipv4Addr::from(ip_u32);
+            let ip = Ipv4Addr::from(ip_u32.to_le_bytes());
             Ok(SocketAddr::new(IpAddr::V4(ip), port))
         }
         1 => {
@@ -329,6 +344,54 @@ mod tests {
         let encoded = encode_message(&msg);
         let decoded = decode_message(&encoded).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    /// `1.2.3.4:3001` and `[2001:db8::1]:3001`, encoded by hand after
+    /// ouroboros-network 2.1.1.0. No bytes of a running cardano-node were
+    /// compared.
+    ///
+    /// The list has no length (`encodeListWith`, `Protocol/PeerSharing/Codec.hs`
+    /// L81-84). An IPv4 address is the raw `HostAddress` word, whose first octet
+    /// is the lowest byte on a little-endian host; the IPv6 words are the same
+    /// on every host (`encodeRemoteAddress`, `PeerSelection/PeerSharing/Codec.hs`
+    /// L29-43).
+    #[test]
+    fn msg_share_peers_is_encoded_as_by_cardano_node() {
+        #[rustfmt::skip]
+        let wire = [
+            0x82, 0x01, 0x9f,
+            0x83, 0x00, 0x1a, 0x04, 0x03, 0x02, 0x01, 0x19, 0x0b, 0xb9,
+            0x86, 0x01, 0x1a, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x01, 0x19, 0x0b, 0xb9,
+            0xff,
+        ];
+        let msg = PeerSharingMessage::MsgSharePeers(vec![
+            "1.2.3.4:3001".parse().unwrap(),
+            "[2001:db8::1]:3001".parse().unwrap(),
+        ]);
+        assert_eq!(decode_message(&wire).unwrap(), msg);
+        assert_eq!(encode_message(&msg), wire);
+    }
+
+    /// Only an empty list has a length (`encodeListWith _ [] = encodeListLen 0`).
+    #[test]
+    fn an_empty_msg_share_peers_is_encoded_as_by_cardano_node() {
+        let msg = PeerSharingMessage::MsgSharePeers(vec![]);
+        assert_eq!(encode_message(&msg), [0x82, 0x01, 0x80]);
+        assert_eq!(decode_message(&[0x82, 0x01, 0x80]).unwrap(), msg);
+    }
+
+    /// `127.0.0.1` from cardano-node is the word `0x0100007f`. Read the other
+    /// way round it is `1.0.0.127`, which the address filter lets through.
+    #[test]
+    fn a_loopback_address_from_cardano_node_is_not_routable() {
+        let wire = [
+            0x82, 0x01, 0x81, 0x83, 0x00, 0x1a, 0x01, 0x00, 0x00, 0x7f, 0x19, 0x0b, 0xb9,
+        ];
+        let PeerSharingMessage::MsgSharePeers(peers) = decode_message(&wire).unwrap() else {
+            panic!("not MsgSharePeers");
+        };
+        assert_eq!(peers, ["127.0.0.1:3001".parse().unwrap()]);
+        assert!(!is_routable(&peers[0].ip()));
     }
 
     #[test]

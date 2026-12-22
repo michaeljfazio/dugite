@@ -68,6 +68,10 @@ pub struct HandshakeResult {
     /// `.claude/agent-memory/cardano-haskell-oracle/n2n-diffusionmode-dataflow-duplex-gating.md`
     /// and `#1102`/`#1105`.
     pub negotiated_initiator_only: Option<bool>,
+    /// Whether peer sharing was agreed on: it is on at both ends
+    /// (`acceptableVersion`). If not, the connection has no PeerSharing.
+    /// `false` where [`Self::negotiated_initiator_only`] is `None`.
+    pub negotiated_peer_sharing: bool,
 }
 
 // ─── CBOR Message Tags ───
@@ -169,6 +173,7 @@ pub async fn run_n2n_handshake_server(
                         simultaneous_open: false,
                         query: true,
                         negotiated_initiator_only: Some(accepted.initiator_only),
+                        negotiated_peer_sharing: accepted.peer_sharing,
                     });
                 }
                 // #1104: MsgAcceptVersion must carry the NEGOTIATED
@@ -190,6 +195,7 @@ pub async fn run_n2n_handshake_server(
                     simultaneous_open: false,
                     query: false,
                     negotiated_initiator_only: Some(accepted.initiator_only),
+                    negotiated_peer_sharing: accepted.peer_sharing,
                 });
             } else {
                 // Magic mismatch — use Refused (tag 2) with the matched version and a reason string
@@ -277,6 +283,7 @@ pub async fn run_n2c_handshake_server(
                         query: true,
                         // N2C has no diffusion-mode/DataFlow concept.
                         negotiated_initiator_only: None,
+                        negotiated_peer_sharing: false,
                     });
                 }
                 // #1104: send the NEGOTIATED (accepted) version_data, not our
@@ -298,6 +305,7 @@ pub async fn run_n2c_handshake_server(
                     query: false,
                     // N2C has no diffusion-mode/DataFlow concept.
                     negotiated_initiator_only: None,
+                    negotiated_peer_sharing: false,
                 });
             } else {
                 // Magic mismatch — use Refused (tag 2); wire-encode the version number
@@ -795,13 +803,12 @@ fn decode_handshake_response(
             let version = dec
                 .u16()
                 .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-            // #880: re-validate the responder's network magic instead of
-            // discarding the accepted version_data. A peer that accepts with a
-            // mismatched magic is on a different network; reject at handshake
-            // rather than relying on later block validation to catch it. The
-            // accepted version is one we support, so its version_data has our
-            // shape and decodes cleanly; tolerate a decode failure (older shape)
-            // since magic was already asserted at propose time.
+            // #880: a peer that accepts with another network magic is on another
+            // network. Data that does not decode ends the handshake too, as it
+            // would hide the magic: `handshakeClientPeer` gives
+            // `HandshakeDecodeError` (ouroboros-network 2.1.1.0
+            // `Protocol/Handshake/Client.hs` L154-159). In every version we
+            // propose the data has the one shape `N2NVersionData` decodes.
             //
             // #1104 established that a real Handshake responder (dugite's own
             // server, and — per the driver read pinned in
@@ -809,21 +816,26 @@ fn decode_handshake_response(
             // real cardano-node) sends the AGREED (already-negotiated) data in
             // MsgAcceptVersion, never a raw echo. So `their_data` decoded here
             // already IS the negotiated value — no need to re-run `accept()`.
-            let mut negotiated_initiator_only = None;
-            if let Ok(their_data) = N2NVersionData::decode(&mut dec) {
-                if their_data.network_magic != our_data.network_magic {
-                    return Err(HandshakeError::NetworkMagicMismatch {
-                        ours: our_data.network_magic,
-                        theirs: their_data.network_magic,
-                    });
+            let their_data = N2NVersionData::decode(&mut dec).map_err(|e| {
+                HandshakeError::UndecodableVersionData {
+                    version,
+                    reason: e.to_string(),
                 }
-                negotiated_initiator_only = Some(their_data.initiator_only);
+            })?;
+            if their_data.network_magic != our_data.network_magic {
+                return Err(HandshakeError::NetworkMagicMismatch {
+                    ours: our_data.network_magic,
+                    theirs: their_data.network_magic,
+                });
             }
             Ok(HandshakeResult {
                 version,
                 simultaneous_open: false,
                 query: false,
-                negotiated_initiator_only,
+                negotiated_initiator_only: Some(their_data.initiator_only),
+                // Not what the responder says alone: `handshakeClientPeer`
+                // applies `acceptableVersion` to its answer once more.
+                negotiated_peer_sharing: our_data.peer_sharing && their_data.peer_sharing,
             })
         }
         MSG_QUERY_REPLY => {
@@ -847,13 +859,10 @@ fn decode_handshake_response(
                 let version = dec
                     .u16()
                     .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-                if n2n::N2N_VERSIONS.contains(&version) {
-                    // Skip the version_data of a known version.
-                    let _ = N2NVersionData::decode(&mut dec);
-                } else {
-                    dec.skip()
-                        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-                }
+                // Not decoded, so that bad data of one version does not lose the
+                // others (`decodeQueryResult` keeps a result for each).
+                dec.skip()
+                    .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
                 their_versions.insert(version);
             }
             let version = n2n::N2N_VERSIONS
@@ -868,6 +877,7 @@ fn decode_handshake_response(
                 // A query-mode reply enumerates the peer's version table; no
                 // connection was actually negotiated.
                 negotiated_initiator_only: None,
+                negotiated_peer_sharing: false,
             })
         }
         MSG_REFUSE => Err(decode_refuse_reason(&mut dec)),
@@ -891,6 +901,7 @@ fn decode_handshake_response(
                             simultaneous_open: true,
                             query: false,
                             negotiated_initiator_only: Some(accepted.initiator_only),
+                            negotiated_peer_sharing: accepted.peer_sharing,
                         });
                     }
                     // Magic mismatch on a matching version — reject
@@ -950,6 +961,7 @@ fn decode_handshake_response_n2c(
                 query: false,
                 // N2C has no diffusion-mode/DataFlow concept.
                 negotiated_initiator_only: None,
+                negotiated_peer_sharing: false,
             })
         }
         MSG_REFUSE => Err(decode_refuse_reason(&mut dec)),
@@ -963,6 +975,20 @@ fn decode_handshake_response_n2c(
 mod tests {
     use super::*;
     use crate::protocol::PROTOCOL_HANDSHAKE;
+
+    /// A responder that accepts with peer sharing on, although we proposed it
+    /// off, does not turn it on: `handshakeClientPeer` applies
+    /// `acceptableVersion` to the answer (ouroboros-network 2.1.1.0
+    /// `Protocol/Handshake/Client.hs` L161-168).
+    #[test]
+    fn the_responder_alone_does_not_agree_on_peer_sharing() {
+        for (ours, theirs) in [(true, true), (true, false), (false, true), (false, false)] {
+            let answer = encode_accept_version_n2n(14, &N2NVersionData::new(2, false, theirs));
+            let result = decode_handshake_response(&answer, &N2NVersionData::new(2, false, ours));
+            let agreed = result.unwrap().negotiated_peer_sharing;
+            assert_eq!(agreed, ours && theirs, "ours {ours}, theirs {theirs}");
+        }
+    }
 
     /// #880: query mode — the responder answers a query-mode proposal with
     /// MsgQueryReply (tag 3, the version table), and the client decodes it as a
@@ -1009,6 +1035,58 @@ mod tests {
         // Sanity: a matching magic still accepts.
         let ok = encode_accept_version_n2n(n2n::N2N_VERSIONS[0], &ours);
         assert!(decode_handshake_response(&ok, &ours).is_ok());
+    }
+
+    /// `MsgAcceptVersion` with version 14 and this version data.
+    fn accept_v14(version_data: &[u8]) -> Vec<u8> {
+        [&[0x83, 0x01, 0x0e][..], version_data].concat()
+    }
+
+    /// Version data that does not decode ends the handshake: it can hide that
+    /// the peer is on another network (ouroboros-network 2.1.1.0
+    /// `Protocol/Handshake/Client.hs` L154-159).
+    #[test]
+    fn accept_version_with_undecodable_data_is_rejected() {
+        let ours = N2NVersionData::new(2, false, true);
+        for (version_data, what) in [
+            (&[0x84, 0x02, 0xf4, 0x02, 0xf4][..], "peerSharing 2"),
+            (
+                &[0x84, 0x01, 0xf4, 0x02, 0xf4][..],
+                "peerSharing 2, magic 1",
+            ),
+            (&[0x82, 0x02, 0xf4][..], "two fields, as before version 11"),
+            (&[][..], "none"),
+        ] {
+            let result = decode_handshake_response(&accept_v14(version_data), &ours);
+            assert!(
+                matches!(
+                    result,
+                    Err(HandshakeError::UndecodableVersionData { version: 14, .. })
+                ),
+                "{what}: {result:?}"
+            );
+        }
+
+        // The same bytes with peerSharing 1: only the magic decides.
+        let answer = |magic| accept_v14(&[0x84, magic, 0xf4, 0x01, 0xf4]);
+        assert!(decode_handshake_response(&answer(2), &ours).is_ok());
+        assert!(matches!(
+            decode_handshake_response(&answer(1), &ours),
+            Err(HandshakeError::NetworkMagicMismatch { ours: 2, theirs: 1 })
+        ));
+    }
+
+    /// Bad version data of one version in a `MsgQueryReply` leaves the others
+    /// readable.
+    #[test]
+    fn query_reply_with_undecodable_data_is_read_to_the_end() {
+        let bad = [0x84, 0x02, 0xf4, 0x02, 0xf4];
+        let good = [0x84, 0x02, 0xf4, 0x01, 0xf4];
+        let reply = [&[0x82, 0x03, 0xa2, 0x0e][..], &bad, &[0x0f], &good].concat();
+        let result = decode_handshake_response(&reply, &N2NVersionData::new(2, false, true));
+        let result = result.unwrap();
+        assert!(result.query);
+        assert_eq!(result.version, 15);
     }
 
     #[test]

@@ -242,10 +242,10 @@ The `DiffusionMode` config field controls how the node participates in the netwo
 
 ### Peer Sharing
 
-The PeerSharing mini-protocol enables gossip-based peer discovery. When enabled, the node exchanges addresses of known routable peers with connected peers.
+The PeerSharing mini-protocol enables gossip-based peer discovery. The node answers peers that ask for addresses, if both sides have it enabled: they agree on it in the handshake. A peer that asks without that agreement is disconnected. The node does not ask for addresses itself yet.
 
 Peer sharing behaviour is auto-configured by default:
-- **Relays** — Peer sharing is enabled, allowing the node to both request and serve peer addresses.
+- **Relays** — Peer sharing is enabled, and the node serves peer addresses.
 - **Block producers** — Peer sharing is disabled (when `--shelley-kes-key` is provided) to avoid leaking the BP's network position.
 
 Override with the `PeerSharing` config field (`true`/`false`) if needed.
@@ -254,6 +254,24 @@ The setting also feeds the Genesis Honest-Availability-Assumption: a node with p
 no ledger peers and no bootstrap peers is `LocalRootsOnly`, and is trusted while every outbound
 peer it has established is a `trustable` local root (see
 [Genesis support](genesis-support.md)).
+
+Each request is answered with at most 10 addresses, the same ones for about 14 minutes. Only
+peers that the node has reached itself, and that have not failed since, are shared:
+
+- Local roots with `advertise: true`. One that dialled this node from the address in the topology
+  counts as reached.
+- Peers that are in no other source: those learned from other peers, of which there are none until
+  the node asks for addresses, and those that first dialled this node, once it has reached them.
+
+Local roots with `advertise: false`, bootstrap peers and ledger peers are not shared, nor are peers
+that only dialled this node. Unlike cardano-node, public roots are not shared even with
+`advertise: true`.
+
+`advertise: false` hides the IP address of the local root at every port, except for a local root
+with `advertise: true` at exactly that address and port. A `SIGHUP` changes the flags at once. An
+address stays hidden after the root is taken out of the topology or its name moves to another
+address, until a restart. While the name of a hidden local root has not resolved yet, only
+local roots with `advertise: true` are shared, because any other peer could be the hidden one.
 
 The PeerSharing protocol filters out non-routable addresses (RFC1918, CGNAT, loopback, link-local, IPv6 ULA) before sharing.
 

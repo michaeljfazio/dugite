@@ -21,7 +21,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 
 use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleManager};
-use super::handshake_reply_tests::{frame, n2n_data, proposal, propose_then, MAGIC};
+use super::handshake_reply_tests::{frame, n2n_data, proposal, propose_to, MAGIC};
 use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::{PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn};
 use crate::config::{AcceptedConnectionsLimit, NodeConfig};
@@ -404,7 +404,6 @@ fn neighbour(peer: SocketAddr) -> LocalRootGroupInfo {
         warm_valency: 1,
         diffusion_mode: None,
         behind_firewall: false,
-        advertise: false,
         trustable: true,
     }
 }
@@ -497,11 +496,23 @@ struct RawPeer {
     received: mpsc::UnboundedReceiver<(u16, Vec<u8>)>,
 }
 
+impl RawPeer {
+    async fn ping(&mut self) {
+        self.write.send(frame(KEEPALIVE, &PING)).unwrap();
+        let pong = tokio::time::timeout(Duration::from_secs(20), self.received.recv());
+        let pong = pong.await.expect("a pong in time");
+        assert_eq!(pong, Some((KEEPALIVE | 0x8000, PONG.to_vec())));
+    }
+}
+
 /// As [`accepted`], for a peer that writes its frames itself. The connection is
-/// duplex; `ours` makes the peer a local root.
-async fn accepted_raw(ours: bool) -> Accepted<RawPeer> {
-    let msg = proposal(&[(14, n2n_data(MAGIC, false))]);
-    let (stream, _, conn) = propose_then(&msg, |accepted| accepted).await;
+/// duplex; `ours` makes the peer a local root. We share peers; `sharing` says
+/// whether the peer does too.
+async fn accepted_raw(ours: bool, sharing: bool) -> Accepted<RawPeer> {
+    let mut data = n2n_data(MAGIC, false);
+    data[7] = u8::from(sharing);
+    let msg = proposal(&[(14, data)]);
+    let (stream, _, conn) = propose_to(true, &msg, |accepted| accepted).await;
     let peer = stream.local_addr().unwrap();
     let (mut reader, mut writer) = stream.into_split();
     let (write, mut to_write) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -563,11 +574,8 @@ async fn a_peer_that_ends_keepalive_and_peersharing_at_once() {
         ("PeerSharing later", keepalive.clone(), Some(&peersharing)),
     ] {
         for ours in [false, true] {
-            let mut net = accepted_raw(ours).await;
-            net.remote.write.send(frame(KEEPALIVE, &PING)).unwrap();
-            let pong = tokio::time::timeout(Duration::from_secs(20), net.remote.received.recv());
-            let pong = pong.await.expect("a pong in time");
-            assert_eq!(pong, Some((KEEPALIVE | 0x8000, PONG.to_vec())));
+            let mut net = accepted_raw(ours, true).await;
+            net.remote.ping().await;
 
             net.remote.write.send(first.clone()).unwrap();
             if let Some(later) = later {
@@ -582,6 +590,26 @@ async fn a_peer_that_ends_keepalive_and_peersharing_at_once() {
             } else {
                 assert!(matches!(end, End::Idle(5..=7)), "{order}: {end:?}");
             }
+        }
+    }
+}
+
+/// Without an agreement on peer sharing cardano-node has no PeerSharing in the
+/// bundle that it starts and ends (cardano-diffusion 1.4.1.0 `NodeToNode.hs`
+/// L324-333), so a peer that gives us up ends KeepAlive only.
+#[tokio::test]
+async fn a_peer_that_does_not_share_ends_keepalive_only() {
+    for ours in [false, true] {
+        let mut net = accepted_raw(ours, false).await;
+        net.remote.ping().await;
+        let done = frame(KEEPALIVE, &KEEPALIVE_DONE);
+        net.remote.write.send(done).unwrap();
+        net.responders(0, 1).await;
+        let end = net.end(300).await;
+        if ours {
+            assert_eq!(end, End::Open, "a connection of ours");
+        } else {
+            assert!(matches!(end, End::Idle(5..=7)), "{end:?}");
         }
     }
 }

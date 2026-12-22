@@ -179,10 +179,9 @@ pub struct TopologyPeer {
     pub trustable: bool,
     /// Exercised directly by the `test_detailed_peers` unit test below; no
     /// production reader currently consults it. The live PeerSharing gate
-    /// (`NodePeerManager::is_advertisable`) reads a *different*
-    /// `advertise` — `networking::LocalRootGroupInfo::advertise`, sourced
-    /// directly from `LocalRootGroup::advertise` at group-resolution time
-    /// (`node/mod.rs`), not from this per-peer copy.
+    /// (`NodePeerManager::is_advertisable`) does not read this per-peer copy
+    /// but the flags that `NodePeerManager::set_local_root_flags` takes from
+    /// `LocalRootGroup::advertise`, at startup and on `SIGHUP`.
     #[allow(dead_code)]
     pub advertise: bool,
     /// Whether this peer is behind a firewall (inbound-only)

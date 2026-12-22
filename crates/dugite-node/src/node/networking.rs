@@ -266,13 +266,20 @@ pub struct LocalRootGroupInfo {
     pub diffusion_mode: Option<DiffusionMode>,
     /// Whether peers in this group are behind a firewall (inbound-only).
     pub behind_firewall: bool,
-    /// Whether peers in this group can be shared via the peer sharing protocol.
-    pub advertise: bool,
     /// Topology `trustable` (default false). Only trustable local roots are in
     /// Haskell's `trustableLocalRootSet` (cardano-diffusion 1.4.1.0
     /// `LocalRootPeers.trustableKeysSet`), the set the HAA and the sync-time
     /// trusted-only clamp accept.
     pub trustable: bool,
+}
+
+/// The advertise flag of a configured local root.
+struct LocalRootFlag {
+    host: String,
+    port: u16,
+    advertise: bool,
+    /// What the name last resolved to. Empty if it never did.
+    addrs: Vec<SocketAddr>,
 }
 
 // ─── Announcement Types ──────────────────────────────────────────────────────
@@ -348,6 +355,11 @@ pub struct NodePeerManager {
     local_addr: Option<SocketAddr>,
     /// Configured local root peer groups.
     local_root_groups: Vec<LocalRootGroupInfo>,
+    /// The advertise flags of the topology in force, also after a reload.
+    local_root_flags: Vec<LocalRootFlag>,
+    /// Where local roots that were not to be advertised have been: the topology
+    /// no longer has them, or their names have moved.
+    formerly_hidden: std::collections::HashSet<SocketAddr>,
     /// The known big ledger peers: the big-ledger part of cardano-node's
     /// `publicRootPeers`. Filled only by big-ledger-peer requests
     /// ([`Self::complete_big_ledger_peer_request`]); emptied only by
@@ -398,7 +410,18 @@ pub struct NodePeerManager {
     /// `AllowNonPublicLedgerPeers`: ledger and big ledger peers at non-public
     /// IPs are accepted (devnets). Off by default.
     allow_non_public_ledger_peers: bool,
+    /// The secret order in which peers are shared, and since when: see
+    /// [`Self::peers_to_share`].
+    share_order: (std::hash::RandomState, std::time::Instant),
 }
+
+/// The most addresses one answer has (`ps_POLICY_PEER_SHARE_MAX_PEERS`,
+/// ouroboros-network 2.1.1.0 `PeerSharing.hs` L171-174).
+const PEER_SHARE_MAX_PEERS: u8 = 10;
+
+/// How long the same addresses are given (`ps_POLICY_PEER_SHARE_STICKY_TIME`,
+/// L164-169), in seconds.
+const PEER_SHARE_STICKY_SECS: u64 = 823;
 
 /// cardano-node's `policyClearFailCountDelay` (ouroboros-network 2.1.1.0
 /// `Diffusion/Policies.hs` L171): a peer's failure count is cleared this long
@@ -461,6 +484,8 @@ impl NodePeerManager {
             conn_states: HashMap::new(),
             local_addr: None,
             local_root_groups: Vec::new(),
+            local_root_flags: Vec::new(),
+            formerly_hidden: std::collections::HashSet::new(),
             big_ledger_peers: std::collections::HashSet::new(),
             big_ledger_peer_requests: BigLedgerPeerRequests::default(),
             bootstrap_peer_addrs: std::collections::HashSet::new(),
@@ -470,6 +495,7 @@ impl NodePeerManager {
             last_failure_at: HashMap::new(),
             clear_fail_count_at: HashMap::new(),
             allow_non_public_ledger_peers: false,
+            share_order: (Default::default(), std::time::Instant::now()),
         }
     }
 
@@ -746,6 +772,69 @@ impl NodePeerManager {
     /// Get the configured local root groups.
     pub fn local_root_groups(&self) -> &[LocalRootGroupInfo] {
         &self.local_root_groups
+    }
+
+    /// Take the advertise flags of `groups`, the local roots of the topology now
+    /// in force. A name that was there before keeps its addresses, and an IP
+    /// address needs no resolution. The others wait for
+    /// [`Self::local_root_resolved`].
+    pub fn set_local_root_flags(&mut self, groups: &[crate::topology::LocalRootGroup]) {
+        let before = std::mem::take(&mut self.local_root_flags);
+        for group in groups {
+            for ap in &group.access_points {
+                let addrs = match ap.address.parse::<IpAddr>() {
+                    Ok(ip) => vec![SocketAddr::new(ip, ap.port)],
+                    Err(_) => before
+                        .iter()
+                        .find(|r| r.host == ap.address && r.port == ap.port)
+                        .map(|r| r.addrs.clone())
+                        .unwrap_or_default(),
+                };
+                self.local_root_flags.push(LocalRootFlag {
+                    host: ap.address.clone(),
+                    port: ap.port,
+                    advertise: group.advertise,
+                    addrs,
+                });
+            }
+        }
+        let hidden = before.into_iter().filter(|r| !r.advertise);
+        self.formerly_hidden.extend(hidden.flat_map(|r| r.addrs));
+        self.drop_advertised_from_formerly_hidden();
+    }
+
+    /// `host` has resolved to `addrs`.
+    pub fn local_root_resolved(&mut self, host: &str, port: u16, addrs: &[SocketAddr]) {
+        for root in &mut self.local_root_flags {
+            if root.host == host && root.port == port {
+                let before = std::mem::replace(&mut root.addrs, addrs.to_vec());
+                if !root.advertise {
+                    self.formerly_hidden.extend(before);
+                }
+            }
+        }
+        self.drop_advertised_from_formerly_hidden();
+    }
+
+    /// The operator has decided anew about these addresses.
+    fn drop_advertised_from_formerly_hidden(&mut self) {
+        for root in self.local_root_flags.iter().filter(|r| r.advertise) {
+            for addr in &root.addrs {
+                self.formerly_hidden.remove(addr);
+            }
+        }
+    }
+
+    /// The local roots of the topology in force, as it names them.
+    pub fn local_root_names(&self) -> impl Iterator<Item = (String, u16)> + '_ {
+        self.local_root_flags
+            .iter()
+            .map(|r| (r.host.clone(), r.port))
+    }
+
+    /// Whether the topology in force has a local root at `addr`.
+    pub fn is_local_root(&self, addr: &SocketAddr) -> bool {
+        self.local_root_flags.iter().any(|r| r.addrs.contains(addr))
     }
 
     /// Snapshot of all IPs explicitly listed in the static topology
@@ -1687,6 +1776,7 @@ impl NodePeerManager {
     }
 
     /// Get connected peer addresses.
+    #[cfg(test)]
     pub fn connected_peer_addrs(&self) -> Vec<SocketAddr> {
         self.conn_states.keys().copied().collect()
     }
@@ -1714,15 +1804,82 @@ impl NodePeerManager {
             .any(|g| g.behind_firewall && g.addrs.contains(addr))
     }
 
-    /// Whether a peer can be shared via the PeerSharing protocol.
-    /// Returns false for peers in local root groups with advertise=false.
+    /// The `PeerAdvertise` flag of a peer, by its origin.
+    ///
+    /// As in cardano-node (ouroboros-network 2.1.1.0), a local root has the
+    /// flag that its group has now, also after a reload (`Governor/Monitor.hs`
+    /// L365-377), and a peer learned from another one is advertised
+    /// (`Governor/KnownPeers.hs` L337). We learn of none yet.
+    /// Bootstrap peers (cardano-diffusion 1.4.1.0 `ExtraRootPeers.hs` L188) and
+    /// big ledger peers (`Governor/BigLedgerPeers.hs` L188) are not. The other
+    /// ledger peers have no flag (`Governor/RootPeers.hs` L176-185), which
+    /// counts as no.
+    ///
+    /// We advertise less than cardano-node:
+    /// - No public root, whatever its flag.
+    /// - A local root that is not advertised hides its whole IP address: which
+    ///   node is behind another port of it we cannot tell. Only a local root
+    ///   that is advertised at exactly this address is excepted. The IP address
+    ///   stays hidden when the root leaves the topology, or its name moves.
+    /// - While the address of such a root is not known, because its name has
+    ///   not resolved yet, any peer could be it. Only advertised local roots
+    ///   are shared then.
     pub fn is_advertisable(&self, addr: &SocketAddr) -> bool {
-        for group in &self.local_root_groups {
-            if group.addrs.contains(addr) {
-                return group.advertise;
-            }
+        let mut roots = self
+            .local_root_flags
+            .iter()
+            .filter(|r| r.addrs.contains(addr))
+            .peekable();
+        if roots.peek().is_some() {
+            return roots.all(|r| r.advertise);
         }
-        true // non-topology peers are advertisable by default
+        let mut hidden = self.local_root_flags.iter().filter(|r| !r.advertise);
+        if hidden.clone().any(|r| r.addrs.is_empty()) {
+            return false;
+        }
+        let ip = addr.ip().to_canonical();
+        let is_here = |a: &SocketAddr| a.ip().to_canonical() == ip;
+        !hidden.any(|r| r.addrs.iter().any(is_here))
+            && !self.formerly_hidden.iter().any(is_here)
+            && !self.big_ledger_peers.contains(addr)
+            && !self.bootstrap_peer_addrs.contains(addr)
+            && self
+                .inner
+                .get_peer(addr)
+                .is_some_and(|p| p.source == PeerSource::PeerSharing)
+    }
+
+    /// The answer to a peer that asks for `amount` addresses at `now`.
+    ///
+    /// They are the known peers that are advertised, that we have reached, and
+    /// that did not fail since (`getPeerSharingResponsePeers`,
+    /// ouroboros-network 2.1.1.0 `State/KnownPeers.hs` L580-593). A peer that
+    /// only dialled us is not among them. cardano-node shares it after 15
+    /// minutes (`Governor/KnownPeers.hs` L133-141), because its nodes dial from
+    /// the port they listen on. A peer behind NAT, or a node that does not,
+    /// comes from a port where nobody listens, and we cannot tell which it is.
+    ///
+    /// The order is random and stays for `PEER_SHARE_STICKY_SECS`: who asks
+    /// again gets the same peers, not the rest of the list
+    /// (`computePeerSharingPeers`, `PeerSharing.hs` L203-237).
+    pub fn peers_to_share(&self, amount: u8, now: std::time::Instant) -> Vec<SocketAddr> {
+        use std::hash::BuildHasher as _;
+        let (secret, since) = &self.share_order;
+        let period = now.duration_since(*since).as_secs() / PEER_SHARE_STICKY_SECS;
+        let mut peers: Vec<SocketAddr> = self
+            .inner
+            .known_peers()
+            .filter(|(addr, peer)| {
+                peer.reached
+                    && peer.failure_count == 0
+                    && !is_non_public_ip(addr.ip())
+                    && self.is_advertisable(addr)
+            })
+            .map(|(addr, _)| *addr)
+            .collect();
+        peers.sort_by_cached_key(|addr| secret.hash_one((period, addr)));
+        peers.truncate(amount.min(PEER_SHARE_MAX_PEERS).into());
+        peers
     }
 
     /// Summary statistics.
@@ -1956,7 +2113,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: false,
         });
         assert_eq!(pm.local_root_groups().len(), 1);
@@ -1969,7 +2125,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: false,
         });
         assert_eq!(
@@ -1991,7 +2146,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: false,
         });
         assert_eq!(pm.local_root_groups().len(), 2);
@@ -2026,7 +2180,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: true,
         });
         pm.peer_connected(&root, ConnectionDirection::Outbound);
@@ -2055,7 +2208,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: true,
         });
         // Warm local root only → not satisfied (needs an ACTIVE peer).
@@ -2110,7 +2262,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: true,
         });
         pm.peer_connected(&public, ConnectionDirection::Outbound);
@@ -2412,7 +2563,6 @@ mod tests {
                 warm_valency: 1,
                 diffusion_mode: None,
                 behind_firewall: false,
-                advertise: false,
                 trustable: true,
             });
             let public: SocketAddr = "8.8.8.8:3001".parse().unwrap();
@@ -2571,7 +2721,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: true,
         });
         pm.peer_connected(&root, ConnectionDirection::Outbound);
@@ -2682,7 +2831,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable,
         });
         pm.peer_connected(&root, ConnectionDirection::Outbound);
@@ -2749,7 +2897,6 @@ mod tests {
                 warm_valency: 1,
                 diffusion_mode: None,
                 behind_firewall: false,
-                advertise: false,
                 trustable: true,
             });
             pm.peer_connected(&root, ConnectionDirection::Outbound);
@@ -2778,7 +2925,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: true,
         });
         assert!(pm.haa_satisfied(5));
@@ -2947,7 +3093,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: true,
             trustable: false,
         });
         pm.add_local_root_group(LocalRootGroupInfo {
@@ -2957,7 +3102,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: Some(DiffusionMode::InitiatorOnly),
             behind_firewall: false,
-            advertise: false,
             trustable: false,
         });
 
@@ -2978,8 +3122,25 @@ mod tests {
         );
     }
 
+    /// The ten peers that are shared are others after 823 s, and the same ones
+    /// until then.
     #[test]
-    fn test_behind_firewall_and_advertise() {
+    fn the_peers_we_share_change_after_823_seconds() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let start = pm.share_order.1;
+        for n in 1..=100 {
+            let peer = SocketAddr::from(([1, 1, 1, n], 3001));
+            pm.add_shared_peer(peer);
+            pm.inner.get_peer_mut(&peer).unwrap().reached = true;
+        }
+        let at = |secs| pm.peers_to_share(255, start + std::time::Duration::from_secs(secs));
+        assert_eq!(at(0).len(), 10);
+        assert_eq!(at(0), at(822));
+        assert_ne!(at(0), at(823));
+    }
+
+    #[test]
+    fn test_behind_firewall() {
         let mut pm = NodePeerManager::new(PeerManagerConfig::default());
         let fw_addr: SocketAddr = "10.0.0.1:3001".parse().unwrap();
         let normal_addr: SocketAddr = "1.2.3.4:3001".parse().unwrap();
@@ -2992,7 +3153,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: true,
-            advertise: false,
             trustable: false,
         });
         pm.add_local_root_group(LocalRootGroupInfo {
@@ -3002,17 +3162,12 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: true,
             trustable: false,
         });
 
         assert!(pm.is_behind_firewall(&fw_addr));
         assert!(!pm.is_behind_firewall(&normal_addr));
         assert!(!pm.is_behind_firewall(&unknown_addr));
-
-        assert!(!pm.is_advertisable(&fw_addr));
-        assert!(pm.is_advertisable(&normal_addr));
-        assert!(pm.is_advertisable(&unknown_addr)); // unknown defaults to true
     }
 
     #[test]
@@ -3122,7 +3277,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: false,
         });
         pm.add_local_root_group(LocalRootGroupInfo {
@@ -3132,7 +3286,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: true,
             trustable: false,
         });
 
@@ -3317,7 +3470,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: false,
         });
         pm.peer_connected(&addr, ConnectionDirection::Inbound);
@@ -3776,7 +3928,6 @@ mod tests {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: false,
         }
     }

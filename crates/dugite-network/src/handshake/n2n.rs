@@ -72,12 +72,20 @@ impl N2NVersionData {
         }
         let network_magic = dec.u64()?;
         let initiator_only = dec.bool()?;
-        let peer_sharing_val = dec.u8()?;
+        let peer_sharing = match dec.u8()? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(minicbor::decode::Error::message(format!(
+                    "peerSharing is out of bound: {other}"
+                )))
+            }
+        };
         let query = dec.bool()?;
         Ok(Self {
             network_magic,
             initiator_only,
-            peer_sharing: peer_sharing_val != 0,
+            peer_sharing,
             query,
         })
     }
@@ -118,6 +126,21 @@ mod tests {
         let mut dec = Decoder::new(&buf);
         let decoded = N2NVersionData::decode(&mut dec).unwrap();
         assert_eq!(data, decoded);
+    }
+
+    /// `decodePeerSharing` (cardano-diffusion 1.4.1.0 `NodeToNode/Version.hs`
+    /// L210-213) knows 0 and 1.
+    #[test]
+    fn peer_sharing_is_zero_or_one() {
+        let decode = |flag| {
+            let bytes = [0x84, 0x02, 0xf4, flag, 0xf4];
+            N2NVersionData::decode(&mut Decoder::new(&bytes)).map(|data| data.peer_sharing)
+        };
+        assert!(!decode(0).unwrap());
+        assert!(decode(1).unwrap());
+        for flag in [2, 0x17, 0x20] {
+            assert!(decode(flag).is_err(), "{flag:#x}");
+        }
     }
 
     #[test]
