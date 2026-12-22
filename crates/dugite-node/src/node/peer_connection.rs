@@ -306,6 +306,9 @@ pub struct PeerConnection {
     ///
     /// See `.claude/agent-memory/cardano-haskell-oracle/n2n-diffusionmode-dataflow-duplex-gating.md`.
     pub(crate) negotiated_duplex: bool,
+    /// Whether both sides agreed on peer sharing. If not, a peer that asks for
+    /// addresses is not answered.
+    pub peer_sharing: bool,
 
     // ── Client protocol channels ──
     // Created during mux setup, taken when protocol tasks start.
@@ -674,6 +677,7 @@ impl PeerConnection {
             // connection — DataFlow only gates whether an ACCEPTED connection
             // may ALSO be used for our client role, not an outbound one.
             negotiated_duplex: true,
+            peer_sharing: handshake_result.negotiated_peer_sharing,
             chainsync_client_channel: Some(chainsync_client_ch),
             blockfetch_client_channel: Some(blockfetch_client_ch),
             txsubmission_client_channel: Some(txsubmission_client_ch),
@@ -876,6 +880,7 @@ impl PeerConnection {
             version,
             network_magic,
             negotiated_duplex,
+            peer_sharing: handshake_result.negotiated_peer_sharing,
             chainsync_client_channel: cs_cli,
             blockfetch_client_channel: bf_cli,
             txsubmission_client_channel: tx_cli,
@@ -1546,6 +1551,7 @@ impl PeerConnection {
             // existing caller). Tests that need the gating itself use
             // `set_negotiated_duplex_for_test`.
             negotiated_duplex: true,
+            peer_sharing: true,
             chainsync_client_channel: None,
             blockfetch_client_channel: None,
             txsubmission_client_channel: None,
@@ -1613,6 +1619,7 @@ impl PeerConnection {
             // Default permissive — callers exercising the #1105 Unidirectional
             // case use `set_negotiated_duplex_for_test(false)`.
             negotiated_duplex: true,
+            peer_sharing: true,
             chainsync_client_channel: Some(make_channel(PROTOCOL_N2N_CHAINSYNC)),
             blockfetch_client_channel: Some(make_channel(PROTOCOL_N2N_BLOCKFETCH)),
             txsubmission_client_channel: Some(make_channel(PROTOCOL_N2N_TXSUBMISSION)),
@@ -1682,6 +1689,7 @@ impl PeerConnection {
             // Server-channels-only fake for the #980 responder-restart test —
             // no client protocols are exercised, so the value is inert.
             negotiated_duplex: true,
+            peer_sharing: true,
             chainsync_client_channel: None,
             blockfetch_client_channel: None,
             txsubmission_client_channel: None,
@@ -1776,6 +1784,7 @@ impl PeerConnection {
             // handshake entirely, so there is no negotiated value to derive;
             // default permissive (matches pre-#1105 behavior).
             negotiated_duplex: true,
+            peer_sharing: true,
             chainsync_client_channel: Some(cs_ch),
             blockfetch_client_channel: Some(bf_ch),
             txsubmission_client_channel: Some(tx_ch),

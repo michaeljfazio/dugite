@@ -228,6 +228,28 @@ pub(crate) fn txsubmission_server_task(
     })
 }
 
+/// The PeerSharing responder of a connection without PeerSharing. cardano-node
+/// does not have the mini-protocol there (cardano-diffusion 1.4.1.0
+/// `NodeToNode.hs` L324-333), and its mux ends the connection on the first
+/// bytes for it (`UnknownMiniProtocol`, `Network/Mux/Ingress.hs` L130). This
+/// one fails on the first message, which ends the connection too.
+fn peersharing_not_agreed() -> ServerProtocolTaskFn {
+    Arc::new(|mut channel, cancel| {
+        Box::pin(async move {
+            tokio::select! {
+                message = channel.recv() => match message {
+                    Ok(_) => ServerProtocolOutcome::Failed(
+                        "peer sharing was not agreed on".to_string(),
+                    ),
+                    // The connection ended.
+                    Err(_) => ServerProtocolOutcome::Cancelled,
+                },
+                _ = cancel.cancelled() => ServerProtocolOutcome::Cancelled,
+            }
+        })
+    })
+}
+
 /// The N2N KeepAlive responder.
 pub(crate) fn keepalive_server_task(addr: SocketAddr) -> ServerProtocolTaskFn {
     Arc::new(move |mut channel, cancel: CancellationToken| {
@@ -4617,7 +4639,11 @@ impl ConnectionLifecycleManager {
         let bf = self.make_blockfetch_server_task(addr);
         let tx = self.make_txsubmission_server_task(addr);
         let ka = self.make_keepalive_server_task(addr);
-        let ps = self.make_peersharing_server_task(addr);
+        let ps = if conn.peer_sharing {
+            self.make_peersharing_server_task(addr)
+        } else {
+            peersharing_not_agreed()
+        };
         conn.start_server_protocols(cs, bf, tx, ka, ps)
     }
 

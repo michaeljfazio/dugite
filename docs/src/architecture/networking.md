@@ -242,7 +242,7 @@ The `DiffusionMode` config field controls how the node participates in the netwo
 
 ### Peer Sharing
 
-The PeerSharing mini-protocol enables gossip-based peer discovery. When enabled, the node exchanges addresses of known routable peers with connected peers.
+The PeerSharing mini-protocol enables gossip-based peer discovery. The node exchanges addresses of known routable peers with the peers that have it enabled too: the two sides agree on it in the handshake. A peer that asks without that agreement is disconnected.
 
 Peer sharing behaviour is auto-configured by default:
 - **Relays** — Peer sharing is enabled, allowing the node to both request and serve peer addresses.
