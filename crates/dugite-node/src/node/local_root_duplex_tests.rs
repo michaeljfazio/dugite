@@ -1,0 +1,300 @@
+//! A connection a local root opened to us IS that local root.
+//!
+//! cardano-node binds every outbound initiator-and-responder socket to its
+//! listen address (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs`
+//! L1477-1490), so the accepting side sees the neighbour under the address its
+//! topology names, and the governor never churns it. These tests run both
+//! nodes' lifecycle managers over real loopback TCP connections.
+
+use super::connection_lifecycle::ConnectionLifecycleManager;
+use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
+use super::peer_connection::PeerConnection;
+use super::{bind_n2n_listener, charge_failed_connect, outbound_pairing_addr};
+use crate::config::DiffusionMode;
+use dugite_network::peer::governor::{
+    Governor, GovernorAction, GovernorConfig, LocalRootGroupTarget,
+};
+use dugite_network::peer::manager::PeerState;
+use std::net::SocketAddr;
+use std::time::{Duration, Instant};
+
+const MAGIC: u64 = 764_824_073;
+
+/// One node: its N2N listener, lifecycle manager, peer manager and governor.
+struct TestNode {
+    listener: tokio::net::TcpListener,
+    addr: SocketAddr,
+    lc: ConnectionLifecycleManager,
+    pm: NodePeerManager,
+    governor: Governor,
+}
+
+impl TestNode {
+    /// A node listening on loopback, its outbound connections bound as
+    /// `Node::run` binds them.
+    fn new() -> Self {
+        let listener = bind_n2n_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        if let Some(local) = outbound_pairing_addr(DiffusionMode::InitiatorAndResponder, addr) {
+            lc.set_local_listen_addr(local);
+        }
+        Self {
+            listener,
+            addr,
+            lc,
+            pm: NodePeerManager::new(PeerManagerConfig::default()),
+            governor: Governor::new(GovernorConfig::default()),
+        }
+    }
+
+    fn add_local_root(&mut self, addr: SocketAddr) {
+        self.pm.add_local_root_group(LocalRootGroupInfo {
+            name: "neighbour".into(),
+            addrs: vec![addr],
+            hot_valency: 1,
+            warm_valency: 1,
+            diffusion_mode: None,
+            behind_firewall: false,
+            advertise: false,
+            trustable: true,
+        });
+    }
+
+    /// Dial `to` and register the connection on both nodes.
+    async fn dial(&mut self, to: &mut TestNode) {
+        let accept = async {
+            let (stream, peer) = to.listener.accept().await.unwrap();
+            let conn = PeerConnection::accept(stream, peer, MAGIC, false, false)
+                .await
+                .unwrap();
+            (peer, conn)
+        };
+        let (dialled, (peer, conn)) =
+            tokio::join!(self.lc.promote_to_warm(to.addr, &mut self.pm), accept);
+        dialled.unwrap();
+        to.lc
+            .register_inbound_connection(peer, conn, 1.0, &mut to.pm)
+            .await
+            .unwrap();
+    }
+
+    /// The governor's decisions at `now`, on the inputs `Node::run` gives it.
+    fn decide(&mut self, now: Instant) -> Vec<GovernorAction> {
+        let groups: Vec<LocalRootGroupTarget> = self
+            .pm
+            .local_root_groups()
+            .iter()
+            .map(|g| LocalRootGroupTarget {
+                members: g.addrs.iter().copied().collect(),
+                warm_valency: g.warm_valency,
+                hot_valency: g.hot_valency,
+            })
+            .collect();
+        let fresh = self.pm.fresh_inbound_set(now);
+        self.governor.compute_actions_with_blp_at(
+            now,
+            &self.pm.inner,
+            &groups,
+            &Default::default(),
+            &fresh,
+            None,
+            &Default::default(),
+        )
+    }
+
+    /// Carry out `actions` on connections this node already has. The peer it
+    /// would dial is returned for the test to dial.
+    async fn carry_out(&mut self, actions: Vec<GovernorAction>) -> Option<SocketAddr> {
+        let mut to_dial = None;
+        for action in actions {
+            match action {
+                GovernorAction::PromoteToWarm(a) => {
+                    self.governor.promotion_cold_completed(&a);
+                    if !self.lc.has_connection(&a) {
+                        to_dial = Some(a);
+                    }
+                }
+                GovernorAction::PromoteToHot(a) => {
+                    self.lc.handle_governor_action(action, &mut self.pm).await;
+                    self.governor.promotion_warm_completed(&a);
+                }
+                other => self.lc.handle_governor_action(other, &mut self.pm).await,
+            }
+        }
+        to_dial
+    }
+}
+
+/// Two nodes, each the other's only local root. The neighbour dials us; our
+/// governor then runs through the 15 min inbound maturation and past its
+/// 3300 s hot churn. It never demotes the neighbour, whose link stays up.
+#[tokio::test(flavor = "multi_thread")]
+async fn churn_never_tears_down_the_link_a_local_root_opened() {
+    let mut us = TestNode::new();
+    let mut neighbour = TestNode::new();
+    us.add_local_root(neighbour.addr);
+    neighbour.add_local_root(us.addr);
+    let start = Instant::now();
+
+    neighbour.dial(&mut us).await;
+    let us_addr = us.addr;
+    neighbour
+        .lc
+        .promote_to_hot(us_addr, &mut neighbour.pm)
+        .await
+        .unwrap();
+
+    let mut demoted = Vec::new();
+    for secs in [2, 4, 901, 903, 3301, 3303] {
+        let now = start + Duration::from_secs(secs);
+        let actions = us.decide(now);
+        demoted.extend(actions.iter().filter_map(|a| match a {
+            GovernorAction::DemoteToWarm(p) | GovernorAction::DemoteToCold(p) => Some((secs, *p)),
+            _ => None,
+        }));
+        if let Some(addr) = us.carry_out(actions).await {
+            assert_eq!(addr, neighbour.addr);
+            us.dial(&mut neighbour).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    neighbour
+        .lc
+        .cleanup_dead_connections(&mut neighbour.pm)
+        .await;
+
+    assert_eq!(
+        demoted,
+        vec![],
+        "the governor demoted the local root's link"
+    );
+    assert_eq!(
+        neighbour.pm.inner.get_peer(&us_addr).map(|p| p.state),
+        Some(PeerState::Hot),
+        "the neighbour lost its hot link to us"
+    );
+    assert_eq!(us.lc.connected_addrs(), vec![neighbour.addr]);
+    assert_eq!(us.lc.connection_count(), 1, "one duplex connection");
+    assert_eq!(
+        us.pm.inner.get_peer(&neighbour.addr).map(|p| p.state),
+        Some(PeerState::Hot),
+        "the inbound link serves as our hot local root"
+    );
+}
+
+/// After the link is closed, a redial still comes from the listen address:
+/// closed N2N sockets leave no TIME_WAIT holding the port pair, as
+/// cardano-node's `SO_LINGER` 0 ensures (`Socket.hs` L160-167).
+#[tokio::test]
+async fn a_redial_after_a_close_comes_from_the_listen_address() {
+    let mut us = TestNode::new();
+    let mut neighbour = TestNode::new();
+    for closed_by_dialler in [true, false] {
+        neighbour.dial(&mut us).await;
+        assert_eq!(us.lc.connected_addrs(), vec![neighbour.addr]);
+        let (first, second) = if closed_by_dialler {
+            (&mut neighbour, &mut us)
+        } else {
+            (&mut us, &mut neighbour)
+        };
+        for mut c in first.lc.drain_connections() {
+            c.shutdown().await;
+        }
+        for mut c in second.lc.drain_connections() {
+            c.shutdown().await;
+        }
+    }
+    us.dial(&mut neighbour).await;
+    assert_eq!(neighbour.lc.connected_addrs(), vec![us.addr]);
+}
+
+/// A local root that accepts TCP but never answers the handshake does not hold
+/// the address pair once we give up on it: the redial succeeds at once.
+///
+/// This fails on macOS when the socket closes normally (`EADDRINUSE` for about
+/// 60 s). A default Linux (TCP timestamps on) may pass even then; there
+/// `connect_from_resets_on_close_before_any_handshake` is the guard.
+#[tokio::test]
+async fn a_redial_after_a_handshake_timeout_comes_from_the_listen_address() {
+    let us = TestNode::new();
+    let neighbour = TestNode::new();
+    let dial = || PeerConnection::connect(neighbour.addr, MAGIC, false, false, None, Some(us.addr));
+
+    let (hung, silent) = tokio::join!(dial(), neighbour.listener.accept());
+    let (_silent, peer) = silent.unwrap();
+    assert_eq!(peer, us.addr);
+    assert!(hung.is_err(), "nobody answered the handshake");
+    // Let the aborted mux task drop the socket.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let accept = async {
+        let accepted = neighbour.listener.accept();
+        let (stream, peer) = tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .expect("the redial did not reach the neighbour")
+            .unwrap();
+        let conn = PeerConnection::accept(stream, peer, MAGIC, false, false).await;
+        (peer, conn)
+    };
+    let ((), (peer, _conn)) = tokio::join!(
+        async { dial().await.map(drop).expect("redial at once") },
+        accept
+    );
+    assert_eq!(peer, us.addr);
+}
+
+/// Our dial to a root that dialled us first fails on the address pair its
+/// connection holds. That is not the root's failure; a dial nobody answers is.
+#[tokio::test]
+async fn losing_the_dial_to_a_root_that_dialled_us_is_no_failure() {
+    let mut us = TestNode::new();
+    let mut neighbour = TestNode::new();
+    us.add_local_root(neighbour.addr);
+    neighbour.dial(&mut us).await;
+
+    let gone = bind_n2n_listener("127.0.0.1:0".parse().unwrap()).unwrap();
+    let gone_addr = gone.local_addr().unwrap();
+    drop(gone);
+    us.add_local_root(gone_addr);
+
+    for (addr, failures) in [(neighbour.addr, 0), (gone_addr, 1)] {
+        let dial = PeerConnection::connect(addr, MAGIC, false, false, None, Some(us.addr));
+        assert!(dial.await.is_err());
+        charge_failed_connect(Some(&us.lc), &mut us.pm, &addr);
+        assert_eq!(
+            us.pm.inner.get_peer(&addr).map(|p| p.failure_count),
+            Some(failures),
+            "{addr}"
+        );
+    }
+}
+
+/// A connection we open as initiator only has no responder to pair with, so
+/// it does not claim our listen address (`Core.hs` L1481-1489 binds only for
+/// `InitiatorAndResponderDiffusionMode`).
+#[tokio::test]
+async fn an_initiator_only_connection_does_not_bind_the_listen_address() {
+    let us = TestNode::new();
+    let neighbour = TestNode::new();
+    for (initiator_only, bound) in [(true, false), (false, true)] {
+        let accept = async {
+            let (stream, peer) = neighbour.listener.accept().await.unwrap();
+            let conn = PeerConnection::accept(stream, peer, MAGIC, false, false).await;
+            (peer, conn)
+        };
+        let (out, (peer, _conn)) = tokio::join!(
+            PeerConnection::connect(
+                neighbour.addr,
+                MAGIC,
+                initiator_only,
+                false,
+                None,
+                Some(us.addr),
+            ),
+            accept
+        );
+        out.unwrap();
+        assert_eq!(peer == us.addr, bound, "initiator_only={initiator_only}");
+    }
+}

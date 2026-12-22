@@ -5,7 +5,7 @@
 //! TCP_NODELAY=true (Nagle disabled — matching Haskell `configureSocket`).
 //! SO_KEEPALIVE=true with 60s interval.
 
-use socket2::{Socket, TcpKeepalive};
+use socket2::{SockRef, Socket, TcpKeepalive};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -27,6 +27,34 @@ pub const TCP_READ_BUFFER_SIZE: usize = 131_072;
 
 /// TCP keepalive interval — sends probes after this idle duration.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Whether a bound connect failed because a connection between the same two
+/// addresses exists. Linux reports that as `EADDRNOTAVAIL`, which macOS uses
+/// for a source that cannot reach the destination.
+fn is_address_pair_in_use(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::AddrInUse
+        || (cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::AddrNotAvailable)
+}
+
+/// See [`TcpBearer::reset_on_close`]. Holds a duplicate of the socket, so the
+/// connection stays open until this is armed or dropped.
+pub struct ResetOnClose(Socket);
+
+impl ResetOnClose {
+    /// Set `SO_LINGER` 0, as cardano-node does on every N2N socket
+    /// (ouroboros-network 2.1.1.0 `Socket.hs` L160-167).
+    ///
+    /// Both ends of an N2N connection are bound to listen addresses, so a
+    /// socket left in TIME_WAIT would block the next connection between the
+    /// same two nodes. An accepted socket is armed only once its handshake is
+    /// done: until then it keeps the ordinary close, which lets a `MsgRefuse`
+    /// reach the peer.
+    pub fn arm(self) -> Result<(), BearerError> {
+        self.0
+            .set_linger(Some(Duration::ZERO))
+            .map_err(BearerError::Io)
+    }
+}
 
 /// TCP bearer wrapping a tokio `TcpStream` with Cardano-specific socket options.
 pub struct TcpBearer {
@@ -115,6 +143,16 @@ impl TcpBearer {
         self.stream.local_addr()
     }
 
+    /// A handle that makes this bearer's socket reset when it is closed.
+    ///
+    /// See [`ResetOnClose::arm`] for when to arm it.
+    pub fn reset_on_close(&self) -> Result<ResetOnClose, BearerError> {
+        SockRef::from(&self.stream)
+            .try_clone()
+            .map(ResetOnClose)
+            .map_err(BearerError::Io)
+    }
+
     /// Connect to a remote address with the source port bound to `local_addr`.
     ///
     /// This is the duplex-pairing convention used by Haskell ouroboros-network
@@ -126,18 +164,26 @@ impl TcpBearer {
     /// open a second outbound — preventing the "two TCP connections to one
     /// logical peer" race that breaks ChainSync ServerHasAgency timeouts.
     ///
-    /// Falls back to `connect()` (ephemeral source port) when either the bind
-    /// OR the connect fails — non-fatal, the caller still gets a working TCP
-    /// bearer.  The connect fallback handles the case where the listen IP is
-    /// not routable to the destination (e.g. `bind(127.0.0.1:P)` then
-    /// `connect()` to a public-internet peer yields `EADDRNOTAVAIL` on macOS /
-    /// Linux).  Without this fallback, dugite-node would fail to establish ANY
-    /// outbound peers when `--host-addr` is a loopback or otherwise
-    /// non-routable address (issue #608).
+    /// Falls back to `connect()` (ephemeral source port) when `local_addr`
+    /// cannot serve as a source for `addr`: a loopback address dialling
+    /// another host, a bind that fails, or a connect the OS refuses for that
+    /// source (e.g. `EADDRNOTAVAIL` on macOS, issue #608).
+    ///
+    /// It does NOT fall back when a connection between the two addresses
+    /// already exists: the remote has just dialled us, and a second connection
+    /// from an ephemeral port would reach it as an unknown peer. The attempt
+    /// fails, as in cardano-node, which never falls back
+    /// (`ConnectionManager/Core.hs` L1477-1500).
     pub async fn connect_from(
         addr: std::net::SocketAddr,
         local_addr: std::net::SocketAddr,
     ) -> Result<Self, BearerError> {
+        // Linux accepts a loopback source for a remote destination and then
+        // drops the packets, so this cannot be left to the connect error.
+        if local_addr.ip().is_loopback() && !addr.ip().is_loopback() {
+            return Self::connect(addr).await;
+        }
+
         let socket = match local_addr {
             std::net::SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4(),
             std::net::SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6(),
@@ -151,6 +197,15 @@ impl TcpBearer {
         let _ = socket.set_reuseaddr(true);
         #[cfg(unix)]
         let _ = socket.set_reuseport(true);
+
+        // Before `bind`, so that no failure can leave the address pair in
+        // TIME_WAIT: a remote that accepts and never answers the handshake
+        // would otherwise block our redial for about 60 s. cardano-node's
+        // `configureSocket` sets it here too (`ConnectionManager/Core.hs`
+        // L1477).
+        SockRef::from(&socket)
+            .set_linger(Some(Duration::ZERO))
+            .map_err(BearerError::Io)?;
 
         // Size the receive/send buffers BEFORE connect so the TCP window scale
         // factor is negotiated for the large window (see `new()` for the BDP
@@ -175,6 +230,7 @@ impl TcpBearer {
 
         match socket.connect(addr).await {
             Ok(stream) => Self::new(stream),
+            Err(e) if is_address_pair_in_use(&e) => Err(BearerError::Io(e)),
             Err(e) => {
                 // Connect can fail post-bind when the source IP is not
                 // routable to the destination — e.g. binding `127.0.0.1` then
@@ -418,6 +474,38 @@ mod tests {
             "connect_from(127.0.0.1→127.0.0.1) must succeed: {:?}",
             bearer.err()
         );
+    }
+
+    /// A bound socket resets on close from the start, as cardano-node's
+    /// `configureSocket` runs before `bind` (`ConnectionManager/Core.hs`
+    /// L1477). Asserted on the option itself: a default Linux redials over a
+    /// TIME_WAIT pair, so there only this catches a missing option.
+    #[tokio::test]
+    async fn connect_from_resets_on_close_before_any_handshake() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bearer = TcpBearer::connect_from(addr, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            SockRef::from(&bearer.stream).linger().unwrap(),
+            Some(Duration::ZERO)
+        );
+    }
+
+    /// A second connection between the same two addresses is refused, not
+    /// opened from an ephemeral port.
+    #[tokio::test]
+    async fn connect_from_does_not_duplicate_an_existing_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first = TcpBearer::connect_from(addr, "127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let _accepted = listener.accept().await.unwrap();
+        // The first socket allows its port to be shared, as every bound one does.
+        let local = first.local_addr().unwrap();
+        assert!(TcpBearer::connect_from(addr, local).await.is_err());
     }
 
     /// When `bind(local_addr)` fails because the address is not assigned to
