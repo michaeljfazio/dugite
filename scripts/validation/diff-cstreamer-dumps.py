@@ -50,11 +50,21 @@ A field expected in its era and MISSING on one side is a hard failure, not a
 skip. Null on both is counted VACUOUS and reported separately — two
 implementations agreeing that there is nothing to say is not evidence.
 
+UNMEASURED
+----------
+`ORACLE_REQUIRED` names the Conway sections the comparison needs and the oracle
+may not write yet. A Conway epoch without one of them on the oracle's side is
+reported as UNMEASURED for that section, whether or not dugite wrote it: a field
+that neither side writes would otherwise compare as equal by default. An
+unmeasured section is never counted as a match, and a run with one never exits 0.
+
 EXIT CODES
 ----------
-  0  every compared leaf matched, and the comparison was non-vacuous
+  0  every compared leaf matched, nothing was unmeasured, and the comparison was
+     non-vacuous
   1  at least one leaf diverged
-  2  a schema gap: a key expected in its era was absent on one side
+  2  the comparison is incomplete: a schema gap (a key expected in its era was
+     absent on one side), or a section the oracle does not write (UNMEASURED)
   3  the comparison was vacuous (nothing was actually compared)
 """
 
@@ -141,6 +151,19 @@ def era_applicable(top_key: str, era: str) -> bool:
     if top_key == "eraProtocolParams":
         return i >= era_index("Alonzo")
     return True
+
+
+# Conway sections that must be compared, and what each one is. `finishDRepPulser`
+# forces the pulser to completion on the oracle's side and dugite completes it at
+# the boundary, so both are the COMPLETED state although the dump is taken at the
+# first block of the epoch.
+ORACLE_REQUIRED = {
+    "conwayGov.vState": "VState (per-DRep expiry, anchor, deposit, delegators; "
+                        "numDormantEpochs)",
+    "conwayGov.pulsingSnapshot": "frozen DRep pulser inputs (psProposals, "
+                                 "psDRepState, psPoolDistr)",
+    "conwayGov.ratifyState": "completed RatifyState",
+}
 
 
 # Leaf paths deliberately not compared, each with a stated reason. Anything NOT
@@ -238,6 +261,37 @@ def digest_of_map(m: dict) -> dict:
 # comparison is digest-to-digest rather than silently skipped.
 DIGESTABLE_KEYS = {"stake", "delegations"}
 
+# Credential SETS dugite may emit pre-digested, as `digest_of_map` of `{key: 1}`.
+DIGESTABLE_SETS = {"delegators"}
+
+# Maps that are walked entry by entry whatever their size, so that a difference
+# names the DRep and the field. Their keys are collapsed in the summary.
+KEYED_MAPS = {"dreps", "psDRepState", "psPoolDistr", "ensWithdrawals"}
+
+
+def is_data_absence(path: str) -> bool:
+    """Is a one-sided key at `path` a difference in the DATA, not in the schema?
+
+    True for an entry of a keyed map, and for a DRep's `anchor`, which upstream
+    omits for `SNothing`. Reporting these as schema gaps would file a DRep that
+    one node does not have under "the dump does not write this field".
+    """
+    shape = collapse_path(path)
+    return shape.endswith("[]") and shape[:-2].rsplit(".", 1)[-1] in KEYED_MAPS \
+        or shape.endswith(("dreps[].anchor", "psDRepState[].anchor"))
+
+
+def digest_of_set(keys: list) -> dict:
+    """Must stay identical to `credential_set_json` in `main.rs`."""
+    if len(set(keys)) != len(keys):
+        raise ValueError("a credential set holds a duplicate")
+    return digest_of_map({k: 1 for k in keys})
+
+
+def is_digestable_set(key, v) -> bool:
+    return (key in DIGESTABLE_SETS and isinstance(v, list)
+            and all(isinstance(x, str) for x in v))
+
 
 def summarise(obj, key=None):
     """Reduce one epoch's tree so two of them fit in memory at once.
@@ -253,6 +307,8 @@ def summarise(obj, key=None):
     `--drill <path> --drill-epoch <n>` to enumerate that, on demand and for one
     epoch at a time.
     """
+    if is_digestable_set(key, obj):
+        return digest_of_set(obj)
     if isinstance(obj, dict):
         # Canonicalise relays HERE, before any digesting: poolParams is a large
         # map and gets hashed, so a wrapper difference inside it would be baked
@@ -273,7 +329,7 @@ def summarise(obj, key=None):
             isinstance(v, (int, str)) and not isinstance(v, bool) for v in obj.values()
         ):
             return digest_of_map(obj)
-        if len(obj) > LARGE_MAP_THRESHOLD:
+        if len(obj) > LARGE_MAP_THRESHOLD and key not in KEYED_MAPS:
             vals = list(obj.values())
             total = sum(vals) if all(isinstance(v, (int, float)) and not isinstance(v, bool)
                                      for v in vals) else None
@@ -318,6 +374,7 @@ class Result:
         self.diff = defaultdict(list)        # path -> [(epoch, a, b)]
         self.absent_one = defaultdict(list)  # path -> [(epoch, missing_side)]
         self.vacuous = defaultdict(int)
+        self.unmeasured = defaultdict(list)  # required path -> [epoch]
         self.oracle_silent: list[int] = []
         self.unpaired_dugite: list[int] = []
         self.unpaired_cstreamer: list[int] = []
@@ -437,6 +494,10 @@ def _is_empty(v) -> bool:
     return v is _MISSING or v is None or v == {} or v == []
 
 
+def _is_unwritten(v) -> bool:
+    return v is _MISSING or v is None
+
+
 def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
     """Compare two JSON subtrees leaf-by-leaf."""
     if path.rsplit(".", 1)[-1] in EXCLUDED_SUFFIXES:
@@ -444,6 +505,10 @@ def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
 
     a_missing, b_missing = a is _MISSING, b is _MISSING
     if a_missing and b_missing:
+        return
+    # Recorded by `compare_epoch`, which also sees the epochs where neither side
+    # writes the section.
+    if path in ORACLE_REQUIRED and _is_unwritten(b) and era_applicable(top, era):
         return
 
     # An era-inapplicable key that is EMPTY on both sides says the same thing
@@ -464,6 +529,11 @@ def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
     if (a_missing or b_missing) and not era_applicable(top, era):
         return
 
+    if (a_missing or b_missing) and is_data_absence(path):
+        res.diff[collapse_path(path)].append((
+            epoch, "<absent>" if a_missing else a, "<absent>" if b_missing else b))
+        return
+
     if a_missing or b_missing:
         res.absent_one[collapse_path(path)].append(
             (epoch, "dugite" if a_missing else "cstreamer")
@@ -474,14 +544,21 @@ def walk(res: Result, epoch: int, era: str, path: str, a, b, top: str) -> None:
         res.vacuous[collapse_path(path)] += 1
         return
 
+    # Two empty containers hold no leaf, so without this row the path would vanish
+    # from the report instead of showing that nothing was compared.
+    if a in ({}, []) and b in ({}, []) and type(a) is type(b):
+        res.vacuous[collapse_path(path)] += 1
+        return
+
     if isinstance(a, dict) and isinstance(b, dict):
         # Rationals are leaves, not sub-objects.
         if set(a.keys()) == {"numerator", "denominator"} or \
            set(b.keys()) == {"numerator", "denominator"}:
             pass
         else:
+            keyed = path.rsplit(".", 1)[-1] in KEYED_MAPS
             for k in sorted(set(a) | set(b)):
-                walk(res, epoch, era, f"{path}.{k}",
+                walk(res, epoch, era, f"{path}[{k}]" if keyed else f"{path}.{k}",
                      a.get(k, _MISSING), b.get(k, _MISSING), top)
             return
 
@@ -516,6 +593,10 @@ def compare_epoch(res: Result, epoch: int, dug: dict, cst: dict) -> None:
     # using dugite's own value would let a wrong era on dugite's side switch off
     # the very fields that would have exposed it.
     era = cst.get("snapshotEraName") or dug.get("snapshotEraName") or "Shelley"
+    for path in ORACLE_REQUIRED:
+        top, key = path.split(".")
+        if era_applicable(top, era) and _is_unwritten((cst.get(top) or {}).get(key)):
+            res.unmeasured[path].append(epoch)
     for k in sorted(set(dug) | set(cst)):
         walk(res, epoch, era, k, dug.get(k, _MISSING), cst.get(k, _MISSING), k)
 
@@ -629,6 +710,14 @@ def main() -> int:
                   f"{len(eps)} epochs, first={eps[0]}")
         print()
 
+    if res.unmeasured:
+        print("UNMEASURED — the oracle's dump does not carry these, so nothing "
+              "below says anything about them:")
+        for p, epochs in sorted(res.unmeasured.items()):
+            print(f"  {ORACLE_REQUIRED[p]}: unmeasured "
+                  f"({p}, {len(epochs)} epochs, first={min(epochs)})")
+        print()
+
     real_diffs = {p: v for p, v in res.diff.items() if v}
     if real_diffs:
         # NOT `rc = 1`. That overwrote the schema-gap code set above, so a gap
@@ -655,6 +744,11 @@ def main() -> int:
         earliest = min(min(e for e, _, _ in v) for v in real_diffs.values())
         print(f"EARLIEST DIVERGENT EPOCH: {earliest}")
         print()
+
+    # After the divergences: a divergence is a finding and must not be hidden behind
+    # a gap that stands until the oracle is extended.
+    if res.unmeasured:
+        rc = rc or 2
 
     if res.comparisons == 0:
         print("VACUOUS: nothing was compared. A green result here would mean nothing.")
@@ -697,6 +791,7 @@ def main() -> int:
                              for e, a, b in v] for p, v in real_diffs.items()},
                 "vacuous": dict(res.vacuous),
                 "absent_one_side": {p: v for p, v in real_gaps.items()},
+                "unmeasured": dict(res.unmeasured),
                 "unpaired_dugite_non_byron": res.unpaired_dugite,
                 "unpaired_cstreamer": res.unpaired_cstreamer,
                 "exit_code": rc,

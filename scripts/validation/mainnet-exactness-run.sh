@@ -224,5 +224,5 @@ python3 "$WT/scripts/validation/diff-cstreamer-dumps.py" \
   --cstreamer "$OUT/cstreamer" \
   --json "$OUT/report.json"
 drc=$?
-log "diff exit=$drc  (0 clean / 1 divergent / 2 schema gap / 3 VACUOUS)"
+log "diff exit=$drc  (0 clean / 1 divergent / 2 schema gap or UNMEASURED / 3 VACUOUS)"
 exit $drc

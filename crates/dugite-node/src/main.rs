@@ -1309,6 +1309,130 @@ fn committee_state_json(gov: &dugite_ledger::state::GovernanceState) -> serde_js
     serde_json::json!({ "csCommitteeCreds": serde_json::Value::Object(creds) })
 }
 
+/// A set of credentials as sorted `keyHash-…`/`scriptHash-…` keys, or its digest
+/// under `DUGITE_DUMP_DIGEST=1` (the set is as large as `stake` on a real chain).
+/// The digest is [`digest_of_map`] of `{key: 1}`, as the comparator computes it.
+fn credential_set_json<'a>(
+    credentials: impl Iterator<Item = &'a dugite_primitives::hash::Hash32>,
+    digest: bool,
+) -> serde_json::Value {
+    let mut keys: Vec<String> = credentials.map(credential_key).collect();
+    keys.sort_unstable();
+    if digest {
+        digest_of_map(&keys.into_iter().map(|k| (k, 1.into())).collect())
+    } else {
+        serde_json::json!(keys)
+    }
+}
+
+/// `Map (Credential DRepRole) DRepState` with every field of `DRepState`.
+///
+/// `expiry`, `deposit` and `anchor` (absent for `SNothing`) are as cardano-ledger's
+/// `ToJSON DRepState` prints them (`Cardano/Ledger/DRep.hs` L201-211). That instance
+/// leaves `drepDelegs` out on purpose, so `delegators` is this dump's own key, and the
+/// oracle has to write it explicitly.
+///
+/// The expiry is `drepExpiry` as stored, without the dormant-epoch refund that
+/// `GetDRepState` adds.
+fn dreps_json<'a>(
+    dreps: impl Iterator<
+        Item = (
+            &'a dugite_primitives::hash::Hash32,
+            &'a dugite_ledger::state::DRepRegistration,
+        ),
+    >,
+    digest: bool,
+) -> serde_json::Value {
+    dreps
+        .map(|(key, drep)| {
+            let mut o = serde_json::json!({
+                "expiry": drep.drep_expiry.0,
+                "deposit": drep.deposit.0,
+                "delegators": credential_set_json(drep.delegs.iter(), digest),
+            });
+            if let Some(a) = &drep.anchor {
+                o["anchor"] = serde_json::json!({
+                    "url": a.url,
+                    "dataHash": a.data_hash.to_hex(),
+                });
+            }
+            (credential_key(key), o)
+        })
+        .collect::<serde_json::Map<_, _>>()
+        .into()
+}
+
+/// `VState` without `vsCommitteeState`, which is `conwayGov.committeeState`.
+fn vstate_json(gov: &dugite_ledger::state::GovernanceState, digest: bool) -> serde_json::Value {
+    serde_json::json!({
+        "dreps": dreps_json(gov.dreps.iter(), digest),
+        "numDormantEpochs": gov.num_dormant_epochs,
+    })
+}
+
+/// The completed pulser's `PulsingSnapshot`, without `psDRepDistr`, which is
+/// `conwayGov.drepDistr`. `psProposals` lists the action ids, in submission order.
+/// Empty without a pulser, as `DRComplete def` is.
+fn pulsing_snapshot_json(
+    gov: &dugite_ledger::state::GovernanceState,
+    digest: bool,
+) -> serde_json::Value {
+    let snap = gov.pulsing_snapshot();
+    let mut proposals: Vec<_> = snap.iter().flat_map(|s| s.proposals.iter()).collect();
+    proposals.sort_by_key(|(_, state)| state.submission_index);
+    let pools: serde_json::Map<String, serde_json::Value> = snap
+        .iter()
+        .flat_map(|s| s.pool_distr.individual.iter())
+        .map(|(pool, stake)| (hex::encode(pool.as_bytes()), (*stake).into()))
+        .collect();
+    serde_json::json!({
+        "psProposals": proposals
+            .iter()
+            .map(|(id, _)| gov_action_id_json(Some(id)))
+            .collect::<Vec<_>>(),
+        "psDRepState": dreps_json(snap.iter().flat_map(|s| s.drep_state.iter()), digest),
+        "psPoolDistr": pools,
+    })
+}
+
+/// The completed `RatifyState`, without the part of `rsEnactState` that is
+/// `conwayGov.nextEnactState`. The actions are listed by id, enacted ones in
+/// enactment order and expired ones in `Set GovActionId` order.
+///
+/// `ensWithdrawals` is not in cardano-ledger's `ToJSON (EnactState era)`, so the
+/// oracle has to write it explicitly. `ensTreasury` is left out: a completed
+/// `RatifyState` always holds `Coin 0` there (`Conway/Rules/Ratify.hs` L361).
+fn ratify_state_json(gov: &dugite_ledger::state::GovernanceState) -> serde_json::Value {
+    use dugite_primitives::transaction::{GovAction, GovActionId};
+    let plan = gov.ratify_plan();
+    let ids = |ids: &[GovActionId]| -> Vec<serde_json::Value> {
+        ids.iter().map(|id| gov_action_id_json(Some(id))).collect()
+    };
+    let enacted: &[GovActionId] = plan.map_or(&[], |p| &p.enacted);
+    let mut expired = plan.map_or_else(Vec::new, |p| p.expired.clone());
+    expired.sort();
+    let mut withdrawals = std::collections::BTreeMap::<String, u64>::new();
+    for proposal in enacted
+        .iter()
+        .filter_map(|id| gov.pulsing_snapshot()?.proposals.get(id))
+    {
+        if let GovAction::TreasuryWithdrawals { withdrawals: w, .. } =
+            &proposal.procedure.gov_action
+        {
+            for (account, coin) in w {
+                let key = dugite_ledger::LedgerState::reward_account_to_hash(account);
+                *withdrawals.entry(credential_key(&key)).or_default() += coin.0;
+            }
+        }
+    }
+    serde_json::json!({
+        "enactedGovActions": ids(enacted),
+        "expiredGovActions": ids(&expired),
+        "ratificationDelayed": plan.is_some_and(|p| p.delayed),
+        "ensWithdrawals": withdrawals,
+    })
+}
+
 /// Conway `PParams` in the shape cardano-ledger's `ToJSON` prints — the 31-key
 /// cardano-cli-style record, NOT the small rational-rendered summary this dump
 /// emits at top level under `protocolParams`.
@@ -1409,6 +1533,11 @@ fn gcd(mut a: u64, mut b: u64) -> u64 {
         a = t;
     }
     a
+}
+
+/// `DUGITE_DUMP_DIGEST=1`: credential-scale collections are written as digests.
+fn dump_digest_mode() -> bool {
+    std::env::var("DUGITE_DUMP_DIGEST").as_deref() == Ok("1")
 }
 
 /// Serialise one mark/set/go `StakeSnapshot` into the cstreamer JSON format.
@@ -1654,7 +1783,7 @@ fn serialize_stake_snapshot(
     // power: the digest covers every entry, and the comparison's own negative
     // test catches a ONE lovelace change to ONE credential in a 37,819-entry
     // map through the digest alone.
-    let digest_mode = std::env::var("DUGITE_DUMP_DIGEST").as_deref() == Ok("1");
+    let digest_mode = dump_digest_mode();
     let (delegations, stake) = if digest_mode {
         (digest_of_map(&delegations), digest_of_map(&stake))
     } else {
@@ -1915,8 +2044,9 @@ fn build_epoch_snapshot(
     }
     let drep_distr = serde_json::Value::Object(drep_distr_map);
 
-    // `conwayGov` — cardano-streamer's `extractConwayGovData` (Run.hs:150-166),
-    // five keys and no others:
+    // `conwayGov`: the five keys of cardano-streamer's `extractConwayGovData`
+    // (Run.hs L416-433), and three it does not write yet. The comparator reports
+    // `vState`, `pulsingSnapshot` and `ratifyState` as UNMEASURED until it does.
     //
     // ```haskell
     // let (snap, ratifyState) = finishDRepPulser (nes ^. newEpochStateDRepPulsingStateL)
@@ -1941,11 +2071,15 @@ fn build_epoch_snapshot(
     } else {
         let gov = &ledger.gov.governance;
         let next = ledger.gov.governance.ratify_plan();
+        let digest = dump_digest_mode();
         serde_json::json!({
             "drepDistr": drep_distr,
             "committee": committee_json(&gov.committee_expiration, gov.committee_threshold.as_ref()),
             "constitution": constitution_json(gov.constitution.as_ref()),
             "committeeState": committee_state_json(gov),
+            "vState": vstate_json(gov, digest),
+            "pulsingSnapshot": pulsing_snapshot_json(gov, digest),
+            "ratifyState": ratify_state_json(gov),
             "nextEnactState": next.map(|n| serde_json::json!({
                 "committee": committee_json(
                     &n.enact_state.committee_expiration,
@@ -2846,7 +2980,10 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
 /// is exactly how the `enactedRoots` string format survived 16 null epochs.
 #[cfg(test)]
 mod conway_gov_shape_tests {
-    use super::{committee_json, constitution_json, credential_key, gov_action_id_json};
+    use super::{
+        committee_json, constitution_json, credential_key, gov_action_id_json,
+        pulsing_snapshot_json, ratify_state_json, vstate_json,
+    };
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::EpochNo;
     use dugite_primitives::transaction::{Anchor, Constitution, GovActionId, Rational};
@@ -2931,6 +3068,198 @@ mod conway_gov_shape_tests {
         assert_eq!(v["txId"], "33".repeat(32));
         assert_eq!(v["govActionIx"], 7);
         assert!(gov_action_id_json(None).is_null());
+    }
+
+    /// The three sections the comparator reports as UNMEASURED until the oracle writes
+    /// them, for a ledger state with every field populated.
+    fn unmeasured_sections(ls: &dugite_ledger::LedgerState) -> serde_json::Value {
+        let gov = &ls.gov.governance;
+        serde_json::json!({
+            "vState": vstate_json(gov, false),
+            "pulsingSnapshot": pulsing_snapshot_json(gov, false),
+            "ratifyState": ratify_state_json(gov),
+        })
+    }
+
+    /// A state whose plan enacts two treasury withdrawals that share an account, expires
+    /// two actions listed out of order, and is delayed.
+    fn state() -> dugite_ledger::LedgerState {
+        use dugite_primitives::transaction::{GovAction, ProposalProcedure};
+        use dugite_primitives::value::Lovelace;
+        let gid = |b: u8| GovActionId {
+            transaction_id: Hash32::from_bytes([b; 32]),
+            action_index: 1,
+        };
+        let account = |header: u8, b: u8| [vec![header], vec![b; 28]].concat();
+        let mut ls = dugite_ledger::state::test_fixtures::populated_ledger_state();
+        let gov = std::sync::Arc::make_mut(&mut ls.gov.governance);
+        gov.num_dormant_epochs = 3;
+        let pulser = gov.drep_pulsing_state.as_mut().unwrap();
+        let template = pulser.snapshot.proposals.values().next().unwrap().clone();
+        for (b, index, to) in [
+            (
+                0xd2,
+                20,
+                vec![(account(0xe0, 0xaa), 5), (account(0xf0, 0xbb), 7)],
+            ),
+            (0xd1, 21, vec![(account(0xe0, 0xaa), 11)]),
+        ] {
+            let mut p = template.clone();
+            p.submission_index = index;
+            p.procedure = ProposalProcedure {
+                gov_action: GovAction::TreasuryWithdrawals {
+                    withdrawals: to.into_iter().map(|(a, c)| (a, Lovelace(c))).collect(),
+                    policy_hash: None,
+                },
+                ..p.procedure
+            };
+            pulser.snapshot.proposals.insert(gid(b), p);
+        }
+        pulser.ratify_state.enacted = vec![gid(0xd2), gid(0xd1)];
+        pulser.ratify_state.expired = vec![gid(0xe2), gid(0xe1)];
+        ls
+    }
+
+    /// The dump of that state, also the input of the comparator's own test
+    /// (`scripts/validation/tests/test_diff_cstreamer_unmeasured.py`), which alters every
+    /// leaf of this file and requires a failure.
+    #[test]
+    fn the_unmeasured_sections_match_the_comparators_fixture() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../scripts/validation/fixtures/conway-gov-unmeasured.json"
+        ))
+        .unwrap();
+        let got = unmeasured_sections(&state());
+        assert_eq!(
+            got,
+            fixture,
+            "{}",
+            serde_json::to_string_pretty(&got).unwrap()
+        );
+    }
+
+    /// Each ledger field reaches the leaf that names it: changing the field changes that
+    /// section and no other.
+    #[test]
+    fn every_dumped_term_follows_its_ledger_field() {
+        use dugite_ledger::state::GovernanceState;
+        type Change = fn(&mut GovernanceState);
+        let h = |b: u8| Hash32::from_bytes([b; 32]);
+        assert!(state().gov.governance.dreps.contains_key(&h(0x41)));
+        let changes: &[(&str, Change)] = &[
+            ("/vState/numDormantEpochs", |g| g.num_dormant_epochs += 1),
+            ("/vState/dreps", |g| live(g).drep_expiry.0 += 1),
+            ("/vState/dreps", |g| live(g).deposit.0 += 1),
+            ("/vState/dreps", |g| {
+                live(g).anchor.as_mut().unwrap().url.push('x')
+            }),
+            ("/vState/dreps", |g| live(g).anchor = None),
+            ("/vState/dreps", |g| {
+                live(g).delegs.insert(Hash32::from_bytes([0x99; 32]));
+            }),
+            ("/vState/dreps", |g| {
+                g.dreps.remove(&Hash32::from_bytes([0x41; 32]));
+            }),
+            ("/pulsingSnapshot/psDRepState", |g| {
+                frozen(g).drep_expiry.0 += 1
+            }),
+            ("/pulsingSnapshot/psDRepState", |g| frozen(g).deposit.0 += 1),
+            ("/pulsingSnapshot/psDRepState", |g| {
+                frozen(g).anchor.as_mut().unwrap().data_hash = Hash32::ZERO
+            }),
+            ("/pulsingSnapshot/psDRepState", |g| {
+                frozen(g).delegs.insert(Hash32::from_bytes([0x99; 32]));
+            }),
+            ("/pulsingSnapshot/psPoolDistr", |g| {
+                let d = &mut pulser(g).snapshot.pool_distr.individual;
+                *d.get_mut(&dugite_primitives::hash::Hash28::from_bytes([0x43; 28]))
+                    .unwrap() += 1;
+            }),
+            ("/pulsingSnapshot/psProposals", |g| {
+                let p = &mut pulser(g).snapshot.proposals;
+                let last = p.iter().map(|(_, s)| s.submission_index).max().unwrap();
+                let first = p.iter().next().unwrap().0.clone();
+                p.get_mut(&first).unwrap().submission_index = last + 1;
+            }),
+            ("/ratifyState/enactedGovActions", |g| {
+                pulser(g).ratify_state.enacted.reverse()
+            }),
+            ("/ratifyState/expiredGovActions", |g| {
+                pulser(g).ratify_state.expired.pop();
+            }),
+            ("/ratifyState/ratificationDelayed", |g| {
+                pulser(g).ratify_state.delayed ^= true
+            }),
+            ("/ratifyState/ensWithdrawals", |g| {
+                let proposals = &mut pulser(g).snapshot.proposals;
+                for id in proposals.keys().cloned().collect::<Vec<_>>() {
+                    let p = proposals.get_mut(&id).unwrap();
+                    if let dugite_primitives::transaction::GovAction::TreasuryWithdrawals {
+                        withdrawals,
+                        ..
+                    } = &mut p.procedure.gov_action
+                    {
+                        withdrawals.values_mut().for_each(|c| c.0 += 1);
+                    }
+                }
+            }),
+        ];
+        let before = unmeasured_sections(&state());
+        for (i, (pointer, change)) in changes.iter().enumerate() {
+            let mut ls = state();
+            change(std::sync::Arc::make_mut(&mut ls.gov.governance));
+            let mut after = unmeasured_sections(&ls);
+            assert_ne!(
+                after.pointer(pointer),
+                before.pointer(pointer),
+                "{i}: {pointer}"
+            );
+            *after.pointer_mut(pointer).unwrap() = before.pointer(pointer).unwrap().clone();
+            assert_eq!(after, before, "{i}: only {pointer} moves");
+        }
+    }
+
+    fn pulser(
+        g: &mut dugite_ledger::state::GovernanceState,
+    ) -> &mut dugite_ledger::state::DRepPulsingState {
+        g.drep_pulsing_state.as_mut().unwrap()
+    }
+
+    fn live(
+        g: &mut dugite_ledger::state::GovernanceState,
+    ) -> &mut dugite_ledger::state::DRepRegistration {
+        g.dreps.get_mut(&Hash32::from_bytes([0x41; 32])).unwrap()
+    }
+
+    fn frozen(
+        g: &mut dugite_ledger::state::GovernanceState,
+    ) -> &mut dugite_ledger::state::DRepRegistration {
+        let dreps = &mut pulser(g).snapshot.drep_state;
+        dreps.get_mut(&Hash32::from_bytes([0x41; 32])).unwrap()
+    }
+
+    /// The digest form of a delegator set, as the comparator reduces the raw list.
+    #[test]
+    fn a_delegator_set_digests_as_the_comparator_does() {
+        let creds = [
+            Hash32::from_bytes([0xbb; 32]),
+            Hash32::from_bytes([0xaa; 32]),
+        ];
+        assert_eq!(
+            super::credential_set_json(creds.iter(), false),
+            serde_json::json!([
+                format!("keyHash-{}", "aa".repeat(28)),
+                format!("keyHash-{}", "bb".repeat(28)),
+            ])
+        );
+        assert_eq!(
+            super::credential_set_json(creds.iter(), true),
+            serde_json::json!({
+                "__count__": 2,
+                "__sum__": 2,
+                "__digest__": "a7a2730ab2ec6b0c1e01a4b87d27834801653c79d9bc8710ff1277a2a345b775",
+            })
+        );
     }
 }
 
