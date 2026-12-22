@@ -2817,6 +2817,26 @@ mod tests {
         );
     }
 
+    /// `PoolMedataHashTooBig (KeyHash StakePool) Int`: tag 5, the pool id, then the size in
+    /// bytes (`Shelley/Rules/Pool.hs` L167-168).
+    #[test]
+    fn golden_pool_metadata_hash_too_big() {
+        for (size, size_cbor) in [(33u64, vec![0x18, 0x21]), (300, vec![0x19, 0x01, 0x2c])] {
+            let mut want = pool_prefix();
+            want.extend_from_slice(&[0x83, 0x05, 0x58, 0x1c]);
+            want.extend_from_slice(&[0x33; 28]);
+            want.extend(size_cbor);
+            assert_ledger_bytes(
+                &TxValidationError::PoolMedataHashTooBigPOOL {
+                    pool_id: hex::encode([0x33; 28]),
+                    size,
+                },
+                &want,
+                "PoolMedataHashTooBig",
+            );
+        }
+    }
+
     /// Pool id FIRST, then the VRF hash — `VRFKeyHashAlreadyRegistered
     /// (KeyHash StakePool) (VRFVerKeyHash StakePoolVRF)`.
     #[test]

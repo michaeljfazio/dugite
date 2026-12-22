@@ -180,7 +180,8 @@ pub struct HaskellStakePoolState {
     pub reward_account: Vec<u8>,
     pub owners: Vec<Hash28>,
     pub relays: Vec<HaskellRelay>,
-    pub metadata: Option<(String, Hash32)>,
+    /// URL and hash; the hash is `pmHash :: ByteArray`, so of any length.
+    pub metadata: Option<(String, Vec<u8>)>,
     pub deposit: u64,
     // delegators (field 10) skipped — only in newer nodes
 }
@@ -264,7 +265,8 @@ pub struct HaskellSnapShotPool {
     pub reward_account: Vec<u8>,
     pub owners: Vec<Hash28>,
     pub relays: Vec<HaskellRelay>,
-    pub metadata: Option<(String, Hash32)>,
+    /// URL and hash; the hash is `pmHash :: ByteArray`, so of any length.
+    pub metadata: Option<(String, Vec<u8>)>,
     /// `spssSelfDelegatedOwners` (`StakePoolSnapShot` field [2]): owners that
     /// delegate to the pool, zero-stake ones included. Empty in the legacy
     /// `StakePoolParams` layout, which does not carry it.

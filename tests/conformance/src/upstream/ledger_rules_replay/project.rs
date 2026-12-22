@@ -222,9 +222,9 @@ fn typed_key(h: &Hash32) -> String {
     format!("{tag}:{}", Hash28::from_bytes(b).to_hex())
 }
 
-fn anchor_str(a: &Option<(String, Hash32)>) -> String {
+fn anchor_str<H: AsRef<[u8]>>(a: &Option<(String, H)>) -> String {
     match a {
-        Some((u, h)) => format!("{u}@{}", h.to_hex()),
+        Some((u, h)) => format!("{u}@{}", hex::encode(h)),
         None => "-".into(),
     }
 }
@@ -869,7 +869,7 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
                 owners.join(","),
                 relays(&r.relays),
                 anchor_str(&match (&r.metadata_url, &r.metadata_hash) {
-                    (Some(u), Some(h)) => Some((u.clone(), *h)),
+                    (Some(u), Some(h)) => Some((u.clone(), h)),
                     _ => None,
                 }),
                 st.certs.pool_deposits.get(id).copied().unwrap_or(0)
@@ -893,7 +893,7 @@ pub fn from_dugite(st: &LedgerState, kind: RuleKind, scope: Scope) -> Projection
                 owners.join(","),
                 relays(&r.relays),
                 anchor_str(&match (&r.metadata_url, &r.metadata_hash) {
-                    (Some(u), Some(h)) => Some((u.clone(), *h)),
+                    (Some(u), Some(h)) => Some((u.clone(), h)),
                     _ => None,
                 }),
             ),

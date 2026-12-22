@@ -184,7 +184,7 @@ fn mainnet_sized_ledger() -> LedgerState {
                 dns_name: format!("relay{i}.example.com"),
             }],
             metadata_url: Some("https://example.com/pool.json".into()),
-            metadata_hash: Some(Hash32::ZERO),
+            metadata_hash: Some(vec![0; 32]),
         };
         pools.insert(reg.pool_id, reg);
     }

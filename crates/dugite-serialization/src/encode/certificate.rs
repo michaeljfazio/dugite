@@ -596,6 +596,29 @@ mod tests {
         }
     }
 
+    /// `decodeByteArray` takes a chunked string from decoder version 12 (`Decoder.hs`
+    /// L1379-1384) and joins the chunks; below it, a chunked string does not decode.
+    #[test]
+    fn a_chunked_pool_metadata_hash_decodes_from_dijkstra_on() {
+        use dugite_primitives::era::Era;
+        let wire = [
+            &[0x82, 0x61, b'u', 0x5f, 0x54][..],
+            &[0xab; 20],
+            &[0x4d],
+            &[0xcd; 13],
+            &[0xff],
+        ]
+        .concat();
+        for era in [Era::Shelley, Era::Conway, Era::Dijkstra] {
+            let mut r = crate::decode::reader::Reader::for_era(&wire, era);
+            let hash = crate::decode::era_shelley::read_pool_metadata(&mut r)
+                .ok()
+                .map(|md| md.expect("not null").hash);
+            let joined = [&[0xab; 20][..], &[0xcd; 13]].concat();
+            assert_eq!(hash, (era == Era::Dijkstra).then_some(joined), "{era:?}");
+        }
+    }
+
     #[test]
     fn test_encode_pool_params_with_metadata() {
         let mut params = make_pool_params();
