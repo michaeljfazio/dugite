@@ -230,6 +230,15 @@ pub(crate) fn sweep_pool_after_block(
                 );
                 false
             }
+            Err(PooledTxRefusal::NotApplied(error)) => {
+                tracing::info!(
+                    tx_hash = %tx.hash,
+                    ?error,
+                    "Mempool: tx became invalid at the new tip — evicting \
+                     before it can be forged"
+                );
+                false
+            }
         }
     })
 }
@@ -238,6 +247,8 @@ pub(crate) fn sweep_pool_after_block(
 pub(crate) enum PooledTxRefusal {
     UnelectedCommitteeVoter,
     Invalid(Vec<ValidationError>),
+    /// The era rules did not apply it after the earlier txs of the block (forging only).
+    NotApplied(dugite_ledger::state::LedgerError),
 }
 
 /// `&(impl UtxoLookup + ?Sized)` as a `&dyn UtxoLookup`.
@@ -313,7 +324,9 @@ impl BlockUtxoDelta {
 /// only `PotentialPParamsUpdate`, `Just` or not, yields the CURRENT ones, as TICKF does);
 /// Phase-2 is re-run when their basis differs from `recorded_basis` (`None` counts as
 /// different: fail closed). A tx that fails, and every tx that spends its outputs, is left out
-/// ([`BlockUtxoDelta`]).
+/// ([`BlockUtxoDelta`]). Every candidate is judged against the accounts, deposits, DReps, pools,
+/// committee and proposals the txs selected before it leave
+/// ([`dugite_ledger::state::block_sequence::BlockSequence`]).
 ///
 /// Limits (shared with admission, see the module doc of `reapply_tx_for_mempool`): the tick is
 /// modelled for the PARAMETER change only; a governance enactment other than a parameter
@@ -334,7 +347,9 @@ pub(crate) fn forge_snapshot(
     if mempool.is_empty() {
         return Vec::new();
     }
-    let ctx = ls.mempool_validation_context();
+    let ticked = ls.protocol_params_after_tick(forge_slot.0);
+    let mut sequence =
+        dugite_ledger::state::block_sequence::BlockSequence::new(ls, &ticked, forge_slot.0);
     let view = dugite_ledger::utxo::CompositeUtxoView::new(
         &ls.utxo.utxo_set,
         mempool.virtual_utxo_snapshot(),
@@ -352,7 +367,12 @@ pub(crate) fn forge_snapshot(
             max_block_ex_steps,
         ),
         |tx, params, rerun| {
+            let ctx = sequence.context(tx);
             pooled_tx_verdict(tx, &view, params, forge_slot.0, slot_config, &ctx, rerun)?;
+            drop(ctx);
+            sequence
+                .accept(tx, &view)
+                .map_err(PooledTxRefusal::NotApplied)?;
             // `txNonDistinctRefScriptsSize` over the state the tx applies to: every input of an
             // accepted tx resolves in `view`, and an outpoint names one output for ever, so this
             // is what the block rule counts (or, below PV 11, no less: that rule does not see
