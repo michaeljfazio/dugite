@@ -16,6 +16,8 @@ use memmap2::{MmapMut, MmapOptions};
 use tracing::{debug, warn};
 
 use crate::config::ImmutableConfig;
+use crate::immutable_db::sync_dir;
+use crate::immutable_validation::change;
 
 // ---------------------------------------------------------------------------
 // Safe mmap read helper
@@ -528,19 +530,25 @@ impl MmapBlockIndex {
         };
         let capacity = ((entries.len() as f64 / load_factor) as u64 + 1).max(MIN_CAPACITY);
         let path = dir.join("hash_index.dat");
+        // The clean marker can be there while this is written, and the next start then
+        // uses the index as it is: it gets its name when all of it is on disk.
+        let building = dir.join("hash_index.tmp");
 
-        let mut idx = Self::create_new(&path, capacity, load_factor)?;
+        change()?;
+        let mut idx = Self::create_new(&building, capacity, load_factor)?;
         for (n, (hash, loc)) in entries.iter().enumerate() {
             idx.insert_into_mmap(hash, loc)?;
             if n % 100_000 == 0 {
                 crate::progress::mark();
             }
         }
-        // The count says that the index is whole, so it reaches the disk last: the
-        // clean marker can be there while this is written.
-        idx.mmap.flush()?;
         idx.write_count();
         idx.mmap.flush()?;
+        fs::File::open(&building)?.sync_all()?;
+        change()?;
+        fs::rename(&building, &path)?;
+        idx.path = path;
+        sync_dir(dir)?;
 
         debug!(
             entries = entries.len(),
