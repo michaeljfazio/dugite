@@ -6,5 +6,6 @@
 //! a follow-up consolidation pass. New genesis types should land here.
 
 pub mod dijkstra;
+pub mod ratio;
 
 pub use dijkstra::{DijkstraGenesis, PositiveInterval};
