@@ -9206,19 +9206,43 @@ impl Node {
                             replay.confirmed.add(&fork_block.transactions);
                             replay.last = Some(fork_block);
                         }
+                        // The next block would be judged against a state that is
+                        // not its parent's, and its sender blamed: stop here. The
+                        // bytes were decoded before they were stored, so nobody is
+                        // reported, and the hash stays adoptable (as in the startup
+                        // replay).
                         Err(e) => {
                             warn!(
                                 hash = %fork_hash.to_hex(),
-                                "Fork replay: failed to decode block from VolatileDB: {e}"
+                                "Fork replay: a stored block does not decode: {e} — \
+                                 abandoning fork, discarding the stored copy \
+                                 (hash NOT blacklisted)"
                             );
+                            self.discard_unbound_copy(
+                                *fork_hash,
+                                &rollback_point,
+                                WrongEraCulprit::Reported,
+                            )
+                            .await;
+                            abandoned = true;
+                            break;
                         }
                     }
                 }
                 None => {
                     warn!(
                         hash = %fork_hash.to_hex(),
-                        "Fork replay: block hash in apply list not found in ChainDB"
+                        "Fork replay: a block of the fork is not in the ChainDB — \
+                         abandoning fork"
                     );
+                    self.discard_unbound_copy(
+                        *fork_hash,
+                        &rollback_point,
+                        WrongEraCulprit::Reported,
+                    )
+                    .await;
+                    abandoned = true;
+                    break;
                 }
             }
         }
