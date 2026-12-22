@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use dugite_ledger::SlotConfig;
 use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::nonce::Nonce;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::GenesisSlotLength;
 use dugite_primitives::transaction::Rational;
@@ -923,11 +924,10 @@ fn de_hex<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>
 
 /// `extraEntropy`: `parseNonce` of the Shelley genesis parameters (cardano-ledger
 /// 8af7a3a915, `Shelley/Genesis.hs` L427-437), an object with `"tag": "NeutralNonce"`, or
-/// `"tag": "Nonce"` and the hash under `"contents"`. Holds the ledger's own form, where
-/// [`Hash32::ZERO`] is `NeutralNonce`.
+/// `"tag": "Nonce"` and the hash under `"contents"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "RawNonce")]
-pub struct GenesisNonce(pub Hash32);
+pub struct GenesisNonce(pub Nonce);
 
 #[derive(Deserialize)]
 struct RawNonce {
@@ -941,20 +941,14 @@ impl TryFrom<RawNonce> for GenesisNonce {
 
     fn try_from(raw: RawNonce) -> std::result::Result<Self, String> {
         match raw.tag.as_str() {
-            "NeutralNonce" => Ok(Self(Hash32::ZERO)),
+            "NeutralNonce" => Ok(Self(Nonce::Neutral)),
             "Nonce" => {
                 let contents = raw
                     .contents
                     .ok_or("protocolParams.extraEntropy: missing field `contents`")?;
-                let hash: Hash32 = serde_json::from_value(contents)
+                let hash = serde_json::from_value(contents)
                     .map_err(|e| format!("protocolParams.extraEntropy: {e}"))?;
-                if hash == Hash32::ZERO {
-                    // Haskell keeps this apart from `NeutralNonce`; the ledger state cannot.
-                    return Err("protocolParams.extraEntropy: an all-zero nonce is not \
-                                supported"
-                        .into());
-                }
-                Ok(Self(hash))
+                Ok(Self(Nonce::Hash(hash)))
             }
             tag => Err(format!("protocolParams.extraEntropy: unknown tag `{tag}`")),
         }
@@ -4540,7 +4534,7 @@ mod tests {
                 rho: AlonzoRational::new(3, 1000),
                 tau: AlonzoRational::new(1, 5),
                 decentralisation_param: AlonzoRational::new(1, 2),
-                extra_entropy: GenesisNonce(Hash32::ZERO),
+                extra_entropy: GenesisNonce(Nonce::Neutral),
                 min_pool_cost: 340000000,
                 min_u_tx_o_value: 1000000,
                 protocol_version: ProtocolVersion { major: 2, minor: 0 },
@@ -4655,7 +4649,7 @@ mod tests {
                 rho: AlonzoRational::new(3, 1000),
                 tau: AlonzoRational::new(1, 5),
                 decentralisation_param: AlonzoRational::new(0, 1),
-                extra_entropy: GenesisNonce(Hash32::ZERO),
+                extra_entropy: GenesisNonce(Nonce::Neutral),
                 min_pool_cost: 340000000,
                 min_u_tx_o_value: 1000000,
                 protocol_version: ProtocolVersion { major: 8, minor: 0 },

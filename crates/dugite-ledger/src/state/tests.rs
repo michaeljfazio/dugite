@@ -5228,11 +5228,15 @@ fn test_forecast_extra_entropy_for_epoch_split_vote_returns_current() {
     let original = state.consensus.extra_entropy;
 
     let ppu_a = ProtocolParamUpdate {
-        extra_entropy: Some(Hash32::from_bytes([0xAA; 32])),
+        extra_entropy: Some(dugite_primitives::nonce::Nonce::Hash(Hash32::from_bytes(
+            [0xAA; 32],
+        ))),
         ..Default::default()
     };
     let ppu_b = ProtocolParamUpdate {
-        extra_entropy: Some(Hash32::from_bytes([0xBB; 32])),
+        extra_entropy: Some(dugite_primitives::nonce::Nonce::Hash(Hash32::from_bytes(
+            [0xBB; 32],
+        ))),
         ..Default::default()
     };
     for i in 0u8..3 {
@@ -10884,7 +10888,8 @@ fn the_nonce_forecast_folds_extra_entropy_by_the_era_of_the_next_epoch() {
         state.byron_epoch_length = 0;
         state.consensus.candidate_nonce = Hash32::from_bytes(candidate);
         state.consensus.last_epoch_block_nonce = Hash32::from_bytes(prev);
-        state.consensus.extra_entropy = Hash32::from_bytes(extra);
+        state.consensus.extra_entropy =
+            dugite_primitives::nonce::Nonce::Hash(Hash32::from_bytes(extra));
         if let Some(to) = fork {
             state.hard_fork_triggers.insert(to, 11);
         }
@@ -10894,6 +10899,32 @@ fn the_nonce_forecast_folds_extra_entropy_by_the_era_of_the_next_epoch() {
             "{era:?} {fork:?}"
         );
     }
+}
+
+/// A Mary ledger in epoch 258, 50 slots before `slot`, and the hash of its tip.
+fn mary_state_before_epoch_259(
+    slot: u64,
+    candidate: Hash32,
+    prev_hash: Hash32,
+) -> (LedgerState, Hash32) {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 4;
+    let mut state = LedgerState::new(params);
+    let parent = Hash32::from_bytes([1; 32]);
+    state.era = Era::Mary;
+    state.tip = Tip {
+        point: Point::Specific(SlotNo(slot - 50), parent),
+        block_number: BlockNo(1),
+    };
+    state.epoch = EpochNo(258);
+    state.epoch_length = 100;
+    state.shelley_transition_epoch = 0;
+    state.byron_epoch_length = 0;
+    state.epochs.needs_stake_rebuild = false;
+    state.update_quorum = 5;
+    state.consensus.candidate_nonce = candidate;
+    state.consensus.last_epoch_block_nonce = prev_hash;
+    (state, parent)
 }
 
 /// Mainnet epoch 259 (Mary), the one boundary where a public network had an extra entropy.
@@ -10906,27 +10937,13 @@ fn mainnet_epoch_259_nonce_from_a_held_and_from_a_voted_extra_entropy() {
     let h = |hex: &str| Hash32::from_hex(hex).unwrap();
     let candidate = h("d1340a9c1491f0face38d41fd5c82953d0eb48320d65e952414a0c5ebaf87587");
     let prev_hash = h("ee91d679b0a6ce3015b894c575c799e971efac35c7a8cbdc2b3f579005e69abd");
-    let entropy = h("d982e06fd33e7440b43cefad529b7ecafbaa255e38178ad4189a37e4ce9bf1fa");
+    let entropy = dugite_primitives::nonce::Nonce::Hash(h(
+        "d982e06fd33e7440b43cefad529b7ecafbaa255e38178ad4189a37e4ce9bf1fa",
+    ));
     let epoch_259 = h("0022cfa563a5328c4fb5c8017121329e964c26ade5d167b1bd9b2ec967772b60");
     const SLOT: u64 = 25_900;
     for voted in [false, true] {
-        let mut params = ProtocolParameters::mainnet_defaults();
-        params.protocol_version_major = 4;
-        let mut state = LedgerState::new(params);
-        let parent = Hash32::from_bytes([1; 32]);
-        state.era = Era::Mary;
-        state.tip = Tip {
-            point: Point::Specific(SlotNo(SLOT - 50), parent),
-            block_number: BlockNo(1),
-        };
-        state.epoch = EpochNo(258);
-        state.epoch_length = 100;
-        state.shelley_transition_epoch = 0;
-        state.byron_epoch_length = 0;
-        state.epochs.needs_stake_rebuild = false;
-        state.update_quorum = 5;
-        state.consensus.candidate_nonce = candidate;
-        state.consensus.last_epoch_block_nonce = prev_hash;
+        let (mut state, parent) = mary_state_before_epoch_259(SLOT, candidate, prev_hash);
         if voted {
             let update = ProtocolParamUpdate {
                 extra_entropy: Some(entropy),
@@ -10957,6 +10974,77 @@ fn mainnet_epoch_259_nonce_from_a_held_and_from_a_voted_extra_entropy() {
         assert_eq!(state.epoch, EpochNo(259));
         assert_eq!(state.consensus.epoch_nonce, epoch_259, "voted: {voted}");
         assert_eq!(state.consensus.extra_entropy, entropy, "voted: {voted}");
+    }
+}
+
+/// An all-zero `extraEntropy` is a hash, not `NeutralNonce`: the boundary hashes it into the
+/// epoch nonce (`Nonce a ⭒ Nonce b`, cardano-ledger 8af7a3a915 `Cardano/Ledger/BaseTypes.hs`
+/// L607-612), whether the ledger holds it or a quorum votes for it, and also after a restart
+/// from a snapshot. A vote for one of the two is not a vote for the other.
+#[test]
+fn an_all_zero_extra_entropy_is_hashed_into_the_epoch_nonce() {
+    use dugite_primitives::hash::blake2b_256;
+    use dugite_primitives::nonce::Nonce;
+    const SLOT: u64 = 25_900;
+    let (candidate, prev) = ([0xBB; 32], [0xCC; 32]);
+    let two = blake2b_256(&[candidate, prev].concat());
+    let three = blake2b_256(&[*two.as_bytes(), [0; 32]].concat());
+    let zero = Nonce::Hash(Hash32::ZERO);
+    // The value held, how many of 7 delegates vote for each value, the value after, the nonce.
+    for (held, votes, after, expected) in [
+        (Nonce::Neutral, vec![], Nonce::Neutral, two),
+        (zero, vec![], zero, three),
+        (Nonce::Neutral, vec![(zero, 5)], zero, three),
+        (zero, vec![(Nonce::Neutral, 5)], Nonce::Neutral, two),
+        (
+            Nonce::Neutral,
+            vec![(zero, 4), (Nonce::Neutral, 3)],
+            Nonce::Neutral,
+            two,
+        ),
+        (zero, vec![(zero, 4), (Nonce::Neutral, 3)], zero, three),
+    ] {
+        let (mut state, parent) = mary_state_before_epoch_259(
+            SLOT,
+            Hash32::from_bytes(candidate),
+            Hash32::from_bytes(prev),
+        );
+        state.consensus.extra_entropy = held;
+        let ballots = votes.iter().flat_map(|(v, n)| std::iter::repeat_n(*v, *n));
+        let ballots: Vec<_> = (0u8..)
+            .zip(ballots)
+            .map(|(key, value)| {
+                let update = ProtocolParamUpdate {
+                    extra_entropy: Some(value),
+                    ..Default::default()
+                };
+                (Hash32::from_bytes([key; 32]), update)
+            })
+            .collect();
+        if !ballots.is_empty() {
+            let pending = &mut state.epochs.pending_pp_updates;
+            pending.insert(EpochNo(258), ballots);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ledger-snapshot.bin");
+        state.save_snapshot(&file).unwrap();
+        let mut restarted = LedgerState::load_snapshot(&file).unwrap();
+        restarted.epochs.needs_stake_rebuild = false;
+
+        for (which, mut state) in [("running", state), ("restarted", restarted)] {
+            let case = format!("{which}: {held:?} {votes:?}");
+            assert_eq!(state.consensus.extra_entropy, held, "{case}");
+            assert_eq!(state.epoch_nonce_for_slot(SLOT), expected, "{case}");
+            let mut block = make_empty_block(SLOT, 2, parent);
+            block.era = Era::Mary;
+            state
+                .apply_block(&block, BlockValidationMode::ApplyOnly)
+                .unwrap();
+            assert_eq!(state.epoch, EpochNo(259), "{case}");
+            assert_eq!(state.consensus.epoch_nonce, expected, "{case}");
+            assert_eq!(state.consensus.extra_entropy, after, "{case}");
+        }
     }
 }
 

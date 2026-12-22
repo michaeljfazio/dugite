@@ -1755,7 +1755,8 @@ async fn a_conway_header_is_accepted_whatever_extra_entropy_the_ledger_holds() {
     let mut h = Harness::new(10).await;
     let candidate = {
         let mut ledger = h.node.ledger_state.write().await;
-        ledger.consensus.extra_entropy = Hash32::from_bytes([0xe7; 32]);
+        ledger.consensus.extra_entropy =
+            dugite_primitives::nonce::Nonce::Hash(Hash32::from_bytes([0xe7; 32]));
         assert_eq!(ledger.consensus.last_epoch_block_nonce, Hash32::ZERO);
         ledger.consensus.candidate_nonce
     };

@@ -32,6 +32,7 @@ use super::RuleContext;
 use crate::state::LedgerError;
 use dugite_primitives::credentials::{Credential, Pointer};
 use dugite_primitives::hash::{blake2b_224, blake2b_256, Hash28, Hash32};
+use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{
     Certificate, MIRSource, MIRTarget, Transaction, TransactionInput,
@@ -128,10 +129,26 @@ pub(crate) fn combine_nonce(a: Hash32, b: Hash32) -> Hash32 {
     } else if b == zero {
         a
     } else {
-        let mut buf = Vec::with_capacity(64);
-        buf.extend_from_slice(a.as_bytes());
-        buf.extend_from_slice(b.as_bytes());
-        blake2b_256(&buf)
+        hash_pair(a, b)
+    }
+}
+
+/// `Nonce(a) ⭒ Nonce(b)`.
+fn hash_pair(a: Hash32, b: Hash32) -> Hash32 {
+    let mut buf = Vec::with_capacity(64);
+    buf.extend_from_slice(a.as_bytes());
+    buf.extend_from_slice(b.as_bytes());
+    blake2b_256(&buf)
+}
+
+/// `a ⭒ extraEntropy`. Unlike the other nonces, which are Blake2b-256 outputs, the extra
+/// entropy is a value someone chose, so an all-zero one is a hash like any other and only
+/// [`Nonce::Neutral`] leaves `a` as it is.
+fn combine_extra_entropy(a: Hash32, extra_entropy: Nonce) -> Hash32 {
+    match extra_entropy {
+        Nonce::Neutral => a,
+        Nonce::Hash(b) if a == Hash32::ZERO => b,
+        Nonce::Hash(b) => hash_pair(a, b),
     }
 }
 
@@ -165,7 +182,7 @@ pub(crate) fn combine_nonce(a: Hash32, b: Hash32) -> Hash32 {
 /// ever set from a legacy pre-Conway `ProtocolParamUpdate.extra_entropy`, and
 /// the one historical mainnet occurrence (epoch 259) was entirely inside the
 /// TPraos window, so on mainnet/preview/preprod the third term is
-/// `Hash32::ZERO` — the identity of `⭒` — by the time Babbage runs. But nonce
+/// [`Nonce::Neutral`] — the identity of `⭒` — by the time Babbage runs. But nonce
 /// evolution has **no self-correcting mechanism**: any chain that carried a
 /// non-neutral `extra_entropy` across the Alonzo→Babbage boundary without an
 /// intervening reset PPU would diverge from cardano-node forever, as a
@@ -236,11 +253,11 @@ pub(crate) fn compute_epoch_boundary_nonce(
     mode: EpochNonceMode,
     candidate_nonce: Hash32,
     last_epoch_block_nonce: Hash32,
-    extra_entropy: Hash32,
+    extra_entropy: Nonce,
 ) -> Hash32 {
     let two_term = combine_nonce(candidate_nonce, last_epoch_block_nonce);
     match mode {
-        EpochNonceMode::TPraos => combine_nonce(two_term, extra_entropy),
+        EpochNonceMode::TPraos => combine_extra_entropy(two_term, extra_entropy),
         EpochNonceMode::Praos => two_term,
     }
 }
@@ -1371,7 +1388,7 @@ mod tests {
             previous_epoch_nonce: ZERO32,
             lab_nonce: ZERO32,
             last_epoch_block_nonce: ZERO32,
-            extra_entropy: ZERO32,
+            extra_entropy: Nonce::Neutral,
             rolling_nonce: ZERO32,
             first_block_hash_of_epoch: None,
             prev_epoch_first_block_hash: None,
@@ -2789,7 +2806,7 @@ mod tests {
     fn epoch_nonce_modes_differ_when_extra_entropy_is_non_neutral() {
         let candidate = Hash32::from_bytes([1u8; 32]);
         let prev_hash = Hash32::from_bytes([2u8; 32]);
-        let extra = Hash32::from_bytes([3u8; 32]);
+        let extra = Nonce::Hash(Hash32::from_bytes([3u8; 32]));
 
         let tpraos =
             compute_epoch_boundary_nonce(EpochNonceMode::TPraos, candidate, prev_hash, extra);
@@ -2806,7 +2823,7 @@ mod tests {
         // TPraos is that, then folded with extraEntropy.
         assert_eq!(
             tpraos,
-            combine_nonce(combine_nonce(candidate, prev_hash), extra)
+            combine_extra_entropy(combine_nonce(candidate, prev_hash), extra)
         );
     }
 
@@ -2818,7 +2835,7 @@ mod tests {
         let expected = combine_nonce(candidate, prev_hash);
 
         for byte in [0u8, 1, 42, 255] {
-            let extra = Hash32::from_bytes([byte; 32]);
+            let extra = Nonce::Hash(Hash32::from_bytes([byte; 32]));
             assert_eq!(
                 compute_epoch_boundary_nonce(EpochNonceMode::Praos, candidate, prev_hash, extra),
                 expected,
@@ -2857,7 +2874,7 @@ mod tests {
         use dugite_primitives::era::Era;
         let candidate = Hash32::from_bytes([0xaau8; 32]);
         let prev_hash = Hash32::from_bytes([0xbbu8; 32]);
-        let extra = Hash32::from_bytes([0xccu8; 32]);
+        let extra = Nonce::Hash(Hash32::from_bytes([0xccu8; 32]));
 
         let babbage = compute_epoch_boundary_nonce(
             EpochNonceMode::for_era(Era::Babbage),
@@ -2916,9 +2933,14 @@ mod tests {
                 EpochNonceMode::TPraos,
                 candidate,
                 prev_hash,
-                Hash32::ZERO
+                Nonce::Neutral
             ),
-            compute_epoch_boundary_nonce(EpochNonceMode::Praos, candidate, prev_hash, Hash32::ZERO),
+            compute_epoch_boundary_nonce(
+                EpochNonceMode::Praos,
+                candidate,
+                prev_hash,
+                Nonce::Neutral
+            ),
             "with NeutralNonce extraEntropy the formulas must agree — this is \
              exactly why the Babbage bug was invisible on every live network"
         );

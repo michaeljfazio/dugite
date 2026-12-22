@@ -1565,8 +1565,8 @@ pub(crate) fn read_pre_conway_protocol_param_update(
                 let declared = r.read_array_header()?;
                 let tag = r.read_uint()?;
                 let (entropy, size) = match tag {
-                    0 => (Hash32::ZERO, 1),
-                    1 => (read_hash32(r)?, 2),
+                    0 => (dugite_primitives::nonce::Nonce::Neutral, 1),
+                    1 => (dugite_primitives::nonce::Nonce::Hash(read_hash32(r)?), 2),
                     other => {
                         return Err(SerializationError::CborDecode(format!(
                             "extra_entropy: invalid nonce tag {other} (expected 0 or 1)"
@@ -1687,27 +1687,34 @@ mod tests {
 
     #[test]
     fn pre_conway_pp_update_decodes_extra_entropy_key13() {
-        // map { 13: [1, <32 bytes>] } — a concrete (non-neutral) nonce.
-        let entropy = [0xABu8; 32];
-        let one = cbor_uint(1);
-        let bytes = cbor_bytes(&entropy);
-        let nonce_arr = cbor_arr(&[&one, &bytes]);
-        let mut cbor = vec![0xa1]; // map(1)
-        cbor.extend(cbor_uint(13));
-        cbor.extend(nonce_arr);
-        let mut r = Reader::new(&cbor);
-        let ppu = read_pre_conway_protocol_param_update(&mut r, Era::Shelley).unwrap();
-        assert_eq!(ppu.extra_entropy, Some(Hash32::from_bytes(entropy)));
-
-        // map { 13: [0] } — NeutralNonce decodes to ZERO.
-        let zero = cbor_uint(0);
-        let neutral = cbor_arr(&[&zero]);
-        let mut cbor2 = vec![0xa1];
-        cbor2.extend(cbor_uint(13));
-        cbor2.extend(neutral);
-        let mut r2 = Reader::new(&cbor2);
-        let ppu2 = read_pre_conway_protocol_param_update(&mut r2, Era::Shelley).unwrap();
-        assert_eq!(ppu2.extra_entropy, Some(Hash32::ZERO));
+        // map { 13: [1, <32 bytes>] } is a hash, all zeros included, and map { 13: [0] } is
+        // neutral. Each encodes back to its own bytes.
+        use dugite_primitives::nonce::Nonce;
+        let hash = |bytes: [u8; 32]| {
+            (
+                cbor_arr(&[&cbor_uint(1), &cbor_bytes(&bytes)]),
+                Nonce::Hash(Hash32::from_bytes(bytes)),
+            )
+        };
+        for (nonce, expected) in [
+            hash([0xab; 32]),
+            hash([0; 32]),
+            (cbor_arr(&[&cbor_uint(0)]), Nonce::Neutral),
+        ] {
+            let mut cbor = vec![0xa1]; // map(1)
+            cbor.extend(cbor_uint(13));
+            cbor.extend(nonce);
+            for era in [Era::Shelley, Era::Allegra, Era::Mary, Era::Alonzo] {
+                let mut r = Reader::new(&cbor);
+                let ppu = read_pre_conway_protocol_param_update(&mut r, era).unwrap();
+                assert_eq!(ppu.extra_entropy, Some(expected), "{era:?}");
+                assert_eq!(
+                    crate::encode::encode_pre_conway_protocol_param_update(&ppu),
+                    cbor,
+                    "{era:?} {expected:?}"
+                );
+            }
+        }
 
         // Absent key 13 → None (not all updates carry it).
         let empty = cbor_map0();

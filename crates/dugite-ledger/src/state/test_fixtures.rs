@@ -280,7 +280,7 @@ pub fn populated_ledger_state() -> LedgerState {
     state.consensus.previous_epoch_nonce = h32(0x23);
     state.consensus.lab_nonce = h32(0x24);
     state.consensus.last_epoch_block_nonce = h32(0x25);
-    state.consensus.extra_entropy = h32(0x26);
+    state.consensus.extra_entropy = dugite_primitives::nonce::Nonce::Hash(h32(0x26));
     state.consensus.rolling_nonce = h32(0x27);
     state.consensus.first_block_hash_of_epoch = Some(h32(0x28));
     state.consensus.prev_epoch_first_block_hash = Some(h32(0x29));

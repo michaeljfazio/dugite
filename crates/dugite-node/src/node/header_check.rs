@@ -16,6 +16,7 @@ use dugite_ledger::state::header_state::{
 use dugite_primitives::block::BlockHeader;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
+use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::SlotNo;
 
 /// A header as it arrived.
@@ -202,14 +203,14 @@ pub(crate) fn extra_entropy(
     intersection: HeaderMark,
     parent: HeaderMark,
     slot: SlotNo,
-) -> Hash32 {
+) -> Nonce {
     match views.lookup(
         intersection.epoch(clock),
         parent.epoch(clock),
         clock.epoch_of_slot(slot),
     ) {
         ViewLookup::Known(view) => view.extra_entropy,
-        _ => Hash32::ZERO,
+        _ => Nonce::Neutral,
     }
 }
 

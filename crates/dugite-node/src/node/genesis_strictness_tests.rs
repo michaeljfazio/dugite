@@ -188,11 +188,6 @@ async fn startup_refuses_each_entry_haskell_does_not_parse() {
             entropy(json!({ "tag": "Nonce", "contents": "ab" })),
             "Invalid string length",
         ),
-        (
-            "an all-zero nonce, which the ledger state would read as neutral",
-            entropy(json!({ "tag": "Nonce", "contents": "00".repeat(32) })),
-            "an all-zero nonce is not supported",
-        ),
         ("no genDelegs", without("genDelegs"), "genDelegs"),
         ("no initialFunds", without("initialFunds"), "initialFunds"),
         (
@@ -415,6 +410,7 @@ fn each_shelley_genesis_key_is_required_or_optional_as_in_haskell() {
 async fn the_genesis_extra_entropy_enters_the_epoch_nonce_before_babbage_only() {
     use dugite_primitives::era::Era;
     use dugite_primitives::hash::{blake2b_256, Hash32};
+    use dugite_primitives::nonce::Nonce;
     const ENTROPY: [u8; 32] = [0xe7; 32];
     let hex = Hash32::from_bytes(ENTROPY).to_hex();
     for (value, held) in [
@@ -427,6 +423,10 @@ async fn the_genesis_extra_entropy_enters_the_epoch_nonce_before_babbage_only() 
             json!({ "tag": "Nonce", "contents": hex.clone() }),
             Some(ENTROPY),
         ),
+        (
+            json!({ "tag": "Nonce", "contents": "00".repeat(32) }),
+            Some([0; 32]),
+        ),
     ] {
         let dir = devnet_with(|v| {
             v["protocolParams"]["protocolVersion"]["major"] = json!(6);
@@ -436,7 +436,7 @@ async fn the_genesis_extra_entropy_enters_the_epoch_nonce_before_babbage_only() 
         let ledger = node.ledger_state.read().await;
         assert_eq!(
             ledger.consensus.extra_entropy,
-            held.map_or(Hash32::ZERO, Hash32::from_bytes),
+            held.map_or(Nonce::Neutral, |h| Nonce::Hash(Hash32::from_bytes(h))),
             "{value}"
         );
 
