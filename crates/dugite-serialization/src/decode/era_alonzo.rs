@@ -922,6 +922,9 @@ pub(crate) fn decode_alonzo_witness_set(
                 // the duplicates for script-integrity hashing.
                 redeemers = crate::decode::helpers::dedup_redeemers_last_wins(items);
             }
+            6 | 7 if era == Era::Alonzo => {
+                crate::decode::helpers::read_no_plutus_scripts(r, key, era)?;
+            }
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
                 // with field-picker `txWitnessField n = invalidField n`, so an

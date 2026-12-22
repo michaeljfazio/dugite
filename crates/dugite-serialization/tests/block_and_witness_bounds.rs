@@ -9,9 +9,11 @@
 //! `Babbage/TxOut.hs:672-675` (`requiredFields`); `Shelley/BlockBody/Internal.hs:232-245`
 //! (`auxDataSeqDecoder`) and `Alonzo/BlockBody/Internal.hs:241-247` (`all inRange isValIdxs`).
 
+use dugite_primitives::transaction::Transaction;
 use dugite_serialization::{decode_block, decode_transaction};
 
 const ALONZO: u16 = 4;
+const BABBAGE: u16 = 5;
 const CONWAY: u16 = 6;
 const DIJKSTRA: u16 = 7;
 
@@ -166,10 +168,12 @@ impl Case {
         tx
     }
 
+    fn decode_tx(&self) -> Result<Transaction, String> {
+        decode_transaction(self.era, &self.cbor()).map_err(|e| e.to_string())
+    }
+
     fn decode(&self) -> Result<(), String> {
-        decode_transaction(self.era, &self.cbor())
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        self.decode_tx().map(|_| ())
     }
 }
 
@@ -309,8 +313,10 @@ enum Repeats {
     Fail,
 }
 
-/// Every set-like witness field: key, one element, first era that has it, repeats at Conway.
-fn witness_fields() -> Vec<(u8, Vec<u8>, u16, Repeats)> {
+/// Every set-like witness field: key, one element, first era that has it, first era that takes
+/// an element, repeats at Conway. Keys 6 and 7 are fields of every Alonzo-family witness set
+/// (`txWitnessField`, L689-690), but an element needs a script language of the era.
+fn witness_fields() -> Vec<(u8, Vec<u8>, u16, u16, Repeats)> {
     let vkey = [vec![0x82], bytes(&[0x41; 32]), bytes(&[0x42; 64])].concat();
     let bootstrap = [
         vec![0x84],
@@ -323,13 +329,13 @@ fn witness_fields() -> Vec<(u8, Vec<u8>, u16, Repeats)> {
     let native = [vec![0x82, 0x00], bytes(&[0x44; 28])].concat();
     let plutus = bytes(&[0x01, 0x00]);
     vec![
-        (0, vkey, 1, Repeats::Collapse),
-        (1, native, 1, Repeats::Collapse),
-        (2, bootstrap, 1, Repeats::Collapse),
-        (3, plutus.clone(), ALONZO, Repeats::Fail),
-        (4, vec![0x05], ALONZO, Repeats::Collapse),
-        (6, plutus.clone(), 5, Repeats::Fail),
-        (7, plutus, CONWAY, Repeats::Fail),
+        (0, vkey, 1, 1, Repeats::Collapse),
+        (1, native, 1, 1, Repeats::Collapse),
+        (2, bootstrap, 1, 1, Repeats::Collapse),
+        (3, plutus.clone(), ALONZO, ALONZO, Repeats::Fail),
+        (4, vec![0x05], ALONZO, ALONZO, Repeats::Collapse),
+        (6, plutus.clone(), ALONZO, BABBAGE, Repeats::Fail),
+        (7, plutus, ALONZO, CONWAY, Repeats::Fail),
     ]
 }
 
@@ -364,16 +370,17 @@ fn decode_field(era: u16, key: u8, value: &[u8]) -> Result<(), String> {
 fn each_witness_field_takes_what_its_decoder_version_takes() {
     let mut checked = 0;
     let mut wrong = Vec::new();
-    for (key, item, first_era, repeats) in witness_fields() {
+    for (key, item, first_era, first_element, repeats) in witness_fields() {
         for era in first_era..=DIJKSTRA {
             let none: &[&[u8]] = &[];
             for (what, items, taken) in [
                 ("empty", none, era < CONWAY),
-                ("single", &[&item[..]][..], true),
+                ("single", &[&item[..]][..], era >= first_element),
                 (
                     "repeated",
                     &[&item[..], &item[..]][..],
-                    era < CONWAY || (era == CONWAY && repeats == Repeats::Collapse),
+                    era >= first_element
+                        && (era < CONWAY || (era == CONWAY && repeats == Repeats::Collapse)),
                 ),
             ] {
                 for (tagged, form, value) in list_forms(items) {
@@ -391,14 +398,54 @@ fn each_witness_field_takes_what_its_decoder_version_takes() {
             }
         }
     }
-    // Keys 0 to 2 in 7 eras, 3 and 4 in 4, 6 in 3, 7 in 2; 3 contents in 4 forms.
-    assert_eq!(checked, (3 * 7 + 2 * 4 + 3 + 2) * 12);
+    // Keys 0 to 2 in 7 eras, 3, 4, 6 and 7 in 4; 3 contents in 4 forms.
+    assert_eq!(checked, (3 * 7 + 4 * 4) * 12);
     assert!(
         wrong.is_empty(),
         "{} wrong:\n{}",
         wrong.len(),
         wrong.join("\n")
     );
+}
+
+/// An Alonzo or Babbage block whose witness set has an empty list of a later Plutus language:
+/// decoded, the empty field kept in the transaction's witness bytes. A key no Alonzo-family
+/// witness set has is still refused with the same empty list.
+#[test]
+fn an_empty_script_list_of_a_later_language_is_taken_before_conway() {
+    for (era, key) in [(ALONZO, 6u8), (ALONZO, 7), (BABBAGE, 7)] {
+        for list in [&[0x80][..], &[0x9f, 0xff]] {
+            let ws = [&[0xa1, key][..], list].concat();
+            let mut c = Case::new(era);
+            c.ws = Some(ws.clone());
+            let tx = c
+                .decode_tx()
+                .unwrap_or_else(|e| panic!("era {era}, {ws:02x?}: {e}"));
+            assert_eq!(tx.raw_witness_cbor.as_deref(), Some(&ws[..]), "era {era}");
+            assert!(tx.witness_set.plutus_v2_scripts.is_empty());
+            assert!(tx.witness_set.plutus_v3_scripts.is_empty());
+        }
+        for unknown in [8u8, 9] {
+            assert!(
+                decode_field(era, unknown, &[0x80]).is_err(),
+                "era {era}, key {unknown}"
+            );
+        }
+    }
+}
+
+/// Shelley, Allegra and Mary witness sets have keys 0 to 2 only (`Shelley/TxWits.hs` L242-253),
+/// so there keys 6 and 7 stay unknown, empty or not.
+#[test]
+fn a_later_script_key_is_unknown_before_alonzo() {
+    for era in 1..ALONZO {
+        for key in [6u8, 7] {
+            for list in [&[0x80][..], &[0x9f, 0xff]] {
+                let err = decode_field(era, key, list).expect_err("refused");
+                assert!(err.contains("unknown key"), "era {era} key {key}: {err}");
+            }
+        }
+    }
 }
 
 /// The lists, sets and maps of a Conway transaction that Haskell reads with a plain decoder,
