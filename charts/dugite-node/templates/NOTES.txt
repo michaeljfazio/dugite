@@ -40,6 +40,11 @@ Dugite Node deployed as {{ .Values.role }} on {{ .Values.network.name }}!
   Metrics are available on port {{ .Values.metrics.port }}:
     kubectl port-forward svc/{{ include "dugite-node.fullname" . }} {{ .Values.metrics.port }}:{{ .Values.metrics.port }}
     curl http://localhost:{{ .Values.metrics.port }}/metrics
+  The health probes use this port too. Keep it away from the public network.
+  {{- if ne .Values.service.type "ClusterIP" }}
+  WARNING: service.type is {{ .Values.service.type }}, which publishes the metrics port
+  together with the N2N port. Restrict it at the load balancer or firewall.
+  {{- end }}
   {{- end }}
   {{- if and .Values.rpc .Values.rpc.enabled .Values.rpc.service }}
 

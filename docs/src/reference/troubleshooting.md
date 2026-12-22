@@ -256,6 +256,46 @@ dugite-node mithril-import --network-magic 2 --database-path ./db-path
 dugite-node run ...
 ```
 
+### Too many open files
+
+**Log at startup:**
+
+```
+The limit on open files is lower than what the configured connection limits can need (...)
+limit=1024 hard_limit=1024 needed=2626 accept_limit=111 accept_limit_configured=512 ...
+```
+
+Every connection takes file descriptors, and the node needs some to read its own
+files. At startup it raises the soft limit to the hard limit if the configuration
+can need more than the soft limit. The warning means that the hard limit is too low
+as well.
+
+The node then lowers the number of inbound connections it accepts, from
+`accept_limit_configured` to `accept_limit`, and the soft limit in proportion, so
+that its own files, the outbound peers, local clients and metrics keep their share.
+It does not go below 16, or below a lower configured value. With a hard limit of
+less than about 640, enough connections could still use up the descriptors.
+cardano-node does not lower its limit.
+
+Raise the hard limit to at least `needed`: `LimitNOFILE=` in a systemd unit (the
+units in `deploy/` set 65536), `--ulimit nofile=65536` for `docker run`, or
+`ulimit -Hn` as root in the shell that starts the node. What is needed for the
+default limits:
+
+| For | Connections | Descriptors each | Total |
+|-----|-------------|------------------|-------|
+| Inbound peers (`AcceptedConnectionsLimit.hardLimit`) | 512 | 4 | 2048 |
+| Outbound peers (targets for established peers) | 70 | 3 | 210 |
+| Local clients (`MaxN2cConnections`) | 16 | 2 | 32 |
+| Metrics | 16 | 1 | 16 |
+| UTxO store (an estimate) | | | 128 |
+| Everything else (an estimate) | | | 192 |
+
+An inbound peer counts 4 because the limit holds for the established connections
+and again for those still in their handshake.
+
+The gRPC server has no limit on connections and is not counted.
+
 ### Disk space
 
 Cardano databases grow continuously. Approximate sizes:

@@ -1,9 +1,13 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tracing::{error, info};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tracing::{debug, error, info, warn};
 
 /// Duration in seconds after which the node is considered "stalled" if no blocks received
 /// and sync progress is below 99%.
@@ -2823,42 +2827,232 @@ pub async fn bind_metrics_listener(port: u16) -> Result<TcpListener, std::io::Er
     Err(e)
 }
 
+// The limits of the metrics server. The port is on by default and reachable from
+// other hosts, and every connection takes a file descriptor from the node.
+// cardano-node's server has the same two connection limits (trace-dispatcher
+// 2.13.4 `Prometheus/NetworkRun.hs` L41-50), but refuses the connection that is
+// over them. Here the oldest one makes room and none is refused: a Kubernetes
+// probe comes through this port, from an address it can share with other traffic,
+// and a few clients must not be able to shut it out, or the kubelet restarts a
+// healthy node.
+
+/// Connections open at a time.
+pub(crate) const MAX_CONNECTIONS: usize = 16;
+/// Of these, from one address: so one host does not push out the others.
+const MAX_CONNECTIONS_PER_ADDRESS: usize = 5;
+/// The time a client has to send its request.
+const REQUEST_TIME: Duration = Duration::from_secs(5);
+/// The time a client has to take the response.
+const RESPONSE_TIME: Duration = Duration::from_secs(10);
+/// A connection younger than this, or whose request was complete less than this
+/// ago, is not closed for a new one while there is an older one. A probe sends its
+/// request right after it connects, but the server may accept several more
+/// connections before it reads the request. It is short because it helps only while
+/// some connection is older: against fewer than [`MAX_CONNECTIONS`] new ones in
+/// this time.
+const GRACE: Duration = Duration::from_millis(10);
+/// The size of a request, up to the empty line. Prometheus sends a few hundred
+/// bytes; a proxy in between can add some.
+const MAX_REQUEST_SIZE: usize = 8 * 1024;
+/// The pause after `accept` failed for a reason that lasts, such as no free file
+/// descriptor. On Linux the connection still waits, so without a pause the next
+/// call fails at once. macOS closes the connection, and each further call would
+/// lose another one.
+const ACCEPT_PAUSE: Duration = Duration::from_secs(1);
+/// The time between two log lines on the same matter: a remote party decides how
+/// often it happens.
+const LOG_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The open connections, the oldest first.
+#[derive(Default)]
+struct Connections(parking_lot::Mutex<Vec<Connection>>);
+
+struct Connection {
+    id: u64,
+    address: IpAddr,
+    /// Its request is complete.
+    answered: bool,
+    /// When it was accepted, or when its request was complete.
+    since: Instant,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Connections {
+    /// Make sure there is a place for a connection from `address`. Returns the
+    /// connection that has to be closed for it, already taken off the list: the
+    /// oldest that has not sent its request, or else the oldest, and one within its
+    /// [`GRACE`] only if all are. It is one from `address` if that has all it may
+    /// have.
+    fn make_room(&self, address: IpAddr) -> Option<Connection> {
+        let mut open = self.0.lock();
+        let from_address = open.iter().filter(|c| c.address == address).count();
+        let own = from_address >= MAX_CONNECTIONS_PER_ADDRESS;
+        if !own && open.len() < MAX_CONNECTIONS {
+            return None;
+        }
+        // The first of those with the same key is the oldest.
+        let (index, _) = open
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !own || c.address == address)
+            .min_by_key(|(_, c)| (c.since.elapsed() < GRACE, c.answered))?;
+        Some(open.remove(index))
+    }
+
+    /// Note that the request of a connection is complete. `false` if the
+    /// connection has just been taken off the list.
+    fn begin_response(&self, id: u64) -> bool {
+        let mut open = self.0.lock();
+        let connection = open.iter_mut().find(|c| c.id == id);
+        connection.is_some_and(|c| {
+            c.answered = true;
+            c.since = Instant::now();
+            true
+        })
+    }
+}
+
+/// Takes the connection off the list when its task ends.
+struct Place {
+    connections: Arc<Connections>,
+    id: u64,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.connections.0.lock().retain(|c| c.id != self.id);
+    }
+}
+
+/// Lets a log line through once per [`LOG_INTERVAL`] and counts the others.
+#[derive(Default)]
+struct LogLimit {
+    last: Option<Instant>,
+    left_out: u64,
+}
+
+impl LogLimit {
+    /// The number of lines left out since the last one, if this one is due.
+    fn due(&mut self) -> Option<u64> {
+        if self.last.is_some_and(|last| last.elapsed() < LOG_INTERVAL) {
+            self.left_out += 1;
+            return None;
+        }
+        self.last = Some(Instant::now());
+        Some(std::mem::take(&mut self.left_out))
+    }
+}
+
+/// Whether `accept` failed because of the one connection it was to return. The
+/// next call then returns the next connection.
+fn is_of_one_connection(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
+    matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted
+    )
+}
+
 /// Run the metrics HTTP server accept loop on an already-bound listener.
 ///
 /// Responds to each request with Prometheus-format metrics, health endpoints,
 /// etc.  Exits when `shutdown_rx` fires.
+///
+/// The number of open connections is limited, see [`Connections::make_room`]. A
+/// failed `accept` does not end the loop.
 pub async fn run_metrics_server(
     listener: TcpListener,
     metrics: Arc<NodeMetrics>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) {
-    // Connection timeout: if a client connects but does not send an HTTP
-    // request within this window, the task is dropped and the connection closed.
-    // Prevents an abandoned or slow client from blocking the metrics server
-    // (the old sequential loop had no timeout and no per-connection spawning).
-    const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let connections = Arc::new(Connections::default());
+    accept_loop(listener, metrics, shutdown_rx, connections, |peer| {
+        peer.ip()
+    })
+    .await;
+}
+
+/// `address_of` gives the address a peer counts as. A test can let connections
+/// from one host count as several.
+async fn accept_loop(
+    listener: TcpListener,
+    metrics: Arc<NodeMetrics>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    connections: Arc<Connections>,
+    mut address_of: impl FnMut(SocketAddr) -> IpAddr,
+) {
+    let mut at_limit = LogLimit::default();
+    let mut failures = LogLimit::default();
+    let mut pause = Duration::ZERO;
+    let mut next_id = 0;
 
     loop {
         tokio::select! {
-            accept_result = listener.accept() => {
-                let (stream, _peer) = match accept_result {
+            accept_result = async {
+                // Even a sleep of zero waits for the next tick of the timer, 1 ms.
+                if !pause.is_zero() {
+                    tokio::time::sleep(std::mem::take(&mut pause)).await;
+                }
+                listener.accept().await
+            } => {
+                let (stream, peer) = match accept_result {
                     Ok(conn) => conn,
+                    Err(e) if is_of_one_connection(&e) => {
+                        debug!("Metrics connection ended before it was accepted: {e}");
+                        continue;
+                    }
                     Err(e) => {
-                        error!("Metrics server accept error: {e}");
+                        if let Some(left_out) = failures.due() {
+                            error!(left_out, "Metrics server cannot accept connections: {e}");
+                        }
+                        pause = ACCEPT_PAUSE;
                         continue;
                     }
                 };
 
-                // Spawn a task per connection so one slow scraper cannot block others.
-                let metrics_clone = metrics.clone();
-                tokio::spawn(async move {
-                    // Apply a hard timeout so abandoned connections don't linger.
-                    let _ = tokio::time::timeout(
-                        READ_TIMEOUT,
-                        handle_metrics_connection(stream, metrics_clone),
-                    )
-                    .await;
+                let address = address_of(peer);
+                if let Some(oldest) = connections.make_room(address) {
+                    if let Some(left_out) = at_limit.due() {
+                        warn!(
+                            %peer,
+                            left_out,
+                            max = MAX_CONNECTIONS,
+                            max_per_address = MAX_CONNECTIONS_PER_ADDRESS,
+                            "Too many metrics connections: closing the oldest"
+                        );
+                    }
+                    if let Some(task) = oldest.task {
+                        // Its descriptor is free once the task has ended.
+                        task.abort();
+                        let _ = task.await;
+                    }
+                }
+
+                next_id += 1;
+                let id = next_id;
+                connections.0.lock().push(Connection {
+                    id,
+                    address,
+                    answered: false,
+                    since: Instant::now(),
+                    task: None,
                 });
+                let place = Place {
+                    connections: connections.clone(),
+                    id,
+                };
+                // Spawn a task per connection so one slow scraper cannot block others.
+                let metrics = metrics.clone();
+                let task = tokio::spawn(async move {
+                    // The place is given back after the connection is closed.
+                    let place = place;
+                    let begin = || place.connections.begin_response(place.id);
+                    handle_metrics_connection(stream, &metrics, begin).await;
+                });
+                // Not on the list any more if the task has already ended.
+                if let Some(c) = connections.0.lock().iter_mut().find(|c| c.id == id) {
+                    c.task = Some(task);
+                }
             }
             _ = shutdown_rx.changed() => {
                 info!("Metrics server shutting down");
@@ -2885,22 +3079,57 @@ pub async fn start_metrics_server(
     Ok(())
 }
 
+/// Read a request up to the empty line that ends its headers, or up to where the
+/// client stopped sending. `Err` if it is larger than [`MAX_REQUEST_SIZE`].
+async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<Vec<u8>> {
+    let mut request = Vec::with_capacity(1024);
+    let mut stream = stream.take(MAX_REQUEST_SIZE as u64);
+    loop {
+        // The end can be split over two reads: look at the last bytes again.
+        let seen = request.len().saturating_sub(3);
+        let read = stream.read_buf(&mut request).await?;
+        let new = &request[seen..];
+        if new.windows(4).any(|w| w == b"\r\n\r\n") || new.windows(2).any(|w| w == b"\n\n") {
+            return Ok(request);
+        }
+        if request.len() >= MAX_REQUEST_SIZE {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        if read == 0 {
+            return Ok(request);
+        }
+    }
+}
+
 /// Handle a single HTTP request on the metrics server.
 ///
-/// Reads the request line, generates the response, and writes it back.
-/// Called from a spawned task so that one slow or abandoned connection
-/// cannot block the accept loop from serving subsequent scrapers.
-async fn handle_metrics_connection(mut stream: tokio::net::TcpStream, metrics: Arc<NodeMetrics>) {
-    let mut buf = [0u8; 1024];
-    let n = match tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
-        Ok(n) => n,
-        Err(_) => return,
+/// Reads the request, generates the response, and writes it back, each within
+/// its time limit, and closes the connection. `begin_response` is called when the
+/// request is complete, and says whether to answer it. Called from a spawned task
+/// so that one slow or abandoned connection cannot block the accept loop from
+/// serving subsequent scrapers.
+async fn handle_metrics_connection(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    metrics: &NodeMetrics,
+    begin_response: impl FnOnce() -> bool,
+) {
+    let request = tokio::time::timeout(REQUEST_TIME, read_request(&mut stream)).await;
+    let response = match request {
+        Ok(Ok(request)) if !request.is_empty() => {
+            route_request(std::str::from_utf8(&request).unwrap_or(""), metrics)
+        }
+        Ok(Err(e)) if e.kind() == std::io::ErrorKind::FileTooLarge => {
+            "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\n\
+             Connection: close\r\n\r\n"
+                .to_string()
+        }
+        // Nothing was sent, or not in time.
+        _ => return,
     };
-    let request = std::str::from_utf8(&buf[..n]).unwrap_or("");
-
-    let response = route_request(request, &metrics);
-
-    let _ = stream.write_all(response.as_bytes()).await;
+    if !begin_response() {
+        return;
+    }
+    let _ = tokio::time::timeout(RESPONSE_TIME, stream.write_all(response.as_bytes())).await;
 }
 
 /// Build an HTTP response string for a given raw request line.
@@ -2992,6 +3221,10 @@ pub fn route_request(request: &str, metrics: &NodeMetrics) -> String {
         )
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "metrics_server_tests.rs"]
+mod server_tests;
 
 #[cfg(test)]
 mod tests {
