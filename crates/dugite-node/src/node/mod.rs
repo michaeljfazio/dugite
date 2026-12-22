@@ -509,6 +509,34 @@ fn bind_n2n_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListene
     tokio::net::TcpListener::from_std(std_listener)
 }
 
+/// Count a failed connect against `addr`, unless the peer dialled us first: its
+/// connection then holds the address pair, and serves as the peer's.
+fn charge_failed_connect(
+    lifecycle: Option<&ConnectionLifecycleManager>,
+    pm: &mut NodePeerManager,
+    addr: &SocketAddr,
+) {
+    if !lifecycle.is_some_and(|lc| lc.has_connection(addr)) {
+        pm.peer_failed(addr);
+    }
+}
+
+/// The local address outbound N2N connections bind to, or `None` for a source
+/// address the OS picks.
+///
+/// A responder binds them to its listen address, whatever that address is, as
+/// cardano-node does (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs`
+/// L1477-1490). The accepting neighbour then sees the address its topology
+/// names; from any other port it would see an unknown peer, whose connection
+/// its governor may churn away (#1802). `TcpBearer::connect_from` handles a
+/// loopback listen address with a remote destination (#608).
+fn outbound_pairing_addr(
+    mode: crate::config::DiffusionMode,
+    listen_addr: SocketAddr,
+) -> Option<SocketAddr> {
+    (mode == crate::config::DiffusionMode::InitiatorAndResponder).then_some(listen_addr)
+}
+
 /// Refresh all peer / connection-manager gauges from the current peer-manager
 /// state.
 ///
@@ -6254,35 +6282,18 @@ impl Node {
                     .unwrap_or(10.0),
             ),
         );
-        // Enable outbound source-port pairing only when this node is also
-        // running as a responder (it has a listen socket to share). When
-        // diffusion mode is InitiatorOnly there is no listen port to pair
-        // against, so we leave outbound on ephemeral source ports.
-        //
-        // ALSO skip pairing when the listen IP is a loopback address —
-        // `bind(127.0.0.1:P)` then `connect()` to a public-internet host
-        // fails with `EADDRNOTAVAIL` because the loopback source is not
-        // routable to the destination, and outbound peer establishment
-        // would silently fail for every public peer (issue #608).  An
-        // unspecified bind (`0.0.0.0` / `::`) is fine: the kernel picks a
-        // routable source IP per-destination at connect time.
-        //
-        // `connect_from` now ALSO falls back to ephemeral on connect failure
-        // (not just bind), so this is a defence-in-depth guard rather than
-        // the only safety net.
-        let listen_ip_is_loopback = self.listen_addr.ip().is_loopback();
-        if self.config.diffusion_mode == crate::config::DiffusionMode::InitiatorAndResponder
-            && !listen_ip_is_loopback
-        {
-            lifecycle.set_local_listen_addr(self.listen_addr);
+        // Outbound connections share the listen address only when this node is
+        // also a responder; an InitiatorOnly node has none to share.
+        if let Some(local) = outbound_pairing_addr(self.config.diffusion_mode, self.listen_addr) {
+            lifecycle.set_local_listen_addr(local);
             info!(
-                listen = %self.listen_addr,
+                listen = %local,
                 "outbound source-port pairing enabled (matches Haskell configureOutboundSocket)"
             );
-        } else if listen_ip_is_loopback {
+        } else {
             info!(
                 listen = %self.listen_addr,
-                "outbound source-port pairing disabled (listen IP is loopback; outbound will use ephemeral source)"
+                "outbound source-port pairing disabled (outbound will use ephemeral source ports)"
             );
         }
         // With the LoE on, ChainSync ends a peer with no intersection in our k
@@ -7160,7 +7171,11 @@ impl Node {
                             governor.promotion_cold_completed(&addr);
                             debug!(%addr, "background cold->warm failed: {error}");
                             let mut pm = peer_manager.write().await;
-                            pm.peer_failed(&addr);
+                            charge_failed_connect(
+                                self.connection_lifecycle.as_ref(),
+                                &mut pm,
+                                &addr,
+                            );
                             self.update_peer_metrics(&pm);
                         }
                     }
@@ -14189,6 +14204,8 @@ mod ledger_anchor_tests;
 mod ledger_behind_watchdog_tests;
 #[cfg(test)]
 mod ledger_seq_undo_tests;
+#[cfg(test)]
+mod local_root_duplex_tests;
 #[cfg(test)]
 mod mempool_backpressure_tests;
 #[cfg(test)]

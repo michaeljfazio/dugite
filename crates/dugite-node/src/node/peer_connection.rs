@@ -433,6 +433,9 @@ impl PeerConnection {
         // address, we bind the outbound source port to it so remote peers see
         // a duplex-paired connection from (our_ip, our_listen_port) — matching
         // Haskell ouroboros-network's `configureOutboundSocket` convention.
+        // An initiator-only connection has no responder to pair with, and is
+        // not bound (`ConnectionManager/Core.hs` L1481-1489).
+        let local_listen_addr = local_listen_addr.filter(|_| !initiator_only);
         let bearer_fut = async {
             match local_listen_addr {
                 Some(local) => TcpBearer::connect_from(addr, local).await,
@@ -453,6 +456,11 @@ impl PeerConnection {
         });
 
         info!(%addr, %local_addr, "TCP connected, starting mux + handshake");
+        // `connect_from` has done this for a bound socket already.
+        bearer
+            .reset_on_close()
+            .and_then(|reset| reset.arm())
+            .map_err(|e| PeerConnectionError::Connect(addr, e.to_string()))?;
 
         // Create mux (we are initiator).
         let mut mux = Mux::new(bearer, true);
@@ -622,6 +630,9 @@ impl PeerConnection {
             .map_err(|e| PeerConnectionError::Connect(addr, e.to_string()))?;
 
         info!(%addr, %local_addr, "accepted inbound connection, starting mux + handshake");
+        let reset_on_close = bearer
+            .reset_on_close()
+            .map_err(|e| PeerConnectionError::Connect(addr, e.to_string()))?;
 
         // Create mux (we are responder).
         let mut mux = Mux::new(bearer, false);
@@ -744,6 +755,9 @@ impl PeerConnection {
         // traffic a peer may not be able to handle (#1102's exact bug).
         let negotiated_duplex = !handshake_result.negotiated_initiator_only.unwrap_or(true);
         info!(%addr, version, negotiated_duplex, "N2N handshake complete (inbound)");
+        reset_on_close
+            .arm()
+            .map_err(|e| PeerConnectionError::Connect(addr, e.to_string()))?;
         let mux_handle = mux_guard.disarm();
 
         Ok(Self {

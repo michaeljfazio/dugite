@@ -1089,6 +1089,14 @@ impl Governor {
             }
         }
 
+        // The peers no churn below touches: big ledger peers have their own
+        // targets, and local roots are managed per group. Membership decides,
+        // not the source a peer was first learnt from.
+        let not_churned: HashSet<SocketAddr> = big_ledger_peers
+            .union(&local_root_members)
+            .copied()
+            .collect();
+
         // ── Hot churn ───────────────────────────────────────────────────
         // Periodically rotate one hot peer to keep the active set fresh.
         // Uses scoring to demote the worst hot peer and promote the best warm.
@@ -1114,8 +1122,14 @@ impl Governor {
             // churns them by lowering their own target
             // (cardano-diffusion 1.4.1.0 `Churn.hs` L417-428
             // `decreaseActiveBigLedgerPeers`).
+            // Local roots are never churned: every Haskell demotion that
+            // serves an aggregate target removes `LocalRootPeers.keysSet`
+            // from its candidates ("For the moment we say we cannot demote
+            // local root peers", ouroboros-network 2.1.1.0
+            // `Governor/ActivePeers.hs` L714-721, L917-923).
             let fetch_exclusion: HashSet<SocketAddr> = active_fetch_peer
                 .into_iter()
+                .chain(local_root_members.iter().copied())
                 .chain(trusted_clamp_demoted.iter().copied())
                 .chain(big_ledger_peers.iter().copied())
                 .collect();
@@ -1125,7 +1139,7 @@ impl Governor {
                 actions.push(GovernorAction::DemoteToWarm(churn_out));
                 self.record_demote(churn_out, now);
             }
-            if let Some(churn_in) = select_best_warm(peer_manager, big_ledger_peers) {
+            if let Some(churn_in) = select_best_warm(peer_manager, &not_churned) {
                 // Don't promote a peer that's in cooldown — picking another
                 // candidate keeps the churn cycle productive.
                 // Also skip immature inbound peers (#703 fix B).
@@ -1146,8 +1160,7 @@ impl Governor {
                 // #879: exclude big-ledger peers from cold-churn eviction so an
                 // adversary flooding the cold pool cannot evict freshly-discovered
                 // top-stake peers (eclipse pressure).
-                let to_forget =
-                    select_lowest_reputation_cold(peer_manager, excess, big_ledger_peers);
+                let to_forget = select_lowest_reputation_cold(peer_manager, excess, &not_churned);
                 for addr in to_forget {
                     actions.push(GovernorAction::ForgetPeer(addr));
                 }
@@ -1164,12 +1177,12 @@ impl Governor {
         // hot-flap path #671 addresses, so we do NOT record a cooldown.
         if now.saturating_duration_since(self.last_warm_churn) >= self.config.warm_churn_interval {
             if warm_count > self.config.targets.target_warm {
-                if let Some(worst) = select_worst_warm(peer_manager, big_ledger_peers) {
+                if let Some(worst) = select_worst_warm(peer_manager, &not_churned) {
                     actions.push(GovernorAction::DemoteToCold(worst));
                 }
             }
             if warm_count < self.config.targets.target_warm {
-                if let Some(best) = select_best_cold_eligible(peer_manager, big_ledger_peers) {
+                if let Some(best) = select_best_cold_eligible(peer_manager, &not_churned) {
                     if !self.in_cooldown(&best, now) {
                         actions.push(GovernorAction::PromoteToWarm(best));
                     }
@@ -1677,6 +1690,61 @@ mod tests {
             demoted.contains(&test_addr(3002)),
             "worst hot peer should be demoted during churn"
         );
+    }
+
+    /// Churn and local roots, whatever source the peer was first learnt from:
+    /// a local root is never rotated out of hot or warm, never forgotten, and
+    /// never rotated in past its group's hot valency.
+    #[test]
+    fn churn_leaves_every_local_root_alone() {
+        let mut pm = PeerManager::new();
+        let hot_root = test_addr(4000);
+        let warm_root = test_addr(4001);
+        let cold_root = test_addr(4002);
+        let other = test_addr(5000);
+        for addr in [hot_root, warm_root, cold_root] {
+            pm.add_peer(addr, PeerSource::Dns);
+        }
+        pm.add_peer(other, PeerSource::Topology);
+        for addr in [hot_root, warm_root, other] {
+            pm.promote_to_warm(&addr);
+        }
+        for addr in [hot_root, other] {
+            pm.promote_to_hot(&addr);
+        }
+        let mut gov = Governor::new(GovernorConfig {
+            targets: PeerTargets {
+                target_warm: 0,
+                target_hot: 5,
+                max_cold: 0,
+                ..Default::default()
+            },
+            hot_churn_interval: Duration::ZERO,
+            bulk_sync_churn_interval: Duration::ZERO,
+            cold_churn_interval: Duration::ZERO,
+            warm_churn_interval: Duration::ZERO,
+            demote_cooldown: Duration::from_secs(300),
+        });
+        let group = LocalRootGroupTarget {
+            members: [hot_root, warm_root, cold_root].into(),
+            warm_valency: 2,
+            hot_valency: 1,
+        };
+        for bulk in [false, true] {
+            gov.set_bulk_sync_mode(bulk);
+            let actions = gov.compute_actions(&pm, std::slice::from_ref(&group));
+            let on_roots: Vec<_> = actions
+                .iter()
+                .filter(|a| {
+                    matches!(a,
+                        GovernorAction::PromoteToHot(p)
+                        | GovernorAction::DemoteToWarm(p)
+                        | GovernorAction::DemoteToCold(p)
+                        | GovernorAction::ForgetPeer(p) if group.members.contains(p))
+                })
+                .collect();
+            assert!(on_roots.is_empty(), "bulk={bulk}: {on_roots:?}");
+        }
     }
 
     #[test]
