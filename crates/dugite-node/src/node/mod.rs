@@ -14814,6 +14814,8 @@ mod clock_and_genesis_wiring_tests;
 #[cfg(test)]
 mod config_envelope_startup_tests;
 #[cfg(test)]
+mod current_chain_tests;
+#[cfg(test)]
 mod deferred_phase2_tests;
 #[cfg(test)]
 mod empty_topology_tests;

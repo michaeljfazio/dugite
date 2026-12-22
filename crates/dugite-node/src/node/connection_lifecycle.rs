@@ -8133,6 +8133,11 @@ pub(crate) mod tests {
         lc.fetched_blocks_tx = tx;
     }
 
+    /// Tell the ChainSync clients that the ledger has a new tip.
+    pub(crate) fn ledger_moved_to(lc: &ConnectionLifecycleManager, slot: u64) {
+        lc.ledger_tip_slot_tx.send_replace(slot);
+    }
+
     /// Put the clients in genesis mode, in `state`, with a Limit on Patience of
     /// `(capacity, rate)`.
     pub(crate) fn in_genesis_state(
@@ -8146,6 +8151,11 @@ pub(crate) mod tests {
         };
         lc.gsm_snapshot_rx = tokio::sync::watch::channel(snapshot).1;
         lc.lop_params = patience;
+    }
+
+    /// Ask the ChainSync client of `addr` to stop.
+    pub(crate) fn stop_chainsync(lc: &ConnectionLifecycleManager, addr: SocketAddr) {
+        lc.clean_ends[&addr].stop.cancel();
     }
 
     /// Run the ChainSync client for `addr` on `channel`.
