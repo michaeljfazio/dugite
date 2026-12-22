@@ -569,7 +569,7 @@ impl Node {
         let max_snapshots = self.snapshot_policy.max_snapshots;
         // The start point a restart would use: it and every newer snapshot
         // are kept (see `start_point::prune_snapshots`).
-        let prune_floor = self.snapshot_prune_floor().await;
+        let keep = self.snapshots_to_keep().await;
         let epoch_path = super::start_point::ledger_snapshot_path(&database_path, epoch, slot);
         let latest_path = database_path.join(super::start_point::LATEST_SNAPSHOT);
 
@@ -592,7 +592,7 @@ impl Node {
                 // `latest.bin` is missing.
                 error!("Failed to hardlink latest ledger snapshot: {e}");
             }
-            super::start_point::prune_snapshots(&database_path, prune_floor, max_snapshots);
+            super::start_point::prune_snapshots(&database_path, keep.as_ref(), max_snapshots);
             Ok(bytes)
         })
         .await;
@@ -653,7 +653,7 @@ impl Node {
         // BEFORE the ledger write lock (chain_db is always acquired before
         // ledger_state on the apply path). The worker keeps it and every
         // newer snapshot (see `start_point::prune_snapshots`).
-        let prune_floor = self.snapshot_prune_floor().await;
+        let keep = self.snapshots_to_keep().await;
 
         // Phase A — under the ledger write lock. LSM flush (sub-second
         // on preview, ~1–2 s on mainnet under churn) + Arc::clone
@@ -688,7 +688,7 @@ impl Node {
                 slot: ls.tip.point.slot().map(|s| s.0).unwrap_or(0),
                 utxo_count: ls.utxo.utxo_set.len(),
                 backend: snapshot_backend_for_ledger(&ls),
-                prune_floor,
+                keep,
             }
             // ── LOCK RELEASED HERE ──
         };
@@ -713,11 +713,10 @@ impl Node {
         }
     }
 
-    /// The slot of the ledger snapshot a restart would start from; it and
-    /// every newer snapshot must be kept. See [`super::start_point`].
-    pub(crate) async fn snapshot_prune_floor(&self) -> Option<u64> {
+    /// The ledger snapshots the pruner must keep. See [`super::start_point`].
+    pub(crate) async fn snapshots_to_keep(&self) -> Option<super::start_point::Keep> {
         let db = self.chain_db.read().await;
-        super::start_point::current_prune_floor(
+        super::start_point::current_keep(
             &self.database_path,
             &db,
             self.consensus.security_param,
@@ -1213,7 +1212,14 @@ mod tests {
 
     // ── Pruning: the start point and everything newer are kept ───────────
 
-    use super::super::start_point::prune_snapshots;
+    /// Prune with a start point at `floor` and nothing to keep below it.
+    fn prune_snapshots(dir: &std::path::Path, floor: Option<u64>, keep_newest: usize) {
+        let keep = floor.map(|floor| super::super::start_point::Keep {
+            floor,
+            at_the_immutable_tip: vec![],
+        });
+        super::super::start_point::prune_snapshots(dir, keep.as_ref(), keep_newest);
+    }
 
     fn ledger_file(dir: &std::path::Path, epoch: u64, slot: u64) -> std::path::PathBuf {
         dir.join(format!("ledger-snapshot-epoch{epoch}-slot{slot}.bin"))

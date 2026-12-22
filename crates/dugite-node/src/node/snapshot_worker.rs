@@ -63,11 +63,9 @@ pub struct SnapshotRequest {
     /// `.meta.json` sidecar so a backend-mismatched snapshot is rejected
     /// on load (mirrors Haskell's `SnapshotMetadata` backend tag).
     pub backend: dugite_ledger::SnapshotBackend,
-    /// The slot of the start point a restart would use, decided from the
-    /// ChainDB at enqueue time: it and every newer snapshot are kept, older
-    /// ones pruned. `None` prunes nothing (see
-    /// `start_point::prune_snapshots`).
-    pub prune_floor: Option<u64>,
+    /// Which snapshots the pruner keeps, decided from the ChainDB at enqueue
+    /// time. `None` prunes nothing (see `start_point::prune_snapshots`).
+    pub(crate) keep: Option<super::start_point::Keep>,
 }
 
 /// Construct the channel + spawn the worker task.
@@ -163,7 +161,7 @@ fn process_request(
 
     // The freshly written snapshot is never below the floor: it is newer
     // than the start point the floor names.
-    super::start_point::prune_snapshots(database_path, req.prune_floor, max_snapshots);
+    super::start_point::prune_snapshots(database_path, req.keep.as_ref(), max_snapshots);
 
     info!(
         epoch = req.epoch,
@@ -237,7 +235,7 @@ mod tests {
             slot: 1234,
             utxo_count: 0,
             backend: dugite_ledger::SnapshotBackend::DugiteMem,
-            prune_floor: None,
+            keep: None,
         })
         .await
         .unwrap();
@@ -287,7 +285,7 @@ mod tests {
             slot: 0,
             utxo_count: 0,
             backend: dugite_ledger::SnapshotBackend::DugiteMem,
-            prune_floor: None,
+            keep: None,
         })
         .unwrap();
         assert!(
@@ -342,7 +340,10 @@ mod tests {
                 slot: epoch * 1000,
                 utxo_count: 0,
                 backend: dugite_ledger::SnapshotBackend::DugiteMem,
-                prune_floor: Some(2000),
+                keep: Some(crate::node::start_point::Keep {
+                    floor: 2000,
+                    at_the_immutable_tip: vec![],
+                }),
             })
             .await
             .unwrap();
