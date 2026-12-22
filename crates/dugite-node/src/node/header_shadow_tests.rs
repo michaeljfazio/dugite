@@ -479,6 +479,34 @@ async fn the_ledgers_refusal_can_come_before_the_verdict() {
     assert_eq!(alarms(&m), (0, 1, 0));
 }
 
+/// While our own chain is empty nothing tells the era of the first epoch, and the
+/// peer's tag is believed. Once we have the peer's blocks, states made with
+/// another era are dropped, not held against the ledger's: Babbage's candidate
+/// nonce still takes the first header here, Conway's does not.
+#[tokio::test(flavor = "multi_thread")]
+async fn states_made_with_a_wrong_era_are_dropped_when_ours_is_known() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    h.node.publish_view_now().await;
+    let m = h.node.metrics.clone();
+    let blocks = chain(&h, (0, Hash32::ZERO), 1, 3).await;
+    // Active slots coefficient 1/2: 3k/f is 90 slots of the epoch's 100, 4k/f 120.
+    let first = header_of(&blocks[0].1).slot.0;
+    assert!(first + 6 * K < EPOCH_LENGTH && EPOCH_LENGTH < first + 8 * K);
+
+    let mut peer = session(&h, &Point::Origin);
+    send(&mut peer, &tagged(&blocks[0].1, 5));
+    h.deliver(&blocks[0].0).await;
+    // The peer goes on. No rollback makes its states start again.
+    send(&mut peer, &blocks[1].1);
+    h.deliver(&blocks[1].0).await;
+    send(&mut peer, &blocks[2].1);
+
+    assert_eq!(counted(&m), [("accepted", 3)]);
+    assert_eq!(read(&m.header_check_states_compared_total), 1);
+    assert_eq!(alarms(&m), (0, 0, 0));
+}
+
 /// Each path on which the ledger refuses the header of a block, after the check
 /// accepted it: our own state is changed in between.
 #[tokio::test(flavor = "multi_thread")]
