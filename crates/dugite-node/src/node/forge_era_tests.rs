@@ -441,20 +441,11 @@ pub(super) fn signed_failing_mint(
     tx
 }
 
-/// The forger hands the snapshot the basis the pool's Phase-2 verdicts were RECORDED under
-/// (`mempool_phase2_basis`), not the ticked one. The pool holds a tx whose minting policy fails,
-/// admitted (its Phase-2 verdict recorded) under PV9, and the boundary's Definite update moves
-/// the protocol version to 10: the first block after it must re-run Phase-2 and leave the tx
-/// out. Passing the ticked basis as the recorded one skips Phase-2, selects the tx, and forges
-/// a block the node's own `ValidateAll` apply rejects; that evicts every tx of it, so the
-/// block that finally applies is empty.
-#[tokio::test(flavor = "multi_thread")]
-async fn forged_first_block_after_a_pv_change_reruns_phase2_and_leaves_out_a_failing_script() {
+/// A pool admitted under PV9 for a ledger that has not moved yet: a tx whose minting policy
+/// fails, with its Phase-2 verdict recorded, and a payment. Returns the payment's hash.
+async fn pool_a_failing_script_and_a_payment(h: &Harness) -> Hash32 {
     use super::startup_replay_tests::{output_to, signed_spend, spender};
     use dugite_primitives::transaction::{CostModels, TransactionInput};
-    let mut h = Harness::new(9).await;
-    let _parent = h.bootstrap(Era::Conway, 9).await;
-    h.enable_forging().await;
     let sk = spender();
     let input = |tag: u8| TransactionInput {
         transaction_id: Hash32::from_bytes([tag; 32]),
@@ -472,33 +463,70 @@ async fn forged_first_block_after_a_pv_change_reruns_phase2_and_leaves_out_a_fai
                 .insert(input(tag), output_to(&sk, 10_000_000));
         }
         ls.epochs.protocol_params.cost_models = cost_models.clone();
-        let mut next = ls.epochs.protocol_params.clone();
-        next.protocol_version_major = 10;
-        next.protocol_version_minor = 0;
-        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
-            FuturePParams::DefinitePParamsUpdate(Box::new(next));
         // The pool's verdicts stand on the tip's basis (PV9, these cost models).
         *h.node.mempool_phase2_basis.lock().unwrap() = Some(
             dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params),
         );
     }
     let failing = signed_failing_mint(&sk, input(0x6a), input(0x6b), &cost_models);
-    let other = signed_spend(&sk, input(0x6c), 10_000_000);
-    let (failing_h, other_h) = (failing.hash, other.hash);
-    for tx in [failing, other] {
+    let payment = signed_spend(&sk, input(0x6c), 10_000_000);
+    let hash = payment.hash;
+    for tx in [failing, payment] {
         h.node.mempool.add_tx(tx.hash, tx, 600).expect("pooled");
     }
+    hash
+}
 
-    let (_, block_hash) = h
-        .forge_first_block_in(EPOCH_LENGTH, EPOCH_LENGTH + 100)
+/// The transactions of the first block the node forges and adopts in `[from, to)`, and its slot.
+async fn forged_txs(h: &mut Harness, from: u64, to: u64) -> (u64, Vec<Hash32>) {
+    let (slot, hash) = h
+        .forge_first_block_in(from, to)
         .await
-        .expect("a block without the failing script applies");
-    let txs = h.stored_block(&block_hash).await.transactions;
-    assert_eq!(
-        txs.iter().map(|t| t.hash).collect::<Vec<_>>(),
-        vec![other_h],
-        "the tx whose policy fails ({failing_h:?}) is not in the block"
-    );
+        .expect("a forged block applies");
+    let block = h.stored_block(&hash).await;
+    (slot, block.transactions.iter().map(|t| t.hash).collect())
+}
+
+/// The forger hands the snapshot the basis the pool's Phase-2 verdicts were RECORDED under
+/// (`mempool_phase2_basis`), not the ledger's. With the ledger at PV10 and the verdicts of PV9,
+/// the block must re-run Phase-2 and leave the failing script out. Passing the ledger's basis as
+/// the recorded one skips Phase-2, selects the tx, and forges a block the node's own
+/// `ValidateAll` apply rejects; that evicts every tx of it, so the block that finally applies is
+/// empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forged_block_reruns_phase2_when_the_pools_verdicts_are_of_another_version() {
+    let mut h = Harness::new(9).await;
+    let parent = h.bootstrap(Era::Conway, 9).await;
+    h.enable_forging().await;
+    let payment = pool_a_failing_script_and_a_payment(&h).await;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.epochs.protocol_params.protocol_version_major = 10;
+    }
+    let (_, txs) = forged_txs(&mut h, parent.0 + 1, EPOCH_LENGTH - 1).await;
+    assert_eq!(txs, vec![payment], "the failing script is not in the block");
+}
+
+/// The boundary's Definite update moves the protocol version to 10. The first block after it
+/// takes no pooled tx, and the next one takes the payment and not the tx whose script fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_blocks_after_a_pv_change_leave_out_a_failing_script() {
+    let mut h = Harness::new(9).await;
+    let _parent = h.bootstrap(Era::Conway, 9).await;
+    h.enable_forging().await;
+    let payment = pool_a_failing_script_and_a_payment(&h).await;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        let mut next = ls.epochs.protocol_params.clone();
+        next.protocol_version_major = 10;
+        next.protocol_version_minor = 0;
+        std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
+            FuturePParams::DefinitePParamsUpdate(Box::new(next));
+    }
+    let (first, txs) = forged_txs(&mut h, EPOCH_LENGTH, EPOCH_LENGTH + 100).await;
+    assert_eq!(txs, vec![], "the first block of the epoch");
+    let (_, txs) = forged_txs(&mut h, first + 1, 2 * EPOCH_LENGTH - 1).await;
+    assert_eq!(txs, vec![payment], "the failing script is not in the block");
 }
 
 /// A slot inside the ledger's own epoch needs no tick: the era is the ledger's,

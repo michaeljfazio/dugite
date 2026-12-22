@@ -448,8 +448,8 @@ mod tests {
         tx
     }
 
-    /// Accounts 1-9, DReps 1-3 (DRep 1 delegated to by accounts 1-5) and a one-member committee
-    /// (cold key 0x40), at protocol version 11.
+    /// Accounts 1-9, DReps 1-3 (DRep 1 delegated to by accounts 1-5), pool 0x64 and a one-member
+    /// committee (cold key 0x40), at protocol version 11.
     fn ledger() -> (LedgerState, ProtocolParameters) {
         let mut params = ProtocolParameters::mainnet_defaults();
         params.protocol_version_major = 11;
@@ -459,6 +459,25 @@ mod tests {
             ls.certs.reward_accounts.insert(key(i), Lovelace(5));
             ls.certs.stake_key_deposits.insert(key(i), 2);
         }
+        // Pool 0x64: delegated to, re-registered and due to retire, all before the block.
+        let id = Hash28::from_bytes([0x64; 28]);
+        let registration = |vrf| PoolRegistration {
+            pool_id: id,
+            vrf_keyhash: Hash32::from_bytes([vrf; 32]),
+            pledge: Lovelace(0),
+            cost: Lovelace(0),
+            margin_numerator: 0,
+            margin_denominator: 1,
+            reward_account: account(1),
+            owners: vec![],
+            relays: vec![],
+            metadata_url: None,
+            metadata_hash: None,
+        };
+        Arc::make_mut(&mut ls.certs.pool_params).insert(id, registration(8));
+        ls.certs.future_pool_params.insert(id, registration(9));
+        ls.certs.pending_retirements.insert(id, EpochNo(7));
+        ls.certs.delegations.insert(key(8), id);
         let gov = Arc::make_mut(&mut ls.gov.governance);
         gov.committee_expiration.insert(key(0x40), EpochNo(500));
         for i in 1..4 {
