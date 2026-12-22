@@ -311,72 +311,25 @@ async fn without_a_pulser_the_state_is_the_translations() {
     }
 }
 
-/// `cbor` with a definite length on every array and map, and the elements of every set
-/// (tag 258) in ascending byte order. Everything else is copied as it is.
-fn normalised(cbor: &[u8]) -> Vec<u8> {
-    fn item(d: &mut Decoder, input: &[u8], in_set: bool, out: &mut Vec<u8>) {
-        use minicbor::data::Type;
-        let start = d.position();
-        match d.datatype().unwrap() {
-            Type::Tag => {
-                let is_set = d.tag().unwrap() == minicbor::data::Tag::new(258);
-                out.extend(&input[start..d.position()]);
-                item(d, input, is_set, out);
-            }
-            ty @ (Type::Array | Type::ArrayIndef | Type::Map | Type::MapIndef) => {
-                let is_map = matches!(ty, Type::Map | Type::MapIndef);
-                let per_entry = if is_map { 2 } else { 1 };
-                let len = if is_map { d.map() } else { d.array() }.unwrap();
-                let mut items: Vec<Vec<u8>> = Vec::new();
-                while match len {
-                    Some(n) => (items.len() as u64) < n * per_entry,
-                    None => d.datatype().unwrap() != Type::Break,
-                } {
-                    let mut one = Vec::new();
-                    item(d, input, false, &mut one);
-                    items.push(one);
-                }
-                if len.is_none() {
-                    d.set_position(d.position() + 1); // the break
-                }
-                if in_set {
-                    items.sort();
-                }
-                let mut header = minicbor::Encoder::new(&mut *out);
-                if is_map {
-                    header.map(items.len() as u64 / per_entry).unwrap();
-                } else {
-                    header.array(items.len() as u64).unwrap();
-                }
-                out.extend(items.concat());
-            }
-            _ => {
-                d.skip().unwrap();
-                out.extend(&input[start..d.position()]);
-            }
-        }
-    }
-    let (mut d, mut out) = (Decoder::new(cbor), Vec::new());
-    item(&mut d, cbor, false, &mut out);
-    assert_eq!(d.position(), cbor.len(), "one item");
-    out
-}
-
-/// The pulser of a real cardano-node: imported from its bytes (preview, epoch 1259) and
-/// served again, it comes back with the same contents.
+/// The pulser of a real cardano-node, imported from its bytes and served again, comes
+/// back byte for byte.
 ///
-/// Two things in the fixture are not as a node writes them. Every array and map has a
-/// definite length, where a reply frames a map above 23 entries as indefinite
-/// (`variableMapLenEncoding`, cardano-ledger 8af7a3a915, `Binary/Encoding/Encoder.hs`
-/// L433-443). The elements of its sets are in no order, where a `Set` is written in
-/// ascending order. So those two are normalised on both sides, and the reply's framing of
-/// the large maps is asserted on its own. Map order and every other byte must agree.
+/// The fixture is the `ConwayGovState` in the ledger state a preview node wrote at slot
+/// 108794365 (epoch 1259), cut out without decoding it: bytes 3419757..4777048 of
+/// `ledger/108794365/state` in the Mithril ancillary archive. The archive's signed
+/// manifest (`preview_manifest_e1259.json`) gives that file's SHA-256, `be5269a4..3e29e79c`.
+///
+/// `preview_govstate_e1259.cbor` cannot be used here. It holds the same values, but it was
+/// re-encoded when it was extracted: its large maps have definite lengths and its sets are
+/// out of order, and neither is so in the node's file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_imported_pulser_is_served_with_the_contents_cardano_node_wrote() {
-    let data =
-        include_bytes!("../../../dugite-serialization/test_fixtures/preview_govstate_e1259.cbor");
-    let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
-    let wire = gov.drep_pulsing_raw.clone();
+async fn an_imported_pulser_is_served_with_the_bytes_cardano_node_wrote() {
+    let data = include_bytes!(
+        "../../../dugite-serialization/test_fixtures/preview_govstate_e1259_node_bytes.cbor"
+    );
+    let (gov, read) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+    assert_eq!(read, data.len());
+    let wire = at(data, &[6]);
     let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
         gov.cur_pparams.clone(),
         gov.prev_pparams.clone(),
@@ -388,36 +341,38 @@ async fn an_imported_pulser_is_served_with_the_contents_cardano_node_wrote() {
     hs.new_epoch_state.gov_state = gov;
     let reply = ask(LedgerState::from_haskell_snapshot(&hs), GET_GOV_STATE).await;
 
-    let names = ["psProposals", "psDRepDistr", "psDRepState", "psPoolDistr"];
-    for (i, name) in names.into_iter().enumerate() {
-        let (got, want) = (at(&reply, &[6, 0, i]), at(&wire, &[0, i]));
-        assert!(want.len() > 1, "{name}: the fixture has entries");
-        if i > 0 {
-            assert_eq!(got[0], 0xbf, "{name}: a map above 23 entries is indefinite");
+    let same = |name: &str, path: &[usize]| {
+        let whole: Vec<usize> = [&[6], path].concat();
+        let (got, want) = (at(&reply, &whole), at(wire, path));
+        assert!(want.len() > 1 || name == "ensTreasury", "{name} is empty");
+        if got != want {
+            let i = got.iter().zip(want).take_while(|(a, b)| a == b).count();
+            let near = |b: &[u8]| hex::encode(&b[i.saturating_sub(40)..b.len().min(i + 40)]);
+            panic!(
+                "{name}: {} vs {} bytes, first difference at {i}\n  got: {}\n want: {}",
+                got.len(),
+                want.len(),
+                near(got),
+                near(want)
+            );
         }
-        let (got, want) = (normalised(got), normalised(want));
-        assert!(got == want, "{name}: {} vs {} bytes", got.len(), want.len());
+    };
+    let snapshot = ["psProposals", "psDRepDistr", "psDRepState", "psPoolDistr"];
+    for (i, name) in snapshot.into_iter().enumerate() {
+        same(name, &[0, i]);
     }
-    let names = [
+    let enact_state = [
         "ensCommittee",
         "ensConstitution",
         "ensCurPParams",
         "ensPrevPParams",
         "ensTreasury",
-        "ensWithdrawals",
-        "ensPrevGovActionIds",
     ];
-    for (i, name) in names.into_iter().enumerate() {
-        assert_eq!(
-            hex::encode(normalised(at(&reply, &[6, 1, 0, i]))),
-            hex::encode(normalised(at(&wire, &[1, 0, i]))),
-            "{name}"
-        );
+    for (i, name) in enact_state.into_iter().enumerate() {
+        same(name, &[1, 0, i]);
     }
-    assert!(
-        normalised(at(&reply, &[6])) == normalised(&wire),
-        "the whole DRepPulsingState"
-    );
+    same("ensPrevGovActionIds", &[1, 0, 6]);
+    same("the whole DRepPulsingState", &[]);
 }
 
 /// `nesBprev` of an imported state is served as it was imported, before and after the
