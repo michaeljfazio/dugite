@@ -1042,7 +1042,7 @@ impl RatificationFixture {
     ///   `DRepRegistration` entry so that `compute_total_drep_stake_from`
     ///   and `build_drep_power_cache_from` see the snapshot path as
     ///   non-empty (they short-circuit on an empty distribution map).
-    /// * `epochs.snapshots.set.pool_stake` from `spo_stake`.
+    /// * `epochs.snapshots.mark.pool_stake` from `spo_stake`.
     /// * `certs.pool_params[pool_id]` from `pool_reward_accounts` — the
     ///   minimal subset needed by `default_spo_vote_from`
     ///   (`pool_id` + `reward_account`).
@@ -1309,13 +1309,14 @@ impl RatificationFixture {
                 .map(parse_gov_action_id);
         }
 
-        // SPO stake — `ratify_proposals()` reads `epochs.snapshots.set.pool_stake`.
-        let mut set_snapshot = StakeSnapshot::empty(EpochNo(pparams_epoch));
+        // SPO stake: `capture_ratification_snapshot()` below freezes the mark's
+        // pool stake into the pulser, which is what `ratify_proposals()` reads.
+        let mut mark_snapshot = StakeSnapshot::empty(EpochNo(pparams_epoch));
         for (pool_hex, stake) in &self.spo_stake {
             let pool_id = parse_hash28(pool_hex, "spo_stake pool id");
-            set_snapshot.pool_stake.insert(pool_id, Lovelace(*stake));
+            mark_snapshot.pool_stake.insert(pool_id, Lovelace(*stake));
         }
-        ledger.epochs.snapshots.set = Some(set_snapshot);
+        ledger.epochs.snapshots.mark = Some(mark_snapshot);
 
         // Pool reward accounts — needed by `default_spo_vote_from`.  We
         // populate a minimal `PoolRegistration` (only `pool_id` and

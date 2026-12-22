@@ -726,6 +726,14 @@ pub fn populated_ledger_state() -> LedgerState {
         pulser.snapshot.drep_abstain = 20;
         pulser.snapshot.drep_no_confidence_delegated = true;
         pulser.snapshot.drep_abstain_delegated = true;
+        // Two pools (#1088), and a total that is not their sum, so that neither
+        // half can stand in for the other.
+        pulser.snapshot.pool_distr = super::VotingStakePoolDistr {
+            individual: [(h28(0x43), 3_000_000u64), (h28(0x44), 4_000_000)]
+                .into_iter()
+                .collect(),
+            total: 7_000_001,
+        };
         pulser.ratify_state = super::PulsedRatifyState {
             computed_at_epoch: EpochNo(316),
             enacted: vec![gid(0x60)],

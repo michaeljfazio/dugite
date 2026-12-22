@@ -842,6 +842,33 @@ pub struct EnactedGovTerms {
     pub prev_gov_action_ids: GovRelation<Option<GovActionId>>,
 }
 
+/// Haskell `VotingStakePoolDistr` (`Conway/Governance/Internal.hs` L705-713):
+/// the SPO voting stake, "unlike the Stake pool distribution used for leader
+/// election, this one also includes proposals deposits".
+///
+/// A separate type so that it cannot be mistaken for the mark/set/go pool
+/// stake: nothing outside the DRep pulser and the queries that report the
+/// pulser may read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VotingStakePoolDistr {
+    /// `vspdIndividualStake`: every pool with at least one delegator at SNAP.
+    pub individual: ImblOrdMap<Hash28, u64>,
+    /// `vspdTotalVotingStake`, the denominator before abstentions. A
+    /// `NonZero Coin` upstream, so never 0. Not always the sum of
+    /// `individual`: a distribution without active stake is seeded with 1 and
+    /// the deposits are added on top.
+    pub total: u64,
+}
+
+impl Default for VotingStakePoolDistr {
+    fn default() -> Self {
+        Self {
+            individual: ImblOrdMap::new(),
+            total: 1,
+        }
+    }
+}
+
 /// Frozen ratification inputs captured at epoch boundary E.
 ///
 /// Consumed by `ratify_proposals()` at boundary E+1 so that proposals/votes
@@ -956,6 +983,13 @@ pub struct PulsingSnapshot {
     /// with a value of zero.
     pub drep_no_confidence_delegated: bool,
     pub drep_abstain_delegated: bool,
+    /// `psPoolDistr`, with the total RATIFY divides by: SPO voting stake frozen
+    /// at this boundary (new mark plus proposal deposits).
+    ///
+    /// Persisted because `GetSPOStakeDistr` reports it all epoch, and because it
+    /// cannot be rebuilt mid-epoch: the proposals, accounts and pool delegations
+    /// it was computed from have moved by then.
+    pub pool_distr: VotingStakePoolDistr,
 }
 
 impl PulsingSnapshot {

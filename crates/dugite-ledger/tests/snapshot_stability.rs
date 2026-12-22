@@ -213,7 +213,11 @@ fn snapshot_format_hash_stability() {
     // #1659 — SNAPSHOT_VERSION 47 -> 48 (#1717 took 47 first).
     // `ProtocolParameters.active_slots_coeff` is the exact genesis ratio (`Rational`),
     // not an `f64`: a positional change inside every embedded `ProtocolParameters`.
-    const EXPECTED_HASH: &str = "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960";
+    //
+    // #1762 — SNAPSHOT_VERSION 48 -> 49. `PulsingSnapshot` gains `pool_distr`,
+    // the SPO voting stake with proposal deposits. The fixture's holds two pools
+    // and a total that is not their sum.
+    const EXPECTED_HASH: &str = "40b6c97c34b96c7c98c3e7aa68d52085032104c0938d91ca95915c8393653f80";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -264,7 +268,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 48;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 49;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -342,6 +346,11 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         48,
         "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960",
+    ),
+    // #1762: `PulsingSnapshot.pool_distr`, the SPO voting stake with proposal deposits.
+    (
+        49,
+        "40b6c97c34b96c7c98c3e7aa68d52085032104c0938d91ca95915c8393653f80",
     ),
 ];
 

@@ -1,6 +1,7 @@
 use super::{
     credential_to_hash, DRepPulsingState, EnactedGovTerms, FuturePParams, GovRelation,
     GovernanceState, LedgerState, PGraph, PRoot, ProposalState, PulsedRatifyState,
+    VotingStakePoolDistr,
 };
 use super::{CertSubState, EpochSubState, GovSubState};
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -625,12 +626,10 @@ impl LedgerState {
     /// can supply either live votes or a [`PulsingSnapshot`]'s frozen votes.
     ///
     /// The `pool_stake_override` parameter, when `Some`, provides the SPO stake
-    /// distribution to use instead of `self.epochs.snapshots.mark`.  During ratification
-    /// this MUST be the **set** snapshot (= the mark from the PREVIOUS epoch
-    /// boundary), matching Haskell's `dpStakePoolDistr` which is captured when
-    /// the DRep pulser is initialized at the prior boundary.  After SNAP rotation,
-    /// `self.epochs.snapshots.mark` is the NEW mark for the upcoming epoch, not the one
-    /// the Haskell pulser would have used.
+    /// distribution to use instead of `self.epochs.snapshots.mark`. Production
+    /// ratification does not come through here: it runs
+    /// [`count_votes_by_type_impl`] over the pulser's frozen
+    /// [`VotingStakePoolDistr`]. Only tests call this.
     ///
     /// Returns `(drep_yes, drep_total, spo_yes, spo_abstain, cc_yes, cc_total)`.
     #[allow(clippy::too_many_arguments)]
@@ -699,10 +698,7 @@ impl LedgerState {
         let mut spo_yes = 0u64;
         let mut spo_abstain = 0u64;
 
-        // Get the pool distribution.  When a caller supplies pool_stake_override
-        // (ratification path — uses the *set* snapshot, i.e. the previous epoch's
-        // mark, matching Haskell's dpStakePoolDistr), prefer that.  Otherwise fall
-        // back to self.epochs.snapshots.mark for non-ratification contexts (e.g. queries).
+        // The caller's distribution if it supplied one, else the mark.
         let mark_pool_stake: Option<&HashMap<Hash28, Lovelace>> = pool_stake_override
             .or_else(|| self.epochs.snapshots.mark.as_ref().map(|s| &s.pool_stake));
 
@@ -882,6 +878,7 @@ impl LedgerState {
     /// lifecycle.
     #[allow(dead_code)]
     pub(crate) fn capture_drep_distribution_snapshot(&mut self) {
+        self.stand_in_snap();
         set_fresh_drep_pulsing_state(self.epoch, &self.epochs, &self.certs, &mut self.gov);
     }
 
@@ -893,6 +890,7 @@ impl LedgerState {
     /// instead.
     #[allow(dead_code)]
     pub fn capture_ratification_snapshot(&mut self) {
+        self.stand_in_snap();
         set_fresh_drep_pulsing_state(self.epoch, &self.epochs, &self.certs, &mut self.gov);
     }
 
@@ -910,7 +908,28 @@ impl LedgerState {
     /// nothing ratify — correctly, but for a reason it never meant to test.
     #[allow(dead_code)]
     pub fn freeze_prior_boundary_pulser(&mut self) {
+        self.stand_in_snap();
         epoch_boundary_governance_step(self.epoch, &self.epochs, &self.certs, &mut self.gov);
+    }
+
+    /// SNAP's part of a stand-in boundary: if the state has no mark, give it the
+    /// pool stake SNAP would have built from its delegations.
+    ///
+    /// Every real boundary runs SNAP before it freezes the pulser, so a freeze
+    /// without a mark happens only in tests. Without this, SPO voting stake there
+    /// would be empty, and every test asserting that an action does NOT ratify
+    /// would pass for lack of stake.
+    #[allow(dead_code)]
+    pub(crate) fn stand_in_snap(&mut self) {
+        if self.epochs.snapshots.mark.is_some() {
+            return;
+        }
+        let mut mark = super::StakeSnapshot::empty(self.epoch);
+        for (cred, pool) in self.certs.delegations.iter() {
+            let stake = credential_stake_from(cred, &self.certs);
+            mark.pool_stake.entry(*pool).or_insert(Lovelace(0)).0 += stake;
+        }
+        self.epochs.snapshots.mark = Some(mark);
     }
 
     /// Compute total active DRep-delegated stake across all DReps.
@@ -923,16 +942,11 @@ impl LedgerState {
 
     /// Compute the voting power of a stake pool: total delegated stake.
     ///
-    /// Uses the `mark` snapshot (current epoch's stake distribution).
-    ///
-    /// **NOTE:** During ratification (`ratify_proposals`), SPO voting power is
-    /// read from the **set** snapshot (previous epoch's mark) via the
-    /// `pool_stake_override` parameter on `count_votes_by_type`, matching
-    /// Haskell's `dpStakePoolDistr` in the DRep pulser.  This function is a
-    /// fallback for non-ratification contexts (queries, first-epoch bootstrap).
-    ///
-    /// Reference: Haskell `spoVotingPower` in `Cardano.Ledger.Conway.Governance.Procedures`
-    /// uses `ssStakeMarkPoolDistr` (the mark pool distribution).
+    /// Reads the `mark` snapshot, i.e. the leader-election stake WITHOUT
+    /// proposal deposits. This is NOT the stake ratification counts: RATIFY
+    /// reads `reVotingStakePoolDistr`, which dugite freezes into the DRep pulser
+    /// as [`super::PulsingSnapshot::pool_distr`] (the mark built at the boundary
+    /// that froze the pulser, plus proposal deposits). Only tests call this.
     #[allow(dead_code)]
     pub(crate) fn compute_spo_voting_power(&self, pool_id: &Hash28) -> u64 {
         // Use the "mark" snapshot — non-ratification fallback.
@@ -955,11 +969,9 @@ impl LedgerState {
 
     /// Compute total active SPO stake across all pools from the `mark` snapshot.
     ///
-    /// **NOTE:** During ratification, total SPO stake is computed from the
-    /// **set** snapshot directly inside `ratify_proposals()`, not via this
-    /// function.  This ensures ratification uses the previous epoch's mark
-    /// (matching Haskell's `dpStakePoolDistr`).  This function is used as a
-    /// fallback for non-ratification contexts and early epochs.
+    /// As with [`Self::compute_spo_voting_power`], this excludes proposal
+    /// deposits and is not the ratification denominator, which is
+    /// [`VotingStakePoolDistr::total`]. Only tests call this.
     #[allow(dead_code)]
     fn compute_total_spo_stake(&self) -> u64 {
         // Use "mark" snapshot if available, else fall back.
@@ -1552,38 +1564,6 @@ fn compute_pulsed_ratify_state(
     let mut c = certs.clone();
     let mut g = gov.clone();
 
-    // Rotate the stake snapshot the way the NEXT boundary will, before
-    // predicting what it will do.
-    //
-    // `ratify_proposals_impl` reads `snapshots.set` for SPO voting power. At a
-    // boundary, dugite rotates `set <- mark` (eras/conway.rs) BEFORE ratifying,
-    // so the run being predicted here will see the `mark` that exists now. This
-    // function runs at the END of the current boundary, where `set` is still the
-    // PREVIOUS boundary's mark — one generation too old.
-    //
-    // Haskell freezes the right one into the pulser directly
-    // (`Conway.Rules.Epoch`):
-    //
-    // ```haskell
-    // snapshots1 <- trans @(EraRule "SNAP" era) $ TRC (...)   -- rotation
-    // stakePoolDistr = ssStakeMarkPoolDistr snapshots1        -- the NEW mark
-    // ...
-    // liftSTS $ setFreshDRepPulsingState eNo stakePoolDistr epochState2
-    // ```
-    //
-    // and RATIFY at the next boundary uses it as `reStakePoolDistr`. Since
-    // `mark` here becomes `set` there, copying it across reproduces that
-    // exactly.
-    //
-    // This was the residual cause of the #988 divergence. On a full preview
-    // replay it accounted for all 6 mismatches in 733 Conway boundaries, and
-    // every one was a boundary where the chain really did enact something —
-    // so `GetRatifyState` was correct on the 727 boundaries where nothing
-    // happened and wrong on all 6 that mattered.
-    if e.snapshots.mark.is_some() {
-        e.snapshots.set = e.snapshots.mark.clone();
-    }
-
     // The returned plan's `enact_state` is `rsEnactState` AFTER its own
     // enactments — `ratify_proposals_impl` reads it off the clone it has just
     // applied them to. See [`EnactedGovTerms`] for why that is one boundary
@@ -1843,7 +1823,7 @@ fn set_fresh_drep_pulsing_state(
     certs: &CertSubState,
     gov: &mut GovSubState,
 ) {
-    let snapshot = build_pulsing_snapshot(new_epoch, epochs.treasury.0, certs, gov);
+    let snapshot = build_pulsing_snapshot(new_epoch, epochs, certs, gov);
     Arc::make_mut(&mut gov.governance).drep_pulsing_state = Some(DRepPulsingState {
         snapshot,
         // Placeholder: overwritten below, before this function returns.
@@ -1875,6 +1855,75 @@ fn set_fresh_drep_pulsing_state(
     }
 }
 
+/// `dpVotingStakePoolDistr` as `finishDRepPulser` completes it: the SPO voting
+/// stake of the boundary that freezes the pulser (#1762).
+///
+/// The base is the mark SNAP has just built (`Conway/Rules/Epoch.hs` L289-297,
+/// L376, cardano-ledger 95b369053f):
+///
+/// ```haskell
+/// snapshots1 <- trans @(EraRule "SNAP" era) $ TRC (...)
+/// stakePoolDistr = ssStakeMarkPoolDistr snapshots1
+/// ...
+/// liftSTS $ setFreshDRepPulsingState eNo stakePoolDistr epochState2
+/// ```
+///
+/// to which `computeDRepDistr` adds the proposal deposits
+/// (`Conway/Governance/DRepPulser.hs` L221-228), folding over `dpAccounts`:
+///
+/// ```haskell
+/// addToPoolDistr accountState mProposalDeposit distr = fromMaybe distr $ do
+///   stakePool <- accountState ^. stakePoolDelegationAccountStateL
+///   proposalDeposit <- mProposalDeposit
+///   ips <- Map.lookup stakePool $ distr ^. vspdIndividualStakeL
+///   pure $ distr
+///     & vspdIndividualStakeL %~ Map.insert stakePool (ips <> proposalDeposit)
+///     & vspdTotalVotingStakeL %~ \t -> unsafeNonZero (unNonZero t <> fromCompact proposalDeposit)
+/// ```
+///
+/// Two generations of state meet here, and both are upstream's. The mark
+/// predates this boundary's POOLREAP and deposit refunds; `certs` and
+/// `proposal_deposits` are `epochState2`'s, after them. So a deposit returned at
+/// this boundary counts nowhere until the next SNAP sees it as balance, and an
+/// account whose pool was reaped here credits no pool.
+///
+/// `epochs.snapshots.mark` is `None` only for a state that never crossed a
+/// boundary, whose Haskell mark is `emptySnapShot`: an empty distribution.
+fn build_voting_stake_pool_distr(
+    epochs: &EpochSubState,
+    certs: &CertSubState,
+    proposal_deposits: &ImblHashMap<Hash32, u64>,
+) -> VotingStakePoolDistr {
+    let mut individual: ImblOrdMap<Hash28, u64> = epochs
+        .snapshots
+        .mark
+        .iter()
+        .flat_map(|mark| mark.pool_stake.iter())
+        .map(|(pool, stake)| (*pool, stake.0))
+        .collect();
+    let mut total = individual
+        .values()
+        .fold(0u64, |acc, s| acc.saturating_add(*s))
+        .max(1);
+
+    for (cred, deposit) in proposal_deposits {
+        // `dpAccounts` holds registered accounts only.
+        if !certs.reward_accounts.contains_key(cred) {
+            continue;
+        }
+        let Some(pool) = certs.delegations.get(cred) else {
+            continue;
+        };
+        let Some(stake) = individual.get_mut(pool) else {
+            continue;
+        };
+        *stake = stake.saturating_add(*deposit);
+        total = total.saturating_add(*deposit);
+    }
+
+    VotingStakePoolDistr { individual, total }
+}
+
 /// Build the DRep distribution snapshot from live state.
 ///
 /// This is dugite's `psDRepDistr` analogue — captured once per epoch boundary
@@ -1895,7 +1944,7 @@ fn set_fresh_drep_pulsing_state(
 /// the bug moved out of sight rather than away.
 fn build_pulsing_snapshot(
     epoch: EpochNo,
-    treasury: u64,
+    epochs: &EpochSubState,
     certs: &CertSubState,
     gov: &GovSubState,
 ) -> super::PulsingSnapshot {
@@ -1943,6 +1992,9 @@ fn build_pulsing_snapshot(
         }
     }
 
+    let pool_distr = build_voting_stake_pool_distr(epochs, certs, &proposal_deposits);
+    let treasury = epochs.treasury.0;
+
     let gov_ref = &gov.governance;
     let snapshot = super::PulsingSnapshot {
         proposals: gov_ref.proposals.clone(),
@@ -1977,6 +2029,7 @@ fn build_pulsing_snapshot(
         drep_abstain,
         drep_no_confidence_delegated,
         drep_abstain_delegated,
+        pool_distr,
     };
     debug!(
         epoch = epoch.0,
@@ -1986,6 +2039,8 @@ fn build_pulsing_snapshot(
         dreps = snapshot.drep_distr.len(),
         no_confidence = snapshot.drep_no_confidence,
         abstain = snapshot.drep_abstain,
+        pools = snapshot.pool_distr.individual.len(),
+        spo_voting_stake = snapshot.pool_distr.total,
         treasury,
         "DRep pulser: inputs frozen for the epoch now starting"
     );
@@ -2046,13 +2101,11 @@ fn count_votes_by_type_impl(
     drep_power_cache: &ImblHashMap<Hash32, u64>,
     no_confidence_stake: u64,
     votes_by_action: &ImblOrdMap<GovActionId, ImblOrdMap<Voter, VotingProcedure>>,
-    pool_stake_override: Option<&HashMap<Hash28, Lovelace>>,
+    pool_distr: &VotingStakePoolDistr,
     vote_delegations_override: Option<&ImblHashMap<Hash32, DRep>>,
     bootstrap: bool,
-    mark_pool_stake: Option<&HashMap<Hash28, Lovelace>>,
     certs: &CertSubState,
     gov: &GovSubState,
-    epochs: &EpochSubState,
 ) -> (u64, u64, u64, u64, u64, u64) {
     let mut cc_yes = 0u64;
     let mut cc_total = 0u64;
@@ -2092,51 +2145,38 @@ fn count_votes_by_type_impl(
     let mut spo_yes = 0u64;
     let mut spo_abstain = 0u64;
 
-    let effective_pool_stake: Option<&HashMap<Hash28, Lovelace>> =
-        pool_stake_override.or(mark_pool_stake);
-
-    if let Some(pool_stake) = effective_pool_stake {
-        for (pool_id, stake) in pool_stake {
-            let stake = stake.0;
-            match spo_votes.get(pool_id) {
-                Some(Vote::Yes) => {
-                    spo_yes += stake;
-                }
-                Some(Vote::Abstain) => {
+    // `accumStake` (`Conway/Rules/Ratify.hs` L213-227) folds over the pools in
+    // the distribution, not over the voters.
+    for (pool_id, &stake) in &pool_distr.individual {
+        match spo_votes.get(pool_id) {
+            Some(Vote::Yes) => {
+                spo_yes += stake;
+            }
+            Some(Vote::Abstain) => {
+                spo_abstain += stake;
+            }
+            Some(Vote::No) => {}
+            None => {
+                if is_hardfork {
+                    // No vote on HardFork -> No
+                } else if bootstrap {
                     spo_abstain += stake;
-                }
-                Some(Vote::No) => {}
-                None => {
-                    if is_hardfork {
-                        // No vote on HardFork -> No
-                    } else if bootstrap {
-                        spo_abstain += stake;
-                    } else {
-                        match default_spo_vote_from(
-                            pool_id,
-                            certs,
-                            &gov.governance.vote_delegations,
-                            vote_delegations_override,
-                        ) {
-                            DefaultVote::NoConfidence if is_no_confidence => {
-                                spo_yes += stake;
-                            }
-                            DefaultVote::Abstain => {
-                                spo_abstain += stake;
-                            }
-                            _ => {}
+                } else {
+                    match default_spo_vote_from(
+                        pool_id,
+                        certs,
+                        &gov.governance.vote_delegations,
+                        vote_delegations_override,
+                    ) {
+                        DefaultVote::NoConfidence if is_no_confidence => {
+                            spo_yes += stake;
                         }
+                        DefaultVote::Abstain => {
+                            spo_abstain += stake;
+                        }
+                        _ => {}
                     }
                 }
-            }
-        }
-    } else {
-        for (pool_id, vote) in &spo_votes {
-            let stake = compute_spo_voting_power_from(pool_id, certs, epochs);
-            match vote {
-                Vote::Yes => spo_yes += stake,
-                Vote::Abstain => spo_abstain += stake,
-                Vote::No => {}
             }
         }
     }
@@ -2170,27 +2210,6 @@ fn count_votes_by_type_impl(
     (drep_yes, drep_total, spo_yes, spo_abstain, cc_yes, cc_total)
 }
 
-/// Compute the voting power of a stake pool from sub-states (non-ratification fallback).
-fn compute_spo_voting_power_from(
-    pool_id: &Hash28,
-    certs: &CertSubState,
-    epochs: &EpochSubState,
-) -> u64 {
-    if let Some(ref snapshot) = epochs.snapshots.mark {
-        if let Some(stake) = snapshot.pool_stake.get(pool_id) {
-            return stake.0;
-        }
-    }
-    debug!("SPO voting power: falling back to O(n) delegation scan — snapshot not available");
-    let mut total = 0u64;
-    for (stake_cred, delegated_pool) in certs.delegations.iter() {
-        if delegated_pool == pool_id {
-            total += credential_stake_from(stake_cred, certs);
-        }
-    }
-    total
-}
-
 /// Check whether a proposal has met its voting thresholds for ratification.
 ///
 /// Equivalent to `LedgerState::check_ratification` but operates on
@@ -2200,7 +2219,7 @@ fn check_ratification_impl(
     action_id: &GovActionId,
     state: &ProposalState,
     _total_drep_stake: u64,
-    total_spo_stake: u64,
+    pool_distr: &VotingStakePoolDistr,
     drep_power_cache: &ImblHashMap<Hash32, u64>,
     no_confidence_stake: u64,
     votes_by_action: &ImblOrdMap<GovActionId, ImblOrdMap<Voter, VotingProcedure>>,
@@ -2209,7 +2228,6 @@ fn check_ratification_impl(
     committee_resigned: &ImblHashMap<Hash32, Option<Anchor>>,
     committee_threshold: &Option<Rational>,
     remaining_treasury: u64,
-    pool_stake_override: Option<&HashMap<Hash28, Lovelace>>,
     vote_delegations_override: Option<&ImblHashMap<Hash32, DRep>>,
     epoch: EpochNo,
     epochs: &EpochSubState,
@@ -2224,16 +2242,16 @@ fn check_ratification_impl(
         drep_power_cache,
         no_confidence_stake,
         votes_by_action,
-        pool_stake_override,
+        pool_distr,
         vote_delegations_override,
         bootstrap,
-        epochs.snapshots.mark.as_ref().map(|s| &s.pool_stake),
         certs,
         gov,
-        epochs,
     );
 
-    let spo_denom = total_spo_stake.saturating_sub(spo_abstain);
+    // `spoAcceptedRatio` (`Conway/Rules/Ratify.hs` L211-212): the stored
+    // `vspdTotalVotingStake`, less the abstentions.
+    let spo_denom = pool_distr.total.saturating_sub(spo_abstain);
 
     let cc_met_fn = |aid: &GovActionId| -> bool {
         check_cc_approval(
@@ -2545,22 +2563,6 @@ fn build_drep_power_cache_live_from(
         }
     }
     (cache, no_confidence_stake, abstain_stake)
-}
-
-/// Compute total active SPO stake from sub-states (fallback).
-fn compute_total_spo_stake_from(certs: &CertSubState, epochs: &EpochSubState) -> u64 {
-    if let Some(ref snapshot) = epochs.snapshots.mark {
-        let total: u64 = snapshot
-            .pool_stake
-            .values()
-            .fold(0u64, |acc, s| acc.saturating_add(s.0));
-        return total.max(1);
-    }
-    let mut total = 0u64;
-    for stake_cred in certs.delegations.keys() {
-        total = total.saturating_add(credential_stake_from(stake_cred, certs));
-    }
-    total.max(1)
 }
 
 /// Enact a ratified governance action by applying its effects.
@@ -3106,19 +3108,14 @@ pub(crate) fn ratify_proposals_impl(
         );
     }
 
-    // SPO voting power from the **set** snapshot
-    let ratify_pool_stake: Option<HashMap<Hash28, Lovelace>> =
-        epochs.snapshots.set.as_ref().map(|s| s.pool_stake.clone());
-    let ratify_pool_stake_ref = ratify_pool_stake.as_ref();
-    let total_spo_stake: u64 = ratify_pool_stake_ref
-        .map(|ps| {
-            ps.values()
-                .fold(0u64, |acc, s| acc.saturating_add(s.0))
-                .max(1)
-        })
-        .unwrap_or_else(|| compute_total_spo_stake_from(certs, epochs));
-
     let snapshot = gov.governance.pulsing_snapshot().cloned();
+    // `reVotingStakePoolDistr`. Only the pulser has it: the mark/set/go
+    // snapshots carry the leader-election stake, without proposal deposits.
+    // With no pulser there are no candidates below, so the default is unread.
+    let pool_distr = snapshot
+        .as_ref()
+        .map(|snap| snap.pool_distr.clone())
+        .unwrap_or_default();
     let using_snapshot = snapshot.is_some();
 
     // The committee fields are mutable because Haskell's RATIFY threads
@@ -3233,7 +3230,7 @@ pub(crate) fn ratify_proposals_impl(
         epoch = epoch.0,
         active_proposals = candidates.len(),
         total_drep_stake,
-        total_spo_stake,
+        total_spo_stake = pool_distr.total,
         no_confidence_stake,
         using_snapshot,
         bootstrap,
@@ -3347,7 +3344,7 @@ pub(crate) fn ratify_proposals_impl(
                 action_id,
                 state,
                 total_drep_stake,
-                total_spo_stake,
+                &pool_distr,
                 &drep_power_cache,
                 no_confidence_stake,
                 &snap_votes,
@@ -3356,7 +3353,6 @@ pub(crate) fn ratify_proposals_impl(
                 &snap_committee_resigned,
                 &snap_committee_threshold,
                 remaining_treasury,
-                ratify_pool_stake_ref,
                 snap_vote_delegations_ref,
                 epoch,
                 epochs,
@@ -5647,13 +5643,8 @@ mod tests {
 
         // Both routings: the pulser freeze (the consensus path since #988) and
         // the live fallback that answers before the first Conway boundary.
-        let frozen = build_pulsing_snapshot(
-            state.epoch,
-            state.epochs.treasury.0,
-            &state.certs,
-            &state.gov,
-        )
-        .drep_distr;
+        let frozen =
+            build_pulsing_snapshot(state.epoch, &state.epochs, &state.certs, &state.gov).drep_distr;
         let (live, _, _) = build_drep_power_cache_live_from(&state.gov, &state.certs);
         let padded = Hash28::from_bytes(raw).to_hash32_padded();
         for (label, cache) in [("frozen", &frozen), ("live", &live)] {
@@ -6170,6 +6161,58 @@ mod tests {
         state.process_epoch_transition(EpochNo(1));
         assert!(state.gov.governance.no_confidence);
         assert!(state.gov.governance.proposals.is_empty());
+    }
+
+    /// #1762 on `LedgerState::process_epoch_transition`, the boundary path only
+    /// tests use: it shares the governance step with production, so the deposit
+    /// counts there too. 6 of 10 equal pools say Yes; the 100 k ADA deposit goes
+    /// to a pool that did not vote and outweighs them all.
+    #[test]
+    fn a_deposit_in_a_silent_pool_blocks_the_action_on_the_ledger_state_path() {
+        for (delegated, enacts) in [(false, true), (true, false)] {
+            let mut state = gov_test_state(10, 10);
+            let ret = Credential::VerificationKey(Hash28::from_bytes([0x77; 28]));
+            let mut return_addr = vec![0xe1u8];
+            return_addr.extend_from_slice(&[0x77; 28]);
+            state
+                .certs
+                .reward_accounts
+                .insert(ret.to_typed_hash32(), Lovelace(0));
+            if delegated {
+                state
+                    .certs
+                    .delegations
+                    .insert(ret.to_typed_hash32(), Hash28::from_bytes([109; 28]));
+            }
+            state.process_proposal(
+                &Hash32::from_bytes([50u8; 32]),
+                0,
+                &ProposalProcedure {
+                    deposit: Lovelace(100_000_000_000),
+                    return_addr,
+                    gov_action: GovAction::NoConfidence {
+                        prev_action_id: None,
+                    },
+                    anchor: make_anchor(),
+                },
+            );
+            let action_id = make_action_id(50, 0);
+            for i in 0..7 {
+                drep_vote(&mut state, i, &action_id, Vote::Yes);
+            }
+            for i in 0..6 {
+                spo_vote(&mut state, i, &action_id, Vote::Yes);
+            }
+            // The proposal is frozen at the first boundary and decided for the second.
+            state.process_epoch_transition(EpochNo(1));
+            assert!(!state.gov.governance.no_confidence);
+            state.epoch = EpochNo(1);
+            state.process_epoch_transition(EpochNo(2));
+            assert_eq!(
+                state.gov.governance.no_confidence, enacts,
+                "return account delegated: {delegated}"
+            );
+        }
     }
 
     #[test]
@@ -11371,7 +11414,8 @@ mod pulser_tests {
         }
         super::tests::cc_vote_yes(&mut state, &action_id);
 
-        // The boundary: reset, freeze, predict.
+        // The boundary: SNAP, then reset, freeze, predict.
+        state.stand_in_snap();
         epoch_boundary_governance_step(
             EpochNo(state.epoch.0 + 1),
             &state.epochs,
