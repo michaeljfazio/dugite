@@ -53,18 +53,16 @@ pub(crate) fn gov_state_snapshot(state: &NodeStateSnapshot) -> GovStateSnapshot 
         enacted_hard_fork: state.enacted_hard_fork.clone(),
         enacted_committee: state.enacted_committee.clone(),
         enacted_constitution: state.enacted_constitution.clone(),
-        treasury: state.treasury,
+        enact_state: state.enact_state.clone(),
         future_pparams_tag: state.future_pparams_tag,
         future_pparams: state.future_pparams.clone(),
-        // The embedded `DRepPulsingState` (#992). Every component comes from
-        // the same field the dedicated query for it serves, so tag 24 cannot
-        // disagree with tags 25/26/31/32 about what the pulser froze.
+        // The embedded `DRepPulsingState` (#992): only what the last boundary
+        // froze. Where a dedicated query reports the same term (tags 26, 30, 31
+        // and 32), both read one field. `psDRepState` has no such query.
         pulser_proposals: state.governance_proposals_frozen.clone(),
         pulser_drep_distr: state.drep_stake_distr.clone(),
-        pulser_drep_state: state.drep_entries.clone(),
-        // From `pool_distr`, NOT `stake_pools`: the latter has no delegator
-        // count, so the upstream filter cannot be applied to it.
-        pulser_pool_distr: state.pool_distr.clone(),
+        pulser_drep_state: state.pulser_drep_state.clone(),
+        pulser_pool_distr: state.spo_voting_stake.clone(),
         ratify_enacted: state.ratify_enacted.clone(),
         ratify_expired: state.ratify_expired.clone(),
         ratify_delayed: state.ratify_delayed,

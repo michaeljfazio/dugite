@@ -33,6 +33,10 @@ const MAX_POOL_OWNERS: usize = 1024;
 /// Maximum pool relays — #554 cap, see snapshots.rs for rationale.
 const MAX_POOL_RELAYS: usize = 1024;
 
+/// Maximum delegators of one DRep: an allocation bound, far above any network's
+/// number of stake credentials.
+const MAX_DREP_DELEGATORS: usize = 16_000_000;
+
 /// Decode a complete `CertState = array(3) [VState, PState, DState]`.
 ///
 /// Returns `(cert_state, bytes_consumed)`.
@@ -151,8 +155,11 @@ pub(super) fn decode_drep_state(
     let (deposit, n) = decode_uint(&data[off..])?;
     off += n;
 
-    // [3] delegators_set: skip (CBOR set tag 258 or array)
-    let n = skip_cbor_value(&data[off..])?;
+    // [3] drepDelegs :: Set (Credential Staking), tag 258 or a plain array
+    if data[off..].starts_with(&[0xd9, 0x01, 0x02]) {
+        off += 3;
+    }
+    let (delegators, n) = decode_seq(&data[off..], MAX_DREP_DELEGATORS, decode_credential)?;
     off += n;
 
     Ok((
@@ -160,6 +167,7 @@ pub(super) fn decode_drep_state(
             expiry: EpochNo(expiry),
             deposit,
             anchor,
+            delegators,
         },
         off,
     ))

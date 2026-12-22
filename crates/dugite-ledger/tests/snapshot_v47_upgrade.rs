@@ -12,6 +12,9 @@
 //! with proposal deposits). A version-48 pulser holds a ratification plan decided without the
 //! deposits, which the next boundary would apply, so replaying is also the only correct way
 //! to repair it.
+//!
+//! And for version 49 -> 50 (`PulsingSnapshot.drep_state`, the DRep registrations as of the
+//! freeze, in place of their expiries alone).
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -87,56 +90,82 @@ fn the_current_decoder_does_not_read_a_v47_payload() {
     assert!(LedgerState::load_snapshot(&path).is_err());
 }
 
-/// The canonical fixture as version 48 wrote it: today's payload without the bytes of
-/// `pool_distr`. Checked against the hash main published for version 48, so this is that
-/// version's own layout and not a guess at it.
-fn v48_payload() -> Vec<u8> {
-    use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
-    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
-    let pool_distr = &state
-        .gov
-        .governance
-        .pulsing_snapshot()
-        .expect("the fixture carries a pulser")
-        .pool_distr;
-    assert!(pool_distr.individual.len() >= 2);
-    let field = bincode::serialize(pool_distr).unwrap();
-    let now = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
-    let at: Vec<usize> = (0..=now.len() - field.len())
-        .filter(|&i| now[i..].starts_with(&field))
+/// `payload` with the only occurrence of `field` replaced by `with`, checked against the
+/// hash published for the resulting version, so this is that version's own layout and not a
+/// guess at it.
+fn older_payload(payload: &[u8], field: &[u8], with: &[u8], published_hash: &str) -> Vec<u8> {
+    let at: Vec<usize> = (0..=payload.len() - field.len())
+        .filter(|&i| payload[i..].starts_with(field))
         .collect();
-    assert_eq!(at.len(), 1, "pool_distr is written exactly once");
-    let mut old = now;
-    old.drain(at[0]..at[0] + field.len());
+    assert_eq!(at.len(), 1, "the field is written exactly once");
+    let mut old = payload.to_vec();
+    old.splice(at[0]..at[0] + field.len(), with.iter().copied());
     let hash: String = dugite_primitives::hash::blake2b_256(&old)
         .as_bytes()
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    assert_eq!(
-        hash, "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960",
-        "the layout hash published for SNAPSHOT_VERSION 48"
-    );
+    assert_eq!(hash, published_hash, "the published layout hash");
     old
+}
+
+/// The canonical fixture as version 49 wrote it: the frozen DReps' expiries alone.
+fn v49_payload() -> Vec<u8> {
+    use dugite_ledger::state::snapshot_format::{DRepRegistrationWire, LedgerStateSnapshot};
+    use std::collections::BTreeMap;
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let dreps = &state.gov.governance.pulsing_snapshot().unwrap().drep_state;
+    assert!(dreps.len() >= 2);
+    let now: BTreeMap<_, DRepRegistrationWire> =
+        dreps.iter().map(|(k, d)| (*k, d.into())).collect();
+    let then: BTreeMap<_, _> = dreps.iter().map(|(k, d)| (*k, d.drep_expiry)).collect();
+    older_payload(
+        &bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap(),
+        &bincode::serialize(&now).unwrap(),
+        &bincode::serialize(&then).unwrap(),
+        "40b6c97c34b96c7c98c3e7aa68d52085032104c0938d91ca95915c8393653f80",
+    )
+}
+
+/// As version 48 wrote it: version 49 without `pool_distr`.
+fn v48_payload() -> Vec<u8> {
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let pool_distr = &state.gov.governance.pulsing_snapshot().unwrap().pool_distr;
+    assert!(pool_distr.individual.len() >= 2);
+    older_payload(
+        &v49_payload(),
+        &bincode::serialize(pool_distr).unwrap(),
+        &[],
+        "61e213cffdfdbfaeab0533a88692c57505e9f8584d8837a38b68e4c3b8a97960",
+    )
 }
 
 #[test]
 fn a_version_48_snapshot_is_refused_quarantined_and_replayed() {
-    let old = v48_payload();
+    refused_quarantined_and_replayed(48, v48_payload());
+}
+
+#[test]
+fn a_version_49_snapshot_is_refused_quarantined_and_replayed() {
+    refused_quarantined_and_replayed(49, v49_payload());
+}
+
+fn refused_quarantined_and_replayed(version: u8, old: Vec<u8>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger-snapshot-epoch500-slot123.bin");
-    std::fs::write(&path, framed(48, &old)).unwrap();
+    std::fs::write(&path, framed(version, &old)).unwrap();
     let err = LedgerState::load_snapshot(&path)
-        .expect_err("a version-48 snapshot has no SPO voting stake")
+        .expect_err("an older layout is never read")
         .to_string();
     assert!(
-        err.contains("Snapshot version 48") && err.contains("replaying ImmutableDB chunks"),
+        err.contains(&format!("Snapshot version {version}"))
+            && err.contains("replaying ImmutableDB chunks"),
         "{err}"
     );
     assert!(!path.exists());
     assert_eq!(
-        std::fs::read(quarantined(&path, 48)).unwrap(),
-        framed(48, &old)
+        std::fs::read(quarantined(&path, version)).unwrap(),
+        framed(version, &old)
     );
 
     // With the version byte forged it does not decode either.

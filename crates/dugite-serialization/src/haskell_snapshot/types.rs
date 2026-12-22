@@ -145,7 +145,8 @@ pub struct HaskellDRepState {
     pub expiry: EpochNo,
     pub deposit: u64,
     pub anchor: Option<(String, Hash32)>,
-    // delegators set skipped for now — reconstructed from DState accounts
+    /// `drepDelegs`, as `(credential tag, hash)`: 0 = key, 1 = script.
+    pub delegators: Vec<(u8, Hash28)>,
 }
 
 /// Committee member authorization.
