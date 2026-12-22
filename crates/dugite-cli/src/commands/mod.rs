@@ -15,6 +15,7 @@ pub(crate) mod leadership;
 pub mod node;
 pub(crate) mod op_cert_counter;
 pub mod ping;
+pub(crate) mod pool_args;
 pub mod query;
 pub(crate) mod secret_file;
 pub mod stake_address;

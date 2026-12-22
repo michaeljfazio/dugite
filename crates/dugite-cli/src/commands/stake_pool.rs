@@ -1,7 +1,9 @@
 use super::op_cert_counter::IssueCounter;
+use super::pool_args;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
@@ -89,30 +91,31 @@ enum StakePoolSubcommand {
         pledge: u64,
         #[arg(long)]
         cost: u64,
-        #[arg(long)]
-        margin: f64,
+        /// Exact fraction from 0 to 1: 0.05, 5e-2 or 1/20
+        #[arg(long, value_parser = pool_args::margin)]
+        margin: pool_args::Margin,
         #[arg(long)]
         reward_account_verification_key_file: PathBuf,
-        #[arg(long)]
+        #[arg(long, required = true)]
         pool_owner_verification_key_file: Vec<PathBuf>,
-        /// Pool relay: IP address (e.g., "1.2.3.4:3001")
-        #[arg(long)]
-        pool_relay_ipv4: Vec<String>,
+        /// Pool relay: IP address with port (e.g., "1.2.3.4:3001")
+        #[arg(long, value_parser = pool_args::ipv4_relay)]
+        pool_relay_ipv4: Vec<(Ipv4Addr, u16)>,
         /// Pool relay: DNS hostname with port (e.g., "relay.example.com:3001")
-        #[arg(long)]
-        single_host_pool_relay: Vec<String>,
+        #[arg(long, value_parser = pool_args::host_relay)]
+        single_host_pool_relay: Vec<(String, u16)>,
         /// Pool relay: DNS SRV record name (e.g., "_cardano._tcp.example.com")
-        #[arg(long)]
+        #[arg(long, value_parser = pool_args::dns_name)]
         multi_host_pool_relay: Vec<String>,
         /// Pool metadata URL
-        #[arg(long)]
+        #[arg(long, value_parser = pool_args::metadata_url, requires = "metadata_hash")]
         metadata_url: Option<String>,
         /// Use testnet network ID for reward account (default: mainnet)
         #[arg(long)]
         testnet: bool,
         /// Pool metadata hash (hex)
-        #[arg(long)]
-        metadata_hash: Option<String>,
+        #[arg(long, value_parser = pool_args::metadata_hash, requires = "metadata_url")]
+        metadata_hash: Option<[u8; 32]>,
         #[arg(long)]
         out_file: PathBuf,
     },
@@ -334,43 +337,18 @@ impl StakePoolCmd {
                     .map(|f| load_vkey_hash(f).map(|h| h.to_vec()))
                     .collect::<Result<_>>()?;
 
-                // Convert margin to rational (find close fraction)
-                let margin_num = (margin * 1_000_000.0) as u64;
-                let margin_den = 1_000_000u64;
-
-                // Build relay list
                 let mut relays: Vec<RelaySpec> = Vec::new();
-                for ipv4_str in &pool_relay_ipv4 {
-                    let parts: Vec<&str> = ipv4_str.rsplitn(2, ':').collect();
-                    let (port, ip) = if parts.len() == 2 {
-                        (parts[0].parse::<u16>().unwrap_or(3001), parts[1])
-                    } else {
-                        (3001, ipv4_str.as_str())
-                    };
-                    let octets: Vec<u8> = ip.split('.').filter_map(|s| s.parse().ok()).collect();
-                    if octets.len() == 4 {
-                        relays.push(RelaySpec::SingleHostAddr {
-                            port,
-                            ipv4: [octets[0], octets[1], octets[2], octets[3]],
-                        });
-                    }
-                }
-                for dns_str in &single_host_pool_relay {
-                    let parts: Vec<&str> = dns_str.rsplitn(2, ':').collect();
-                    let (port, host) = if parts.len() == 2 {
-                        (parts[0].parse::<u16>().unwrap_or(3001), parts[1])
-                    } else {
-                        (3001, dns_str.as_str())
-                    };
-                    relays.push(RelaySpec::SingleHostName {
+                for (address, port) in pool_relay_ipv4 {
+                    relays.push(RelaySpec::SingleHostAddr {
                         port,
-                        dns_name: host.to_string(),
+                        ipv4: address.octets(),
                     });
                 }
-                for dns_name in &multi_host_pool_relay {
-                    relays.push(RelaySpec::MultiHostName {
-                        dns_name: dns_name.clone(),
-                    });
+                for (dns_name, port) in single_host_pool_relay {
+                    relays.push(RelaySpec::SingleHostName { port, dns_name });
+                }
+                for dns_name in multi_host_pool_relay {
+                    relays.push(RelaySpec::MultiHostName { dns_name });
                 }
 
                 // Build registration certificate CBOR
@@ -388,8 +366,8 @@ impl StakePoolCmd {
                 // margin as tag 30 [num, den]
                 enc.tag(minicbor::data::Tag::new(30))?;
                 enc.array(2)?;
-                enc.u64(margin_num)?;
-                enc.u64(margin_den)?;
+                enc.u64(margin.numerator)?;
+                enc.u64(margin.denominator)?;
                 // reward account: e0 = testnet, e1 = mainnet
                 let network_byte = if testnet { 0xe0u8 } else { 0xe1u8 };
                 let mut reward_account = vec![network_byte];
@@ -407,11 +385,10 @@ impl StakePoolCmd {
                 }
                 // pool metadata
                 match (&metadata_url, &metadata_hash) {
-                    (Some(url), Some(hash_hex)) => {
-                        let hash_bytes = hex::decode(hash_hex)?;
+                    (Some(url), Some(hash)) => {
                         enc.array(2)?;
                         enc.str(url)?;
-                        enc.bytes(&hash_bytes)?;
+                        enc.bytes(hash)?;
                     }
                     _ => {
                         enc.null()?;
