@@ -51,23 +51,23 @@ pub trait TxSource: Send + Sync {
 pub struct TxSubmissionClient;
 
 impl TxSubmissionClient {
+    /// End the protocol, in answer to a blocking `MsgRequestTxIds`.
+    async fn done(channel: &mut MuxChannel) -> Result<(), ProtocolError> {
+        let msg = encode_message(&TxSubmissionMessage::MsgDone);
+        channel.send(msg).await.map_err(ProtocolError::from)
+    }
+
     /// Run the TxSubmission2 client protocol.
     ///
     /// Sends `MsgInit`, then responds to server requests until `MsgDone`.
     ///
-    /// The `cancel` token is checked at every blocking await so that hot→warm
-    /// demotion (`stop_hot_protocols_and_recover`) always completes within
-    /// `spsDeactivateTimeout` (5 s). The two await points that need guarding:
-    ///
-    /// 1. `channel.recv()` — waiting for `MsgRequestTxIds` / `MsgRequestTxs`.
-    ///    Returns `Ok(None)` on cancel so the caller's outer `select!` arm can
-    ///    resolve. Actually we return `Err(Cancelled)` which the outer select
-    ///    handles by returning without a failure report.
-    ///
-    /// 2. The blocking-mode mempool poll (500 ms fallback sleep or Notify wait)
-    ///    when the peer sends a blocking `MsgRequestTxIds` with an empty mempool.
-    ///    Without cancel, this loop sleeps 500 ms per iteration and the task
-    ///    cannot be stopped faster than that.
+    /// `cancel` is Haskell's `Terminate` control message (ouroboros-network
+    /// 2.1.1.0 `TxSubmission/Outbound.hs` L158-172). The client can end the
+    /// protocol only where it has agency to: `MsgDone` answers a BLOCKING
+    /// `MsgRequestTxIds`, whether or not there are transactions to announce.
+    /// Until the server sends one, its other requests are answered as before.
+    /// `Ok(())` means `MsgDone` was sent. A caller that is closing the
+    /// connection drops this future instead.
     pub async fn run<S: TxSource>(
         channel: &mut MuxChannel,
         source: &S,
@@ -79,16 +79,7 @@ impl TxSubmissionClient {
         tracing::debug!("txsubmission2 client: MsgInit sent, awaiting server requests");
 
         loop {
-            // Wait for server request — guarded by cancel so hot→warm demotion
-            // can stop this task promptly even when the peer is silent.
-            let msg_bytes = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    tracing::debug!("txsubmission2 client: cancelled while waiting for server request");
-                    return Ok(());
-                }
-                result = channel.recv() => result.map_err(ProtocolError::from)?
-            };
+            let msg_bytes = channel.recv().await.map_err(ProtocolError::from)?;
             super::check_message_size(super::TxSubmissionState::StIdle, msg_bytes.len())?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "TxSubmission2",
@@ -101,6 +92,9 @@ impl TxSubmissionClient {
                     ack_count,
                     req_count,
                 } => {
+                    if blocking && cancel.is_cancelled() {
+                        return Self::done(channel).await;
+                    }
                     let mut tx_ids = source.get_tx_ids(ack_count, req_count);
                     tracing::debug!(
                         blocking,
@@ -184,7 +178,7 @@ impl TxSubmissionClient {
                                             tracing::debug!(
                                                 "txsubmission2 client: cancelled while waiting for mempool txs (notify path)"
                                             );
-                                            return Ok(());
+                                            return Self::done(channel).await;
                                         }
                                         _ = fut => {}
                                         _ = tokio::time::sleep(
@@ -199,7 +193,7 @@ impl TxSubmissionClient {
                                             tracing::debug!(
                                                 "txsubmission2 client: cancelled while waiting for mempool txs (sleep path)"
                                             );
-                                            return Ok(());
+                                            return Self::done(channel).await;
                                         }
                                         _ = tokio::time::sleep(
                                             std::time::Duration::from_millis(500),

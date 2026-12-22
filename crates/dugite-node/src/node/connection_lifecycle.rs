@@ -673,10 +673,8 @@ pub(crate) enum PeerFailureKind {
     /// is far behind our immutable tip, or on a disjoint chain). This is the
     /// dugite equivalent of Haskell's `ChainSyncClientResult::ForkTooDeep` — an
     /// EXPECTED, routine outcome on public networks (stale / wrong-chain
-    /// registered relays), NOT a fault. Handled identically to `Slow`
-    /// (reputation + teardown + governor re-promote after backoff) but logged
-    /// at INFO, mirroring cardano-node's `Notice` severity for
-    /// `TraceTermination ForkTooDeep`, so it does not drown real warnings.
+    /// registered relays), NOT a fault: the peer goes hot -> warm and keeps its
+    /// connection.
     Unsuitable,
 }
 
@@ -1326,6 +1324,37 @@ impl std::fmt::Display for ConnectionId {
     }
 }
 
+/// `RepromoteDelay` of `ForkTooDeep` (ouroboros-consensus 5.5.0.0
+/// `Node/ExitPolicy.hs`).
+const FORK_TOO_DEEP_REPROMOTE_DELAY: Duration = Duration::from_secs(120);
+
+/// How long the hot protocols have to stop once asked: `deactivateTimeout`
+/// (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs` L31-32). TxSubmission2
+/// can end only in answer to a blocking request.
+const DEACTIVATE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The clean end of a peer's hot protocols, begun by its ChainSync client.
+#[derive(Clone, Default)]
+struct CleanEnd {
+    /// Asks the other hot protocols to end, each at the next point its protocol
+    /// allows: Haskell's `Terminate` control message.
+    stop: CancellationToken,
+    /// How many of the three have sent their final message.
+    done: Arc<std::sync::atomic::AtomicUsize>,
+    /// When `settle_clean_ends` first saw `stop`.
+    since: Option<tokio::time::Instant>,
+}
+
+impl CleanEnd {
+    fn one_is_done(&self) {
+        self.done.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
+    fn all_are_done(&self) -> bool {
+        self.done.load(std::sync::atomic::Ordering::Acquire) == 3
+    }
+}
+
 /// Manages per-peer connections and temperature transitions.
 ///
 /// Matches Haskell `PeerStateActions`: temperature-based protocol activation
@@ -1502,6 +1531,9 @@ pub struct ConnectionLifecycleManager {
     /// `runMiniProtocol`. Otherwise the demotion escalates to a full TCP close
     /// (Haskell's `Mux.stop` on `spsDeactivateTimeout`).
     chainsync_drain_ok: HashMap<SocketAddr, Arc<std::sync::atomic::AtomicBool>>,
+
+    /// Created with each run of the hot protocols, by `make_chainsync_task`.
+    clean_ends: HashMap<SocketAddr, CleanEnd>,
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
     ///
     /// `Some(set)` while the node requires bootstrap peers (Haskell
@@ -1746,6 +1778,7 @@ impl ConnectionLifecycleManager {
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
             chainsync_drain_ok: HashMap::new(),
+            clean_ends: HashMap::new(),
             sync_trusted_clamp: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             max_fetched_slot: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             blockfetch_max_range,
@@ -2284,6 +2317,7 @@ impl ConnectionLifecycleManager {
             .get(&addr)
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire));
         self.chainsync_drain_ok.remove(&addr);
+        self.clean_ends.remove(&addr);
 
         if recovered && chainsync_drained {
             // Hot protocols stopped and channels recovered — connection stays warm.
@@ -2441,6 +2475,7 @@ impl ConnectionLifecycleManager {
 
         // #910: the bearer is gone, so the drain flag has nothing to authorise.
         self.chainsync_drain_ok.remove(&addr);
+        self.clean_ends.remove(&addr);
 
         // Update peer manager — removes connection state entirely.
         peer_manager.peer_disconnected(&addr);
@@ -2537,6 +2572,7 @@ impl ConnectionLifecycleManager {
                 }
                 Self::spawn_shutdown(closing);
                 self.chainsync_drain_ok.remove(&addr);
+                self.clean_ends.remove(&addr);
                 peer_manager.inner.remove_peer(&addr);
             }
             GovernorAction::PeerShareRequest(addr) => {
@@ -2592,29 +2628,90 @@ impl ConnectionLifecycleManager {
         }
     }
 
-    /// A protocol task's report about its peer: the failure is recorded, and the
-    /// peer's connections are closed.
+    /// A protocol task's report about its peer.
     ///
-    /// They are closed for a `Slow` failure too, not just a `ProtocolFault`.
-    /// While a connection stays in the map, `has_connection` keeps the governor
-    /// from dialling the peer again, even after its backoff.
+    /// `Unsuitable` is no failure: see [`Self::settle_clean_ends`]. Any other
+    /// is recorded and closes the peer's connections, for a `Slow` failure too,
+    /// not just a `ProtocolFault`. While a connection stays in the map,
+    /// `has_connection` keeps the governor from dialling the peer again, even
+    /// after its backoff.
     pub(crate) async fn peer_reported(
         &mut self,
         addr: SocketAddr,
         kind: PeerFailureKind,
         peer_manager: &mut NodePeerManager,
     ) {
-        // `Unsuitable` is routine on public networks (cardano-node traces it at
-        // `Notice`).
         if kind == PeerFailureKind::Unsuitable {
-            info!(%addr, ?kind, "peer reported unsuitable by protocol task (intersection only at genesis) — demoting for backoff");
-        } else {
-            warn!(%addr, ?kind, "peer reported as failed by protocol task");
+            self.settle_clean_ends(peer_manager).await;
+            return;
         }
+        warn!(%addr, ?kind, "peer reported as failed by protocol task");
+        self.fail_peer(addr, peer_manager).await;
+    }
+
+    /// Record a failure and close the peer's connections.
+    async fn fail_peer(&mut self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
         peer_manager.peer_failed(&addr);
         if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
             // Not connected any more — bookkeeping only.
-            debug!(%addr, ?kind, error = %e, "peer-failure teardown: no live connection");
+            debug!(%addr, error = %e, "peer-failure teardown: no live connection");
+        }
+    }
+
+    /// Peers whose ChainSync client gave up on them (`ForkTooDeep`): warm at
+    /// once, and ready for a new run on the same connection when the other hot
+    /// protocols have ended.
+    ///
+    /// ouroboros-network 2.1.1.0 `PeerStateActions.hs` L744-748: the clean end
+    /// of a hot protocol runs `deactivatePeerConnection`, which stops our hot
+    /// clients. Our responders go on, so a node that syncs from us is not cut
+    /// off. No failure is counted, and the next promotion waits for the
+    /// `RepromoteDelay`, spread by 0.1-10 s (`Governor/Monitor.hs`
+    /// `connections`). Protocols that do not stop in time, or fail while
+    /// stopping, end the connection as a failure.
+    async fn settle_clean_ends(&mut self, peer_manager: &mut NodePeerManager) {
+        let stopping: Vec<SocketAddr> = self
+            .clean_ends
+            .iter()
+            .filter(|(_, end)| end.stop.is_cancelled())
+            .map(|(addr, _)| *addr)
+            .collect();
+        for addr in stopping {
+            let hot = self
+                .connections
+                .iter_mut()
+                .find(|(cid, conn)| cid.remote == addr && conn.has_hot_protocols());
+            let Some((cid, conn)) = hot else {
+                self.clean_ends.remove(&addr);
+                continue;
+            };
+            let Some(end) = self.clean_ends.get_mut(&addr) else {
+                continue;
+            };
+            if end.since.is_none() {
+                info!(%cid, "our ChainSync client gave up on the peer: hot -> warm, asked the other hot protocols to stop");
+                peer_manager.inner.begin_deactivation(&addr);
+            }
+            let since = *end.since.get_or_insert_with(tokio::time::Instant::now);
+            if conn.hot_protocols_ended() {
+                if end.all_are_done() && conn.stop_hot_protocols_and_recover().await {
+                    info!(%cid, "hot -> warm complete, connection kept");
+                    let fuzz = rand::Rng::random_range(&mut rand::rng(), 0.1..10.0);
+                    let delay = FORK_TOO_DEEP_REPROMOTE_DELAY + Duration::from_secs_f64(fuzz);
+                    peer_manager
+                        .inner
+                        .finish_deactivation(&addr, Some(std::time::Instant::now() + delay));
+                    self.candidate_chains.write().await.remove(&addr);
+                    self.chainsync_drain_ok.remove(&addr);
+                    self.clean_ends.remove(&addr);
+                    continue;
+                }
+            } else if since.elapsed() < DEACTIVATE_TIMEOUT {
+                continue;
+            }
+            warn!(%cid, "the hot protocols did not stop cleanly, closing the connection");
+            self.clean_ends.remove(&addr);
+            self.fail_peer(addr, peer_manager).await;
         }
     }
 
@@ -2657,6 +2754,7 @@ impl ConnectionLifecycleManager {
             .collect();
 
         if dead_cids.is_empty() {
+            self.settle_clean_ends(peer_manager).await;
             return;
         }
 
@@ -2682,6 +2780,7 @@ impl ConnectionLifecycleManager {
                 // #910: the bearer is gone, so the drain flag has nothing to
                 // authorise.
                 self.chainsync_drain_ok.remove(&addr);
+                self.clean_ends.remove(&addr);
                 // #908: an unexpected death IS a failed connection attempt —
                 // apply backoff + forget accounting, not a bare disconnect.
                 // `peer_failed` performs the Cold transition itself (and the
@@ -2696,6 +2795,7 @@ impl ConnectionLifecycleManager {
                 warn!(%cid, "removed dead connection (peer still has another)");
             }
         }
+        self.settle_clean_ends(peer_manager).await;
     }
 
     /// Get the number of active physical connections.
@@ -3053,6 +3153,8 @@ impl ConnectionLifecycleManager {
         // `demote_to_warm` consults it before reusing the mux.
         let drain_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.chainsync_drain_ok.insert(addr, drain_ok.clone());
+        let clean_end = CleanEnd::default();
+        self.clean_ends.insert(addr, clean_end.clone());
         let candidate_chains = self.candidate_chains.clone();
         let chain_db = self.chain_db.clone();
         let ledger_state = self.ledger_state.clone();
@@ -3134,11 +3236,12 @@ impl ConnectionLifecycleManager {
                     } else {
                         warn!(%addr, error = %e, "chainsync task failed");
                     }
+                    if kind == PeerFailureKind::Unsuitable {
+                        clean_end.one_is_done();
+                        clean_end.stop.cancel();
+                    }
                     if !cancel.is_cancelled() {
-                        // Both kinds hit reputation + teardown in the peer-failure
-                        // handler; they differ only in log severity / reputation
-                        // weight. (Reported as `Slow`/`Unsuitable`, not teardown-
-                        // upgraded, for decode errors — that stays #751's scope.)
+                        // `Unsuitable` only wakes `settle_clean_ends`.
                         let _ = peer_failure_tx.try_send((addr, kind));
                     }
                 }
@@ -3155,6 +3258,7 @@ impl ConnectionLifecycleManager {
     ///
     /// Real implementation will be provided by Task 3.
     fn make_blockfetch_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
+        let clean_end = self.clean_ends.get(&addr).cloned().unwrap_or_default();
         let fetched_blocks_tx = self.fetched_blocks_tx.clone();
         let candidate_chains = self.candidate_chains.clone();
         let chain_db = self.chain_db.clone();
@@ -3356,6 +3460,14 @@ impl ConnectionLifecycleManager {
                                 }
                             }
                             debug!(%addr, "blockfetch worker cancelled");
+                            break;
+                        }
+                        // Between batches: nothing is outstanding and the
+                        // fetcher slot is not held.
+                        _ = clean_end.stop.cancelled() => {
+                            if BlockFetchClient::done(&mut channel).await.is_ok() {
+                                clean_end.one_is_done();
+                            }
                             break;
                         }
                         _ = poll_ticker.tick() => {
@@ -4529,6 +4641,7 @@ impl ConnectionLifecycleManager {
     fn make_txsubmission_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
         let mempool = self.mempool.clone();
         let tx_validator = self.tx_validator.clone();
+        let clean_end = self.clean_ends.get(&addr).cloned().unwrap_or_default();
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
                 let source = MempoolTxSource::new(
@@ -4541,19 +4654,19 @@ impl ConnectionLifecycleManager {
                             .unwrap_or(6)
                     }),
                 );
-                // Pass cancel directly into run() so every inner await — including
-                // channel.recv() and the blocking-mode mempool poll loop — is cancel-
-                // aware.  run() returns Ok(()) on cancellation so we don't need the
-                // outer select! anymore, but we keep it as defence-in-depth for any
-                // future await paths added to run() that might miss the token.
+                // `cancel` drops the client where it stands; `clean_end.stop` lets
+                // it get to its `Done` state.
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
                         debug!(%addr, "txsubmission2 task cancelled (outer guard)");
                     }
-                    result = dugite_network::TxSubmissionClient::run(&mut channel, &source, &cancel) => {
+                    result = dugite_network::TxSubmissionClient::run(&mut channel, &source, &clean_end.stop) => {
                         match result {
-                            Ok(()) => debug!(%addr, "txsubmission2 client completed"),
+                            Ok(()) => {
+                                clean_end.one_is_done();
+                                debug!(%addr, "txsubmission2 client completed");
+                            }
                             Err(e) => debug!(%addr, "txsubmission2 client error: {e}"),
                         }
                     }
@@ -7647,6 +7760,15 @@ pub(crate) mod tests {
 
     /// A lifecycle manager whose ChainSync client runs on these stores and
     /// peer registry, with security parameter `k` and the LoE on or off.
+    /// Let the time pass that the hot protocols of `addr` have to stop.
+    pub(crate) fn use_up_the_deactivate_timeout(
+        lc: &mut ConnectionLifecycleManager,
+        addr: SocketAddr,
+    ) {
+        let end = lc.clean_ends.get_mut(&addr).expect("a clean end begun");
+        end.since = Some(end.since.expect("seen") - DEACTIVATE_TIMEOUT);
+    }
+
     /// Whether there is a candidate chain of `addr` to select from.
     pub(crate) async fn has_candidate(lc: &ConnectionLifecycleManager, addr: SocketAddr) -> bool {
         lc.candidate_chains.read().await.contains_key(&addr)

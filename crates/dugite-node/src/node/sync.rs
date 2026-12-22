@@ -4341,6 +4341,14 @@ pub(crate) fn pipeline_target_depth(gap_blocks: u64, high_mark: usize) -> usize 
     gap_blocks.min(high_mark as u64).max(1) as usize
 }
 
+/// End ChainSync where nothing is outstanding.
+async fn send_chainsync_done(channel: &mut MuxChannel) -> Result<()> {
+    channel
+        .send(cs_encode(&ChainSyncMessage::MsgDone))
+        .await
+        .map_err(|e| anyhow::anyhow!("ChainSync MsgDone send failed: {e}"))
+}
+
 /// Drain every outstanding pipelined ChainSync response, then send `MsgDone`
 /// (#910).
 ///
@@ -5348,6 +5356,7 @@ pub async fn chainsync_client_task(
                          for backoff (Haskell ForkTooDeep)"
                     );
                 }
+                send_chainsync_done(&mut channel).await?;
                 return Err(anyhow::Error::new(
                     super::connection_lifecycle::PeerUnsuitable {
                         reason: format!(
@@ -5418,13 +5427,11 @@ pub async fn chainsync_client_task(
             // marker so `classify_chainsync_failure` maps this to
             // `PeerFailureKind::Unsuitable` (quiet) instead of a generic fault.
             //
-            // NOTE — deliberate divergence from Haskell: we tear the whole
-            // connection down here (Bug-A / Bug-E: chain selection cannot operate
-            // across an Origin anchor, and the inbound supervisor cannot re-spawn
-            // a gracefully-ended ChainSync). Haskell ends only the ChainSync
-            // mini-protocol and keeps the mux alive for the other protocols. For
-            // a peer this far behind, block-fetch from it is useless anyway, so
-            // the teardown is harmless; the governor re-promotes after backoff.
+            // Chain selection cannot operate across an Origin anchor, so nothing
+            // of this peer's chain is registered. As in Haskell only our clients
+            // stop: the peer may be syncing from us on this connection, and it
+            // is promoted again on it after the delay (see
+            // `ConnectionLifecycleManager::settle_clean_ends`).
             info!(
                 %peer_addr,
                 local_ledger_tip = %ledger_tip,
@@ -5439,6 +5446,7 @@ pub async fn chainsync_client_task(
             } else {
                 "intersection only at genesis"
             };
+            send_chainsync_done(&mut channel).await?;
             return Err(anyhow::Error::new(
                 super::connection_lifecycle::PeerUnsuitable {
                     reason: format!(

@@ -9,7 +9,9 @@
 //! promotion and no failure. Our responders are not touched. These tests run
 //! the node's own tasks against a remote over a real duplex TCP connection.
 
-use super::connection_lifecycle::tests::{has_candidate, lifecycle_on};
+use super::connection_lifecycle::tests::{
+    has_candidate, lifecycle_on, use_up_the_deactivate_timeout,
+};
 use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
 use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
@@ -338,6 +340,34 @@ async fn a_node_syncing_from_us_goes_on_while_our_client_gives_up() {
         for n in 3..=OUR_LEN {
             assert_eq!(next_header(&mut sync).await, n);
         }
+    }
+}
+
+/// While the other protocols stop, the peer is warm and is left alone. If they
+/// do not in 300 s, or one fails, the connection is closed as a failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn protocols_that_do_not_stop_cleanly_end_the_connection() {
+    for fails in [false, true] {
+        let mut us = Us::new();
+        let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+        remote.refuse_every_point().await;
+        assert_eq!(recv(&mut remote.blockfetch).await, [0x81, 0x01]);
+        // No blocking request comes, so TxSubmission2 cannot end.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (from, kind) = us.failures.try_recv().expect("reported");
+        us.lc.peer_reported(from, kind, &mut us.pm).await;
+        us.lc.cleanup_dead_connections(&mut us.pm).await;
+        us.assert_warm_on_the_same_connection(addr, &remote);
+        assert!(!us.promotes_after(addr, Duration::from_secs(1000)));
+
+        if fails {
+            remote.tx.send(vec![0x81, 0x18, 0x63]).await.unwrap();
+        } else {
+            use_up_the_deactivate_timeout(&mut us.lc, addr);
+        }
+        us.settle(addr).await;
+        assert!(!us.lc.has_connection(&addr), "the connection is closed");
+        assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 1);
     }
 }
 
