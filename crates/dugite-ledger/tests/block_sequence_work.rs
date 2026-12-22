@@ -212,17 +212,22 @@ const KINDS: [Kind; 10] = [
 
 /// Bytes allocated by the context and the acceptance of the last tx of [`MEASURED`] of a kind
 /// (the first ones pay for the one copy of the state that a block makes).
-fn bytes_per_accept(ls: &LedgerState, params: &ProtocolParameters, kind: Kind) -> usize {
+fn bytes_per_accept(
+    ls: &LedgerState,
+    params: &ProtocolParameters,
+    kind: &str,
+    body: impl Fn(u32) -> TransactionBody,
+) -> usize {
     let mut seq = BlockSequence::new(ls, params, 10);
     let mut spent = 0;
     for i in 1..=MEASURED {
         let mut tx = Transaction::empty_with_hash(id(2_000_000 + i).to_hash32_padded());
         tx.era = Era::Conway;
         tx.is_valid = true;
-        tx.body = kind.1(i);
+        tx.body = body(i);
         let before = BYTES.with(Cell::get);
         drop(seq.context(&tx));
-        seq.accept(&tx, &UtxoSet::new()).expect(kind.0);
+        seq.accept(&tx, &UtxoSet::new()).expect(kind);
         spent = BYTES.with(Cell::get) - before;
     }
     spent
@@ -238,8 +243,8 @@ fn accepting_a_tx_copies_as_much_with_1k_as_with_100k_of_everything() {
     const EXTRA: usize = 64 * 1024;
     let mut over = Vec::new();
     for kind in KINDS {
-        let at_1k = bytes_per_accept(&small, &params, kind);
-        let at_100k = bytes_per_accept(&large, &params, kind);
+        let at_1k = bytes_per_accept(&small, &params, kind.0, kind.1);
+        let at_100k = bytes_per_accept(&large, &params, kind.0, kind.1);
         println!("{}: {at_1k} B with 1k, {at_100k} B with 100k", kind.0);
         assert!(at_1k > 0, "{} is measured", kind.0);
         if at_100k > at_1k + EXTRA {
@@ -247,4 +252,34 @@ fn accepting_a_tx_copies_as_much_with_1k_as_with_100k_of_everything() {
         }
     }
     assert!(over.is_empty(), "work grows with the chain: {over:#?}");
+}
+
+/// What undoing a tx needs of a pool is copied once per pool, not once per certificate: a tx can
+/// retire one pool hundreds of times, and a pool's owners and relays are its operator's choice.
+#[test]
+fn many_certificates_of_one_large_pool_copy_it_once() {
+    const OWNERS: u32 = 10_000;
+    const CERTIFICATES: usize = 450;
+    let mut params = ProtocolParameters::mainnet_defaults();
+    params.protocol_version_major = 11;
+    let mut ls = ledger(10, &params);
+    let large = Arc::make_mut(&mut ls.certs.pool_params)
+        .get_mut(&id(0))
+        .unwrap();
+    large.owners = (0..OWNERS).map(id).collect();
+    let one_copy = std::mem::size_of_val(&large.owners[..]);
+    let retired = |times: usize| {
+        let retirement = Certificate::PoolRetirement {
+            pool_hash: id(0),
+            epoch: 3,
+        };
+        bytes_per_accept(&ls, &params, "retirements", |_| TransactionBody {
+            certificates: vec![retirement.clone(); times],
+            ..Default::default()
+        })
+    };
+    let (once, often) = (retired(1), retired(CERTIFICATES));
+    println!("retirements of a {one_copy} B pool: {once} B for 1, {often} B for {CERTIFICATES}");
+    assert!(once > one_copy, "the pool is copied to undo the tx");
+    assert!(often < once + one_copy, "{once} B -> {often} B");
 }

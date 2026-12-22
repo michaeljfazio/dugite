@@ -168,7 +168,8 @@ struct Named {
     accounts: Vec<Hash32>,
     /// The DReps it unregisters.
     leaving: Vec<Hash32>,
-    /// The pools it registers or retires.
+    /// The pools it registers or retires, each once: an entry can be large, and a tx can name
+    /// one pool in hundreds of certificates.
     pools: Vec<Hash28>,
 }
 
@@ -209,6 +210,8 @@ impl Named {
                 | Certificate::MoveInstantaneousRewards { .. } => {}
             }
         }
+        named.pools.sort_unstable();
+        named.pools.dedup();
         named
     }
 }
@@ -494,9 +497,20 @@ mod tests {
         }
     }
 
-    /// The state equals `eager`, which the same txs were applied to by the rules with nothing set
-    /// aside. (That a context is the one rebuilt from its state is `tx_context`'s test.)
-    fn assert_state_is(seq: &mut BlockSequence<'_>, eager: &Threaded, after: &str) {
+    /// `ls` after block application has applied one block of `txs`. Built from the ledger and
+    /// not from [`Threaded::of`], so a map that `of` forgets differs here.
+    fn block_applied(ls: &LedgerState, txs: &[Transaction]) -> LedgerState {
+        let mut applied = ls.clone();
+        let block = crate::state::tests::make_test_block(10, 0, Hash32::ZERO, txs.to_vec());
+        applied
+            .apply_block(&block, BlockValidationMode::ApplyOnly)
+            .expect("the block applies");
+        applied
+    }
+
+    /// The state is the one block application left in `eager`. (That a context is the one
+    /// rebuilt from its state is `tx_context`'s test.)
+    fn assert_state_is(seq: &mut BlockSequence<'_>, eager: &LedgerState, after: &str) {
         // The state is exact for the accounts of the tx it is asked for: ask for every account.
         let everyone = tx(0xFF, |b| {
             b.withdrawals = (1..=0x40).map(|i| (account(i), Lovelace(0))).collect();
@@ -511,7 +525,11 @@ mod tests {
             );
         }
         if let Some(state) = &seq.state {
-            assert_eq!(fingerprint(state), fingerprint(eager), "after {after}");
+            assert_eq!(
+                fingerprint(&state.certs, &state.gov),
+                fingerprint(&eager.certs, &eager.gov),
+                "after {after}"
+            );
         }
     }
 
@@ -525,7 +543,8 @@ mod tests {
     fn the_state_is_the_one_the_rules_leave_after_every_kind_of_tx() {
         let (ls, params) = ledger();
         let mut seq = BlockSequence::new(&ls, &params, 10);
-        let mut eager = Threaded::of(&ls, &params);
+        let mut applied = Vec::new();
+        let mut eager = ls.clone();
         let (deposit, pool_hash) = (Lovelace(2), Hash28::from_bytes([0x60; 28]));
         let refund = deposit;
         let to = |i: u8| DRep::KeyHash(key(i));
@@ -701,18 +720,27 @@ mod tests {
         ];
         assert_state_is(&mut seq, &eager, "nothing");
         for (n, (what, edit)) in steps.into_iter().enumerate() {
-            let before = fingerprint(&eager);
+            let before = fingerprint(&eager.certs, &eager.gov);
             let tx = tx(n as u8 + 1, edit);
-            seq.apply(&tx, &UtxoSet::new(), &mut eager).unwrap();
-            assert_ne!(before, fingerprint(&eager), "{what} did something");
+            applied.push(tx.clone());
+            eager = block_applied(&ls, &applied);
+            let after = fingerprint(&eager.certs, &eager.gov);
+            assert_ne!(before, after, "{what} did something");
             seq.accept(&tx, &UtxoSet::new()).unwrap();
             assert_state_is(&mut seq, &eager, what);
         }
     }
 
     /// Everything [`Threaded::restore`] is answerable for.
-    fn fingerprint(s: &Threaded) -> impl PartialEq + std::fmt::Debug {
-        let c = &s.certs;
+    fn fingerprint(c: &CertSubState, gov: &GovSubState) -> impl PartialEq + std::fmt::Debug {
+        // What `Threaded::of` leaves out on purpose.
+        let governance = GovernanceState {
+            drep_pulsing_state: None,
+            future_pparams: FuturePParams::NoPParamsUpdate,
+            last_ratified: Vec::new(),
+            last_expired: Vec::new(),
+            ..(*gov.governance).clone()
+        };
         let sorted = |mut lines: Vec<String>| {
             lines.sort();
             lines
@@ -720,7 +748,7 @@ mod tests {
         let pools = c.pool_params.iter().map(|e| format!("{e:?}")).collect();
         let future = c.future_pool_params.iter().map(|e| format!("{e:?}"));
         (
-            (*s.gov.governance).clone(),
+            governance,
             (c.delegations.clone(), c.vrf_key_hashes.clone()),
             (c.reward_accounts.clone(), c.stake_key_deposits.clone()),
             c.total_stake_key_deposits,
@@ -736,10 +764,13 @@ mod tests {
         let (ls, params) = ledger();
         let mut seq = BlockSequence::new(&ls, &params, 10);
         let first = tx(1, certs(vec![pool(0x61, 1), pool(0x61, 2)]));
-        let mut eager = Threaded::of(&ls, &params);
-        seq.apply(&first, &UtxoSet::new(), &mut eager).unwrap();
+        let eager = block_applied(&ls, std::slice::from_ref(&first));
         seq.accept(&first, &UtxoSet::new()).unwrap();
-        let before = fingerprint(seq.state.as_ref().unwrap());
+        let state = |seq: &BlockSequence| {
+            let state = seq.state.as_ref().unwrap();
+            fingerprint(&state.certs, &state.gov)
+        };
+        let before = state(&seq);
         let refused = tx(2, |b| {
             b.withdrawals.insert(account(2), Lovelace(5));
             b.certificates = vec![
@@ -767,7 +798,7 @@ mod tests {
             error.to_string().contains("InvalidPrevGovActionId"),
             "{error}"
         );
-        assert_eq!(fingerprint(seq.state.as_ref().unwrap()), before);
+        assert_eq!(state(&seq), before);
         assert_state_is(&mut seq, &eager, "a refused tx");
         assert_eq!(seq.accepted, 1);
     }
