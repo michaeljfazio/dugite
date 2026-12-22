@@ -12298,12 +12298,26 @@ impl Node {
             }
         }
 
-        // Seed Shelley genesis initial funds and staking (used by custom devnets;
-        // empty on mainnet/preview/preprod).
+        // The initial parameters' `ppExtraEntropy`. It stays until an update replaces it;
+        // only Shelley to Alonzo fold it into the epoch nonce.
         if let Some(genesis) = shelley_genesis {
-            // The initial parameters' `ppExtraEntropy`. It stays until an update replaces it;
-            // only Shelley to Alonzo fold it into the epoch nonce.
             ledger.consensus.extra_entropy = genesis.protocol_params.extra_entropy.0;
+        }
+
+        // Seed the Shelley genesis initial funds and staking (used by custom devnets; empty on
+        // mainnet/preview/preprod), only when the chain does not start in Byron:
+        // cardano-node's `perEraInjections` is `fn (Comp . pure)` for Byron and
+        // `shelleyInjection` for every later era (ouroboros-consensus 5.5.0.0,
+        // `Ouroboros/Consensus/Cardano/Node.hs` L879-946; "registered /only if/" L498-501).
+        // A chain that starts in Byron never gets them, not at its Shelley hard fork either.
+        let injects = start_era.is_shelley_based();
+        if !injects && shelley_genesis.is_some_and(|g| g.has_injections()) {
+            warn!(
+                "The Shelley genesis has initial funds or staking, which are not used: \
+                 the chain starts in Byron"
+            );
+        }
+        if let Some(genesis) = shelley_genesis.filter(|_| injects) {
             let shelley_utxos = genesis.initial_utxos();
             if !shelley_utxos.is_empty() {
                 let tuples: Vec<(Vec<u8>, u64)> = shelley_utxos
@@ -12323,7 +12337,8 @@ impl Node {
                 // `injectStakeCredentials` registers none.
                 for (index, (cred, pool_id)) in staking.stake.iter().enumerate() {
                     // As cardano-node: `error $ delegationInvariantMsg`
-                    // (cardano-ledger `Shelley/Transition.hs` L299, L586).
+                    // (cardano-ledger `Shelley/Transition.hs` L299, L586), which it reaches
+                    // through `injectIntoTestState` in the `shelleyInjection` above.
                     // `ShelleyGenesis::load_with_hash` has refused such a file;
                     // this covers a genesis that was not loaded by it.
                     assert!(
