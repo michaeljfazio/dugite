@@ -18239,7 +18239,7 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
                 Some([65, 21, 198, 152]),
                 None,
             )],
-            metadata: Some(("https://example.test/pool.json".to_string(), vec![0x48; 32])),
+            metadata: Some(("https://example.test/pool.json".to_string(), vec![0x48; 20])),
             deposit: 500_000_000,
         },
     );
@@ -18288,6 +18288,7 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
     assert_eq!(live.owners, vec![owner_a, owner_b]);
     assert_eq!(live.relays.len(), 1);
     assert!(live.metadata_url.is_some());
+    assert_eq!(live.metadata_hash, Some(vec![0x48; 20]));
 
     // The critical invariant: every snapshot's pool_reg.owners must be the
     // SAME as the live registration.  This is what `compute_reward_update`
@@ -18317,6 +18318,126 @@ fn test_from_haskell_snapshot_backfills_snapshot_pool_owners_issue_668() {
             snap_reg.metadata_url.is_some(),
             "{name}: metadata must be backfilled"
         );
+        assert_eq!(snap_reg.metadata_hash, live.metadata_hash, "{name}");
+    }
+}
+
+/// `pmHash :: ByteArray`: an import keeps a metadata hash of any length, in the current and the
+/// future registrations and in a stake snapshot that carries its own (cardano-node <= 10.6.2).
+#[test]
+fn an_import_keeps_pool_metadata_hashes_of_any_length() {
+    use dugite_serialization::haskell_snapshot::types::{
+        HaskellSnapShotPool, HaskellStakePoolState,
+    };
+    let metadata = |len: usize| Some(("https://p.example".to_string(), vec![0xab; len]));
+    let kept = |reg: &PoolRegistration| reg.metadata_url.clone().zip(reg.metadata_hash.clone());
+    let pool_id = Hash28::from_bytes([0x4b; 28]);
+    let owner = Hash28::from_bytes([0xe2; 28]);
+    let reward_account = [&[0xe0][..], &[0x11; 28]].concat();
+    for len in [0usize, 20, 31, 33, 64] {
+        let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+            ProtocolParameters::mainnet_defaults(),
+            ProtocolParameters::mainnet_defaults(),
+        );
+        let registered = |len| HaskellStakePoolState {
+            vrf_hash: Hash32::from_bytes([0x83; 32]),
+            pledge: 1,
+            cost: 340_000_000,
+            margin_num: 7,
+            margin_den: 100,
+            reward_account: reward_account.clone(),
+            owners: vec![owner],
+            relays: vec![],
+            metadata: metadata(len),
+            deposit: 500_000_000,
+        };
+        let pstate = &mut hs.new_epoch_state.cert_state.pstate;
+        pstate.stake_pools.insert(pool_id, registered(len));
+        pstate
+            .future_pool_params
+            .insert(pool_id, registered(len + 1));
+        hs.new_epoch_state.snapshots.mark.pool_params.insert(
+            pool_id,
+            HaskellSnapShotPool {
+                vrf_hash: Hash32::from_bytes([0x83; 32]),
+                pledge: 1,
+                cost: 340_000_000,
+                margin_num: 7,
+                margin_den: 100,
+                reward_account: reward_account.clone(),
+                owners: vec![owner],
+                relays: vec![],
+                metadata: metadata(len + 2),
+                self_delegated_owners: vec![],
+                num_delegators: None,
+            },
+        );
+        let state = LedgerState::from_haskell_snapshot(&hs);
+        assert_eq!(kept(&state.certs.pool_params[&pool_id]), metadata(len));
+        assert_eq!(
+            kept(&state.certs.future_pool_params[&pool_id]),
+            metadata(len + 1)
+        );
+        let mark = state.epochs.snapshots.mark.as_ref().expect("a mark");
+        assert_eq!(kept(&mark.pool_params[&pool_id]), metadata(len + 2));
+    }
+}
+
+/// A re-registration's metadata hash is adopted at the epoch boundary as registered, through
+/// the blocks on either side of it.
+#[test]
+fn a_future_pool_metadata_hash_is_adopted_as_registered() {
+    let metadata = |len: usize| PoolMetadata {
+        url: "https://p.example".to_string(),
+        hash: vec![0xab; len],
+    };
+    // Conway has an epoch transition of its own, the eras before it share one.
+    for (era, len) in [Era::Babbage, Era::Conway]
+        .into_iter()
+        .flat_map(|era| [0usize, 20, 31].map(|len| (era, len)))
+    {
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        state.era = era;
+        if era == Era::Babbage {
+            state.epochs.protocol_params.protocol_version_major = 8;
+        }
+        state.epoch_length = 100;
+        state.shelley_transition_epoch = 0;
+        state.byron_epoch_length = 0;
+        let pool_id = Hash28::from_bytes([0x32; 28]);
+        let registration = |len| {
+            let mut params = make_pool_params(pool_id);
+            params.pool_metadata = Some(metadata(len));
+            vec![Certificate::PoolRegistration(params)]
+        };
+        let make_block = |slot, block_no, prev, certs| {
+            let mut block = make_certs_block(slot, block_no, prev, certs);
+            block.era = era;
+            block.transactions[0].era = era;
+            block
+        };
+        let first = make_block(1, 1, Hash32::ZERO, registration(32));
+        let again = make_block(2, 2, *first.hash(), registration(len));
+        let next_epoch = make_block(101, 3, *again.hash(), vec![]);
+        let hash = |state: &LedgerState| {
+            let hash = &state.certs.pool_params[&pool_id].metadata_hash;
+            hash.clone().expect("a hash")
+        };
+        for block in [&first, &again] {
+            state
+                .apply_block(block, BlockValidationMode::ApplyOnly)
+                .unwrap();
+            assert_eq!(
+                hash(&state),
+                vec![0xab; 32],
+                "{era:?}, {len} bytes: not adopted yet"
+            );
+        }
+        state
+            .apply_block(&next_epoch, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        assert!(state.certs.future_pool_params.is_empty());
+        assert_eq!(hash(&state), vec![0xab; len], "{era:?}");
     }
 }
 

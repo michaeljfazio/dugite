@@ -47,10 +47,23 @@ compared_as_is!(
     TransactionInput,
     Hash28,
     Credential,
-    // The content of a Plutus script. Haskell keys the scripts by `hashScript`, the hash of the
-    // language and the content, not of the byte string's encoding (`Alonzo/TxWits.hs` L754-770).
-    Vec<u8>,
 );
+
+/// The content of a Plutus script in a witness set. Haskell keys the scripts by `hashScript`, the
+/// hash of the language and the content, not of the byte string's encoding
+/// (`Alonzo/TxWits.hs` L754-770).
+///
+/// It has a type of its own because `Vec<u8>` must not be a [`SetElement`]: a new set of byte
+/// strings would then compile with nobody having decided how Haskell compares its elements.
+pub(crate) struct PlutusScriptContent(pub(crate) Vec<u8>);
+
+impl SetElement for PlutusScriptContent {
+    type Key = Vec<u8>;
+
+    fn set_key(&self) -> Vec<u8> {
+        self.0.clone()
+    }
+}
 
 #[cfg(test)]
 compared_as_is!(u64);

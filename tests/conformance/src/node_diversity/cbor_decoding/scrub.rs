@@ -105,6 +105,7 @@ pub const NOT_PRESERVED_BYTES: &[(&str, &str, &str)] = &[
     ("MemPackTxOut", "script_ref", "ledger-state / MemPack snapshot import type: not decoded by any rule of the dataset"),
     ("KeepRaw", "raw", "decode helper, never part of a decoded value"),
     ("KeepRawOwned", "raw", "decode helper, never part of a decoded value"),
+    ("PlutusScriptContent", "0", "decode helper, never part of a decoded value"),
     ("Reader", "origin", "decode helper, never part of a decoded value"),
     ("PoolParams", "reward_account", "an address or reward account: the item's own value"),
     ("ProposalProcedure", "return_addr", "an address or reward account: the item's own value"),

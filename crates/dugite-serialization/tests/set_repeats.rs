@@ -121,6 +121,27 @@ fn pool(margin: &[u8], owners: &[u8], metadata: &[u8]) -> Vec<u8> {
     ])
 }
 
+/// [`pool`] with the given relays.
+fn pool_with_relays(relays: &[&[u8]]) -> Vec<u8> {
+    let mut cert = pool(&[0x82, 0x01, 0x02], &[0x80], &[0xf6]);
+    assert_eq!(cert.split_off(cert.len() - 2), [0x80, 0xf6]);
+    cat(&[
+        &cert,
+        &[0x80 | relays.len() as u8],
+        &relays.concat(),
+        &[0xf6],
+    ])
+}
+
+/// `bytes` with its one occurrence of `from` replaced by `to`.
+fn reencoded(bytes: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+    let at: Vec<usize> = (0..bytes.len())
+        .filter(|&i| bytes[i..].starts_with(from))
+        .collect();
+    assert_eq!(at.len(), 1, "{from:02x?} occurs once");
+    cat(&[&bytes[..at[0]], to, &bytes[at[0] + from.len()..]])
+}
+
 /// A proposal with the given deposit and governance action.
 fn proposal(deposit: &[u8], action: &[u8]) -> Vec<u8> {
     cat(&[
@@ -198,8 +219,79 @@ fn one_element_twice() -> Vec<Pair> {
         )
     };
     let script_cred = cat(&[&[0x82, 0x01], &short(&[6; 28])]);
+    let wide_tag_cred = cat(&[&[0x82, 0x18, 0x00], &short(&[6; 28])]);
+    let account = |of: u8| short(&cat(&[&[0xe0], &[of; 28]]));
+    let withdraw = |x: u8, y: u8| {
+        let action = cat(&[
+            &[0x83, 0x02, 0xa2],
+            &account(x),
+            &[x],
+            &account(y),
+            &[y],
+            &[0xf6],
+        ]);
+        proposal(&[0x01], &action)
+    };
+    let add = |x: &[u8], y: &[u8]| {
+        let members = cat(&[&[0xa2], x, y]);
+        proposal(&[0x01], &update_committee(&[0x80], &members, &half))
+    };
+    let (key_member, script_member) = (
+        cat(&[&key_cred(short), &[0x01]]),
+        cat(&[&script_cred, &[0x02]]),
+    );
+    let plain_pool = pool(&half, &[0x80], &[0xf6]);
+    let plain_proposal = proposal(&[0x01], &info);
 
     let mut pairs = vec![
+        pair(
+            "proposal: treasury withdrawals in another order",
+            BOTH,
+            in_body,
+            20,
+            withdraw(4, 5),
+            withdraw(5, 4),
+        ),
+        pair(
+            "proposal: members to add in another order",
+            BOTH,
+            in_body,
+            20,
+            add(&key_member, &script_member),
+            add(&script_member, &key_member),
+        ),
+        pair(
+            "certificate: credential tag",
+            BOTH,
+            in_body,
+            4,
+            cat(&[&[0x83, 0x02], &key_cred(short), &short(&[9; 28])]),
+            cat(&[&[0x83, 0x02], &wide_tag_cred, &short(&[9; 28])]),
+        ),
+        pair(
+            "guard credential: tag",
+            DIJ,
+            in_body,
+            14,
+            key_cred(short),
+            wide_tag_cred.clone(),
+        ),
+        pair(
+            "proposal: anchor URL",
+            BOTH,
+            in_body,
+            20,
+            reencoded(&plain_proposal, &[0x82, 0x60], &[0x82, 0x61, b'u']),
+            reencoded(&plain_proposal, &[0x82, 0x60], &[0x82, 0x78, 0x01, b'u']),
+        ),
+        pair(
+            "pool: reward account",
+            BOTH,
+            in_body,
+            4,
+            plain_pool.clone(),
+            reencoded(&plain_pool, &[0x58, 0x1d, 0xe0], &[0x59, 0x00, 0x1d, 0xe0]),
+        ),
         pair(
             "input: index",
             BOTH,
@@ -488,6 +580,8 @@ fn different_values_are_not_a_repeat() {
     let metadata = |len: usize| cat(&[&[0x82, 0x61, b'u'], &short(&vec![0; len])]);
     let with_metadata = |len| pool(&half, &[0x80], &metadata(len));
     let change = |update: &[u8]| proposal(&[0x01], &parameter_change(update));
+    // `[2, name]`, a relay found by its SRV record.
+    let relay = |name: u8| [0x82, 0x02, 0x61, name];
     // (name, eras, key, a, b)
     type Row = (&'static str, &'static [u16], u8, Vec<u8>, Vec<u8>);
     let rows: Vec<Row> = vec![
@@ -505,6 +599,14 @@ fn different_values_are_not_a_repeat() {
             4,
             with_metadata(32),
             with_metadata(33),
+        ),
+        // `sppRelays :: StrictSeq StakePoolRelay`: a list, so its order is part of the value.
+        (
+            "relays in another order",
+            BOTH,
+            4,
+            pool_with_relays(&[&relay(b'a'), &relay(b'b')]),
+            pool_with_relays(&[&relay(b'b'), &relay(b'a')]),
         ),
         // `ConwayRegCert cred SNothing` and `SJust 0`.
         (

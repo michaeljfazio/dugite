@@ -486,6 +486,42 @@ fn snapshot_save_load_round_trip() {
     assert_eq!(state.consensus.epoch_nonce, loaded.consensus.epoch_nonce);
 }
 
+/// Pool metadata hashes that are not 32 bytes long survive the file, in the current, the future
+/// and the snapshotted registrations.
+#[test]
+fn pool_metadata_hashes_of_any_length_survive_a_snapshot() {
+    use std::sync::Arc;
+    let mut state = canonical_ledger_state();
+    let pools: Vec<_> = state.certs.pool_params.keys().copied().collect();
+    assert!(pools.len() >= 2);
+    let template = state.certs.pool_params[&pools[0]].clone();
+    let with_hash = |i: usize, len: usize| {
+        let mut reg = template.clone();
+        reg.pool_id = pools[i];
+        reg.metadata_url = Some("https://p.example".to_string());
+        reg.metadata_hash = Some(vec![0xab; len]);
+        (pools[i], reg)
+    };
+    state.certs.pool_params = Arc::new([with_hash(0, 0), with_hash(1, 20)].into());
+    state.certs.future_pool_params = [with_hash(0, 31), with_hash(1, 64)].into();
+    let mark = state.epochs.snapshots.mark.as_mut().expect("a mark");
+    mark.pool_params = Arc::new([with_hash(0, 33)].into());
+
+    let dir = tempfile::tempdir().expect("create temp dir");
+    let path = dir.path().join("test_snapshot.bin");
+    state.save_snapshot(&path).expect("save snapshot");
+    let loaded = LedgerState::load_snapshot(&path).expect("load snapshot");
+    assert_eq!(loaded.certs.pool_params, state.certs.pool_params);
+    assert_eq!(
+        loaded.certs.future_pool_params,
+        state.certs.future_pool_params
+    );
+    assert_eq!(
+        loaded.epochs.snapshots.mark.as_ref().unwrap().pool_params,
+        state.epochs.snapshots.mark.as_ref().unwrap().pool_params
+    );
+}
+
 /// Verify that the snapshot file starts with the expected header.
 #[test]
 fn snapshot_file_has_correct_header() {

@@ -217,11 +217,12 @@ impl<'b> Reader<'b> {
 
     /// Decode the byte string of an `Addr` field at this reader's decoder version.
     ///
-    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/Address.hs` `fromCborBothAddr`
-    /// (L455-470): `ifDecoderVersionAtLeast (natVersion @7)` selects
+    /// cardano-ledger `8af7a3a915`, `Cardano/Ledger/Address.hs` `fromCborBothAddr`
+    /// (L459-476): `ifDecoderVersionAtLeast (natVersion @7)` selects
     /// `fromCborRigorousBothAddr` (L479-488, `isLenient = False`, so `ensureBufIsConsumed`
     /// runs: "Left over bytes"), below it `fromCborBackwardsBothAddr` (L495-503, `isLenient
-    /// = True`, the garbage is dropped).
+    /// = True`, the garbage is dropped). A malformed pointer is normalised below version 9 and
+    /// refused from it (L464-468).
     pub fn decode_address(
         &self,
         bytes: &[u8],
@@ -245,7 +246,7 @@ impl<'b> Reader<'b> {
 
     /// Read a reward account (`AccountAddress`): the 29 bytes `header ‖ 28-byte credential`.
     ///
-    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/Address.hs` `fromCborAccountAddress`
+    /// cardano-ledger `8af7a3a915`, `Cardano/Ledger/Address.hs` `fromCborAccountAddress`
     /// (L913-916) reads the byte string and `decodeAccountAddressT` (L938-955) requires
     /// `header .&. 0b11101110 == 0b11100000` (`0xE0`/`0xE1`/`0xF0`/`0xF1`, "Invalid header for the
     /// account address"), a 28-byte credential, and `ensureBufIsConsumed "AccountAddress"` (no
@@ -1021,7 +1022,7 @@ impl<'b> Reader<'b> {
     /// do, and collect it into a `BTreeMap`. The duplicate-key rule follows the reader's
     /// decoder version ([`Reader::decoder_version`], the era's `eraProtVerLow`).
     ///
-    /// cardano-ledger-binary `Decoding/Decoder.hs` L770-820 (rev 95b369053fd3), the
+    /// cardano-ledger-binary `Decoding/Decoder.hs` L770-820 (rev 8af7a3a915), the
     /// doc comment and body of `decodeMapByKey`:
     ///
     /// - version >= 9: `decodeMapLikeEnforceNoDuplicates` (L824-846). The map is read as a
@@ -1632,7 +1633,7 @@ impl<'b> Reader<'b> {
     /// Read the `BoundedRatio b Word64` of the ledger (`UnitInterval`, `NonNegativeInterval`,
     /// `PositiveInterval`): a tag 30 behind a two-element list, reduced to lowest terms.
     ///
-    /// cardano-ledger `95b369053fd3`, `Cardano/Ledger/BaseTypes.hs` `DecCBOR (BoundedRatio b a)`:
+    /// cardano-ledger `8af7a3a915`, `Cardano/Ledger/BaseTypes.hs` `DecCBOR (BoundedRatio b a)`:
     ///
     /// ```haskell
     /// ifDecoderVersionAtLeast (natVersion @12)
