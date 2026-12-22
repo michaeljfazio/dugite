@@ -16,6 +16,7 @@
 //! - Pre-Conway protocol parameter update proposal collection
 //! - Dispatching nonce evolution and block production tracking (`evolve_nonce`)
 
+use super::tx_context::TxContexts;
 use super::{BlockValidationMode, LedgerError, LedgerState};
 use crate::eras::byron::{apply_byron_block, ByronApplyMode, ByronTxEnv};
 use crate::eras::{EraRules, EraRulesImpl, RuleContext};
@@ -1650,274 +1651,10 @@ impl LedgerState {
         let mut tx_redeemer_count: usize = 0;
         let registry_start = std::time::Instant::now();
 
-        // ── Block-level validation registry snapshot ─────────────────────
-        //
-        // Phase-1 / Phase-2 validation needs read-only views of several
-        // ledger registries (pool params, DRep set, committee state,
-        // reward accounts, etc.).  These do NOT change during the tx
-        // loop — cert/gov apply is the LAST step per tx (see Step 8b
-        // below) and validation reads from the pre-tx snapshot, so we
-        // build each registry exactly ONCE per block and share it across
-        // every transaction via `Arc::clone` (O(1) refcount bump).
-        //
-        // Previously these were rebuilt from scratch per-tx (one
-        // `.keys().copied().collect()` per registry), and the
-        // ValidationContext deep-cloned every entry including the
-        // ~90 k-entry `reward_accounts` HashMap — ~400 k hash-table
-        // entries copied per block on Babbage/Conway preview.  That
-        // memcpy alone dominated block-apply time on a fast machine
-        // (100-200 ms / block ≈ ~2 blocks/sec end-to-end).  The
-        // hoist + Arc share collapses that to micro-seconds per block.
-        #[allow(clippy::type_complexity)]
-        let (
-            mut block_registered_pool_ids,
-            mut block_registered_drep_ids,
-            mut block_registered_vrf_keys,
-            mut block_committee_member_keys,
-            mut block_committee_resigned_keys,
-            mut block_vote_delegation_keys,
-            // `block_active_proposals` is `mut` so we can update it after each
-            // proposal-containing tx.  Haskell's `LEDGER` rule processes txs
-            // sequentially with updating state, so a vote in tx[j] on a proposal
-            // submitted by tx[i] (i < j) in the same block is valid — after tx[i]
-            // applies, the proposal is in `vsProposals` and tx[j] can reference it.
-            // Without this update dugite logs spurious `GovActionsDoNotExist`
-            // warnings for cross-tx same-block proposal+vote patterns.
-            mut block_active_proposals,
-            mut block_committee_authorized_hot_keys,
-            mut block_committee_authorized_elected_hot_keys,
-            // Retained for registry-builder signature compatibility; the
-            // per-tx ValidationContext now clones the LIVE deposits map
-            // (sequential LEDGERS semantics — see the reward-accounts note).
-            _block_stake_key_deposits_snap,
-            block_constitution_script_hash,
-        ): (
-            std::sync::Arc<std::collections::HashSet<dugite_primitives::hash::Hash28>>,
-            std::sync::Arc<std::collections::HashSet<dugite_primitives::hash::Hash32>>,
-            std::sync::Arc<crate::validation::VrfKeyRegistry>,
-            std::sync::Arc<std::collections::HashSet<dugite_primitives::hash::Hash32>>,
-            std::sync::Arc<std::collections::HashSet<dugite_primitives::hash::Hash32>>,
-            std::sync::Arc<std::collections::HashSet<dugite_primitives::hash::Hash32>>,
-            std::sync::Arc<
-                std::collections::HashMap<
-                    dugite_primitives::transaction::GovActionId,
-                    crate::validation::ActiveProposal,
-                >,
-            >,
-            std::sync::Arc<std::collections::HashSet<dugite_primitives::hash::Hash32>>,
-            std::sync::Arc<std::collections::HashSet<dugite_primitives::hash::Hash32>>,
-            imbl::HashMap<dugite_primitives::hash::Hash32, u64>,
-            // #1028: doubly-optional guardrail — outer None = no constitution
-            // enacted; Some(None) = enacted with NO guardrail (SNothing).
-            Option<Option<dugite_primitives::hash::Hash28>>,
-        ) = if mode == BlockValidationMode::ValidateAll {
-            use std::collections::{HashMap, HashSet};
-            use std::sync::Arc;
-
-            // ── Per-source registry cache (bulk-sync apply-ceiling fix) ───────
-            //
-            // Rebuilding these derived registries from scratch every block was
-            // ~51% of apply wall time on preview Conway blocks.  The THREE
-            // expensive registries are memoized, each keyed on the structural
-            // identity of its OWN source map (see `CachedValidationRegistry`):
-            //   • `pools` + `vrf_keys` ← `certs.pool_params`  (Arc::ptr_eq)
-            //   • `dreps`              ← `gov.dreps`           (imbl ptr_eq)
-            //   • `vote_delegations`   ← `gov.vote_delegations`(imbl ptr_eq)
-            // Per-source keying means a vote/proposal block (which bumps the
-            // `governance` Arc + `proposals` map but leaves `dreps` /
-            // `vote_delegations` structurally identical) still hits both big
-            // caches.  The small registries below are cheap and rebuilt fresh.
-            //
-            // Byte-exact: identical source pointer ⟹ identical contents ⟹
-            // identical registry; any mutation copy-on-writes a fresh root.
-            let cached = self.cached_validation_registry.take();
-
-            // `pools` + `vrf_keys` ← `certs.pool_params` (Arc ptr-eq).
-            // BOTH sources must match, not just `pool_params` — see
-            // `CachedValidationRegistry::vrf_key_hashes_src` (#1085).
-            let pp_hit = cached
-                .as_ref()
-                .is_some_and(|c| Arc::ptr_eq(&c.pool_params_src, &self.certs.pool_params));
-            let vrf_hit = cached
-                .as_ref()
-                .is_some_and(|c| c.vrf_key_hashes_src.ptr_eq(&self.certs.vrf_key_hashes));
-            let pools = if pp_hit {
-                Arc::clone(&cached.as_ref().expect("pp_hit implies Some").pools)
-            } else {
-                Arc::new(self.certs.pool_params.keys().copied().collect())
-            };
-            let vrf_keys: Arc<crate::validation::VrfKeyRegistry> = if pp_hit && vrf_hit {
-                Arc::clone(&cached.as_ref().expect("hit implies Some").vrf_keys)
-            } else {
-                Arc::new(crate::validation::VrfKeyRegistry {
-                    occurrences: self
-                        .certs
-                        .vrf_key_hashes
-                        .iter()
-                        .map(|(h, c)| (*h, *c))
-                        .collect(),
-                    pool_current_vrf: self
-                        .certs
-                        .pool_params
-                        .values()
-                        .map(|reg| (reg.pool_id, reg.vrf_keyhash))
-                        .collect(),
-                })
-            };
-
-            // `dreps` ← `gov.dreps` (imbl ptr-eq).
-            let dreps_hit = cached
-                .as_ref()
-                .is_some_and(|c| c.dreps_src.ptr_eq(&self.gov.governance.dreps));
-            let dreps: Arc<HashSet<dugite_primitives::hash::Hash32>> = if dreps_hit {
-                Arc::clone(&cached.as_ref().expect("dreps_hit implies Some").dreps)
-            } else {
-                Arc::new(self.gov.governance.dreps.keys().copied().collect())
-            };
-
-            // `vote_delegations` ← `gov.vote_delegations` (imbl ptr-eq).
-            let vd_hit = cached.as_ref().is_some_and(|c| {
-                c.vote_delegations_src
-                    .ptr_eq(&self.gov.governance.vote_delegations)
-            });
-            let vote_delegations: Arc<HashSet<dugite_primitives::hash::Hash32>> = if vd_hit {
-                Arc::clone(
-                    &cached
-                        .as_ref()
-                        .expect("vd_hit implies Some")
-                        .vote_delegations,
-                )
-            } else {
-                Arc::new(
-                    self.gov
-                        .governance
-                        .vote_delegations
-                        .keys()
-                        .copied()
-                        .collect(),
-                )
-            };
-
-            // ── Small registries — cheap, always rebuilt fresh ────────────────
-            // Current members ∪ `members_to_add` of live UpdateCommittee
-            // proposals — Haskell GOVCERT accepts a CommitteeHotAuth from a
-            // potential FUTURE member too (`isPotentialFutureMember`).
-            let committee_members: Arc<HashSet<dugite_primitives::hash::Hash32>> =
-                Arc::new(self.gov.governance.committee_auth_eligible_members());
-            let committee_resigned: Arc<HashSet<dugite_primitives::hash::Hash32>> = Arc::new(
-                self.gov
-                    .governance
-                    .committee_resigned
-                    .keys()
-                    .copied()
-                    .collect(),
-            );
-            let active_proposals: Arc<
-                HashMap<
-                    dugite_primitives::transaction::GovActionId,
-                    crate::validation::ActiveProposal,
-                >,
-            > = Arc::new(
-                self.gov
-                    .governance
-                    .proposals
-                    .iter()
-                    .map(|(id, state)| {
-                        (
-                            id.clone(),
-                            crate::validation::ActiveProposal {
-                                gov_action: state.procedure.gov_action.clone(),
-                                return_addr: state.procedure.return_addr.clone(),
-                                deposit: state.procedure.deposit,
-                                expires_after_epoch: state.expires_epoch,
-                                proposed_in_epoch: state.proposed_epoch,
-                            },
-                        )
-                    })
-                    .collect(),
-            );
-            let committee_authorized_hot_keys: Arc<HashSet<dugite_primitives::hash::Hash32>> =
-                Arc::new(self.gov.governance.committee_authorized_hot_keys());
-            let committee_authorized_elected_hot_keys: Arc<
-                HashSet<dugite_primitives::hash::Hash32>,
-            > = Arc::new(self.gov.governance.committee_authorized_elected_hot_keys());
-            // #1028: doubly-optional. `None` = no constitution enacted (context
-            // unknown, check skipped); `Some(None)` = constitution enacted with
-            // NO guardrail script (Haskell `SNothing`), against which a proposal
-            // must also supply `SNothing`; `Some(Some(h))` = guardrail `h`.
-            // Flattening these two `None`s is what let a guardrail-less
-            // constitution accept any `policy_hash` at all.
-            let constitution_script_hash: Option<Option<dugite_primitives::hash::Hash28>> = self
-                .gov
-                .governance
-                .constitution
-                .as_ref()
-                .map(|c| c.script_hash);
-
-            // Refresh the cache with the (possibly rebuilt) large registries and
-            // their current source keys.  RHS reads only `&self` immutably and
-            // local Arcs; the assignment target is a disjoint field.
-            self.cached_validation_registry = Some(crate::state::CachedValidationRegistry {
-                pool_params_src: Arc::clone(&self.certs.pool_params),
-                vrf_key_hashes_src: self.certs.vrf_key_hashes.clone(),
-                pools: Arc::clone(&pools),
-                vrf_keys: Arc::clone(&vrf_keys),
-                dreps_src: self.gov.governance.dreps.clone(),
-                dreps: Arc::clone(&dreps),
-                vote_delegations_src: self.gov.governance.vote_delegations.clone(),
-                vote_delegations: Arc::clone(&vote_delegations),
-            });
-
-            (
-                pools,
-                dreps,
-                vrf_keys,
-                committee_members,
-                committee_resigned,
-                vote_delegations,
-                active_proposals,
-                committee_authorized_hot_keys,
-                committee_authorized_elected_hot_keys,
-                // O(1) imbl structural clone — pre-block snapshot for stake_key_deposits validation.
-                self.certs.stake_key_deposits.clone(),
-                constitution_script_hash,
-            )
-        } else {
-            // ApplyOnly path doesn't enter the per-tx validation arm — we
-            // still need to satisfy the type, so populate with cheap empties.
-            use std::collections::{HashMap, HashSet};
-            use std::sync::Arc;
-            (
-                Arc::new(HashSet::new()),
-                Arc::new(HashSet::new()),
-                Arc::new(crate::validation::VrfKeyRegistry::default()),
-                Arc::new(HashSet::new()),
-                Arc::new(HashSet::new()),
-                Arc::new(HashSet::new()),
-                Arc::new(HashMap::new()),
-                Arc::new(HashSet::new()),
-                Arc::new(HashSet::new()),
-                imbl::HashMap::new(), // empty imbl::HashMap for stake_key_deposits
-                None,
-            )
-        };
-        // Enacted governance roots (Haskell `Proposals.pRoots`) for the
-        // `InvalidPrevGovActionId` predicate. Captured ONCE per block, before
-        // the tx loop: roots only advance when RATIFY enacts an action at an
-        // epoch boundary, never mid-block, so every tx in this block validates
-        // against the same roots. Chaining onto a proposal submitted earlier in
-        // the same block is handled separately via `block_active_proposals`
-        // (in-flight) and the same-tx index check inside the predicate.
-        let block_enacted_gov_roots = std::sync::Arc::new(self.enacted_gov_roots());
-
-        // NOTE: the per-tx ValidationContext below takes a FRESH O(1) imbl
-        // clone of `self.certs.reward_accounts` for every transaction —
-        // Haskell's LEDGERS rule applies txs SEQUENTIALLY, so tx N+1 must
-        // validate against the post-tx-N state. A per-BLOCK snapshot here
-        // false-positived `StakeKeyHasNonZeroBalance` on the common
-        // withdraw-then-deregister same-block chain (observed: 39 spurious
-        // divergence warnings during the mainnet ep345-351 sync while the
-        // pots stayed byte-exact and the accounts were correctly drained).
+        // The context each transaction is validated in: the state the ones before it left
+        // (`TxContexts`). Only `ValidateAll` reads it.
+        let mut tx_contexts =
+            (mode == BlockValidationMode::ValidateAll).then(|| TxContexts::new(self));
 
         if timing_enabled {
             t_registry_build = registry_start.elapsed();
@@ -1953,7 +1690,7 @@ impl LedgerState {
             }
 
             // ── Step 8a: Phase-1 + Phase-2 validation (ValidateAll only) ──
-            if mode == BlockValidationMode::ValidateAll {
+            if let Some(contexts) = &tx_contexts {
                 // Conway per-tx ref script size limit
                 if self.epochs.protocol_params.protocol_version_major >= 9 && tx.is_valid {
                     let tx_ref_script_size = calculate_ref_script_size(
@@ -2015,89 +1752,13 @@ impl LedgerState {
                     // through the txs sequentially: the withdrawal-drain
                     // predicate sees balances already drained by earlier txs.
                     let tx_size = tx.raw_cbor.as_ref().map_or(0, |c| c.len() as u64);
-                    // All ValidationContext registries are pre-built once per
-                    // block above (see "Block-level validation registry
-                    // snapshot").  Per-tx construction is just `Arc::clone`
-                    // refcount bumps — no hash-table allocation or copying.
                     let ctx_start = if timing_enabled {
                         Some(std::time::Instant::now())
                     } else {
                         None
                     };
-                    let mut ctx = crate::validation::ValidationContext::new()
-                        .with_active_proposals_arc(std::sync::Arc::clone(&block_active_proposals))
-                        .with_enacted_gov_roots_arc(std::sync::Arc::clone(&block_enacted_gov_roots))
-                        .with_committee_authorized_hot_keys_arc(std::sync::Arc::clone(
-                            &block_committee_authorized_hot_keys,
-                        ))
-                        .with_committee_authorized_elected_hot_keys_arc(std::sync::Arc::clone(
-                            &block_committee_authorized_elected_hot_keys,
-                        ))
-                        // Cold -> hot map and enacted committee, read LIVE (tiny: at
-                        // most a few dozen members) so the GOV predicates can evolve
-                        // the committee state through this tx's own certificates.
-                        .with_committee_hot_key_registry(
-                            self.gov.governance.committee_unresigned_hot_keys(),
-                            self.gov
-                                .governance
-                                .committee_expiration
-                                .keys()
-                                .copied()
-                                .collect(),
-                        )
-                        .with_pools_arc(std::sync::Arc::clone(&block_registered_pool_ids))
-                        .with_dreps_arc(std::sync::Arc::clone(&block_registered_drep_ids))
-                        // O(1) imbl clone of the LIVE registry at THIS tx's
-                        // apply point: the refund of an UnRegDRep is compared
-                        // with the deposit stored by an earlier tx of the block.
-                        .with_drep_registry(self.gov.governance.dreps.clone())
-                        .with_vrf_key_registry_arc(std::sync::Arc::clone(
-                            &block_registered_vrf_keys,
-                        ))
-                        .with_committee_members_arc(std::sync::Arc::clone(
-                            &block_committee_member_keys,
-                        ))
-                        .with_committee_resigned_arc(std::sync::Arc::clone(
-                            &block_committee_resigned_keys,
-                        ))
-                        .with_treasury(self.epochs.treasury.0)
-                        // O(1) imbl clone of the LIVE map at THIS tx's apply
-                        // point — Haskell LEDGERS applies txs sequentially,
-                        // so a same-block withdraw→deregister chain must see
-                        // the post-withdrawal balance (a pre-block snapshot
-                        // false-positived StakeKeyHasNonZeroBalance here).
-                        .with_reward_accounts_imbl(self.certs.reward_accounts.clone())
-                        .with_epoch(self.epoch.0)
-                        .with_stake_key_deposits_imbl(self.certs.stake_key_deposits.clone())
-                        .with_vote_delegations_arc(std::sync::Arc::clone(
-                            &block_vote_delegation_keys,
-                        ))
-                        // #804: genesis-delegate DELEGATE (hot) keys + quorum,
-                        // for `check_mir_genesis_quorum`'s whole-tx MIR
-                        // witness check. `self.genesis_delegates` holds at
-                        // most a handful of entries even at full Shelley
-                        // bootstrap (mainnet genesis seeds exactly 7), so
-                        // rebuilding this small set per-tx (rather than
-                        // hoisting into the block-level registry snapshot
-                        // above) is negligible — unlike the large
-                        // pool/DRep/reward-account registries that motivated
-                        // that hoist.
-                        .with_genesis_delegate_keys(
-                            self.genesis_delegates
-                                .values()
-                                .map(|(delegate_hash, _)| *delegate_hash)
-                                .collect(),
-                        )
-                        .with_update_quorum(self.update_quorum);
-                    if let Some(net) = self.node_network {
-                        ctx = ctx.with_network(net);
-                    }
-                    // #1028: `Some(guardrail)` — where `guardrail` may itself be
-                    // `None` — means a constitution IS enacted and its guardrail
-                    // (present or absent) must be matched exactly.
-                    if let Some(guardrail) = block_constitution_script_hash {
-                        ctx = ctx.with_constitution_guardrail(guardrail);
-                    }
+                    let ctx =
+                        contexts.next(&self.certs, &self.gov.governance, self.epochs.treasury);
                     if let Some(start) = ctx_start {
                         t_ctx_build += start.elapsed();
                     }
@@ -2151,10 +1812,8 @@ impl LedgerState {
                         reject_or_tolerate_confirmed_tx_errors(block, tx, errors)?;
                     }
                     // ValidationContext consumed by validate_transaction_with_context.
-                    // `block_reward_accounts_snap` / `block_stake_key_deposits_snap`
-                    // are O(1) imbl structural clones — independent from the live maps.
-                    // Apply-time mutations on `self.certs.reward_accounts` etc. are
-                    // O(log N) with no CoW deep-clone, and don't affect the snapshots.
+                    // The maps it shared with the ledger have one owner again, so the
+                    // apply below changes them in place.
                     //
                     // ── Deferred Phase-2 work item capture ───────────────────
                     //
@@ -2363,126 +2022,9 @@ impl LedgerState {
                     );
                 }
 
-                // ── Step 8b-post: Update block_active_proposals ───────────
-                //
-                // After a proposal-containing tx is applied, `self.gov.governance.proposals`
-                // now includes the new proposal(s).  Update `block_active_proposals` so
-                // that a subsequent tx in the same block that votes on this proposal can
-                // resolve it — mirroring Haskell's sequential `LEDGER` rule state updates.
-                //
-                // This is the cross-tx same-block case: tx[i] proposes, tx[j] (j>i) votes.
-                // Haskell accepts because by the time tx[j] is processed, `vsProposals`
-                // already contains tx[i]'s proposal.  Without this update dugite logs
-                // a spurious `GovActionsDoNotExist` warning for tx[j] and trusts on-chain
-                // consensus (which is correct, but the warning is misleading).
-                //
-                // Only rebuild when the tx actually has proposals; avoid the
-                // `Arc::unwrap_or_clone` cost for the common case (no proposals).
-                if mode == BlockValidationMode::ValidateAll
-                    && !tx.body.proposal_procedures.is_empty()
-                {
-                    let mut updated_proposals =
-                        std::sync::Arc::unwrap_or_clone(block_active_proposals);
-                    for (idx, _) in tx.body.proposal_procedures.iter().enumerate() {
-                        let id = dugite_primitives::transaction::GovActionId {
-                            transaction_id: tx.hash,
-                            action_index: idx as u32,
-                        };
-                        if let Some(state) = self.gov.governance.proposals.get(&id) {
-                            updated_proposals.insert(
-                                id,
-                                crate::validation::ActiveProposal {
-                                    gov_action: state.procedure.gov_action.clone(),
-                                    return_addr: state.procedure.return_addr.clone(),
-                                    deposit: state.procedure.deposit,
-                                    expires_after_epoch: state.expires_epoch,
-                                    proposed_in_epoch: state.proposed_epoch,
-                                },
-                            );
-                        }
-                    }
-                    block_active_proposals = std::sync::Arc::new(updated_proposals);
-                    // GOVCERT's `isPotentialFutureMember` reads the committee
-                    // proposals threaded through LEDGERS, so a member named by
-                    // an UpdateCommittee proposed earlier in this block may
-                    // authorise a hot key in a later tx. The eligibility set
-                    // is current members plus every live proposal's
-                    // `members_to_add`; rebuild it from the live state.
-                    block_committee_member_keys =
-                        std::sync::Arc::new(self.gov.governance.committee_auth_eligible_members());
-                }
-
-                // ── Step 8b-post: refresh cert-derived validation registries ──
-                //
-                // After a cert-containing tx applies (Step 8b inserts/removes
-                // into the live pool / DRep / committee / vote-delegation maps),
-                // a later tx in the SAME block that acts on those changes must
-                // see them: Haskell's LEDGERS rule folds LEDGER over the block's
-                // txs sequentially, threading CertState (Shelley `Ledgers.hs`
-                // `foldM`), so Conway GOVCERT `UnRegDRep` reads the *mutated*
-                // `vsDReps` — a same-block RegDRep→UnRegDRep succeeds and a
-                // same-block double-RegDRep is rejected. A pre-block snapshot
-                // gets both wrong (observed: spurious `DRepNotRegistered` on
-                // preview block 4456609 — a RegDRep then UnRegDRep of the same
-                // credential one tx apart). Mirror the `reward_accounts` /
-                // `block_active_proposals` sequential refresh for every
-                // cert-mutated registry. Guarded on cert presence so the common
-                // (payment) tx keeps the O(1) pre-block-snapshot fast path.
-                // `block_committee_member_keys` is refreshed with the proposal
-                // registry above: it changes via ratification (epoch boundary)
-                // and `UpdateCommittee` proposals, not certificates.
-                //
-                // A Dijkstra sub-transaction's certificates mutate the same live
-                // maps (SUBLEDGERS runs inside this tx's Step 8b), so they count
-                // too (#1523): without them the next tx of the block validates
-                // against registries a sub-transaction has already changed.
-                let certs_touched = !tx.body.certificates.is_empty()
-                    || tx
-                        .body
-                        .sub_transactions
-                        .iter()
-                        .any(|sub| !sub.certificates.is_empty());
-                if mode == BlockValidationMode::ValidateAll && certs_touched {
-                    block_registered_pool_ids =
-                        std::sync::Arc::new(self.certs.pool_params.keys().copied().collect());
-                    block_registered_vrf_keys =
-                        std::sync::Arc::new(crate::validation::VrfKeyRegistry {
-                            occurrences: self
-                                .certs
-                                .vrf_key_hashes
-                                .iter()
-                                .map(|(h, c)| (*h, *c))
-                                .collect(),
-                            pool_current_vrf: self
-                                .certs
-                                .pool_params
-                                .values()
-                                .map(|reg| (reg.pool_id, reg.vrf_keyhash))
-                                .collect(),
-                        });
-                    block_registered_drep_ids =
-                        std::sync::Arc::new(self.gov.governance.dreps.keys().copied().collect());
-                    block_vote_delegation_keys = std::sync::Arc::new(
-                        self.gov
-                            .governance
-                            .vote_delegations
-                            .keys()
-                            .copied()
-                            .collect(),
-                    );
-                    block_committee_resigned_keys = std::sync::Arc::new(
-                        self.gov
-                            .governance
-                            .committee_resigned
-                            .keys()
-                            .copied()
-                            .collect(),
-                    );
-                    block_committee_authorized_hot_keys =
-                        std::sync::Arc::new(self.gov.governance.committee_authorized_hot_keys());
-                    block_committee_authorized_elected_hot_keys = std::sync::Arc::new(
-                        self.gov.governance.committee_authorized_elected_hot_keys(),
-                    );
+                // ── Step 8b-post: what the next tx's context derives from this one ──
+                if let Some(contexts) = &mut tx_contexts {
+                    contexts.applied(tx, &self.gov.governance);
                 }
 
                 // ── Step 8c: Pre-Conway PP update proposals ───────────────

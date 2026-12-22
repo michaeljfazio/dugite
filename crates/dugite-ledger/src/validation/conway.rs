@@ -16,7 +16,7 @@ use dugite_primitives::transaction::{
 };
 use dugite_primitives::value::Lovelace;
 
-use super::{ValidationContext, ValidationError};
+use super::{Contains, ValidationContext, ValidationError};
 
 /// The DRep registry (`vsDRepsL`) as it evolves while a transaction's
 /// certificates are applied left to right.
@@ -45,7 +45,7 @@ use super::{ValidationContext, ValidationError};
 /// shadow `reward_accounts` with `in_tx_registered` / `in_tx_deregistered`.
 pub(super) struct DRepRegistryOverlay<'a> {
     /// The registry before the first certificate of the transaction.
-    base: &'a HashSet<Hash32>,
+    base: &'a dyn Contains<Hash32>,
     /// Registered earlier in this tx, with the deposit that cert declared.
     added: std::collections::HashMap<Hash32, u64>,
     /// Members of `base` unregistered earlier in this tx.
@@ -53,7 +53,7 @@ pub(super) struct DRepRegistryOverlay<'a> {
 }
 
 impl<'a> DRepRegistryOverlay<'a> {
-    pub(super) fn new(base: &'a HashSet<Hash32>) -> Self {
+    pub(super) fn new(base: &'a dyn Contains<Hash32>) -> Self {
         Self {
             base,
             added: std::collections::HashMap::new(),
@@ -270,17 +270,17 @@ pub(super) fn post_certs_context(
             }
             Certificate::PoolRegistration(params) => {
                 if let Some(pools) = pools.as_mut() {
-                    std::sync::Arc::make_mut(pools).insert(params.operator);
+                    pools.insert(params.operator);
                 }
             }
             Certificate::RegDRep { credential, .. } => {
                 if let Some(dreps) = dreps.as_mut() {
-                    std::sync::Arc::make_mut(dreps).insert(credential.to_typed_hash32());
+                    dreps.insert(credential.to_typed_hash32());
                 }
             }
             Certificate::UnregDRep { credential, .. } => {
                 if let Some(dreps) = dreps.as_mut() {
-                    std::sync::Arc::make_mut(dreps).remove(&credential.to_typed_hash32());
+                    dreps.remove(credential.to_typed_hash32());
                 }
             }
             Certificate::CommitteeHotAuth {
@@ -438,7 +438,7 @@ pub(super) fn post_subledgers_context(
             | Certificate::VoteRegDeleg { credential: c, .. } = cert
             {
                 if let Some(d) = delegations.as_mut() {
-                    std::sync::Arc::make_mut(d).insert(c.to_typed_hash32());
+                    d.insert(c.to_typed_hash32());
                 }
             }
             match cert {
@@ -452,7 +452,7 @@ pub(super) fn post_subledgers_context(
                         deposits.remove(&key);
                     }
                     if let Some(d) = delegations.as_mut() {
-                        std::sync::Arc::make_mut(d).remove(&key);
+                        d.remove(key);
                     }
                 }
                 Certificate::PoolRegistration(p) => {
@@ -462,13 +462,13 @@ pub(super) fn post_subledgers_context(
                             // A re-registration claims the new key and keeps the
                             // pool's CURRENT one; a first registration sets it.
                             reg.occurrences.insert(p.vrf_keyhash, 1);
-                            reg.pool_current_vrf
-                                .entry(p.operator)
-                                .or_insert(p.vrf_keyhash);
+                            if reg.current_vrf(&p.operator).is_none() {
+                                reg.pool_current_vrf.insert(p.operator, p.vrf_keyhash);
+                            }
                         }
                     }
                     if let Some(pools) = pools.as_mut() {
-                        std::sync::Arc::make_mut(pools).insert(p.operator);
+                        pools.insert(p.operator);
                     }
                 }
                 Certificate::RegDRep {
@@ -478,7 +478,7 @@ pub(super) fn post_subledgers_context(
                 } => {
                     let key = credential.to_typed_hash32();
                     if let Some(dreps) = dreps.as_mut() {
-                        std::sync::Arc::make_mut(dreps).insert(key);
+                        dreps.insert(key);
                     }
                     if let Some(map) = drep_deposits.as_mut() {
                         std::sync::Arc::make_mut(map).insert(key, deposit.0);
@@ -505,7 +505,7 @@ pub(super) fn post_subledgers_context(
                 Certificate::UnregDRep { credential, .. } => {
                     let key = credential.to_typed_hash32();
                     if let Some(dreps) = dreps.as_mut() {
-                        std::sync::Arc::make_mut(dreps).remove(&key);
+                        dreps.remove(key);
                     }
                     if let Some(map) = drep_deposits.as_mut() {
                         std::sync::Arc::make_mut(map).remove(&key);
@@ -516,9 +516,8 @@ pub(super) fn post_subledgers_context(
                         if let (Some(removed), Some(d)) =
                             (registry.remove(&key), delegations.as_mut())
                         {
-                            let set = std::sync::Arc::make_mut(d);
                             for staker in removed.delegs.iter() {
-                                set.remove(staker);
+                                d.remove(*staker);
                             }
                         }
                     }
@@ -707,7 +706,7 @@ pub(super) fn check_era_gating(
 pub(super) fn calculate_deposits_and_refunds(
     certificates: &[Certificate],
     params: &ProtocolParameters,
-    registered_pools: Option<&HashSet<Hash28>>,
+    registered_pools: Option<&dyn Contains<Hash28>>,
     stake_key_deposits: Option<&imbl::HashMap<Hash32, u64>>,
 ) -> (u64, u64) {
     let mut deposits = 0u64;

@@ -27,6 +27,7 @@ pub mod snapshot_format;
 pub mod substates;
 /// Shared, fully-populated fixtures for the snapshot-layout guards (#967).
 pub mod test_fixtures;
+mod tx_context;
 
 // Re-export the deferred Phase-2 fatality applier for the bulk-sync pooling
 // path (apply_bench / node). Gated identically to its definition.
@@ -125,55 +126,6 @@ fn default_update_quorum() -> u64 {
 /// it only bumps reference counts instead of deep-copying megabytes of
 /// data.  Mutations go through `Arc::make_mut()`, which clones the inner
 /// collection only when there are other outstanding references.
-/// Memoized large validation registries — bulk-sync apply-ceiling fix.
-///
-/// Phase-1/Phase-2 validation needs read-only derived views of
-/// `certs.pool_params` and `gov.governance`.  Rebuilding all of them from
-/// scratch on EVERY block (one `.keys().collect()` / `.values().collect()` per
-/// registry) measured ~51% of `apply_block` wall time on preview Conway blocks
-/// (`apply_bench --restore-lsm` + `DUGITE_BLOCK_APPLY_TIMING=1`).
-///
-/// This memoizes the THREE expensive registries — the registered pool-id set,
-/// the VRF-key→pool map (both derived from `pool_params`), the DRep set, and the
-/// vote-delegation set — each keyed on the structural identity of its OWN source
-/// map, not on the whole `governance` Arc.  `pools`/`vrf_keys` use
-/// `Arc::ptr_eq` on `certs.pool_params`; `dreps`/`vote_delegations` use
-/// `imbl::HashMap::ptr_eq` on `gov.governance.{dreps,vote_delegations}`.  Keying
-/// per-source means a block that merely casts a vote or advances a proposal
-/// (which bumps the `governance` Arc and the `proposals` map but leaves `dreps`
-/// and `vote_delegations` structurally identical) still HITS both big caches.
-/// The remaining registries (committee sets, active proposals, constitution)
-/// are small and rebuilt fresh every block.
-///
-/// Soundness: identical source pointer ⟹ identical contents ⟹ byte-exact reuse.
-/// `Arc` and `imbl` collections copy-on-write on mutation, so any change
-/// allocates a fresh root and the next block detects the miss.  Purely
-/// transient — never serialized (snapshots use the separate
-/// `LedgerStateSnapshot`) and never part of the ledger fingerprint.
-#[derive(Debug, Clone)]
-pub(crate) struct CachedValidationRegistry {
-    /// `certs.pool_params` Arc the pool registries were derived from (ptr-eq key).
-    pub pool_params_src: std::sync::Arc<std::collections::HashMap<Hash28, PoolRegistration>>,
-    pub pools: std::sync::Arc<std::collections::HashSet<Hash28>>,
-    /// `certs.vrf_key_hashes` the registry was derived from — a SECOND ptr-eq
-    /// key, and it is not optional (#1085).
-    ///
-    /// The VRF registry depends on two sources, and they move independently: a
-    /// re-registration updates `vrf_key_hashes` and `future_pool_params`
-    /// while leaving `pool_params` untouched, so keying the cache on
-    /// `pool_params` alone would serve a registry that is stale in exactly the
-    /// direction the predicate cares about — the pending key would look
-    /// unclaimed and a second pool could take it.
-    pub vrf_key_hashes_src: ImblHashMap<Hash32, u64>,
-    pub vrf_keys: std::sync::Arc<crate::validation::VrfKeyRegistry>,
-    /// `gov.governance.dreps` imbl map the DRep set was derived from (ptr-eq key).
-    pub dreps_src: ImblHashMap<Hash32, DRepRegistration>,
-    pub dreps: std::sync::Arc<std::collections::HashSet<Hash32>>,
-    /// `gov.governance.vote_delegations` imbl map the set was derived from (ptr-eq key).
-    pub vote_delegations_src: ImblHashMap<Hash32, DRep>,
-    pub vote_delegations: std::sync::Arc<std::collections::HashSet<Hash32>>,
-}
-
 #[derive(Debug, Clone)]
 pub struct LedgerState {
     // ── Component sub-states (independently borrowable) ──────────────
@@ -304,15 +256,6 @@ pub struct LedgerState {
     /// apply-time horizon check is skipped (warn-only) — never a false
     /// fatality. Not persisted in snapshots (per-block transient).
     pub phase2_apply_horizon: Option<u64>,
-
-    /// Memoized per-block validation registries — see
-    /// [`CachedValidationRegistry`].  Reused across blocks while
-    /// `certs.pool_params` and `gov.governance` stay pointer-identical, which
-    /// eliminates the ~51%-of-apply registry rebuild on the ~95% of blocks that
-    /// carry no pool/DRep/committee/governance certificate.  Transient: `None`
-    /// on a freshly (re)constructed state forces a one-off rebuild; never
-    /// serialized and never part of the fingerprint.
-    pub(crate) cached_validation_registry: Option<CachedValidationRegistry>,
 }
 
 /// Pending reward update matching Haskell's RUPD structure.
@@ -1635,7 +1578,8 @@ impl LedgerState {
     }
 
     /// The ledger-derived [`crate::validation::ValidationContext`] shared by
-    /// every mempool path — N2C/N2N admission and post-block revalidation.
+    /// every mempool path — N2C/N2N admission and post-block revalidation — and,
+    /// through `TxContexts`, by block application.
     ///
     /// # Why this exists (#996)
     ///
@@ -1662,92 +1606,11 @@ impl LedgerState {
     /// Callers add their own non-ledger extras (network id, Plutus
     /// `SlotConfig`, mempool virtual-UTxO overlay) on top of this.
     pub fn mempool_validation_context(&self) -> crate::validation::ValidationContext {
-        let gov = &self.gov.governance;
-
-        let active_proposals: HashMap<
-            dugite_primitives::transaction::GovActionId,
-            crate::validation::ActiveProposal,
-        > = gov
-            .proposals
-            .iter()
-            .map(|(id, state)| {
-                (
-                    id.clone(),
-                    crate::validation::ActiveProposal {
-                        gov_action: state.procedure.gov_action.clone(),
-                        return_addr: state.procedure.return_addr.clone(),
-                        deposit: state.procedure.deposit,
-                        expires_after_epoch: state.expires_epoch,
-                        proposed_in_epoch: state.proposed_epoch,
-                    },
-                )
-            })
-            .collect();
-
-        // `authorizedElectedHotCommitteeCredentials` in Haskell: the hot keys
-        // of cold credentials that are in the ENACTED committee (drives the
-        // PV >= 11 `UnelectedCommitteeVoters` predicate).
-        let committee_authorized_elected_hot_keys = gov.committee_authorized_elected_hot_keys();
-
-        let mut ctx = crate::validation::ValidationContext::new()
-            .with_pools(self.certs.pool_params.keys().copied().collect())
-            .with_dreps(gov.dreps.keys().copied().collect())
-            .with_drep_registry(gov.dreps.clone())
-            // `psVRFKeyHashes` — the MAINTAINED registry, not a fold over the
-            // live pool set (#1085). The derived version omitted pending
-            // re-registrations, released a retiring pool's key early, and
-            // could not represent a pre-PV11 duplicate; each of those is an
-            // accept-where-Haskell-rejects.
-            .with_vrf_key_registry(crate::validation::VrfKeyRegistry {
-                occurrences: self
-                    .certs
-                    .vrf_key_hashes
-                    .iter()
-                    .map(|(h, c)| (*h, *c))
-                    .collect(),
-                pool_current_vrf: self
-                    .certs
-                    .pool_params
-                    .values()
-                    .map(|reg| (reg.pool_id, reg.vrf_keyhash))
-                    .collect(),
-            })
-            .with_active_proposals(active_proposals)
-            .with_enacted_gov_roots(self.enacted_gov_roots())
-            .with_committee_authorized_hot_keys(gov.committee_authorized_hot_keys())
-            .with_committee_authorized_elected_hot_keys(committee_authorized_elected_hot_keys)
-            .with_committee_hot_key_registry(
-                gov.committee_unresigned_hot_keys(),
-                gov.committee_expiration.keys().copied().collect(),
-            )
-            .with_committee_members(gov.committee_auth_eligible_members())
-            .with_committee_resigned(gov.committee_resigned.keys().copied().collect())
-            .with_vote_delegations(gov.vote_delegations.keys().copied().collect())
-            .with_treasury(self.epochs.treasury.0)
-            .with_epoch(self.epoch.0)
-            // O(1) imbl structural clones, not deep copies.
-            .with_reward_accounts_imbl(self.certs.reward_accounts.clone())
-            .with_stake_key_deposits_imbl(self.certs.stake_key_deposits.clone())
-            .with_genesis_delegate_keys(
-                self.genesis_delegates
-                    .values()
-                    .map(|(delegate_hash, _)| *delegate_hash)
-                    .collect(),
-            )
-            .with_update_quorum(self.update_quorum);
-
-        if let Some(net) = self.node_network {
-            ctx = ctx.with_network(net);
-        }
-        // #1028: pass the guardrail through INCLUDING its absence. If a
-        // constitution is enacted, `c.script_hash` is authoritative — `None`
-        // there means "no guardrail" (`SNothing`), which Haskell still enforces
-        // equality against. Only the total absence of a constitution leaves the
-        // context unset, which is the one case that skips the check.
-        if let Some(c) = gov.constitution.as_ref() {
-            ctx = ctx.with_constitution_guardrail(c.script_hash);
-        }
-        ctx
+        tx_context::TxContexts::new(self).next(
+            &self.certs,
+            &self.gov.governance,
+            self.epochs.treasury,
+        )
     }
 
     pub fn new(params: ProtocolParameters) -> Self {
@@ -1847,7 +1710,6 @@ impl LedgerState {
             max_lovelace_supply: MAX_LOVELACE_SUPPLY,
             genesis_config: None,
             phase2_apply_horizon: None,
-            cached_validation_registry: None,
         }
     }
 
@@ -2466,7 +2328,6 @@ impl LedgerState {
             max_lovelace_supply: MAX_LOVELACE_SUPPLY, // Set by `apply_genesis_config`
             genesis_config: None,
             phase2_apply_horizon: None,
-            cached_validation_registry: None,
         };
 
         // The imported pulser's plan must reproduce, through this node's own
@@ -2556,7 +2417,6 @@ impl LedgerState {
             max_lovelace_supply: self.max_lovelace_supply,
             genesis_config: self.genesis_config.clone(),
             phase2_apply_horizon: None,
-            cached_validation_registry: None,
         }
     }
 
@@ -4228,10 +4088,6 @@ impl LedgerState {
         // #1084: same rationale — `byron` lives directly on `LedgerState`,
         // tracked via `LedgerDelta::byron_snapshot`.
         self.byron = new_state.byron;
-        // Keyed by source-map identity, so it would miss anyway; dropping it
-        // keeps the restored state free of anything derived from the
-        // discarded one.
-        self.cached_validation_registry = None;
         self.phase2_apply_horizon = None;
     }
 }
