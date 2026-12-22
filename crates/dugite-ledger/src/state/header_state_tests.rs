@@ -574,6 +574,25 @@ fn the_history_counts_the_blocks_after_the_voting_deadline() {
     assert_eq!((n.blocks, n.exact), (0, false));
 }
 
+/// The voting deadline (offset 100 - 2 * 20 = 60) belongs to the blocks after it:
+/// `blockSlot blk >= votingDeadline` (ouroboros-consensus 5.5.0.0
+/// `Shelley/Ledger/Ledger.hs` L698).
+#[test]
+fn a_block_on_the_voting_deadline_is_counted() {
+    let mut c = Chain::new();
+    for (slot, blocks, exact) in [(59, 0, true), (60, 1, false), (61, 2, false)] {
+        c.apply(slot);
+        let n = c.ledger.header_history().current().mark().after_voting;
+        assert_eq!((n.blocks, n.exact), (blocks, true), "slot {slot}");
+
+        // Loaded at this block, a ledger knows the count only before the deadline.
+        let tip = &c.applied.last().unwrap().block;
+        let loaded = c.seq.state_at(tip.slot(), tip.hash()).unwrap();
+        let n = loaded.header_history().current().mark().after_voting;
+        assert_eq!((n.blocks, n.exact), (0, exact), "loaded at slot {slot}");
+    }
+}
+
 /// Where another chain leaves ours, for every fork point, length of the fork and
 /// position of our tip, with a history of ours that is shorter than the chain.
 #[test]
