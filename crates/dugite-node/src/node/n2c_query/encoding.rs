@@ -1239,14 +1239,10 @@ fn encode_pool_params_entry(
     }
     close_if_indefinite(enc, relays_indef);
     // metadata
-    if let Some(url) = &pool.metadata_url {
+    if let (Some(url), Some(hash)) = (&pool.metadata_url, &pool.metadata_hash) {
         enc.array(2).ok();
         enc.str(url).ok();
-        if let Some(hash) = &pool.metadata_hash {
-            enc.bytes(hash).ok();
-        } else {
-            enc.bytes(&[0u8; 32]).ok();
-        }
+        enc.bytes(hash).ok();
     } else {
         enc.null().ok();
     }
@@ -3370,17 +3366,13 @@ fn encode_stake_pool_states(
             }
             close_if_indefinite(enc, relays_indef);
             // spsMetadata: `StrictMaybe PoolMetadata`, `array(0)` / `array(1)[array(2)[url, hash]]`.
-            match &p.metadata_url {
-                Some(url) => {
-                    enc.array(1).ok();
-                    enc.array(2).ok();
-                    enc.str(url).ok();
-                    enc.bytes(p.metadata_hash.as_deref().unwrap_or(&[0u8; 32]))
-                        .ok();
-                }
-                None => {
-                    enc.array(0).ok();
-                }
+            if let (Some(url), Some(hash)) = (&p.metadata_url, &p.metadata_hash) {
+                enc.array(1).ok();
+                enc.array(2).ok();
+                enc.str(url).ok();
+                enc.bytes(hash).ok();
+            } else {
+                enc.array(0).ok();
             }
             enc.u64(pool.deposit).ok(); // spsDeposit
             encode_credential_set(enc, &pool.delegators); // spsDelegators
@@ -10732,6 +10724,62 @@ mod ledger_state_golden_tests {
         let mut buf = Vec::new();
         f(&mut minicbor::Encoder::new(&mut buf));
         buf
+    }
+
+    /// `spsMetadata` holds the hash's bytes as registered (`pmHash :: ByteArray`), whatever their
+    /// number. The captured pool has none, so the expected bytes put one in its place.
+    #[test]
+    fn a_stake_pool_states_metadata_hash_is_written_as_registered() {
+        let s = locate(FIXTURE);
+        let captured = &FIXTURE[s.stake_pools.clone()];
+        let mut pools = decode_stake_pools(captured);
+        let after = encoded(|e| {
+            e.u64(pools[0].deposit).ok();
+            encode_credential_set(e, &pools[0].delegators);
+        });
+        let before = captured
+            .strip_suffix(&after[..])
+            .and_then(|b| b.strip_suffix(&[0x80]))
+            .expect("SNothing, the deposit, the delegators");
+        for len in [0usize, 20, 31, 32, 33] {
+            let hash = vec![0xab; len];
+            pools[0].params.metadata_url = Some("https://p.example".to_string());
+            pools[0].params.metadata_hash = Some(hash.clone());
+            let metadata = encoded(|e| {
+                e.array(1).unwrap().array(2).unwrap();
+                e.str("https://p.example").unwrap().bytes(&hash).unwrap();
+            });
+            assert_eq!(
+                hex::encode(encoded(|e| encode_stake_pool_states(e, &pools))),
+                hex::encode([before, &metadata, &after].concat()),
+                "{len} bytes"
+            );
+        }
+    }
+
+    /// `PoolMetadata` is a URL and a hash. Both encoders write none unless both are there: a URL
+    /// alone is not given 32 zero bytes for a hash.
+    #[test]
+    fn half_of_a_pools_metadata_is_written_as_none() {
+        let s = locate(FIXTURE);
+        let mut pools = decode_stake_pools(&FIXTURE[s.stake_pools.clone()]);
+        let mut written = |url: Option<&str>, hash: Option<Vec<u8>>| {
+            pools[0].params.metadata_url = url.map(str::to_string);
+            pools[0].params.metadata_hash = hash;
+            let params = std::slice::from_ref(&pools[0].params);
+            (
+                encoded(|e| encode_stake_pool_states(e, &pools)),
+                encoded(|e| encode_pool_params_map(e, params)),
+            )
+        };
+        let none = written(None, None);
+        assert_eq!(none.1.last(), Some(&0xf6), "null");
+        assert_eq!(written(Some("https://p.example"), None), none);
+        assert_eq!(written(None, Some(vec![0xab; 32])), none);
+        assert_ne!(
+            written(Some("https://p.example"), Some(vec![0xab; 32])),
+            none
+        );
     }
 
     #[test]

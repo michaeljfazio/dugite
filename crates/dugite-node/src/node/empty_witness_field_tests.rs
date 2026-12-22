@@ -60,7 +60,7 @@ fn no_signature_script() -> NativeScript {
 
 /// An output only [`no_signature_script`] locks: spending it needs no vkey witness, so an empty
 /// field 0 is the only thing wrong with a transaction that carries one.
-fn script_locked(coin: u64) -> TransactionOutput {
+pub(super) fn script_locked(coin: u64) -> TransactionOutput {
     TransactionOutput {
         address: Address::Enterprise(EnterpriseAddress {
             network: NetworkId::Testnet,
