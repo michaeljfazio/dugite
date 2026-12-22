@@ -10,11 +10,10 @@ pub mod loe;
 pub mod overlay;
 pub mod peras_wire;
 pub mod praos;
+pub mod select_view;
 pub mod slot_leader;
 
-pub use chain_selection::{
-    ChainPreference, ChainSelection, CsjDissent, DensityWindow, GenesisDensityComparator,
-};
+pub use chain_selection::{ChainPreference, CsjDissent, DensityWindow, GenesisDensityComparator};
 pub use era_history::{Bound, EraHistory, EraParams, EraSummaryEntry, PastHorizonError};
 pub use forecast::{forecast_for, OutsideForecastRange};
 pub use overlay::{OBftSlot, OverlayContext};
@@ -23,6 +22,7 @@ pub use peras_wire::{
     PerasWireError,
 };
 pub use praos::{ConsensusError, CryptoVerificationParams, OuroborosPraos, ValidationMode};
+pub use select_view::SelectView;
 pub use slot_leader::{compute_leader_schedule, LeaderSlot};
 
 /// Compute the stability window in slots: `ceil(3 * k / f)`.

@@ -799,13 +799,13 @@ async fn byron_ebb_is_admitted_by_chain_selection_as_the_tip() {
     let ebb = h.decode(&ebb_cbor).unwrap();
     let handle = h.node.chain_sel_handle.clone().expect("chain sel");
     let verdict = handle
-        .submit_block_with_header(
+        .submit_block_with_view(
             *ebb.hash(),
             ebb.slot(),
             ebb.block_number(),
             *ebb.prev_hash(),
             ebb_cbor,
-            ebb.header.clone(),
+            dugite_consensus::SelectView::of_block(&ebb),
         )
         .await;
     assert!(
@@ -1086,6 +1086,38 @@ async fn conway_tag_mid_epoch_on_a_babbage_ledger_is_rejected() {
     let bad = h.deliver(&cbor).await;
     assert_rejected(&mut h, &bad, Era::Babbage, parent, failures).await;
     assert_honest_block_applies(&mut h, Era::Babbage, 8, parent, slot).await;
+}
+
+/// A re-tagged copy from one peer, then the honest block from another: the honest
+/// one is adopted, and chain selection judges it by its own era.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_honest_block_after_a_retagged_copy_is_adopted_with_its_own_era() {
+    let mut h = Harness::new(10).await;
+    let parent = h.bootstrap(Era::Conway, 10).await;
+    let (slot, honest_cbor) = h
+        .honest_leader_block(Era::Conway, 10, parent.0 + 1, parent.0 + 100, 2, parent.1)
+        .await;
+    let bad = h.deliver_from(addr(1), &retag(&honest_cbor, 6)).await;
+    assert_eq!(bad.era, Era::Babbage);
+    assert!(
+        !h.has_block(bad.hash()).await,
+        "the re-tagged copy is not stored"
+    );
+
+    let honest = h.deliver_from(addr(2), &honest_cbor).await;
+    assert_eq!(honest.hash(), bad.hash());
+    let expected = Point::Specific(SlotNo(slot), *honest.hash());
+    assert_eq!(h.chain_db_tip_point().await, expected);
+    assert_eq!(h.ledger_tip_point().await, expected);
+    let view = h
+        .node
+        .chain_db
+        .write()
+        .await
+        .volatile_view(honest.hash())
+        .expect("a view");
+    assert_eq!(view, dugite_consensus::SelectView::of_block(&honest));
+    assert_ne!(view, dugite_consensus::SelectView::of_block(&bad));
 }
 
 /// The re-tagged copy is stored first because it does not extend the ledger tip

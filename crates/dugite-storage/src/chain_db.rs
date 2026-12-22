@@ -528,29 +528,29 @@ impl ChainDB {
         Ok(extended_tip)
     }
 
-    /// Variant of [`add_block`] that also caches the block's header in
-    /// VolatileDB for the Praos chain-selection tiebreaker (Bug D, #497).
-    pub fn add_block_with_header(
+    /// Variant of [`add_block`] that also keeps the block's `SelectView` in the
+    /// VolatileDB, for chain selection (#497).
+    pub fn add_block_with_view(
         &mut self,
         hash: BlockHeaderHash,
         slot: SlotNo,
         block_no: BlockNo,
         prev_hash: BlockHeaderHash,
         cbor: Vec<u8>,
-        header: dugite_primitives::block::BlockHeader,
+        view: dugite_consensus::SelectView,
     ) -> Result<bool, ChainDBError> {
         if self.has_block(&hash) {
             return Ok(false);
         }
         self.refresh_loe_view();
         let allow_extend = self.loe_allows_extension(&hash, &prev_hash);
-        let extended = self.volatile.add_block_with_header_gated(
+        let extended = self.volatile.add_block_with_view_gated(
             hash,
             slot.0,
             block_no.0,
             prev_hash,
             cbor,
-            header,
+            view,
             allow_extend,
         );
         Ok(extended)
@@ -639,12 +639,13 @@ impl ChainDB {
             .map(|b| (SlotNo(b.slot), BlockNo(b.block_no), b.prev_hash))
     }
 
-    /// Look up a previously cached VolatileDB header.
-    pub fn get_volatile_header(
-        &self,
+    /// What the chain order reads from a VolatileDB block, see
+    /// [`VolatileDB::view_of`].
+    pub fn volatile_view(
+        &mut self,
         hash: &BlockHeaderHash,
-    ) -> Option<&dugite_primitives::block::BlockHeader> {
-        self.volatile.get_header(hash)
+    ) -> Option<dugite_consensus::SelectView> {
+        self.volatile.view_of(hash)
     }
 
     /// Store multiple blocks in a batch (all go to VolatileDB).
