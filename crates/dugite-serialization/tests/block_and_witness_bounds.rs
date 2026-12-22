@@ -434,16 +434,35 @@ fn an_empty_script_list_of_a_later_language_is_taken_before_conway() {
     }
 }
 
-/// Shelley, Allegra and Mary witness sets have keys 0 to 2 only (`Shelley/TxWits.hs` L242-253),
-/// so there keys 6 and 7 stay unknown, empty or not.
+/// Shelley, Allegra and Mary witness sets have keys 0 to 2 only (`Shelley/TxWits.hs` L242-265),
+/// so scripts, datums and redeemers are unknown keys there, empty or not. Alonzo takes the same
+/// values under keys 3 to 5.
 #[test]
-fn a_later_script_key_is_unknown_before_alonzo() {
+fn a_plutus_witness_key_is_unknown_before_alonzo() {
+    let script = [&[0x81u8, 0x41][..], &[0x2a]].concat();
+    let datum = vec![0x81, 0x01];
+    let redeemer = vec![0x81, 0x84, 0x00, 0x00, 0x01, 0x82, 0x00, 0x00];
     for era in 1..ALONZO {
-        for key in [6u8, 7] {
-            for list in [&[0x80][..], &[0x9f, 0xff]] {
-                let err = decode_field(era, key, list).expect_err("refused");
-                assert!(err.contains("unknown key"), "era {era} key {key}: {err}");
+        for (key, filled) in [
+            (3u8, &script),
+            (4, &datum),
+            (5, &redeemer),
+            (6, &script),
+            (7, &script),
+        ] {
+            for value in [&[0x80][..], &[0x9f, 0xff], &filled[..]] {
+                let err = decode_field(era, key, value).expect_err("refused");
+                assert!(
+                    err.contains(&format!("unknown key {key}")),
+                    "era {era} key {key}: {err}"
+                );
             }
+        }
+        decode_field(era, 1, &[0x80]).unwrap_or_else(|e| panic!("era {era} key 1: {e}"));
+    }
+    for (key, filled) in [(3, &script), (4, &datum), (5, &redeemer)] {
+        for value in [&[0x80][..], &[0x9f, 0xff], &filled[..]] {
+            decode_field(ALONZO, key, value).unwrap_or_else(|e| panic!("Alonzo key {key}: {e}"));
         }
     }
 }

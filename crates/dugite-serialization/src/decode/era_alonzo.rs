@@ -820,7 +820,7 @@ fn read_hash28_cert(r: &mut Reader<'_>) -> Result<Hash28, SerializationError> {
 // Witness set decoder
 // ============================================================================
 
-/// Decode an Alonzo witness set.
+/// Decode an Allegra, Mary or Alonzo witness set. Keys 3 and up exist in Alonzo only.
 ///
 /// ```text
 /// transaction_witness_set = {
@@ -900,6 +900,13 @@ pub(crate) fn decode_alonzo_witness_set(
                     })
                 })?;
             }
+            // `ShelleyTxWits` is the witness set of Allegra and Mary too (`Allegra/TxWits.hs`
+            // L23, `Mary/TxWits.hs`), and it has keys 0 to 2 only (`Shelley/TxWits.hs` L242-265).
+            3.. if era != Era::Alonzo => {
+                return Err(SerializationError::CborDecode(format!(
+                    "witness set: unknown key {key}"
+                )));
+            }
             3 => {
                 // plutus_v1_scripts: [* bytes]
                 plutus_v1_scripts = r.read_array(|r| r.read_bytes_vec())?;
@@ -922,7 +929,7 @@ pub(crate) fn decode_alonzo_witness_set(
                 // the duplicates for script-integrity hashing.
                 redeemers = crate::decode::helpers::dedup_redeemers_last_wins(items);
             }
-            6 | 7 if era == Era::Alonzo => {
+            6 | 7 => {
                 crate::decode::helpers::read_no_plutus_scripts(r, key, era)?;
             }
             _ => {
