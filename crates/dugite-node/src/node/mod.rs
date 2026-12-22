@@ -33,6 +33,7 @@ pub(crate) mod n2c_query;
 pub(crate) mod networking;
 #[allow(dead_code)]
 pub(crate) mod peer_connection;
+mod plausible_candidate;
 pub(crate) mod query;
 pub(crate) mod serve;
 pub(crate) mod snapshot_worker;

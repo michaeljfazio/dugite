@@ -823,6 +823,7 @@ use super::peer_connection::{
     PeerConnection, PeerConnectionDirection, PeerConnectionError, ProtocolTaskFn,
     ServerProtocolOutcome, ServerProtocolTaskFn,
 };
+use super::plausible_candidate::{is_plausible, LastVerdict};
 use super::serve::ChainDBBlockProvider;
 use crate::metrics::NodeMetrics;
 
@@ -3350,6 +3351,7 @@ impl ConnectionLifecycleManager {
         let clean_end = self.clean_ends.get(&addr).cloned().unwrap_or_default();
         let fetched_blocks_tx = self.fetched_blocks_tx.clone();
         let candidate_chains = self.candidate_chains.clone();
+        let security_param = self.security_param;
         let chain_db = self.chain_db.clone();
         // #1057: the gross-request invariant's genesis clause is conditional on the
         // ledger being able to ROLL BACK to Origin. Read from the SAME cell chain
@@ -3382,6 +3384,7 @@ impl ConnectionLifecycleManager {
         // cardano-node's prioritisePeerChains). Read in the claim gate; updated
         // after each range. `None` when no peer manager (unit tests) → gate off.
         let peer_manager_for_fetch = self.peer_manager_for_servers.clone();
+        let peer_registry = self.peer_registry.clone();
 
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
@@ -3466,6 +3469,7 @@ impl ConnectionLifecycleManager {
                 // Reset to None when the slot is released (peer not fetching).
                 // Used below for grace-period starvation dynamo rotation.
                 let mut claim_start_ms: Option<u64> = None;
+                let mut last_verdict = LastVerdict::default();
 
                 // #742 watchdog: first instant of a CONTINUOUS streak of
                 // unproductive claim ticks (slot claimed but nothing
@@ -3664,16 +3668,31 @@ impl ConnectionLifecycleManager {
                             // skipped afterwards by the per-worker `fetched_hashes`
                             // set; headers that have already been flushed to
                             // ImmutableDB are skipped by `has_block`.
+                            //
+                            // All this for a chain that is better than ours
+                            // only. The headers of another one stay pending:
+                            // it is judged again on every tick, and fetched
+                            // whole, from the intersection, once it is better.
+                            let candidate = peer_registry
+                                .get(&addr)
+                                .map(|peer| peer.fragment_snapshot());
                             let fetch_runs = {
                                 let chains = candidate_chains.read().await;
                                 let cdb = chain_db.read().await;
                                 use dugite_primitives::hash::Hash32;
                                 if let Some(state) = chains.get(&addr) {
-                                    let runs = select_fetch_runs(
-                                        &state.pending_headers,
-                                        |h| cdb.has_block(&Hash32::from_bytes(*h)),
-                                        &fetched_hashes,
-                                    );
+                                    let plausible = candidate.is_some_and(|c| {
+                                        is_plausible(&c, &state.pending_headers, &cdb, security_param, &mut last_verdict)
+                                    });
+                                    let runs = if plausible {
+                                        select_fetch_runs(
+                                            &state.pending_headers,
+                                            |h| cdb.has_block(&Hash32::from_bytes(*h)),
+                                            &fetched_hashes,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
                                     // (Slot release happens via the guard's
                                     // Drop at iteration end — a manual
                                     // store(0) here would defeat the guard's
@@ -3692,8 +3711,8 @@ impl ConnectionLifecycleManager {
 
                             if fetch_runs.is_empty() {
                                 // Header-supply-bound idle signal: the slot was
-                                // claimable but there are no headers ahead to
-                                // fetch — the fetcher has drained ChainSync's
+                                // claimable but there are no headers of a better
+                                // chain to fetch — the fetcher has drained ChainSync's
                                 // supply and is waiting (NOT network-bound).
                                 metrics_clone.inc_blockfetch_idle_no_headers();
                                 // #742 watchdog (unproductive claim): the slot
