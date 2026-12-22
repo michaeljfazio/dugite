@@ -79,9 +79,9 @@ impl BlockFetchClient {
     /// Receive exactly one batch response — the **reply half** of a fetch:
     /// `MsgStartBatch → MsgBlock* → MsgBatchDone`, or `MsgNoBlocks`.
     ///
-    /// Returns the number of blocks streamed for this range (`0` for
-    /// `MsgNoBlocks`). Call once per outstanding `send_range_request`, in the
-    /// same order the requests were sent.
+    /// Returns the number of blocks streamed for this range, `0` only for
+    /// `MsgNoBlocks`: a batch without blocks is an error. Call once per
+    /// outstanding `send_range_request`, in the same order the requests were sent.
     pub async fn recv_batch<F>(
         channel: &mut MuxChannel,
         mut on_block: F,
@@ -166,6 +166,15 @@ impl BlockFetchClient {
                         "blockfetch: MsgBlock received"
                     );
                     on_block(data)?;
+                }
+                // A range has at least one block. This is Haskell's `TooFewBlocks`;
+                // the caller, which knows the headers, judges the other counts.
+                BlockFetchMessage::MsgBatchDone if block_count == 0 => {
+                    return Err(ProtocolError::StateViolation {
+                        protocol: "BlockFetch",
+                        expected: "MsgBlock".to_string(),
+                        actual: "MsgBatchDone".to_string(),
+                    });
                 }
                 BlockFetchMessage::MsgBatchDone => {
                     tracing::debug!(block_count, "blockfetch: batch complete");
