@@ -37,6 +37,8 @@ mod app;
 mod config;
 mod diff;
 mod discover;
+mod document;
+mod layout;
 mod path;
 mod schema;
 mod search;
@@ -509,9 +511,25 @@ fn run_validate(path: &Path) -> Result<()> {
 
     for entry in &loaded.entries {
         match lookup.get(entry.key.as_str()) {
+            Some(_) if !loaded.layout.has(&entry.key) => {
+                warnings.push(format!(
+                    "  '{}': not read from a cardano-config envelope",
+                    entry.key
+                ));
+            }
             Some(def) => {
                 // Known parameter — validate the value.
                 let raw = entry.display_value();
+                // Two values the node reads in a flat file besides the schema's.
+                let flat = loaded.layout == layout::Layout::Flat;
+                let legacy = match def.key {
+                    "ConsensusMode" => schema::CONSENSUS_MODE_ALIASES.contains(&raw.as_str()),
+                    "Protocol" => entry.value.is_object(),
+                    _ => false,
+                };
+                if flat && legacy {
+                    continue;
+                }
                 if let Err(msg) = def.param_type.validate(&raw) {
                     errors.push(format!("  '{}': {}", entry.key, msg));
                 }
@@ -563,6 +581,7 @@ fn run_get(key: &str, path: &Path, verbose: bool) -> Result<()> {
     let loaded =
         load_config(path).with_context(|| format!("loading config file '{}'", path.display()))?;
 
+    let key = loaded.layout.parameter(key);
     let entry = loaded
         .entries
         .iter()
@@ -597,12 +616,15 @@ fn run_get(key: &str, path: &Path, verbose: bool) -> Result<()> {
 /// Update the value of a single parameter in a config file.
 ///
 /// If the key is in the schema but missing from the file, a new entry is
-/// appended (typed from the schema default so `apply_edit` coerces correctly).
+/// added where the file's form keeps it (typed from the schema default so
+/// `apply_edit` coerces correctly).
 /// If the key is in neither the file nor the schema, the call is rejected.
 fn run_set(key: &str, value: &str, path: &Path) -> Result<()> {
     let mut loaded =
         load_config(path).with_context(|| format!("loading config file '{}'", path.display()))?;
 
+    let layout = loaded.layout;
+    let key = layout.parameter(key);
     let lookup = build_lookup();
     let def = lookup.get(key).copied();
 

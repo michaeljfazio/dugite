@@ -28,6 +28,9 @@ use serde_json::Value;
 // Section identifiers
 // ---------------------------------------------------------------------------
 
+/// The spellings of `ConsensusMode` the node still reads in a flat config.
+pub const CONSENSUS_MODE_ALIASES: &[&str] = &["Praos", "Genesis"];
+
 /// Section name for parameters that have no known definition.
 pub const SECTION_UNKNOWN: &str = "Unknown";
 
@@ -820,11 +823,12 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         key: "ConsensusMode",
         section: "Network",
         param_type: ParamType::Enum {
-            // cardano-node canonical spellings; legacy "PraosMode" /
-            // "GenesisMode" remain accepted on input as serde aliases.
-            values: &["Praos", "Genesis"],
+            // The only spellings cardano-node takes, and the only ones the node
+            // takes in an envelope. In the flat form it also reads dugite's old
+            // "Praos" / "Genesis" (`CONSENSUS_MODE_ALIASES`).
+            values: &["PraosMode", "GenesisMode"],
         },
-        default: "Praos",
+        default: "PraosMode",
         description: "Consensus protocol mode. Praos is the standard operating mode. \
                       Genesis enables Ouroboros Genesis for trustless bulk sync from \
                       potentially dishonest peers.",
@@ -1481,7 +1485,7 @@ pub fn network_defaults(network: Network) -> serde_json::Map<String, serde_json:
     map.insert("TargetNumberOfKnownBigLedgerPeers".into(), json!(15));
 
     // Consensus mode.
-    map.insert("ConsensusMode".into(), json!("Praos"));
+    map.insert("ConsensusMode".into(), json!("PraosMode"));
 
     // Genesis sync targets (cardano-node defaults).
     map.insert("SyncTargetNumberOfActivePeers".into(), json!(5));

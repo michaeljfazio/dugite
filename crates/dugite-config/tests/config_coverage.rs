@@ -450,3 +450,87 @@ fn test_set_rejects_unknown_key() {
 
 // Note: dugite-config is a binary crate with no lib target.
 // Schema/config tests are in the source modules (57 tests total).
+
+// ─── The shipped cardano-config envelopes ────────────────────────────────────
+
+/// `validate`, `get` and `set` on the config each network ships: the one line
+/// asked for is the one line that changes.
+#[test]
+fn the_cli_reads_and_edits_the_shipped_envelopes() {
+    let run = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dugite-config"))
+            .args(args)
+            .output()
+            .expect("dugite-config runs");
+        let text = |bytes| String::from_utf8_lossy(bytes).trim().to_string();
+        (
+            output.status.success(),
+            text(&output.stdout),
+            text(&output.stderr),
+        )
+    };
+    for net in ["mainnet", "preview", "preprod"] {
+        let shipped = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../config")
+            .join(net)
+            .join("config.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = std::fs::read_to_string(shipped).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let file = path.to_str().unwrap();
+
+        let (ok, _, err) = run(&["validate", file]);
+        assert!(ok, "{net}: {err}");
+        let (ok, mode, err) = run(&["get", "ConsensusMode", "--config", file]);
+        assert!(ok, "{net}: {err}");
+        let other = match mode.as_str() {
+            "GenesisMode" => "PraosMode",
+            _ => "GenesisMode",
+        };
+        let (ok, _, err) = run(&["set", "ConsensusMode", other, "--config", file]);
+        assert!(ok, "{net}: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.replace(
+                &format!("\"ConsensusMode\": \"{mode}\""),
+                &format!("\"ConsensusMode\": \"{other}\"")
+            ),
+            "{net}"
+        );
+
+        // A parameter the file does not have, by either of its names.
+        let key = "DeadlineTargetNumberOfActivePeers";
+        assert!(run(&["set", key, "31", "--config", file]).0, "{net}");
+        let (_, value, _) = run(&["get", "TargetNumberOfActivePeers", "--config", file]);
+        assert_eq!(value, "31", "{net}");
+
+        let (ok, _, err) = run(&["set", "NetworkMagic", "2", "--config", file]);
+        assert!(
+            !ok && err.contains("no place in a cardano-config envelope"),
+            "{net}: {err}"
+        );
+    }
+}
+
+/// dugite's own flat configs validate too, the older spellings included.
+#[test]
+fn validate_accepts_the_shipped_flat_configs() {
+    let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config");
+    for file in [
+        "mainnet/config-csj.json",
+        "bp-pair/dugite-bp.config.json",
+        "bp-pair/dugite-relay.config.json",
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_dugite-config"))
+            .arg("validate")
+            .arg(config.join(file))
+            .output()
+            .expect("dugite-config runs");
+        assert!(
+            output.status.success(),
+            "{file}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

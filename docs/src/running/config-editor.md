@@ -26,11 +26,16 @@ cp target/release/dugite-config /usr/local/bin/
 > **Argument shape:** `get` and `set` take the key (and value) as **positional**
 > arguments and the file as a `--config` flag — not the other way round.
 
-> **Shipped configs.** The files under `config/<network>/` are cardano-node's
-> `cardano-config` envelope (`{"Version": 2, "Configuration": {...}}`), which
-> the editor does not read: it works on the flat form, whose keys sit at the top
-> level. Use it on a flat config, or on an envelope's flat equivalent; do not
-> save over a shipped file, which `config/cardano-node-release.manifest` pins.
+> **Both config forms.** The editor reads and writes the flat form, whose keys
+> sit at the top level, and cardano-node's `cardano-config` envelope
+> (`{"Version": 2, "Configuration": {...}}`), which the files under
+> `config/<network>/` use. Parameters have the flat names in both: in an
+> envelope `TargetNumberOfActivePeers` is written as
+> `Configuration.Network.DeadlineTargetNumberOfActivePeers`. A save changes the
+> edited values and nothing else: key order, formatting and unknown keys stay.
+> `Network`, `NetworkMagic` and `Protocol` do not exist in an envelope.
+> `config/cardano-node-release.manifest` pins the shipped files, so in a checkout
+> of this repository edit a copy.
 
 ### edit
 
@@ -115,7 +120,7 @@ dugite-config set TargetNumberOfActivePeers 30 --config config.json
 
 `set` validates the new value against the schema before writing, and coerces it
 to the JSON type the schema declares. A key that is in the schema but absent
-from the file is appended; a key in neither is rejected.
+from the file is added where that form keeps it; a key in neither is rejected.
 
 Only **top-level** keys are addressable. There is no dotted-path syntax, so
 nested values such as `TraceOptions.TraceForge` or `Rpc.Port` must be edited in
@@ -178,8 +183,8 @@ Validation runs on confirmation against the schema's declared type and range.
 
 Every save — from `Ctrl+S`, `Ctrl+R`, or the `set` subcommand — first copies the
 original file to `<path>.bak`. Only one level of backup is kept; the previous
-`.bak` is overwritten. Files are written with 4-space indentation and a trailing
-newline, matching the official Cardano config files.
+`.bak` is overwritten. Only the values you changed are rewritten; the rest of the
+file, its key order and its formatting stay as they were.
 
 Parameters that are absent from the file are shown in the tree seeded from their
 schema default, and are only written out if you actually change them — so saving
