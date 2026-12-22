@@ -15216,6 +15216,8 @@ mod served_chain_tests;
 #[cfg(test)]
 mod set_repeat_tests;
 #[cfg(test)]
+mod sighup_reload_tests;
+#[cfg(test)]
 mod start_point_tests;
 #[cfg(test)]
 mod start_sequence_tests;

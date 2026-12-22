@@ -1317,6 +1317,61 @@ fn the_running_governor_learns_big_ledger_peers_from_the_snapshot() {
     });
 }
 
+/// Run a Genesis relay with no peer snapshot and [`LEDGER_POOLS`] pools at its
+/// immutable tip, `useLedgerAfterSlot` = `use_ledger_after`, until its
+/// governor's first big-ledger-peer request has been answered. Returns the big
+/// ledger peers it then knows.
+async fn answered_by_the_running_worker(use_ledger_after: i64) -> HashSet<SocketAddr> {
+    let mut h = prepared(String::new()).await;
+    let topology = topology_with(closed_loopback_addr(), None, use_ledger_after)
+        .replace(",\n  \"peerSnapshotFile\": \"peer-snapshot.json\"", "");
+    assert!(!topology.contains("peerSnapshotFile"), "{topology}");
+    std::fs::write(&h.node.topology_path, topology).unwrap();
+    h.node.topology = Topology::load(&h.node.topology_path).unwrap();
+    set_ledger(&h, 1000, 1000).await;
+    let pm = h.node.peer_manager.clone();
+    let wait = async {
+        let mut requested = false;
+        loop {
+            {
+                let pm = pm.read().await;
+                // Not due: a request is in progress, or its answer set the time
+                // of the next one. Due again: the answer was applied.
+                let due = pm
+                    .big_ledger_peer_request_due(Instant::now(), usize::MAX, true)
+                    .is_some();
+                requested |= !due;
+                if !pm.big_ledger_peers().is_empty() || (requested && due) {
+                    return pm.big_ledger_peers().clone();
+                }
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        r = h.node.run() => panic!("Node::run returned: {r:?}"),
+        known = wait => known,
+        () = tokio::time::sleep(Duration::from_secs(60)) => {
+            panic!("no big-ledger-peer request was answered")
+        }
+    }
+}
+
+/// `Node::run` builds its ledger-peers worker with the topology's
+/// `useLedgerAfterSlot`: with ledger peers off, the pools of the ledger it
+/// holds never become big ledger peers. With `Always` they do.
+#[test]
+fn node_run_gives_its_worker_the_topologys_use_ledger_peers() {
+    with_hang_guard("blp_run_use_ledger_peers", || async {
+        let relays: HashSet<SocketAddr> = ledger_relays().into_iter().collect();
+        let always = answered_by_the_running_worker(0).await;
+        assert!(!always.is_empty(), "control: the ledger is a source");
+        assert!(always.is_subset(&relays), "{always:?}");
+        assert_eq!(answered_by_the_running_worker(-1).await, HashSet::new());
+    });
+}
+
 // ── A promotion and a forget in one tick ────────────────────────────────────
 
 /// One governor tick in `Node::run`'s order, known big ledger peers above
