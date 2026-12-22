@@ -416,7 +416,7 @@ pub struct PeerConnection {
     /// Our governor has taken this connection: we dialled it, or promoted the
     /// peer to hot on it (`acquireOutboundConnection` in Haskell). It is then
     /// the governor's to give up, whether or not the peer uses it.
-    pub(crate) in_our_use: bool,
+    in_our_use: bool,
 }
 
 /// What the peer does with a connection, as the inbound governor counts it
@@ -1480,9 +1480,14 @@ impl PeerConnection {
         let _ = (&mut self.mux_handle).await;
     }
 
+    /// Our governor takes this connection.
+    pub fn take_into_use(&mut self) {
+        self.in_our_use = true;
+    }
+
     /// Whether neither side uses this connection, and the peer has not for
     /// `idle_timeout`.
-    pub(crate) fn unused_for(&self, idle_timeout: Duration) -> bool {
+    pub fn unused_for(&self, idle_timeout: Duration) -> bool {
         let remote = self.remote_use.borrow();
         !self.in_our_use && remote.running == 0 && remote.idle_since.elapsed() >= idle_timeout
     }
