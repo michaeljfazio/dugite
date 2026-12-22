@@ -59,8 +59,8 @@ const SNAPSHOT_POOLS: usize = 40;
 /// them are big (`takeWhilePrev (acc <= 0.9)`).
 const LEDGER_POOLS: usize = 60;
 const LEDGER_BIG_POOLS: usize = 55;
-/// A tip age past 36 h (`syncing_startup_threshold_secs`, cardano-node's
-/// `maxCaughtUpAge`): the restart is too old to be caught up.
+/// A tip age far past `maxCaughtUpAge` (20 min): the restart is too old to be
+/// caught up.
 const OLD_TIP_AGE_SECS: u64 = 200_000;
 /// The governor's tick (`Node::run`).
 const TICK: Duration = Duration::from_secs(2);

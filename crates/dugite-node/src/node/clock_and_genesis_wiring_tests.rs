@@ -90,13 +90,33 @@ fn the_slot_clock_arm_precedes_every_block_arm_in_the_run_loop() {
         "inbound_accept_rx.recv()",
         "peer_failure_rx.recv()",
         "keepalive_rtt_rx.recv()",
-        "loe_watch_rx.changed()",
+        "gsm_watch_rx.changed()",
+        "reselect.requested()",
     ] {
+        assert!(src[clock..].contains(later), "{later} is a later arm");
         assert!(
             !before.contains(later),
             "{later} is polled before the slot clock arm"
         );
     }
+}
+
+/// The reprocess arm comes before the fetched-block arm: in this `biased` select
+/// it would otherwise wait for as long as blocks keep coming, and the blocks the
+/// LoE deferred with it.
+#[test]
+fn the_reselect_arm_precedes_the_fetched_block_arm_in_the_run_loop() {
+    let src = include_str!("mod.rs");
+    let marker = "_ = reselect.requested() =>";
+    assert_eq!(src.matches(marker).count(), 1, "one ungated reselect arm");
+    let reselect = src.find(marker).expect("the reselect arm");
+    let clock = src
+        .find("slot_clock.slot_rx.changed()")
+        .expect("the slot clock arm");
+    let blocks = src
+        .find("Some(fetched) = fetched_blocks_rx.recv() =>")
+        .expect("the fetched-block arm");
+    assert!(clock < reselect && reselect < blocks);
 }
 
 /// The clock is its own task: the run loop never awaits `ForgeClock::next_wake`

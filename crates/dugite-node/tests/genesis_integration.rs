@@ -82,6 +82,7 @@ fn spawn_governor(
         chain_db,
         era_history,
         loe.clone(),
+        Arc::default(),
         None,
         event_rx,
         snapshot_tx,
@@ -95,6 +96,7 @@ async fn drive_to_syncing(event_tx: &mpsc::Sender<GsmEvent>, snap: &watch::Recei
         .send(GsmEvent::SyncStatus {
             active_blp_count: 5,
             selection_block_no: 0,
+            selection_hash: None,
             tip_age_secs: 9_999,
         })
         .await

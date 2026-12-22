@@ -178,9 +178,8 @@ pub fn candidate_from_immutable_tip(
 ///       Compose immutableTipSuffixes
 /// ```
 ///
-/// The degenerate zero-candidate case ("losing all peers effectively
-/// disables the LoE constraint") is handled by the CALLER — `LoeState::
-/// SelectionTip` — because this function has no view of the selection.
+/// With no candidates the prefix is empty: the LoE is the empty fragment at the
+/// immutable tip.
 pub fn shared_candidate_prefix(
     imm_tip: Option<(u64, [u8; 32])>,
     peers: &[(SocketAddr, CandidateFragment)],
