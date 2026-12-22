@@ -337,6 +337,8 @@ fn an_answered_query_frees_its_slot() {
             soft_limit: 1,
             delay: 0.0,
         });
+        // The attempts below all come from one address.
+        config.per_ip_rate_limit_n2n = 1000;
     };
     with_node("query_slot", one_slot, |node| async move {
         let magic = node.magic as u32;
@@ -348,17 +350,23 @@ fn an_answered_query_frees_its_slot() {
         )
         .await;
         assert_reply(receive(&mut querier).await, QUERY_REPLY);
-        // The node frees the slot just after it has written the reply.
-        tokio::time::sleep(Duration::from_millis(500)).await;
-
-        let mut other = TcpStream::connect(node.n2n).await.unwrap();
-        send(
-            &mut other,
-            HANDSHAKE,
-            &proposal(&[(14, n2n_data(magic, false))]),
-        )
-        .await;
-        assert_reply(receive(&mut other).await, ACCEPT);
+        // The node frees the slot just after it has written the reply, so an
+        // attempt or two may still find it taken. A slot held for the querier's
+        // 20 s is not free by the limit.
+        let proposal = proposal(&[(14, n2n_data(magic, false))]);
+        let start = Instant::now();
+        let reply = loop {
+            let mut other = TcpStream::connect(node.n2n).await.unwrap();
+            // A refused connection may be closed before we have sent.
+            let _ = other.write_all(&frame(HANDSHAKE, &proposal)).await;
+            match receive(&mut other).await {
+                Err(_) if start.elapsed() < Duration::from_secs(8) => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                reply => break reply,
+            }
+        };
+        assert_reply(reply, ACCEPT);
         assert!(
             open_after(&mut querier, Duration::from_millis(100)).await,
             "the close is the querier's for 20 s"

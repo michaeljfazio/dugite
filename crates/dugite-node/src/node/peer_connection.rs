@@ -887,11 +887,10 @@ impl PeerConnection {
         };
 
         // #880: a query-mode handshake enumerated our versions (we already sent
-        // MsgQueryReply) and the peer closes — no mini-protocols run on it, so
-        // drop the connection instead of spinning up protocol tasks against a
-        // socket the peer is closing.
+        // MsgQueryReply) and the peer closes, for which it has 20 s: no
+        // mini-protocols run on it.
         if handshake_result.query {
-            info!(%addr, "N2N query-mode handshake — closing connection (no protocols)");
+            info!(%addr, "N2N version query answered, no protocols run; leaving the close to the peer for up to 20 s");
             reply_written(&replied, &server_cancel).await;
             return Err(PeerConnectionError::Queried(
                 addr,
