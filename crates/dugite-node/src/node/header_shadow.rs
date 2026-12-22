@@ -65,6 +65,7 @@ use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
 use super::header_check::{
     extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, Prepared, Wait,
 };
+use super::invalid_blocks::InvalidBlocks;
 use crate::metrics::NodeMetrics;
 
 /// Checks waiting for the thread.
@@ -228,6 +229,7 @@ pub(crate) struct HeaderShadow {
     /// Marked changed by every [`Self::publish`].
     changed: tokio::sync::watch::Sender<()>,
     slot_times: Option<SlotTimes>,
+    invalid_blocks: InvalidBlocks,
 }
 
 /// What gives a slot its time.
@@ -347,7 +349,18 @@ impl HeaderShadow {
             queue: OnceLock::new(),
             changed: tokio::sync::watch::Sender::new(()),
             slot_times: None,
+            invalid_blocks: InvalidBlocks::default(),
         }
+    }
+
+    /// The blocks chain selection knows to be invalid.
+    pub(crate) fn with_invalid_blocks(mut self, blocks: InvalidBlocks) -> Self {
+        self.invalid_blocks = blocks;
+        self
+    }
+
+    pub(crate) fn invalid_blocks(&self) -> InvalidBlocks {
+        Arc::clone(&self.invalid_blocks)
     }
 
     /// Without the times no header is held to our clock: only a node without a

@@ -3364,6 +3364,11 @@ impl ConnectionLifecycleManager {
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
                 info!(%addr, "chainsync task started");
+                let turned_invalid = super::invalid_blocks::chain_turned_invalid(
+                    header_shadow.invalid_blocks(),
+                    peer_registry.clone(),
+                    addr,
+                );
                 // `cancel` drops the client where it stands, for a connection
                 // that is closed; `clean_end.stop` lets it get to its `Done`
                 // state.
@@ -3420,6 +3425,8 @@ impl ConnectionLifecycleManager {
                         debug!(%addr, "chainsync task cancelled");
                         return ClientProtocolOutcome::Ended;
                     }
+                    // Drops the client in the middle of whatever it does.
+                    e = turned_invalid => Err(e),
                     r = run => r
                 };
                 match result {
@@ -3437,6 +3444,8 @@ impl ConnectionLifecycleManager {
                         }
                     }
                     Err(e) => {
+                        // Not done yet when the client was dropped.
+                        candidate_chains.write().await.remove(&addr);
                         warn!(%addr, error = %e, "chainsync task failed");
                         return ClientProtocolOutcome::Failed(e.to_string());
                     }

@@ -870,3 +870,94 @@ async fn a_header_with_a_wrong_number_is_refused_after_the_wait() {
     );
     server.abort();
 }
+
+/// A header on a block known to be invalid ends the session (`checkKnownInvalid`,
+/// `Client.hs` L1652). The tip itself may be invalid, and so may a block that only we
+/// could not apply.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_on_an_invalid_block_ends_the_session() {
+    use dugite_storage::InvalidCause::{self, Block, Ours};
+    for (marked, cause, taken) in [
+        (0, Block, 1),
+        (0, Ours, 3),
+        (1, Block, 2),
+        // The last one is the tip.
+        (2, Block, 3),
+    ] as [(usize, InvalidCause, usize); 4]
+    {
+        let case = format!("{marked} {cause:?}");
+        let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+        let tip = late_tip(&mut h).await;
+        let headers = honest_chain(&h, tip).await.0[..3].to_vec();
+        let mut lc = manager(&h, tip.0).await;
+        let addr: SocketAddr = "127.0.0.1:39831".parse().unwrap();
+        let blocks = h.node.header_shadow.invalid_blocks();
+        let hash = Hash32::from_bytes(headers[marked].1);
+        blocks.write().await.insert_for(hash, "test".into(), cause);
+
+        // One header at a time, so that the rule for the next header is what ends it.
+        let pace = Arc::new(tokio::sync::Semaphore::new(0));
+        let registry = lc.peer_registry.clone();
+        let (server, task, cancel) = start_paced(&mut lc, addr, tip, headers.clone(), pace.clone());
+        let mut state = None;
+        eventually("the peer registers", || {
+            state = registry.get(&addr);
+            state.is_some()
+        })
+        .await;
+        let state = state.unwrap();
+        for n in 1..=headers.len() {
+            pace.add_permits(1);
+            eventually("the header is taken or refused", || {
+                state.fragment_snapshot().len() == n || task.is_finished()
+            })
+            .await;
+        }
+        assert_eq!(state.fragment_snapshot().len(), taken, "{case}");
+        assert_eq!(task.is_finished(), taken < 3, "{case}");
+        cancel.cancel();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let outcome = outcome.expect("it ends when asked").expect("no panic");
+        let failed = matches!(outcome, ClientProtocolOutcome::Failed(_));
+        assert_eq!(failed, taken < 3, "{case}: {outcome:?}");
+        server.abort();
+    }
+}
+
+/// A block of the peer's chain is found to be invalid while the peer has nothing more
+/// to send (`invalidBlockRejector`, `Client.hs` L2103). Only the tip is exempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_found_invalid_later_ends_the_sessions_that_have_it() {
+    use dugite_storage::InvalidCause::{Block, Ours};
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let headers = honest_chain(&h, tip).await.0[..3].to_vec();
+    let mut lc = manager(&h, tip.0).await;
+    let addr: SocketAddr = "127.0.0.1:39841".parse().unwrap();
+    let registry = lc.peer_registry.clone();
+    let (server, task, _cancel) = start(&mut lc, addr, tip, headers.clone());
+    eventually("the chain is taken in", || {
+        registry.get(&addr).is_some_and(|p| p.is_idling())
+    })
+    .await;
+    let blocks = h.node.header_shadow.invalid_blocks();
+    for (at, cause) in [(2, Block), (1, Ours)] {
+        let hash = Hash32::from_bytes(headers[at].1);
+        blocks.write().await.insert_for(hash, "test".into(), cause);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!task.is_finished(), "{at} {cause:?}");
+    }
+    let hash = Hash32::from_bytes(headers[0].1);
+    blocks.write().await.insert_for(hash, "test".into(), Block);
+    let outcome = tokio::time::timeout(Duration::from_secs(20), task).await;
+    let outcome = outcome.expect("the session ends").expect("no panic");
+    assert!(
+        matches!(outcome, ClientProtocolOutcome::Failed(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        !lc.candidate_chains.read().await.contains_key(&addr),
+        "nothing is fetched from it any more"
+    );
+    server.abort();
+}

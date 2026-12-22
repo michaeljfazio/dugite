@@ -5330,6 +5330,7 @@ pub(crate) async fn chainsync_client_task(
     let mut peer_headers = PeerHeaderChain::new(chain_db.read().await.genesis_parents());
     seed_peer_headers(&mut peer_headers, &chain_db, &our_part, byron_epoch_length).await;
     drop(our_part);
+    let invalid_blocks = header_shadow.invalid_blocks();
     let mut shadow =
         super::header_shadow::PeerShadow::new(header_shadow, &consensus_seed, peer_addr);
     let tips = super::header_wait::Tips {
@@ -5668,6 +5669,24 @@ pub(crate) async fn chainsync_client_task(
                         // (L1455, L1464).
                         peer_state.on_message_received();
 
+                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header at slot {slot} whose \
+                                 parent cannot be read; disconnecting"
+                            ));
+                        };
+                        // A peer that builds on an invalid block has accepted it
+                        // (`checkKnownInvalid`, `Client.hs` L1652). The header's own hash
+                        // is not asked: its block can be on the way to the peer's check.
+                        let parent = dugite_primitives::hash::Hash32::from_bytes(facts.prev_hash);
+                        if let Some(reason) = invalid_blocks.read().await.refuted(&parent) {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent the header of slot {slot} on an \
+                                 invalid block ({}): {reason}; disconnecting",
+                                parent.to_hex()
+                            ));
+                        }
+
                         // Jumps come before the checks too, and go no further than the
                         // headers that passed them (`rollForward`, `Client.hs`
                         // L1502). While this header waits for our ledger, the ledger
@@ -5902,12 +5921,6 @@ pub(crate) async fn chainsync_client_task(
                         // the intersection or the last rollback point, is a
                         // protocol violation, and is refused before it can be
                         // fetched, stored or counted by chain selection.
-                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
-                            return Err(anyhow::anyhow!(
-                                "ChainSync: {peer_addr} sent a header at slot {slot} whose \
-                                 parent cannot be read; disconnecting"
-                            ));
-                        };
                         if let Err(e) = peer_headers.roll_forward(&facts) {
                             return Err(anyhow::anyhow!(
                                 "ChainSync: {peer_addr} sent a header at slot {slot} that does \
