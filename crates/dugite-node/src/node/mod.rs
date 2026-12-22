@@ -1535,6 +1535,10 @@ pub struct Node {
     /// settle, so the real startup sequence can be driven without the network.
     #[cfg(test)]
     pub(crate) stop_run_after_replay_for_test: bool,
+    /// Test seam: called once by `run` itself, on its own task, after the
+    /// startup replay.
+    #[cfg(test)]
+    pub(crate) in_run_for_test: Option<Box<dyn FnOnce() + Send + Sync>>,
     /// Test hook: skip the block-number continuity check against the ledger
     /// tip. A test probing for a leader slot of a block that extends some
     /// OTHER parent than the tip (a competing fork) needs the rest of the
@@ -1971,6 +1975,29 @@ fn halt_for_storage_failure(halt: &watch::Sender<Option<String>>, failure: &Stor
     };
     if halt_node(halt, format!("storage failure: {failure}. {remedy}")) {
         error!("STORAGE HALT: {failure}. Shutting down. {remedy}");
+    }
+}
+
+/// See [`Node::halt_on_store_failure`].
+fn halt_for_store_failure(
+    halt: &watch::Sender<Option<String>>,
+    failure: &dugite_ledger::UtxoStoreFailure,
+) {
+    let cause = if failure.disk_full {
+        "The disk that holds the database is full: free some space and restart the node."
+    } else if failure.out_of_file_handles {
+        "No file handle was left. Raise the limit on open files (`ulimit -n` in the shell that \
+         starts the node, `LimitNOFILE=` in a systemd unit) and restart the node."
+    } else {
+        "Check the disk and its permissions, and restart the node."
+    };
+    let reason = format!(
+        "{failure}. {cause} The start restores the store from the snapshot saved with the ledger \
+         snapshot it uses, and applies the blocks after it again. If the node stops here again, \
+         re-import with `dugite-node mithril-import`."
+    );
+    if halt_node(halt, reason.clone()) {
+        error!("UTXO STORE HALT: {reason} Shutting down.");
     }
 }
 
@@ -3282,6 +3309,9 @@ impl Node {
         let initial_tip_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(initial_tip_slot);
 
+        // Before the store is used by anything but this function.
+        let ledger_halt = watch::channel(None).0;
+        Self::halt_on_store_failure(&mut ledger, &ledger_halt);
         let ledger_state = Arc::new(RwLock::new(ledger));
 
         let mut consensus = if let Some(ref genesis) = shelley_genesis {
@@ -3823,12 +3853,14 @@ impl Node {
             shutdown_rx_for_flush: None,
             peer_failure_rx: None,
             peer_failure_tx: None,
-            ledger_halt: watch::channel(None).0,
+            ledger_halt,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
             #[cfg(test)]
             skip_era_checks_for_test: false,
             #[cfg(test)]
             stop_run_after_replay_for_test: false,
+            #[cfg(test)]
+            in_run_for_test: None,
             #[cfg(test)]
             skip_block_no_check_for_test: false,
             #[cfg(test)]
@@ -4430,7 +4462,25 @@ impl Node {
         }
     }
 
+    /// Run the node until it is told to stop.
+    ///
+    /// A failure of the UTxO store unwinds as a panic out of whatever used the
+    /// store. In a task that ends the task, and the halt it has set ends the
+    /// run; here it is turned into the same error, so the process exits with
+    /// the reason and saves nothing.
     pub async fn run(&mut self) -> Result<()> {
+        use futures::FutureExt;
+        let ran = std::panic::AssertUnwindSafe(self.run_until_stopped())
+            .catch_unwind()
+            .await;
+        match (ran, self.ledger_halted()) {
+            (Ok(result), _) => result,
+            (Err(_), Some(reason)) => Err(anyhow::anyhow!(reason)),
+            (Err(panic), None) => std::panic::resume_unwind(panic),
+        }
+    }
+
+    async fn run_until_stopped(&mut self) -> Result<()> {
         // cardano-node's notices for a peer snapshot that ledger peers being
         // off makes it ignore (cardano-node 11.2.4 `TopologyP2P.hs`
         // `readTopologyFile` L71-88); `checked_peer_snapshot` does the ignoring.
@@ -4720,6 +4770,10 @@ impl Node {
         self.settle_chain_db_with_ledger(&shutdown_rx).await;
         if let Some(reason) = self.ledger_halted() {
             return Err(anyhow::anyhow!("halted after startup replay: {reason}"));
+        }
+        #[cfg(test)]
+        if let Some(call) = self.in_run_for_test.take() {
+            call();
         }
         #[cfg(test)]
         if self.stop_run_after_replay_for_test {
@@ -7898,7 +7952,8 @@ impl Node {
     /// down instead lets the next start recover from the newest ledger
     /// snapshot that pairs with a UTxO store snapshot, the way Haskell's
     /// LedgerDB initialises from a snapshot. `remedy` says what the operator
-    /// can do if that start cannot recover either.
+    /// can do if that start cannot recover either. The first reason to halt is
+    /// the one `run` returns: what follows can be a consequence of it.
     pub(crate) fn halt_ledger(&self, reason: &str, remedy: &str) {
         halt_for_ledger(&self.ledger_halt, reason, remedy);
     }
@@ -7930,6 +7985,22 @@ impl Node {
                 }
             }
         });
+    }
+
+    /// Stop the node at the first failure of the ledger's UTxO store, whatever
+    /// used it: the apply path, a snapshot, a replay, a query or the mempool.
+    ///
+    /// cardano-node does the same: a file system error is `shutdownNode` in
+    /// ouroboros-consensus `Node/RethrowPolicy.hs`, and in a background thread
+    /// it reaches the main thread through `forkLinkedThread`.
+    fn halt_on_store_failure(
+        ledger: &mut dugite_ledger::LedgerState,
+        halt: &watch::Sender<Option<String>>,
+    ) {
+        if let Some(store) = ledger.utxo.utxo_set.store_mut() {
+            let halt = halt.clone();
+            store.on_failure(move |failure| halt_for_store_failure(&halt, failure));
+        }
     }
 
     /// Halt the node when the ledger is behind the ChainDB tip and does not move
@@ -14609,6 +14680,8 @@ mod set_repeat_tests;
 mod start_point_tests;
 #[cfg(test)]
 mod startup_replay_tests;
+#[cfg(test)]
+mod store_failure_tests;
 #[cfg(test)]
 mod stored_header_tests;
 #[cfg(test)]

@@ -34,6 +34,7 @@ pub(crate) mod cache;
 pub(crate) mod compaction;
 pub(crate) mod config;
 pub(crate) mod error;
+pub(crate) mod fault;
 pub(crate) mod fence;
 pub(crate) mod key;
 pub(crate) mod level;

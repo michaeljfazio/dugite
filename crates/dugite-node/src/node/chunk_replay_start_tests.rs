@@ -371,3 +371,30 @@ async fn ledger_at_the_last_chunk_block_applies_nothing() {
     assert!(counts.skipped >= 1);
     assert_eq!(h.ledger_tip_point().await, tip);
 }
+
+/// The replay task panics, here because its UTxO store cannot be read. Its
+/// ledger can hold part of a block, so the node halts instead of going on with
+/// it, and writes no snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replay_that_panics_halts() {
+    let raw = preprod_byron_era();
+    let store_dir = tempfile::tempdir().unwrap();
+    let mut ledger = preprod_ledger_at_genesis_ebb(&raw[0]);
+    assert!(ledger.utxo.utxo_set.len() > 0, "control: genesis outputs");
+    let store = dugite_ledger::UtxoStore::open(store_dir.path()).unwrap();
+    ledger.attach_utxo_store(store).unwrap();
+    ledger.save_utxo_snapshot().unwrap();
+    for e in std::fs::read_dir(store_dir.path().join("active")).unwrap() {
+        std::fs::File::create(e.unwrap().path()).unwrap();
+    }
+    let h = byron_harness(ledger).await;
+    let chunks = tempfile::tempdir().unwrap();
+    write_chunks(chunks.path(), &raw);
+    let snapshots_before = ledger_snapshot_files(&h);
+
+    replay(&h, chunks.path()).await;
+
+    let halted = h.node.ledger_halted().expect("the replay must halt");
+    assert!(halted.contains("in the middle of its work"), "{halted}");
+    assert_eq!(ledger_snapshot_files(&h), snapshots_before);
+}

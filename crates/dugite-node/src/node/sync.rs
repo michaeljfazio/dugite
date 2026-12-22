@@ -2173,7 +2173,13 @@ impl Node {
             Err(e) => (Err(e), ChunkReplayCounts::default()),
         };
         match result {
-            Err(e) => error!("Chunk-file replay task panicked: {e}"),
+            // The panic can have left part of a block in the ledger. After a
+            // failure of the UTxO store the node is halting for that already.
+            Err(e) if self.ledger_halted().is_none() => self.halt_ledger(
+                &format!("The startup chunk replay stopped in the middle of its work: {e}."),
+                "Restart the node: it starts again from the newest snapshot pair.",
+            ),
+            Err(_) => {}
             // A block that does not reapply, or a ledger tip the chunk files
             // do not hold: the ledger cannot be brought to the chain's tip.
             Ok(Err(e)) if e.downcast_ref::<ChunkReplayHalt>().is_some() => {
