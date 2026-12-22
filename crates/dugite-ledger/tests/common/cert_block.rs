@@ -358,7 +358,7 @@ fn drep_unregistration(i: u32) -> Transaction {
 /// One transaction of each kind, by submitter `i`.
 pub type Kind = (&'static str, fn(u32) -> Transaction);
 
-pub const KINDS: [Kind; 15] = [
+pub const KINDS: [Kind; 16] = [
     ("payment", |i| tx(i, &[], 0, |_| {})),
     ("withdrawal", |i| {
         tx(i, &[], REWARD as i64, |b| {
@@ -410,8 +410,17 @@ pub const KINDS: [Kind; 15] = [
             b.proposal_procedures = vec![proposal(new_member(100 + i))]
         })
     }),
+    ("pool registration", |i| {
+        let operator = 1_000_000 + i;
+        certs(
+            i,
+            &[operator],
+            -(DEPOSIT as i64),
+            vec![pool(operator, vrf(operator))],
+        )
+    }),
     ("pool re-registration", |i| {
-        certs(i, &[], 0, vec![pool(i, vrf(1_000_000 + i))])
+        certs(i, &[], 0, vec![pool(i, vrf(2_000_000 + i))])
     }),
     ("pool retirement", |i| {
         let pool_hash = key_hash(i);
