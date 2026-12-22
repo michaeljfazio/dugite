@@ -2592,6 +2592,32 @@ impl ConnectionLifecycleManager {
         }
     }
 
+    /// A protocol task's report about its peer: the failure is recorded, and the
+    /// peer's connections are closed.
+    ///
+    /// They are closed for a `Slow` failure too, not just a `ProtocolFault`.
+    /// While a connection stays in the map, `has_connection` keeps the governor
+    /// from dialling the peer again, even after its backoff.
+    pub(crate) async fn peer_reported(
+        &mut self,
+        addr: SocketAddr,
+        kind: PeerFailureKind,
+        peer_manager: &mut NodePeerManager,
+    ) {
+        // `Unsuitable` is routine on public networks (cardano-node traces it at
+        // `Notice`).
+        if kind == PeerFailureKind::Unsuitable {
+            info!(%addr, ?kind, "peer reported unsuitable by protocol task (intersection only at genesis) — demoting for backoff");
+        } else {
+            warn!(%addr, ?kind, "peer reported as failed by protocol task");
+        }
+        peer_manager.peer_failed(&addr);
+        if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
+            // Not connected any more — bookkeeping only.
+            debug!(%addr, ?kind, error = %e, "peer-failure teardown: no live connection");
+        }
+    }
+
     /// Remove dead connections whose mux has terminated.
     ///
     /// Checks `is_alive()` on every connection and removes any that have died
@@ -7621,6 +7647,11 @@ pub(crate) mod tests {
 
     /// A lifecycle manager whose ChainSync client runs on these stores and
     /// peer registry, with security parameter `k` and the LoE on or off.
+    /// Whether there is a candidate chain of `addr` to select from.
+    pub(crate) async fn has_candidate(lc: &ConnectionLifecycleManager, addr: SocketAddr) -> bool {
+        lc.candidate_chains.read().await.contains_key(&addr)
+    }
+
     pub(crate) fn lifecycle_on(
         chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
         ledger_state: Arc<RwLock<dugite_ledger::LedgerState>>,
@@ -7632,6 +7663,9 @@ pub(crate) mod tests {
         mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     ) {
         let (mut lc, failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+        lc.block_provider = Arc::new(super::super::serve::ChainDBBlockProvider {
+            chain_db: chain_db.clone(),
+        });
         lc.chain_db = chain_db;
         lc.ledger_state = ledger_state;
         lc.peer_registry = peer_registry;

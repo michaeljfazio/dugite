@@ -806,4 +806,48 @@ mod tests {
             "{result:?}"
         );
     }
+
+    /// Told to terminate, the client still answers what it is asked, and ends
+    /// the protocol on the next blocking `MsgRequestTxIds`, the only state in
+    /// which it may (`TxSubmission/Outbound.hs` L158-172).
+    #[tokio::test]
+    async fn a_terminated_client_ends_on_a_blocking_request() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let source = MockTxSource {
+            tx_ids: vec![],
+            txs: vec![],
+        };
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let request = |blocking| {
+            Bytes::from(encode_message(&TxSubmissionMessage::MsgRequestTxIds {
+                blocking,
+                ack_count: 0,
+                req_count: 3,
+            }))
+        };
+        let remote = async {
+            let mut next = async || {
+                let (_, _, msg) = egress_rx.recv().await.expect("egress open");
+                decode_message(&msg).unwrap()
+            };
+            assert!(matches!(next().await, TxSubmissionMessage::MsgInit));
+            ingress_tx.send(request(false)).await.unwrap();
+            assert!(matches!(
+                next().await,
+                TxSubmissionMessage::MsgReplyTxIds(ids) if ids.is_empty()
+            ));
+            ingress_tx.send(request(true)).await.unwrap();
+            assert!(matches!(next().await, TxSubmissionMessage::MsgDone));
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                TxSubmissionClient::run(&mut channel, &source, &cancel),
+                remote
+            )
+        })
+        .await
+        .expect("the client ends");
+        result.unwrap();
+    }
 }
