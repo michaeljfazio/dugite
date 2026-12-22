@@ -913,10 +913,9 @@ impl LedgerState {
     ///
     /// Rejects snapshots larger than [`MAX_SNAPSHOT_SIZE`] to prevent OOM.
     ///
-    /// Supports three formats:
-    /// - **Versioned (v1+):** `DUGT` + version byte + 32-byte checksum + data
-    /// - **Legacy with checksum:** `DUGT` + 32-byte checksum + data (no version byte)
-    /// - **Legacy raw:** plain bincode without any header
+    /// The one format it reads is `DUGT` + version byte + 32-byte checksum + data, at the
+    /// current `SNAPSHOT_VERSION`. A file of another version is quarantined; one without that
+    /// header is left in place. Either way the result is an error.
     pub fn load_snapshot(path: &Path) -> Result<Self, LedgerError> {
         let raw = std::fs::read(path)
             .map_err(|e| LedgerError::EpochTransition(format!("Failed to read snapshot: {e}")))?;

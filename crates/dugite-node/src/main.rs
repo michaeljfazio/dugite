@@ -3281,6 +3281,30 @@ mod conway_gov_shape_tests {
 }
 
 #[cfg(test)]
+mod stake_snapshot_dump_tests {
+    /// The dump shows a pool's metadata hash as registered, whatever its length.
+    #[test]
+    fn a_pool_metadata_hash_is_dumped_as_registered() {
+        let mut state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+        let (pool, mut reg) = {
+            let (pool, reg) = state.certs.pool_params.iter().next().expect("a pool");
+            (*pool, reg.clone())
+        };
+        let mark = state.epochs.snapshots.mark.as_mut().expect("a mark");
+        for len in [0usize, 20, 31, 33] {
+            reg.metadata_url = Some("https://p.example".to_string());
+            reg.metadata_hash = Some(vec![0xab; len]);
+            mark.pool_params = std::sync::Arc::new([(pool, reg.clone())].into());
+            let dump = super::serialize_stake_snapshot("mark", mark, None);
+            assert_eq!(
+                dump["poolParams"][hex::encode(pool.as_bytes())]["metadata"],
+                serde_json::json!({ "url": "https://p.example", "hash": "ab".repeat(len) }),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod digest_tests {
     use super::digest_of_map;
 
