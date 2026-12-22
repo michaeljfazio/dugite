@@ -39,6 +39,8 @@
 //! verbatim into the message; the decoder captures the corresponding sub-value.
 
 pub mod client;
+#[cfg(test)]
+mod first_rollback_tests;
 pub mod jumping;
 pub(crate) mod serve_core;
 pub mod server;
