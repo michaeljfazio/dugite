@@ -879,7 +879,7 @@ fn chunk_size_on_disk(dir: &Path, chunk: u64) -> io::Result<u64> {
     Ok(std::fs::metadata(chunk_file(dir, chunk, "chunk"))?.len())
 }
 
-fn remove_if_there(path: &Path) -> io::Result<()> {
+pub(crate) fn remove_if_there(path: &Path) -> io::Result<()> {
     change()?;
     match std::fs::remove_file(path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -1187,10 +1187,8 @@ mod tests {
         assert_holds(&open(dir.path()).unwrap(), &chain, 4);
     }
 
-    /// If the marker cannot be removed after a failure, the operator is told to do it:
-    /// with it, the next start would not look for the damage.
-    #[test]
-    fn a_marker_that_cannot_be_removed_is_an_error_in_the_log() {
+    /// What `run` logs on this thread.
+    fn logged(run: impl FnOnce()) -> String {
         #[derive(Clone, Default)]
         struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
         impl std::io::Write for Log {
@@ -1202,29 +1200,62 @@ mod tests {
                 Ok(())
             }
         }
-        let (dir, chain) = stored(true);
-        let marker = dir.path().join(CLEAN_MARKER);
-        let db = open(dir.path()).unwrap();
-        // A directory is not removed as a file is.
-        std::fs::remove_file(&marker).unwrap();
-        std::fs::create_dir(&marker).unwrap();
-        damage(dir.path(), &chain, 4);
         let log = Log::default();
         let writer = log.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            assert_eq!(db.get_block(&chain[4].hash), None);
-        });
-        let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        tracing::subscriber::with_default(subscriber, run);
+        let bytes = log.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    /// Stored blocks that are gone with the data of the last chunk are named as a loss.
+    #[test]
+    fn blocks_lost_with_an_empty_last_chunk_are_an_error_in_the_log() {
+        let (dir, chain) = stored(true);
+        std::fs::write(chunk_file(dir.path(), 4, "chunk"), b"").unwrap();
+        let log = logged(|| drop(open(dir.path()).unwrap()));
         let line = log
             .lines()
-            .find(|l| l.contains("clean marker cannot be removed"))
+            .find(|l| l.contains("STORED BLOCKS LOST"))
             .unwrap_or_else(|| panic!("{log}"));
-        assert!(line.contains("ERROR") && line.contains("Delete"), "{line}");
-        assert!(line.contains(&marker.display().to_string()), "{line}");
+        for part in ["ERROR", "blocks_lost=3", &chain[LEN - 3].hash.to_hex()] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+    }
+
+    /// If the marker cannot be removed after a failure, the operator is told to do it:
+    /// with it, the next start would not look for the damage.
+    #[test]
+    fn a_marker_that_cannot_be_removed_is_an_error_in_the_log() {
+        let (dir, chain) = stored(true);
+        let marker = dir.path().join(CLEAN_MARKER);
+        let mut db = open(dir.path()).unwrap();
+        // A directory is not removed as a file is.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        damage(dir.path(), &chain, 4);
+        let log = logged(|| {
+            assert_eq!(db.get_block(&chain[4].hash), None);
+            // The stop tries again.
+            db.flush().unwrap();
+        });
+        let lines: Vec<&str> = log
+            .lines()
+            .filter(|l| l.contains("clean marker cannot be removed"))
+            .collect();
+        assert_eq!(lines.len(), 2, "{log}");
+        for line in lines {
+            assert!(line.contains("ERROR") && line.contains("Delete"), "{line}");
+            assert!(line.contains(&marker.display().to_string()), "{line}");
+        }
+        // It can be removed now, and the stop does.
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        db.flush().unwrap();
+        assert!(!marker.exists());
     }
 
     /// The same when blocks were appended before the failure: the stop writes nothing,
@@ -1488,8 +1519,9 @@ mod tests {
             FAIL_CHANGE.with(|f| *f.borrow_mut() = None);
             opened.is_err()
         };
+        const MISSING_AFTER_CLEAN_STOP: &str = "a missing chunk after a clean stop";
         type Harm = fn(&Path, &[Stored]);
-        let harms: [(&str, usize, i32, Harm); 5] = [
+        let harms: [(&str, usize, i32, Harm); 6] = [
             (
                 "the first block of the chain",
                 0,
@@ -1508,6 +1540,9 @@ mod tests {
             ("a missing chunk", 6, libc::ENOSPC, |dir, _| {
                 std::fs::remove_file(chunk_file(dir, 2, "chunk")).unwrap()
             }),
+            (MISSING_AFTER_CLEAN_STOP, 6, libc::EIO, |dir, _| {
+                std::fs::remove_file(chunk_file(dir, 2, "chunk")).unwrap()
+            }),
             (
                 "a block and an older index",
                 7,
@@ -1519,8 +1554,9 @@ mod tests {
             ),
         ];
         for (n, (what, kept, code, harm)) in harms.into_iter().enumerate() {
-            let every_second = n == 4;
-            let (harmed, chain) = stored(false);
+            let every_second = n == 5;
+            let clean = what == MISSING_AFTER_CLEAN_STOP;
+            let (harmed, chain) = stored(clean);
             harm(harmed.path(), &chain);
             let harmed = files(harmed.path());
             let copy = || {
@@ -1536,7 +1572,9 @@ mod tests {
                 loop {
                     let dir = copy();
                     assert!(interrupted(dir.path(), first, code), "control");
-                    assert!(!dir.path().join(CLEAN_MARKER).exists());
+                    // The marker goes with the first change.
+                    let has_marker = dir.path().join(CLEAN_MARKER).exists();
+                    assert_eq!(has_marker, clean && first == 0, "{what}: {first}");
                     let again = interrupted(dir.path(), second, code);
                     let mut db = open(dir.path()).unwrap();
                     assert_holds(&db, &chain, kept);
@@ -1741,6 +1779,56 @@ mod tests {
         }
     }
 
+    /// The same for what a start with the marker does to the last chunk alone, also if
+    /// it is interrupted: a chunk without its index is set aside, an empty one goes.
+    #[test]
+    fn the_marker_goes_before_the_last_chunk() {
+        type Harm = fn(&Path);
+        let harms: [(&str, usize, Harm); 3] = [
+            ("no index", LEN - 3, |dir| {
+                std::fs::remove_file(chunk_file(dir, 4, "secondary")).unwrap()
+            }),
+            ("no data", LEN - 3, |dir| {
+                std::fs::write(chunk_file(dir, 4, "chunk"), b"").unwrap()
+            }),
+            ("an empty new chunk", LEN, |dir| {
+                std::fs::write(chunk_file(dir, 5, "chunk"), b"").unwrap()
+            }),
+        ];
+        for (what, kept, harm) in harms {
+            for interrupted in [false, true] {
+                let (dir, chain) = stored(true);
+                harm(dir.path());
+                let marker = dir.path().join(CLEAN_MARKER);
+                let before = files(dir.path());
+                assert!(marker.exists(), "control");
+                if interrupted {
+                    FAIL_CHANGE.with(|f| *f.borrow_mut() = Some((0, libc::EIO)));
+                    let opened = open(dir.path());
+                    FAIL_CHANGE.with(|f| *f.borrow_mut() = None);
+                    assert!(opened.is_err(), "{what}: an error ends the start");
+                    assert!(!marker.exists(), "{what}: the marker went first");
+                    let mut left = before.clone();
+                    left.remove(CLEAN_MARKER);
+                    let mut now = files(dir.path());
+                    now.retain(|name, _| left.contains_key(name));
+                    assert!(now == left, "{what}: nothing else was changed");
+                }
+                // Without the marker, the full check cuts only what nothing vouches for.
+                let set_aside = what == "no index" && !interrupted;
+                let kept = if what == "no index" && interrupted {
+                    LEN - 1
+                } else {
+                    kept
+                };
+                assert_holds(&open(dir.path()).unwrap(), &chain, kept);
+                assert!(!marker.exists(), "{what}");
+                let orphan = dir.path().join("00004.chunk.orphaned");
+                assert_eq!(orphan.exists(), set_aside, "{what}");
+            }
+        }
+    }
+
     /// The first block must follow the genesis of the configured network. If not,
     /// this is another network's database: it is refused and left alone.
     #[test]
@@ -1827,7 +1915,7 @@ mod tests {
         let index = last.with_extension("secondary");
         type Harm = fn(&mut Vec<u8>, &mut Option<Vec<u8>>, &[Stored]);
         const TWO: usize = 2 * SECONDARY_ENTRY_SIZE;
-        let harms: [(&str, bool, Harm); 7] = [
+        let harms: [(&str, bool, Harm); 8] = [
             ("half a block", true, |d, _, c| {
                 d.extend_from_slice(&c[0].cbor[..500])
             }),
@@ -1854,6 +1942,12 @@ mod tests {
                 *i = None;
             }),
             ("no index", false, |_, i, _| *i = None),
+            ("the only block, and no index", false, |d, i, c| {
+                d.truncate(c[12].cbor.len());
+                let at = d.len() - 21;
+                d[at] ^= 1;
+                *i = None;
+            }),
         ];
         for (what, unfinished, harm) in harms {
             let (dir, chain) = stored(false);

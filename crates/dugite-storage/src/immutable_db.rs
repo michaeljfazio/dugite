@@ -30,7 +30,7 @@
 use crate::block_index::{BlockIndex, BlockLocation, InMemoryBlockIndex};
 use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
-use crate::immutable_validation::{shelley_body_check, validate, BodyCheck};
+use crate::immutable_validation::{remove_if_there, shelley_body_check, validate, BodyCheck};
 use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -60,9 +60,10 @@ pub enum ImmutableDBError {
     Io(#[from] std::io::Error),
     #[error("Malformed secondary index entry in chunk {chunk}: {reason}")]
     MalformedSecondaryEntry { chunk: u64, reason: String },
+    // Issues #926 and #928.
     #[error(
         "inconsistent chunk {chunk:05} in ImmutableDB: {reason}. Refusing to \
-         open with a hole below the tip (issues #926/#928) — restore the \
+         open with a hole below the tip — restore the \
          damaged chunk (e.g. `dugite-node mithril-import`) or remove the \
          damaged chunk files manually"
     )]
@@ -918,7 +919,7 @@ impl ImmutableDB {
                     warn!(
                         "ImmutableDB: unclean shutdown detected (no clean \
                          marker) — rebuilding mmap block index from secondary \
-                         entries (#928)"
+                         entries"
                     );
                     None
                 } else if mmap_path.exists() {
@@ -1013,6 +1014,7 @@ impl ImmutableDB {
             }
             Some((meta_slot, meta_hash, meta_bn)) if total_blocks > 0 => {
                 let clamped_bn = recovered.unwrap_or(total_blocks);
+                // #928.
                 warn!(
                     meta_slot,
                     meta_hash = %meta_hash.to_hex(),
@@ -1022,7 +1024,7 @@ impl ImmutableDB {
                     clamped_block_no = clamped_bn,
                     block_no_recovered_by_decode = recovered.is_some(),
                     "ImmutableDB: tip.meta disagrees with the indexed chain — \
-                     preferring the indexed chain and rewriting tip.meta (#928)"
+                     preferring the indexed chain and rewriting tip.meta"
                 );
                 if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, clamped_bn) {
                     warn!(error = %e, "ImmutableDB: failed to rewrite clamped tip.meta");
@@ -1030,11 +1032,11 @@ impl ImmutableDB {
                 clamped_bn
             }
             Some(_) => {
-                // Stale tip.meta over an empty DB (everything reconciled
+                // #928: stale tip.meta over an empty DB (everything reconciled
                 // away): drop it so nothing downstream trusts it.
                 warn!(
                     "ImmutableDB: removing stale tip.meta over an empty \
-                     database (#928)"
+                     database"
                 );
                 let _ = fs::remove_file(dir.join("tip.meta"));
                 0
@@ -1273,12 +1275,13 @@ impl ImmutableDB {
                         .metadata()
                         .map(|m| m.len())
                         .unwrap_or(0);
+                    // #926.
                     warn!(
                         prev_chunk = prev,
                         prev_tip_hash = %Hash32::from_bytes(prev_tip_hash).to_hex(),
                         first_block_prev_hash = %Hash32::from_bytes(prev_hash).to_hex(),
                         "ImmutableDB: tail chunk does not chain onto the previous \
-                         chunk — quarantining the orphan island above the hole (#926)"
+                         chunk — quarantining the orphan island above the hole"
                     );
                     Self::quarantine_tail_chunk(
                         dir,
@@ -1394,9 +1397,7 @@ impl ImmutableDB {
             if chunk_len == 0 {
                 // Fresh artifact of a previous open — remove quietly so the
                 // chunk number is legitimately reusable.
-                let _ = fs::remove_file(&chunk_path);
-                let _ = fs::remove_file(&secondary_path);
-                let _ = fs::remove_file(&primary_path);
+                Self::remove_tail_chunk(dir, num)?;
                 return Ok(true);
             }
             Self::quarantine_tail_chunk(dir, num, chunk_len, "no secondary index")?;
@@ -1456,13 +1457,19 @@ impl ImmutableDB {
 
         if valid == 0 {
             if chunk_len == 0 {
-                let _ = fs::remove_file(&chunk_path);
-                let _ = fs::remove_file(&secondary_path);
-                let _ = fs::remove_file(&primary_path);
-                warn!(
+                let first = &secondary_data[..SECONDARY_ENTRY_SIZE];
+                error!(
                     chunk = num,
-                    "ImmutableDB: removed empty tail chunk with unverifiable index"
+                    blocks_lost = entries.len(),
+                    first_hash = %Hash32::from_bytes(
+                        first[16..48].try_into().expect("32 bytes")
+                    ),
+                    from_slot = read_be_u64(&first[48..56]),
+                    "ImmutableDB: STORED BLOCKS LOST. The data file of the last chunk is \
+                     empty, but its index names blocks. The chunk is removed, and the node \
+                     fetches the blocks from its peers again. Check the disk"
                 );
+                Self::remove_tail_chunk(dir, num)?;
                 return Ok(true);
             }
             Self::quarantine_tail_chunk(
@@ -1487,7 +1494,7 @@ impl ImmutableDB {
             chunk_len,
             truncated_tail_bytes = chunk_len.saturating_sub(data_end),
             "ImmutableDB: reconciling tail chunk — truncating to the verified \
-             prefix; dropped blocks will be re-fetched from peers (#926)"
+             prefix; dropped blocks will be re-fetched from peers"
         );
 
         remove_clean_marker(dir)?;
@@ -1504,11 +1511,11 @@ impl ImmutableDB {
         // The primary index no longer matches; remove it (rebuilt on the
         // next finalize/flush for the active chunk; historical interop
         // consumers reconstruct from the secondary).
-        let _ = fs::remove_file(&primary_path);
+        remove_if_there(&primary_path)?;
         Ok(false)
     }
 
-    /// Quarantine a tail chunk whose data cannot be served: rename the data
+    /// #926: quarantine a tail chunk whose data cannot be served: rename the data
     /// file out of the writer's namespace and drop its indexes.
     fn quarantine_tail_chunk(
         dir: &Path,
@@ -1524,12 +1531,23 @@ impl ImmutableDB {
             reason,
             orphan = %orphan_path.display(),
             "ImmutableDB: quarantining unservable tail chunk — data preserved, \
-             blocks will be re-fetched from peers (#926)"
+             blocks will be re-fetched from peers"
         );
         remove_clean_marker(dir)?;
+        // The data goes last: while it is there, the next start finishes this.
+        remove_if_there(&dir.join(format!("{num:05}.secondary")))?;
+        remove_if_there(&dir.join(format!("{num:05}.primary")))?;
         fs::rename(&chunk_path, &orphan_path)?;
-        let _ = fs::remove_file(dir.join(format!("{num:05}.secondary")));
-        let _ = fs::remove_file(dir.join(format!("{num:05}.primary")));
+        Ok(())
+    }
+
+    /// Remove the last chunk, whose data file is empty. That file goes last: while it
+    /// is there, the next start finishes this.
+    fn remove_tail_chunk(dir: &Path, num: u64) -> Result<(), ImmutableDBError> {
+        remove_clean_marker(dir)?;
+        for extension in ["secondary", "primary", "chunk"] {
+            remove_if_there(&dir.join(format!("{num:05}.{extension}")))?;
+        }
         Ok(())
     }
 
@@ -1628,22 +1646,27 @@ impl ImmutableDB {
                 if first {
                     warn!("{failure}");
                     *noted = Some(failure.clone());
-                    // Also if nothing was written: the next start has to look for
-                    // the damage. A read-only database is somebody else's.
-                    if self.is_writable() {
-                        if let Err(e) = remove_clean_marker(&self.dir) {
-                            error!(
-                                "ImmutableDB: the clean marker cannot be removed ({e}). Delete \
-                                 {} by hand, so that the next start checks every stored block",
-                                self.dir.join(CLEAN_MARKER).display()
-                            );
-                        }
-                    }
+                    self.remove_marker_after_failure();
                 }
                 first
             });
         }
         found
+    }
+
+    /// Also if nothing was written: the next start has to look for the damage.
+    fn remove_marker_after_failure(&self) {
+        // A read-only database is somebody else's.
+        if !self.is_writable() {
+            return;
+        }
+        if let Err(e) = remove_clean_marker(&self.dir) {
+            error!(
+                "ImmutableDB: the clean marker cannot be removed ({e}). Delete {} by hand, so \
+                 that the next start checks every stored block",
+                self.dir.join(CLEAN_MARKER).display()
+            );
+        }
     }
 
     /// Check if a block exists by header hash.
@@ -2667,6 +2690,8 @@ impl ImmutableDB {
     /// validates all of it (`ImmutableDB/Impl/State.hs`, `Node/Recovery.hs`).
     pub fn flush(&mut self) -> Result<(), ImmutableDBError> {
         if self.failure.borrow().is_some() {
+            // It is gone, unless the first try failed.
+            self.remove_marker_after_failure();
             return Ok(());
         }
 
