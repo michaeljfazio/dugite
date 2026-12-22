@@ -595,26 +595,19 @@ impl UtxoSet {
     /// which splits the key space into 256 chunks so peak memory stays
     /// bounded regardless of UTxO set size (#403).
     ///
-    /// # Returns
-    ///
-    /// The number of entries that could not be decoded and were therefore
-    /// dropped from the stream (always `0` for the in-memory backend, which
-    /// stores already-decoded values). A non-zero count means the on-disk
-    /// store is corrupt and this scan is INCOMPLETE — consensus-critical
-    /// callers that derive ledger state from the scan (stake distribution,
-    /// reserves) MUST fail rather than proceed on a partial set. See
-    /// [`UtxoStore::scan_all`](crate::utxo_store::UtxoStore::scan_all).
-    pub fn scan_all<F>(&self, mut f: F) -> usize
+    /// A store entry that cannot be read or decoded is a panic, never a scan
+    /// that lacks it: stake, reserves and answers are derived from this.
+    pub fn scan_all<F>(&self, mut f: F)
     where
         F: FnMut(&TransactionInput, &TransactionOutput),
     {
         if let Some(ref store) = self.store {
-            return store.scan_all(|input, output| f(&input, &output));
+            store.scan_all(|input, output| f(&input, &output));
+            return;
         }
         for (k, v) in &self.utxos {
             f(k, v);
         }
-        0
     }
 }
 
