@@ -1097,7 +1097,7 @@ async fn a_client_does_not_put_back_the_candidate_that_was_removed() {
     let next = slot(OUR_LEN) + 1;
     remote
         .send_chainsync(ChainSyncMessage::MsgRollForward {
-            header: header_at(OUR_LEN + 1, next),
+            header: header_at(OUR_LEN + 1, next, Some(*hash(OUR_LEN).as_bytes())).0,
             tip_slot: next + 9,
             tip_hash: [0x77; 32],
             tip_block_number: OUR_LEN + 10,

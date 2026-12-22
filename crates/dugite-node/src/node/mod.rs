@@ -14934,6 +14934,8 @@ mod header_shadow_tests;
 #[cfg(test)]
 mod idle_inbound_tests;
 #[cfg(test)]
+mod intersection_tests;
+#[cfg(test)]
 mod ledger_anchor_tests;
 #[cfg(test)]
 mod ledger_behind_watchdog_tests;

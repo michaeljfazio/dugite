@@ -7659,11 +7659,17 @@ pub(crate) mod tests {
     /// (`Decoder.hs` L375-376), so the header does not decode, while its slot and block number
     /// still read, which is what the ChainSync intake looks at first.
     fn babbage_header_for_chainsync(bad_signature: bool) -> Vec<u8> {
-        real_babbage_header(0, 5, bad_signature)
+        real_babbage_header(0, 5, None, bad_signature)
     }
 
-    /// The fixture's real Babbage header with its block number and slot replaced.
-    pub(super) fn real_babbage_header(block_no: u64, slot: u64, bad_signature: bool) -> Vec<u8> {
+    /// The fixture's real Babbage header with its block number, slot and parent
+    /// replaced. `None`: the first block of a chain.
+    pub(crate) fn real_babbage_header(
+        block_no: u64,
+        slot: u64,
+        parent: Option<[u8; 32]>,
+        bad_signature: bool,
+    ) -> Vec<u8> {
         let path = format!(
             "{}/../dugite-serialization/tests/test_vectors/babbage.hex",
             env!("CARGO_MANIFEST_DIR")
@@ -7676,7 +7682,7 @@ pub(crate) mod tests {
         let hs = d.position();
         d.skip().unwrap();
         let header = &full[hs..d.position()];
-        // header = [body, signature]; body = array(n) [block_no, slot, ..]
+        // header = [body, signature]; body = array(n) [block_no, slot, parent, ..]
         let mut d = minicbor::Decoder::new(header);
         d.array().unwrap();
         let body_start = d.position();
@@ -7685,7 +7691,8 @@ pub(crate) mod tests {
         d.u64().unwrap(); // block number
         let slot_start = d.position();
         d.u64().unwrap();
-        let slot_end = d.position();
+        d.skip().unwrap(); // parent
+        let parent_end = d.position();
         let body_end = {
             let mut d = minicbor::Decoder::new(header);
             d.array().unwrap();
@@ -7698,9 +7705,13 @@ pub(crate) mod tests {
             let mut e = minicbor::Encoder::new(&mut out);
             e.u64(block_no).unwrap();
             e.u64(slot).unwrap();
+            match &parent {
+                Some(hash) => e.bytes(hash).unwrap(),
+                None => e.null().unwrap(),
+            };
         }
         debug_assert!(slot_start > fields_start);
-        out.extend_from_slice(&header[slot_end..body_end]);
+        out.extend_from_slice(&header[parent_end..body_end]);
         let sig = &header[body_end..];
         let mut sd = minicbor::Decoder::new(sig);
         let sig_bytes = sd.bytes().unwrap();
@@ -7715,6 +7726,26 @@ pub(crate) mod tests {
         out.extend_from_slice(&new_sig);
         let _ = body_start;
         out
+    }
+
+    /// An HFC-wrapped Babbage header (wire era tag 5, which the eager
+    /// validation skips) at `slot` on `parent`, and its hash.
+    pub(crate) fn header_at(
+        block_no: u64,
+        slot: u64,
+        parent: Option<[u8; 32]>,
+    ) -> (Vec<u8>, [u8; 32]) {
+        // A real, decodable Babbage header: the ChainSync intake refuses one that does not
+        // decode, as cardano-node's codec does.
+        let inner = real_babbage_header(block_no, slot, parent, false);
+        let hash = *dugite_primitives::hash::blake2b_256(&inner).as_bytes();
+        let mut out = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut out);
+        e.array(2).unwrap();
+        e.u64(5).unwrap();
+        e.tag(minicbor::data::Tag::new(24)).unwrap();
+        e.bytes(&inner).unwrap();
+        (out, hash)
     }
 
     /// Drive the node's real ChainSync client task (`make_chainsync_task` ->
@@ -8000,21 +8031,6 @@ pub(crate) mod tests {
         end.since = Some(end.since.expect("seen") - DEACTIVATE_TIMEOUT);
     }
 
-    /// An HFC-wrapped Babbage header (wire era tag 5, which the eager
-    /// validation skips) at `slot`.
-    pub(crate) fn header_at(block_no: u64, slot: u64) -> Vec<u8> {
-        // A real, decodable Babbage header: the ChainSync intake refuses one that does not
-        // decode, as cardano-node's codec does.
-        let inner = real_babbage_header(block_no, slot, false);
-        let mut out = Vec::new();
-        let mut e = minicbor::Encoder::new(&mut out);
-        e.array(2).unwrap();
-        e.u64(5).unwrap();
-        e.tag(minicbor::data::Tag::new(24)).unwrap();
-        e.bytes(&inner).unwrap();
-        out
-    }
-
     /// Take the blocks that the peers promoted from now on deliver, those of the
     /// preprod Byron era included.
     pub(crate) fn take_fetched_blocks(
@@ -8155,6 +8171,49 @@ pub(crate) mod tests {
         tx: mpsc::Sender<FetchedBlock>,
     ) {
         lc.fetched_blocks_tx = tx;
+    }
+
+    /// Run the ChainSync client for `addr` on `channel`.
+    pub(crate) fn spawn_chainsync(
+        lc: &mut ConnectionLifecycleManager,
+        addr: SocketAddr,
+        channel: dugite_network::MuxChannel,
+        cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel))
+    }
+
+    /// The connections of `node`: a lifecycle manager on its stores, ledger and
+    /// announcements, and the blocks that its BlockFetch clients download.
+    pub(crate) fn lifecycle_of(
+        node: &mut super::super::Node,
+    ) -> (
+        ConnectionLifecycleManager,
+        mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
+        mpsc::Receiver<FetchedBlock>,
+    ) {
+        let (mut lc, failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+        lc.chain_db = node.chain_db.clone();
+        lc.block_provider = Arc::new(super::super::serve::ChainDBBlockProvider {
+            chain_db: node.chain_db.clone(),
+        });
+        lc.ledger_state = node.ledger_state.clone();
+        lc.ledger_view = node.ledger_view.clone();
+        lc.ledger_tip_slot_tx = node.ledger_tip_slot_tx.clone();
+        lc.consensus_seed = Arc::new(node.consensus.clone());
+        lc.header_shadow = node.header_shadow.clone();
+        lc.byron_epoch_length = node.byron_epoch_length;
+        lc.security_param = node.consensus.security_param;
+        lc.active_slots_coeff = (1, 2);
+        let (fetched_tx, fetched_rx) = mpsc::channel(64);
+        lc.fetched_blocks_tx = fetched_tx;
+        let (announcements, _) = broadcast::channel(64);
+        node.block_announcement_tx = Some(announcements.clone());
+        lc.block_announcement_tx = announcements;
+        let (rollbacks, _) = broadcast::channel(64);
+        node.rollback_announcement_tx = Some(rollbacks.clone());
+        lc.rollback_announcement_tx = rollbacks;
+        (lc, failure_rx, fetched_rx)
     }
 
     /// A ChainSync client session the test peer keeps open.
@@ -9514,6 +9573,7 @@ mod forged_header_tests;
 /// without end while the ledger is stuck, and measure what it accepted.
 #[cfg(test)]
 mod forecast_horizon_intake_tests {
+    use super::tests::header_at;
     use super::*;
     use dugite_network::mux::Direction;
     use dugite_network::protocol::chainsync::{
@@ -9533,6 +9593,7 @@ mod forecast_horizon_intake_tests {
         ingress_tx: mpsc::Sender<Bytes>,
         served: Arc<AtomicUsize>,
     ) {
+        let mut last = None;
         while let Some((_, _, data)) = egress_rx.recv().await {
             let reply = match cs_decode(&data) {
                 Ok(ChainSyncMessage::MsgFindIntersect(_)) => ChainSyncMessage::MsgIntersectFound {
@@ -9545,8 +9606,10 @@ mod forecast_horizon_intake_tests {
                     let n = served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) as u64 + 1;
                     // The chain is anchored at Origin, so its first header is
                     // block number 0 (Haskell `expectedFirstBlockNo`).
+                    let (header, hash) = header_at(n - 1, n * SLOT_STEP, last);
+                    last = Some(hash);
                     ChainSyncMessage::MsgRollForward {
-                        header: super::tests::header_at(n - 1, n * SLOT_STEP),
+                        header,
                         tip_slot: 100_000_000,
                         tip_hash: [9u8; 32],
                         tip_block_number: 5_000_000,
