@@ -336,8 +336,8 @@ fn a_cursor_that_is_not_the_immutable_tip_never_jumps_to_the_volatile_chain() {
     let chain: Vec<B> = (1..=30).map(|n| main_block(n, n * 2)).collect();
     add_all(&mut db, hash(0), &chain);
     assert_eq!(db.flush_to_immutable_batch_retain(10, 50).unwrap(), 20);
-    // Block 5 with the slot of the ImmutableDB tip and with one past it.
-    for slot in [chain[19].slot, chain[19].slot + 1] {
+    // Block 5 with the slot of block 10, of the ImmutableDB tip and of one past it.
+    for slot in [chain[9].slot, chain[19].slot, chain[19].slot + 1] {
         assert!(
             db.get_next_block_after_point(SlotNo(slot), &chain[4].hash)
                 .is_err(),
