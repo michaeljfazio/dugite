@@ -79,6 +79,14 @@ where
     }
 }
 
+/// Held by a test while it sends SIGHUP. The signal goes to the whole process,
+/// so where tests share one (`cargo test`) it would reach every other test's
+/// running node.
+pub(super) fn only_sighup_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The topology file an operator writes for a node with no configured peers,
 /// written where the node's `topology_path` points and loaded as `main` loads it.
 fn empty_topology(h: &Harness) -> Topology {
