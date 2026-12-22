@@ -14202,6 +14202,8 @@ mod genesis_supply_restore_tests;
 #[cfg(test)]
 mod haa_local_roots_tests;
 #[cfg(test)]
+mod handshake_reply_tests;
+#[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]
 mod ledger_anchor_tests;
