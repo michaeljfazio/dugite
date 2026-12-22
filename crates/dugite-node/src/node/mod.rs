@@ -10773,7 +10773,7 @@ impl Node {
     /// GC of old volatile entries, and snapshot scheduling. Matches
     /// Haskell's Background.hs pattern.
     ///
-    /// Note: The full integration with CopyToImmutable, GcScheduler, and
+    /// Note: The full integration with GcScheduler and
     /// SnapshotScheduler requires the same detailed parameters as the
     /// existing chain_sync_loop path (fragment length, oldest header,
     /// ledger anchor advancement callback). These operations are already
