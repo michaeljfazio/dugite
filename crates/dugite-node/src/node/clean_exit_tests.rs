@@ -911,6 +911,28 @@ async fn a_peer_lost_during_a_governor_demotion_counts_no_failure() {
     }
 }
 
+/// The sweep finds the dead connection before the report of the client that ran
+/// on it is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_after_the_sweep_of_a_peer_lost_in_a_demotion_counts_no_failure() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    assert_eq!(remote.stream_from_our_tip(0).await, 1);
+    us.demote(addr).await;
+    remote.conn.shutdown().await;
+    let start = Instant::now();
+    while us.lc.has_connection(&addr) {
+        assert!(start.elapsed() < Duration::from_secs(5), "it is swept");
+        us.lc.cleanup_dead_connections(&mut us.pm).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    us.lc
+        .peer_reported(addr, PeerFailureKind::Slow, &mut us.pm)
+        .await;
+    us.sweep().await;
+    assert_eq!(us.failures_of(addr), 0);
+}
+
 /// The same loss without a demotion is one failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hot_peer_that_hangs_up_counts_one_failure() {
