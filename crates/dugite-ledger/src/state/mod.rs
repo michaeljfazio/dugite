@@ -8,6 +8,9 @@ pub mod epoch_state_debug;
 pub(crate) mod genesis_config;
 pub(crate) mod governance;
 mod haskell_gov_import;
+pub mod header_state;
+#[cfg(test)]
+mod header_state_tests;
 pub mod non_myopic;
 mod protocol_params;
 #[cfg(feature = "reward-debug-dump")]
@@ -140,6 +143,9 @@ pub struct LedgerState {
     pub consensus: ConsensusSubState,
     /// Epoch-level state: snapshots, treasury/reserves, protocol parameters.
     pub epochs: EpochSubState,
+    /// The header states of the last k blocks, see [`Self::header_history`]. Built
+    /// by block apply; never in a snapshot, a comparison or a delta.
+    pub(crate) header_history: Option<header_state::HeaderHistory>,
 
     // ── Coordination (immutable config or cross-cutting bookkeeping) ──
     /// Current tip of the chain
@@ -1697,6 +1703,7 @@ impl LedgerState {
                 rupd_pulses: 0,
                 pending_avvm_return: 0,
             },
+            header_history: None,
             tip: Tip::origin(),
             era: Era::Conway,
             pending_era_transition: None,
@@ -2304,6 +2311,7 @@ impl LedgerState {
                 rupd_pulses: 0,
                 pending_avvm_return: 0,
             },
+            header_history: None,
             tip,
             era: Era::Conway,
             pending_era_transition: None,
@@ -2402,6 +2410,7 @@ impl LedgerState {
             gov: self.gov.clone(),
             consensus: self.consensus.clone(),
             epochs: self.epochs.clone(),
+            header_history: self.header_history.clone(),
             tip: self.tip.clone(),
             era: self.era,
             pending_era_transition: self.pending_era_transition,
@@ -2546,18 +2555,9 @@ impl LedgerState {
     /// epoch = shelley_transition_epoch + (slot - byron_slots) / epoch_length
     /// where byron_slots = byron_epoch_length * shelley_transition_epoch.
     pub fn epoch_of_slot(&self, slot: u64) -> u64 {
-        let byron_slots = self
-            .byron_epoch_length
-            .saturating_mul(self.shelley_transition_epoch);
-        if slot < byron_slots {
-            // Still in Byron era
-            slot.checked_div(self.byron_epoch_length).unwrap_or(0)
-        } else {
-            // Shelley era
-            let shelley_slots = slot - byron_slots;
-            self.shelley_transition_epoch
-                .saturating_add(shelley_slots / self.epoch_length)
-        }
+        header_state::HeaderClock::of(self)
+            .epoch_of_slot(SlotNo(slot))
+            .0
     }
 
     /// Replace this ledger with a state loaded from a snapshot (rollback via
@@ -2608,7 +2608,11 @@ impl LedgerState {
                 snapshot_state.conway_genesis_init = self.conway_genesis_init.take();
             }
         }
+        // The snapshot is of an earlier block of the chain this ledger was on, or
+        // of another chain: what the two share of the history is kept.
+        snapshot_state.header_history = self.header_history.take();
         *self = snapshot_state;
+        self.rewind_header_history();
     }
 
     /// Set the ledger's network (Haskell `Globals.networkId`) from the
@@ -3912,10 +3916,12 @@ impl LedgerState {
         // Advance the tip hash to the EBB hash while keeping the slot from the
         // previous block.  Block number is also preserved since EBBs do not
         // increment the block counter.
+        self.sync_header_history();
         self.tip = Tip {
             point: Point::Specific(preserved_slot, ebb_hash),
             block_number: self.tip.block_number,
         };
+        self.record_header_state(None);
 
         Ok(())
     }
@@ -4098,6 +4104,7 @@ impl LedgerState {
         // tracked via `LedgerDelta::byron_snapshot`.
         self.byron = new_state.byron;
         self.phase2_apply_horizon = None;
+        self.rewind_header_history();
     }
 }
 

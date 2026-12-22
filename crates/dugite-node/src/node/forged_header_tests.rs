@@ -1,0 +1,462 @@
+//! A peer without keys next to an honest peer, in Genesis mode (#1924).
+//!
+//! Both peers run the real ChainSync client task against one node, and the real
+//! Genesis governor (`run_gsm_actor`) judges the candidate fragments the two
+//! tasks build. The honest peer serves headers signed by the pool for the slots
+//! it won. The forger serves a header for every slot, naming the same pool's
+//! PUBLIC keys, with invented proofs and signatures.
+//!
+//! cardano-node validates a header in full before it enters the candidate
+//! fragment (`checkValid`, ouroboros-consensus 5.5.0.0
+//! `MiniProtocol/ChainSync/Client.hs` L1900-1970) and disconnects on failure
+//! (`HeaderError`), so there the forger is gone at its first header and never
+//! takes part in the density comparison.
+//!
+//! In dugite the full check does not decide yet: it runs beside the session and
+//! is counted ([`super::super::header_shadow`]). The test holds it to refusing
+//! every forged header and no honest one, and prints what the forger still
+//! achieves.
+
+use super::super::era_tag_tests::{wire_block_no, Harness};
+use super::super::vrf_output_tests::{conway_wire_header, signed_block};
+use super::*;
+use crate::gsm::{GddAction, GenesisSyncState, GsmConfig, GsmEvent, GsmSnapshot};
+use dugite_consensus::loe::LoeState;
+use dugite_network::mux::Direction;
+use dugite_network::protocol::chainsync::{
+    decode_message as cs_decode, encode_message as cs_encode, ChainSyncMessage,
+};
+use dugite_network::MuxChannel;
+use dugite_primitives::block::{BlockHeader, OperationalCert, Point, ProtocolVersion, VrfOutput};
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+use std::sync::atomic::AtomicUsize;
+use tokio_util::bytes::Bytes;
+
+/// Security parameter: the forecast range and the Genesis window are
+/// `3k/f = 90` slots (f = 1/2).
+const K: u64 = 15;
+const WINDOW: u64 = 3 * K * 2;
+const CONWAY: (Era, u64, u8) = (Era::Conway, 10, 7);
+
+type Served = Vec<(u64, [u8; 32], Vec<u8>)>;
+
+/// `(slot, hash, wire header)` of a storage block.
+fn served(h: &Harness, cbor: &[u8]) -> (u64, [u8; 32], Vec<u8>) {
+    let block = h.decode(cbor).expect("decodes");
+    (
+        block.slot().0,
+        *block.hash().as_bytes(),
+        conway_wire_header(cbor),
+    )
+}
+
+/// Whether the harness pool, with all of the stake, wins with this output.
+fn wins(output: &[u8]) -> bool {
+    let value = dugite_consensus::slot_leader::vrf_leader_value(output);
+    dugite_crypto::vrf::check_leader_value_full_rational(&value, 1, 1, 1, 2)
+}
+
+/// The honest chain on `tip`: a signed header for every slot the pool won, and
+/// the blocks the headers belong to.
+async fn honest_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<Vec<u8>>) {
+    let (mut prev, mut number) = (tip.1, 2);
+    let (mut out, mut blocks) = (Vec::new(), Vec::new());
+    for slot in tip.0 + 1..=tip.0 + WINDOW {
+        let mut won = false;
+        let cbor = signed_block(h, CONWAY, slot, number, prev, |hd| {
+            won = wins(&hd.vrf_result.output);
+        })
+        .await;
+        if won {
+            let header = served(h, &cbor);
+            prev = Hash32::from_bytes(header.1);
+            number += 1;
+            out.push(header);
+            blocks.push(cbor);
+        }
+    }
+    (out, blocks)
+}
+
+/// The forged chain on `tip`: a header for EVERY slot of the window. It uses
+/// two public facts about the pool, its cold and VRF verification keys, and no
+/// secret: the output is picked for its leader value, all else is filler.
+/// Returned with its first block.
+fn forged_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<u8>) {
+    let (mut prev, mut out, mut first) = (tip.1, Vec::new(), None);
+    for slot in tip.0 + 1..=tip.0 + WINDOW {
+        let output = (0u8..=255)
+            .map(|b| vec![b; 64])
+            .find(|o| wins(o))
+            .expect("half of all outputs win");
+        let header = BlockHeader {
+            header_hash: Hash32::ZERO,
+            prev_hash: prev,
+            issuer_vkey: h.creds.cold_vkey.clone(),
+            vrf_vkey: h.creds.vrf_vkey.to_vec(),
+            vrf_result: VrfOutput {
+                output,
+                proof: vec![0; 80],
+            },
+            block_number: wire_block_no(slot - tip.0 + 1),
+            slot: SlotNo(slot),
+            epoch_nonce: Hash32::ZERO,
+            body_size: 4,
+            body_hash: Hash32::ZERO,
+            operational_cert: OperationalCert {
+                hot_vkey: vec![0; 32],
+                sequence_number: 0,
+                kes_period: 0,
+                sigma: vec![0; 64],
+            },
+            protocol_version: ProtocolVersion {
+                major: CONWAY.1,
+                minor: 0,
+            },
+            kes_signature: vec![],
+            nonce_vrf_output: vec![],
+            nonce_vrf_proof: vec![],
+            header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
+            prev_nonce: None,
+        };
+        // [7, [[header body, signature], [], [], {}, []]]
+        let mut cbor = vec![0x82, CONWAY.2, 0x85, 0x82];
+        cbor.extend(dugite_serialization::encode_header_body_for_kes(&header));
+        let mut signature = minicbor::Encoder::new(Vec::new());
+        signature.bytes(&[0; 448]).unwrap();
+        cbor.extend(signature.into_writer());
+        cbor.extend([0x80, 0x80, 0xa0, 0x80]);
+        let header = served(h, &cbor);
+        prev = Hash32::from_bytes(header.1);
+        out.push(header);
+        first.get_or_insert(cbor);
+    }
+    (out, first.expect("a window of slots"))
+}
+
+/// A ChainSync server on `headers`, which extend `tip`; it answers
+/// `MsgAwaitReply` once they are all served.
+async fn serve(
+    mut egress_rx: mpsc::Receiver<(u16, Direction, Bytes)>,
+    ingress_tx: mpsc::Sender<Bytes>,
+    tip: (u64, Hash32),
+    headers: Served,
+) {
+    let point = dugite_network::codec::Point::Specific(tip.0, *tip.1.as_bytes());
+    let (tip_slot, tip_hash, _) = headers.last().cloned().expect("a chain");
+    let tip_block_number = headers.len() as u64;
+    let mut rolled_back = false;
+    let mut next = headers.into_iter();
+    let mut waiting = false;
+    while let Some((_, _, data)) = egress_rx.recv().await {
+        let reply = match cs_decode(&data) {
+            Ok(ChainSyncMessage::MsgFindIntersect(_)) => ChainSyncMessage::MsgIntersectFound {
+                point: point.clone(),
+                tip_slot,
+                tip_hash,
+                tip_block_number,
+            },
+            Ok(ChainSyncMessage::MsgRequestNext) if !rolled_back => {
+                rolled_back = true;
+                ChainSyncMessage::MsgRollBackward {
+                    point: point.clone(),
+                    tip_slot,
+                    tip_hash,
+                    tip_block_number,
+                }
+            }
+            Ok(ChainSyncMessage::MsgRequestNext) => match next.next() {
+                Some((_, _, header)) => ChainSyncMessage::MsgRollForward {
+                    header,
+                    tip_slot,
+                    tip_hash,
+                    tip_block_number,
+                },
+                // One await answers the oldest request; the others stay open.
+                None if waiting => continue,
+                None => {
+                    waiting = true;
+                    ChainSyncMessage::MsgAwaitReply
+                }
+            },
+            _ => continue,
+        };
+        if ingress_tx
+            .send(Bytes::from(cs_encode(&reply)))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}
+
+/// Poll `done` until it holds, for at most 60 s.
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !done() {
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Every forged header would be refused and every honest one is accepted, before
+/// our ledger has any of their blocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis_mode() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+
+    // One applied block near the end of epoch 0: the headers served on top of it
+    // are almost all in epoch 1, which the present hook has a snapshot for.
+    let mut first = None;
+    for slot in 90..100 {
+        let cbor = signed_block(&h, CONWAY, slot, 1, Hash32::ZERO, |_| {}).await;
+        let block = h.decode(&cbor).unwrap();
+        if h.validate_strict(&block).await.is_ok() {
+            first = Some(cbor);
+            break;
+        }
+    }
+    let first = h.deliver(&first.expect("a won slot in 90..100")).await;
+    let tip = (first.slot().0, *first.hash());
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(tip.0), tip.1),
+        "bootstrap"
+    );
+
+    let (honest, honest_blocks) = honest_chain(&h, tip).await;
+    let (forged, forged_block) = forged_chain(&h, tip);
+    assert!(
+        honest.len() as u64 > K,
+        "the honest chain offers more than k"
+    );
+    assert!(forged.len() > honest.len(), "the forged chain is denser");
+    // Control: block apply refuses the forger's first header, and for its
+    // signature, not for its shape, number, size, pool or leader value.
+    let forged_block = h.decode(&forged_block).unwrap();
+    let refused = h.validate_strict(&forged_block).await;
+    assert!(
+        matches!(
+            refused,
+            Err(dugite_consensus::ConsensusError::InvalidOperationalCert)
+        ),
+        "{refused:?}"
+    );
+
+    // The node's own state behind the per-peer tasks.
+    let mut lc = ConnectionLifecycleManager::new_for_test();
+    let view =
+        super::super::ledger_view::LedgerView::from_state(&*h.node.ledger_state.read().await);
+    assert_eq!(view.stability_window_3kf, WINDOW);
+    lc.chain_db = h.node.chain_db.clone();
+    lc.ledger_state = h.node.ledger_state.clone();
+    lc.ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(view));
+    lc.ledger_tip_slot_tx.send_replace(tip.0);
+    lc.consensus_seed = Arc::new(h.node.consensus.clone());
+    lc.header_shadow = h.node.header_shadow.clone();
+    lc.byron_epoch_length = h.node.byron_epoch_length;
+    lc.security_param = K;
+    lc.active_slots_coeff = (1, 2);
+    lc.loe_enabled = true;
+    let (failure_tx, mut failures) = mpsc::channel(8);
+    lc.peer_failure_tx = failure_tx;
+
+    // The Genesis governor on the same registry and ChainDB, in Syncing.
+    let marker = h.dir.path().join("caught_up.marker");
+    let (event_tx, event_rx) = mpsc::channel(1024);
+    let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(GsmSnapshot {
+        state: GenesisSyncState::PreSyncing,
+        loe_slot: Some(0),
+    });
+    let (action_tx, mut actions) = mpsc::channel(8);
+    let loe = Arc::new(arc_swap::ArcSwap::from_pointee(LoeState::Disabled));
+    let governor = tokio::spawn(crate::gsm::run_gsm_actor(
+        GsmConfig {
+            min_active_blp: 1,
+            gdd_rate_limit_ms: 20,
+            security_param_k: K,
+            marker_path: marker,
+            ..Default::default()
+        },
+        true,
+        lc.peer_registry.clone(),
+        lc.chain_db.clone(),
+        h.node.era_history.clone(),
+        loe.clone(),
+        h.node.reselect.clone(),
+        Some(1_000_000),
+        event_rx,
+        snapshot_tx,
+        action_tx,
+    ));
+    lc.gsm_event_tx = event_tx.clone();
+    lc.gsm_snapshot_rx = snapshot_rx.clone();
+    event_tx
+        .send(GsmEvent::SyncStatus {
+            active_blp_count: 5,
+            selection_block_no: 0,
+            selection_hash: None,
+            tip_age_secs: 1_000_000,
+        })
+        .await
+        .unwrap();
+    eventually("Syncing", || {
+        snapshot_rx.borrow().state == GenesisSyncState::Syncing
+    })
+    .await;
+
+    let honest_addr: SocketAddr = "127.0.0.1:39801".parse().unwrap();
+    let forger_addr: SocketAddr = "127.0.0.1:39802".parse().unwrap();
+    // Fragments are read through handles taken here: a killed peer leaves the
+    // registry.
+    let mut sessions = Vec::new();
+    let mut fragments = HashMap::new();
+    for (addr, headers) in [(honest_addr, &honest), (forger_addr, &forged)] {
+        let (egress_tx, egress_rx) = mpsc::channel(1024);
+        let (ingress_tx, ingress_rx) = mpsc::channel(1024);
+        let channel = MuxChannel::new(
+            2,
+            Direction::InitiatorDir,
+            egress_tx,
+            ingress_rx,
+            64 * 1024,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let server = tokio::spawn(serve(egress_rx, ingress_tx, tip, headers.clone()));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+        sessions.push((server, task, cancel));
+        let registry = lc.peer_registry.clone();
+        eventually("the peer registers", || match registry.get(&addr) {
+            Some(state) => {
+                fragments.insert(addr, state);
+                true
+            }
+            None => false,
+        })
+        .await;
+    }
+
+    // Both sessions run out: the honest peer has served its chain, and the
+    // forger has either served its own or been ended.
+    let (honest_state, forger_state) = (&fragments[&honest_addr], &fragments[&forger_addr]);
+    eventually("the honest chain is taken in", || {
+        honest_state.fragment_snapshot().len() == honest.len()
+    })
+    .await;
+    let mut failed = Vec::new();
+    eventually("the forger's session settles", || {
+        while let Ok((addr, _)) = failures.try_recv() {
+            failed.push(addr);
+        }
+        failed.contains(&forger_addr) || forger_state.fragment_snapshot().len() == forged.len()
+    })
+    .await;
+    let forged_accepted = forger_state.fragment_snapshot().len();
+
+    // Several governor rounds on the settled fragments.
+    for _ in 0..10 {
+        event_tx
+            .send(GsmEvent::PeerIdling { addr: honest_addr })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let mut evicted = Vec::new();
+    while let Ok(GddAction::DisconnectPeer(addr)) = actions.try_recv() {
+        evicted.push(addr);
+    }
+    let loe_head = loe.load().fragment_tip().map(|p| p.slot);
+    let queued = lc
+        .candidate_chains
+        .read()
+        .await
+        .get(&forger_addr)
+        .map_or(0, |c| c.pending_headers.len());
+
+    let checks = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
+    let m = h.node.metrics.clone();
+    eventually("every header is judged", || {
+        checks(&m.header_check_accepted_total) + checks(&m.header_check_refused_total)
+            >= (honest.len() + forged.len()) as u64
+    })
+    .await;
+
+    for (server, task, cancel) in sessions {
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        server.abort();
+    }
+    governor.abort();
+
+    // Control: the honest headers are real ones. Block apply takes the whole
+    // chain, over the epoch boundary.
+    for cbor in &honest_blocks {
+        h.deliver(cbor).await;
+    }
+    let honest_head = honest.last().unwrap();
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(honest_head.0), Hash32::from_bytes(honest_head.1)),
+        "block apply refuses a header of the honest chain"
+    );
+
+    let mut effects = Vec::new();
+    if forged_accepted > 0 {
+        effects.push(format!(
+            "{forged_accepted} of {} forged headers entered the forger's fragment",
+            forged.len()
+        ));
+    }
+    if !failed.contains(&forger_addr) {
+        effects.push("the forger was not disconnected".into());
+    }
+    if evicted.contains(&honest_addr) {
+        effects.push(format!(
+            "the density rule evicted the HONEST peer ({} headers against {})",
+            honest.len(),
+            forged.len()
+        ));
+    }
+    if queued > 0 {
+        effects.push(format!(
+            "{queued} forged headers are queued for block fetch"
+        ));
+    }
+    let honest_head = honest_head.0;
+    if loe_head != Some(honest_head) {
+        effects.push(format!(
+            "the LoE ends at {loe_head:?}, not at the honest head {honest_head} (fork point {})",
+            tip.0
+        ));
+    }
+    eprintln!("The forger still achieves:\n{}", effects.join("\n"));
+    assert!(!failed.contains(&honest_addr), "the honest session failed");
+
+    assert_eq!(
+        (
+            checks(&m.header_check_accepted_total),
+            checks(&m.header_check_refused_total),
+        ),
+        (honest.len() as u64, forged.len() as u64),
+        "(accepted, refused)"
+    );
+    // The honest chain has since been applied: no header of it was refused.
+    assert_eq!(checks(&m.header_check_false_refusals_total), 0);
+    assert_eq!(checks(&m.header_check_missed_total), 0);
+    assert_eq!(checks(&m.header_check_state_mismatches_total), 0);
+    // Every header was judged, and the honest ones agreed with the ledger.
+    assert_eq!(
+        checks(&m.header_check_received_total),
+        (honest.len() + forged.len()) as u64
+    );
+    assert_eq!(
+        checks(&m.header_check_confirmed_total) + checks(&m.header_check_unconfirmed_total),
+        (honest.len() + forged.len()) as u64,
+        "both sessions have ended"
+    );
+}

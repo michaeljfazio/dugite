@@ -69,6 +69,11 @@ cannot be repaired in place, so on first start the node quarantines
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
 bytes from the Haskell snapshot.
 
+**`--skip-eagerly-validated-header-crypto` will be removed.** The option never had
+an effect: the only code that read it was never called. A node started with it
+still starts and logs one warning. Take it out of your service file; a later
+release will refuse it.
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

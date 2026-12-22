@@ -26,6 +26,8 @@ pub(crate) mod forging_control;
 #[cfg(unix)]
 pub(crate) mod startup_sighup;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
+mod header_check;
+pub(crate) mod header_shadow;
 pub(crate) mod ledger_view;
 pub(crate) mod n2c_query;
 pub(crate) mod networking;
@@ -1062,6 +1064,29 @@ fn restore_utxo_store_at_open(ledger: &mut LedgerState) -> Result<()> {
     Ok(())
 }
 
+/// A block the ChainDB should have.
+#[derive(Debug, PartialEq, Eq)]
+enum StoredCopy {
+    Bytes(Vec<u8>),
+    /// The ChainDB has the block, but cannot give its bytes.
+    Unreadable(String),
+    Missing,
+}
+
+impl StoredCopy {
+    fn read(db: &dugite_storage::ChainDB, hash: &dugite_primitives::hash::Hash32) -> Self {
+        match db.get_block(hash) {
+            Ok(Some(cbor)) => Self::Bytes(cbor),
+            Err(e) => Self::Unreadable(e.to_string()),
+            // The index has it. The ImmutableDB logs which of the two it is.
+            Ok(None) if db.has_block(hash) => {
+                Self::Unreadable("its bytes cannot be read, or fail their checksum".into())
+            }
+            Ok(None) => Self::Missing,
+        }
+    }
+}
+
 /// What a Praos header check needs from the ledger state at the block's parent
 /// (`Node::header_check_inputs`).
 pub(crate) struct HeaderCheckInputs {
@@ -1288,15 +1313,6 @@ pub struct NodeArgs {
     pub storage_config: dugite_storage::StorageConfig,
     /// Consensus mode: "praos" (default) or "genesis" (enables genesis bootstrap)
     pub consensus_mode: String,
-    /// Issue #655 P2.b — skip apply-time `validate_header_full` for
-    /// headers that already passed eager per-peer validation against
-    /// the same ledger view's epoch. Default OFF until Phase 1 has
-    /// been soaked for 7+ days on preview AND preprod with no
-    /// unexpected disconnect storms (the original #655 acceptance
-    /// criteria). When OFF, body apply continues to fully re-validate
-    /// every header — defense in depth, identical to today.
-    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
-    pub skip_eagerly_validated_header_crypto: bool,
     /// Handle to the live tracing subscriber.  When present, the SIGHUP handler
     /// re-reads the node config's `LogDirective` and applies it via
     /// `LogHandle::reload`, enabling per-subsystem trace verbosity changes
@@ -1439,20 +1455,8 @@ pub struct Node {
     /// races every other test that does.
     #[cfg(test)]
     pub(crate) volatile_retain_override: Option<u64>,
-    /// Eagerly-validated header hashes (issue #655 P2.b): block hash →
-    /// epoch at which eager validation succeeded. Populated by the
-    /// chainsync receive task on a successful pass through
-    /// `eager_validate_header`. Consumed by the apply-time validator at
-    /// `process_forward_blocks` — when the
-    /// `skip_eagerly_validated_header_crypto` config flag is enabled
-    /// AND `current_epoch == recorded_epoch`, the apply-time
-    /// `validate_header_full` re-check is skipped (the eager pass
-    /// already covered the same crypto against the same snapshot
-    /// pointer). Flag defaults OFF — operators turn it on after
-    /// Phase 1 has soaked clean. Entries are removed on hit AND on
-    /// stale-epoch skip to keep the map bounded.
-    pub(crate) eagerly_validated_headers:
-        Arc<parking_lot::Mutex<HashMap<dugite_primitives::hash::Hash32, u64>>>,
+    /// The full check of ChainSync headers, run beside the enforced one.
+    pub(crate) header_shadow: Arc<header_shadow::HeaderShadow>,
     /// Volatile delta window for O(1) rollback.
     ///
     /// Kept in sync with `ledger_state`: after each `apply_block_with_delta`,
@@ -3237,8 +3241,6 @@ impl Node {
         // when this changes.
         let initial_tip_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(initial_tip_slot);
-        // Issue #655 P2.b — eager-validated header bookkeeping.
-        let eagerly_validated_headers = Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
         let ledger_state = Arc::new(RwLock::new(ledger));
 
@@ -3756,9 +3758,9 @@ impl Node {
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
+            header_shadow: Arc::new(header_shadow::HeaderShadow::new(node_metrics.clone())),
             #[cfg(test)]
             volatile_retain_override: None,
-            eagerly_validated_headers,
             ledger_seq,
             consensus,
             mempool,
@@ -3924,6 +3926,7 @@ impl Node {
         let new_tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         self.ledger_view
             .store(Arc::new(ledger_view::LedgerView::from_state(ls)));
+        self.header_shadow.publish(ls);
         self.set_ledger_tip_watch(new_tip_slot);
         // #1057: chain selection lives in `dugite-storage`, which sits below the
         // ledger and cannot read it, but `switch_chain`'s genesis-anchor arm must
@@ -6243,8 +6246,7 @@ impl Node {
             // does not need to track Node.consensus.update_tip() because
             // validate_header_full uses its parameters, not `self.tip`.
             Arc::new(self.consensus.clone()),
-            // Issue #655 P2.b — shared apply-time bookkeeping map.
-            self.eagerly_validated_headers.clone(),
+            self.header_shadow.clone(),
             self.byron_epoch_length,
             security_param,
             active_slots_coeff,
@@ -8124,10 +8126,24 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         reason: &str,
     ) {
-        let wrong_era = matches!(
-            error,
-            dugite_ledger::state::LedgerError::WrongBlockEra { .. }
-        );
+        use dugite_consensus::ConsensusError;
+        use dugite_ledger::state::LedgerError;
+        // The two checks of the ledger that are about the header.
+        let header_error = match error {
+            LedgerError::WrongBlockEra { .. } => Some(ConsensusError::WrongEra(error.to_string())),
+            LedgerError::UnexpectedBlockNo { expected, actual } => {
+                Some(ConsensusError::UnexpectedBlockNo {
+                    expected: *expected,
+                    actual: *actual,
+                })
+            }
+            _ => None,
+        };
+        if let Some(e) = &header_error {
+            self.header_shadow
+                .refused_by_ledger(*block.hash(), block.era, e);
+        }
+        let wrong_era = matches!(error, LedgerError::WrongBlockEra { .. });
         self.reject_stored(block, cbor, wrong_era, parent, reason)
             .await;
     }
@@ -8147,6 +8163,8 @@ impl Node {
         parent: &dugite_primitives::block::Point,
         reason: &str,
     ) {
+        self.header_shadow
+            .refused_by_ledger(*block.hash(), block.era, error);
         let wrong_era = matches!(error, dugite_consensus::ConsensusError::WrongEra(_));
         // `reject_stored` counts a wrong era itself.
         if !wrong_era {
@@ -8336,6 +8354,18 @@ impl Node {
     /// Returns `Err(reason)` if the header is invalid; the caller drops the
     /// block so it never enters VolatileDB.
     async fn validate_peer_header_full(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+    ) -> Result<(), dugite_consensus::ConsensusError> {
+        let verdict = self.judge_peer_header(block).await;
+        if let Err(e) = &verdict {
+            self.header_shadow
+                .refused_by_ledger(*block.hash(), block.era, e);
+        }
+        verdict
+    }
+
+    async fn judge_peer_header(
         &mut self,
         block: &dugite_primitives::block::Block,
     ) -> Result<(), dugite_consensus::ConsensusError> {
@@ -8889,12 +8919,9 @@ impl Node {
         // The ledger has left its chain. An earlier round's blocks are off the chain.
         let replay = replay.insert(ForkReplay::default());
         for fork_hash in &apply {
-            let cbor_opt = {
-                let db = self.chain_db.read().await;
-                db.get_block(fork_hash).unwrap_or(None)
-            };
-            match cbor_opt {
-                Some(cbor) => {
+            let stored = StoredCopy::read(&*self.chain_db.read().await, fork_hash);
+            match stored {
+                StoredCopy::Bytes(cbor) => {
                     // #738: the ValidateAll phase-1/phase-2 oracle reads the
                     // witness set, so fork blocks must go through the FULL
                     // decoder. The minimal (witness-skipping) decoder is only
@@ -8976,6 +9003,7 @@ impl Node {
                                     WrongEraCulprit::StoredBytes(&cbor),
                                 )
                                 .await;
+                                abandoned = true;
                                 break;
                             }
 
@@ -9047,11 +9075,13 @@ impl Node {
                                 // Report the peer that delivered these bytes. A node
                                 // checks a header before it offers it (Haskell's
                                 // ChainSync client, `checkValid`), so an honest one
-                                // never relays this. The ledger arm below does not
-                                // report: with diffusion pipelining an honest node may
-                                // pass on a block whose BODY proves invalid
-                                // (ouroboros-consensus 5.5.0.0, `BlockFetch/
-                                // ClientInterface.hs` L218-226).
+                                // never relays this.
+                                // The ledger arm below reports nobody yet (#1944). Haskell
+                                // disconnects the peer whose block made this fork win when a
+                                // block before that one proves invalid (`BlockPrefix`), and
+                                // forgives, with diffusion pipelining, only that block itself
+                                // (`BlockItself`): ouroboros-consensus 5.5.0.0, `BlockFetch/
+                                // ClientInterface.hs` L218-226.
                                 self.report_stored_block_peer(&fork_block, &cbor);
                                 abandoned = true;
                                 break;
@@ -9206,19 +9236,54 @@ impl Node {
                             replay.confirmed.add(&fork_block.transactions);
                             replay.last = Some(fork_block);
                         }
+                        // The next block would be judged against a state that is
+                        // not its parent's, and its sender blamed: stop here. The
+                        // bytes were decoded before they were stored, so nobody is
+                        // reported, and the hash stays adoptable (as in the startup
+                        // replay).
                         Err(e) => {
                             warn!(
                                 hash = %fork_hash.to_hex(),
-                                "Fork replay: failed to decode block from VolatileDB: {e}"
+                                "Fork replay: a stored block does not decode: {e} — \
+                                 abandoning fork, discarding the stored copy \
+                                 (hash NOT blacklisted)"
                             );
+                            self.discard_unbound_copy(
+                                *fork_hash,
+                                &rollback_point,
+                                WrongEraCulprit::Reported,
+                            )
+                            .await;
+                            abandoned = true;
+                            break;
                         }
                     }
                 }
-                None => {
+                // Our disk failed, not the block: the copy stays, and the fork can
+                // be tried again. Not at once, the read would fail again.
+                StoredCopy::Unreadable(cause) => {
+                    error!(
+                        hash = %fork_hash.to_hex(),
+                        "Fork replay: a stored block cannot be read: {cause} — \
+                         back to the intersection, the stored copy is kept"
+                    );
+                    self.truncate_selected_chain(&rollback_point).await;
+                    break;
+                }
+                StoredCopy::Missing => {
                     warn!(
                         hash = %fork_hash.to_hex(),
-                        "Fork replay: block hash in apply list not found in ChainDB"
+                        "Fork replay: a block of the fork is not in the ChainDB — \
+                         abandoning fork"
                     );
+                    self.discard_unbound_copy(
+                        *fork_hash,
+                        &rollback_point,
+                        WrongEraCulprit::Reported,
+                    )
+                    .await;
+                    abandoned = true;
+                    break;
                 }
             }
         }
@@ -9461,6 +9526,11 @@ impl Node {
                     hash = %block_hash.to_hex(),
                     hfc_era = %block.era,
                     "Rejecting peer block before storage: {e}"
+                );
+                self.header_shadow.refused_by_ledger(
+                    block_hash,
+                    block.era,
+                    &dugite_consensus::ConsensusError::WrongEra(e),
                 );
                 self.metrics
                     .header_validation_failures_total
@@ -10071,6 +10141,7 @@ impl Node {
                         self.metrics
                             .treasury_lovelace
                             .store(ls.epochs.treasury.0, std::sync::atomic::Ordering::Relaxed);
+                        self.header_shadow.publish(&ls);
                         self.set_ledger_tip_watch(local_tip);
                     }
                     // Consume pending era transition and propagate to the HFC state machine.
@@ -14373,7 +14444,11 @@ mod haa_local_roots_tests;
 #[cfg(test)]
 mod handshake_reply_tests;
 #[cfg(test)]
+mod header_check_tests;
+#[cfg(test)]
 mod header_envelope_tests;
+#[cfg(test)]
+mod header_shadow_tests;
 #[cfg(test)]
 mod idle_inbound_tests;
 #[cfg(test)]
@@ -14398,6 +14473,8 @@ mod opcert_startup_tests;
 mod pool_metadata_hash_tests;
 #[cfg(test)]
 mod pulser_wire_tests;
+#[cfg(test)]
+mod real_chain_header_tests;
 #[cfg(test)]
 mod refused_block_follower_tests;
 #[cfg(test)]

@@ -2358,6 +2358,13 @@ impl Node {
                 .copied()
                 .unwrap_or(dugite_primitives::hash::Hash32::ZERO)
         };
+        // The header check needs the views of the epochs before the tip's too, which
+        // only a ledger in them can give.
+        let mut published_epoch = {
+            let ls = self.ledger_state.read().await;
+            self.header_shadow.publish(&ls);
+            ls.epoch
+        };
         loop {
             // Check shutdown every 1000 blocks
             if replayed.is_multiple_of(1000) && replayed > 0 && *shutdown_rx.borrow() {
@@ -2424,6 +2431,7 @@ impl Node {
                                     ls.rebuild_stake_distribution();
                                     ls.recompute_snapshot_pool_stakes();
                                 });
+                                self.header_shadow.publish_recomputed(&ls);
                             }
                             self.reanchor_ledger_seq("startup replay reached the VolatileDB")
                                 .await;
@@ -2654,6 +2662,10 @@ impl Node {
                             {
                                 warn!(slot = next_slot.0, "Replay ledger apply failed: {e}");
                             }
+                            if published_epoch != ls.epoch {
+                                self.header_shadow.publish(&ls);
+                                published_epoch = ls.epoch;
+                            }
                             replayed += 1;
                             current_slot = next_slot.0;
                             current_hash = next_hash;
@@ -2800,6 +2812,7 @@ impl Node {
                 ls.rebuild_stake_distribution();
                 // Recompute pool_stake for all mark/set/go snapshots.
                 ls.recompute_snapshot_pool_stakes();
+                self.header_shadow.publish_recomputed(&ls);
             }
             debug!("Rebuilt address index, stake distribution, and snapshot pool stakes after LSM replay");
         }
@@ -3360,40 +3373,6 @@ fn extract_era_tag_from_wrapped_header(header_cbor: &[u8]) -> Option<u64> {
         return None;
     }
     dec.u64().ok()
-}
-
-/// Issue #655 P2.b — decide whether the apply-time
-/// `validate_header_full` re-check can be safely skipped because the
-/// header passed eager per-peer validation against the same epoch.
-///
-/// Inputs: feature flag, current epoch at apply time, optional
-/// `(hash, recorded_epoch)` entry the eager path inserted. Returns
-/// `(skip?, remove_from_map?)`:
-///
-/// - flag off → never skip, never remove (the map is irrelevant).
-/// - flag on, no entry → never skip, never remove (block didn't go
-///   through the eager path — Byron, pre-Conway, or eager skip).
-/// - flag on, entry at same epoch → SKIP and remove (eager pass
-///   already covered the same crypto against the same snapshot).
-/// - flag on, entry at stale epoch → DO NOT skip, but DO remove
-///   (snapshot pointer may have changed; re-validate, and cull the
-///   stale entry to bound memory).
-///
-/// Pure function so the truth table is independently testable.
-#[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
-pub(crate) fn decide_skip_apply_header_crypto(
-    flag_enabled: bool,
-    current_epoch: u64,
-    recorded_epoch_for_hash: Option<u64>,
-) -> (bool, bool) {
-    if !flag_enabled {
-        return (false, false);
-    }
-    match recorded_epoch_for_hash {
-        Some(epoch) if epoch == current_epoch => (true, true),
-        Some(_stale) => (false, true),
-        None => (false, false),
-    }
 }
 
 /// Issue #654 P1.b — eager per-peer header validation hook.
@@ -4985,13 +4964,8 @@ pub async fn chainsync_client_task(
     // see #652 C1). Read-only inside the task; the global Praos engine
     // is owned exclusively by the body-apply path on `Node`.
     consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
-    // Issue #655 P2.b — shared map of header hashes that passed eager
-    // validation, keyed by epoch at validation time. Apply path may
-    // skip the apply-time crypto re-check when the flag is enabled and
-    // the entry matches the current epoch. Inserted here on success.
-    eagerly_validated_headers: Arc<
-        parking_lot::Mutex<HashMap<dugite_primitives::hash::Hash32, u64>>,
-    >,
+    // The full check of each header, run beside the enforced one.
+    header_shadow: Arc<super::header_shadow::HeaderShadow>,
     byron_epoch_length: u64,
     // Ouroboros security parameter k (number of blocks before finality).
     // Mainnet: 2160, Preview: 432.  Rollbacks deeper than k blocks indicate
@@ -5639,6 +5613,13 @@ pub async fn chainsync_client_task(
     if let Some(point) = intersection.as_ref() {
         seed_peer_headers(&mut peer_headers, &chain_db, point, byron_epoch_length).await;
     }
+    let mut shadow =
+        super::header_shadow::PeerShadow::new(header_shadow, &consensus_seed, peer_addr);
+    shadow.anchor(
+        &intersection
+            .as_ref()
+            .map_or(Point::Origin, from_codec_point),
+    );
     // The first MsgRollBackward after intersection is expected protocol
     // behavior — the server rolls the client back to the agreed intersection
     // point before sending new headers. Skip the depth check for it.
@@ -5979,8 +5960,9 @@ pub async fn chainsync_client_task(
                         // inflates or repeats its block number is a protocol
                         // violation, and is refused before it can be fetched,
                         // stored or counted by chain selection.
-                        if let Some(facts) = header_facts(&header, hash, header_block_no) {
-                            if let Err(e) = peer_headers.roll_forward(&facts) {
+                        let facts = header_facts(&header, hash, header_block_no);
+                        if let Some(facts) = &facts {
+                            if let Err(e) = peer_headers.roll_forward(facts) {
                                 return Err(anyhow::anyhow!(
                                     "ChainSync: {peer_addr} sent a header with the wrong block \
                                      number at slot {slot}: {e}; disconnecting"
@@ -6072,28 +6054,9 @@ pub async fn chainsync_client_task(
                                 &view_arc,
                                 &mut entry.eager_opcert_counters,
                             ) {
-                                Ok(true) => {
-                                    // Issue #655 P2.b — record this hash
-                                    // as eagerly validated at the view's
-                                    // current epoch. Apply path may
-                                    // consult the map when its flag is
-                                    // enabled. The view's epoch and the
-                                    // epoch used inside the eager call
-                                    // are the same: both load the same
-                                    // ArcSwap pointer.
-                                    let view_epoch = view_arc.epoch.0;
-                                    eagerly_validated_headers
-                                        .lock()
-                                        .insert(
-                                            dugite_primitives::hash::Hash32::from_bytes(hash),
-                                            view_epoch,
-                                        );
-                                }
-                                Ok(false) => {
-                                    // Deliberate skip (Byron, pre-Conway era, or
-                                    // malformed envelope). No bookkeeping entry —
-                                    // apply path will validate normally.
-                                }
+                                // Judged, or skipped on purpose (Byron, a
+                                // pre-Conway era): body apply judges it in full.
+                                Ok(_) => {}
                                 Err(e) => {
                                     return Err(anyhow::anyhow!(
                                         "ChainSync: {peer_addr} eager header validation failed at slot {slot}: {e}"
@@ -6102,6 +6065,17 @@ pub async fn chainsync_client_task(
                             }
                             drop(chains);
                         }
+
+                        shadow.roll_forward(&super::header_shadow::WireHeader {
+                            tip: dugite_ledger::state::header_state::HeaderTip {
+                                slot: dugite_primitives::time::SlotNo(slot),
+                                hash: dugite_primitives::hash::Hash32::from_bytes(hash),
+                                block_no: dugite_primitives::time::BlockNo(header_block_no),
+                            },
+                            prev_hash: facts
+                                .map(|f| dugite_primitives::hash::Hash32::from_bytes(f.prev_hash)),
+                            wrapped: &header,
+                        });
 
                         // Update candidate chain state.
                         //
@@ -6341,6 +6315,7 @@ pub async fn chainsync_client_task(
                         // judged against OUR block there, not left unjudged.
                         seed_peer_headers(&mut peer_headers, &chain_db, &point, byron_epoch_length)
                             .await;
+                        shadow.anchor(&from_codec_point(&point));
 
                         let rollback_slot = match &point {
                             CodecPoint::Origin => 0,
@@ -7535,55 +7510,6 @@ mod forecast_park_tests {
                 "undecodable wire-tag-{tag} header must Err (got {result:?})"
             );
         }
-    }
-
-    #[test]
-    fn skip_decision_flag_off_never_skips_never_removes() {
-        assert_eq!(
-            decide_skip_apply_header_crypto(false, 10, Some(10)),
-            (false, false)
-        );
-        assert_eq!(
-            decide_skip_apply_header_crypto(false, 10, Some(9)),
-            (false, false)
-        );
-        assert_eq!(
-            decide_skip_apply_header_crypto(false, 10, None),
-            (false, false)
-        );
-    }
-
-    #[test]
-    fn skip_decision_flag_on_same_epoch_skips_and_removes() {
-        assert_eq!(
-            decide_skip_apply_header_crypto(true, 10, Some(10)),
-            (true, true)
-        );
-        assert_eq!(
-            decide_skip_apply_header_crypto(true, 0, Some(0)),
-            (true, true)
-        );
-    }
-
-    #[test]
-    fn skip_decision_flag_on_stale_epoch_revalidates_but_cleans_up() {
-        // Header was eagerly validated at epoch 9 but ledger has since
-        // transitioned to epoch 10 — snapshot pointer may differ, must
-        // re-validate. Still cull the stale map entry to bound memory.
-        assert_eq!(
-            decide_skip_apply_header_crypto(true, 10, Some(9)),
-            (false, true)
-        );
-    }
-
-    #[test]
-    fn skip_decision_flag_on_no_entry_revalidates() {
-        // Header never went through eager validation (Byron, pre-Conway,
-        // or eager validation returned Ok(false) for any other reason).
-        assert_eq!(
-            decide_skip_apply_header_crypto(true, 10, None),
-            (false, false)
-        );
     }
 
     /// Issue #654: Byron headers bypass the forecast check entirely

@@ -1877,6 +1877,10 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
                 rupd_pulses: _,
                 pending_avvm_return: _,
             },
+        // Derived from the other fields by block apply, and rewound with the
+        // ledger by `install_non_utxo_state`. A state rebuilt from deltas has the
+        // anchor's, which `LedgerState::header_history` does not hand out.
+        header_history: _,
         tip: _,
         era: _,
         pending_era_transition: _,

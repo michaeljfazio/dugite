@@ -721,6 +721,7 @@ impl LedgerState {
         // structurally non-fatal there, so the horizon only arms for
         // Babbage+ blocks.
         let phase2_horizon = self.phase2_apply_horizon.take();
+        self.sync_header_history();
         let phase2_slot_config = {
             let mut sc = self.slot_config;
             sc.safe_zone_horizon_slot = if block.era >= Era::Babbage {
@@ -1497,6 +1498,7 @@ impl LedgerState {
                 self.record_era_transition(block);
             }
             self.era = block.era;
+            self.record_header_state(None);
 
             self.utxo.diff_seq.push_bounded(
                 block.slot(),
@@ -2136,6 +2138,9 @@ impl LedgerState {
         // ── Step 10: Update tip and era ──────────────────────────────────
         self.tip = block.tip();
         self.era = block.era;
+        self.record_header_state(Some(dugite_primitives::hash::blake2b_224(
+            &block.header.issuer_vkey,
+        )));
 
         // Record this block's UTxO diff for rollback support.
         //

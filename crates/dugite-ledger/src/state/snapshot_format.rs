@@ -604,6 +604,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
                 rupd_pulses: s.rupd_pulses,
                 pending_avvm_return: s.pending_avvm_return,
             },
+            header_history: None,
             tip: s.tip,
             era: s.era,
             pending_era_transition: s.pending_era_transition,

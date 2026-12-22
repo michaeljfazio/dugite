@@ -253,7 +253,6 @@ pub(super) fn try_build_node_with_credentials(
         snapshot_bulk_min_secs: 360,
         storage_config: storage,
         consensus_mode: "praos".into(),
-        skip_eagerly_validated_header_crypto: false,
         log_handle: None,
     })
 }
