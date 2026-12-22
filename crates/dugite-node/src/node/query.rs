@@ -1538,22 +1538,17 @@ impl Node {
         // epoch's — and on a fresh chain, where `blocksBefore` must be EMPTY, dugite
         // reported blocks there and nothing in `blocksCurrent`.
         //
-        // There IS a previous-epoch source: the MARK snapshot is captured at the epoch
-        // boundary from the epoch that just ended, and carries that epoch's own
-        // per-pool block record. So mark's counts are exactly nesBprev, and no new
-        // tracking is needed.
+        // The ledger holds nesBprev itself (`bprev_blocks_by_pool`), which the reward
+        // calculation reads and a Haskell snapshot import fills. The mark snapshot's
+        // copy of the ended epoch's counts equals it on a chain dugite applied, but a
+        // Haskell mark snapshot carries no block counts.
         let prev_epoch_blocks_by_pool: Vec<(Vec<u8>, u64)> = ls
             .epochs
             .snapshots
-            .mark
-            .as_ref()
-            .map(|snap| {
-                snap.epoch_blocks_by_pool
-                    .iter()
-                    .map(|(pool_id, count)| (pool_id.as_ref().to_vec(), *count))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .bprev_blocks_by_pool
+            .iter()
+            .map(|(pool_id, count)| (pool_id.as_ref().to_vec(), *count))
+            .collect();
         let epoch_blocks_by_pool: Vec<(Vec<u8>, u64)> = ls
             .consensus
             .epoch_blocks_by_pool

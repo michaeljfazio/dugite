@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 const GET_GOV_STATE: u8 = 24;
 const GET_RATIFY_STATE: u8 = 32;
+const DEBUG_NEW_EPOCH_STATE: u8 = 12;
 
 /// The node's reply to the Conway query `[tag]` when its ledger is `ledger`.
 async fn ask(ledger: LedgerState, tag: u8) -> Vec<u8> {
@@ -371,4 +372,40 @@ async fn an_imported_pulser_is_served_with_the_contents_cardano_node_wrote() {
         normalised(at(&reply, &[6])) == normalised(&wire),
         "the whole DRepPulsingState"
     );
+}
+
+/// `nesBprev` of an imported state is served as it was imported, before and after the
+/// snapshot the node restarts from: the previous epoch's block counts are in the ledger's
+/// own `nesBprev`, and a Haskell mark snapshot holds none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_imported_previous_epochs_block_counts_are_served() {
+    let pp = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+    let mut hs =
+        dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(pp.clone(), pp);
+    let (a, b) = (
+        Hash28::from_bytes([0xA1; 28]),
+        Hash28::from_bytes([0xB2; 28]),
+    );
+    hs.epoch = EpochNo(7);
+    hs.new_epoch_state.epoch = EpochNo(7);
+    hs.new_epoch_state.blocks_made_prev = [(a, 5), (b, 3)].into_iter().collect();
+    hs.new_epoch_state.blocks_made_cur = [(b, 1)].into_iter().collect();
+    let imported = LedgerState::from_haskell_snapshot(&hs);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ledger-snapshot.bin");
+    imported.save_snapshot(&path).unwrap();
+    let restarted = LedgerState::load_snapshot(&path).unwrap();
+
+    for ledger in [imported, restarted] {
+        let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+        let blocks = |index: usize| {
+            let mut d = Decoder::new(at(&reply, &[index]));
+            let n = d.map().unwrap().unwrap();
+            (0..n)
+                .map(|_| (d.bytes().unwrap()[0], d.u64().unwrap()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(blocks(1), vec![(0xA1, 5), (0xB2, 3)], "nesBprev");
+        assert_eq!(blocks(2), vec![(0xB2, 1)], "nesBcur");
+    }
 }
