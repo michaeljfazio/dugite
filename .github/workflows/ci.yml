@@ -522,8 +522,8 @@ jobs:
       - name: Package binaries
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/dugite-node dist/ 2>/dev/null || true
-          cp target/${{ matrix.target }}/release/dugite-cli dist/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/dugite-node dist/
+          cp target/${{ matrix.target }}/release/dugite-cli dist/
           tar -czf ${{ matrix.artifact }}.tar.gz -C dist .
 
       - name: Upload artifact

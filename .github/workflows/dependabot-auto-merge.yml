@@ -45,7 +45,15 @@ jobs:
           # earlier head commit cannot carry over to content never checked.
           reject() {
             echo "$1; manual review."
-            gh pr merge --disable-auto "$PR_URL" >/dev/null 2>&1 || true
+            if ! gh pr merge --disable-auto "$PR_URL"; then
+              # That also fails when there is nothing to revoke; only the PR's
+              # own state tells the two apart.
+              off=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest == null') || off=unknown
+              if [ "$off" != "true" ]; then
+                echo "::error::could not turn auto-merge off (auto-merge absent: $off). An earlier approval may still be in effect; turn it off by hand."
+                exit 1
+              fi
+            fi
             exit 0
           }
           [ "$UPDATE_TYPE" = "version-update:semver-patch" ] || reject "update type is '${UPDATE_TYPE:-unknown}'"

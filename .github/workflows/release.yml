@@ -81,7 +81,7 @@ jobs:
           cp target/${{ matrix.target }}/release/dugite-node dist/
           cp target/${{ matrix.target }}/release/dugite-cli dist/
           cp -r config dist/
-          cp README.md LICENSE* dist/ 2>/dev/null || true
+          cp README.md LICENSE dist/
           cd dist && tar czf ../${{ matrix.artifact }}.tar.gz *
 
       - name: Upload artifact
