@@ -9,6 +9,14 @@ on:
     # Run weekly on Sundays at 03:00 UTC
     - cron: '0 3 * * 0'
 
+# A newer push to a PR cancels the run of the commit before it, which would
+# otherwise keep holding a runner. Every other event gets a group of its own
+# (the run id), so runs on main, tags, schedules and merge groups are never
+# cancelled and never wait for each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
   security-events: write
