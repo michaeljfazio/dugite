@@ -49,7 +49,7 @@ use curve25519_dalek::traits::VartimeMultiscalarMul as _;
 /// 3. `A` must decompress to a curve point; small-order `A` is ACCEPTED
 ///    (no `is_small_order` check, unlike `vrf::verify_vrf_proof_v13`'s
 ///    public-key check — that omission here is deliberate, not an oversight).
-/// 4. Cofactorless check: recompute `R' = [s]B - [H(R‖A‖M)]A` and
+/// 4. Cofactorless check: recompute `R' = [s]B + [H(R‖A‖M)](-A)` and
 ///    byte-compare its canonical encoding against the wire `R`. `R` itself
 ///    is never decompressed — it is used only as raw bytes inside the
 ///    challenge hash and in the final byte comparison, so a wire `R` that
@@ -90,11 +90,13 @@ pub fn verify_xsig(xpub: &[u8; 64], msg: &[u8], sig: &[u8; 64]) -> bool {
         Scalar::from_bytes_mod_order_wide(&wide)
     };
 
-    // Step 4: R' = [s]B - [k]A = (-k)*A + s*B, cofactorless.
+    // Step 4: R' = [s]B + [k](-A), cofactorless. The POINT is negated, as
+    // donna's `ge25519_unpack_negative_vartime` does: `[-k mod L]A` is another
+    // point when A has a torsion part T, off by `[L]T`.
     let r_check = EdwardsPoint::vartime_multiscalar_mul(
-        [-k, s].iter().copied(),
+        [k, s].iter().copied(),
         [
-            a_point,
+            -a_point,
             curve25519_dalek::constants::ED25519_BASEPOINT_POINT,
         ]
         .iter()
@@ -375,5 +377,31 @@ mod tests {
         let magic = [0x02];
         assert_eq!(sign_tag_us_proposal(&magic), vec![0x04, 0x02]);
         assert_eq!(sign_tag_us_vote(&magic), vec![0x06, 0x02]);
+    }
+
+    /// Verdicts of the donna code itself; the file header says how they were made.
+    #[test]
+    fn verdicts_match_ed25519_donna() {
+        let mut seen = std::collections::BTreeMap::<(&str, &str), u32>::new();
+        for line in include_str!("../tests/fixtures/byron_xsig_ed25519_donna.txt").lines() {
+            if line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = line.split(' ').collect();
+            let [class, key, msg, sig, verdict] = fields[..] else {
+                panic!("malformed row: {line}");
+            };
+            let mut xpub = [0u8; 64];
+            xpub[..32].copy_from_slice(&hex::decode(key).unwrap());
+            let sig: [u8; 64] = hex::decode(sig).unwrap().try_into().unwrap();
+            let accepted = verify_xsig(&xpub, &hex::decode(msg).unwrap(), &sig);
+            assert_eq!(accepted, verdict == "accept", "{line}");
+            *seen.entry((class, verdict)).or_default() += 1;
+        }
+        let count = |class, verdict| seen.get(&(class, verdict)).copied().unwrap_or(0);
+        for class in ["mixed-order-A", "small-order-A"] {
+            assert!(count(class, "accept") >= 40 && count(class, "reject") >= 40);
+        }
+        assert_eq!(seen.values().sum::<u32>(), 194);
     }
 }

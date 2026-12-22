@@ -356,15 +356,15 @@ fn expand_message_48(pk: &[u8; 32], alpha: &[u8]) -> [u8; 48] {
     out
 }
 
-/// `cardano_ge25519_from_uniform` for an input with a clear sign bit
-/// (`cbits/private/ed25519_ref10.c:2788-2812`).
+/// `cardano_ge25519_from_uniform` (`cbits/private/ed25519_ref10.c:2788-2812`).
 ///
-/// `x_sign` is the input's top bit, which draft-03 always clears, so the *Edwards* `x`
-/// is always made non-negative. Upstream dalek takes the sign from the hash instead;
-/// that one line is what the retired 3.2.0 fork changed.
+/// The input's top bit is no part of the field element: it is the sign the *Edwards* `x`
+/// is given. Draft-03 always clears it, so its `x` is always non-negative. Upstream dalek
+/// takes the sign from the hash instead; that one line is what the retired 3.2.0 fork
+/// changed.
 fn map_from_uniform(r: &[u8; 32]) -> EdwardsPoint {
     let (x, _) = elligator2(&Fe::from_bytes(r));
-    montgomery_to_edwards(&x, 0)
+    montgomery_to_edwards(&x, r[31] >> 7)
 }
 
 /// `cardano_ge25519_from_hash` for a 48-byte big-endian input
@@ -474,11 +474,13 @@ mod field {
             Fe(fiat_25519_tight_field_element([n, 0, 0, 0, 0]))
         }
 
-        /// Little-endian; bit 255 must be clear. Values in `p..2^255` are reduced.
+        /// Little-endian; bit 255 is ignored, as `cardano_fe25519_frombytes` does (the
+        /// fiat function requires it clear). Values in `p..2^255` are reduced.
         pub(super) fn from_bytes(bytes: &[u8; 32]) -> Fe {
-            debug_assert_eq!(bytes[31] >> 7, 0);
+            let mut masked = *bytes;
+            masked[31] &= 0x7f;
             let mut out = ZERO;
-            fiat_25519_from_bytes(&mut out, bytes);
+            fiat_25519_from_bytes(&mut out, &masked);
             Fe(out)
         }
 
@@ -735,13 +737,14 @@ mod tests {
     /// The two Elligator maps on edge inputs (0, 1, p-1, p, p+1, 2^255-1, ...).
     #[test]
     fn elligator_maps_match_the_c() {
-        for_each("uniform", |f| {
+        let seen = for_each("uniform", |f| {
             assert_eq!(
                 map_from_uniform(&array(f[0])).compress().to_bytes(),
                 array(f[1])
             );
             true
         });
+        assert_eq!(seen["top-bit-set"].0, 4);
         for_each("hash48", |f| {
             assert_eq!(
                 map_from_hash(&array(f[0])).compress().to_bytes(),
