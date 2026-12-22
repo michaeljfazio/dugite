@@ -1831,6 +1831,59 @@ where
 mod tests {
     use super::*;
 
+    const MAGIC: u64 = 764_824_073;
+
+    /// A responder that counts its starts and then waits.
+    fn counting_responder(starts: &Arc<std::sync::atomic::AtomicUsize>) -> ServerProtocolTaskFn {
+        let starts = Arc::clone(starts);
+        Arc::new(move |_channel, cancel: CancellationToken| {
+            starts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async move {
+                cancel.cancelled().await;
+                ServerProtocolOutcome::Cancelled
+            }) as Pin<Box<dyn Future<Output = ServerProtocolOutcome> + Send>>
+        })
+    }
+
+    /// Responders start when the peer first uses them. KeepAlive is
+    /// `StartOnDemandAny` (cardano-diffusion 1.4.1.0 `NodeToNode.hs` L320): it
+    /// starts with the first of any of them, and its 97 s limit counts from
+    /// there, so a connection on which the peer runs nothing does not run into
+    /// it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn responders_start_when_the_peer_first_uses_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer, conn) = tokio::join!(
+            PeerConnection::connect(addr, MAGIC, false, false, None, None),
+            async {
+                let (stream, peer) = listener.accept().await.unwrap();
+                PeerConnection::accept(stream, peer, MAGIC, false, false).await
+            }
+        );
+        let (peer, mut conn) = (peer.unwrap(), conn.unwrap());
+        let counts: [Arc<std::sync::atomic::AtomicUsize>; 5] = Default::default();
+        let [cs, bf, tx, ka, ps] = counts.each_ref().map(counting_responder);
+        conn.start_server_protocols(cs, bf, tx, ka, ps).unwrap();
+        let starts = || {
+            counts
+                .each_ref()
+                .map(|n| n.load(std::sync::atomic::Ordering::SeqCst))
+        };
+
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(starts(), [0; 5], "started before the peer sent anything");
+
+        let chainsync = peer.chainsync_client_channel.as_ref().unwrap();
+        chainsync.send(vec![0x81, 0x00]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            starts(),
+            [1, 0, 0, 1, 0],
+            "chainsync, blockfetch, txsubmission, keepalive, peersharing"
+        );
+    }
+
     /// #924: a failed inbound handshake must CLOSE the socket.
     ///
     /// The mux task owns the `TcpBearer`. Dropping its `JoinHandle` on the

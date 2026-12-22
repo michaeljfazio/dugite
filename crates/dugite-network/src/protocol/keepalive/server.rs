@@ -132,6 +132,24 @@ mod tests {
         assert_eq!(result.unwrap(), 1); // 1 ping echoed
     }
 
+    /// `timeLimitsKeepAlive` (ouroboros-network 2.1.1.0 `KeepAlive/Codec.hs`
+    /// L114): 97 s for each message of the client, counted from our last answer.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_client_is_given_97_seconds() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let start = tokio::time::Instant::now();
+        let server = tokio::spawn(async move { KeepAliveServer::run(&mut channel).await });
+        tokio::time::sleep(std::time::Duration::from_secs(96)).await;
+        let ping = encode_message(&KeepAliveMessage::MsgKeepAlive(1));
+        ingress_tx.send(Bytes::from(ping)).await.unwrap();
+        egress_rx.recv().await.expect("an answer after 96 s");
+        let end = tokio::time::timeout(std::time::Duration::from_secs(500), server)
+            .await
+            .expect("the responder waits forever");
+        assert!(end.unwrap().is_err());
+        assert_eq!(start.elapsed().as_secs(), 96 + 97);
+    }
+
     #[tokio::test]
     async fn multiple_pings() {
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();

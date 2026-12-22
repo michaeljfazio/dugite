@@ -546,6 +546,30 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
+    /// `timeLimitsChainSync` (cardano-diffusion 1.4.1.0
+    /// `ChainSync/Codec/TimeLimits.hs` L62-66) gives a client 3373 s
+    /// (`defaultChainSyncIdleTimeout`) to send its next request.
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_client_is_given_3373_seconds() {
+        let (mut channel, _egress_rx, _ingress_tx) = make_test_channel();
+        let provider = MockBlockProvider { blocks: vec![] };
+        let (ann_tx, _) = broadcast::channel(16);
+        let (rb_tx, _) = broadcast::channel(16);
+        let mut server = ChainSyncServer::new();
+        let run = server.run(
+            &mut channel,
+            &provider,
+            ann_tx.subscribe(),
+            rb_tx.subscribe(),
+        );
+        let start = tokio::time::Instant::now();
+        let end = tokio::time::timeout(Duration::from_secs(10_000), run)
+            .await
+            .expect("the responder waits forever");
+        assert!(end.is_err());
+        assert_eq!(start.elapsed().as_secs(), 3373);
+    }
+
     /// A Byron EBB shares its absolute slot with the first main block of the
     /// epoch (mainnet: 171 of 176 Byron boundaries).  The follower cursor is
     /// a point (slot + hash), so the server must serve the EBB and then the

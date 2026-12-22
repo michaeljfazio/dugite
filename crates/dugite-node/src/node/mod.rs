@@ -14246,6 +14246,8 @@ mod handshake_reply_tests;
 #[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]
+mod idle_inbound_tests;
+#[cfg(test)]
 mod ledger_anchor_tests;
 #[cfg(test)]
 mod ledger_behind_watchdog_tests;
