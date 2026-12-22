@@ -54,6 +54,33 @@ impl MempoolClock for MonotonicClock {
     }
 }
 
+/// The outputs `tx` creates: its regular ones, or for a phase-2-invalid tx only its collateral
+/// return, at index `|outputs|` (`collOuts`, `mkCollateralTxIn`).
+fn created_outputs(
+    tx: &Transaction,
+    id: TransactionHash,
+) -> impl Iterator<Item = (TransactionInput, &TransactionOutput)> {
+    let regular = if tx.is_valid {
+        &tx.body.outputs[..]
+    } else {
+        &[]
+    };
+    let returned = tx.body.collateral_return.iter().filter(|_| !tx.is_valid);
+    let indexed = (0..).zip(regular);
+    indexed
+        .chain((tx.body.outputs.len() as u32..).zip(returned))
+        .map(move |(index, output)| {
+            let transaction_id = id;
+            (
+                TransactionInput {
+                    transaction_id,
+                    index,
+                },
+                output,
+            )
+        })
+}
+
 /// Every input a tx needs to exist in the UTxO: its spending, collateral and
 /// reference inputs. From Babbage on the ledger requires all three to resolve
 /// (cardano-ledger `eras/babbage/impl/src/Cardano/Ledger/Babbage/Rules/Utxo.hs`
@@ -1529,12 +1556,8 @@ impl Mempool {
         // Publish this tx's outputs into the virtual UTxO set so that
         // subsequent (chained) transactions can reference them during
         // Phase-1 validation.
-        for (index, output) in tx.body.outputs.iter().enumerate() {
-            let virt_input = TransactionInput {
-                transaction_id: tx_hash,
-                index: index as u32,
-            };
-            self.virtual_utxo.insert(virt_input, output.clone());
+        for (outpoint, output) in created_outputs(&tx, tx_hash) {
+            self.virtual_utxo.insert(outpoint, output.clone());
         }
 
         // `FiniteDiffTimeMeasure dur` (`Update.hs` L304).
@@ -1758,12 +1781,8 @@ impl Mempool {
         // For Evicted/Manual removals the cascade below will evict dependent txs.
         // For Mined removals, dependent txs remain valid (their inputs now resolve
         // against the confirmed on-chain UTxO set); the cascade is skipped below.
-        for (index, _output) in entry.tx.body.outputs.iter().enumerate() {
-            let virt_input = TransactionInput {
-                transaction_id: *tx_hash,
-                index: index as u32,
-            };
-            self.virtual_utxo.remove(&virt_input);
+        for (outpoint, _) in created_outputs(&entry.tx, *tx_hash) {
+            self.virtual_utxo.remove(&outpoint);
         }
 
         // Remove from fee-density sorted index
@@ -1870,12 +1889,8 @@ impl Mempool {
                         child_links.extend(
                             all_inputs(&child_entry.tx).map(|i| (i.transaction_id, *child_hash)),
                         );
-                        for (index, _) in child_entry.tx.body.outputs.iter().enumerate() {
-                            let virt_input = TransactionInput {
-                                transaction_id: *child_hash,
-                                index: index as u32,
-                            };
-                            self.virtual_utxo.remove(&virt_input);
+                        for (outpoint, _) in created_outputs(&child_entry.tx, *child_hash) {
+                            self.virtual_utxo.remove(&outpoint);
                         }
 
                         child_keys.push(FeeDensityKey::new(

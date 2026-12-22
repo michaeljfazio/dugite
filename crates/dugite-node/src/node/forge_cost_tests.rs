@@ -1,0 +1,437 @@
+//! What selecting a full block costs on a ledger of mainnet's size, per kind of transaction.
+//!
+//! A pool filled with cheap txs that change certificate or governance state must not make the
+//! forger miss its slot. Run by hand, in release:
+//! `cargo nextest run --release -p dugite-node --run-ignored only -E 'test(selection_cost)' --no-capture`
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use dugite_ledger::state::{DRepRegistration, PoolRegistration, ProposalState};
+use dugite_ledger::LedgerState;
+use dugite_primitives::address::{Address, EnterpriseAddress};
+use dugite_primitives::credentials::Credential;
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::{Hash28, Hash32};
+use dugite_primitives::network::NetworkId;
+use dugite_primitives::time::{EpochNo, SlotNo};
+use dugite_primitives::transaction::*;
+use dugite_primitives::value::{Lovelace, Value};
+
+use super::forge_snapshot::forge_snapshot;
+use super::forge_snapshot::tests::{block_on, slot_config, with_tip_in_epoch_4};
+use super::mempool_capacity_tests::{output, params, txin, CONWAY, FUND};
+
+type Key = dugite_crypto::keys::PaymentSigningKey;
+
+const ACCOUNTS: u32 = 1_400_000;
+const POOL_DELEGATIONS: u32 = 1_300_000;
+const DREP_DELEGATIONS: u32 = 800_000;
+const LARGEST_DREP: u32 = 300_000;
+const DREPS: u32 = 1_500;
+const POOLS: u32 = 3_000;
+const PROPOSALS: u32 = 50;
+const VOTES_PER_PROPOSAL: u32 = 300;
+/// Submitters, each with its own funds, reward account and DRep.
+const KEYS: u32 = 600;
+/// `maxBlockBodySize` less the framing the node reserves.
+const BODY: usize = 90_112 - 1024;
+const FEE: u64 = 1_000_000;
+const DEPOSIT: u64 = 2_000_000;
+const REWARD: u64 = 5_000_000;
+
+fn key(i: u32) -> Key {
+    let mut seed = [0x5A; 32];
+    seed[..4].copy_from_slice(&i.to_be_bytes());
+    Key::from_bytes(&seed).unwrap()
+}
+
+fn cred(i: u32) -> Credential {
+    Credential::VerificationKey(key(i).verification_key().hash())
+}
+
+fn account(i: u32) -> Vec<u8> {
+    let mut a = vec![0xE0];
+    a.extend_from_slice(key(i).verification_key().hash().as_bytes());
+    a
+}
+
+fn hash28(i: u32, tag: u8) -> Hash28 {
+    dugite_primitives::hash::blake2b_224(&[&i.to_be_bytes()[..], &[tag]].concat())
+}
+
+fn anchor() -> Anchor {
+    Anchor {
+        url: "https://a.io".into(),
+        data_hash: Hash32::from_bytes([0x11; 32]),
+    }
+}
+
+fn proposal(i: u32) -> ProposalProcedure {
+    ProposalProcedure {
+        deposit: Lovelace(DEPOSIT),
+        return_addr: account(i),
+        gov_action: GovAction::InfoAction,
+        anchor: anchor(),
+    }
+}
+
+fn live_proposal(i: u32) -> GovActionId {
+    GovActionId {
+        transaction_id: hash28(i, 0x99).to_hash32_padded(),
+        action_index: 0,
+    }
+}
+
+/// The DRep of delegator `d`: the first [`LARGEST_DREP`] on DRep 0, the rest falling off as 1/n.
+fn drep_of(d: u32) -> u32 {
+    if d < LARGEST_DREP {
+        return 0;
+    }
+    let x = f64::from(d - LARGEST_DREP) / f64::from(DREP_DELEGATIONS - LARGEST_DREP);
+    (f64::from(DREPS - 1).powf(x) as u32).clamp(1, DREPS - 1)
+}
+
+fn mainnet_sized_ledger() -> LedgerState {
+    let mut p = params();
+    p.protocol_version_major = 11;
+    p.key_deposit = Lovelace(DEPOSIT);
+    p.pool_deposit = Lovelace(DEPOSIT);
+    p.drep_deposit = Lovelace(DEPOSIT);
+    p.gov_action_deposit = Lovelace(DEPOSIT);
+    let mut ls = LedgerState::new(p.clone());
+    ls.epochs.protocol_params = p;
+    let drep_cred = |i: u32| {
+        if i < KEYS {
+            cred(i)
+        } else {
+            Credential::VerificationKey(hash28(i, 0xD0))
+        }
+    };
+    let dreps: Vec<Credential> = (0..DREPS).map(drep_cred).collect();
+    let gov = std::sync::Arc::make_mut(&mut ls.gov.governance);
+    let mut delegs = vec![Vec::new(); DREPS as usize];
+    for a in 0..ACCOUNTS {
+        let c = if a < KEYS {
+            cred(a).to_typed_hash32()
+        } else {
+            hash28(a, 0xAC).to_hash32_padded()
+        };
+        ls.certs.reward_accounts.insert(c, Lovelace(REWARD));
+        ls.certs.stake_key_deposits.insert(c, DEPOSIT);
+        if a < POOL_DELEGATIONS {
+            ls.certs.delegations.insert(c, hash28(a % POOLS, 0x90));
+        }
+        if a < DREP_DELEGATIONS {
+            let d = drep_of(a) as usize;
+            let Credential::VerificationKey(h) = &dreps[d] else {
+                unreachable!()
+            };
+            gov.vote_delegations
+                .insert(c, DRep::KeyHash(h.to_hash32_padded()));
+            delegs[d].push(c);
+        }
+    }
+    ls.certs.total_stake_key_deposits = u64::from(ACCOUNTS) * DEPOSIT;
+    for (credential, delegs) in dreps.iter().zip(delegs) {
+        gov.dreps.insert(
+            credential.to_typed_hash32(),
+            DRepRegistration {
+                credential: credential.clone(),
+                deposit: Lovelace(DEPOSIT),
+                anchor: Some(anchor()),
+                registered_epoch: EpochNo(1),
+                drep_expiry: EpochNo(100),
+                active: true,
+                delegs: delegs.into_iter().collect(),
+            },
+        );
+    }
+    for i in 0..PROPOSALS {
+        gov.proposals.insert(
+            live_proposal(i),
+            ProposalState {
+                procedure: proposal(i),
+                proposed_epoch: EpochNo(3),
+                expires_epoch: EpochNo(100),
+                yes_votes: 0,
+                no_votes: 0,
+                abstain_votes: 0,
+                submission_index: u64::from(i),
+            },
+        );
+        let votes =
+            (0..VOTES_PER_PROPOSAL).map(|v| (Voter::DRep(dreps[v as usize].clone()), yes()));
+        gov.votes_by_action
+            .insert(live_proposal(i), votes.collect());
+    }
+    let pools = std::sync::Arc::make_mut(&mut ls.certs.pool_params);
+    for i in 0..POOLS {
+        let vrf_keyhash = hash28(i, 0x77).to_hash32_padded();
+        ls.certs.vrf_key_hashes.insert(vrf_keyhash, 1);
+        ls.certs.pool_deposits.insert(hash28(i, 0x90), DEPOSIT);
+        let reg = PoolRegistration {
+            pool_id: hash28(i, 0x90),
+            vrf_keyhash,
+            pledge: Lovelace(0),
+            cost: Lovelace(170_000_000),
+            margin_numerator: 1,
+            margin_denominator: 50,
+            reward_account: account(i % KEYS),
+            owners: vec![hash28(i, 0xAC)],
+            relays: vec![Relay::SingleHostName {
+                port: Some(3001),
+                dns_name: format!("relay{i}.example.com"),
+            }],
+            metadata_url: Some("https://example.com/pool.json".into()),
+            metadata_hash: Some(Hash32::ZERO),
+        };
+        pools.insert(reg.pool_id, reg);
+    }
+    for i in 0..KEYS {
+        let out = output(address(i), Value::lovelace(FUND));
+        ls.utxo.utxo_set.insert(txin(i, 0x10), out);
+    }
+    ls
+}
+
+fn address(i: u32) -> Address {
+    Address::Enterprise(EnterpriseAddress {
+        network: NetworkId::Testnet,
+        payment: cred(i),
+    })
+}
+
+fn yes() -> VotingProcedure {
+    VotingProcedure {
+        vote: Vote::Yes,
+        anchor: None,
+    }
+}
+
+/// Submitter `i`'s tx: one input, one output, one signature, and `edit`.
+fn tx(i: u32, delta: i64, edit: impl FnOnce(&mut TransactionBody)) -> (Transaction, usize) {
+    let value = (FUND - FEE).checked_add_signed(delta).unwrap();
+    let mut t = Transaction::empty_with_hash(Hash32::ZERO);
+    t.era = Era::Conway;
+    t.is_valid = true;
+    t.body.inputs = vec![txin(i, 0x10)];
+    t.body.outputs = vec![output(address(i), Value::lovelace(value))];
+    t.body.fee = Lovelace(FEE);
+    edit(&mut t.body);
+    let decode = |t: &Transaction| {
+        let bytes = dugite_serialization::encode_transaction(t);
+        let size = bytes.len();
+        (
+            dugite_serialization::decode_transaction(CONWAY, &bytes).unwrap(),
+            size,
+        )
+    };
+    let id = decode(&t).0.hash;
+    t.witness_set.vkey_witnesses = vec![VKeyWitness {
+        vkey: key(i).verification_key().to_bytes().to_vec(),
+        signature: key(i).sign(id.as_bytes()),
+    }];
+    decode(&t)
+}
+
+fn cert(i: u32, delta: i64, c: Certificate) -> (Transaction, usize) {
+    tx(i, delta, |b| b.certificates = vec![c])
+}
+
+fn payment(i: u32) -> (Transaction, usize) {
+    tx(i, 0, |_| {})
+}
+
+fn withdrawal(i: u32) -> (Transaction, usize) {
+    tx(i, REWARD as i64, |b| {
+        b.withdrawals = BTreeMap::from([(account(i), Lovelace(REWARD))]);
+    })
+}
+
+fn vote_delegation(i: u32) -> (Transaction, usize) {
+    let credential = cred(i);
+    cert(
+        i,
+        0,
+        Certificate::VoteDelegation {
+            credential,
+            drep: DRep::Abstain,
+        },
+    )
+}
+
+fn drep_update(i: u32) -> (Transaction, usize) {
+    let credential = cred(i);
+    cert(
+        i,
+        0,
+        Certificate::UpdateDRep {
+            credential,
+            anchor: None,
+        },
+    )
+}
+
+fn drep_unregistration(i: u32) -> (Transaction, usize) {
+    let (credential, refund) = (cred(i), Lovelace(DEPOSIT));
+    cert(
+        i,
+        DEPOSIT as i64,
+        Certificate::UnregDRep { credential, refund },
+    )
+}
+
+fn stake_deregistration_of_a_withdrawn_account(i: u32) -> (Transaction, usize) {
+    tx(i, (REWARD + DEPOSIT) as i64, |b| {
+        b.withdrawals = BTreeMap::from([(account(i), Lovelace(REWARD))]);
+        let (credential, refund) = (cred(i), Lovelace(DEPOSIT));
+        b.certificates = vec![Certificate::ConwayStakeDeregistration { credential, refund }];
+    })
+}
+
+fn vote(i: u32) -> (Transaction, usize) {
+    tx(i, 0, |b| {
+        let ballot = BTreeMap::from([(live_proposal(i % PROPOSALS), yes())]);
+        b.voting_procedures.insert(Voter::DRep(cred(i)), ballot);
+    })
+}
+
+fn new_proposal(i: u32) -> (Transaction, usize) {
+    tx(i, -(DEPOSIT as i64), |b| {
+        b.proposal_procedures = vec![proposal(i)]
+    })
+}
+
+fn pool_registration(i: u32) -> (Transaction, usize) {
+    let pool = PoolParams {
+        operator: key(i).verification_key().hash(),
+        vrf_keyhash: hash28(i, 0x78).to_hash32_padded(),
+        pledge: Lovelace(0),
+        cost: Lovelace(1_000_000_000),
+        margin: Rational {
+            numerator: 1,
+            denominator: 10,
+        },
+        reward_account: account(i),
+        pool_owners: vec![key(i).verification_key().hash()],
+        relays: vec![],
+        pool_metadata: None,
+    };
+    cert(i, -(DEPOSIT as i64), Certificate::PoolRegistration(pool))
+}
+
+fn largest_drep_leaves_then_vote_delegations(i: u32) -> (Transaction, usize) {
+    if i == 0 {
+        drep_unregistration(0)
+    } else {
+        vote_delegation(i)
+    }
+}
+
+/// One tx only: what the walk over the largest DRep's delegators costs by itself.
+fn largest_drep_leaves_then_payments(i: u32) -> (Transaction, usize) {
+    if i == 0 {
+        drep_unregistration(0)
+    } else {
+        payment(i)
+    }
+}
+
+type Kind = (&'static str, fn(u32) -> (Transaction, usize));
+
+const KINDS: [Kind; 11] = [
+    ("payment", payment),
+    ("withdrawal", withdrawal),
+    ("vote delegation", vote_delegation),
+    ("DRep update", drep_update),
+    ("DRep unregistration", drep_unregistration),
+    (
+        "stake deregistration",
+        stake_deregistration_of_a_withdrawn_account,
+    ),
+    ("vote", vote),
+    ("proposal", new_proposal),
+    ("pool registration", pool_registration),
+    (
+        "largest DRep + vote delegs",
+        largest_drep_leaves_then_vote_delegations,
+    ),
+    ("largest DRep + payments", largest_drep_leaves_then_payments),
+];
+
+fn median(mut v: Vec<Duration>) -> f64 {
+    v.sort();
+    v[v.len() / 2].as_secs_f64() * 1000.0
+}
+
+#[test]
+#[ignore = "a measurement on 1.4M accounts, meaningful in release only"]
+fn selection_cost_on_a_mainnet_sized_ledger() {
+    let mut ls = mainnet_sized_ledger();
+    let slot = with_tip_in_epoch_4(&mut ls);
+    let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+    let config = slot_config();
+    let context = (0..5).map(|_| {
+        let start = Instant::now();
+        std::hint::black_box(ls.mempool_validation_context());
+        start.elapsed()
+    });
+    println!(
+        "COST tip context alone: {:.1} ms",
+        median(context.collect())
+    );
+    for (name, make) in KINDS {
+        let pool = dugite_mempool::Mempool::new(dugite_mempool::MempoolConfig {
+            max_bytes: 1 << 20,
+            ..Default::default()
+        });
+        let mut offered = 0;
+        for i in 0..KEYS {
+            let (t, size) = make(i);
+            pool.add_tx(t.hash, t, size).expect("pooled");
+            offered += size;
+        }
+        assert!(offered > BODY, "{name}: the pool fills the block");
+        for count in [100, 500] {
+            let mut forged = Vec::new();
+            let mut times = Vec::new();
+            for _ in 0..5 {
+                let start = Instant::now();
+                forged = forge_snapshot(
+                    &pool,
+                    &ls,
+                    &config,
+                    SlotNo(slot),
+                    Some(&basis),
+                    count,
+                    BODY,
+                    u64::MAX,
+                    u64::MAX,
+                );
+                times.push(start.elapsed());
+            }
+            let n = forged.len();
+            let ids: Vec<_> = forged.iter().map(|t| t.hash).collect();
+            assert_eq!(
+                ids,
+                pool.tx_hashes_ordered()[..n],
+                "{name}: every tx is selected"
+            );
+            let mut after = ls.clone();
+            let block = block_on(&ls, slot, forged);
+            let start = Instant::now();
+            after
+                .apply_block(
+                    &block,
+                    dugite_ledger::state::BlockValidationMode::ValidateAll,
+                )
+                .expect("the forged block applies");
+            let apply = start.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "COST {name:<28} n={n:<4} select={:>8.1} ms  block apply={apply:>8.1} ms",
+                median(times)
+            );
+        }
+    }
+}

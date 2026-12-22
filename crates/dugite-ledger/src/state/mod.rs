@@ -1,4 +1,5 @@
 mod apply;
+pub mod block_sequence;
 pub(crate) mod bounded_decode;
 pub(crate) mod certificates;
 mod epoch;

@@ -49,7 +49,7 @@ fn add_stake_utxo(state: &mut LedgerState, cred: &Credential, amount: u64) {
         .or_insert(Lovelace(0)) += Lovelace(amount);
 }
 
-fn make_test_block(
+pub(super) fn make_test_block(
     slot: u64,
     block_no: u64,
     prev_hash: Hash32,

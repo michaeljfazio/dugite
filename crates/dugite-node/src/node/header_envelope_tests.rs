@@ -12,7 +12,6 @@
 //! (the envelope) -> ChainDB -> ledger apply with `ValidateAll`.
 
 use dugite_consensus::ConsensusError;
-use dugite_ledger::state::FuturePParams;
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
@@ -44,17 +43,47 @@ fn header_failures(h: &Harness) -> u64 {
         .load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Make the first block of the NEXT epoch be judged against `new_header_limit`
-/// and `new_pv` (what Haskell's `nextEpochPParams` holds), with the current
-/// header limit `current_header_limit`.
+/// Make the next boundary enact `new_header_limit` (a `ParameterChange`) or, when it differs
+/// from the current one, protocol version `new_pv` (a `HardForkInitiation`), with the current
+/// header limit `current_header_limit`. The first block of the next epoch is judged against the
+/// result (Haskell's `nextEpochPParams`), and the ledger it applies to adopts it.
 async fn schedule(h: &Harness, current_header_limit: u64, new_header_limit: u64, new_pv: u64) {
-    let mut ls = h.node.ledger_state.write().await;
-    ls.epochs.protocol_params.max_block_header_size = current_header_limit;
-    let mut next = ls.epochs.protocol_params.clone();
-    next.max_block_header_size = new_header_limit;
-    next.protocol_version_major = new_pv;
-    std::sync::Arc::make_mut(&mut ls.gov.governance).future_pparams =
-        FuturePParams::DefinitePParamsUpdate(Box::new(next));
+    use dugite_primitives::transaction::{GovAction, ProtocolParamUpdate};
+    let pv = {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.epochs.protocol_params.max_block_header_size = current_header_limit;
+        ls.epochs.protocol_params.protocol_version_major
+    };
+    let action = if new_pv == pv {
+        GovAction::ParameterChange {
+            prev_action_id: None,
+            protocol_param_update: Box::new(ProtocolParamUpdate {
+                max_block_header_size: Some(new_header_limit),
+                ..Default::default()
+            }),
+            policy_hash: None,
+        }
+    } else {
+        assert_eq!(current_header_limit, new_header_limit, "one action");
+        GovAction::HardForkInitiation {
+            prev_action_id: None,
+            protocol_version: (new_pv, 0),
+        }
+    };
+    super::forge_era_tests::enact_at_the_next_boundary(h, action, |next| {
+        next.max_block_header_size = new_header_limit;
+        if new_pv != pv {
+            next.protocol_version_major = new_pv;
+            next.protocol_version_minor = 0;
+        }
+    })
+    .await;
+}
+
+/// The header limit the ledger holds now.
+async fn header_limit(h: &Harness) -> u64 {
+    let ls = h.node.ledger_state.read().await;
+    ls.epochs.protocol_params.max_block_header_size
 }
 
 /// The header bytes of `cbor` as the envelope counts them.
@@ -108,6 +137,7 @@ async fn a_header_at_the_ticked_limit_is_admitted() {
         Point::Specific(SlotNo(slot), *b.hash()),
         "judged by the NEW limit, which the header exactly meets"
     );
+    assert_eq!(header_limit(&h).await, size, "the boundary enacted it");
 }
 
 /// What is counted is the header as RECEIVED, not a re-encoding. The same
@@ -157,6 +187,7 @@ async fn the_header_size_is_the_original_bytes_not_a_re_encoding() {
         Point::Specific(SlotNo(slot), *b.hash()),
         "the canonical block at the limit applies"
     );
+    assert_eq!(header_limit(&h).await, size);
 }
 
 /// `ObsoleteNode` (Praos): the ledger view's protocol version is the TICKED
