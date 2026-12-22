@@ -2907,7 +2907,11 @@ fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Option<[u8; 32
             prev.copy_from_slice(h.prev_hash.as_ref());
             (Some(h.body_size), Some(prev))
         }
-        Err(_) => (None, None),
+        // Byron: no declared size, but the header names its parent.
+        Err(_) => (
+            None,
+            unwrap_byron_n2n_header(header_cbor).and_then(|(_, h)| byron_header_prev_hash(h)),
+        ),
     }
 }
 

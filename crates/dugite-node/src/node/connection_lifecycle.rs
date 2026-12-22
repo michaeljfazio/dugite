@@ -1229,8 +1229,7 @@ where
             // deliver the gap blocks too, breaking the byte accounting
             // (observed live: 1.7-2x estimate, #747). Split whenever the
             // next header's declared parent is NOT the previous header in
-            // the run; unknown parents (Byron) keep filter-gap-only
-            // behaviour.
+            // the run. Every header that decodes names its parent.
             let adjacent = match (runs.last_mut().filter(|_| !gap), h.prev_hash) {
                 (Some(run), Some(prev)) => run.last().map(|p| p.hash == prev).unwrap_or(true),
                 (Some(_), None) => true, // unknown parent — don't split
