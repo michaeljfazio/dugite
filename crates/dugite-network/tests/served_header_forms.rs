@@ -84,3 +84,81 @@ fn the_served_header_is_the_original_header_in_every_form() {
     }
     assert_eq!(served_forms, 20);
 }
+
+/// Cuts the block size out of a Byron header `[0, [[0 | 1, size], #6.24(header)]]`.
+fn without_byron_size(wire: &[u8]) -> (u64, Vec<u8>) {
+    let mut d = minicbor::Decoder::new(wire);
+    assert_eq!(d.array().unwrap(), Some(2));
+    assert_eq!(d.u64().unwrap(), 0, "the HFC index of Byron");
+    assert_eq!(d.array().unwrap(), Some(2));
+    assert_eq!(d.array().unwrap(), Some(2));
+    d.u64().unwrap(); // 0 boundary block, 1 main block
+    let start = d.position();
+    let size = d.u64().unwrap();
+    let rest = [&wire[..start], &wire[d.position()..]].concat();
+    (size, rest)
+}
+
+/// The header served for a block has cardano-node's bytes, in every era.
+///
+/// The size in a Byron header is "used only for the block fetch client"
+/// (`byronHeaderBlockSizeHint`). A golden header comes from `getHeader`, which
+/// estimates it: the block without its two bytes of `[0 | 1, block]`, plus 9. A
+/// serving cardano-node reads it from the store instead: the length of the stored
+/// block, with those two bytes (`ImmutableDB/Impl/Iterator.hs` `readNestedCtxt`).
+#[test]
+fn the_served_header_is_cardano_nodes_in_every_era() {
+    let golden = include_str!("fixtures/cardano_node_headers.txt");
+    let mut eras = Vec::new();
+    for line in golden.lines().filter(|l| !l.starts_with('#')) {
+        let [era, block, header] = line.split(' ').collect::<Vec<_>>()[..] else {
+            panic!("three fields: {line}");
+        };
+        if block == "-" {
+            continue;
+        }
+        let (block, header) = (hex::decode(block).unwrap(), hex::decode(header).unwrap());
+        let served = extract_header_for_chainsync(&block).unwrap();
+        if era.starts_with("Byron") {
+            let (golden_size, golden) = without_byron_size(&header);
+            assert_eq!(golden_size, block.len() as u64 - 2 + 9, "{era}");
+            let (size, served) = without_byron_size(&served);
+            assert_eq!(hex::encode(served), hex::encode(golden), "{era}");
+            assert_eq!(size, block.len() as u64, "{era}");
+        } else {
+            assert_eq!(hex::encode(served), hex::encode(header), "{era}");
+        }
+        eras.push(era);
+    }
+    assert_eq!(
+        eras,
+        [
+            "Byron_EBB",
+            "Byron_regular",
+            "Shelley",
+            "Allegra",
+            "Mary",
+            "Alonzo",
+            "Babbage",
+            "Conway"
+        ]
+    );
+}
+
+/// The first header of preprod, a boundary block, as a public cardano-node relay
+/// sent it (3.139.241.28:3001, 2026-05-23): byte for byte what we serve for the
+/// stored block, its size included.
+#[test]
+fn the_first_header_of_preprod_is_the_one_a_relay_sent() {
+    let sent = "82008282001853d818584c\
+                85015820d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee\
+                19375820afc0da64183bf2664f3d4eec7238d524ba607faeeab24fc100eb861dba69\
+                971b8200810081a0";
+    let era =
+        include_str!("../../dugite-node/tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
+    let block = hex::decode(era.lines().next().unwrap()).unwrap();
+    assert_eq!(
+        hex::encode(extract_header_for_chainsync(&block).unwrap()),
+        sent
+    );
+}

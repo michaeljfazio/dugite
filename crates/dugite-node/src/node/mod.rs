@@ -14608,6 +14608,8 @@ mod restart_rollback_tests;
 #[cfg(test)]
 mod rollback_window_tests;
 #[cfg(test)]
+mod served_chain_tests;
+#[cfg(test)]
 mod set_repeat_tests;
 #[cfg(test)]
 mod start_point_tests;

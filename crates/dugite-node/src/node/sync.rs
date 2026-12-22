@@ -2856,7 +2856,7 @@ impl Node {
 /// `[0, [[isEbb, size], tag24(bstr(byron_header))]]` and the hash is
 /// `blake2b_256([0x82, isEbb, byron_header])` — see `byron_main_header_hash`
 /// / `byron_ebb_header_hash` in dugite-serialization.
-fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
+pub(super) fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
     // Byron HFC wrap: [0, [[isEbb_u8, size_uint], tag24(bytes(byron_header))]]
     if let Some((is_ebb, byron_header_bytes)) = unwrap_byron_n2n_header(header_cbor) {
         // Byron header hash = blake2b_256(cbor([isEbb_u8, byron_header])).
@@ -10832,27 +10832,10 @@ mod header_continuity_tests {
             .collect()
     }
 
-    /// The N2N wrapped header of a stored Byron block `[tag, [header, body, extra]]`
-    /// (tag 0 EBB, 1 main): `[0, [[tag, size], tag24(header)]]`.
+    /// The header of a stored Byron block as our own server sends it.
     fn wrap_byron_header(block: &[u8]) -> Vec<u8> {
-        let mut dec = minicbor::Decoder::new(block);
-        dec.array().unwrap();
-        let tag = dec.u64().unwrap();
-        dec.array().unwrap();
-        let start = dec.position();
-        dec.skip().unwrap();
-        let header = &block[start..dec.position()];
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(2).unwrap();
-        enc.u64(0).unwrap();
-        enc.array(2).unwrap();
-        enc.array(2).unwrap();
-        enc.u64(tag).unwrap();
-        enc.u64(header.len() as u64).unwrap();
-        enc.tag(minicbor::data::Tag::new(24)).unwrap();
-        enc.bytes(header).unwrap();
-        buf
+        dugite_network::protocol::chainsync::server::extract_header_for_chainsync(block)
+            .expect("we serve it")
     }
 
     fn facts_of(wrapped: &[u8]) -> HeaderFacts {

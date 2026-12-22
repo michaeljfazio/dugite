@@ -1,0 +1,221 @@
+//! What a peer is served over ChainSync and BlockFetch, from the node's own
+//! `ChainDBBlockProvider` on a real store, read back by our own client's code.
+
+use super::serve::ChainDBBlockProvider;
+use super::sync::extract_hash_from_header;
+use dugite_network::codec::Point;
+use dugite_network::protocol::blockfetch::server::BlockFetchServer;
+use dugite_network::protocol::blockfetch::{self, BlockFetchMessage};
+use dugite_network::protocol::chainsync::server::ChainSyncServer;
+use dugite_network::protocol::chainsync::{self, ChainSyncMessage};
+use dugite_network::{Direction, MuxChannel};
+use dugite_primitives::block::Block;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+use dugite_storage::config::ImmutableConfig;
+use dugite_storage::ChainDB;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio_util::bytes::Bytes;
+
+const BYRON_EPOCH_SLOTS: u64 = 21_600;
+const K: usize = 20;
+
+/// The peer's end of one mini-protocol.
+struct Peer {
+    to_us: mpsc::Sender<Bytes>,
+    from_us: mpsc::Receiver<(u16, Direction, Bytes)>,
+}
+
+impl Peer {
+    fn new(protocol: u16) -> (Self, MuxChannel) {
+        let (egress, from_us) = mpsc::channel(1024);
+        let (to_us, ingress) = mpsc::channel(1024);
+        let ours = MuxChannel::new(
+            protocol,
+            Direction::ResponderDir,
+            egress,
+            ingress,
+            1 << 20,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        (Self { to_us, from_us }, ours)
+    }
+
+    async fn recv(&mut self) -> Bytes {
+        let answer = tokio::time::timeout(Duration::from_secs(20), self.from_us.recv()).await;
+        answer.expect("an answer").expect("the server runs").2
+    }
+}
+
+struct ChainSyncPeer {
+    peer: Peer,
+    _announce: broadcast::Sender<dugite_network::BlockAnnouncement>,
+    _rollback: broadcast::Sender<dugite_network::RollbackAnnouncement>,
+}
+
+impl ChainSyncPeer {
+    fn new(chain_db: &Arc<RwLock<ChainDB>>) -> Self {
+        let (peer, mut ours) = Peer::new(2);
+        let provider = ChainDBBlockProvider {
+            chain_db: chain_db.clone(),
+        };
+        let (_announce, announced) = broadcast::channel(4);
+        let (_rollback, rolled_back) = broadcast::channel(4);
+        tokio::spawn(async move {
+            ChainSyncServer::new()
+                .run(&mut ours, &provider, announced, rolled_back)
+                .await
+        });
+        Self {
+            peer,
+            _announce,
+            _rollback,
+        }
+    }
+
+    async fn ask(&mut self, message: ChainSyncMessage) -> ChainSyncMessage {
+        let bytes = Bytes::from(chainsync::encode_message(&message));
+        self.peer.to_us.send(bytes).await.unwrap();
+        chainsync::decode_message(&self.peer.recv().await).unwrap()
+    }
+
+    /// Intersects at `at`, and returns the tip the server names.
+    async fn intersect(&mut self, at: Point) -> (u64, [u8; 32], u64) {
+        match self
+            .ask(ChainSyncMessage::MsgFindIntersect(vec![at.clone()]))
+            .await
+        {
+            ChainSyncMessage::MsgIntersectFound {
+                point,
+                tip_slot,
+                tip_hash,
+                tip_block_number,
+            } => {
+                assert_eq!(point, at);
+                (tip_slot, tip_hash, tip_block_number)
+            }
+            other => panic!("no intersection at {at:?}: {other:?}"),
+        }
+    }
+
+    async fn next_header(&mut self) -> Vec<u8> {
+        match self.ask(ChainSyncMessage::MsgRequestNext).await {
+            ChainSyncMessage::MsgRollForward { header, .. } => header,
+            other => panic!("no header: {other:?}"),
+        }
+    }
+}
+
+/// The blocks BlockFetch serves for a range, `None` for `MsgNoBlocks`.
+async fn fetch(chain_db: &Arc<RwLock<ChainDB>>, from: Point, to: Point) -> Option<Vec<Vec<u8>>> {
+    let (mut peer, mut ours) = Peer::new(3);
+    let provider = ChainDBBlockProvider {
+        chain_db: chain_db.clone(),
+    };
+    tokio::spawn(async move { BlockFetchServer::run(&mut ours, &provider).await });
+    let ask = blockfetch::encode_message(&BlockFetchMessage::MsgRequestRange { from, to });
+    peer.to_us.send(Bytes::from(ask)).await.unwrap();
+    let mut blocks = Vec::new();
+    loop {
+        match blockfetch::decode_message(&peer.recv().await).unwrap() {
+            BlockFetchMessage::MsgNoBlocks => return None,
+            BlockFetchMessage::MsgStartBatch => {}
+            BlockFetchMessage::MsgBlock(block) => blocks.push(block),
+            BlockFetchMessage::MsgBatchDone => return Some(blocks),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
+fn point(slot: u64, hash: &Hash32) -> Point {
+    Point::Specific(slot, *hash.as_bytes())
+}
+
+/// A peer reads all of Byron from us. The first main block shares its slot with
+/// the boundary block, as in 171 of mainnet's 176 Byron epochs (here by the slot
+/// it is stored with), and the boundary block is one of epoch 0 or of epoch 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_syncs_byron_from_us() {
+    let stored: Vec<(Vec<u8>, Block)> = super::block_no_tests::preprod_byron_era()
+        .into_iter()
+        .map(|cbor| {
+            let block = dugite_serialization::decode_block_with_byron_epoch_length(
+                &cbor,
+                BYRON_EPOCH_SLOTS,
+            )
+            .unwrap();
+            (cbor, block)
+        })
+        .collect();
+    assert_eq!(stored.len(), 46);
+    assert!(stored[0].1.is_byron_ebb());
+    for (first_slot, flushed) in [(0, false), (0, true), (BYRON_EPOCH_SLOTS, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ChainDB::open_with_chunk_size(
+            dir.path(),
+            &ImmutableConfig::default(),
+            K,
+            BYRON_EPOCH_SLOTS,
+        )
+        .unwrap();
+        let mut points = Vec::new();
+        for (i, (cbor, b)) in stored.iter().enumerate() {
+            let slot = first_slot + if i == 1 { 0 } else { b.slot().0 };
+            points.push(point(slot, b.hash()));
+            assert!(db
+                .add_block(
+                    *b.hash(),
+                    SlotNo(slot),
+                    b.block_number(),
+                    *b.prev_hash(),
+                    cbor.clone(),
+                )
+                .unwrap());
+        }
+        if flushed {
+            assert_eq!(db.flush_to_immutable().unwrap(), 46 - K as u64);
+            db.persist().unwrap();
+        }
+        let db = Arc::new(RwLock::new(db));
+        let case = format!("first slot {first_slot}, flushed {flushed}");
+
+        let mut peer = ChainSyncPeer::new(&db);
+        let tip = peer.intersect(Point::Origin).await;
+        let last = &stored[45].1;
+        assert_eq!(
+            tip,
+            (first_slot + last.slot().0, *last.hash().as_bytes(), 45)
+        );
+        for (i, (_, block)) in stored.iter().enumerate() {
+            let header = peer.next_header().await;
+            assert_eq!(
+                extract_hash_from_header(&header),
+                *block.hash().as_bytes(),
+                "{case}: header {i}"
+            );
+        }
+
+        // A boundary block is a point like any other.
+        let mut peer = ChainSyncPeer::new(&db);
+        peer.intersect(points[0].clone()).await;
+        let header = peer.next_header().await;
+        assert_eq!(
+            extract_hash_from_header(&header),
+            *stored[1].1.hash().as_bytes(),
+            "{case}: the block after the boundary block"
+        );
+
+        for (from, to) in [(0, 45), (0, 0), (1, 1), (0, 1), (1, 45)] {
+            let blocks = fetch(&db, points[from].clone(), points[to].clone())
+                .await
+                .unwrap_or_else(|| panic!("{case}: no blocks for {from}..={to}"));
+            assert!(
+                blocks.iter().eq(stored[from..=to].iter().map(|(b, _)| b)),
+                "{case}: {} blocks for {from}..={to}",
+                blocks.len()
+            );
+        }
+    }
+}

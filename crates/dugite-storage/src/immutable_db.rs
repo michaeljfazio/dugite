@@ -4919,6 +4919,30 @@ mod tests {
         assert_eq!(read_primary_offset(&primary, 1), 56);
     }
 
+    /// The slot of a boundary block is its own, whichever index names it: a peer
+    /// that offers the block as a point names that slot.
+    #[test]
+    fn the_slot_of_a_boundary_block_is_not_its_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ImmutableDB::open_for_writing(dir.path(), 1000).unwrap();
+        let (ebb, main, later) = (
+            Hash32::from_bytes([1u8; 32]),
+            Hash32::from_bytes([2u8; 32]),
+            Hash32::from_bytes([3u8; 32]),
+        );
+        db.append_block(5000, 0, &ebb, &[0x82, 0x00, 0x83], true)
+            .unwrap();
+        db.append_block(5000, 1, &main, &[0x82, 0x01, 0x83], false)
+            .unwrap();
+        let both = |db: &ImmutableDB| [db.slot_of(&ebb), db.slot_of(&main)];
+        assert_eq!(both(&db), [Some(5000); 2], "the open chunk");
+        db.append_block(6005, 2, &later, &[0x82, 0x01, 0x83], false)
+            .unwrap();
+        db.flush().unwrap();
+        assert_eq!(both(&db), [Some(5000); 2], "a closed chunk");
+        assert_eq!(db.slot_of(&later), Some(6005));
+    }
+
     /// dugite's primary index is BYTE-IDENTICAL to cardano-node's for the same
     /// chunk contents.
     ///

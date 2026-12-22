@@ -9518,7 +9518,8 @@ mod byron_intake_tests {
     const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
     const K: u64 = 2160;
 
-    /// `(slot, wire header)` for every block of the preprod Byron era, in order.
+    /// `(slot, wire header)` for every block of the preprod Byron era, in order, as
+    /// our own server sends it.
     fn preprod_byron_headers() -> Vec<(u64, Vec<u8>)> {
         let hex = include_str!("../../tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
         hex.lines()
@@ -9533,26 +9534,12 @@ mod byron_intake_tests {
                     PREPROD_BYRON_EPOCH_SLOTS,
                 )
                 .expect("a real preprod Byron block decodes");
-                // `[era tag, [header, body, extra]]`: the header is the first element
-                // of the inner array; era tag 0 is the EBB, 1 a main block.
-                let mut d = minicbor::Decoder::new(&bytes);
-                d.array().unwrap();
-                let tag = d.u64().unwrap();
-                d.array().unwrap();
-                let start = d.position();
-                d.skip().unwrap();
-                let header = &bytes[start..d.position()];
-                let mut out = Vec::new();
-                let mut e = minicbor::Encoder::new(&mut out);
-                e.array(2).unwrap();
-                e.u64(0).unwrap();
-                e.array(2).unwrap();
-                e.array(2).unwrap();
-                e.u64(tag).unwrap();
-                e.u64(header.len() as u64).unwrap();
-                e.tag(minicbor::data::Tag::new(24)).unwrap();
-                e.bytes(header).unwrap();
-                (block.slot().0, out)
+                let header =
+                    dugite_network::protocol::chainsync::server::extract_header_for_chainsync(
+                        &bytes,
+                    )
+                    .expect("we serve it");
+                (block.slot().0, header)
             })
             .collect()
     }
