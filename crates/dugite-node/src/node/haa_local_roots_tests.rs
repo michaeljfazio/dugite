@@ -567,6 +567,8 @@ fn node_run_registers_bootstrap_peers_and_trustable_groups() {
                 ("local-root-1".to_string(), vec![plain_root], false),
             ]
         );
+        // Those that peer sharing goes by.
+        assert!(pm.is_local_root(&trustable_root) && pm.is_local_root(&plain_root));
         let boot: SocketAddr = BOOTSTRAP_PEER.parse().unwrap();
         assert_eq!(
             pm.trusted_peer_addrs(),

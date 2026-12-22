@@ -4757,7 +4757,8 @@ impl ConnectionLifecycleManager {
         // `InitiatorOnly`) must NEVER receive an unsolicited `MsgKeepAlive` —
         // that peer's minimal client has no responder logic and #1102's
         // reproduction showed it resets the connection.
-        if conn.negotiated_duplex {
+        let duplex = conn.negotiated_duplex;
+        if duplex {
             let keepalive_fn = self.make_keepalive_task(addr);
             conn.start_warm_protocols(keepalive_fn)?;
         } else {
@@ -4777,6 +4778,10 @@ impl ConnectionLifecycleManager {
             info!(%cid, "duplex pair established (existing connection to peer)");
         } else {
             peer_manager.peer_connected(&addr, ConnectionDirection::Inbound);
+            // It listens where the topology says it does, and serves us.
+            if duplex && peer_manager.is_local_root(&addr) {
+                peer_manager.inner.peer_reached(&addr);
+            }
         }
 
         // Start the PeerSharing client task for inbound duplex connections.

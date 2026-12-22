@@ -19,17 +19,19 @@
 //! These tests ask over a real connection. The peers we know have public
 //! addresses, so their connections are not real.
 
-use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use dugite_network::peer::discovery::{DnsResolver, SrvRecord};
 use dugite_network::protocol::peersharing::{decode_message, encode_message, PeerSharingMessage};
 use dugite_network::MuxChannel;
 
 use super::connection_lifecycle::tests::servers_peer_manager;
 use super::connection_lifecycle::ConnectionLifecycleManager;
-use super::networking::{LocalRootGroupInfo, NodePeerManager};
+use super::networking::NodePeerManager;
 use super::peer_connection::PeerConnection;
+use crate::topology::{LocalRootGroup, Topology};
 
 const MAGIC: u64 = 764_824_073;
 
@@ -41,7 +43,7 @@ fn addrs<const N: usize>(list: [&str; N]) -> BTreeSet<SocketAddr> {
     list.map(addr).into()
 }
 
-fn topology(roots: &[(&str, bool)]) -> crate::topology::Topology {
+fn topology(roots: &[(&str, bool)]) -> Topology {
     let groups: Vec<_> = roots
         .iter()
         .map(|(peer, advertise)| {
@@ -63,6 +65,28 @@ struct Net {
     /// The end of the peer that asks.
     remote: PeerConnection,
     client: MuxChannel,
+    /// Our topology's local roots.
+    roots: Vec<LocalRootGroup>,
+}
+
+/// Each name with the address it has now.
+struct Names(HashMap<&'static str, IpAddr>);
+
+impl Names {
+    fn new<const N: usize>(names: [(&'static str, &str); N]) -> Self {
+        Self(names.map(|(name, ip)| (name, ip.parse().unwrap())).into())
+    }
+}
+
+#[async_trait::async_trait]
+impl DnsResolver for Names {
+    async fn srv_lookup(&self, _host: &str) -> Result<Vec<SrvRecord>, String> {
+        Ok(vec![])
+    }
+
+    async fn a_aaaa_lookup(&self, host: &str) -> Vec<IpAddr> {
+        self.0.get(host).copied().into_iter().collect()
+    }
 }
 
 /// A connection we opened (`outbound`) or the peer did, with peer sharing on or
@@ -99,7 +123,12 @@ async fn net(outbound: bool, ours: bool, theirs: bool) -> Net {
     };
     drop(pm);
     let client = remote.peersharing_client_channel.take().unwrap();
-    Net { lc, remote, client }
+    Net {
+        lc,
+        remote,
+        client,
+        roots: Vec::new(),
+    }
 }
 
 impl Net {
@@ -138,18 +167,26 @@ impl Net {
         self.dial(peer).await;
     }
 
-    async fn local_root(&self, name: &str, advertise: bool, members: &[&str]) {
-        let group = LocalRootGroupInfo {
-            name: name.into(),
-            addrs: members.iter().map(|a| addr(a)).collect(),
-            hot_valency: 1,
-            warm_valency: 1,
-            diffusion_mode: None,
-            behind_firewall: false,
-            advertise,
-            trustable: false,
-        };
-        self.pm(|pm| pm.add_local_root_group(group)).await;
+    /// A group of local roots, in the topology since startup.
+    async fn local_root(&mut self, advertise: bool, members: &[&str]) {
+        let mut group = topology(&[(members[0], advertise)]).local_roots.remove(0);
+        for member in &members[1..] {
+            let other = topology(&[(*member, advertise)]).local_roots.remove(0);
+            group.access_points.extend(other.access_points);
+        }
+        self.roots.push(group);
+        let roots = &self.roots;
+        servers_peer_manager(&self.lc)
+            .write()
+            .await
+            .set_local_root_flags(roots);
+        self.resolve(&Names::new([]), &mut HashMap::new()).await;
+    }
+
+    /// Startup's resolution of the local roots, and each later one.
+    async fn resolve(&self, dns: &Names, last: &mut HashMap<(String, u16), Vec<SocketAddr>>) {
+        let shared = servers_peer_manager(&self.lc);
+        super::resolve_local_roots(&shared, dns, &self.roots, last).await;
     }
 
     /// A SIGHUP reload of a topology with these local roots, each with its
@@ -197,7 +234,7 @@ impl Net {
 #[tokio::test]
 async fn a_local_root_that_is_not_advertised_is_not_shared_from_any_port() {
     let mut net = net(false, true, true).await;
-    net.local_root("hidden", false, &["1.2.3.4:3001", "[2a00:1450::4]:3001"])
+    net.local_root(false, &["1.2.3.4:3001", "[2a00:1450::4]:3001"])
         .await;
     net.dial("1.2.3.4:3001").await;
     net.dialled_by("1.2.3.4:50123").await;
@@ -215,9 +252,9 @@ async fn a_local_root_that_is_not_advertised_is_not_shared_from_any_port() {
 #[tokio::test]
 async fn an_advertised_local_root_is_shared_beside_a_hidden_one() {
     let mut net = net(false, true, true).await;
-    net.local_root("hidden", false, &["1.2.3.4:3001", "1.2.3.5:3001"])
+    net.local_root(false, &["1.2.3.4:3001", "1.2.3.5:3001"])
         .await;
-    net.local_root("shown", true, &["1.2.3.4:3002", "1.2.3.5:3001"])
+    net.local_root(true, &["1.2.3.4:3002", "1.2.3.5:3001"])
         .await;
     for peer in ["1.2.3.4:3001", "1.2.3.4:3002", "1.2.3.5:3001"] {
         net.dial(peer).await;
@@ -243,7 +280,7 @@ async fn a_peer_that_dialled_us_is_shared_only_where_we_reached_it() {
 #[tokio::test]
 async fn an_advertised_local_root_that_dialled_us_is_shared() {
     let mut net = net(false, true, true).await;
-    net.local_root("shown", true, &["1.2.3.4:3001", "1.2.3.5:3001"])
+    net.local_root(true, &["1.2.3.4:3001", "1.2.3.5:3001"])
         .await;
     net.dialled_by("1.2.3.4:3001").await;
     // This one would not serve us, and from here we have not reached it.
@@ -265,7 +302,7 @@ async fn an_advertised_local_root_that_dialled_us_is_shared() {
 async fn a_private_address_is_not_shared_even_if_advertised() {
     let mut net = net(false, true, true).await;
     let private = ["10.0.0.1:3001", "[::ffff:10.0.0.1]:3001"];
-    net.local_root("shown", true, &["1.2.3.4:3001", private[0], private[1]])
+    net.local_root(true, &["1.2.3.4:3001", private[0], private[1]])
         .await;
     for peer in ["1.2.3.4:3001", private[0], private[1]] {
         net.dial(peer).await;
@@ -278,10 +315,12 @@ async fn a_private_address_is_not_shared_even_if_advertised() {
 #[tokio::test]
 async fn a_reload_changes_the_advertise_flag() {
     let mut net = net(false, true, true).await;
-    net.local_root("root", true, &["1.2.3.4:3001"]).await;
+    net.local_root(true, &["1.2.3.4:3001"]).await;
     net.dial("1.2.3.4:3001").await;
+    net.learn_and_dial("1.2.3.4:4000").await;
     net.learn_and_dial("5.6.7.8:3001").await;
-    let (with, without) = (["1.2.3.4:3001", "5.6.7.8:3001"], ["5.6.7.8:3001"]);
+    let with = ["1.2.3.4:3001", "1.2.3.4:4000", "5.6.7.8:3001"];
+    let without = ["5.6.7.8:3001"];
     assert_eq!(net.ask().await, addrs(with));
     net.reload(&[("1.2.3.4:3001", false)]).await;
     assert_eq!(net.ask().await, addrs(without));
@@ -303,6 +342,85 @@ async fn a_local_root_hidden_by_a_reload_is_hidden_at_every_port() {
     assert_eq!(net.ask().await, addrs(["5.6.7.8:3001"]));
 }
 
+/// After a reload, the periodic resolution goes on with the names of the new
+/// topology and does not bring back the flags of the old one.
+#[tokio::test]
+async fn a_reloaded_topology_stays_in_force_when_names_resolve_again() {
+    // Two names that the reload itself resolves without asking a DNS server.
+    let mut net = net(false, true, true).await;
+    net.local_root(true, &["localhost:3001"]).await;
+    let names = Names::new([("localhost", "1.2.3.4"), ("localhost.", "5.6.7.8")]);
+    let mut last = HashMap::new();
+    net.resolve(&names, &mut last).await;
+    net.dial("1.2.3.4:3001").await;
+    net.learn_and_dial("5.6.7.8:4000").await;
+    net.learn_and_dial("5.6.7.9:3001").await;
+    let all = ["1.2.3.4:3001", "5.6.7.8:4000", "5.6.7.9:3001"];
+    assert_eq!(net.ask().await, addrs(all));
+
+    net.reload(&[("localhost:3001", false), ("localhost.:3001", false)])
+        .await;
+    net.resolve(&names, &mut last).await;
+    assert_eq!(net.ask().await, addrs(["5.6.7.9:3001"]));
+
+    net.reload(&[("localhost:3001", true)]).await;
+    let shown = ["1.2.3.4:3001", "5.6.7.9:3001"];
+    assert_eq!(
+        net.ask().await,
+        addrs(shown),
+        "at once: its address is known"
+    );
+    net.resolve(&names, &mut last).await;
+    assert_eq!(net.ask().await, addrs(shown));
+}
+
+/// While the name of a hidden local root has not resolved, any peer could be
+/// that root. A lookup that fails later leaves it where it was.
+#[tokio::test]
+async fn a_hidden_name_that_does_not_resolve_stays_hidden() {
+    let mut net = net(false, true, true).await;
+    net.local_root(true, &["9.9.9.9:3001"]).await;
+    net.local_root(false, &["a.example:3001", "b.example:3001"])
+        .await;
+    net.dial("9.9.9.9:3001").await;
+    for peer in ["1.2.3.4:4000", "1.2.3.5:4000", "5.6.7.8:3001"] {
+        net.learn_and_dial(peer).await;
+    }
+    assert_eq!(net.ask().await, addrs(["9.9.9.9:3001"]));
+
+    let mut last = HashMap::new();
+    let a = ("a.example", "1.2.3.4");
+    net.resolve(&Names::new([a]), &mut last).await;
+    assert_eq!(net.ask().await, addrs(["9.9.9.9:3001"]), "b is unknown");
+
+    let both = Names::new([a, ("b.example", "1.2.3.5")]);
+    let rest = ["9.9.9.9:3001", "5.6.7.8:3001"];
+    net.resolve(&both, &mut last).await;
+    assert_eq!(net.ask().await, addrs(rest));
+
+    // Now only one of them resolves.
+    net.resolve(&Names::new([a]), &mut last).await;
+    assert_eq!(net.ask().await, addrs(rest));
+    let members = net.pm(|pm| pm.local_root_groups()[1].addrs.clone()).await;
+    assert_eq!(members, ["1.2.3.4:3001", "1.2.3.5:3001"].map(addr));
+}
+
+/// What a hidden name resolved to before may still be the same host.
+#[tokio::test]
+async fn a_hidden_name_hides_its_former_address_too() {
+    let mut net = net(false, true, true).await;
+    net.local_root(false, &["a.example:3001"]).await;
+    let mut last = HashMap::new();
+    for ip in ["1.2.3.4", "1.2.3.5"] {
+        net.resolve(&Names::new([("a.example", ip)]), &mut last)
+            .await;
+    }
+    for peer in ["1.2.3.4:4000", "1.2.3.5:4000", "5.6.7.8:3001"] {
+        net.learn_and_dial(peer).await;
+    }
+    assert_eq!(net.ask().await, addrs(["5.6.7.8:3001"]));
+}
+
 /// One connection, one run of the protocol, and a new list for each request.
 #[tokio::test]
 async fn the_list_is_made_for_each_request() {
@@ -314,7 +432,7 @@ async fn the_list_is_made_for_each_request() {
     net.pm(|pm| pm.peer_failed(&addr("5.6.7.8:3001"))).await;
     assert_eq!(net.ask().await, addrs(["5.6.7.9:3001"]));
     // The operator hides it.
-    net.local_root("hidden", false, &["5.6.7.9:3001"]).await;
+    net.local_root(false, &["5.6.7.9:3001"]).await;
     assert_eq!(net.ask().await, addrs([]));
 }
 
@@ -322,7 +440,7 @@ async fn the_list_is_made_for_each_request() {
 #[tokio::test]
 async fn only_advertised_peers_that_we_reached_are_shared() {
     let mut net = net(false, true, true).await;
-    net.local_root("shown", true, &["1.1.1.1:3001"]).await;
+    net.local_root(true, &["1.1.1.1:3001"]).await;
     net.pm(|pm| {
         pm.add_shared_peer(addr("1.1.1.2:3001"));
         pm.add_shared_peer(addr("1.1.1.3:3001"));
