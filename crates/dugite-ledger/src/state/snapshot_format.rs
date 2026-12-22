@@ -1087,7 +1087,7 @@ pub struct PulsingSnapshotWire {
     pub treasury: u64,
     pub vote_delegations: BTreeMap<Hash32, DRep>,
     pub drep_distr: BTreeMap<Hash32, u64>,
-    pub drep_expiry: ImblOrdMap<Hash32, EpochNo>,
+    pub drep_state: BTreeMap<Hash32, DRepRegistrationWire>,
     pub drep_no_confidence: u64,
     pub drep_abstain: u64,
     pub drep_no_confidence_delegated: bool,
@@ -1126,7 +1126,7 @@ impl From<&PulsingSnapshot> for PulsingSnapshotWire {
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
             drep_distr: p.drep_distr.iter().map(|(k, v)| (*k, *v)).collect(),
-            drep_expiry: p.drep_expiry.clone(),
+            drep_state: p.drep_state.iter().map(|(k, d)| (*k, d.into())).collect(),
             drep_no_confidence: p.drep_no_confidence,
             drep_abstain: p.drep_abstain,
             drep_no_confidence_delegated: p.drep_no_confidence_delegated,
@@ -1166,7 +1166,11 @@ impl From<PulsingSnapshotWire> for PulsingSnapshot {
                 .into_iter()
                 .collect::<ImblHashMap<_, _>>(),
             drep_distr: p.drep_distr.into_iter().collect::<ImblHashMap<_, _>>(),
-            drep_expiry: p.drep_expiry,
+            drep_state: p
+                .drep_state
+                .into_iter()
+                .map(|(k, d)| (k, DRepRegistration::from(d)))
+                .collect(),
             drep_no_confidence: p.drep_no_confidence,
             drep_abstain: p.drep_abstain,
             drep_no_confidence_delegated: p.drep_no_confidence_delegated,
@@ -1831,7 +1835,7 @@ mod tests {
             pulsing_snapshot.committee_resigned, "pulsing_snapshot.committee_resigned";
             pulsing_snapshot.vote_delegations, "pulsing_snapshot.vote_delegations";
             pulsing_snapshot.drep_distr, "pulsing_snapshot.drep_distr";
-            pulsing_snapshot.drep_expiry, "pulsing_snapshot.drep_expiry";
+            pulsing_snapshot.drep_state, "pulsing_snapshot.drep_state";
             votes_by_action, "governance.votes_by_action";
             ratify_state.enact_state.committee_expiration,
                 "ratify_state.enact_state.committee_expiration";

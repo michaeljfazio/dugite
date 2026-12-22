@@ -47,12 +47,15 @@
 //!   replaces this one.
 
 use super::{
-    Anchor, Constitution, DRepPulsingState, EnactedGovTerms, GovActionId, GovRelation,
-    GovernanceState, ProposalState, PulsedRatifyState, PulsingSnapshot, VotingStakePoolDistr,
+    Anchor, Constitution, DRepPulsingState, DRepRegistration, EnactedGovTerms, GovActionId,
+    GovRelation, GovernanceState, ProposalState, PulsedRatifyState, PulsingSnapshot,
+    VotingStakePoolDistr,
 };
+use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::time::EpochNo;
 use dugite_primitives::transaction::{GovAction, Rational, Vote, Voter, VotingProcedure};
+use dugite_primitives::value::Lovelace;
 use dugite_serialization::haskell_snapshot::types::{
     HaskellConstitution, HaskellDRep, HaskellDRepPulsingState, HaskellGovActionId,
     HaskellGovActionState, HaskellVote,
@@ -100,8 +103,6 @@ pub(super) fn convert_gov_action_state(
     ProposalState,
     ImblOrdMap<Voter, VotingProcedure>,
 ) {
-    use dugite_primitives::credentials::Credential;
-
     let action_id = gov_action_id(&gas.gas_id);
     let (mut yes, mut no, mut abstain) = (0u64, 0u64, 0u64);
     let mut votes: ImblOrdMap<Voter, VotingProcedure> = ImblOrdMap::new();
@@ -234,10 +235,34 @@ pub(super) fn convert_drep_pulsing_state(
         }
     }
 
-    let drep_expiry: ImblOrdMap<Hash32, EpochNo> = p
+    // Verbatim, delegators included: they are the set as of the freeze, which the
+    // live accounts no longer give.
+    let drep_state: ImblOrdMap<Hash32, DRepRegistration> = p
         .ps_drep_state
         .iter()
-        .map(|((tag, h), s)| (typed_credential_key(*tag, h), s.expiry))
+        .map(|((tag, h), s)| {
+            let drep = DRepRegistration {
+                credential: if *tag == 0 {
+                    Credential::VerificationKey(*h)
+                } else {
+                    Credential::Script(*h)
+                },
+                deposit: Lovelace(s.deposit),
+                anchor: s.anchor.as_ref().map(|(url, data_hash)| Anchor {
+                    url: url.clone(),
+                    data_hash: *data_hash,
+                }),
+                registered_epoch: EpochNo(0), // Not in a Haskell snapshot.
+                drep_expiry: s.expiry,
+                active: epoch.0 <= s.expiry.0,
+                delegs: s
+                    .delegators
+                    .iter()
+                    .map(|(tag, h)| typed_credential_key(*tag, h))
+                    .collect(),
+            };
+            (typed_credential_key(*tag, h), drep)
+        })
         .collect();
 
     // `psPoolDistr` is `finalVotingStakePoolDistr` (`DRepPulser.hs` L398): the
@@ -271,7 +296,7 @@ pub(super) fn convert_drep_pulsing_state(
         treasury,
         vote_delegations: live.vote_delegations.clone(),
         drep_distr,
-        drep_expiry,
+        drep_state,
         drep_no_confidence,
         drep_abstain,
         drep_no_confidence_delegated,

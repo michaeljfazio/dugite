@@ -19568,7 +19568,21 @@ fn expiry_snapshot(capture: u64, entries: &[(Hash32, u64)]) -> PulsingSnapshot {
         treasury: 0,
         vote_delegations: Default::default(),
         drep_distr: Default::default(),
-        drep_expiry: entries.iter().map(|(k, e)| (*k, EpochNo(*e))).collect(),
+        drep_state: entries
+            .iter()
+            .map(|(k, e)| {
+                let drep = DRepRegistration {
+                    credential: Credential::VerificationKey(Hash28::from_bytes([0x11; 28])),
+                    deposit: Lovelace(0),
+                    anchor: None,
+                    registered_epoch: EpochNo(0),
+                    drep_expiry: EpochNo(*e),
+                    active: true,
+                    delegs: Default::default(),
+                };
+                (*k, drep)
+            })
+            .collect(),
         drep_no_confidence: 0,
         drep_abstain: 0,
         drep_no_confidence_delegated: false,
@@ -23851,7 +23865,8 @@ mod gov_import {
             HaskellDRepState {
                 expiry: EpochNo(E + 3),
                 deposit: 1,
-                anchor: None,
+                anchor: Some(("https://drep".into(), Hash32::from_bytes([0x33; 32]))),
+                delegators: vec![(0, key), (1, script)],
             },
         )];
         p.rs_expired = vec![gid(0xC1)];
@@ -23881,9 +23896,24 @@ mod gov_import {
             (0, false),
             "an absent AlwaysNoConfidence key is absent, not zero"
         );
+        assert_eq!(snap.drep_state.len(), 1);
         assert_eq!(
-            snap.drep_expiry.get(&typed(script, true)),
-            Some(&EpochNo(E + 3))
+            snap.drep_state.get(&typed(script, true)),
+            Some(&DRepRegistration {
+                credential: Credential::Script(script),
+                deposit: Lovelace(1),
+                anchor: Some(Anchor {
+                    url: "https://drep".into(),
+                    data_hash: Hash32::from_bytes([0x33; 32]),
+                }),
+                registered_epoch: EpochNo(0),
+                drep_expiry: EpochNo(E + 3),
+                active: true,
+                delegs: [typed(key, false), typed(script, true)]
+                    .into_iter()
+                    .collect(),
+            }),
+            "the frozen DRep whole, its delegators from the wire"
         );
         assert_eq!(snap.snapshot_epoch, EpochNo(E));
         assert_eq!(

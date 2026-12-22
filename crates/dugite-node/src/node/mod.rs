@@ -14200,6 +14200,8 @@ mod mempool_timeout_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]
+mod pulser_wire_tests;
+#[cfg(test)]
 mod restart_rollback_tests;
 #[cfg(test)]
 mod rollback_window_tests;

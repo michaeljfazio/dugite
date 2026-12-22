@@ -699,7 +699,13 @@ impl LedgerState {
     //     case either, because an older snapshot also carries a ratification
     //     RESULT decided without the deposits (`PulsedRatifyState`), which the
     //     next boundary would apply as it stands. The ledger is rebuilt by replay.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 49;
+    //
+    // 50 (#1761): LAYOUT CHANGE. `PulsingSnapshot.drep_expiry` becomes
+    //     `drep_state`, the whole DRep registration as of the freeze (expiry,
+    //     anchor, deposit, delegators), which `GetGovState` reports as
+    //     `psDRepState`. Not backfillable: DReps may have registered, updated or
+    //     retired since the boundary. The ledger is rebuilt by replay.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 50;
 
     /// The current on-disk snapshot layout version.
     ///
@@ -1737,6 +1743,7 @@ mod tests {
             (47, Era::Conway),
             (47, Era::Byron),
             (48, Era::Conway),
+            (49, Era::Conway),
         ] {
             let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
             state.era = era;
