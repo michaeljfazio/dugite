@@ -291,7 +291,7 @@ mod tests {
 
     /// preprod's epoch 199 to 200. The nonces were rolled over the chain's own headers from the
     /// Shelley genesis hash; the VRF proof is the one in the header of epoch 200's first block,
-    /// slot 84,758,408. It verifies under `candidate ⭒ previousLabNonce` and not under the
+    /// slot 84,758,408, all read from the ImmutableDB of a preprod node. It verifies under `candidate ⭒ previousLabNonce` and not under the
     /// candidate alone.
     #[test]
     fn the_next_nonce_is_the_one_a_real_preprod_header_uses() {
@@ -426,7 +426,9 @@ mod tests {
         assert_eq!(time(4_924_800), "2020-08-03T21:44:51Z");
 
         // Real blocks and their `block_time` as Koios (cardano-db-sync) reports them:
-        // mainnet block 3,000,000 (Byron) and 14,363,178, preprod block 3,000,000.
+        // mainnet block 3,000,000 (Byron) and 14,363,178, preprod block 3,000,000. From
+        // api.koios.rest and preprod.koios.rest, `/api/v1/blocks?block_height=eq.<n>`, on
+        // 2026-12-23: 1566233751, 1797961852 and 1734535125.
         assert_eq!(time(3_001_533), "2019-08-19T16:55:51Z");
         assert_eq!(time(206_395_561), "2026-12-22T17:50:52Z");
         let preprod = history(4, None);

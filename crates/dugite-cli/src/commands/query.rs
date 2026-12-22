@@ -4961,9 +4961,10 @@ mod tests {
         enc.u8(0).ok();
         // [1] ocertCounters = empty map
         enc.map(0).ok();
-        // [2] evolvingNonce = NeutralNonce
-        enc.array(1).ok();
-        enc.u8(0).ok();
+        // [2] evolvingNonce = Nonce(0xCC * 32)
+        enc.array(2).ok();
+        enc.u8(1).ok();
+        enc.bytes(&[0xCC; 32]).ok();
         // [3] candidateNonce = Nonce(0xBB * 32)
         enc.array(2).ok();
         enc.u8(1).ok();
@@ -4972,16 +4973,20 @@ mod tests {
         enc.array(2).ok();
         enc.u8(1).ok();
         enc.bytes(&[0xAA; 32]).ok();
-        // [5] labNonce = NeutralNonce
-        enc.array(1).ok();
-        enc.u8(0).ok();
-        // [6] lastEpochBlockNonce = NeutralNonce
-        enc.array(1).ok();
-        enc.u8(0).ok();
+        // [5] labNonce = Nonce(0xDD * 32)
+        enc.array(2).ok();
+        enc.u8(1).ok();
+        enc.bytes(&[0xDD; 32]).ok();
+        // [6] lastEpochBlockNonce = Nonce(0xEE * 32)
+        enc.array(2).ok();
+        enc.u8(1).ok();
+        enc.bytes(&[0xEE; 32]).ok();
 
         let nonces = parse_protocol_state_nonces(&buf).unwrap();
         assert_eq!(nonces.epoch, Some([0xAA; 32]));
         assert_eq!(nonces.candidate, Some([0xBB; 32]));
+        assert_eq!(nonces.evolving, Some([0xCC; 32]));
+        assert_eq!(nonces.previous_lab, Some([0xEE; 32]));
     }
 
     // ── Task 3: Stake Snapshot Parser ───────────────────────────────────────
