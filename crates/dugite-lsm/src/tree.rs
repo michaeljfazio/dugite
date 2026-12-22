@@ -1748,6 +1748,49 @@ mod tests {
         ));
     }
 
+    /// An open that runs out of file handles says so, though the run it could
+    /// not open is `RunUnavailable` too, and the store opens once there are
+    /// enough. The limit is set in a process of its own.
+    #[cfg(unix)]
+    #[test]
+    fn test_open_without_enough_file_handles_is_not_damage() {
+        const STORE: &str = "DUGITE_LSM_TEST_FEW_HANDLES";
+        const RUNS: u8 = 40;
+        if let Some(db) = std::env::var_os(STORE) {
+            let Err(e) = LsmTree::open(db, quiet_config()) else {
+                panic!("opened {RUNS} runs with 30 handles");
+            };
+            assert!(matches!(e, Error::RunUnavailable { .. }), "{e}");
+            assert!(e.is_out_of_file_handles(), "{e}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let config = LsmConfig {
+            size_ratio: usize::MAX, // never compacts
+            ..quiet_config()
+        };
+        let mut tree = LsmTree::open(&db, config).unwrap();
+        flush_batches(&mut tree, 0..RUNS);
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+        drop(tree);
+
+        let child = std::process::Command::new("sh")
+            .args(["-c", "ulimit -n 30 && exec \"$0\" \"$@\""])
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg("tree::tests::test_open_without_enough_file_handles_is_not_damage")
+            .env(STORE, &db)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{out}{err}");
+        assert!(out.contains("1 passed"), "{out}{err}");
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+    }
+
     type State = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
 
     /// Every live entry of `tree`, through the real range scan.

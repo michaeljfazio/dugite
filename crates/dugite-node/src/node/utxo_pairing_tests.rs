@@ -1811,6 +1811,23 @@ async fn a_damaged_store_with_no_paired_snapshot_replays_from_genesis_when_probe
     );
 }
 
+/// No file handle left to open the store with: the node takes the route that
+/// refuses to start, which moves, restores and wipes nothing, and says what to
+/// do about it.
+#[cfg(unix)]
+#[test]
+fn a_store_no_file_handle_is_left_for_is_refused_not_repaired() {
+    let e = std::io::Error::from_raw_os_error(libc::EMFILE).into();
+    assert_eq!(
+        super::classify_store_open_failure(&e),
+        super::StoreOpenFailure::Locked
+    );
+    let msg = super::Node::utxo_store_locked_error(std::path::Path::new("utxo-store"), &e, true)
+        .to_string();
+    assert!(msg.contains("ulimit -n"), "{msg}");
+    assert!(!msg.contains("locked"), "{msg}");
+}
+
 /// A live session holds the store: the size probe must not read that as
 /// "unusable", set the snapshots aside and wipe the store out from under it.
 #[tokio::test(flavor = "multi_thread")]

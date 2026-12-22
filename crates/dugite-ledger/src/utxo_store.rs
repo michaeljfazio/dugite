@@ -1120,22 +1120,34 @@ impl UtxoStoreError {
         )
     }
 
+    /// There was no file handle left to open the store with. The store on disk
+    /// may be whole.
+    pub fn is_out_of_file_handles(&self) -> bool {
+        match self {
+            UtxoStoreError::Io(e) => dugite_lsm::is_out_of_file_handles(e),
+            UtxoStoreError::Lsm(e) => e.is_out_of_file_handles(),
+            UtxoStoreError::Failed(failure) => failure.out_of_file_handles,
+            UtxoStoreError::SchemaMismatch { .. } => false,
+        }
+    }
+
     /// The tree on disk is damaged or half-restored: a run its manifest
     /// names cannot be opened, the manifest is bad or gone while runs exist,
-    /// a checksum is bad, or a snapshot restore was interrupted. A snapshot of the store can repair
-    /// it; the store as it is cannot be read.
+    /// a checksum is bad, or a snapshot restore was interrupted. A snapshot of
+    /// the store can repair it; the store as it is cannot be read.
     pub fn is_damaged(&self) -> bool {
-        matches!(
-            self,
-            UtxoStoreError::Lsm(
-                dugite_lsm::Error::RunUnavailable { .. }
-                    | dugite_lsm::Error::ManifestMissing { .. }
-                    | dugite_lsm::Error::RestoreInProgress
-                    | dugite_lsm::Error::Manifest(_)
-                    | dugite_lsm::Error::ChecksumMismatch { .. }
-                    | dugite_lsm::Error::WalCorruption { .. }
+        !self.is_out_of_file_handles()
+            && matches!(
+                self,
+                UtxoStoreError::Lsm(
+                    dugite_lsm::Error::RunUnavailable { .. }
+                        | dugite_lsm::Error::ManifestMissing { .. }
+                        | dugite_lsm::Error::RestoreInProgress
+                        | dugite_lsm::Error::Manifest(_)
+                        | dugite_lsm::Error::ChecksumMismatch { .. }
+                        | dugite_lsm::Error::WalCorruption { .. }
+                )
             )
-        )
     }
 }
 
@@ -1238,6 +1250,29 @@ mod tests {
         assert_eq!(removed.value.coin.0, 5_000_000);
         assert_eq!(store.len(), 0);
         assert!(!store.contains(&input));
+    }
+
+    /// A run that no file handle was left for is not a damaged run.
+    #[cfg(unix)]
+    #[test]
+    fn test_running_out_of_file_handles_is_not_damage() {
+        let run = |code| {
+            UtxoStoreError::Lsm(dugite_lsm::Error::RunUnavailable {
+                run_id: 1,
+                source: Box::new(std::io::Error::from_raw_os_error(code).into()),
+            })
+        };
+        for (code, out_of_handles) in [(23, true), (24, true), (2, false), (5, false)] {
+            let e = run(code);
+            assert_eq!(e.is_out_of_file_handles(), out_of_handles, "{e}");
+            assert_eq!(e.is_damaged(), !out_of_handles, "{e}");
+
+            // A step of an open store that failed for it, such as a restore.
+            let error = std::io::Error::from_raw_os_error(code).into();
+            let failed = UtxoStore::new_temp().unwrap().failed("restore", &error);
+            let e = UtxoStoreError::from(failed);
+            assert_eq!(e.is_out_of_file_handles(), out_of_handles, "{e}");
+        }
     }
 
     #[test]

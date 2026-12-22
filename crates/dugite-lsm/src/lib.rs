@@ -53,7 +53,7 @@ pub(crate) mod wal;
 
 // Re-export public API types
 pub use config::LsmConfig;
-pub use error::Error;
+pub use error::{is_out_of_file_handles, Error};
 pub use key::Key;
 pub use read_view::{RangeIter, ReadView};
 pub use session_lock::SessionLock;
