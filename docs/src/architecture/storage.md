@@ -70,7 +70,7 @@ v2.4.0 (#926-#929):
   indexed entry's `(slot, hash)`; otherwise it is clamped to the true indexed tip (recovering the
   correct block number by decoding the tip block) and rewritten.
 - **`immutable/clean` marker** — a zero-byte `clean` marker file is written by the shutdown flush
-  and removed the moment the DB re-enters write mode. Its presence gates whether the
+  and removed, durably, before the first change to the stored blocks after that. Its presence gates whether the
   memory-mapped `hash_index.dat` can be reused as-is; its absence (an unclean stop) forces a
   rebuild, since mmap pages may have reached disk in an order that leaves stale offsets behind.
 - **Exclusive directory lock** — `ChainDB::open` takes an advisory `flock(2)` on `<database-path>/lock`
