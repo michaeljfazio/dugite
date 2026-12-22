@@ -91,6 +91,8 @@ impl Run {
 
     /// Open an existing run from disk.
     pub fn open(dir: &Path, id: u64, page_size: usize) -> Result<Self> {
+        #[cfg(test)]
+        OPENED.with(|n| n.set(n.get() + 1));
         let data_path = run_data_path(dir, id);
         let bloom_path = run_bloom_path(dir, id);
         let index_path = run_index_path(dir, id);
@@ -265,14 +267,37 @@ impl Run {
         sync_dir(dir)
     }
 
-    /// Delete the run files from disk, as far as possible: a file that stays
+    /// The run read from `dir` instead, where its files are the same files.
+    pub fn moved_to(mut self, dir: &Path) -> Self {
+        self.reader = SsTableReader::open(&run_data_path(dir, self.id), self.page_size);
+        self
+    }
+
+    /// Delete the run files from disk. All of them are tried, and the first
+    /// error is returned; a file that is not there is none. A file that stays
     /// is one no manifest names, and the next open removes it.
     pub fn delete_files(dir: &Path, id: u64) -> Result<()> {
-        let _ = fs::remove_file(run_data_path(dir, id));
-        let _ = fs::remove_file(run_bloom_path(dir, id));
-        let _ = fs::remove_file(run_index_path(dir, id));
-        Ok(())
+        let mut result = Ok(());
+        for path in [
+            run_data_path(dir, id),
+            run_bloom_path(dir, id),
+            run_index_path(dir, id),
+        ] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    result = result.and(Err(e.into()));
+                }
+                _ => {}
+            }
+        }
+        result
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many runs this thread opened. Opening one reads all of it.
+    pub(crate) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// fsync a directory, making the entries created or renamed in it durable.

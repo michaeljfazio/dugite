@@ -43,6 +43,7 @@ pub(crate) mod merge;
 pub(crate) mod run;
 pub(crate) mod session_lock;
 pub(crate) mod snapshot;
+pub use snapshot::REPLACED_SUFFIX as SNAPSHOT_REPLACED_SUFFIX;
 pub use snapshot::STAGING_SUFFIX as SNAPSHOT_STAGING_SUFFIX;
 pub(crate) mod sstable;
 pub(crate) mod tree;
