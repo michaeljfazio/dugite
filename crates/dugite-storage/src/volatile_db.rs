@@ -40,7 +40,7 @@ use dugite_consensus::chain_selection::{ChainPreference, ChainSelection};
 use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -572,9 +572,11 @@ pub struct VolatileBlock {
     pub cbor: Vec<u8>,
 }
 
-/// The default delay before orphaned fork blocks are garbage-collected.
-/// Matches Haskell cardano-node's 60-second GC delay for VolatileDB.
+/// How long after a copy to the ImmutableDB the blocks before it are deleted:
+/// Haskell's `gcDelay`.
 const GC_DELAY: Duration = Duration::from_secs(60);
+/// Copies within this time share one garbage collection: Haskell's `gcInterval`.
+const GC_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Plan for switching from one chain to another in the VolatileDB.
 ///
@@ -605,7 +607,8 @@ pub struct SwitchPlan {
 /// Stores blocks from all forks — blocks are never deleted on rollback.
 /// The `selected_chain` tracks which chain is currently active. Fork
 /// switching updates `selected_chain` without removing the old chain's
-/// blocks. Orphaned blocks are garbage-collected after a delay.
+/// blocks. Blocks of every fork are deleted by slot, once the ImmutableDB has
+/// passed them (see [`Self::collect_garbage`]).
 ///
 /// This matches Haskell cardano-node's VolatileDB architecture where
 /// blocks from all forks coexist and chain selection is tracked separately.
@@ -674,8 +677,9 @@ pub struct VolatileDB {
     durability: Durability,
     /// Currently-selected chain fragment, ordered oldest to newest.
     selected_chain: Vec<Hash32>,
-    /// Blocks scheduled for garbage collection (orphaned fork blocks).
-    gc_schedule: HashMap<Hash32, Instant>,
+    /// Garbage collections to come, oldest first: when each is due, and the slot
+    /// of the ImmutableDB tip when it was scheduled.
+    gc_schedule: VecDeque<(Instant, u64)>,
     /// Cached block headers, populated only by `add_block_with_header`.
     ///
     /// Used by `ChainSelQueue::process_add_block` to run the Haskell
@@ -704,7 +708,7 @@ impl VolatileDB {
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             durability,
             selected_chain: Vec::new(),
-            gc_schedule: HashMap::new(),
+            gc_schedule: VecDeque::new(),
             headers: HashMap::new(),
         }
     }
@@ -739,7 +743,7 @@ impl VolatileDB {
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             durability,
             selected_chain: Vec::new(),
-            gc_schedule: HashMap::new(),
+            gc_schedule: VecDeque::new(),
             headers: HashMap::new(),
         };
 
@@ -865,15 +869,12 @@ impl VolatileDB {
         }
     }
 
-    /// Backdate every scheduled GC entry past `GC_DELAY`, so a test can run GC
-    /// without waiting a minute.
-    #[cfg(test)]
-    pub(crate) fn expire_gc_schedule_for_test(&mut self) {
-        let past = Instant::now()
-            .checked_sub(GC_DELAY + Duration::from_secs(1))
-            .expect("monotonic clock far enough from its origin");
-        for at in self.gc_schedule.values_mut() {
-            *at = past;
+    /// Make every scheduled GC due, so a test can run it without waiting.
+    #[doc(hidden)]
+    pub fn expire_gc_schedule_for_test(&mut self) {
+        let now = Instant::now();
+        for (due, _) in &mut self.gc_schedule {
+            *due = now;
         }
     }
 
@@ -889,16 +890,6 @@ impl VolatileDB {
     /// durable copy of them and is not rewritten or truncated.
     fn flushed_pending_durability(&self) -> bool {
         self.wal.as_ref().is_some_and(|w| w.durability_hold)
-    }
-
-    /// Whether any orphaned block's GC delay has expired, i.e. whether
-    /// [`gc_orphaned_blocks`] would rewrite the WAL.
-    fn gc_would_rewrite_wal(&self, now: Instant) -> bool {
-        // Same count as `gc_orphaned_blocks`, which rewrites whenever any
-        // scheduled entry has expired (a re-adopted block included).
-        self.gc_schedule
-            .values()
-            .any(|at| now.duration_since(*at) >= GC_DELAY)
     }
 
     /// The chokepoint every WAL rewrite or truncate goes through, BEFORE it
@@ -1147,8 +1138,8 @@ impl VolatileDB {
     /// Get the first block on the selected chain strictly after a given slot.
     ///
     /// Only blocks that belong to the current `selected_chain` are considered.
-    /// This prevents returning fork/orphan blocks that are still in `slot_index`
-    /// but pending garbage collection after a rollback.
+    /// This prevents returning the blocks of other forks, which are in `slot_index`
+    /// too.
     pub fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, Hash32, &[u8])> {
         // Build a set of hashes on the selected chain for O(1) lookup.
         let on_chain: HashSet<&Hash32> = self.selected_chain.iter().collect();
@@ -1244,7 +1235,6 @@ impl VolatileDB {
                 }
             }
             self.selected_chain.retain(|h| h != hash);
-            self.gc_schedule.remove(hash);
             self.headers.remove(hash);
             self.note_leaf_removal(hash, &block.prev_hash);
         }
@@ -1301,7 +1291,6 @@ impl VolatileDB {
 
     /// Every block that descends from one of `seeds` (the seeds excluded).
     fn descendants_of(&self, seeds: &[Hash32]) -> HashSet<Hash32> {
-        use std::collections::VecDeque;
         let mut reachable: HashSet<Hash32> = HashSet::new();
         let mut queue: VecDeque<Hash32> = seeds.iter().copied().collect();
         while let Some(h) = queue.pop_front() {
@@ -1453,7 +1442,6 @@ impl VolatileDB {
                         self.successors.remove(&block.prev_hash);
                     }
                 }
-                self.gc_schedule.remove(hash);
                 self.headers.remove(hash);
                 self.note_leaf_removal(hash, &block.prev_hash);
             }
@@ -1492,7 +1480,6 @@ impl VolatileDB {
                         }
                         self.note_leaf_removal(&hash, &block.prev_hash);
                     }
-                    self.gc_schedule.remove(&hash);
                     self.headers.remove(&hash);
                     removed_set.insert(hash);
                     removed.push(hash);
@@ -1520,8 +1507,8 @@ impl VolatileDB {
 
     /// Non-destructive rollback: truncate the selected chain to a given point.
     ///
-    /// Blocks from the old chain suffix remain in VolatileDB and are scheduled
-    /// for delayed GC. This matches Haskell cardano-node behavior.
+    /// Blocks from the old chain suffix remain in VolatileDB, where they can be
+    /// selected again. This matches Haskell cardano-node behavior.
     ///
     /// Returns hashes removed from the selected chain (most recent first).
     pub fn rollback_to_point(
@@ -1551,9 +1538,7 @@ impl VolatileDB {
         let rolled_back = match cut_point {
             Some(idx) => {
                 let suffix: Vec<Hash32> = self.selected_chain.drain((idx + 1)..).rev().collect();
-                let now = Instant::now();
                 for h in &suffix {
-                    self.gc_schedule.insert(*h, now);
                     if let Some(block) = self.blocks.get(h) {
                         if self.block_no_index.get(&block.block_no) == Some(h) {
                             self.block_no_index.remove(&block.block_no);
@@ -1571,9 +1556,7 @@ impl VolatileDB {
             }
             None => {
                 let all: Vec<Hash32> = self.selected_chain.drain(..).rev().collect();
-                let now = Instant::now();
                 for h in &all {
-                    self.gc_schedule.insert(*h, now);
                     if let Some(block) = self.blocks.get(h) {
                         if self.block_no_index.get(&block.block_no) == Some(h) {
                             self.block_no_index.remove(&block.block_no);
@@ -1638,7 +1621,6 @@ impl VolatileDB {
                         }
                         self.note_leaf_removal(&hash, &block.prev_hash);
                     }
-                    self.gc_schedule.remove(&hash);
                     self.headers.remove(&hash);
                     removed.push(hash);
                 }
@@ -1692,7 +1674,7 @@ impl VolatileDB {
         self.tip
     }
 
-    /// Number of blocks stored (including GC-pending orphans off the selected chain).
+    /// Number of blocks stored (including those of other forks).
     pub fn len(&self) -> usize {
         self.blocks.len()
     }
@@ -1704,9 +1686,8 @@ impl VolatileDB {
 
     /// Number of blocks on the active selected chain.
     ///
-    /// Unlike `len()`, this excludes blocks that have been displaced by a
-    /// rollback but not yet garbage-collected. Use this to check whether the
-    /// canonical chain window is empty after a rollback.
+    /// Unlike `len()`, this excludes the blocks of other forks. Use this to check
+    /// whether the canonical chain window is empty after a rollback.
     pub fn selected_chain_len(&self) -> usize {
         self.selected_chain.len()
     }
@@ -2159,9 +2140,8 @@ impl VolatileDB {
                 // This arm yields the (intersection, slot, rollback, apply) TUPLE
                 // rather than returning a `SwitchPlan` directly. Returning early
                 // here skipped everything after the match — the Ouroboros
-                // k-finality `max_rollback` cap, the `gc_schedule` updates and the
-                // `selected_chain` rewrite — so the plan was handed out while the
-                // VolatileDB still pointed at the old tip, and a rollback deeper
+                // k-finality `max_rollback` cap and the `selected_chain` rewrite — so
+                // the plan was handed out while the VolatileDB still pointed at the old tip, and a rollback deeper
                 // than k would have bypassed its own guard. Caught by
                 // `test_switch_chain_genesis_anchor_requires_ledger_at_origin`
                 // asserting the resulting tip, not just the returned plan.
@@ -2262,8 +2242,8 @@ impl VolatileDB {
         };
 
         // Ouroboros k-finality: never adopt a fork requiring a rollback deeper
-        // than `k`.  Checked BEFORE any mutation of `selected_chain` /
-        // `gc_schedule` so a refused switch is a true no-op (StoreButDontChange).
+        // than `k`.  Checked BEFORE any mutation of `selected_chain`,
+        // so a refused switch is a true no-op (StoreButDontChange).
         // See the doc comment on this fn for why this explicit cap is required
         // in dugite (VolatileDB retains > k blocks, unlike Haskell's k-capped
         // getCurrentChain).
@@ -2278,14 +2258,6 @@ impl VolatileDB {
                  (Ouroboros k-finality; Haskell treats deeper rollback as impossible)"
             );
             return None;
-        }
-
-        let now = Instant::now();
-        for h in &rollback {
-            self.gc_schedule.insert(*h, now);
-        }
-        for h in &apply {
-            self.gc_schedule.remove(h);
         }
 
         if let Some(idx) = intersection_idx {
@@ -2510,70 +2482,70 @@ impl VolatileDB {
         self.recompute_tip();
     }
 
-    /// GC orphaned fork blocks whose delay has expired. Returns count removed.
-    pub fn gc_orphaned_blocks(&mut self) -> usize {
+    /// The ImmutableDB tip is now at `slot`: garbage-collect up to it after
+    /// [`GC_DELAY`]. Calls within [`GC_INTERVAL`] share one collection.
+    pub fn schedule_gc(&mut self, slot: u64) {
+        self.schedule_gc_at(slot, Instant::now());
+    }
+
+    fn schedule_gc_at(&mut self, slot: u64, now: Instant) {
+        match self.gc_schedule.back_mut() {
+            Some((due, last)) if *due >= now + GC_DELAY => *last = slot.max(*last),
+            _ => self
+                .gc_schedule
+                .push_back((now + GC_DELAY + GC_INTERVAL, slot)),
+        }
+    }
+
+    /// Whether [`Self::collect_garbage`] has something to do.
+    pub fn gc_is_due(&self) -> bool {
+        self.gc_schedule
+            .front()
+            .is_some_and(|(due, _)| *due <= Instant::now())
+    }
+
+    /// Run the collections that are due: delete every block, of any fork, from
+    /// before the slot the ImmutableDB tip had when they were scheduled. Returns
+    /// the number of blocks deleted.
+    ///
+    /// This is `garbageCollectBlocks` (`ChainDB/Impl/Background.hs`) and
+    /// `VolatileDB.garbageCollect` (`VolatileDB/API.hs`) in ouroboros-consensus
+    /// 5.5.0.0. A fork is not deleted for having lost: it can win again until the
+    /// ImmutableDB has passed it. "Before" and not "at", because a Byron EBB
+    /// shares its slot with the block that follows it.
+    ///
+    /// The WAL keeps the entries until they take up the slack above the blocks
+    /// that are left. If they are replayed first,
+    /// [`Self::prune_unreachable_from`] drops them at open.
+    pub fn collect_garbage(&mut self) -> usize {
         let now = Instant::now();
-        if self.gc_would_rewrite_wal(now) && self.refuse_while_flush_unsynced("gc_orphaned_blocks")
-        {
+        let mut before = None;
+        while let Some((due, slot)) = self.gc_schedule.front() {
+            if *due > now {
+                break;
+            }
+            before = before.max(Some(*slot));
+            self.gc_schedule.pop_front();
+        }
+        let Some(before) = before else {
             return 0;
-        }
-        let expired: Vec<Hash32> = self
-            .gc_schedule
-            .iter()
-            .filter(|(_, at)| now.duration_since(**at) >= GC_DELAY)
-            .map(|(hash, _)| *hash)
+        };
+        let old: Vec<Hash32> = self
+            .slot_index
+            .range(..before)
+            .flat_map(|(_, hashes)| hashes.iter().copied())
             .collect();
-        let count = expired.len();
-        for hash in &expired {
-            self.gc_schedule.remove(hash);
-            if !self.selected_chain.contains(hash) {
-                if let Some(block) = self.blocks.remove(hash) {
-                    if let Some(hashes) = self.slot_index.get_mut(&block.slot) {
-                        hashes.retain(|h| h != hash);
-                        if hashes.is_empty() {
-                            self.slot_index.remove(&block.slot);
-                        }
-                    }
-                    if let Some(succs) = self.successors.get_mut(&block.prev_hash) {
-                        succs.remove(hash);
-                        if succs.is_empty() {
-                            self.successors.remove(&block.prev_hash);
-                        }
-                    }
-                    self.headers.remove(hash);
-                    self.note_leaf_removal(hash, &block.prev_hash);
-                }
-            }
+        if !old.is_empty() {
+            self.remove_blocks_in_memory(&old);
+            debug!(removed = old.len(), before, "VolatileDB: garbage collected");
         }
-        if count > 0 {
-            debug!(gc_removed = count, "VolatileDB: GC orphaned blocks");
-            if let Some(ref mut wal) = self.wal {
-                let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                    .blocks
-                    .iter()
-                    .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                    .collect();
-                if let Err(e) = wal.rewrite(&remaining) {
-                    warn!(error = %e, "WAL: failed to rewrite after GC");
-                }
-            }
-        }
-        count
-    }
-
-    /// Take `hashes` out of the fork-GC schedule: the blocks stay stored until they
-    /// are adopted, removed explicitly, or flushed. `rollback_to_point` schedules
-    /// the blocks it unselects for GC after `GC_DELAY`; a caller that unselects
-    /// blocks it expects to re-evaluate (the stalled-ledger cut) must keep them.
-    pub fn keep_out_of_gc(&mut self, hashes: &[Hash32]) {
-        for h in hashes {
-            self.gc_schedule.remove(h);
-        }
-    }
-
-    /// Get the number of orphaned blocks pending GC.
-    pub fn gc_pending_count(&self) -> usize {
-        self.gc_schedule.len()
+        // The last compaction wrote blocks that have been flushed or deleted since,
+        // so its floor is too high by now.
+        let entry = |b: &VolatileBlock| (WAL_HEADER_SIZE + b.cbor.len() + 4) as u64;
+        let live = self.blocks.values().map(entry).sum();
+        self.wal_size_floor = self.wal_size_floor.min(live);
+        self.maybe_compact_wal();
+        old.len()
     }
 }
 
@@ -4769,18 +4741,96 @@ mod tests {
         assert!(!db.flushed_pending_durability());
     }
 
-    /// The GC predicate counts every expired entry, as `gc_orphaned_blocks`
-    /// does (which rewrites on any expired entry, a re-adopted block included).
+    /// GC deletes the blocks of every fork from before the slot, whether or not
+    /// they were ever selected, and keeps those at the slot (a Byron EBB shares
+    /// it) and after it. Nothing is deleted before the delay.
     #[test]
-    fn gc_would_rewrite_wal_counts_any_expired_entry() {
+    fn gc_deletes_every_block_from_before_the_slot() {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
-        let h = Hash32::from_bytes([7; 32]);
-        db.gc_schedule.insert(h, Instant::now());
-        assert!(!db.gc_would_rewrite_wal(Instant::now()), "not expired yet");
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        for (n, slot, block_no, prev) in [
+            (1, 10, 1, Hash32::ZERO), // selected
+            (2, 20, 2, h(1)),         // selected
+            (3, 30, 3, h(2)),         // selected
+            (4, 15, 2, h(1)),         // a fork that was never selected
+            (5, 20, 2, h(1)),         // one at the slot
+            (6, 25, 3, h(4)),         // and one after it
+        ] {
+            db.add_block(h(n), slot, block_no, prev, vec![n]);
+        }
+        db.rollback_to_point(20, Some(&h(2)));
+        assert_eq!(db.collect_garbage(), 0, "nothing is scheduled");
+        db.schedule_gc(20);
+        assert!(!db.gc_is_due());
+        assert_eq!(db.collect_garbage(), 0, "not before the delay");
+        assert_eq!(db.len(), 6);
+
         db.expire_gc_schedule_for_test();
-        // On the selected chain (re-adopted): still counted.
-        db.selected_chain.push(h);
-        assert!(db.gc_would_rewrite_wal(Instant::now()));
+        assert!(db.gc_is_due());
+        assert_eq!(db.collect_garbage(), 2);
+        let stored: Vec<u8> = (1..=6).filter(|n| db.has_block(&h(*n))).collect();
+        assert_eq!(stored, vec![2, 3, 5, 6]);
+        assert_eq!(db.selected_chain, vec![h(2)]);
+        assert!(!db.gc_is_due(), "done");
+    }
+
+    /// GC compacts the WAL when it holds more than the slack in blocks that were
+    /// deleted or flushed, also when they were live at the last compaction.
+    #[test]
+    fn gc_compacts_the_wal_once_the_garbage_exceeds_the_slack() {
+        const SLACK: u64 = 10_000;
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        for (old, flushed, compacts) in [
+            (1..=2u8, false, false),
+            (1..=20, false, true),
+            (1..=20, true, true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let size = || {
+                let wal = tmp.path().join(WAL_FILENAME);
+                std::fs::metadata(wal).unwrap().len()
+            };
+            let durability = Durability::Store(crate::immutable_db::DurabilityHandle::default());
+            let mut db = VolatileDB::open(tmp.path(), durability).unwrap();
+            db.set_wal_compaction_slack(SLACK);
+            for n in old.clone() {
+                db.add_block(h(n), n.into(), 1, h(200), vec![n; 1_000]);
+            }
+            db.add_block(h(100), 100, 1, h(200), vec![0; 1_000]);
+            db.compact_wal();
+            let before = size();
+            assert_eq!(before, db.wal_size_floor, "control: all of it is live");
+
+            if flushed {
+                db.remove_flushed_blocks(&old.clone().map(h).collect::<Vec<_>>());
+                assert_eq!(size(), before, "control: the flush leaves the WAL alone");
+            }
+            db.schedule_gc(100);
+            db.expire_gc_schedule_for_test();
+            let deleted = db.collect_garbage();
+            assert_eq!(deleted, if flushed { 0 } else { old.len() });
+            let one_block = (WAL_HEADER_SIZE + 1_000 + 4) as u64;
+            assert_eq!(size(), if compacts { one_block } else { before });
+        }
+    }
+
+    /// A GC is due 60 to 70 s after a copy, and copies close together share one.
+    #[test]
+    fn copies_close_together_share_a_gc() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        for (secs, slot) in [(0, 100), (5, 200), (10, 300), (11, 400), (30, 350)] {
+            db.schedule_gc_at(slot, at(secs));
+        }
+        let expected = [(at(70), 300), (at(81), 400), (at(100), 350)];
+        assert_eq!(db.gc_schedule, expected);
+
+        // All that are due run as one, up to the latest slot.
+        db.add_block(Hash32::from_bytes([1; 32]), 360, 1, Hash32::ZERO, vec![1]);
+        db.expire_gc_schedule_for_test();
+        assert_eq!(db.collect_garbage(), 1);
+        assert!(!db.gc_is_due());
     }
 
     /// Fix 1 (incremental WAL): the hot flush path (`remove_flushed_blocks`)
@@ -4924,22 +4974,6 @@ mod tests {
             std::fs::metadata(&wal_path).unwrap().len() > floor,
             "WAL grew with appends but was not recompacted back to the floor"
         );
-    }
-
-    /// `keep_out_of_gc` takes rolled-back blocks out of the fork-GC schedule.
-    #[test]
-    fn keep_out_of_gc_unschedules_rolled_back_blocks() {
-        let mut db = VolatileDB::new(Durability::NoImmutableStore);
-        let h1 = Hash32::from_bytes([1; 32]);
-        let h2 = Hash32::from_bytes([2; 32]);
-        db.add_block(h1, 1, 1, Hash32::ZERO, vec![1]);
-        db.add_block(h2, 2, 2, h1, vec![2]);
-        let removed = db.rollback_to_point(1, Some(&h1));
-        assert_eq!(removed, vec![h2]);
-        assert_eq!(db.gc_pending_count(), 1, "rollback schedules the suffix");
-        db.keep_out_of_gc(&removed);
-        assert_eq!(db.gc_pending_count(), 0);
-        assert!(db.get_block(&h2).is_some(), "and the block stays stored");
     }
 
     // ── Restart recovery: the tip among equal-length chains ───────────────────

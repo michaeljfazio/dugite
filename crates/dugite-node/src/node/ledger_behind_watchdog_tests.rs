@@ -165,12 +165,15 @@ async fn a_stuck_ledger_has_the_selection_cut_back_before_any_halt() {
         h.node.chain_db.read().await.has_block(&ahead_hash()),
         "the block stays stored (as a fork): Haskell's ChainSel never deletes stored blocks"
     );
-    assert_eq!(
-        h.node.chain_db.read().await.volatile_gc_pending(),
-        0,
-        "the cut blocks are kept out of the fork-GC schedule: a GC before the child \
-         arrives would leave it without a parent"
-    );
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.expire_gc_schedule_for_test();
+        db.gc_volatile();
+        assert!(
+            db.has_block(&ahead_hash()),
+            "and a GC keeps it: without it a child that arrives has no parent"
+        );
+    }
     assert_eq!(
         h.chain_db_tip_point().await,
         Point::Specific(SlotNo(tip.0), tip.1),
@@ -562,7 +565,14 @@ async fn the_deferred_phase_2_flush_rejects_a_block_with_a_fatal_collect_error()
 async fn a_ledger_below_the_immutable_tip_halts_without_a_cut() {
     let (h, _imm) = super::ledger_anchor_tests::ledger_below_the_immutable_tip().await;
     let before = h.chain_db_tip_point().await;
-    assert!(h.node.chain_db.read().await.volatile_block_count() > 0);
+    let counts = |db: &dugite_storage::ChainDB| {
+        (
+            db.volatile_block_count(),
+            db.volatile_selected_chain_count(),
+        )
+    };
+    let stored = counts(&*h.node.chain_db.read().await);
+    assert!(stored.0 > 0);
     let _tx = start(&h);
 
     assert!(halted_within(&h, HANG_GUARD).await, "the node must halt");
@@ -572,8 +582,8 @@ async fn a_ledger_below_the_immutable_tip_halts_without_a_cut() {
         "the selection is untouched"
     );
     assert_eq!(
-        h.node.chain_db.read().await.volatile_gc_pending(),
-        0,
-        "no rollback ran: nothing was unselected and scheduled for GC"
+        counts(&*h.node.chain_db.read().await),
+        stored,
+        "no rollback ran: nothing was deleted or unselected"
     );
 }

@@ -8139,10 +8139,6 @@ impl Node {
                                             } else {
                                                 match db.rollback_to_point(&tip) {
                                                     Ok(removed) => {
-                                                        // `rollback_to_point` scheduled them for fork GC
-                                                        // (60 s): a GC before the child arrives would
-                                                        // leave the child without a parent.
-                                                        db.keep_volatile_blocks_out_of_gc(&removed);
                                                         frag.rollback_to(&tip);
                                                         Cut::Done(removed.len())
                                                     }
@@ -10826,14 +10822,16 @@ impl Node {
             tokio::task::yield_now().await;
         }
 
-        if total_flushed == 0 {
-            return;
+        // Delete what the ImmutableDB passed a minute ago. It can be due on a tick
+        // that moved nothing.
+        let gc_is_due = self.chain_db.read().await.gc_volatile_is_due();
+        if gc_is_due {
+            let mut db = self.chain_db.write().await;
+            tokio::task::block_in_place(|| db.gc_volatile());
         }
 
-        // GC volatile blocks whose deferred-removal delay has expired.
-        {
-            let mut db = self.chain_db.write().await;
-            db.gc_volatile();
+        if total_flushed == 0 {
+            return;
         }
 
         // Advance the chain-fragment anchor to the new ImmutableDB tip so the
@@ -14628,6 +14626,8 @@ mod forge_once_per_slot_tests;
 mod forge_sequence_tests;
 #[cfg(test)]
 mod forging_reload_tests;
+#[cfg(test)]
+mod fork_gc_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]
