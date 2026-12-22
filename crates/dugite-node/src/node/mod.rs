@@ -14235,6 +14235,8 @@ mod stored_header_tests;
 mod txsubmission_reply_match_tests;
 #[cfg(test)]
 mod utxo_pairing_tests;
+#[cfg(test)]
+mod vrf_output_tests;
 
 #[cfg(test)]
 mod tests {

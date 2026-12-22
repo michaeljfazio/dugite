@@ -270,6 +270,42 @@ pub struct OuroborosPraos {
     opcert_upper_bound_advisory: bool,
 }
 
+/// A VRF certificate of a block header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VrfCertificate {
+    /// TPraos `bheaderEta`: its output feeds the epoch nonce.
+    Nonce,
+    /// TPraos `bheaderL`, and the single certificate of a Praos header.
+    Leader,
+}
+
+impl VrfCertificate {
+    /// The certificates `header` must carry, in the order Haskell checks them.
+    fn all(header: &BlockHeader) -> &'static [Self] {
+        if header.is_tpraos() {
+            &[Self::Nonce, Self::Leader]
+        } else {
+            &[Self::Leader]
+        }
+    }
+
+    /// `(name of the output field, certified output, proof)`.
+    fn of(self, header: &BlockHeader) -> (&'static str, &[u8], &[u8]) {
+        match self {
+            Self::Nonce => (
+                "nonce_vrf_output",
+                &header.nonce_vrf_output,
+                &header.nonce_vrf_proof,
+            ),
+            Self::Leader => (
+                "vrf_result.output",
+                &header.vrf_result.output,
+                &header.vrf_result.proof,
+            ),
+        }
+    }
+}
+
 impl OuroborosPraos {
     /// Construct a Praos engine with mainnet defaults except for the protocol
     /// envelope, which the caller must supply.
@@ -377,31 +413,36 @@ impl OuroborosPraos {
     /// Fields covered (issue #539 original + #545 E2/E4 extension):
     ///   - `issuer_vkey`           32 bytes  (Ed25519 cold vkey)
     ///   - `vrf_vkey`              32 bytes  (ECVRF-ED25519 public key)
-    ///   - `vrf_result.output`     64 bytes  (Praos VRF output)
+    ///   - `vrf_result.proof`      80 bytes  (leader / Praos VRF proof)
     ///   - `opcert.sigma`          64 bytes  (Ed25519 cold-key sig over opcert)
-    ///   - `opcert.hot_vkey`       32 bytes  (Sum6KES vkey, non-empty only)
-    ///   - `kes_signature`        448 bytes  (Sum6KesSig, non-empty only)
+    ///   - `opcert.hot_vkey`       32 bytes  (Sum6KES vkey)
+    ///   - `kes_signature`        448 bytes  (Sum6KesSig)
     ///   - `nonce_vrf_proof`       80 bytes  (TPraos only: nonce VRF proof)
-    ///   - `nonce_vrf_output`      64 bytes  (TPraos only: nonce VRF output)
     ///
-    /// Empty fields are deliberately NOT covered here: they are reported as
-    /// `EmptyIssuerVkey` / `EmptyVrfKey` / `InvalidOperationalCert` by other
-    /// checks so callers get the most specific predicate (preserving
-    /// pre-#539 diagnostics for that class of malformed header).
+    /// An EMPTY field is a field of the wrong size like any other. The only
+    /// headers without these fields are Byron's, and those are told apart by the
+    /// family the decoder recorded ([`BlockHeader::header_protocol`]), never by
+    /// a field being empty.
     ///
-    /// In non-strict mode (initial sync), wrong sizes are logged at `debug`
-    /// and `Ok(())` is returned, matching the pre-#539 silent-skip behaviour
-    /// for the downstream verify sites.
+    /// The certified VRF outputs are NOT here: Haskell decodes them at any
+    /// length and refuses a wrong one in the VRF check
+    /// ([`Self::check_certified_output_size`]).
+    ///
+    /// In non-strict mode wrong sizes are logged at `debug` and `Ok(())` is
+    /// returned. No block of a peer or of the VolatileDB is judged non-strict.
     pub fn check_header_field_sizes(
         header: &BlockHeader,
         strict: bool,
     ) -> Result<(), ConsensusError> {
+        if header.header_protocol == HeaderProtocol::Byron {
+            return Ok(());
+        }
+
         // Helper macro: check a single fixed-size field.
-        // Empty fields (len==0) are skipped — dedicated predicates handle those.
         macro_rules! check_field {
             ($field_name:literal, $value:expr, $expected:literal) => {{
                 let actual = $value.len();
-                if actual != 0 && actual != $expected {
+                if actual != $expected {
                     if strict {
                         return Err(ConsensusError::MalformedHeaderField {
                             field: $field_name,
@@ -420,20 +461,14 @@ impl OuroborosPraos {
             }};
         }
 
-        // ── Core Praos fields (present in all non-Byron eras) ──────────────
+        // ── Fields of every Shelley+ header ────────────────────────────────
         check_field!("issuer_vkey", header.issuer_vkey, 32);
         check_field!("vrf_vkey", header.vrf_vkey, 32);
-        check_field!("vrf_result.output", header.vrf_result.output, 64);
+        check_field!("vrf_result.proof", header.vrf_result.proof, 80);
         check_field!("opcert.sigma", header.operational_cert.sigma, 64);
 
-        // ── KES fields (non-empty only for Shelley+ blocks) ────────────────
-        // `kes_signature` and `hot_vkey` are empty for Byron; the Byron-family skip
-        // in `verify_kes_signature` handles that case (it is keyed on the header's
-        // `HeaderProtocol`, not on the signature being empty).  When present
-        // they MUST be exactly Sum6KesSig (448 bytes) / Ed25519 (32 bytes).
-        // Issue #545 E4: add to pre-flight to match Haskell's `decodeVerKeyKES`
-        // `failSizeCheck` semantics and provide `MalformedHeaderField` diagnostics
-        // instead of the less-informative `InvalidKesSignature`.
+        // Issue #545 E4: Haskell's `decodeVerKeyKES` / `decodeSignedKES`
+        // `failSizeCheck` (Sum6Kes: 32-byte key, 448-byte signature).
         check_field!("opcert.hot_vkey", header.operational_cert.hot_vkey, 32);
         check_field!("kes_signature", header.kes_signature, 448);
 
@@ -444,7 +479,6 @@ impl OuroborosPraos {
         // nonce VRF proof.  Matches Haskell's `decodeVerKeyVRF` `failSizeCheck`.
         if header.is_tpraos() {
             check_field!("nonce_vrf_proof", header.nonce_vrf_proof, 80);
-            check_field!("nonce_vrf_output", header.nonce_vrf_output, 64);
         }
 
         Ok(())
@@ -593,15 +627,13 @@ impl OuroborosPraos {
             }
         }
 
-        // Validate KES period (always — cheap structural check)
-        self.validate_kes_period(header)?;
-
-        // Cryptographic verification only in Full mode
-        if mode == ValidationMode::Full {
-            self.verify_vrf_proof(header)?;
-            self.verify_nonce_vrf_proof(header)?;
-            self.validate_operational_cert(header)?;
-            self.verify_kes_signature(header)?;
+        // Haskell's stage order: see `vrf_stage_first`.
+        if Self::vrf_stage_first(header) {
+            self.check_vrf_certificates(header, mode)?;
+            self.check_opcert_and_kes(header, mode)?;
+        } else {
+            self.check_opcert_and_kes(header, mode)?;
+            self.check_vrf_certificates(header, mode)?;
         }
 
         trace!(
@@ -613,27 +645,46 @@ impl OuroborosPraos {
         Ok(())
     }
 
-    /// Run opcert counter, KES period, and cryptographic verification checks.
+    /// Which of the two stages of a header check comes first. It decides only
+    /// WHICH error a header with several faults reports, never whether it is
+    /// refused.
     ///
-    /// Shared by both the BFT overlay path and the Praos path to avoid
-    /// code duplication. In `Replay` mode, only opcert counter and KES period
-    /// are checked; in `Full` mode, VRF proofs, opcert signature, and KES
-    /// signature are also verified.
-    fn run_tail_checks(
+    /// * TPraos: the VRF stage. The OVERLAY rule runs `praosVrfChecks` /
+    ///   `pbftVrfChecks` and then the OCERT sub-rule (cardano-ledger 95b369053f
+    ///   `TPraos/Rules/Overlay.hs`, `overlayTransition`).
+    /// * Praos: the KES stage. `updateChainDepState` calls
+    ///   `validateKESSignature` and then `validateVRFSignature`
+    ///   (ouroboros-consensus 5.5.0.0 `Protocol/Praos.hs` L487-492).
+    fn vrf_stage_first(header: &BlockHeader) -> bool {
+        header.is_tpraos()
+    }
+
+    /// KES period, opcert signature, KES signature, in the order of Haskell's
+    /// `doValidateKESSignature` and `ocertTransition`. `Replay` checks only the
+    /// period.
+    fn check_opcert_and_kes(
+        &self,
+        header: &BlockHeader,
+        mode: ValidationMode,
+    ) -> Result<(), ConsensusError> {
+        self.validate_kes_period(header)?;
+        if mode == ValidationMode::Full {
+            self.validate_operational_cert(header)?;
+            self.verify_kes_signature(header)?;
+        }
+        Ok(())
+    }
+
+    /// The KES stage: [`Self::check_opcert_and_kes`], then the opcert counter
+    /// (Haskell reads `currentIssueNo` last), which it records.
+    fn check_kes_stage(
         &mut self,
         header: &BlockHeader,
         issuer_info: Option<&BlockIssuerInfo>,
         mode: ValidationMode,
     ) -> Result<(), ConsensusError> {
-        self.check_opcert_counter(header, issuer_info)?;
-        self.validate_kes_period(header)?;
-        if mode == ValidationMode::Full {
-            self.verify_vrf_proof(header)?;
-            self.verify_nonce_vrf_proof(header)?;
-            self.validate_operational_cert(header)?;
-            self.verify_kes_signature(header)?;
-        }
-        Ok(())
+        self.check_opcert_and_kes(header, mode)?;
+        self.check_opcert_counter(header, issuer_info)
     }
 
     /// Full block header validation with pool registration context.
@@ -651,8 +702,7 @@ impl OuroborosPraos {
     ///   (the delegate is entitled by schedule assignment)
     /// - **Non-active overlay slot**: rejects the block (no block allowed in this slot)
     ///
-    /// Pool-aware checks and opcert counter are evaluated BEFORE cryptographic
-    /// verification so that binding/eligibility failures are reported accurately.
+    /// The errors come in Haskell's order: see [`Self::vrf_stage_first`].
     ///
     /// The `mode` parameter controls whether cryptographic verification is performed:
     /// - `ValidationMode::Full`: verify VRF proof, KES signature, and opcert Ed25519
@@ -725,7 +775,60 @@ impl OuroborosPraos {
             crate::forecast::forecast_for(Some(tip), stability_window, header.slot)?;
         }
 
-        // 1c. BFT overlay schedule check (Haskell's OVERLAY rule).
+        // 2. The VRF stage and the KES stage, in Haskell's order.
+        if Self::vrf_stage_first(header) {
+            self.check_vrf_stage(header, issuer_info, overlay_ctx, mode)?;
+            self.check_kes_stage(header, issuer_info, mode)?;
+        } else {
+            let pool_id = blake2b_224(&header.issuer_vkey);
+            let counter_before = self.opcert_counters.get(&pool_id).copied();
+            // The eager path DEFERS an over-incremented counter to body apply: it
+            // is not a verdict on the header, so the VRF stage still judges it.
+            let deferred = match self.check_kes_stage(header, issuer_info, mode) {
+                Ok(()) => None,
+                Err(e @ ConsensusError::OpcertCounterOverIncremented { .. })
+                    if self.opcert_upper_bound_advisory =>
+                {
+                    Some(e)
+                }
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = self.check_vrf_stage(header, issuer_info, overlay_ctx, mode) {
+                // A refused header does not advance the counter.
+                match counter_before {
+                    Some(n) => self.opcert_counters.insert(pool_id, n),
+                    None => self.opcert_counters.remove(&pool_id),
+                };
+                return Err(e);
+            }
+            if let Some(e) = deferred {
+                return Err(e);
+            }
+        }
+
+        trace!(
+            slot = header.slot.0,
+            block_no = header.block_number.0,
+            mode = ?mode,
+            "Praos: full header validation passed"
+        );
+
+        Ok(())
+    }
+
+    /// The VRF stage of [`Self::validate_header_full`]: who may sign this slot
+    /// (genesis delegate or registered pool), the VRF key binding, the VRF
+    /// certificates, and for a pool the leader threshold, in the order of
+    /// Haskell's `overlayTransition` (TPraos) and `doValidateVRFSignature`
+    /// (Praos).
+    fn check_vrf_stage(
+        &self,
+        header: &BlockHeader,
+        issuer_info: Option<&BlockIssuerInfo>,
+        overlay_ctx: Option<&OverlayContext>,
+        mode: ValidationMode,
+    ) -> Result<(), ConsensusError> {
+        // a. BFT overlay schedule check (Haskell's OVERLAY rule).
         // When d > 0, some slots are designated as overlay slots where genesis
         // delegates produce blocks instead of stake pools.
         if let Some(ctx) = overlay_ctx {
@@ -782,10 +885,9 @@ impl OuroborosPraos {
                                     genesis_key = %genesis_key,
                                     "Praos: unknown genesis key in overlay schedule (non-fatal during sync)"
                                 );
-                                // Fall through — cannot validate delegate, skip BFT checks
-                                // but still do opcert/KES/crypto below
-                                self.run_tail_checks(header, issuer_info, mode)?;
-                                return Ok(());
+                                // Cannot validate the delegate; the certificates
+                                // are still judged.
+                                return self.check_vrf_certificates(header, mode);
                             }
                         };
 
@@ -809,40 +911,26 @@ impl OuroborosPraos {
                         }
 
                         // c. Verify VRF key matches the delegate's registered VRF key hash.
-                        // Wrong-size vrf_vkey is rejected upstream by
-                        // `check_header_field_sizes` (issue #539); the inline length guard
-                        // remains as defense-in-depth for the non-strict / future-caller
-                        // path so a malformed header can never silently bypass binding.
-                        if header.vrf_vkey.len() == 32 {
-                            let header_vrf_hash = blake2b_256(&header.vrf_vkey);
-                            if header_vrf_hash != *delegate_vrf_hash {
-                                if self.strict_verification {
-                                    return Err(ConsensusError::GenesisVrfKeyMismatch {
-                                        expected: *delegate_vrf_hash,
-                                        got: header_vrf_hash,
-                                    });
-                                }
-                                debug!(
-                                    slot = header.slot.0,
-                                    expected = %delegate_vrf_hash,
-                                    got = %header_vrf_hash,
-                                    "Praos: genesis delegate VRF key mismatch (non-fatal during sync)"
-                                );
+                        let header_vrf_hash = blake2b_256(&header.vrf_vkey);
+                        if header_vrf_hash != *delegate_vrf_hash {
+                            if self.strict_verification {
+                                return Err(ConsensusError::GenesisVrfKeyMismatch {
+                                    expected: *delegate_vrf_hash,
+                                    got: header_vrf_hash,
+                                });
                             }
-                        } else {
-                            // Should be unreachable in strict mode (check_header_field_sizes
-                            // already rejected). Logged at debug for non-strict mode.
                             debug!(
                                 slot = header.slot.0,
-                                vrf_vkey_len = header.vrf_vkey.len(),
-                                "Praos: skipping genesis delegate VRF binding — malformed vrf_vkey size"
+                                expected = %delegate_vrf_hash,
+                                got = %header_vrf_hash,
+                                "Praos: genesis delegate VRF key mismatch (non-fatal during sync)"
                             );
                         }
 
                         // d. NO leader threshold check — BFT delegate is entitled by schedule
 
-                        // e. Still do: opcert counter, KES period, crypto verification
-                        self.run_tail_checks(header, issuer_info, mode)?;
+                        // e. The certificates are judged like a pool's.
+                        self.check_vrf_certificates(header, mode)?;
 
                         trace!(
                             slot = header.slot.0,
@@ -861,7 +949,7 @@ impl OuroborosPraos {
             }
         }
 
-        // 2. Pool registration check — blocks from unregistered pools must be rejected
+        // b. Pool registration check — blocks from unregistered pools must be rejected
         if issuer_info.is_none() {
             let pool_id = dugite_primitives::hash::blake2b_224(&header.issuer_vkey);
             if self.strict_verification {
@@ -879,41 +967,35 @@ impl OuroborosPraos {
             );
         }
 
-        // 3. Pool-aware checks (only when issuer info is available)
+        // c. Pool-aware checks (only when issuer info is available)
         if let Some(info) = issuer_info {
             // Verify VRF key binding: Blake2b-256(header.vrf_vkey) must match
-            // the pool's registered VRF key hash. Wrong-size vrf_vkey is
-            // rejected upstream by `check_header_field_sizes` (issue #539);
-            // the inline length guard remains as defense-in-depth so this
-            // function is self-defensible if invoked through any future path
-            // that bypasses the pre-flight.
-            if header.vrf_vkey.len() == 32 {
-                let header_vrf_hash = blake2b_256(&header.vrf_vkey);
-                if *header_vrf_hash.as_bytes() != *info.vrf_keyhash.as_bytes() {
-                    if self.strict_verification {
-                        warn!(
-                            slot = header.slot.0,
-                            pool = %blake2b_224(&header.issuer_vkey),
-                            expected = %info.vrf_keyhash,
-                            got = %header_vrf_hash,
-                            vrf_vkey = %header.vrf_vkey.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                            "Praos: VRF key hash mismatch — header VRF key does not match pool registration"
-                        );
-                        return Err(ConsensusError::VrfKeyMismatch);
-                    }
-                    debug!(
+            // the pool's registered VRF key hash.
+            let header_vrf_hash = blake2b_256(&header.vrf_vkey);
+            if *header_vrf_hash.as_bytes() != *info.vrf_keyhash.as_bytes() {
+                if self.strict_verification {
+                    warn!(
                         slot = header.slot.0,
-                        "Praos: VRF key hash mismatch (non-fatal during sync)"
+                        pool = %blake2b_224(&header.issuer_vkey),
+                        expected = %info.vrf_keyhash,
+                        got = %header_vrf_hash,
+                        vrf_vkey = %header.vrf_vkey.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                        "Praos: VRF key hash mismatch — header VRF key does not match pool registration"
                     );
+                    return Err(ConsensusError::VrfKeyMismatch);
                 }
-            } else {
                 debug!(
                     slot = header.slot.0,
-                    vrf_vkey_len = header.vrf_vkey.len(),
-                    "Praos: skipping pool VRF binding — malformed vrf_vkey size (should be pre-empted in strict mode)"
+                    "Praos: VRF key hash mismatch (non-fatal during sync)"
                 );
             }
+        }
 
+        // The VRF certificates, after the key binding and before the leader
+        // threshold (Haskell `doValidateVRFSignature`, `praosVrfChecks`).
+        self.check_vrf_certificates(header, mode)?;
+
+        if let Some(info) = issuer_info {
             // Verify VRF leader eligibility: the VRF output must satisfy the
             // Praos threshold for this pool's relative stake.
             // Uses exact 34-digit fixed-point arithmetic (dashu IBig) matching
@@ -921,11 +1003,15 @@ impl OuroborosPraos {
             // Both sigma (relative stake) and f (active slot coeff) are passed
             // as exact rationals to avoid f64 precision loss at boundaries.
             //
-            // Wrong-size `vrf_result.output` is rejected upstream by
-            // `check_header_field_sizes` (issue #539) so the leader check
-            // cannot be silently skipped by a malformed header. The inline
-            // length guard remains for defense in depth.
-            if header.vrf_result.output.len() == 64 {
+            // The threshold is a statement about the 64-byte output of the proof.
+            // `check_vrf_certificates` above refused any other length; this asks
+            // again so that no caller can reach the threshold without one. Only a
+            // non-strict engine gets `false`.
+            if Self::check_certified_output_size(
+                self.strict_verification,
+                header,
+                VrfCertificate::Leader,
+            )? {
                 // Praos (Babbage/Conway, protocol >= 7): Blake2b-256("L" || vrf_output), certNatMax = 2^256
                 // TPraos (Shelley-Alonzo, protocol < 7): raw 64-byte vrf_output, certNatMax = 2^512
                 let is_praos = !header.is_tpraos();
@@ -984,16 +1070,6 @@ impl OuroborosPraos {
                 }
             }
         }
-
-        // 4. Opcert counter, KES period, and cryptographic verification
-        self.run_tail_checks(header, issuer_info, mode)?;
-
-        trace!(
-            slot = header.slot.0,
-            block_no = header.block_number.0,
-            mode = ?mode,
-            "Praos: full header validation passed"
-        );
 
         Ok(())
     }
@@ -1408,152 +1484,160 @@ impl OuroborosPraos {
         }
     }
 
-    /// Verify the VRF proof in the block header (Praos / Conway era).
+    /// The certified output must be the 64 bytes a VRF proof yields: `Ok(true)`.
     ///
-    /// VRF input = Blake2b-256(slot_u64_BE || epoch_nonce)
-    /// This verifies that the block producer correctly evaluated the VRF,
-    /// proving they had the right to produce this block.
+    /// Haskell decodes the output as a plain `ByteString` of ANY length
+    /// (`OutputVRF <$> decCBOR`) and refuses a wrong one, the empty one
+    /// included, in `verifyCertified`, which requires `output ==
+    /// certifiedOutput` (cardano-crypto-class `VRF/Class.hs` L359-369). So this
+    /// is part of the VRF check and not of [`Self::check_header_field_sizes`].
+    /// It also stands alone, because [`ValidationMode::Replay`] does not verify
+    /// proofs but does judge the leader threshold, which needs the output.
     ///
-    /// Verify the VRF proof in the block header.
-    ///
-    /// In strict mode, VRF proof failure is fatal. In non-strict mode (during
-    /// initial sync), failures are logged as warnings and allowed through so
-    /// replay can make progress.
-    fn verify_vrf_proof(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
-        let vrf_is_fatal = self.strict_verification;
-
-        // Construct the VRF seed:
-        // TPraos (Shelley–Alonzo, proto < 7): domain-separated seed with TAG_L XOR.
-        // Praos (Babbage/Conway, proto >= 7): plain hash, no domain tag.
-        // Gate on the header STRUCTURE (is_tpraos), not protocol_version: at the
-        // Vasil transition PV bumps to 7 while blocks are still TPraos/Alonzo.
-        let seed = if header.is_tpraos() {
-            crate::slot_leader::tpraos_leader_vrf_input(&header.epoch_nonce, header.slot)
-        } else {
-            crate::slot_leader::vrf_input(&header.epoch_nonce, header.slot)
-        };
-
+    /// Strict mode never returns `Ok(false)`.
+    fn check_certified_output_size(
+        strict: bool,
+        header: &BlockHeader,
+        certificate: VrfCertificate,
+    ) -> Result<bool, ConsensusError> {
+        const VRF_OUTPUT_LEN: usize = 64;
+        let (field, output, _) = certificate.of(header);
+        if output.len() == VRF_OUTPUT_LEN {
+            return Ok(true);
+        }
+        if strict {
+            return Err(ConsensusError::MalformedHeaderField {
+                field,
+                expected_len: VRF_OUTPUT_LEN,
+                actual_len: output.len(),
+            });
+        }
         debug!(
             slot = header.slot.0,
-            epoch_nonce = %header.epoch_nonce,
-            vrf_vkey_len = header.vrf_vkey.len(),
-            vrf_proof_len = header.vrf_result.proof.len(),
-            vrf_output_len = header.vrf_result.output.len(),
-            seed_len = seed.len(),
-            "Praos: VRF verification inputs"
+            field,
+            actual_len = output.len(),
+            "Praos: certified VRF output of the wrong size (non-strict, tolerated)"
         );
+        Ok(false)
+    }
 
-        match dugite_crypto::vrf::verify_vrf_proof(
-            &header.vrf_vkey,
-            &header.vrf_result.proof,
-            &seed,
-        ) {
-            Ok(vrf_output) => {
-                // Verify that the output in the header matches what we computed
-                if header.vrf_result.output.len() == 64
-                    && header.vrf_result.output[..] != vrf_output[..]
-                {
-                    if vrf_is_fatal {
-                        return Err(ConsensusError::InvalidBlock(
-                            "VRF output mismatch".to_string(),
-                        ));
-                    }
-                    warn!(slot = header.slot.0, "Praos: VRF output mismatch");
-                    return Ok(());
-                }
+    /// The length half of the VRF check, for every certificate `header` must
+    /// carry. All that [`ValidationMode::Replay`] asks of them.
+    pub fn check_certified_output_sizes(
+        header: &BlockHeader,
+        strict: bool,
+    ) -> Result<(), ConsensusError> {
+        for &certificate in VrfCertificate::all(header) {
+            Self::check_certified_output_size(strict, header, certificate)?;
+        }
+        Ok(())
+    }
+
+    /// Judge the header's VRF certificates, in Haskell's order: the nonce
+    /// certificate and then the leader certificate of a TPraos header
+    /// (cardano-ledger 95b369053f `TPraos/Rules/Overlay.hs`, `vrfChecks`), the
+    /// single certificate of a Praos header (ouroboros-consensus 5.5.0.0
+    /// `Protocol/Praos.hs` L593-598).
+    ///
+    /// `Full` verifies the proofs; `Replay` checks only the output lengths.
+    fn check_vrf_certificates(
+        &self,
+        header: &BlockHeader,
+        mode: ValidationMode,
+    ) -> Result<(), ConsensusError> {
+        if mode != ValidationMode::Full {
+            return Self::check_certified_output_sizes(header, self.strict_verification);
+        }
+        for &certificate in VrfCertificate::all(header) {
+            Self::verify_vrf_certificate(self.strict_verification, header, certificate)?;
+        }
+        Ok(())
+    }
+
+    /// Haskell's `verifyCertified`: the proof verifies under the header's VRF
+    /// key for the seed of this certificate, and the certified output is the
+    /// proof's output. The one verifier behind the instance and the static
+    /// (`verify_header_crypto`) paths.
+    ///
+    /// In strict mode every failure is an error; in non-strict mode failures are
+    /// logged and tolerated.
+    fn verify_vrf_certificate(
+        strict: bool,
+        header: &BlockHeader,
+        certificate: VrfCertificate,
+    ) -> Result<(), ConsensusError> {
+        if !Self::check_certified_output_size(strict, header, certificate)? {
+            return Ok(());
+        }
+        let (field, output, proof) = certificate.of(header);
+
+        // The seed follows the header STRUCTURE (is_tpraos), not
+        // protocol_version: at the Vasil transition PV bumps to 7 while blocks
+        // are still TPraos/Alonzo.
+        let seed = match certificate {
+            // TPraos: Blake2b-256(slot_BE || epoch_nonce) XOR TAG_L.
+            VrfCertificate::Leader if header.is_tpraos() => {
+                crate::slot_leader::tpraos_leader_vrf_input(&header.epoch_nonce, header.slot)
+            }
+            // Praos: plain Blake2b-256(slot_BE || epoch_nonce), no domain tag.
+            VrfCertificate::Leader => {
+                crate::slot_leader::vrf_input(&header.epoch_nonce, header.slot)
+            }
+            // TPraos: ... XOR TAG_ETA.
+            VrfCertificate::Nonce => {
+                crate::slot_leader::tpraos_nonce_vrf_input(&header.epoch_nonce, header.slot)
+            }
+        };
+
+        match dugite_crypto::vrf::verify_vrf_proof(&header.vrf_vkey, proof, &seed) {
+            Ok(vrf_output) if output == &vrf_output[..] => {
                 trace!(
                     slot = header.slot.0,
-                    "Praos: VRF proof verified successfully"
+                    certificate = field,
+                    "Praos: VRF certificate verified"
+                );
+                Ok(())
+            }
+            Ok(_) => {
+                if strict {
+                    return Err(ConsensusError::InvalidBlock(
+                        match certificate {
+                            VrfCertificate::Leader => "VRF output mismatch",
+                            VrfCertificate::Nonce => "Nonce VRF output mismatch",
+                        }
+                        .to_string(),
+                    ));
+                }
+                warn!(
+                    slot = header.slot.0,
+                    certificate = field,
+                    "Praos: VRF output mismatch"
                 );
                 Ok(())
             }
             Err(e) => {
-                if vrf_is_fatal {
+                if strict {
                     error!(
                         slot = header.slot.0,
+                        certificate = field,
                         proto_major = header.protocol_version.major,
-                        seed_kind = if header.is_tpraos() { "tpraos" } else { "praos" },
+                        tpraos = header.is_tpraos(),
                         epoch_nonce = %header.epoch_nonce.to_hex(),
                         vrf_vkey_len = header.vrf_vkey.len(),
-                        vrf_proof_len = header.vrf_result.proof.len(),
+                        vrf_proof_len = proof.len(),
                         error = %e,
                         "VRF verification failed (fatal)"
                     );
-                    return Err(ConsensusError::VrfVerification(format!("{e}")));
+                    return Err(ConsensusError::VrfVerification(match certificate {
+                        VrfCertificate::Leader => e.to_string(),
+                        VrfCertificate::Nonce => format!("nonce VRF: {e}"),
+                    }));
                 }
                 warn!(
                     slot = header.slot.0,
+                    certificate = field,
                     error = %e,
                     "Praos: VRF proof verification failed"
-                );
-                Ok(())
-            }
-        }
-    }
-
-    /// Verify the nonce VRF proof in TPraos block headers.
-    ///
-    /// TPraos (Shelley–Alonzo, proto < 7) carries separate leader and nonce VRF
-    /// certificates.  The nonce VRF proof proves honest generation of the output
-    /// that feeds into epoch nonce evolution.  This method cryptographically
-    /// verifies that proof.
-    ///
-    /// Praos blocks (proto >= 7) have a single VRF certificate and derive the
-    /// nonce contribution deterministically, so this check is skipped for them.
-    fn verify_nonce_vrf_proof(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
-        // Only TPraos blocks carry a separate nonce VRF proof.
-        if !header.is_tpraos() {
-            return Ok(());
-        }
-
-        let vrf_is_fatal = self.strict_verification;
-
-        // TPraos nonce VRF seed: Blake2b-256(slot_BE || epoch_nonce) XOR TAG_ETA
-        let seed = crate::slot_leader::tpraos_nonce_vrf_input(&header.epoch_nonce, header.slot);
-
-        debug!(
-            slot = header.slot.0,
-            nonce_vrf_proof_len = header.nonce_vrf_proof.len(),
-            nonce_vrf_output_len = header.nonce_vrf_output.len(),
-            "TPraos: nonce VRF verification inputs"
-        );
-
-        match dugite_crypto::vrf::verify_vrf_proof(&header.vrf_vkey, &header.nonce_vrf_proof, &seed)
-        {
-            Ok(vrf_output) => {
-                // For TPraos, nonce_vrf_output stores the raw 64-byte VRF output.
-                // Verify the header's stored output matches what the proof produces.
-                if header.nonce_vrf_output.len() == 64
-                    && header.nonce_vrf_output[..] != vrf_output[..]
-                {
-                    if vrf_is_fatal {
-                        return Err(ConsensusError::InvalidBlock(
-                            "Nonce VRF output mismatch".to_string(),
-                        ));
-                    }
-                    warn!(slot = header.slot.0, "TPraos: nonce VRF output mismatch");
-                    return Ok(());
-                }
-                trace!(
-                    slot = header.slot.0,
-                    "TPraos: nonce VRF proof verified successfully"
-                );
-                Ok(())
-            }
-            Err(e) => {
-                if vrf_is_fatal {
-                    error!(
-                        slot = header.slot.0,
-                        epoch_nonce = %header.epoch_nonce.to_hex(),
-                        error = %e,
-                        "Nonce VRF verification failed (fatal)"
-                    );
-                    return Err(ConsensusError::VrfVerification(format!("nonce VRF: {e}")));
-                }
-                warn!(
-                    slot = header.slot.0,
-                    error = %e,
-                    "TPraos: nonce VRF proof verification failed"
                 );
                 Ok(())
             }
@@ -1565,27 +1649,38 @@ impl OuroborosPraos {
     /// The KES key must not have expired: the block's KES period must be
     /// >= the cert's start period and < start + max_evolutions.
     fn validate_kes_period(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
+        Self::validate_kes_period_with(self.slots_per_kes_period, self.max_kes_evolutions, header)
+    }
+
+    /// The one KES-period check behind [`Self::validate_kes_period`] and the
+    /// static `verify_header_crypto` path.
+    fn validate_kes_period_with(
+        slots_per_kes_period: u64,
+        max_kes_evolutions: u64,
+        header: &BlockHeader,
+    ) -> Result<(), ConsensusError> {
         // Issue #545 E8 defense-in-depth: slots_per_kes_period is validated at genesis
         // load time (ShelleyGenesis::validate), but guard here too so this function is
         // self-defensible if called with a synthetically constructed OuroborosPraos in
         // tests or if the genesis check is bypassed.
-        let block_kes_period = header
-            .slot
-            .0
-            .checked_div(self.slots_per_kes_period)
-            .ok_or_else(|| {
-                ConsensusError::InvalidBlock(
-                    "slots_per_kes_period is 0 — divide-by-zero in KES period calculation"
-                        .to_string(),
-                )
-            })?;
+        let block_kes_period =
+            header
+                .slot
+                .0
+                .checked_div(slots_per_kes_period)
+                .ok_or_else(|| {
+                    ConsensusError::InvalidBlock(
+                        "slots_per_kes_period is 0 — divide-by-zero in KES period calculation"
+                            .to_string(),
+                    )
+                })?;
         let cert_kes_period = header.operational_cert.kes_period;
 
         trace!(
             block_kes_period,
             cert_kes_period,
             slot = header.slot.0,
-            slots_per_kes_period = self.slots_per_kes_period,
+            slots_per_kes_period,
             "Praos: checking KES period"
         );
 
@@ -1603,16 +1698,16 @@ impl OuroborosPraos {
 
         // KES key must not have expired
         let kes_evolutions = block_kes_period - cert_kes_period;
-        if kes_evolutions >= self.max_kes_evolutions {
+        if kes_evolutions >= max_kes_evolutions {
             warn!(
                 kes_evolutions,
-                max = self.max_kes_evolutions,
+                max = max_kes_evolutions,
                 "Praos: KES key expired"
             );
             return Err(ConsensusError::KesExpired {
                 current: block_kes_period,
                 cert_start: cert_kes_period,
-                max_evolutions: self.max_kes_evolutions,
+                max_evolutions: max_kes_evolutions,
             });
         }
 
@@ -1629,53 +1724,42 @@ impl OuroborosPraos {
     ///
     /// We verify the Ed25519 signature using the issuer_vkey (cold key) from the header.
     fn validate_operational_cert(&self, header: &BlockHeader) -> Result<(), ConsensusError> {
+        Self::validate_operational_cert_with(self.strict_verification, header)
+    }
+
+    /// The one opcert verifier behind [`Self::validate_operational_cert`] and
+    /// the static `verify_header_crypto` path.
+    fn validate_operational_cert_with(
+        strict: bool,
+        header: &BlockHeader,
+    ) -> Result<(), ConsensusError> {
         let opcert = &header.operational_cert;
 
-        // Hot VKey must be present
-        if opcert.hot_vkey.is_empty() {
+        // Hot VKey and sigma (signature) must be present
+        if opcert.hot_vkey.is_empty() || opcert.sigma.is_empty() {
             return Err(ConsensusError::InvalidOperationalCert);
         }
 
-        // Sigma (signature) must be present
-        if opcert.sigma.is_empty() {
-            return Err(ConsensusError::InvalidOperationalCert);
-        }
-
-        // Verify the operational certificate signature:
-        // The cold key (issuer_vkey) signs raw bytes: hot_vkey(32) || counter(8 BE) || kes_period(8 BE)
-        // per the Haskell OCertSignable format.
-        //
-        // Wrong-size `issuer_vkey` or `opcert.sigma` is rejected upstream by
-        // `check_header_field_sizes` (issue #539); the inline length guard
-        // remains as defense-in-depth so a malformed header can never
-        // silently bypass the cold-key signature verification.
-        if header.issuer_vkey.len() == 32 && opcert.sigma.len() == 64 {
-            match verify_opcert_signature(
-                &header.issuer_vkey,
-                &opcert.hot_vkey,
-                opcert.sequence_number,
-                opcert.kes_period,
-                &opcert.sigma,
-            ) {
-                Ok(()) => {
-                    debug!("Operational certificate signature verified");
-                }
-                Err(e) => {
-                    if self.strict_verification {
-                        return Err(e);
-                    }
-                    debug!("Opcert signature verification deferred (non-strict mode): {e}");
-                }
+        // The cold key (issuer_vkey) signs raw bytes: hot_vkey(32) || counter(8 BE)
+        // || kes_period(8 BE), the Haskell `OCertSignable` format. A cold key or
+        // sigma of the wrong length fails the verification like a wrong one.
+        match verify_opcert_signature(
+            &header.issuer_vkey,
+            &opcert.hot_vkey,
+            opcert.sequence_number,
+            opcert.kes_period,
+            &opcert.sigma,
+        ) {
+            Ok(()) => {
+                debug!("Operational certificate signature verified");
+                Ok(())
             }
-        } else {
-            debug!(
-                issuer_vkey_len = header.issuer_vkey.len(),
-                sigma_len = opcert.sigma.len(),
-                "Praos: skipping opcert verify — malformed field size (should be pre-empted in strict mode)"
-            );
+            Err(e) if strict => Err(e),
+            Err(e) => {
+                debug!("Opcert signature verification deferred (non-strict mode): {e}");
+                Ok(())
+            }
         }
-
-        Ok(())
     }
 
     /// Verify the KES signature on the block header.
@@ -1880,7 +1964,11 @@ impl OuroborosPraos {
         self.tip = tip;
     }
 
-    /// Verify VRF proof, opcert signature, and KES signature for a block header.
+    /// Verify every VRF certificate, the KES period, the opcert signature, and the
+    /// KES signature of a block header: the checks of Haskell's
+    /// `updateChainDepState` that need no ledger view and no chain state. It does
+    /// NOT judge the VRF key binding, the leader threshold or the opcert counter,
+    /// so it is not a header validation on its own.
     /// This is a standalone function that does not require `&mut self`, enabling
     /// parallel verification of multiple headers via rayon.
     ///
@@ -1893,93 +1981,27 @@ impl OuroborosPraos {
         // Structural field-size checks (issue #539) precede crypto verification,
         // matching Haskell's CBOR decode-time `failSizeCheck`.
         Self::check_header_field_sizes(header, params.strict_verification)?;
-        Self::verify_vrf_proof_static(params, header)?;
-        Self::verify_opcert_static(params, header)?;
-        Self::verify_kes_signature_static(params, header)?;
-        Ok(())
-    }
-
-    /// Standalone VRF proof verification (no &self required).
-    ///
-    /// Issue #545 E3: Use the era-correct VRF seed.
-    /// The instance method `verify_vrf_proof` correctly branches on protocol version;
-    /// the static path must mirror that to avoid failing all TPraos blocks when
-    /// parallel verification is wired up.
-    ///   - TPraos (proto < 7, Shelley–Alonzo): tpraos_leader_vrf_input (TAG_L XOR)
-    ///   - Praos  (proto >= 7, Babbage/Conway): vrf_input (plain Blake2b-256)
-    fn verify_vrf_proof_static(
-        params: &CryptoVerificationParams,
-        header: &BlockHeader,
-    ) -> Result<(), ConsensusError> {
-        let vrf_is_fatal = params.strict_verification;
-
-        // Era-correct seed construction (issue #545 E3). Gate on the header
-        // STRUCTURE (is_tpraos), not protocol_version — see verify_vrf_proof.
-        let seed = if header.is_tpraos() {
-            crate::slot_leader::tpraos_leader_vrf_input(&header.epoch_nonce, header.slot)
-        } else {
-            crate::slot_leader::vrf_input(&header.epoch_nonce, header.slot)
+        let vrf_stage = || {
+            VrfCertificate::all(header).iter().try_for_each(|&c| {
+                Self::verify_vrf_certificate(params.strict_verification, header, c)
+            })
         };
-
-        match dugite_crypto::vrf::verify_vrf_proof(
-            &header.vrf_vkey,
-            &header.vrf_result.proof,
-            &seed,
-        ) {
-            Ok(vrf_output) => {
-                if header.vrf_result.output.len() == 64
-                    && header.vrf_result.output[..] != vrf_output[..]
-                {
-                    if vrf_is_fatal {
-                        return Err(ConsensusError::InvalidBlock(
-                            "VRF output mismatch".to_string(),
-                        ));
-                    }
-                    return Ok(());
-                }
-                Ok(())
-            }
-            Err(e) => {
-                if vrf_is_fatal {
-                    return Err(ConsensusError::VrfVerification(format!("{e}")));
-                }
-                Ok(())
-            }
+        let kes_stage = || {
+            Self::validate_kes_period_with(
+                params.slots_per_kes_period,
+                params.max_kes_evolutions,
+                header,
+            )?;
+            Self::validate_operational_cert_with(params.strict_verification, header)?;
+            Self::verify_kes_signature_static(params, header)
+        };
+        if Self::vrf_stage_first(header) {
+            vrf_stage()?;
+            kes_stage()
+        } else {
+            kes_stage()?;
+            vrf_stage()
         }
-    }
-
-    /// Standalone opcert signature verification (no &self required).
-    fn verify_opcert_static(
-        params: &CryptoVerificationParams,
-        header: &BlockHeader,
-    ) -> Result<(), ConsensusError> {
-        let opcert = &header.operational_cert;
-
-        if opcert.hot_vkey.is_empty() {
-            return Err(ConsensusError::InvalidOperationalCert);
-        }
-        if opcert.sigma.is_empty() {
-            return Err(ConsensusError::InvalidOperationalCert);
-        }
-
-        // Wrong-size `issuer_vkey` or `opcert.sigma` is rejected upstream by
-        // `check_header_field_sizes` (issue #539); the inline length guard
-        // remains as defense-in-depth.
-        if header.issuer_vkey.len() == 32 && opcert.sigma.len() == 64 {
-            if let Err(e) = verify_opcert_signature(
-                &header.issuer_vkey,
-                &opcert.hot_vkey,
-                opcert.sequence_number,
-                opcert.kes_period,
-                &opcert.sigma,
-            ) {
-                if params.strict_verification {
-                    return Err(e);
-                }
-            }
-        }
-
-        Ok(())
     }
 
     /// Standalone KES signature verification (no &self required).
@@ -2197,8 +2219,15 @@ mod tests {
                 sigma: vec![4u8; 64],
             },
             protocol_version: dugite_primitives::block::ProtocolVersion { major: 9, minor: 0 },
-            kes_signature: vec![],
+            kes_signature: vec![0u8; 448],
         }
+    }
+
+    /// A TPraos header carries a second, nonce, VRF certificate; give the header
+    /// one of the right sizes (its proof is a dummy, like the leader's).
+    fn give_nonce_certificate(header: &mut BlockHeader) {
+        header.nonce_vrf_output = vec![0u8; 64];
+        header.nonce_vrf_proof = vec![0u8; 80];
     }
 
     #[test]
@@ -2639,7 +2668,9 @@ mod tests {
             SlotNo(200),
             Some(&info),
             None,
-            ValidationMode::Full,
+            // The dummy signatures would be refused first: Praos judges the KES
+            // stage before the VRF stage.
+            ValidationMode::Replay,
             Some(9),
             None, // ledger_tip_slot
         );
@@ -2788,7 +2819,8 @@ mod tests {
             SlotNo(300),
             Some(&info2),
             None,
-            ValidationMode::Full,
+            // The counter is judged after the signatures, which are dummies.
+            ValidationMode::Replay,
             Some(9),
             None, // ledger_tip_slot
         );
@@ -2984,6 +3016,7 @@ mod tests {
         // would correctly reject the 5->7 jump (see test_opcert_counter_tracking).
         header1.protocol_version.major = 6;
         header1.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
+        give_nonce_certificate(&mut header1);
         header1.operational_cert.sequence_number = 5;
         let info1 = make_issuer_info(&header1);
         assert!(praos
@@ -3002,6 +3035,7 @@ mod tests {
         let mut header2 = make_valid_header(200);
         header2.protocol_version.major = 6;
         header2.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
+        give_nonce_certificate(&mut header2);
         header2.operational_cert.sequence_number = 7;
         let info2 = make_issuer_info(&header2);
         let result = praos.validate_header_full(
@@ -3143,6 +3177,7 @@ mod tests {
         // Praos PV (>= 7) the same counter would be rejected as over-incremented.
         header.protocol_version.major = 2;
         header.header_protocol = dugite_primitives::block::HeaderProtocol::TPraos;
+        give_nonce_certificate(&mut header);
         header.operational_cert.sequence_number = 50;
         let info = make_issuer_info(&header);
 
@@ -3641,7 +3676,9 @@ mod tests {
             SlotNo(200),
             None,
             None,
-            ValidationMode::Full,
+            // The dummy signatures would be refused first: Praos judges the KES
+            // stage before the VRF stage.
+            ValidationMode::Replay,
             Some(9),
             None, // ledger_tip_slot
         );
@@ -3715,7 +3752,9 @@ mod tests {
             SlotNo(200),
             None,
             None,
-            ValidationMode::Full,
+            // The dummy signatures would be refused first: Praos judges the KES
+            // stage before the VRF stage.
+            ValidationMode::Replay,
             Some(9),
             None, // ledger_tip_slot
         );
@@ -4197,6 +4236,18 @@ mod tests {
         header.vrf_result.proof = vec![88u8; 80];
         header.vrf_result.output = vec![77u8; 64];
 
+        // The Praos certificate by itself: `validate_header` would refuse the dummy
+        // KES signature before it.
+        let result = OuroborosPraos::verify_vrf_certificate(true, &header, VrfCertificate::Leader);
+        assert!(
+            matches!(result, Err(ConsensusError::VrfVerification(_))),
+            "Expected VrfVerification error for invalid proof in strict mode, got: {result:?}"
+        );
+
+        // TPraos judges the certificates first, so the whole check says so too.
+        header.header_protocol = HeaderProtocol::TPraos;
+        header.protocol_version.major = 6;
+        give_nonce_certificate(&mut header);
         let result = praos.validate_header(&header, SlotNo(200), ValidationMode::Full, Some(9));
         assert!(
             matches!(result, Err(ConsensusError::VrfVerification(_))),
@@ -4801,6 +4852,22 @@ mod tests {
         }
     }
 
+    /// The nonce certificate as a header check judges it: only if the header's
+    /// family has one.
+    fn verify_nonce_certificate(
+        praos: &OuroborosPraos,
+        header: &BlockHeader,
+    ) -> Result<(), ConsensusError> {
+        if !VrfCertificate::all(header).contains(&VrfCertificate::Nonce) {
+            return Ok(());
+        }
+        OuroborosPraos::verify_vrf_certificate(
+            praos.strict_verification,
+            header,
+            VrfCertificate::Nonce,
+        )
+    }
+
     /// Valid nonce VRF proof passes strict verification.
     #[test]
     fn test_tpraos_nonce_vrf_verification_valid() {
@@ -4823,7 +4890,7 @@ mod tests {
         praos.strict_verification = true;
 
         assert!(
-            praos.verify_nonce_vrf_proof(&header).is_ok(),
+            verify_nonce_certificate(&praos, &header).is_ok(),
             "Valid nonce VRF proof must pass verification"
         );
     }
@@ -4838,7 +4905,7 @@ mod tests {
         let mut praos = OuroborosPraos::new(11);
         praos.strict_verification = true;
 
-        let result = praos.verify_nonce_vrf_proof(&header);
+        let result = verify_nonce_certificate(&praos, &header);
         assert!(
             result.is_err(),
             "Forged nonce VRF proof must be rejected in strict mode"
@@ -4864,7 +4931,7 @@ mod tests {
         praos.strict_verification = true;
 
         assert!(
-            praos.verify_nonce_vrf_proof(&header).is_ok(),
+            verify_nonce_certificate(&praos, &header).is_ok(),
             "Praos blocks (no separate nonce VRF) must skip the nonce VRF check"
         );
     }
@@ -4996,7 +5063,7 @@ mod tests {
         praos.strict_verification = false;
 
         assert!(
-            praos.verify_nonce_vrf_proof(&header).is_ok(),
+            verify_nonce_certificate(&praos, &header).is_ok(),
             "Non-fatal in non-strict mode"
         );
     }
@@ -5581,6 +5648,108 @@ mod tests {
             .expect("an active overlay slot is not stake-checked");
     }
 
+    /// A genesis delegate's block has no threshold to pass, but its certificates
+    /// are judged like a pool's (Haskell `pbftVrfChecks` -> `vrfChecks`).
+    #[test]
+    fn overlay_slot_judges_both_certificates() {
+        let mut praos = OuroborosPraos::new(11);
+        praos.set_strict_verification(true);
+        let mut header = make_valid_header(100);
+        header.header_protocol = HeaderProtocol::TPraos;
+        header.protocol_version.major = 2;
+        give_nonce_certificate(&mut header);
+        let ctx = make_overlay_ctx_active_at_slot_100(&header);
+        let mut judge = |header: &BlockHeader, mode| {
+            praos.validate_header_full(header, SlotNo(200), None, Some(&ctx), mode, Some(9), None)
+        };
+        judge(&header, ValidationMode::Replay).expect("control");
+        let garbage_proof = judge(&header, ValidationMode::Full);
+        assert!(matches!(
+            garbage_proof,
+            Err(ConsensusError::VrfVerification(_))
+        ));
+        for mode in [ValidationMode::Replay, ValidationMode::Full] {
+            let mut leaderless = header.clone();
+            leaderless.vrf_result.output.clear();
+            let mut nonceless = header.clone();
+            nonceless.nonce_vrf_output.clear();
+            assert!(matches!(judge(&nonceless, mode), Err(e) if malformed(&e, "nonce_vrf_output")));
+            let result = judge(&leaderless, mode);
+            if mode == ValidationMode::Replay {
+                assert!(matches!(&result, Err(e) if malformed(e, "vrf_result.output")));
+            }
+            assert!(result.is_err());
+        }
+    }
+
+    // ---- The Praos KES stage records the counter before the VRF stage ----
+
+    /// The counter of a header the VRF stage refuses is not recorded: Haskell
+    /// inserts it in `updateChainDepState` only after both stages passed.
+    #[test]
+    fn a_header_refused_by_the_vrf_stage_does_not_advance_the_counter() {
+        for before in [None, Some(4)] {
+            let mut praos = OuroborosPraos::new(11);
+            praos.set_strict_verification(true);
+            let mut header = make_valid_header(100);
+            header.operational_cert.sequence_number = before.map_or(1, |n| n + 1);
+            let pool = blake2b_224(&header.issuer_vkey);
+            praos.opcert_counters.extend(before.map(|n| (pool, n)));
+            let info = pool_issuer_info_for(&header);
+            let mut judge = |header: &BlockHeader| {
+                let result = praos.validate_header_full(
+                    header,
+                    SlotNo(200),
+                    Some(&info),
+                    None,
+                    ValidationMode::Replay,
+                    Some(9),
+                    None,
+                );
+                (result, praos.opcert_counters.get(&pool).copied())
+            };
+
+            let mut bad = header.clone();
+            bad.vrf_result.output.clear();
+            let (result, counter) = judge(&bad);
+            assert!(matches!(&result, Err(e) if malformed(e, "vrf_result.output")));
+            assert_eq!(counter, before);
+
+            let (result, counter) = judge(&header);
+            result.expect("control: the header with its output");
+            assert_eq!(counter, Some(header.operational_cert.sequence_number));
+        }
+    }
+
+    /// The per-peer path defers an over-incremented counter to body apply. The
+    /// VRF stage is still judged, and its refusal is the one reported.
+    #[test]
+    fn a_deferred_counter_does_not_hide_the_vrf_stage() {
+        let mut praos = OuroborosPraos::new(11);
+        praos.set_strict_verification(true);
+        let mut header = make_valid_header(100);
+        header.operational_cert.sequence_number = 9;
+        let info = pool_issuer_info_for(&header);
+        let judge = |header: &BlockHeader| {
+            praos.validate_header_full_with_counters(
+                &mut HashMap::new(),
+                header,
+                SlotNo(200),
+                Some(&info),
+                None,
+                ValidationMode::Replay,
+                Some(9),
+                None,
+            )
+        };
+        assert!(matches!(
+            judge(&header),
+            Err(ConsensusError::OpcertCounterOverIncremented { .. })
+        ));
+        header.vrf_result.output.clear();
+        assert!(matches!(judge(&header), Err(e) if malformed(&e, "vrf_result.output")));
+    }
+
     // ---- Site :687 — Pool VRF key binding (Praos path) -------------------
 
     #[test]
@@ -5660,7 +5829,9 @@ mod tests {
             SlotNo(200),
             Some(&info),
             None,
-            ValidationMode::Full,
+            // The dummy signatures would be refused first: Praos judges the KES
+            // stage before the VRF stage.
+            ValidationMode::Replay,
             Some(9),
             None,
         );
@@ -5682,7 +5853,9 @@ mod tests {
             SlotNo(200),
             Some(&info),
             None,
-            ValidationMode::Full,
+            // The dummy signatures would be refused first: Praos judges the KES
+            // stage before the VRF stage.
+            ValidationMode::Replay,
             Some(9),
             None,
         );
@@ -5850,9 +6023,7 @@ mod tests {
     // Property test: across the full malformed-size space (lengths in
     // 0..=512, every combination of the four fields), strict-mode
     // pre-flight must (a) never panic and (b) reject whenever at least
-    // one non-empty field has a non-canonical length. Empty fields are
-    // delegated upstream (covered by `EmptyIssuerVkey`, `EmptyVrfKey`,
-    // `InvalidOperationalCert`) and are intentionally `Ok` here.
+    // one field has a non-canonical length, zero included.
     //
     // Uses `proptest` (already in workspace dev-deps) for shrinking.
     proptest::proptest! {
@@ -5869,13 +6040,18 @@ mod tests {
             header.vrf_result.output = vec![0u8; vrf_output_len];
             header.operational_cert.sigma = vec![0u8; sigma_len];
 
-            let any_malformed = (issuer_vkey_len != 0 && issuer_vkey_len != 32)
-                || (vrf_vkey_len != 0 && vrf_vkey_len != 32)
-                || (vrf_output_len != 0 && vrf_output_len != 64)
-                || (sigma_len != 0 && sigma_len != 64);
+            let any_malformed = issuer_vkey_len != 32
+                || vrf_vkey_len != 32
+                || vrf_output_len != 64
+                || sigma_len != 64;
 
-            let strict_result = OuroborosPraos::check_header_field_sizes(&header, true);
-            let non_strict_result = OuroborosPraos::check_header_field_sizes(&header, false);
+            let judge = |strict| {
+                OuroborosPraos::check_header_field_sizes(&header, strict).and_then(|()| {
+                    OuroborosPraos::check_certified_output_sizes(&header, strict)
+                })
+            };
+            let strict_result = judge(true);
+            let non_strict_result = judge(false);
 
             // Non-strict mode never rejects (preserves pre-#539 silent-skip).
             proptest::prop_assert!(
@@ -5891,7 +6067,7 @@ mod tests {
             } else {
                 proptest::prop_assert!(
                     strict_result.is_ok(),
-                    "strict mode with canonical/empty sizes must accept: {strict_result:?}"
+                    "strict mode with canonical sizes must accept: {strict_result:?}"
                 );
             }
         }
@@ -6057,16 +6233,89 @@ mod tests {
         }
     }
 
-    /// E4: empty kes_signature (Byron) is not flagged.
+    /// E4: a Byron header has none of these fields. It is told apart by its
+    /// family: the same empty signature on a Shelley+ header is a wrong size.
     #[test]
     fn issue_545_e4_empty_kes_signature_byron_not_checked() {
         let mut header = make_valid_header(100);
-        header.kes_signature = vec![]; // empty = Byron block
+        header.kes_signature = vec![];
+        for family in [HeaderProtocol::TPraos, HeaderProtocol::Praos] {
+            header.header_protocol = family;
+            header.nonce_vrf_proof = vec![0; 80];
+            let result = OuroborosPraos::check_header_field_sizes(&header, true);
+            assert!(
+                matches!(&result, Err(e) if malformed(e, "kes_signature")),
+                "{family:?}: {result:?}"
+            );
+        }
+        header.header_protocol = HeaderProtocol::Byron;
+        header.nonce_vrf_proof = vec![];
         let result = OuroborosPraos::check_header_field_sizes(&header, true);
         assert!(
             result.is_ok(),
             "Empty kes_signature (Byron) should not be flagged: {result:?}"
         );
+    }
+
+    /// Every fixed-size field, empty: refused by name in every Shelley+ family.
+    #[test]
+    fn an_empty_field_is_a_wrong_sized_field() {
+        type Clear = fn(&mut BlockHeader);
+        let fields: [(&str, Clear); 7] = [
+            ("issuer_vkey", |h| h.issuer_vkey.clear()),
+            ("vrf_vkey", |h| h.vrf_vkey.clear()),
+            ("vrf_result.proof", |h| h.vrf_result.proof.clear()),
+            ("opcert.sigma", |h| h.operational_cert.sigma.clear()),
+            ("opcert.hot_vkey", |h| h.operational_cert.hot_vkey.clear()),
+            ("kes_signature", |h| h.kes_signature.clear()),
+            ("nonce_vrf_proof", |h| h.nonce_vrf_proof.clear()),
+        ];
+        for family in [HeaderProtocol::TPraos, HeaderProtocol::Praos] {
+            let mut full = make_valid_header(100);
+            full.header_protocol = family;
+            full.nonce_vrf_proof = vec![0; 80];
+            assert!(OuroborosPraos::check_header_field_sizes(&full, true).is_ok());
+            for (field, clear) in fields {
+                if field == "nonce_vrf_proof" && family == HeaderProtocol::Praos {
+                    continue; // a Praos header has no nonce certificate
+                }
+                let mut header = full.clone();
+                clear(&mut header);
+                let result = OuroborosPraos::check_header_field_sizes(&header, true);
+                assert!(
+                    matches!(&result, Err(e) if malformed(e, field)),
+                    "{family:?} {field}: {result:?}"
+                );
+            }
+        }
+    }
+
+    /// The certified outputs: 64 bytes, for each certificate the family has.
+    #[test]
+    fn a_certified_output_is_64_bytes_and_nothing_else() {
+        let mut header = make_valid_header(100);
+        header.header_protocol = HeaderProtocol::TPraos;
+        header.nonce_vrf_output = vec![0; 64];
+        for len in [0usize, 1, 32, 63, 65, 128] {
+            for field in ["nonce_vrf_output", "vrf_result.output"] {
+                let mut h = header.clone();
+                match field {
+                    "nonce_vrf_output" => h.nonce_vrf_output = vec![0; len],
+                    _ => h.vrf_result.output = vec![0; len],
+                }
+                let result = OuroborosPraos::check_certified_output_sizes(&h, true);
+                assert!(
+                    matches!(&result, Err(e) if malformed(e, field)),
+                    "{field} of {len}: {result:?}"
+                );
+                assert!(OuroborosPraos::check_certified_output_sizes(&h, false).is_ok());
+            }
+        }
+        assert!(OuroborosPraos::check_certified_output_sizes(&header, true).is_ok());
+        // Praos: what `nonce_vrf_output` holds there is derived, not certified.
+        header.header_protocol = HeaderProtocol::Praos;
+        header.nonce_vrf_output = vec![0; 32];
+        assert!(OuroborosPraos::check_certified_output_sizes(&header, true).is_ok());
     }
 
     /// E4 non-strict: wrong-length hot_vkey is allowed through.
