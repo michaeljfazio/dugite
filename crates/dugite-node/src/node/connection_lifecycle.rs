@@ -9642,6 +9642,9 @@ mod forecast_horizon_intake_tests {
 /// transition state.
 #[cfg(test)]
 mod byron_intake_tests {
+    use super::super::byron_body_proof_tests::{
+        decode, genesis_ledger, preprod_byron_era, PREPROD_MAGIC,
+    };
     use super::*;
     use dugite_network::mux::Direction;
     use dugite_network::protocol::chainsync::{
@@ -9719,9 +9722,9 @@ mod byron_intake_tests {
     }
 
     /// Run a ChainSync session against the served era. With `apply` the ledger
-    /// keeps up (the tip watch follows the highest accepted slot, as block apply
-    /// moves it); without it the ledger is stuck at Origin. Returns the accepted
-    /// header slots once intake stops growing.
+    /// keeps up (it applies the blocks of the accepted headers, and is published
+    /// as block apply does); without it the ledger is stuck at Origin. Returns the
+    /// accepted header slots once intake stops growing.
     async fn session(
         lc: &mut ConnectionLifecycleManager,
         addr: SocketAddr,
@@ -9759,6 +9762,11 @@ mod byron_intake_tests {
         let server = tokio::spawn(serve(egress_rx, ingress_tx, headers));
         let chains = lc.candidate_chains.clone();
         let tip_tx = lc.ledger_tip_slot_tx.clone();
+        let mut ledger = genesis_ledger("preprod", PREPROD_MAGIC);
+        let mut blocks = preprod_byron_era()
+            .iter()
+            .map(|cbor| decode(cbor))
+            .collect::<std::collections::VecDeque<_>>();
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         let mut last = 0usize;
         let mut still_since = std::time::Instant::now();
@@ -9772,8 +9780,14 @@ mod byron_intake_tests {
                 .map(|c| c.pending_headers.iter().map(|h| h.slot).collect())
                 .unwrap_or_default();
             if apply {
-                if let Some(max) = slots.iter().max() {
-                    tip_tx.send_replace(*max);
+                while let Some(block) =
+                    blocks.pop_front_if(|b| slots.iter().any(|slot| b.slot().0 <= *slot))
+                {
+                    ledger
+                        .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
+                        .expect("a real block applies");
+                    lc.header_shadow.publish(&ledger);
+                    tip_tx.send_replace(block.slot().0);
                 }
             }
             if slots.len() >= want || task.is_finished() {
