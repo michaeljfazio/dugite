@@ -1662,6 +1662,8 @@ pub struct Node {
     /// Stored blocks every start would refuse, not yet removed from the store
     /// ([`Self::drop_refused_blocks`]).
     refused_blocks: parking_lot::Mutex<Vec<dugite_primitives::hash::Hash32>>,
+    /// The next pass over the stored blocks is the one a start asks for.
+    start_reselection: std::sync::atomic::AtomicBool,
     /// What [`Self::drop_refused_blocks`] has removed since this node started.
     refused_removed: parking_lot::Mutex<refused::Removed>,
     /// Test hook: skip the era-tag checks in the node (header and pre-storage)
@@ -4059,6 +4061,7 @@ impl Node {
             panic_for_test,
             stored_block_peers: parking_lot::Mutex::new(StoredBlockPeers::new(8192)),
             refused_blocks: parking_lot::Mutex::new(Vec::new()),
+            start_reselection: std::sync::atomic::AtomicBool::new(false),
             refused_removed: parking_lot::Mutex::new(refused::Removed::default()),
             #[cfg(test)]
             skip_era_checks_for_test: false,
@@ -4585,6 +4588,8 @@ impl Node {
         // `initialChainSelection` goes on to its next candidate when one is refused
         // (`ChainSel.hs`, `chainSelection`). Asked at every start: when the
         // selection is already the best, the pass changes nothing.
+        self.start_reselection
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         self.reselect.request();
     }
 
@@ -9237,6 +9242,9 @@ impl Node {
         let Some(handle) = self.chain_sel_handle.clone() else {
             return;
         };
+        let at_start = self
+            .start_reselection
+            .swap(false, std::sync::atomic::Ordering::Relaxed);
         if let Some(dugite_storage::AddBlockResult::TriggeredFork {
             intersection_hash,
             intersection_slot,
@@ -9252,9 +9260,17 @@ impl Node {
             let _ = self
                 .apply_fork_switch_plan(None, intersection_hash, intersection_slot, rollback, apply)
                 .await;
-            // A start goes through every stored chain here. What it refused would halt
-            // the next one if this one is killed before the blocks are collected.
-            self.drop_refused_blocks().await;
+            // A start goes through every stored chain here, and may halt on a later one.
+            // Not while the node runs: the removal rewrites the whole log and halts if
+            // it cannot, and peers decide how often a block is refused. There a refused
+            // block is marked in memory and goes with the ordinary collection.
+            if at_start {
+                self.drop_refused_blocks().await;
+                // Not settled: the pass asked for later belongs to the start too.
+                let settled = self.unsettled_selections == 0;
+                self.start_reselection
+                    .store(!settled, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 

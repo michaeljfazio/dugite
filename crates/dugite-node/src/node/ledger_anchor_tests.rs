@@ -167,6 +167,44 @@ async fn a_volatile_block_with_a_bad_header_is_not_adopted_by_the_settle_step() 
     h.node.reprocess_stored_blocks().await;
     assert_eq!(h.ledger_tip_point().await, ledger, "refused");
     assert_eq!(h.chain_db_tip_point().await, ledger);
+    assert!(
+        !h.node.chain_db.read().await.has_block(block.hash()),
+        "the next start does not meet it"
+    );
+}
+
+/// While the node runs, a refused block is kept out of chain selection in memory only:
+/// how often that happens is up to the peers, and a removal rewrites the whole log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_refused_while_the_node_runs_is_not_removed_from_the_log_at_once() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
+    h.node.reprocess_stored_blocks().await;
+    let mut bad = None;
+    for slot in tip.0 + 1..tip.0 + 400 {
+        let cbor = h.forge_at(Era::Conway, PV, slot, 2, tip.1).await;
+        let block = h.decode(&cbor).expect("decodes");
+        if h.node.validate_peer_header_full(&block).await.is_err() {
+            bad = Some((slot, cbor, *block.hash()));
+            break;
+        }
+    }
+    let (slot, cbor, hash) = bad.expect("a slot the pool does not lead");
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(hash, SlotNo(slot), BlockNo(2), tip.1, cbor)
+            .expect("store");
+        db.rollback_to_point(&point(tip)).expect("not selected");
+    }
+    h.node.reprocess_stored_blocks().await;
+    assert_eq!(h.ledger_tip_point().await, point(tip), "refused");
+    assert_eq!(h.chain_db_tip_point().await, point(tip));
+    assert!(
+        h.node.refused_blocks.lock().contains(&hash),
+        "control: it was tried"
+    );
+    assert!(h.node.chain_db.read().await.has_block(&hash));
 }
 
 /// A replay that stopped short of a valid stored block for a reason of its own (a
