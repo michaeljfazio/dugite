@@ -2287,9 +2287,6 @@ mod tests {
         assert!(db.immutable.has_block(&make_hash(1)));
         // Chain order: the EBB must be the first block in the immutable
         // chunk — at-or-after slot 0 returns it before the slot-0 main block.
-        // (`get_block_at_or_after_slot` reads the on-disk secondary index,
-        // so persist the active chunk first.)
-        db.persist().unwrap();
         let (slot, hash, _) = db
             .immutable
             .get_block_at_or_after_slot(0)
@@ -2391,7 +2388,6 @@ mod tests {
         assert_eq!(db.flush_to_immutable_batch(1).unwrap(), 1);
         assert!(db.immutable.has_block(&ebb_hash));
         assert!(!db.immutable.has_block(&make_hash(6)));
-        db.persist().unwrap();
 
         // Immutable-interior step: pred -> EBB. The EBB opens chunk 1, so this
         // also steps across a chunk boundary.
