@@ -475,6 +475,15 @@ mod tests {
     /// and compacts without pause.
     #[test]
     fn views_are_right_during_continuous_writes() {
+        /// Stops the reader when the writer ends, also by a panic: the scope
+        /// waits for the reader, so the test would hang instead of failing.
+        struct Done<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let mut tree = LsmTree::open(dir.path(), small()).unwrap();
         let mut model = BTreeMap::new();
@@ -502,6 +511,7 @@ mod tests {
                 }
             });
             start.wait();
+            let writing = Done(&done);
             for round in 0..200u8 {
                 for k in (round % 7..=u8::MAX).step_by(7) {
                     if k % 5 == round % 5 {
@@ -514,7 +524,7 @@ mod tests {
                 }
                 *published.lock() = Arc::new((tree.read_view().unwrap(), model.clone()));
             }
-            done.store(true, std::sync::atomic::Ordering::Release);
+            drop(writing);
             reader.join().unwrap()
         });
         assert!(right, "a view did not hold what it was taken at");

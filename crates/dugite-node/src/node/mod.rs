@@ -1139,6 +1139,16 @@ fn attach_utxo_store_at_open(
                  replay will re-apply VolatileDB blocks without validation"
             );
         }
+        Err(dugite_ledger::state::LedgerError::UtxoStoreRestore(e))
+            if e.is_out_of_file_handles() =>
+        {
+            return Err(anyhow::anyhow!(
+                "No file handle is left to restore the UTxO store from its snapshot: {e}. The \
+                 restore has the files of the store and of the snapshot open together. Raise \
+                 the limit on open files (`ulimit -n`) and restart: the restore is then \
+                 repeated and completed. The database is not damaged."
+            ));
+        }
         Err(e) => {
             return Err(anyhow::anyhow!(
                 "UTxO store restore failed: {e}. The store's state is unknown; restart to \

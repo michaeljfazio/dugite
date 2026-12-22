@@ -994,9 +994,15 @@ fn remove_orphan_runs(active_dir: &Path, named: &std::collections::HashSet<u64>)
     Ok(())
 }
 
+/// File handles a restore needs besides one for each run: the marker, the
+/// listings of a wipe, a copy where no link is possible, the WAL, the manifest.
+const RESTORE_SPARE_HANDLES: usize = 8;
+
 /// Validate the snapshot `name` without changing anything, and return its
-/// metadata and its opened runs: it exists, every run file is present, and every run opens (page
-/// count, fence index, file length).
+/// metadata and its opened runs: it exists, every run file is present, every
+/// run opens (page count, fence index, file length), and there are file handles
+/// enough to hold all of them open and restore. A caller that wipes the store
+/// after this must not run out part-way.
 fn validate_snapshot(
     snapshots_dir: &Path,
     name: &str,
@@ -1026,6 +1032,10 @@ fn validate_snapshot(
         })?;
         runs.insert(run_id, run);
     }
+    let metadata_file = snapshot::metadata_path(snapshots_dir, name);
+    let _spare = (0..RESTORE_SPARE_HANDLES)
+        .map(|_| fs::File::open(&metadata_file))
+        .collect::<std::io::Result<Vec<_>>>()?;
     Ok((metadata, runs))
 }
 
@@ -1775,20 +1785,127 @@ mod tests {
         assert_eq!(tree.runs.len(), usize::from(RUNS));
         drop(tree);
 
-        let child = std::process::Command::new("sh")
-            .args(["-c", "ulimit -n 30 && exec \"$0\" \"$@\""])
-            .arg(std::env::current_exe().unwrap())
-            .args(["--exact", "--nocapture"])
-            .arg("tree::tests::test_open_without_enough_file_handles_is_not_damage")
-            .env(STORE, &db)
-            .output()
-            .unwrap();
-        let out = String::from_utf8_lossy(&child.stdout);
-        let err = String::from_utf8_lossy(&child.stderr);
-        assert!(child.status.success(), "{out}{err}");
-        assert!(out.contains("1 passed"), "{out}{err}");
+        run_with_handles(
+            30,
+            "test_open_without_enough_file_handles_is_not_damage",
+            (STORE, &db),
+        );
         let tree = LsmTree::open(&db, quiet_config()).unwrap();
         assert_eq!(tree.runs.len(), usize::from(RUNS));
+    }
+
+    /// Run the test `name` of this module in a process of its own that may
+    /// have `limit` files open, and return what it printed.
+    #[cfg(unix)]
+    fn run_with_handles(limit: usize, name: &str, env: (&str, &Path)) -> String {
+        let child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("ulimit -n {limit} && exec \"$0\" \"$@\""))
+            .arg(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(format!("tree::tests::{name}"))
+            .env(env.0, env.1)
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&child.stdout).into_owned();
+        let err = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "limit {limit}: {out}{err}");
+        assert!(out.contains("1 passed"), "limit {limit}: {out}{err}");
+        out
+    }
+
+    /// `open_snapshot` wipes the store, so it must not run out of file handles
+    /// after that. Whatever the limit, it restores the snapshot or leaves every
+    /// file as it was.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_restore_without_enough_file_handles_changes_nothing() {
+        const STORE: &str = "DUGITE_LSM_TEST_RESTORE_FEW_HANDLES";
+        const RUNS: u8 = 30;
+        if let Some(db) = std::env::var_os(STORE) {
+            match LsmTree::open_snapshot(db, "s") {
+                Ok(_) => println!("RESTORED"),
+                Err(e) => {
+                    assert!(e.is_out_of_file_handles(), "{e}");
+                    println!("REFUSED");
+                }
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let config = LsmConfig {
+            size_ratio: usize::MAX, // never compacts
+            ..quiet_config()
+        };
+        let mut tree = LsmTree::open(&db, config).unwrap();
+        flush_batches(&mut tree, 0..RUNS);
+        tree.save_snapshot("s", "label").unwrap();
+        flush_batches(&mut tree, RUNS..RUNS + 1);
+        drop(tree);
+        let image = || {
+            let mut files = dir_image(&db);
+            files.remove(Path::new("lock"));
+            files
+        };
+
+        let before = image();
+        let mut refused = 0;
+        for limit in 25.. {
+            let out = run_with_handles(
+                limit,
+                "test_a_restore_without_enough_file_handles_changes_nothing",
+                (STORE, &db),
+            );
+            if out.contains("RESTORED") {
+                break;
+            }
+            assert!(out.contains("REFUSED"), "limit {limit}: {out}");
+            assert!(image() == before, "limit {limit}: the store was changed");
+            refused += 1;
+        }
+        assert!(refused > 10, "control: only {refused} limits were too low");
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+    }
+
+    /// An in-place restore has the old runs and the snapshot's open together.
+    /// When there are not enough file handles for both it says so, and the next
+    /// process completes it.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_in_place_restore_without_enough_file_handles_can_be_repeated() {
+        const STORE: &str = "DUGITE_LSM_TEST_IN_PLACE_FEW_HANDLES";
+        const RUNS: u8 = 30;
+        if let Some(db) = std::env::var_os(STORE) {
+            let mut tree = LsmTree::open(db, quiet_config()).expect("enough for the runs alone");
+            let e = tree.restore_from_snapshot("s").unwrap_err();
+            assert!(e.is_out_of_file_handles(), "{e}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let config = LsmConfig {
+            size_ratio: usize::MAX, // never compacts
+            ..quiet_config()
+        };
+        let mut tree = LsmTree::open(&db, config).unwrap();
+        flush_batches(&mut tree, 0..RUNS);
+        tree.save_snapshot("s", "label").unwrap();
+        flush_batches(&mut tree, RUNS..RUNS + 1);
+        drop(tree);
+        run_with_handles(
+            usize::from(RUNS) + 25,
+            "test_an_in_place_restore_without_enough_file_handles_can_be_repeated",
+            (STORE, &db),
+        );
+        let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+        tree.restore_from_snapshot("s").unwrap();
+        assert_eq!(tree.runs.len(), usize::from(RUNS));
+        for b in 0..=RUNS {
+            let found = tree.get(&Key::from([b, 0])).unwrap();
+            assert_eq!(found.is_some(), b < RUNS, "batch {b}");
+        }
     }
 
     type State = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
