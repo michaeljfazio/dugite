@@ -46,12 +46,28 @@ transaction build-raw` work unchanged.
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |
 | `--read-only-tx-in-reference` | Reference input visible to Plutus scripts but not consumed (CIP-31), format `tx_hash#index` (can be repeated) |
-| `--tx-out-inline-datum-value` | Inline datum for a transaction output (CIP-32), format `INDEX:JSON` or bare `JSON` (defaults to output 0). JSON without a schema: `42` is a number, `{"int": 42}` is a map |
-| `--tx-out-inline-datum-file` | Inline datum file for a transaction output (CIP-32), format `INDEX:FILE` or bare `FILE`. The detailed JSON schema: `{"int": 42}` |
-| `--tx-out-reference-script-file` | Reference script for a transaction output (CIP-33), format `INDEX:FILE` or bare `FILE` |
+| `--tx-out-inline-datum-value` | Inline datum (CIP-32) of the `--tx-out` before it, as JSON without a schema: `42` is a number, `{"int": 42}` is a map |
+| `--tx-out-inline-datum-file` | File with the inline datum of the `--tx-out` before it, in the detailed JSON schema: `{"int": 42}` |
+| `--tx-out-reference-script-file` | Reference script (CIP-33) of the `--tx-out` before it |
 | `--vote-file` | Vote file to include (Conway governance, can be repeated) |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
+
+The three `--tx-out-*` options belong to the `--tx-out` before them, as in
+cardano-cli:
+
+```bash
+dugite-cli transaction build-raw \
+  --tx-in <tx_hash>#0 \
+  --tx-out "$PAYMENT+2000000" \
+  --tx-out "$SCRIPT+3000000" --tx-out-inline-datum-value 42 \
+  --fee 200000 --out-file tx.raw
+```
+
+An option before the first `--tx-out` and a second datum or script for the same
+output are refused. This is a difference from cardano-cli, which gives them to
+the `--tx-out` that comes next. `INDEX:VALUE` names the output instead, counted
+from 0: `--tx-out-inline-datum-value 1:42`.
 
 Datums and redeemers get the same bytes as in cardano-cli. A datum hash is over the bytes, so an
 output that was locked with the hash of the same value in other bytes, for example with lists that

@@ -1,3 +1,4 @@
+use super::tx_outs::{self, Datum};
 use super::{key_file, script_data};
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
@@ -36,9 +37,8 @@ struct BuildArgs {
     /// Transaction inputs (format: tx_hash#index)
     #[arg(long, num_args = 1..)]
     tx_in: Vec<String>,
-    /// Transaction outputs (format: address+amount)
-    #[arg(long, num_args = 1..)]
-    tx_out: Vec<String>,
+    #[command(flatten)]
+    tx_outs: tx_outs::TxOuts,
     /// Change address (required for auto-balance mode)
     #[arg(long)]
     change_address: Option<String>,
@@ -122,21 +122,6 @@ struct BuildArgs {
     /// Format: tx_hash#index (repeatable).
     #[arg(long)]
     read_only_tx_in_reference: Vec<String>,
-    /// Inline datum value for a transaction output (CIP-32).
-    /// Format: INDEX:JSON or just JSON (defaults to output 0).
-    /// The JSON has no schema: `42` is a number and `{"int": 42}` a map, as in cardano-cli.
-    #[arg(long, allow_hyphen_values = true)]
-    tx_out_inline_datum_value: Vec<String>,
-    /// Inline datum file for a transaction output (CIP-32).
-    /// Format: INDEX:FILE or just FILE (defaults to output 0).
-    /// The file has the detailed JSON schema: `{"int": 42}`.
-    #[arg(long)]
-    tx_out_inline_datum_file: Vec<String>,
-    /// Reference script file for a transaction output (CIP-33).
-    /// Format: INDEX:FILE or just FILE (defaults to output 0).
-    /// Must be a Plutus script text-envelope file.
-    #[arg(long)]
-    tx_out_reference_script_file: Vec<String>,
     /// Vote file(s) to include in the transaction (Conway governance).
     /// Text-envelope file with type containing "Vote".
     #[arg(long)]
@@ -401,62 +386,6 @@ fn parse_tx_output(s: &str) -> Result<ParsedTxOutput> {
         inline_datum_cbor: None,
         script_ref: None,
     })
-}
-
-/// Parse an indexed argument string of the form `"INDEX:VALUE"` or just `"VALUE"`
-/// (defaults to index 0).  The prefix is only treated as an index when it parses
-/// as a non-negative integer, so JSON values containing colons are handled safely.
-fn parse_indexed_arg(s: &str) -> Result<(usize, &str)> {
-    if let Some(colon_pos) = s.find(':') {
-        let prefix = &s[..colon_pos];
-        if let Ok(idx) = prefix.parse::<usize>() {
-            return Ok((idx, &s[colon_pos + 1..]));
-        }
-    }
-    Ok((0, s))
-}
-
-/// Attach inline datums (CIP-32) and reference scripts (CIP-33) to the parsed
-/// outputs at the positions specified by the indexed arguments.
-fn attach_output_metadata(
-    outputs: &mut [ParsedTxOutput],
-    inline_datum_values: &[String],
-    inline_datum_files: &[String],
-    script_ref_files: &[String],
-) -> Result<()> {
-    for arg in inline_datum_values {
-        let (idx, json_str) = parse_indexed_arg(arg)?;
-        if idx >= outputs.len() {
-            bail!(
-                "--tx-out-inline-datum-value index {idx} out of range (only {} outputs)",
-                outputs.len()
-            );
-        }
-        outputs[idx].inline_datum_cbor = Some(script_data::from_value(json_str)?);
-    }
-    for arg in inline_datum_files {
-        let (idx, file_str) = parse_indexed_arg(arg)?;
-        if idx >= outputs.len() {
-            bail!(
-                "--tx-out-inline-datum-file index {idx} out of range (only {} outputs)",
-                outputs.len()
-            );
-        }
-        let datum = script_data::from_json_file(&PathBuf::from(file_str))?;
-        outputs[idx].inline_datum_cbor = Some(datum);
-    }
-    for arg in script_ref_files {
-        let (idx, file_str) = parse_indexed_arg(arg)?;
-        if idx >= outputs.len() {
-            bail!(
-                "--tx-out-reference-script-file index {idx} out of range (only {} outputs)",
-                outputs.len()
-            );
-        }
-        let (version, script_bytes) = load_plutus_script(&PathBuf::from(file_str))?;
-        outputs[idx].script_ref = Some((version, script_bytes));
-    }
-    Ok(())
 }
 
 /// Load a Conway vote file (text envelope) and return the raw CBOR bytes.
@@ -1928,7 +1857,7 @@ fn extract_fee_params(params_json: &str) -> Result<(u64, u64, u64)> {
 async fn cmd_build(args: BuildArgs) -> Result<()> {
     let BuildArgs {
         tx_in,
-        tx_out,
+        tx_outs,
         change_address,
         fee: explicit_fee,
         ttl,
@@ -1946,9 +1875,6 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         required_signer_hash,
         mint,
         read_only_tx_in_reference,
-        tx_out_inline_datum_value,
-        tx_out_inline_datum_file,
-        tx_out_reference_script_file,
         vote_file,
         proposal_file,
         protocol_params_file,
@@ -1969,7 +1895,7 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
     // omit --tx-out entirely when all funds are being swept to --change-address.
     // In manual / offline mode at least one output is required.
     let auto_balance_mode = explicit_fee.is_none() && socket_path.is_some();
-    if tx_out.is_empty() && !auto_balance_mode {
+    if tx_outs.0.is_empty() && !auto_balance_mode {
         bail!("At least one --tx-out is required");
     }
 
@@ -1977,18 +1903,24 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
         .iter()
         .map(|s| parse_tx_input(s))
         .collect::<Result<_>>()?;
-    let mut outputs: Vec<ParsedTxOutput> = tx_out
+    let mut outputs: Vec<ParsedTxOutput> = tx_outs
+        .0
         .iter()
-        .map(|s| parse_tx_output(s))
+        .map(|out| {
+            let mut output = parse_tx_output(&out.text)?;
+            output.inline_datum_cbor = match &out.inline_datum {
+                None => None,
+                Some(Datum::Value(text)) => Some(script_data::from_value(text)?),
+                Some(Datum::File(path)) => Some(script_data::from_json_file(path)?),
+            };
+            output.script_ref = out
+                .reference_script_file
+                .as_ref()
+                .map(load_plutus_script)
+                .transpose()?;
+            Ok(output)
+        })
         .collect::<Result<_>>()?;
-
-    // Attach inline datums and reference scripts to outputs by index
-    attach_output_metadata(
-        &mut outputs,
-        &tx_out_inline_datum_value,
-        &tx_out_inline_datum_file,
-        &tx_out_reference_script_file,
-    )?;
 
     let collateral_inputs: Vec<(Hash32, u32)> = tx_in_collateral
         .iter()
@@ -4721,33 +4653,6 @@ mod tests {
     // ── Tests for new CIP-31/32/33 and governance flags ─────────────────────
 
     #[test]
-    fn test_parse_indexed_arg_with_index() {
-        let (idx, val) = parse_indexed_arg("0:value").unwrap();
-        assert_eq!(idx, 0);
-        assert_eq!(val, "value");
-
-        let (idx, val) = parse_indexed_arg("1:file.json").unwrap();
-        assert_eq!(idx, 1);
-        assert_eq!(val, "file.json");
-
-        let (idx, val) = parse_indexed_arg("42:hello:world").unwrap();
-        assert_eq!(idx, 42);
-        assert_eq!(val, "hello:world");
-    }
-
-    #[test]
-    fn test_parse_indexed_arg_defaults_to_zero() {
-        // No valid integer prefix → defaults to output 0
-        let (idx, val) = parse_indexed_arg("{\"int\": 42}").unwrap();
-        assert_eq!(idx, 0);
-        assert_eq!(val, "{\"int\": 42}");
-
-        let (idx, val) = parse_indexed_arg("just-a-value").unwrap();
-        assert_eq!(idx, 0);
-        assert_eq!(val, "just-a-value");
-    }
-
-    #[test]
     fn test_build_tx_body_with_reference_inputs() {
         let inputs = vec![(Hash32::from_bytes([0xab; 32]), 0)];
         let ref_inputs = vec![(Hash32::from_bytes([0xcd; 32]), 1)];
@@ -5073,24 +4978,6 @@ mod tests {
         assert!(with_script > base, "script ref should increase min-ADA");
         assert!(with_both > with_datum, "both should exceed datum-only");
         assert!(with_both > with_script, "both should exceed script-only");
-    }
-
-    // ── parse_indexed_arg: additional edge cases ─────────────────────────────
-
-    #[test]
-    fn test_parse_indexed_arg_no_prefix_returns_zero() {
-        // A value with no colon prefix defaults to index 0
-        let (idx, val) = parse_indexed_arg("some_value").unwrap();
-        assert_eq!(idx, 0);
-        assert_eq!(val, "some_value");
-    }
-
-    #[test]
-    fn test_parse_indexed_arg_json_colon_not_index() {
-        // JSON values with non-integer colon prefix must default to index 0
-        let (idx, val) = parse_indexed_arg("{\"int\":42}").unwrap();
-        assert_eq!(idx, 0);
-        assert_eq!(val, "{\"int\":42}");
     }
 
     // ── parse_execution_units: edge cases not yet covered ────────────────────

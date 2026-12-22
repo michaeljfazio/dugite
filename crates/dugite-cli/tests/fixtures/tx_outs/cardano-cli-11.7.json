@@ -1,0 +1,368 @@
+{
+ "files": {
+  "d7.json": {
+   "int": 7
+  },
+  "d9.json": {
+   "int": 9
+  },
+  "wide.json": {
+   "constructor": 1,
+   "fields": [
+    {
+     "list": [
+      {
+       "int": 7
+      }
+     ]
+    },
+    {
+     "map": [
+      {
+       "k": {
+        "bytes": "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab"
+       },
+       "v": {
+        "list": []
+       }
+      }
+     ]
+    }
+   ]
+  },
+  "s2.plutus": {
+   "type": "PlutusScriptV2",
+   "description": "",
+   "cborHex": "46450101002499"
+  },
+  "s3.plutus": {
+   "type": "PlutusScriptV3",
+   "description": "",
+   "cborHex": "46450101002499"
+  }
+ },
+ "cases": [
+  {
+   "name": "none",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "8282581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f424182581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "d on 1",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410182581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "d on 2",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out-inline-datum-value",
+    "1"
+   ],
+   "outputs": "8282581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4241a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4242028201d8184101"
+  },
+  {
+   "name": "d on both",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out-inline-datum-value",
+    "2"
+   ],
+   "outputs": "82a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d8184101a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4242028201d8184102"
+  },
+  {
+   "name": "file on 2",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out-inline-datum-file",
+    "d7.json"
+   ],
+   "outputs": "8282581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4241a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4242028201d8184107"
+  },
+  {
+   "name": "d before all",
+   "args": [
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410182581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "r before all",
+   "args": [
+    "--tx-out-reference-script-file",
+    "s2.plutus",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f424103d8184982024645010100249982581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "d before, d after",
+   "args": [
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "2"
+   ],
+   "outputs": null
+  },
+  {
+   "name": "d before 1, r after",
+   "args": [
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-reference-script-file",
+    "s2.plutus",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a400581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410103d8184982024645010100249982581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "two d one out",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out-inline-datum-value",
+    "2"
+   ],
+   "outputs": null
+  },
+  {
+   "name": "two d, then out",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out-inline-datum-value",
+    "2",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d8184101a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4242028201d8184102"
+  },
+  {
+   "name": "three",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out-inline-datum-value",
+    "2",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000003"
+   ],
+   "outputs": "8382581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4241a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4242028201d8184101a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4243028201d8184102"
+  },
+  {
+   "name": "v and f",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out-inline-datum-file",
+    "d7.json"
+   ],
+   "outputs": null
+  },
+  {
+   "name": "two r one out",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-reference-script-file",
+    "s2.plutus",
+    "--tx-out-reference-script-file",
+    "s3.plutus"
+   ],
+   "outputs": null
+  },
+  {
+   "name": "r then d",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-reference-script-file",
+    "s2.plutus",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a400581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410103d8184982024645010100249982581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "d then r",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out-reference-script-file",
+    "s2.plutus",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a400581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410103d8184982024645010100249982581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "fee between",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--fee",
+    "5",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410182581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "txin between",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-in",
+    "4444444444444444444444444444444444444444444444444444444444444444#1",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002"
+   ],
+   "outputs": "82a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410182581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242"
+  },
+  {
+   "name": "mixed 3",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out-reference-script-file",
+    "s3.plutus",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000003",
+    "--tx-out-inline-datum-file",
+    "d9.json",
+    "--tx-out-reference-script-file",
+    "s2.plutus"
+   ],
+   "outputs": "83a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d8184101a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f424203d81849820346450101002499a400581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4243028201d818410903d81849820246450101002499"
+  },
+  {
+   "name": "out d out out r",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out-inline-datum-value",
+    "1",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000003",
+    "--tx-out-reference-script-file",
+    "s2.plutus"
+   ],
+   "outputs": "83a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4241028201d818410182581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f424303d81849820246450101002499"
+  },
+  {
+   "name": "only d",
+   "args": [
+    "--tx-out-inline-datum-value",
+    "1"
+   ],
+   "outputs": null
+  },
+  {
+   "name": "r last of three, d first",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000003",
+    "--tx-out-reference-script-file",
+    "s2.plutus",
+    "--tx-out-inline-datum-value",
+    "3"
+   ],
+   "outputs": "8382581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f424182581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4242a400581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4243028201d818410303d81849820246450101002499"
+  },
+  {
+   "name": "wide datum on 2, script on 3",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out-inline-datum-file",
+    "wide.json",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000003",
+    "--tx-out-reference-script-file",
+    "s3.plutus"
+   ],
+   "outputs": "8382581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4241a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4242028201d8185854d87a9f9f07ffa15f5840abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab46ababababababff80ffa300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f424303d81849820346450101002499"
+  },
+  {
+   "name": "value map on 2",
+   "args": [
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000001",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000002",
+    "--tx-out-inline-datum-value",
+    "{\"int\":42}",
+    "--tx-out",
+    "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe+1000003"
+   ],
+   "outputs": "8382581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4241a300581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86011a000f4242028201d81847a143696e74182a82581d60c6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a000f4243"
+  }
+ ]
+}

@@ -27,6 +27,7 @@ pub mod sub_transaction;
 pub mod text_view;
 pub mod transaction;
 pub mod tx_metadata;
+mod tx_outs;
 pub(crate) mod utxo_reply;
 
 pub mod envelope;
