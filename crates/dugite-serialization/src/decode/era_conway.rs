@@ -60,6 +60,7 @@ use crate::decode::header_fields::{
 use crate::decode::helpers::{read_hash28, read_hash32, read_lovelace};
 use crate::decode::raw::KeepRaw;
 use crate::decode::reader::{decoder_version_for_era, Reader, RECD_FIELD_READING_VERSION};
+use crate::decode::set_element::PlutusScriptContent;
 use crate::decode::tree::{read_tree, Frame, Open};
 use crate::error::SerializationError;
 use dugite_primitives::block::{Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput};
@@ -2752,19 +2753,16 @@ fn read_ex_unit_field(r: &mut Reader<'_>) -> Result<u64, SerializationError> {
     crate::decode::helpers::read_uint_max(r, i64::MAX as u64, "ExUnits field (Int64)")
 }
 
-/// `scriptDecoderV9` (`Alonzo/TxWits.hs:759-768`): from decoder version 9 a witness set's Plutus
-/// script set of any language fails the decode when it is empty ("Empty list of scripts is not
-/// allowed"); below 9 the plain `scriptDecoder` takes an empty list.
-fn require_plutus_scripts_non_empty(
-    r: &Reader<'_>,
-    scripts: &[Vec<u8>],
-) -> Result<(), SerializationError> {
+/// A witness set's Plutus scripts of one language, from decoder version 9 (`scriptDecoderV9`,
+/// `Alonzo/TxWits.hs` L759-768): no script twice, and "Empty list of scripts is not allowed".
+fn read_plutus_script_set(r: &mut Reader<'_>) -> Result<Vec<Vec<u8>>, SerializationError> {
+    let scripts = r.read_set_strict(|r| r.read_bytes_vec().map(PlutusScriptContent))?;
     if r.decoder_version() >= 9 && scripts.is_empty() {
         return Err(SerializationError::CborDecode(
             "Empty list of scripts is not allowed".into(),
         ));
     }
-    Ok(())
+    Ok(scripts.into_iter().map(|script| script.0).collect())
 }
 
 /// The other list fields of a witness set, supplied empty: refused from decoder version 9,
@@ -2963,8 +2961,7 @@ pub(crate) fn decode_conway_witness_set(
             }
             3 => {
                 // plutus_v1_scripts: nonempty_set<plutus_v1_script> — tag(258) in Conway
-                plutus_v1_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_plutus_scripts_non_empty(r, &plutus_v1_scripts)?;
+                plutus_v1_scripts = read_plutus_script_set(r)?;
             }
             4 => {
                 // plutus_data: nonempty_set<plutus_data> — may be tag(258) on mainnet.
@@ -2997,13 +2994,11 @@ pub(crate) fn decode_conway_witness_set(
             }
             6 => {
                 // plutus_v2_scripts: nonempty_set<plutus_v2_script> — tag(258) in Conway
-                plutus_v2_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_plutus_scripts_non_empty(r, &plutus_v2_scripts)?;
+                plutus_v2_scripts = read_plutus_script_set(r)?;
             }
             7 => {
                 // plutus_v3_scripts: nonempty_set<plutus_v3_script> — tag(258) in Conway
-                plutus_v3_scripts = r.read_set_strict(|r| r.read_bytes_vec())?;
-                require_plutus_scripts_non_empty(r, &plutus_v3_scripts)?;
+                plutus_v3_scripts = read_plutus_script_set(r)?;
             }
             _ => {
                 // Haskell cardano-ledger decodes the witness set via SparseKeyed
