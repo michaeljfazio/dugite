@@ -328,6 +328,13 @@ impl BlockUtxoDelta {
 /// committee and proposals the txs selected before it leave
 /// ([`dugite_ledger::state::block_sequence::BlockSequence`]).
 ///
+/// The first block of an epoch takes NO pooled tx. Block application makes the epoch change
+/// first: it pays rewards, retires pools, enacts and expires proposals. Here only the parameters
+/// are ticked, so a tx that the epoch change invalidates (a withdrawal of the balance of an
+/// account that is paid there) would be selected, and our own ledger would refuse the block.
+/// Haskell judges on the ticked state (`computeSnapshot`, ouroboros-consensus 5.5.0.0
+/// `Mempool/Impl/Common.hs`) and can fill that block; an empty one keeps the slot.
+///
 /// Limits (shared with admission, see the module doc of `reapply_tx_for_mempool`): the tick is
 /// modelled for the PARAMETER change only; a governance enactment other than a parameter
 /// update, a committee change, and the re-decode of pooled txs in a new era at a hard fork are
@@ -347,6 +354,42 @@ pub(crate) fn forge_snapshot(
     if mempool.is_empty() {
         return Vec::new();
     }
+    if ls.epoch_of_slot(forge_slot.0) > ls.epoch.0 {
+        tracing::info!(
+            target: "forge",
+            slot = forge_slot.0,
+            epoch = ls.epoch_of_slot(forge_slot.0),
+            pooled = mempool.len(),
+            "First block of an epoch: forging without mempool transactions"
+        );
+        return Vec::new();
+    }
+    snapshot_at(
+        mempool,
+        ls,
+        slot_config,
+        forge_slot,
+        recorded_basis,
+        max_count,
+        max_block_body_size,
+        max_block_ex_mem,
+        max_block_ex_steps,
+    )
+}
+
+/// [`forge_snapshot`] without the rule for the first block of an epoch.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_at(
+    mempool: &dugite_mempool::Mempool,
+    ls: &LedgerState,
+    slot_config: &dugite_ledger::plutus::SlotConfig,
+    forge_slot: SlotNo,
+    recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
+    max_count: usize,
+    max_block_body_size: usize,
+    max_block_ex_mem: u64,
+    max_block_ex_steps: u64,
+) -> Vec<Transaction> {
     let ticked = ls.protocol_params_after_tick(forge_slot.0);
     let mut sequence =
         dugite_ledger::state::block_sequence::BlockSequence::new(ls, &ticked, forge_slot.0);
@@ -649,7 +692,7 @@ pub(super) mod tests {
 
     fn snapshot(pool: &dugite_mempool::Mempool, ls: &LedgerState, slot: u64) -> Vec<Hash32> {
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
-        forge_snapshot(
+        snapshot_at(
             pool,
             ls,
             &slot_config(),
@@ -1936,7 +1979,7 @@ pub(super) mod tests {
         let pool = pool(vec![fails, passes]);
         let tip_basis = dugite_ledger::validation::Phase2Basis::of(&params);
         let at = |slot: u64, recorded: Option<&dugite_ledger::validation::Phase2Basis>| {
-            forge_snapshot(
+            snapshot_at(
                 &pool,
                 &ls,
                 &slot_config(),
