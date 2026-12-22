@@ -12272,7 +12272,6 @@ impl Node {
         if starts_in_conway {
             ledger.epochs.ptr_stake_excluded = true;
         }
-        let shelley_transition_epoch = genesis_config.shelley_transition_epoch;
         // Every genesis-derived term goes in through the one function (the same one a
         // snapshot restore and a Haskell import use), BEFORE the genesis funds are seeded.
         ledger.apply_genesis_config(genesis_config);
@@ -12425,12 +12424,11 @@ impl Node {
 
         // === Genesis stake snapshots on an epoch-0 Shelley trigger ===
         //
-        // cardano-node 11.2.x (ouroboros-consensus-cardano 5.4.0.1,
-        // `Ouroboros/Consensus/Cardano/Node.hs:398-408` `seedInitialStakeSnapshots`,
-        // applied in `shelleyInjection` at `:936-946`) sets go = set = mark
-        // from the genesis stake when the era current at slot 0 is
-        // Shelley-based, which is exactly when the Shelley hard fork is
-        // triggered at epoch 0. The first rewards are then paid at the 1→2
+        // cardano-node 11.2.x (ouroboros-consensus 5.5.0.0,
+        // `Ouroboros/Consensus/Cardano/Node.hs` L398-411 `seedInitialStakeSnapshots`,
+        // applied in `shelleyInjection`, L946) sets go = set = mark from the genesis
+        // stake when the era current at slot 0 is Shelley-based. The configured
+        // triggers decide that, before the network magic does. The first rewards are then paid at the 1→2
         // boundary for epoch-0 blocks. Real networks with a Byron era
         // (mainnet, preprod) start in Byron and are never seeded; preview
         // starts in a Shelley-based era but its genesis has no staking, so
@@ -12438,7 +12436,7 @@ impl Node {
         //
         // (cardano-node 11.0.1's consensus has no such seeding: only mark was
         // seeded and the first rewards came at 2→3. The owner's bar is 11.2.x.)
-        if shelley_transition_epoch == 0 {
+        if start_era.is_shelley_based() {
             ledger.seed_initial_stake_snapshots();
         }
 
