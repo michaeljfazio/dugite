@@ -8808,7 +8808,7 @@ fn test_epoch_transition_resets_accumulators() {
 
 /// Helper: create a LedgerState set up for Conway governance testing.
 /// Protocol version 9 (bootstrap), committee set up, DReps registered, SPOs registered.
-fn governance_test_state() -> LedgerState {
+pub(super) fn governance_test_state() -> LedgerState {
     let mut params = ProtocolParameters::mainnet_defaults();
     params.protocol_version_major = 9; // Conway bootstrap
     params.protocol_version_minor = 0;
