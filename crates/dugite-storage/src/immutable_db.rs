@@ -67,6 +67,9 @@ pub enum ImmutableDBError {
          damaged chunk files manually"
     )]
     InconsistentChunk { chunk: u64, reason: String },
+    /// The stored blocks are intact but are not this node's chain. Nothing is cut.
+    #[error("the ImmutableDB cannot be used, see chunk {chunk:05}: {reason}")]
+    NotThisChain { chunk: u64, reason: String },
     /// A file could not be read while the stored blocks were checked at startup.
     /// That says nothing about the blocks, so nothing is cut.
     #[error(
@@ -2016,7 +2019,7 @@ impl ImmutableDB {
         config: &ImmutableConfig,
         chunk_size: u64,
     ) -> Result<Self, ImmutableDBError> {
-        Self::open_for_writing_checked(dir, config, chunk_size, shelley_body_check)
+        Self::open_for_writing_checked(dir, config, chunk_size, &[], shelley_body_check)
     }
 
     /// [`Self::open_for_writing_with_config`] with the body check that the
@@ -2026,10 +2029,14 @@ impl ImmutableDB {
     /// cardano-node does (`Node.hs` L516-522), and the chain is cut at the first
     /// damaged one. With it, only the last chunk is, and the indexes of the
     /// others are looked over; what that finds is then settled by the full check.
+    ///
+    /// `genesis_parents`: what the first block of the chain may name as its parent,
+    /// see [`validate`].
     pub fn open_for_writing_checked(
         dir: &Path,
         config: &ImmutableConfig,
         chunk_size: u64,
+        genesis_parents: &[Hash32],
         body_check: BodyCheck,
     ) -> Result<Self, ImmutableDBError> {
         if chunk_size == 0 {
@@ -2067,7 +2074,7 @@ impl ImmutableDB {
 
         let clean = dir.join(CLEAN_MARKER).try_exists()?;
         if !clean {
-            validate(dir, chunk_size, body_check)?.apply()?;
+            validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
         }
         let mut db = match Self::scan(dir, config, Some(chunk_size)) {
             Err(ImmutableDBError::InconsistentChunk { chunk, reason }) if clean => {
@@ -2075,7 +2082,7 @@ impl ImmutableDB {
                     chunk,
                     reason, "ImmutableDB: this chunk is not as it should be"
                 );
-                validate(dir, chunk_size, body_check)?.apply()?;
+                validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
                 Self::scan(dir, config, Some(chunk_size))?
             }
             opened => opened?,

@@ -90,8 +90,9 @@ persist phase has a 30 s budget; the final snapshot has its own 120 s budget on
 large databases. Wait for the process to actually exit.
 
 If the node is busy and cannot begin with this within 90 s, for example at the end
-of a ledger replay, it exits by itself without the marker, and the next start checks
-every stored block. Give the node 300 s before a SIGKILL: `TimeoutStopSec=300` in the
+of a ledger replay, it exits by itself without these steps. If it had stored blocks
+since its start, there is then no marker, and the next start checks every stored
+block. Give the node 300 s before a SIGKILL: `TimeoutStopSec=300` in the
 systemd units we ship, `terminationGracePeriodSeconds: 300` in the Helm chart. For
 Docker, where the default is 10 s, use `docker stop --time 300` or start the
 container with `--stop-timeout 300`.
@@ -142,8 +143,8 @@ Two caveats:
 
 - `dugite-node db info` also opens the ChainDB read-write, so it takes the same
   lock and will fail against a live node. This is by design.
-- **`mithril-import` does not take the lock.** It will happily delete the
-  immutable directory out from under a running node. Stop the node first.
+- `mithril-import` takes the lock too, and is refused while a node runs on the
+  directory. Stop the node first.
 
 ### Unclean shutdown detected
 
@@ -155,10 +156,13 @@ index from secondary entries (#928)
 ```
 
 The `<db>/immutable/clean` marker is written by the graceful shutdown flush and
-removed the moment the node opens the database for writing. Its absence at
-startup means the previous stop was not graceful: a crash, a kill, a power cut,
-or a stop because of a storage failure. `mithril-import` writes the marker once
-it has verified every file, so not with `--skip-certificate-verification`.
+removed just before the node first changes the stored blocks. A start that is
+stopped or killed before that, during the ledger replay for example, leaves it. Its
+absence at startup means that the node had written blocks and the stop was not
+graceful (a crash, a kill, a power cut), or that it stopped because of a storage
+failure. `mithril-import` writes the marker once it has verified every file, so not
+with `--skip-certificate-verification`, nor if it had to copy the files because the
+download directory is on another file system.
 
 The node then does what cardano-node does: it reads and checks **every** stored
 block before it starts, and rebuilds the hash index. It logs the progress:
@@ -190,12 +194,14 @@ somewhere — check your service manager's `KillSignal` and `TimeoutStopSec`.
 ```
 ImmutableDB: STORED CHAIN DAMAGED. It is cut before the first damaged block, and
 the node fetches the removed blocks from its peers again. ...
-  chunk=4231 from_slot=91392011 blocks_removed=1204 chunks_removed=1 reason="..."
+  chunk=4231 from_slot=91392011 blocks_removed=1204 bytes_removed=21733120
+  chunks_removed=1 reason="..."
 ```
 
 The check found a block that does not match its checksum, or a gap. That block
 and everything after it was removed, as cardano-node does. The node goes on by
-itself. Check the disk. If `blocks_removed` is large, `dugite-node
+itself. Check the disk. `blocks_removed` comes from the index files; if one is
+missing, more blocks were removed than it says. If `blocks_removed` is large, `dugite-node
 mithril-import` into a fresh directory is faster than fetching them from peers.
 
 The ledger starts from a snapshot below the cut. If there is none, it is replayed
@@ -217,6 +223,21 @@ A file could not be read. That says nothing about the blocks in it, so the node
 changes nothing and stops. Fix the cause and start again: the limit on open files,
 the permissions, or the disk. If the disk cannot read the file any more
 (`Input/output error`), move the database to another disk or re-import it.
+
+### ImmutableDB cannot be used - node refuses to start
+
+**Error:**
+
+```
+the ImmutableDB cannot be used, see chunk 00000: the first stored block, at slot 0,
+follows <hash> and not the genesis of the configured network. ...
+```
+
+The stored blocks are intact, but they are not this node's chain. Nothing was
+changed. Check that the genesis files in the configuration and `--database-path`
+belong to the same network. The same error with `slots must increase along a chain`
+means that the stored chain is not a valid one. Every start ends there: import the
+chain into a new directory, and report it with the files of the chunk it names.
 
 ### Chunk reconciliation and quarantine on open
 
@@ -244,9 +265,8 @@ below the tip (issues #926/#928) — restore the damaged chunk (e.g.
 ```
 
 Damage in a chunk is cut out at startup (see "Stored chain damaged"), so this is
-left for the cases that a cut cannot settle: the first chunk file is missing, the
-Byron genesis is that of another network, or a block belongs in a chunk before
-the last one. Check that the database directory is complete and is the one for
+left for the cases that a cut cannot settle: the first chunk file is missing, or a
+block belongs in a chunk before the last one. Check that the database directory is complete and is the one for
 this network. Nothing was changed.
 
 **Recovery, in order of preference:**

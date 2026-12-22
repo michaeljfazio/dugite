@@ -354,8 +354,13 @@ impl ChainDB {
         let immutable_dir = db_path.join("immutable");
         std::fs::create_dir_all(&immutable_dir)?;
 
-        let immutable =
-            ImmutableDB::open_for_writing_checked(&immutable_dir, config, chunk_size, body_check)?;
+        let immutable = ImmutableDB::open_for_writing_checked(
+            &immutable_dir,
+            config,
+            chunk_size,
+            genesis_parents,
+            body_check,
+        )?;
 
         let immutable_tip = if immutable.total_blocks() > 0 {
             Some((
