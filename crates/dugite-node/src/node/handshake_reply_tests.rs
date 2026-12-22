@@ -296,6 +296,19 @@ pub(super) fn with_node<F, Fut>(
     F: FnOnce(Target) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()>,
 {
+    with_node_then(name, configure, peers, |_| {});
+}
+
+/// As [`with_node`], and look at the node once `peers` is done.
+pub(super) fn with_node_then<F, Fut>(
+    name: &'static str,
+    configure: impl FnOnce(&mut NodeConfig) + Send + 'static,
+    peers: F,
+    then: impl FnOnce(&super::Node) + Send + 'static,
+) where
+    F: FnOnce(Target) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()>,
+{
     with_hang_guard(name, move || async move {
         let mut h = Harness::new(PV).await;
         let (tip, _) = h.bootstrap(Era::Conway, PV).await;
@@ -317,6 +330,7 @@ pub(super) fn with_node<F, Fut>(
             r = h.node.run() => panic!("Node::run returned: {r:?}"),
             () = peers(target) => {}
         }
+        then(&h.node);
     });
 }
 

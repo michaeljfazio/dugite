@@ -9,7 +9,7 @@
 //! against a remote over a real TCP connection.
 
 use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleManager};
-use super::handshake_reply_tests::with_node;
+use super::handshake_reply_tests::{with_node, with_node_then};
 use super::idle_inbound_tests::{closed_after, connect, PING, PONG};
 use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::{PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn};
@@ -69,7 +69,7 @@ impl Us {
         remote: &PeerConnection,
         limit: Duration,
     ) {
-        let died = self.lc.connection_died();
+        let died = self.lc.death_notice();
         tokio::time::timeout(limit, died.notified())
             .await
             .expect("the connection's end is reported at once");
@@ -261,6 +261,22 @@ fn a_closed_connection_frees_its_slot_at_once() {
         let average = start.elapsed() / ROUNDS;
         assert!(average < Duration::from_secs(1), "{average:?} a round");
     });
+}
+
+/// `TimeWaitTimeout` in the config file is the lifecycle manager's.
+#[test]
+fn node_run_takes_the_time_wait_from_the_config() {
+    with_node_then(
+        "time_wait",
+        |config| config.time_wait_timeout = 7.0,
+        |node| async move {
+            connect(node.n2n, node.magic, true).await;
+        },
+        |node| {
+            let lifecycle = node.connection_lifecycle.as_ref().unwrap();
+            assert_eq!(lifecycle.time_wait(), Duration::from_secs(7));
+        },
+    );
 }
 
 /// The remote closing the bearer is reported at once, not at the next sweep.

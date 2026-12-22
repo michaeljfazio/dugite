@@ -555,11 +555,21 @@ fn bind_n2n_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListene
     tokio::net::TcpListener::from_std(std_listener)
 }
 
-/// Accept one N2N connection.
+/// Accept one N2N connection, with `SO_LINGER` 0: no connection we close leaves
+/// the address pair of two listen addresses in TIME_WAIT.
+///
+/// cardano-node sets it on the listener (ouroboros-network 2.1.1.0 `Socket.hs`
+/// L160-167), from which Linux hands it down. macOS hands down a linger of 120 s
+/// instead, and a close then blocks for that long, so it is set here.
 async fn accept_n2n(
     listener: &tokio::net::TcpListener,
 ) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
-    listener.accept().await
+    let (stream, peer) = listener.accept().await?;
+    if let Err(error) = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO)) {
+        // The peer has already closed it, and the handshake will say so.
+        debug!(%peer, %error, "could not set SO_LINGER on an accepted socket");
+    }
+    Ok((stream, peer))
 }
 
 /// Count a failed connect against `addr`, unless the peer dialled us first: its
@@ -6487,6 +6497,10 @@ impl Node {
                 "outbound source-port pairing disabled (outbound will use ephemeral source ports)"
             );
         }
+        lifecycle.set_time_wait(
+            // Not a valid duration: no wait, as `threadDelay` has none for it.
+            Duration::try_from_secs_f64(self.config.time_wait_timeout).unwrap_or(Duration::ZERO),
+        );
         self.connection_lifecycle = Some(lifecycle);
         self.fetched_blocks_rx = Some(fetched_blocks_rx);
         self.peer_failure_tx = Some(peer_failure_tx);
@@ -6827,6 +6841,11 @@ impl Node {
         // ~k of the live tip regardless of ticker starvation.
         const MAINTENANCE_FORCE_BLOCKS: u64 = 256;
         let mut blocks_since_maintenance: u64 = 0;
+        let death_notice = self
+            .connection_lifecycle
+            .as_ref()
+            .map(|lc| lc.death_notice())
+            .unwrap_or_default();
         loop {
             tokio::select! {
                 // #760: `biased;` + the shutdown arm FIRST so a shutdown signal
@@ -6849,6 +6868,18 @@ impl Node {
                     // signal and bail before persisting confirmed state.
                     self.flush_pending_phase2(false, None).await;
                     break;
+                }
+
+                // ── A connection ended ──────────────────────────────────
+                // Account for it now, ahead of the block arm, which a sync
+                // keeps ready: the peer selection governor's monitoring loop
+                // sees a dead mux at once (`PeerStateActions.hs` L662-775).
+                _ = death_notice.notified() => {
+                    if let Some(ref mut lifecycle) = self.connection_lifecycle {
+                        let mut pm = peer_manager.write().await;
+                        lifecycle.cleanup_dead_connections(&mut pm).await;
+                        self.update_peer_metrics(&pm);
+                    }
                 }
 
                 // ── Slot clock ──────────────────────────────────────────
@@ -7500,7 +7531,7 @@ impl Node {
                     let mut pm = peer_manager.write().await;
                     pm.peer_failed(&addr);
                     if let Some(ref mut lifecycle) = self.connection_lifecycle {
-                        if let Err(e) = lifecycle.demote_to_cold(addr, &mut pm).await {
+                        if let Err(e) = lifecycle.disconnect_failed(addr, &mut pm).await {
                             // Not connected any more — bookkeeping only.
                             debug!(%addr, error = %e, "GDD disconnect: no live connection");
                         }

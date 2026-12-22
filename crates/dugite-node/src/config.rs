@@ -625,10 +625,9 @@ pub struct NodeConfig {
     /// (seconds).
     #[serde(default = "default_protocol_idle_timeout")]
     pub protocol_idle_timeout: f64,
-    /// Connection TIME_WAIT duration after close (seconds).
-    ///
-    /// Accepted for cardano-node config-file compatibility but NOT currently
-    /// enforced (dugite relies on the OS TCP TIME_WAIT). Reserved.
+    /// How long a peer we demoted to cold is not dialled again after its
+    /// connection is closed (seconds), as cardano-node's connection manager
+    /// holds it in `TerminatingState`. Unless the peer dials us first.
     #[serde(default = "default_time_wait_timeout")]
     pub time_wait_timeout: f64,
     /// Outbound governor poll interval (seconds).
