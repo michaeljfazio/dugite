@@ -423,6 +423,45 @@ fn after_a_fork_switch_the_table_is_the_new_chains() {
     );
 }
 
+/// The table is brought up once, after the whole switch: both branches end in
+/// epoch 8, so only the snapshots say that the distributions are others.
+#[test]
+fn a_table_updated_once_after_a_fork_switch_has_the_new_stake() {
+    let mut c = Chain::with_every_change();
+    assert_eq!(
+        c.ledger.epoch,
+        EpochNo(8),
+        "control: the old branch's epoch"
+    );
+    let mut table = c.views.clone();
+    let fork = c
+        .applied
+        .iter()
+        .position(|a| a.block.slot().0 == 6 * EPOCH + 95)
+        .unwrap();
+    c.rollback(fork);
+    c.set_stake(0, 77_000_000_000_000);
+    c.full_epoch(7, |c| c.set_stake(1, 78_000_000_000_000));
+    c.full_epoch(8, |_| {});
+    assert_eq!(
+        c.ledger.epoch,
+        EpochNo(8),
+        "control: the new branch's epoch"
+    );
+
+    let distribution = |views: &HeaderViews, epoch| {
+        let ViewLookup::Known(v) = views.lookup(EpochNo(8), EpochNo(8), EpochNo(epoch)) else {
+            panic!("no view of epoch {epoch}");
+        };
+        (0..POOLS).map(|i| v.issuer(&pool(i))).collect::<Vec<_>>()
+    };
+    let old = [8, 9].map(|e| distribution(&table, e));
+    let new = [8, 9].map(|e| distribution(&c.views, e));
+    assert_ne!(old[0], new[0], "control: other stake");
+    table.update(&c.ledger, EpochNo(6));
+    assert_eq!([8, 9].map(|e| distribution(&table, e)), new);
+}
+
 #[test]
 fn a_lookup_waits_only_where_the_forecast_ends() {
     let mut c = Chain::new();

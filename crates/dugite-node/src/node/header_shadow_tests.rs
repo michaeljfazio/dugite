@@ -17,7 +17,7 @@ use super::header_shadow::{PeerShadow, WireHeader, HELD, QUEUE};
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 use crate::metrics::NodeMetrics;
 
-fn session(h: &Harness, at: &Point) -> PeerShadow {
+pub(super) fn session(h: &Harness, at: &Point) -> PeerShadow {
     let mut p = PeerShadow::new(
         h.node.header_shadow.clone(),
         &h.node.consensus,
@@ -27,15 +27,15 @@ fn session(h: &Harness, at: &Point) -> PeerShadow {
     p
 }
 
-fn at(p: (u64, Hash32)) -> Point {
+pub(super) fn at(p: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
 
-fn header_of(wrapped: &[u8]) -> BlockHeader {
+pub(super) fn header_of(wrapped: &[u8]) -> BlockHeader {
     dugite_serialization::decode_wire_wrapped_block_header(wrapped).expect("a header")
 }
 
-fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
+pub(super) fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
     let header = header_of(wrapped);
     peer.roll_forward(&WireHeader {
         tip: HeaderTip::from(&header),
@@ -45,14 +45,14 @@ fn send(peer: &mut PeerShadow, wrapped: &[u8]) {
 }
 
 /// The same header with another signature, and so another hash.
-fn sibling(wrapped: &[u8], i: usize) -> Vec<u8> {
+pub(super) fn sibling(wrapped: &[u8], i: usize) -> Vec<u8> {
     let mut other = wrapped.to_vec();
     let end = other.len() - 4;
     other[end..].copy_from_slice(&(i as u32).to_be_bytes());
     other
 }
 
-fn tagged(wrapped: &[u8], tag: u8) -> Vec<u8> {
+pub(super) fn tagged(wrapped: &[u8], tag: u8) -> Vec<u8> {
     assert_eq!((wrapped[0], wrapped[1]), (0x82, 6));
     let mut other = wrapped.to_vec();
     other[1] = tag;
@@ -61,7 +61,7 @@ fn tagged(wrapped: &[u8], tag: u8) -> Vec<u8> {
 
 /// `n` blocks of the pool on top of `tip`, block `number` first: the bytes of the
 /// block and of its header.
-async fn chain(
+pub(super) async fn chain(
     h: &Harness,
     tip: (u64, Hash32),
     mut number: u64,
@@ -291,6 +291,39 @@ async fn junk_pushes_out_only_the_senders_own_results() {
     assert_eq!(h.node.header_shadow.kept(), 0);
     assert_eq!(read(&m.header_check_unconfirmed_total), HELD as u64 + 5);
     counted(&m);
+}
+
+/// What a full session lets go of is its oldest result: the newest is still there
+/// when the ledger applies the block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_session_forgets_its_oldest_result_first() {
+    for (good_first, confirmed) in [(true, 0), (false, 1)] {
+        let (mut h, tip, _) = node().await;
+        let m = h.node.metrics.clone();
+        let queue = h.node.header_shadow.without_thread();
+        let (block, good) = chain(&h, tip, 2, 1).await.remove(0);
+        let mut peer = session(&h, &at(tip));
+        if good_first {
+            send(&mut peer, &good);
+        }
+        for i in 0..HELD {
+            peer.anchor(&at(tip));
+            send(&mut peer, &tagged(&sibling(&good, i), 5));
+        }
+        if !good_first {
+            peer.anchor(&at(tip));
+            send(&mut peer, &good);
+        }
+        queue.run();
+        assert_eq!(h.node.header_shadow.kept(), HELD);
+        h.deliver(&block).await;
+        assert_eq!(
+            read(&m.header_check_confirmed_total),
+            confirmed,
+            "the good header first: {good_first}"
+        );
+        assert_eq!(alarms(&m), (0, 0, 0));
+    }
 }
 
 /// A header held by two sessions stays known until both let go.
