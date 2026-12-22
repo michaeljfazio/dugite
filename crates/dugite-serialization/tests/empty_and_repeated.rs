@@ -211,6 +211,89 @@ fn an_empty_body_field_is_refused_at_conway_and_dijkstra() {
     }
 }
 
+/// Key 14 by era. Alonzo to Conway read a set of key hashes (`Conway/TxBody.hs` L136,
+/// L229-234). Dijkstra's `decodeGuards` (`Dijkstra/TxBody.hs` L1663-1679) takes the form of the
+/// first element for the whole set, in a top-level body and in a sub-transaction body alike.
+#[test]
+fn key_14_takes_the_forms_its_era_reads() {
+    let hash = |b: u8| bytes(&[b; 28]);
+    let credential = |tag: u8, b: u8| [vec![0x82, tag], hash(b)].concat();
+    let list = |items: &[Vec<u8>]| [vec![0x80 | items.len() as u8], items.concat()].concat();
+    // (form, elements, taken by a set of key hashes, taken by `decodeGuards`)
+    let forms = [
+        ("key hashes", vec![hash(1), hash(2)], true, true),
+        ("a key credential", vec![credential(0, 1)], false, true),
+        ("a script credential", vec![credential(1, 1)], false, true),
+        (
+            "credentials",
+            vec![credential(0, 1), credential(1, 2)],
+            false,
+            true,
+        ),
+        (
+            "a key hash, then a credential",
+            vec![hash(1), credential(0, 2)],
+            false,
+            false,
+        ),
+        (
+            "a credential, then a key hash",
+            vec![credential(1, 1), hash(2)],
+            false,
+            false,
+        ),
+        (
+            "a mix in the third element",
+            vec![hash(1), hash(2), credential(1, 3)],
+            false,
+            false,
+        ),
+        ("an integer", vec![vec![0x01]], false, false),
+    ];
+    let mut wrong = Vec::new();
+    for (form, items, as_hashes, as_guards) in forms {
+        let bare = list(&items);
+        let tagged = [vec![0xd9, 0x01, 0x02], bare.clone()].concat();
+        let indefinite = [vec![0x9f], items.concat(), vec![0xff]].concat();
+        for (shape, value) in [
+            ("bare", &bare),
+            ("tagged", &tagged),
+            ("indefinite", &indefinite),
+        ] {
+            let mut check = |place: &str, taken: bool, expected: bool| {
+                if taken != expected {
+                    wrong.push(format!("{place}, {form}, {shape}: taken {taken}"));
+                }
+            };
+            for era in [4u16, 5, CONWAY, DIJKSTRA] {
+                // The set tag is Conway's and later (decoder version 9).
+                let expected = if era == DIJKSTRA {
+                    as_guards
+                } else {
+                    as_hashes && (era == CONWAY || shape != "tagged")
+                };
+                let taken = with(era, 14, value.clone()).decode().is_ok();
+                check(&format!("era {era}"), taken, expected);
+            }
+            // `[[{0: [], 1: [], 14: value}, {}, null]]` under key 23.
+            let sub = [
+                &[0x81, 0x83, 0xa3, 0x00, 0x80, 0x01, 0x80, 0x0e][..],
+                value,
+                &[0xa0, 0xf6],
+            ]
+            .concat();
+            let taken = with(DIJKSTRA, 23, sub).decode().is_ok();
+            check("sub-transaction", taken, as_guards);
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
 /// The guard belongs to the Conway-family body decoders only: earlier eras accept the same
 /// empty fields (an empty certificate list or withdrawals map in a Babbage body is valid).
 #[test]
