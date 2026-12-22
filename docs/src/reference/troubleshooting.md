@@ -152,7 +152,7 @@ Two caveats:
 
 ```
 ImmutableDB: unclean shutdown detected (no clean marker) — rebuilding mmap block
-index from secondary entries (#928)
+index from secondary entries
 ```
 
 The `<db>/immutable/clean` marker is written by the graceful shutdown flush and
@@ -248,6 +248,7 @@ messages you may see, and what each means:
 |---|---|
 | `truncating torn trailing bytes from tail chunk's secondary index` | Partial index write from a hard stop; trimmed |
 | `reconciling tail chunk — truncating to the verified prefix; dropped blocks will be re-fetched from peers` | The tail chunk was CRC-verified block by block and cut back to the last good one. The dropped blocks come back from peers |
+| `STORED BLOCKS LOST. The data file of the last chunk is empty, but its index names blocks` | The blocks of that chunk are gone; `blocks_lost` says how many. They come back from peers. Check the disk |
 | `quarantining unservable tail chunk — data preserved, blocks will be re-fetched from peers` | The tail chunk could not be verified at all. Renamed to `<NNNNN>.chunk.orphaned`; its `.secondary` and `.primary` are deleted |
 | `tail chunk does not chain onto the previous chunk — quarantining the orphan island above the hole` | The chain has a break at the tail boundary; everything above it is quarantined |
 
@@ -260,7 +261,7 @@ can remove the `.chunk.orphaned` files.
 
 ```
 inconsistent chunk 00123 in ImmutableDB: <reason>. Refusing to open with a hole
-below the tip (issues #926/#928) — restore the damaged chunk (e.g.
+below the tip — restore the damaged chunk (e.g.
 `dugite-node mithril-import`) or remove the damaged chunk files manually
 ```
 
