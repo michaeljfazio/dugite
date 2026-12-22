@@ -768,6 +768,20 @@ async fn n2c_re_matches_an_era_mismatched_tx_into_the_ledger_era() {
         other => panic!("expected WrongEra, got {other:?}"),
     }
 
+    // The same for an empty vkey witness list, which only the decoders below version 9 take.
+    let mut empty_vkeys = readable.clone();
+    let witnesses = empty_vkeys.len() - 3;
+    assert_eq!(empty_vkeys[witnesses..], [0xa0, 0xf5, 0xf6]);
+    empty_vkeys.splice(witnesses..=witnesses, [0xa1, 0x00, 0x80]);
+    match v.validate_tx(babbage, &empty_vkeys) {
+        Err(TxValidationError::HardForkApplyTxErrWrongEra {
+            tx_era_index,
+            ledger_era_index,
+            ..
+        }) => assert_eq!((tx_era_index, ledger_era_index), (5, 6)),
+        other => panic!("expected WrongEra, got {other:?}"),
+    }
+
     // Tagged era 3 (Mary): its decoder refuses a Babbage-shaped tx with an update field.
     for era in [3u16, 8, 200] {
         match v.validate_tx(era, &unreadable) {
