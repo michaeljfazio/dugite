@@ -31,21 +31,21 @@ use super::serve::{admit_n2c_tx, LedgerTxValidator};
 use dugite_ledger::LedgerState;
 
 const KEY_SEED: [u8; 32] = [7u8; 32];
-const FUND: u64 = 100_000_000;
+pub(super) const FUND: u64 = 100_000_000;
 pub(super) const CONWAY: u16 = 6;
 
 pub(super) fn sk() -> dugite_crypto::keys::PaymentSigningKey {
     dugite_crypto::keys::PaymentSigningKey::from_bytes(&KEY_SEED).unwrap()
 }
 
-fn key_address() -> Address {
+pub(super) fn key_address() -> Address {
     Address::Enterprise(EnterpriseAddress {
         network: NetworkId::Testnet,
         payment: Credential::VerificationKey(sk().verification_key().hash()),
     })
 }
 
-fn output(address: Address, value: Value) -> TransactionOutput {
+pub(super) fn output(address: Address, value: Value) -> TransactionOutput {
     TransactionOutput {
         address,
         value,

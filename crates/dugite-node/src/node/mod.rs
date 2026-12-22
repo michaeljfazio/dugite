@@ -14178,6 +14178,8 @@ mod forge_loe_tests;
 #[cfg(test)]
 mod forge_once_per_slot_tests;
 #[cfg(test)]
+mod forge_sequence_tests;
+#[cfg(test)]
 mod forging_reload_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
