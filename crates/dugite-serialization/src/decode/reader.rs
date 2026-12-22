@@ -16,6 +16,7 @@
 //! (`crate::haskell_snapshot::cbor_utils::skip_cbor_value`) is reused here so that
 //! the `skip` method is validated against the Haskell node's encoder.
 
+use super::set_element::SetElement;
 use crate::error::SerializationError;
 use crate::haskell_snapshot::cbor_utils::skip_cbor_value;
 use dugite_primitives::transaction::Rational;
@@ -753,64 +754,56 @@ impl<'b> Reader<'b> {
     ///
     /// # Duplicate detection
     ///
-    /// Duplicates are detected by the **raw CBOR byte span** of each decoded
-    /// element (captured via `position`/`slice_from`), tracked in a
-    /// `HashSet<Vec<u8>>`. For canonical on-chain CBOR this coincides exactly
-    /// with Haskell's value-`Ord` dedup, because each value has a single
-    /// canonical encoding. Residual edge: two *non-canonical* encodings of the
-    /// same value with *different* bytes would pass raw-byte dedup here but be
-    /// rejected by Haskell's value-`Ord` dedup — a theoretical adversarial case
-    /// that does not arise for canonically-encoded chain data.
-    pub fn read_set_strict<T, F>(&mut self, mut item: F) -> Result<Vec<T>, SerializationError>
+    /// Haskell compares the decoded values, so one value in two encodings is a repeat.
+    /// [`SetElement`] states that equality for each element type, and a type without it cannot
+    /// be read here. Where Haskell compares the original bytes, use
+    /// [`Self::read_set_strict_by_original_bytes`].
+    pub(crate) fn read_set_strict<T, F>(&mut self, item: F) -> Result<Vec<T>, SerializationError>
+    where
+        T: SetElement,
+        F: FnMut(&mut Reader<'b>) -> Result<T, SerializationError>,
+    {
+        self.read_set_no_repeats(item, |value, _| value.set_key())
+    }
+
+    /// [`Self::read_set_strict`] for the elements Haskell compares by their ORIGINAL bytes: one
+    /// value in two encodings is two elements, and both are kept.
+    ///
+    /// Native scripts and Plutus data are such elements. They are `MemoBytes`, and from decoder
+    /// version 12 the witness set holds them in a map keyed by the hash of the original bytes
+    /// (`Alonzo/TxWits.hs` L334-342, L358-362, L700-701, cardano-ledger 8af7a3a915).
+    pub(crate) fn read_set_strict_by_original_bytes<T, F>(
+        &mut self,
+        item: F,
+    ) -> Result<Vec<T>, SerializationError>
     where
         F: FnMut(&mut Reader<'b>) -> Result<T, SerializationError>,
     {
-        // Strip the optional tag-258 header exactly as `read_set` does.
-        self.strip_optional_set_tag()?;
+        self.read_set_no_repeats(item, |_, raw| raw)
+    }
 
-        // Decode the array body, counting physical elements and tracking the
-        // raw byte span of each so that any duplicate is a hard error.
-        let len = self.read_array_header()?;
-        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-        match len {
-            Some(n) => {
-                let mut out = Vec::with_capacity(self.safe_alloc_capacity(n));
-                for _ in 0..n {
-                    let start = self.inner.position();
-                    let value = item(self)?;
-                    let raw = self.slice_from(start).to_vec();
-                    if !seen.insert(raw) {
-                        return Err(SerializationError::CborDecode(
-                            "set: duplicate element".to_string(),
-                        ));
-                    }
-                    out.push(value);
-                }
-                Ok(out)
+    /// Read a set and refuse two elements with the same `key(value, original bytes)`.
+    fn read_set_no_repeats<T, K, F, G>(
+        &mut self,
+        mut item: F,
+        key: G,
+    ) -> Result<Vec<T>, SerializationError>
+    where
+        K: Eq + std::hash::Hash,
+        F: FnMut(&mut Reader<'b>) -> Result<T, SerializationError>,
+        G: Fn(&T, &'b [u8]) -> K,
+    {
+        let mut seen = std::collections::HashSet::new();
+        self.read_set(|r| {
+            let start = r.position();
+            let value = item(r)?;
+            if !seen.insert(key(&value, r.slice_from(start))) {
+                return Err(SerializationError::CborDecode(
+                    "set: duplicate element".to_string(),
+                ));
             }
-            None => {
-                // Indefinite-length: read until the break byte.
-                let mut out = Vec::new();
-                loop {
-                    let ty = self.peek_major()?;
-                    if ty == Type::Break {
-                        let pos = self.inner.position();
-                        self.inner.set_position(pos + 1);
-                        break;
-                    }
-                    let start = self.inner.position();
-                    let value = item(self)?;
-                    let raw = self.slice_from(start).to_vec();
-                    if !seen.insert(raw) {
-                        return Err(SerializationError::CborDecode(
-                            "set: duplicate element".to_string(),
-                        ));
-                    }
-                    out.push(value);
-                }
-                Ok(out)
-            }
-        }
+            Ok(value)
+        })
     }
 
     /// Read a definite- or indefinite-length CBOR array, decoding each item.

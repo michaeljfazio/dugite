@@ -220,14 +220,14 @@ pub struct Redeemer {
 }
 
 /// Execution units for Plutus script execution
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExUnits {
     pub mem: u64,
     pub steps: u64,
 }
 
 /// Certificate for staking operations and governance
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Certificate {
     StakeRegistration(Credential),
     StakeDeregistration(Credential),
@@ -316,14 +316,14 @@ pub enum Certificate {
 }
 
 /// MIR source pot
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MIRSource {
     Reserves,
     Treasury,
 }
 
 /// MIR target
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MIRTarget {
     /// Distribute to specific stake credentials with amounts
     StakeCredentials(Vec<(Credential, i64)>),
@@ -342,7 +342,7 @@ pub struct UpdateProposal {
 }
 
 /// Delegated Representative
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DRep {
     KeyHash(Hash32),
     ScriptHash(ScriptHash),
@@ -382,14 +382,14 @@ impl DRep {
 }
 
 /// URL + hash for off-chain metadata
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Anchor {
     pub url: String,
     pub data_hash: Hash32,
 }
 
 /// Stake pool parameters
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PoolParams {
     pub operator: Hash28,
     pub vrf_keyhash: Hash32,
@@ -403,7 +403,7 @@ pub struct PoolParams {
 }
 
 /// Rational number (for margin)
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Rational {
     pub numerator: u64,
     pub denominator: u64,
@@ -475,7 +475,7 @@ impl Rational {
 /// that wants an ADDRESS must go through [`ipv6_from_ledger_bytes`] rather than
 /// reinterpreting the array. Two consumers already got this wrong in different
 /// ways (see its docs).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Relay {
     SingleHostAddr {
         port: Option<u16>,
@@ -515,7 +515,7 @@ pub fn ipv6_from_ledger_bytes(b: &[u8; 16]) -> std::net::Ipv6Addr {
 }
 
 /// Pool metadata reference
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PoolMetadata {
     pub url: String,
     /// The bytes on the wire, of any length: Haskell `pmHash :: ByteArray`. The POOL rule, not
@@ -542,7 +542,7 @@ pub struct Withdrawal {
 }
 
 /// Conway governance action
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GovAction {
     ParameterChange {
         prev_action_id: Option<GovActionId>,
@@ -581,14 +581,14 @@ pub struct GovActionId {
 }
 
 /// Constitution
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Constitution {
     pub anchor: Anchor,
     pub script_hash: Option<ScriptHash>,
 }
 
 /// Governance proposal
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ProposalProcedure {
     pub deposit: Lovelace,
     pub return_addr: Vec<u8>,
@@ -669,7 +669,7 @@ pub struct VotingProcedure {
 }
 
 /// Protocol parameter update
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct ProtocolParamUpdate {
     pub min_fee_a: Option<u64>,
     pub min_fee_b: Option<u64>,
@@ -756,7 +756,7 @@ pub struct ProtocolParamUpdate {
 }
 
 /// Plutus cost models
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CostModels {
     pub plutus_v1: Option<Vec<i64>>,
     pub plutus_v2: Option<Vec<i64>>,
@@ -866,7 +866,7 @@ impl CostModels {
 }
 
 /// Execution unit prices
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExUnitPrices {
     pub mem_price: Rational,
     pub step_price: Rational,
