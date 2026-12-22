@@ -517,6 +517,25 @@ pub type ServerProtocolTaskFn = Arc<
 /// costs nothing until a byte arrives); dugite's spawns a task, so it does.
 const SERVER_RESTART_BURST: u32 = 64;
 
+/// How long after its end the KeepAlive responder does not start with another
+/// one, only on its own data.
+///
+/// The inbound governor hears of the end from the mux and then arms KeepAlive
+/// again (`MiniProtocolTerminated`, ouroboros-network 2.1.1.0
+/// `InboundGovernor.hs` L465-470). Meanwhile the mux starts the responders for
+/// which data has come (`EventStartOnDemand`, network-mux 1.2.0.0 `Mux.hs`
+/// L750-763), without KeepAlive. That matters whenever a cardano-node gives us
+/// up: it ends all its clients in one transaction (`closePeerConnection`,
+/// `PeerStateActions.hs` L1057-1061), and one that was never used, such as
+/// PeerSharing, starts our responder with its `MsgDone`. KeepAlive would start
+/// too, with no client behind it, and fail the connection after 97 s.
+///
+/// Our responders are tasks of their own, with no queue that orders the two
+/// events, so this is a time. The messages leave the peer together: a second
+/// covers a retransmission of the later one. It is below the 5 s after which an
+/// unused connection is closed.
+const KEEPALIVE_REARM_DELAY: Duration = Duration::from_secs(1);
+
 /// Window over which [`SERVER_RESTART_BURST`] is measured.
 const SERVER_RESTART_WINDOW: Duration = Duration::from_secs(10);
 
@@ -1287,9 +1306,8 @@ impl PeerConnection {
             let mut channel = initial_channel;
             let mut window_start = Instant::now();
             let mut restarts_in_window: u32 = 0;
-            // The starts KeepAlive has seen: none, even if another responder
-            // has started before this task first runs.
-            let mut seen = 0;
+            // When KeepAlive starts with the others again.
+            let mut rearmed_at = None;
 
             loop {
                 // Responders start on demand (cardano-diffusion 1.4.1.0
@@ -1311,6 +1329,15 @@ impl PeerConnection {
                         true
                     }
                     () = async {
+                        let seen = match rearmed_at {
+                            // None, even if another responder has started
+                            // before this task first runs.
+                            None => 0,
+                            Some(at) => {
+                                tokio::time::sleep_until(at).await;
+                                any_started.borrow_and_update().starts
+                            }
+                        };
                         let _ = any_started.wait_for(|remote| remote.starts != seen).await;
                     }, if on_any => false,
                 };
@@ -1324,8 +1351,8 @@ impl PeerConnection {
                     if remote.running == 0 {
                         remote.idle_since = tokio::time::Instant::now();
                     }
-                    seen = remote.starts;
                 });
+                rearmed_at = Some(tokio::time::Instant::now() + KEEPALIVE_REARM_DELAY);
                 match outcome {
                     ServerProtocolOutcome::Cancelled => {
                         debug!(%addr, protocol = label, "server protocol cancelled");
