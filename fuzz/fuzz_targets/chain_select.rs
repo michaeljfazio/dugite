@@ -1,153 +1,183 @@
-//! Fuzz target for `dugite_consensus::chain_selection::chain_preference` and
-//! `ChainSelection::prefer_chain`.
+//! Fuzz target for the chain order, `dugite_consensus::SelectView`.
 //!
-//! Constructs two `ChainFragment`s and a `Tip` pair from fuzz bytes and calls
-//! the real fork-choice selector.  The selector must never panic regardless of
-//! block numbers, slot values, or era flags drawn from the fuzzer.
+//! Builds the views of two chain tips from the bytes and checks what cardano-node's
+//! order guarantees for every pair (`Protocol/Abstract.hs`, `Protocol/PBFT.hs`,
+//! `Protocol/Praos/Common.hs` and `Cardano/CanHardFork.hs` of ouroboros-consensus).
+//! Transitivity is not checked: the order against our own chain does not have it.
 //!
-//! Byte layout:
-//!   Byte 0  : era selector (0 = Byron, 1 = Shelley, 2+ = Conway)
-//!   Bytes 1-8  : current chain block number (u64 LE)
-//!   Bytes 9-16 : candidate chain block number (u64 LE)
-//!   Bytes 17-24: current chain slot (u64 LE)
-//!   Bytes 25-32: candidate chain slot (u64 LE)
-//!   Bytes 33-40: slot_window for chain_preference (u64 LE; 0 means u64::MAX)
+//! Byte layout; missing bytes count as 0:
+//!   Byte 0     : bit 0: the second tip has the block number of the first
+//!                bit 1: the second slot is the first plus byte 1
+//!   Byte 1     : slot distance (i8)
+//!   Bytes 2-22 : the first tip
+//!   Bytes 23-43: the second tip
+//!
+//! A tip:
+//!   Byte 0     : era (modulo 8)
+//!   Byte 1     : bit 0: a boundary block (Byron only)
+//!   Bytes 2-9  : block number (u64 LE)
+//!   Bytes 10-17: slot (u64 LE)
+//!   Byte 18    : issuer (modulo 2)
+//!   Byte 19    : issue number of the operational certificate (modulo 3)
+//!   Byte 20    : VRF output (modulo 4, one of `VRF_OUTPUTS`)
 //!
 //! Run with: cargo +nightly fuzz run fuzz_chain_select
 
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
+use std::cmp::Ordering;
 
-use dugite_consensus::chain_fragment::ChainFragment;
-use dugite_consensus::chain_selection::{chain_preference, ChainPreference, ChainSelection};
+use dugite_consensus::SelectView;
 use dugite_primitives::block::{
-    BlockHeader, OperationalCert, Point, ProtocolVersion, Tip, VrfOutput,
+    BlockHeader, HeaderProtocol, OperationalCert, ProtocolVersion, VrfOutput,
 };
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
 
-/// Read a u64 LE from `data[offset..offset+8]`, zero-padding if short.
-fn read_u64(data: &[u8], offset: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    let end = data.len().min(offset + 8);
-    if end > offset {
-        buf[..end - offset].copy_from_slice(&data[offset..end]);
-    }
-    u64::from_le_bytes(buf)
+const ERAS: [Era; 8] = [
+    Era::Byron,
+    Era::Shelley,
+    Era::Allegra,
+    Era::Mary,
+    Era::Alonzo,
+    Era::Babbage,
+    Era::Conway,
+    Era::Dijkstra,
+];
+
+/// Few outputs, so that equal ones are common. They differ in the first or in the
+/// last byte only.
+const VRF_OUTPUTS: [[u8; 4]; 4] = [[0, 0, 0, 0], [0, 0, 0, 1], [1, 0, 0, 0], [0xff; 4]];
+
+struct Tip {
+    era: Era,
+    is_ebb: bool,
+    block_no: u64,
+    slot: u64,
+    issuer: u8,
+    issue_no: u64,
+    vrf_output: [u8; 4],
 }
 
-/// Build a minimal, structurally-valid `BlockHeader` for fuzz use.
-/// We zero every field that doesn't affect chain selection logic.
-fn make_header(slot: SlotNo, block_no: BlockNo, era: Era) -> BlockHeader {
-    let protocol_major = match era {
-        Era::Byron => 1,
-        Era::Shelley => 2,
-        Era::Allegra => 3,
-        Era::Mary => 4,
-        Era::Alonzo => 5,
-        Era::Babbage => 7,
-        Era::Conway => 9,
-        // TODO(dijkstra): expand fuzz coverage once Dijkstra ledger support lands.
-        // The era selector below only emits Byron/Shelley/Conway, so this arm is
-        // currently unreachable — it exists to satisfy match exhaustiveness.
-        Era::Dijkstra => 12,
-    };
-    BlockHeader {
-        header_hash: Hash32::ZERO,
-        prev_hash: Hash32::ZERO,
-        issuer_vkey: vec![0u8; 32],
-        vrf_vkey: vec![0u8; 32],
-        vrf_result: VrfOutput {
-            output: vec![0u8; 64],
-            proof: vec![0u8; 80],
-        },
-        block_number: block_no,
-        slot,
-        epoch_nonce: Hash32::ZERO,
-        body_size: 0,
-        body_hash: Hash32::ZERO,
-        operational_cert: OperationalCert {
-            hot_vkey: vec![0u8; 32],
-            sequence_number: 0,
-            kes_period: 0,
-            sigma: vec![0u8; 64],
-        },
-        protocol_version: ProtocolVersion {
-            major: protocol_major,
-            minor: 0,
-        },
-        kes_signature: vec![],
-        nonce_vrf_output: vec![],
-        nonce_vrf_proof: vec![],
-        header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-        prev_nonce: None,
+impl Tip {
+    fn read(data: &[u8], at: usize) -> Self {
+        let byte = |i: usize| data.get(at + i).copied().unwrap_or(0);
+        let number = |i: usize| u64::from_le_bytes(std::array::from_fn(|k| byte(i + k)));
+        let era = ERAS[usize::from(byte(0)) % ERAS.len()];
+        Tip {
+            era,
+            is_ebb: era == Era::Byron && byte(1) & 1 == 1,
+            block_no: number(2),
+            slot: number(10),
+            issuer: byte(18) % 2,
+            issue_no: u64::from(byte(19) % 3),
+            vrf_output: VRF_OUTPUTS[usize::from(byte(20)) % VRF_OUTPUTS.len()],
+        }
+    }
+
+    fn view(&self) -> SelectView {
+        let header = BlockHeader {
+            header_hash: Hash32::ZERO,
+            prev_hash: Hash32::ZERO,
+            issuer_vkey: vec![self.issuer; 32],
+            vrf_vkey: vec![],
+            vrf_result: VrfOutput {
+                output: self.vrf_output.to_vec(),
+                proof: vec![],
+            },
+            block_number: BlockNo(self.block_no),
+            slot: SlotNo(self.slot),
+            epoch_nonce: Hash32::ZERO,
+            body_size: 0,
+            body_hash: Hash32::ZERO,
+            operational_cert: OperationalCert {
+                hot_vkey: vec![],
+                sequence_number: self.issue_no,
+                kes_period: 0,
+                sigma: vec![],
+            },
+            // The order must not read it.
+            protocol_version: ProtocolVersion { major: 0, minor: 0 },
+            kes_signature: vec![],
+            nonce_vrf_output: vec![],
+            nonce_vrf_proof: vec![],
+            header_protocol: HeaderProtocol::Praos,
+            prev_nonce: None,
+        };
+        SelectView::of_header(self.era, &header, self.is_ebb)
+    }
+
+    fn is_byron(&self) -> bool {
+        self.era == Era::Byron
+    }
+
+    fn limits_slots(&self) -> bool {
+        matches!(self.era, Era::Conway | Era::Dijkstra)
     }
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Byte 0: era selector
-    let era = match data.first().copied().unwrap_or(1) % 3 {
-        0 => Era::Byron,
-        1 => Era::Shelley,
-        _ => Era::Conway,
-    };
+    let flags = data.first().copied().unwrap_or(0);
+    let distance = data.get(1).copied().unwrap_or(0) as i8;
+    let a = Tip::read(data, 2);
+    let mut b = Tip::read(data, 23);
+    if flags & 1 != 0 {
+        b.block_no = a.block_no;
+    }
+    if flags & 2 != 0 {
+        b.slot = a.slot.saturating_add_signed(i64::from(distance));
+    }
 
-    let current_block_no = BlockNo(read_u64(data, 1).min(u32::MAX as u64) as u64);
-    let candidate_block_no = BlockNo(read_u64(data, 9).min(u32::MAX as u64) as u64);
-    let current_slot = SlotNo(read_u64(data, 17));
-    let candidate_slot = SlotNo(read_u64(data, 25));
-    let raw_window = read_u64(data, 33);
-    let slot_window = if raw_window == 0 {
-        u64::MAX
-    } else {
-        raw_window
-    };
+    let (va, vb) = (a.view(), b.view());
+    let (a_to_b, b_to_a) = (va.prefers(&vb), vb.prefers(&va));
 
-    // --- ChainSelection::prefer_chain (uses Tip, no headers) ---
-    let current_tip = Tip {
-        point: if current_block_no.0 == 0 {
-            Point::Origin
-        } else {
-            Point::Specific(current_slot, Hash32::ZERO)
-        },
-        block_number: current_block_no,
-    };
-    let candidate_tip = Tip {
-        point: if candidate_block_no.0 == 0 {
-            Point::Origin
-        } else {
-            Point::Specific(candidate_slot, Hash32::ZERO)
-        },
-        block_number: candidate_block_no,
-    };
-
-    let mut sel = ChainSelection::new();
-    sel.set_tip(current_tip);
-    let _ = sel.prefer_chain(&candidate_tip, era);
-    let _ = sel.prefer(&candidate_tip);
-
-    // --- chain_preference (uses ChainFragment) ---
-    let current_header = make_header(current_slot, current_block_no, era);
-    let candidate_header = make_header(candidate_slot, candidate_block_no, era);
-
-    let current_frag = if current_block_no.0 == 0 {
-        ChainFragment::new(Point::Origin)
-    } else {
-        ChainFragment::from_headers(Point::Origin, [current_header])
-    };
-
-    let candidate_frag = if candidate_block_no.0 == 0 {
-        ChainFragment::new(Point::Origin)
-    } else {
-        ChainFragment::from_headers(Point::Origin, [candidate_header])
-    };
-
-    // Must never panic.
-    let result = chain_preference(&current_frag, &candidate_frag, slot_window);
-    let _ = matches!(
-        result,
-        ChainPreference::PreferCurrent | ChainPreference::PreferCandidate | ChainPreference::Equal
+    assert!(
+        !va.prefers(&va) && !vb.prefers(&vb),
+        "preferred over itself"
     );
+    assert!(!(a_to_b && b_to_a), "each is preferred over the other");
+    assert_eq!(va.compare(&vb), vb.compare(&va).reverse());
+    if a_to_b {
+        assert_eq!(
+            va.compare(&vb),
+            Ordering::Less,
+            "preferred but not ranked higher"
+        );
+    }
+    if b_to_a {
+        assert_eq!(
+            vb.compare(&va),
+            Ordering::Less,
+            "preferred but not ranked higher"
+        );
+    }
+
+    if a.block_no != b.block_no {
+        assert_eq!(a_to_b, b.block_no > a.block_no, "the longer chain wins");
+        assert_eq!(b_to_a, a.block_no > b.block_no, "the longer chain wins");
+    } else if a.is_byron() && b.is_byron() {
+        assert_eq!(a_to_b, b.is_ebb && !a.is_ebb, "a boundary block wins");
+        assert_eq!(b_to_a, a.is_ebb && !b.is_ebb, "a boundary block wins");
+    } else if a.is_byron() || b.is_byron() {
+        assert!(!a_to_b && !b_to_a, "Byron and a later era: we stay");
+        assert_eq!(va.compare(&vb), Ordering::Equal);
+    } else if a.slot == b.slot && a.issuer == b.issuer && a.issue_no != b.issue_no {
+        assert_eq!(
+            a_to_b,
+            b.issue_no > a.issue_no,
+            "the higher issue number wins"
+        );
+        assert_eq!(
+            b_to_a,
+            a.issue_no > b.issue_no,
+            "the higher issue number wins"
+        );
+    } else if (a.limits_slots() || b.limits_slots()) && a.slot.abs_diff(b.slot) > 5 {
+        assert!(!a_to_b && !b_to_a, "more than 5 slots apart: we stay");
+    } else {
+        assert_eq!(a_to_b, b.vrf_output < a.vrf_output, "the lower output wins");
+        assert_eq!(b_to_a, a.vrf_output < b.vrf_output, "the lower output wins");
+    }
 });

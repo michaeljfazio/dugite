@@ -103,3 +103,89 @@ pub(crate) fn lower_vrf_with_larger_hash(parent: Hash32) -> (Fixture, Fixture) {
     }
     panic!("no variant with a larger hash found");
 }
+
+/// Everything `comparePraos` reads from a header, the era of the ENVELOPE, and
+/// the protocol version the header STATES, which the producer picks freely.
+#[derive(Clone, Copy)]
+pub(crate) struct Spec {
+    pub parent: Hash32,
+    /// Slot and block number are written as four-byte integers, like the base
+    /// block's, so both must be at least 65536 to stay canonical.
+    pub slot: u32,
+    pub block_no: u32,
+    pub pool: u8,
+    pub vrf_first: u8,
+    /// The major protocol version stated in the header (0 to 23).
+    pub major: u8,
+}
+
+/// The real block of `era`'s test vector, rewritten to `spec`. The envelope's era
+/// tag is left alone, whatever `spec.major` says.
+pub(crate) fn restated(era: dugite_primitives::era::Era, spec: Spec) -> Fixture {
+    use dugite_primitives::era::Era;
+    let name = match era {
+        Era::Babbage => "babbage",
+        Era::Conway => "conway",
+        other => panic!("no Praos test vector for {other:?}"),
+    };
+    let path = format!(
+        "{}/../dugite-serialization/tests/test_vectors/{name}.hex",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut cbor = hex_decode(&std::fs::read_to_string(path).expect("test vector"));
+    let base = dugite_serialization::decode_block_minimal(&cbor).expect("base decodes");
+    let h = &base.header;
+
+    // [era, [[[block_no, slot, prev_hash, ...
+    assert_eq!(
+        &cbor[2..5],
+        [0x85, 0x82, 0x8a],
+        "block, header, header body"
+    );
+    assert!(spec.slot >= 65536 && spec.block_no >= 65536 && spec.major < 24);
+    let mut numbers = vec![0x1a];
+    numbers.extend(spec.block_no.to_be_bytes());
+    numbers.push(0x1a);
+    numbers.extend(spec.slot.to_be_bytes());
+    let prev_at = cbor
+        .windows(32)
+        .position(|w| w == h.prev_hash.as_bytes())
+        .expect("prev hash present");
+    // The two integers end where the prev hash's two-byte head starts.
+    cbor.splice(5..prev_at - 2, numbers);
+
+    replace_first(&mut cbor, h.prev_hash.as_bytes(), spec.parent.as_bytes());
+    let mut issuer = h.issuer_vkey.clone();
+    issuer[0] ^= spec.pool;
+    replace_first(&mut cbor, &h.issuer_vkey, &issuer);
+    let mut vrf = h.vrf_result.output.clone();
+    vrf[0] = spec.vrf_first;
+    replace_first(&mut cbor, &h.vrf_result.output, &vrf);
+
+    // The protocol version pair follows the operational certificate's signature.
+    let sigma = &h.operational_cert.sigma;
+    let version_at = cbor
+        .windows(sigma.len())
+        .position(|w| w == sigma.as_slice())
+        .expect("opcert signature present")
+        + sigma.len();
+    assert_eq!(
+        &cbor[version_at..version_at + 2],
+        [0x82, h.protocol_version.major as u8]
+    );
+    cbor[version_at + 1] = spec.major;
+
+    let d = dugite_serialization::decode_block_minimal(&cbor).expect("rewritten block decodes");
+    assert_eq!(d.era, era, "the envelope's era");
+    assert_eq!(d.header.protocol_version.major, u64::from(spec.major));
+    assert_eq!(d.header.slot.0, u64::from(spec.slot));
+    assert_eq!(d.header.block_number.0, u64::from(spec.block_no));
+    assert_eq!(d.header.prev_hash, spec.parent);
+    Fixture {
+        hash: d.header.header_hash,
+        slot: d.header.slot.0,
+        block_no: d.header.block_number.0,
+        cbor,
+        vrf,
+    }
+}
