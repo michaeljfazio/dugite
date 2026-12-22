@@ -753,7 +753,6 @@ use dugite_network::peer::governor::GovernorAction;
 use dugite_network::RollbackAnnouncement;
 use dugite_network::{BlockAnnouncement, TxValidator};
 
-use dugite_ledger::LedgerState;
 use dugite_mempool::Mempool;
 use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
@@ -1530,9 +1529,6 @@ pub struct ConnectionLifecycleManager {
     /// received the blocks to switch to.
     ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
 
-    /// Shared LedgerState — protocol tasks read ledger tip for intersection.
-    ledger_state: Arc<RwLock<LedgerState>>,
-
     /// Lock-free read view of stable ledger state (#651 P2 / #652 P0).
     /// Cloned into each chainsync task for forecast-horizon checks etc.
     ledger_view: Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
@@ -1804,7 +1800,6 @@ impl ConnectionLifecycleManager {
     /// * `fetched_blocks_tx` — Channel for BlockFetch tasks to send blocks to the run loop
     /// * `block_announcement_tx` — Broadcast channel for block announcements
     /// * `chain_db` — Shared ChainDB reference
-    /// * `ledger_state` — Shared LedgerState reference
     /// * `byron_epoch_length` — Byron epoch length in slots
     /// * `security_param` — Ouroboros k (rollback limit); 2160 mainnet, 432 preview
     /// * `active_slots_coeff` — Shelley genesis active slots coefficient (0.05 on mainnet/preview)
@@ -1827,7 +1822,6 @@ impl ConnectionLifecycleManager {
         block_announcement_tx: broadcast::Sender<BlockAnnouncement>,
         chain_db: Arc<RwLock<ChainDB>>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
-        ledger_state: Arc<RwLock<LedgerState>>,
         ledger_view: Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
         ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
         consensus_seed: Arc<dugite_consensus::praos::OuroborosPraos>,
@@ -1862,7 +1856,6 @@ impl ConnectionLifecycleManager {
             block_announcement_tx,
             chain_db,
             ledger_can_reach_origin,
-            ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
             consensus_seed,
@@ -3316,7 +3309,6 @@ impl ConnectionLifecycleManager {
         self.clean_ends.insert(addr, clean_end.clone());
         let candidate_chains = self.candidate_chains.clone();
         let chain_db = self.chain_db.clone();
-        let ledger_state = self.ledger_state.clone();
         let ledger_view = self.ledger_view.clone();
         let ledger_tip_rx = self.ledger_tip_slot_tx.subscribe();
         let consensus_seed = self.consensus_seed.clone();
@@ -3356,7 +3348,6 @@ impl ConnectionLifecycleManager {
                         addr,
                         candidate_chains.clone(),
                         chain_db,
-                        ledger_state,
                         ledger_view,
                         ledger_tip_rx,
                         consensus_seed,
@@ -5378,7 +5369,6 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
-        let ledger_arc = Arc::new(RwLock::new(ledger_state));
 
         // chain_db was moved into block_provider; open a separate one for the
         // lifecycle manager's own reference.
@@ -5396,7 +5386,6 @@ impl ConnectionLifecycleManager {
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ledger_arc,
             ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
@@ -5462,7 +5451,6 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
-        let ledger_arc = Arc::new(RwLock::new(ledger_state));
 
         let tmp2 = tempfile::tempdir().expect("tempdir2");
         let chain_db2 = dugite_storage::ChainDB::open(tmp2.path()).expect("ChainDB::open2 in test");
@@ -5478,7 +5466,6 @@ impl ConnectionLifecycleManager {
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            ledger_arc,
             ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
@@ -7578,7 +7565,7 @@ pub(crate) mod tests {
     //
     // Root cause: `chainsync_client_task` has cancel checks in its main message
     // loop, but the pre-loop Phase 1/2 (intersection finding via bare
-    // `channel.recv().await` in `try_find_intersect`) did not check the token.
+    // `channel.recv().await` in `find_intersection`) did not check the token.
     // If cancel fired during intersection finding, the task blocked until the
     // peer responded (potentially seconds or until TCP timeout).
     //
@@ -7589,11 +7576,11 @@ pub(crate) mod tests {
     /// on `channel.recv()` during intersection finding (Phase 2).
     ///
     /// The channel ingress is permanently closed (no peer response) so the task
-    /// blocks immediately on the first `try_find_intersect` recv. The outer
+    /// blocks immediately on the first `find_intersection` recv. The outer
     /// select in `make_chainsync_task` must unblock it when cancel fires.
     ///
     /// NOTE: Because the chainsync task first sends `MsgFindIntersect` and then
-    /// awaits a response, the channel.recv() in `try_find_intersect` will fail
+    /// awaits a response, the channel.recv() in `find_intersection` will fail
     /// with a channel-closed error when the ingress sender is dropped — which
     /// already causes a quick exit. This test verifies that cancel also provides
     /// prompt exit independent of channel closure, by using a half-open channel
@@ -7628,13 +7615,13 @@ pub(crate) mod tests {
         let task_fn = lc.make_chainsync_task(addr);
 
         // Spawn the task — it will:
-        //   1. Build known points (fast, no I/O)
+        //   1. Select the points to offer (fast, no I/O)
         //   2. Send MsgFindIntersect (fast, egress works)
         //   3. Block on channel.recv() waiting for MsgIntersectFound
         let cancel_clone = cancel.clone();
         let handle = tokio::spawn(task_fn(channel, cancel_clone));
 
-        // Wait for the task to reach the recv() inside try_find_intersect.
+        // Wait for the task to reach the recv() inside find_intersection.
         // MsgFindIntersect is sent synchronously before the first recv.
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -7872,8 +7859,7 @@ pub(crate) mod tests {
         IntersectionOutcome::Ended(ChainSyncClientResult::ForkTooDeep);
 
     /// Our chain is blocks `1..=our_len` (chain 0, slot = block number); blocks
-    /// `1..=immutable_len` are in the ImmutableDB, the rest volatile, and the
-    /// ledger is at our tip. The peer's chain shares our blocks `1..=shared`
+    /// `1..=immutable_len` are in the ImmutableDB, the rest volatile. The peer's chain shares our blocks `1..=shared`
     /// and then has `peer_extra` blocks of its own (chain 1). Drive the node's
     /// real ChainSync client (`make_chainsync_task` -> `chainsync_client_task`)
     /// with k = `k`; the fake peer answers `MsgFindIntersect` the way the
@@ -7887,72 +7873,7 @@ pub(crate) mod tests {
         shared: u64,
         peer_extra: u64,
     ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
-        run_intersection_scenario(k, our_len, immutable_len, shared, peer_extra, None, false).await
-    }
-
-    /// A volatile block whose bytes decode (`decode_block_minimal`), so the
-    /// client's fork-divergence probe can read its `prev_hash`.
-    fn decodable_test_block(
-        slot: u64,
-        block_no: u64,
-        prev: dugite_primitives::hash::Hash32,
-    ) -> Vec<u8> {
-        use dugite_primitives::block::*;
-        use dugite_primitives::hash::Hash32;
-        let header = BlockHeader {
-            header_hash: Hash32::ZERO,
-            prev_hash: prev,
-            issuer_vkey: vec![1; 32],
-            vrf_vkey: vec![2; 32],
-            vrf_result: VrfOutput {
-                output: vec![3; 64],
-                proof: vec![4; 80],
-            },
-            block_number: dugite_primitives::time::BlockNo(block_no),
-            slot: dugite_primitives::time::SlotNo(slot),
-            epoch_nonce: Hash32::ZERO,
-            body_size: 0,
-            body_hash: Hash32::ZERO,
-            operational_cert: OperationalCert {
-                hot_vkey: vec![5; 32],
-                sequence_number: 0,
-                kes_period: 0,
-                sigma: vec![6; 64],
-            },
-            protocol_version: ProtocolVersion {
-                major: 10,
-                minor: 0,
-            },
-            kes_signature: Vec::new(),
-            nonce_vrf_output: Vec::new(),
-            nonce_vrf_proof: Vec::new(),
-            header_protocol: HeaderProtocol::Praos,
-            prev_nonce: None,
-        };
-        let block = Block {
-            header,
-            transactions: Vec::new(),
-            era: dugite_primitives::era::Era::Conway,
-            raw_cbor: None,
-            byron: None,
-        };
-        dugite_serialization::encode_block(&block, &[7u8; 448])
-    }
-
-    /// [`run_intersection_against_peer`] with the ledger tip set explicitly
-    /// (`ledger = Some((slot, hash, block_no))`; default: our tip) and, with
-    /// `decodable`, volatile blocks whose bytes decode.
-    async fn run_intersection_scenario(
-        k: u64,
-        our_len: u64,
-        immutable_len: u64,
-        shared: u64,
-        peer_extra: u64,
-        ledger: Option<(u64, dugite_primitives::hash::Hash32, u64)>,
-        decodable: bool,
-    ) -> (Vec<dugite_network::codec::Point>, IntersectionOutcome) {
         use dugite_network::codec::Point as CP;
-        use dugite_primitives::block::{Point, Tip};
         use dugite_primitives::hash::Hash32;
         use dugite_primitives::time::{BlockNo, SlotNo};
 
@@ -7978,21 +7899,10 @@ pub(crate) mod tests {
                 } else {
                     fork_test_hash(0, n - 1)
                 };
-                let cbor = if decodable {
-                    decodable_test_block(n, n, prev)
-                } else {
-                    vec![0]
-                };
-                db.add_block(fork_test_hash(0, n), SlotNo(n), BlockNo(n), prev, cbor)
+                db.add_block(fork_test_hash(0, n), SlotNo(n), BlockNo(n), prev, vec![0])
                     .unwrap();
             }
         }
-        let (l_slot, l_hash, l_no) =
-            ledger.unwrap_or((our_len, fork_test_hash(0, our_len), our_len));
-        lc.ledger_state.write().await.tip = Tip {
-            point: Point::Specific(SlotNo(l_slot), l_hash),
-            block_number: BlockNo(l_no),
-        };
 
         let peer_has = move |p: &CP| match p {
             CP::Origin => true,
@@ -8159,7 +8069,6 @@ pub(crate) mod tests {
                     .expect("nobody else has the ledger yet"),
             ),
         ));
-        lc.ledger_state = ledger_state;
         lc.peer_registry = peer_registry;
         lc.security_param = k;
         (lc, failure_rx)
@@ -8197,7 +8106,6 @@ pub(crate) mod tests {
         lc.block_provider = Arc::new(super::super::serve::ChainDBBlockProvider {
             chain_db: node.chain_db.clone(),
         });
-        lc.ledger_state = node.ledger_state.clone();
         lc.ledger_view = node.ledger_view.clone();
         lc.ledger_tip_slot_tx = node.ledger_tip_slot_tx.clone();
         lc.consensus_seed = Arc::new(node.consensus.clone());
@@ -8385,14 +8293,9 @@ pub(crate) mod tests {
     /// chain, k = 40. dugite offered the 10 newest blocks and Origin.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chainsync_offers_haskell_mkoffsets_points() {
-        use dugite_network::codec::Point as CP;
-        // 100 blocks: [0,1,2,3,5,8,13,21,34,40] back from the tip, then Origin
-        // (dugite's final fallback; not in Haskell's list, as the anchor of a
-        // longer-than-k fragment is not genesis).
+        // 100 blocks: [0,1,2,3,5,8,13,21,34,40] back from the tip.
         let (offered, _) = run_intersection_against_peer(40, 100, 0, 100, 1).await;
-        let mut expected = haskell_offer_points(40, 100);
-        expected.push(CP::Origin);
-        assert_eq!(offered, expected);
+        assert_eq!(offered, haskell_offer_points(40, 100));
         // 20 blocks, shorter than k: the list ends at the anchor, Origin.
         let (offered, _) = run_intersection_against_peer(40, 20, 0, 20, 1).await;
         assert_eq!(offered, haskell_offer_points(40, 20));
@@ -8426,8 +8329,7 @@ pub(crate) mod tests {
     /// A fork deeper than k fails as Haskell's does: no offered point within k
     /// is on the peer's chain (Haskell: `MsgIntersectNotFound` -> `ForkTooDeep`),
     /// so the client ends ChainSync and reports the peer unsuitable — both when
-    /// the only shared offered point is Origin and when it is one of dugite's
-    /// deeper ImmutableDB anchors.
+    /// the only shared point is Origin and when the peer has our immutable tip.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn chainsync_fork_deeper_than_k_is_fork_too_deep() {
         // No ImmutableDB: the peer shares only Origin.
@@ -8435,14 +8337,7 @@ pub(crate) mod tests {
         assert_eq!(outcome, FORK_TOO_DEEP);
         // Blocks 1..=10 immutable: the peer shares our immutable tip, below the
         // k window. Its chain cannot be switched to.
-        let (offered, outcome) = run_intersection_against_peer(40, 100, 10, 59, 60).await;
-        assert!(
-            offered.contains(&dugite_network::codec::Point::Specific(
-                10,
-                *fork_test_hash(0, 10).as_bytes()
-            )),
-            "the immutable tip is still offered: {offered:?}"
-        );
+        let (_, outcome) = run_intersection_against_peer(40, 100, 10, 59, 60).await;
         assert_eq!(outcome, FORK_TOO_DEEP);
     }
 
@@ -8478,96 +8373,6 @@ pub(crate) mod tests {
                 IntersectionOutcome::Streaming(CP::Specific(at, *fork_test_hash(0, at).as_bytes()))
             );
         }
-    }
-
-    /// In the two states where our ledger is recovering, a peer that has nothing
-    /// beyond our own chain cannot help it, and is held to the k window too: the
-    /// ledger behind the immutable tip, and the ledger off the stored chain.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_ends_with_a_peer_behind_the_window_while_the_ledger_recovers() {
-        let behind = Some((30, fork_test_hash(0, 30), 30));
-        let (_, outcome) = run_intersection_scenario(40, 100, 50, 50, 0, behind, false).await;
-        assert_eq!(outcome, FORK_TOO_DEEP);
-        let diverged = Some((50, fork_test_hash(9, 50), 50));
-        let (_, outcome) = run_intersection_scenario(40, 100, 10, 30, 0, diverged, true).await;
-        assert_eq!(outcome, FORK_TOO_DEEP);
-    }
-
-    /// #927 state: the ledger (block 30) is behind the immutable tip (block 50)
-    /// and is recovering. An up-to-date peer that shares our immutable tip but
-    /// not the volatile blocks above it must not be demoted, although the
-    /// intersection is below the k window and the peer's tip is not on our
-    /// chain: the ledger has to follow it from the immutable tip.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_ledger_behind_immutable_does_not_demote_a_peer_below_the_window() {
-        use dugite_network::codec::Point as CP;
-        let (_, outcome) = run_intersection_scenario(
-            40,
-            100,
-            50,
-            50,
-            70,
-            Some((30, fork_test_hash(0, 30), 30)),
-            false,
-        )
-        .await;
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
-        );
-    }
-
-    /// `chain_diverged` state: the ledger tip is not on our stored chain, so
-    /// the volatile window is not offered at all. A peer that intersects at
-    /// our immutable tip must not be demoted by the k-window check.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_chain_diverged_does_not_demote_a_peer_below_the_window() {
-        use dugite_network::codec::Point as CP;
-        let (offered, outcome) = run_intersection_scenario(
-            40,
-            100,
-            10,
-            10,
-            110,
-            Some((50, fork_test_hash(9, 50), 50)),
-            true,
-        )
-        .await;
-        assert!(
-            !offered.contains(&CP::Specific(100, *fork_test_hash(0, 100).as_bytes())),
-            "test setup: the client must have detected the divergence: {offered:?}"
-        );
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(10, *fork_test_hash(0, 10).as_bytes()))
-        );
-    }
-
-    /// The ledger tip is behind the chain tip by more than k (ledger catching
-    /// up from ChainDB), so it is not in the k window. A peer that intersects
-    /// at the ledger tip can be followed from there and must not be demoted.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chainsync_intersection_at_a_lagging_ledger_tip_is_kept() {
-        use dugite_network::codec::Point as CP;
-        let (offered, outcome) = run_intersection_scenario(
-            40,
-            100,
-            0,
-            55,
-            70,
-            Some((50, fork_test_hash(0, 50), 50)),
-            false,
-        )
-        .await;
-        assert_eq!(
-            offered.first(),
-            Some(&CP::Specific(50, *fork_test_hash(0, 50).as_bytes())),
-            "the ledger tip leads the offer"
-        );
-        assert_eq!(
-            outcome,
-            IntersectionOutcome::Streaming(CP::Specific(50, *fork_test_hash(0, 50).as_bytes()))
-        );
     }
 
     // ── TxSubmission2 task prompt-cancellation tests ──────────────────────────

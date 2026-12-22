@@ -6563,7 +6563,6 @@ impl Node {
                 .as_ref()
                 .map(|cs| cs.ledger_can_reach_origin_flag())
                 .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
-            self.ledger_state.clone(),
             self.ledger_view.clone(),
             self.ledger_tip_slot_tx.clone(),
             // Issue #654 P1.b — read-only seed Praos engine for the

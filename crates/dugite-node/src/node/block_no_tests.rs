@@ -499,7 +499,7 @@ async fn the_mainnet_ebb_passes_the_nodes_header_validation_at_its_tip() {
 /// the first header after an intersection or a rollback is judged.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_chainsync_client_is_seeded_from_our_stored_block() {
-    use super::sync::{seed_peer_headers, HeaderFacts, PeerHeaderChain};
+    use super::sync::{seed_peer_headers, HeaderFacts, HeaderOrderError, PeerHeaderChain};
     use dugite_network::codec::Point as CodecPoint;
 
     let mut h = preprod_harness().await;
@@ -518,17 +518,15 @@ async fn the_chainsync_client_is_seeded_from_our_stored_block() {
     let point = |b: &dugite_primitives::block::Block| {
         CodecPoint::Specific(b.slot().0, *b.hash().as_bytes())
     };
-    let refused = |r: Result<(), dugite_consensus::ConsensusError>| match r {
-        Err(dugite_consensus::ConsensusError::UnexpectedBlockNo { expected, actual }) => {
-            (expected, actual)
-        }
-        other => panic!("expected UnexpectedBlockNo, got {other:?}"),
+    let refused = |r: Result<(), HeaderOrderError>| match r {
+        Err(HeaderOrderError::BlockNo { expected, actual }) => (expected, actual),
+        other => panic!("expected a wrong block number, got {other:?}"),
     };
 
     // Intersection at our block 3: the peer's first header must be 4. An inflated
-    // one disconnects the peer; without the seed it would have been unjudged.
+    // one disconnects the peer.
     for wrong in [3u64, 5, 99] {
-        let mut chain = PeerHeaderChain::new();
+        let mut chain = PeerHeaderChain::new(&[]);
         seed_peer_headers(&mut chain, &h.node.chain_db, &point(&stored[3]), 21_600).await;
         assert_eq!(
             refused(chain.roll_forward(&facts(&stored[3], wrong))),
@@ -538,19 +536,29 @@ async fn the_chainsync_client_is_seeded_from_our_stored_block() {
             .roll_forward(&facts(&stored[3], 4))
             .expect("the honest first header");
     }
-    let mut unseeded = PeerHeaderChain::new();
-    unseeded
-        .roll_forward(&facts(&stored[3], 99))
-        .expect("control: without a seed the first header is unjudged");
+    // One that extends another block of ours, without a rollback to it.
+    let mut chain = PeerHeaderChain::new(&[]);
+    seed_peer_headers(&mut chain, &h.node.chain_db, &point(&stored[3]), 21_600).await;
+    assert_eq!(
+        chain.roll_forward(&facts(&stored[2], 4)),
+        Err(HeaderOrderError::PrevHash {
+            expected: Some(*stored[3].hash().as_bytes()),
+            actual: *stored[2].hash().as_bytes(),
+        })
+    );
+    seed_peer_headers(&mut chain, &h.node.chain_db, &point(&stored[2]), 21_600).await;
+    chain
+        .roll_forward(&facts(&stored[2], 3))
+        .expect("after a rollback to it");
 
     // The stored genesis EBB seeds as an EBB (flag read from the stored block):
     // a header repeating its number after it is a main block `succ`.
-    let mut chain = PeerHeaderChain::new();
+    let mut chain = PeerHeaderChain::new(&[]);
     seed_peer_headers(&mut chain, &h.node.chain_db, &point(&stored[0]), 21_600).await;
     assert_eq!(refused(chain.roll_forward(&facts(&stored[0], 0))), (1, 0));
 
-    // A point we do not hold: nothing is seeded and the header is left unjudged.
-    let mut chain = PeerHeaderChain::new();
+    // A point we do not hold: the number of the next header is left unjudged.
+    let mut chain = PeerHeaderChain::new(&[]);
     seed_peer_headers(
         &mut chain,
         &h.node.chain_db,
@@ -565,7 +573,7 @@ async fn the_chainsync_client_is_seeded_from_our_stored_block() {
         .expect("lookup failed: left unjudged");
 
     // Origin: the first header must be 0.
-    let mut chain = PeerHeaderChain::new();
+    let mut chain = PeerHeaderChain::new(&[]);
     seed_peer_headers(&mut chain, &h.node.chain_db, &CodecPoint::Origin, 21_600).await;
     let mut first = facts(&stored[0], 1);
     first.prev_hash = [0u8; 32];

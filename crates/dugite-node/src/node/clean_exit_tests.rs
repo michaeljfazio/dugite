@@ -452,23 +452,17 @@ async fn fork_too_deep_leaves_the_peer_warm_for_two_minutes() {
     }
 }
 
-/// A peer whose only common point is below our last k blocks is `ForkTooDeep`
-/// too: Haskell offers no such point.
+/// A peer without any of our last k blocks is `ForkTooDeep`, a peer on a chain
+/// anchored at genesis too: Haskell offers no such point. One that claims an
+/// intersection there has failed (`InvalidIntersection`), and its connection is
+/// closed.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_intersection_below_the_k_window_leaves_the_peer_warm() {
+async fn a_peer_that_shares_only_genesis_with_us_is_left_warm() {
     let mut us = Us::new();
     let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
     let offered = remote.expect_find_intersect().await;
-    assert!(offered.contains(&Point::Origin), "{offered:?}");
-    remote
-        .send_chainsync(ChainSyncMessage::MsgIntersectFound {
-            point: Point::Origin,
-            tip_slot: 500,
-            tip_hash: [0x77; 32],
-            tip_block_number: 500,
-        })
-        .await;
-    remote.expect_chainsync_done().await;
+    assert!(!offered.contains(&Point::Origin), "{offered:?}");
+    remote.refuse_from_here().await;
     remote.expect_the_others_done().await;
     us.settle(addr).await;
     us.assert_warm_on_the_same_connection(addr, &remote);
@@ -477,6 +471,20 @@ async fn an_intersection_below_the_k_window_leaves_the_peer_warm() {
         !has_candidate(&us.lc, addr).await,
         "nothing to select a chain anchored at genesis from"
     );
+
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    remote.expect_find_intersect().await;
+    remote
+        .send_chainsync(ChainSyncMessage::MsgIntersectFound {
+            point: Point::Origin,
+            tip_slot: 500,
+            tip_hash: [0x77; 32],
+            tip_block_number: 500,
+        })
+        .await;
+    us.settle(addr).await;
+    assert!(!us.lc.has_connection(&addr), "the connection is closed");
+    assert_eq!(us.failures_of(addr), 1);
 }
 
 /// A relay's case: a node that is syncing from us, more than k blocks behind,
@@ -496,16 +504,7 @@ async fn a_node_syncing_from_us_goes_on_while_our_client_gives_up() {
         assert_eq!(next_header(&mut sync).await, 1);
 
         // Its own chain is still at genesis.
-        remote.expect_find_intersect().await;
-        remote
-            .send_chainsync(ChainSyncMessage::MsgIntersectFound {
-                point: Point::Origin,
-                tip_slot: 1,
-                tip_hash: *hash(1).as_bytes(),
-                tip_block_number: 1,
-            })
-            .await;
-        remote.expect_chainsync_done().await;
+        remote.refuse_every_point().await;
         assert_eq!(next_header(&mut sync).await, 2, "while our clients stop");
         remote.expect_the_others_done().await;
         us.settle(addr).await;
@@ -664,31 +663,23 @@ async fn a_peer_at_genesis_is_followed_within_k_blocks_of_it() {
     assert!(us.failures.try_recv().is_err());
 }
 
-/// A peer below our immutable tip, whatever the mode: Haskell offers only the
-/// last k blocks, so it finds no intersection. The rollback to an intersection
-/// down there, with which every server starts, closed the connection and counted
-/// a failure.
+/// A peer below our immutable tip, whatever the mode: we offer only our last k
+/// blocks, as Haskell does, so it finds no intersection. The client used to
+/// offer older points, and took the rollback to one of them, with which every
+/// server starts, for a failure.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_below_our_immutable_tip_is_left_warm() {
     let mut us = Us::with_chain(OUR_LEN, 50);
     let (addr, mut remote) = us.hot_peer(Opened::ByThem).await;
-    let below = remote
-        .expect_find_intersect()
-        .await
-        .into_iter()
-        .find_map(|p| match p {
-            Point::Specific(s, _) if s <= 30 => Some(s),
-            _ => None,
-        })
-        .expect("test setup: a point below the immutable tip is offered");
-    remote.intersect_at(below, below).await;
-    let msg = decode_message(&recv(&mut remote.chainsync).await).unwrap();
-    if matches!(msg, ChainSyncMessage::MsgRequestNext) {
-        remote.roll_back_to(below, below).await;
-        remote.expect_chainsync_done().await;
-    } else {
-        assert!(matches!(msg, ChainSyncMessage::MsgDone), "{msg:?}");
-    }
+    let offered = remote.expect_find_intersect().await;
+    let oldest = slot(OUR_LEN - K);
+    assert!(
+        offered
+            .iter()
+            .all(|p| matches!(p, Point::Specific(s, _) if *s >= oldest)),
+        "{offered:?}"
+    );
+    remote.refuse_from_here().await;
     remote.expect_the_others_done().await;
     us.settle(addr).await;
     us.assert_warm_on_the_same_connection(addr, &remote);
@@ -1516,9 +1507,8 @@ async fn a_done_from_the_server_is_a_failure() {
 }
 
 /// Two dugite nodes. Ours has made blocks immutable that the other does not
-/// have yet, so the intersection is more than k blocks back and below our
-/// immutable tip. The other's server starts with a rollback to it, which our
-/// client took for a failure, and so cut off a node that was catching up from us.
+/// have yet, so there is no intersection within k. That is no failure, which
+/// would cut off a node that is catching up from us.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dugite_node_far_behind_us_keeps_its_connection() {
     let mut us = Us::with_chain(OUR_LEN, 50);
