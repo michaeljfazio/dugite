@@ -233,9 +233,17 @@ impl BlockFetchServer {
         // `MsgNoBlocks` ("The range is not in the ChainDB or it forks off more
         // than @k@ blocks back", ouroboros-consensus 5.5.0.0
         // `MiniProtocol/BlockFetch/Server.hs`). Unlike cardano-node we do not
-        // serve a range on a fork that we still have.
-        // Asked once, after the first blocks are read: a switch before that shows.
-        let end_is_on_chain = || to_hash.is_none_or(|h| block_provider.is_on_chain(&h));
+        // serve a range on a fork that we still have. Both ends are points: a hash
+        // of ours with another slot is not a block we have.
+        // Asked before anything is read, which spares the reads, and again after
+        // the first blocks are read: a switch in between shows.
+        let end_is_on_chain =
+            || to_hash.is_none_or(|h| block_provider.canonical_point_slot(&h) == Some(to_slot));
+        if !end_is_on_chain() {
+            let no_blocks = encode_message(&BlockFetchMessage::MsgNoBlocks);
+            channel.send(no_blocks).await.map_err(ProtocolError::from)?;
+            return Ok(());
+        }
 
         let mut cursor_slot = from_slot;
         // Hash of the last block emitted in the previous chunk. Because a slot
@@ -293,6 +301,9 @@ impl BlockFetchServer {
 
                 if !reached_from {
                     // Leading trim: drop same-slot siblings before `from`.
+                    if *slot > from_slot {
+                        break 'chunks; // `from` is not on our chain
+                    }
                     if Some(*hash) == from_hash {
                         reached_from = true;
                     } else {
@@ -471,6 +482,10 @@ mod tests {
                     hash: [0; 32],
                     block_number: 0,
                 })
+        }
+        fn canonical_point_slot(&self, hash: &[u8; 32]) -> Option<u64> {
+            let block = self.blocks.iter().find(|(_, h, _)| h == hash);
+            block.map(|(slot, _, _)| *slot)
         }
         fn get_next_block_after_slot(
             &self,
@@ -1009,6 +1024,8 @@ mod tests {
         left: MockBlockProvider,
         /// Whether the switch has happened. It has once the server read a block.
         switched: std::sync::atomic::AtomicBool,
+        /// How many blocks the server has read.
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl BlockProvider for SwitchedProvider {
@@ -1024,12 +1041,17 @@ mod tests {
             let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
             if switched { &self.chain } else { &self.left }.has_block(hash)
         }
+        fn canonical_point_slot(&self, hash: &[u8; 32]) -> Option<u64> {
+            let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
+            if switched { &self.chain } else { &self.left }.canonical_point_slot(hash)
+        }
         fn get_tip(&self) -> TipInfo {
             self.chain.get_tip()
         }
         fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
             self.switched
                 .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.chain.get_next_block_after_slot(after_slot)
         }
     }
@@ -1064,11 +1086,58 @@ mod tests {
                     chain: blocks(1..=5, 0),
                     left: blocks(1..=5, 100),
                     switched: switched.into(),
+                    reads: Default::default(),
                 };
                 let case = format!("{from:?} to {to:?}, switched {switched}");
                 let served = collect_range(provider, from, to).await;
                 assert_eq!(served, Vec::<Vec<u8>>::new(), "{case}");
             }
+        }
+    }
+
+    /// Both ends of a range are points, and one that is not on our chain, a block
+    /// of a fork we still have or a hash of ours with another slot, is answered
+    /// without a walk over the range.
+    #[tokio::test]
+    async fn an_end_that_is_not_our_point_costs_no_walk() {
+        let hash = |chain: u8, n: u64| {
+            let mut h = [chain; 32];
+            h[..8].copy_from_slice(&n.to_be_bytes());
+            h
+        };
+        let blocks = |chain: u8| MockBlockProvider {
+            blocks: (1..=1000)
+                .map(|n| (n * 10, hash(chain, n), make_storage_block(7, &[n as u8])))
+                .collect(),
+        };
+        let ours = |n: u64, slot: u64| Point::Specific(slot, hash(1, n));
+        let left = |n: u64| Point::Specific(n * 10, hash(2, n));
+        for (from, to, served, most_reads) in [
+            (ours(2, 20), ours(900, 9000), 899, usize::MAX),
+            // Known at the first lookup of `to`.
+            (ours(2, 20), left(900), 0, 0),
+            (ours(2, 20), ours(900, 8990), 0, 0),
+            (ours(2, 20), ours(900, 9010), 0, 0),
+            // Known at the first block past the slot of `from`.
+            (left(2), ours(900, 9000), 0, STREAM_CHUNK),
+            (ours(2, 10), ours(900, 9000), 0, STREAM_CHUNK),
+            (ours(2, 30), ours(900, 9000), 0, STREAM_CHUNK),
+        ] {
+            let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let provider = SwitchedProvider {
+                chain: blocks(1),
+                left: blocks(2),
+                switched: true.into(),
+                reads: reads.clone(),
+            };
+            let case = format!("{from:?} to {to:?}");
+            assert_eq!(
+                collect_range(provider, from, to).await.len(),
+                served,
+                "{case}"
+            );
+            let reads = reads.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(reads <= most_reads, "{case}: {reads} blocks read");
         }
     }
 

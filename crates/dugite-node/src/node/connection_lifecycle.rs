@@ -567,24 +567,27 @@ pub(crate) fn decode_fetched_block(
 ///
 /// Haskell's client compares every block with the next header it asked for and
 /// throws, which ends the connection (ouroboros-network 2.1.1.0
-/// `BlockFetch/Client.hs` L255-296): `WrongBlock` for another point, `InvalidBody`
+/// `BlockFetch/Client.hs` L253-299): `WrongBlock` for another point, `InvalidBody`
 /// when `blockMatchesHeader` fails, `TooManyBlocks`, `TooFewBlocks`.
 /// `blockMatchesHeader` fails for a block of another era, which no hash covers.
 /// Its other half, the body hash, is checked in `apply_fetched_block`, before the
 /// block is stored too.
-struct ExpectedBlocks<'a> {
+pub(super) struct ExpectedBlocks<'a> {
     left: std::slice::Iter<'a, PendingHeader>,
 }
 
 impl<'a> ExpectedBlocks<'a> {
-    fn new(headers: &'a [PendingHeader]) -> Self {
+    pub(super) fn new(headers: &'a [PendingHeader]) -> Self {
         Self {
             left: headers.iter(),
         }
     }
 
     /// The next block of the batch.
-    fn check(&mut self, block: &Block) -> Result<(), dugite_network::error::ProtocolError> {
+    pub(super) fn check(
+        &mut self,
+        block: &Block,
+    ) -> Result<(), dugite_network::error::ProtocolError> {
         let violation = |reason| dugite_network::error::ProtocolError::IntegrityViolation {
             protocol: "BlockFetch",
             reason,
@@ -614,7 +617,7 @@ impl<'a> ExpectedBlocks<'a> {
     }
 
     /// The end of a batch.
-    fn finish(&self) -> Result<(), dugite_network::error::ProtocolError> {
+    pub(super) fn finish(&self) -> Result<(), dugite_network::error::ProtocolError> {
         match self.left.len() {
             0 => Ok(()),
             missing => Err(dugite_network::error::ProtocolError::IntegrityViolation {
@@ -1055,13 +1058,12 @@ pub struct PendingHeader {
     /// estimate let nominal 8 MB ranges deliver 2×+ actual bytes and overrun
     /// the mux ingress queue).
     pub body_size: Option<u64>,
-    /// `prev_hash` from the decoded header (Shelley+), used for
-    /// chain-adjacency run splitting: two consecutive `pending_headers`
-    /// entries are only fetchable in ONE `MsgRequestRange` when the second
-    /// block's parent IS the first block (`pending_headers` is sparse
-    /// relative to the peer's chain — already-stored blocks are never
-    /// pushed). `None` for Byron / undecodable headers (adjacency unknown —
-    /// only filter-gap splitting applies).
+    /// `prev_hash` from the header, used for chain-adjacency run splitting: two
+    /// consecutive `pending_headers` entries are only fetchable in ONE
+    /// `MsgRequestRange` when the second block's parent IS the first block
+    /// (`pending_headers` is sparse relative to the peer's chain — already-stored
+    /// blocks are never pushed). `None` for undecodable headers, which start a
+    /// range of their own.
     pub prev_hash: Option<[u8; 32]>,
 }
 
@@ -1298,11 +1300,13 @@ where
             // deliver the gap blocks too, breaking the byte accounting
             // (observed live: 1.7-2x estimate, #747). Split whenever the
             // next header's declared parent is NOT the previous header in
-            // the run. Every header that decodes names its parent.
+            // the run. Every header that decodes names its parent; one that
+            // does not is asked for on its own, since a range that is not what
+            // we think it is now ends the connection (`ExpectedBlocks`).
             let adjacent = match (runs.last_mut().filter(|_| !gap), h.prev_hash) {
                 (Some(run), Some(prev)) => run.last().map(|p| p.hash == prev).unwrap_or(true),
-                (Some(_), None) => true, // unknown parent — don't split
-                (None, _) => true,       // fresh run anyway
+                (Some(_), None) => false,
+                (None, _) => true, // fresh run anyway
             };
             if gap || !adjacent {
                 runs.push(Vec::new());
@@ -8733,7 +8737,7 @@ mod fix3_blockfetch_ingress_tests {
     #[test]
     fn fetch_runs_split_at_gaps() {
         // pending: 10 headers; 3, 4 and 7 already fetched.
-        let pending: Vec<_> = (0..10).map(|i| hdr(i, Some(10_000))).collect();
+        let pending = chained(&(0..10).collect::<Vec<_>>());
         let mut fetched = std::collections::HashSet::new();
         fetched.insert(pending[3].hash);
         fetched.insert(pending[4].hash);
@@ -8753,7 +8757,7 @@ mod fix3_blockfetch_ingress_tests {
     /// No gaps → exactly one run identical to the filtered list.
     #[test]
     fn fetch_runs_single_when_contiguous() {
-        let pending: Vec<_> = (0..5).map(|i| hdr(i, Some(10_000))).collect();
+        let pending = chained(&[0, 1, 2, 3, 4]);
         let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].len(), 5);
@@ -8812,19 +8816,25 @@ mod fix3_blockfetch_ingress_tests {
         assert_eq!(runs[0].len(), 5);
     }
 
-    /// Unknown parents (Byron: prev_hash=None) never trigger adjacency
-    /// splits — filter-gap-only behaviour is preserved.
+    /// A header whose parent we cannot read may not follow the one before it, and
+    /// a range with other blocks than we expect ends the connection. (Until Byron
+    /// headers named their parent this did not split.)
     #[test]
-    fn fetch_runs_unknown_parent_no_adjacency_split() {
-        let pending: Vec<_> = (0..5).map(|i| hdr(i, Some(10_000))).collect();
+    fn fetch_runs_split_on_an_unknown_parent() {
+        let mut pending = chained(&[0, 1, 2, 3, 4]);
+        pending[2].prev_hash = None;
         let runs = select_fetch_runs(&pending, |_| false, &std::collections::HashSet::new());
-        assert_eq!(runs.len(), 1, "None prev_hash must not split runs");
+        let run_slots: Vec<Vec<u64>> = runs
+            .iter()
+            .map(|r| r.iter().map(|h| h.slot).collect())
+            .collect();
+        assert_eq!(run_slots, vec![vec![0, 1], vec![2, 3, 4]]);
     }
 
     /// chain-db-known blocks split runs exactly like fetched-hash gaps.
     #[test]
     fn fetch_runs_split_on_chain_db_known() {
-        let pending: Vec<_> = (0..6).map(|i| hdr(i, Some(10_000))).collect();
+        let pending = chained(&[0, 1, 2, 3, 4, 5]);
         let runs = select_fetch_runs(
             &pending,
             |h| h[0] == 2, // slot-2 header hash starts with 2 → "known"

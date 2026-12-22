@@ -219,3 +219,100 @@ async fn a_peer_syncs_byron_from_us() {
         }
     }
 }
+
+/// Ranges over the border between the immutable and the volatile store, on the
+/// node's own store, before and after a switch to a fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_range_is_served_from_our_chain_only() {
+    use super::fetch_test_net::{chain, Leader, TestBlock, OUR_POOL, OUR_VRF, US};
+    let old = chain(None, 10, US);
+    let fork = Leader {
+        pool: OUR_POOL + 1,
+        opcert: 1,
+        vrf: OUR_VRF,
+        salt: 1,
+    };
+    // Blocks 9 to 12, in the slots of the old 9 and 10 and the two after.
+    let new = chain(Some(&old[7]), 4, fork);
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 4).unwrap();
+    let add = |db: &mut ChainDB, b: &TestBlock| {
+        db.add_block_with_header(
+            b.hash(),
+            b.header.slot,
+            b.header.block_number,
+            b.header.prev_hash,
+            b.cbor.clone(),
+            b.header.clone(),
+        )
+        .unwrap()
+    };
+    for b in &old {
+        assert!(add(&mut db, b));
+    }
+    assert_eq!(db.flush_to_immutable().unwrap(), 6);
+    db.persist().unwrap();
+    let db = Arc::new(RwLock::new(db));
+
+    let served = |from: Point, to: Point| {
+        let db = db.clone();
+        async move { fetch(&db, from, to).await }
+    };
+    let bytes = |blocks: &[TestBlock]| Some(blocks.iter().map(|b| b.cbor.clone()).collect());
+    // Block 6 is the last immutable one.
+    for (from, to) in [(0, 9), (5, 6), (4, 5), (6, 7), (5, 5), (6, 6)] {
+        assert_eq!(
+            served(old[from].point(), old[to].point()).await,
+            bytes(&old[from..=to]),
+            "blocks {} to {}",
+            from + 1,
+            to + 1
+        );
+    }
+    // A hash of ours with a slot that is not its own, on either side of the border.
+    let moved = |b: &TestBlock, slot: u64| point(slot, &b.hash());
+    for b in [&old[2], &old[7]] {
+        for slot in [b.slot() - 1, b.slot() + 1] {
+            assert_eq!(served(old[0].point(), moved(b, slot)).await, None);
+            assert_eq!(served(moved(b, slot), old[9].point()).await, None);
+        }
+    }
+
+    {
+        let mut db = db.write().await;
+        for b in &new {
+            assert!(!add(&mut db, b), "a fork");
+        }
+        db.switch_to_fork(&new[3].hash(), false).expect("a switch");
+        assert!(
+            db.has_block(&old[9].hash()),
+            "the old chain is still stored"
+        );
+    }
+    let ours: Vec<TestBlock> = old[..8].iter().chain(&new).cloned().collect();
+    for (from, to) in [(0, 11), (4, 8), (7, 8), (8, 11)] {
+        assert_eq!(
+            served(ours[from].point(), ours[to].point()).await,
+            bytes(&ours[from..=to]),
+            "blocks {} to {} after the switch",
+            from + 1,
+            to + 1
+        );
+    }
+    for (from, to) in [
+        (&old[4], &old[9]),
+        (&old[7], &old[8]),
+        (&old[8], &old[9]),
+        (&old[8], &new[3]),
+        (&old[9], &new[3]),
+        (&new[0], &old[9]),
+    ] {
+        assert_eq!(
+            served(from.point(), to.point()).await,
+            None,
+            "block {} to block {}, an end on the chain we left",
+            from.number(),
+            to.number()
+        );
+    }
+}

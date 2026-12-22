@@ -2,7 +2,7 @@
 //!
 //! cardano-node compares each block with the header it asked for and ends the
 //! connection when they differ (ouroboros-network 2.1.1.0 `BlockFetch/Client.hs`
-//! L255-296: `WrongBlock`, `InvalidBody`, `TooFewBlocks`, `TooManyBlocks`). The
+//! L253-299: `WrongBlock`, `InvalidBody`, `TooFewBlocks`, `TooManyBlocks`). The
 //! era is part of that comparison (`blockMatchesHeader`, ouroboros-consensus
 //! 5.5.0.0 `HardFork/Combinator/Block.hs` L62-71): the header hash does not cover
 //! it, so another peer's honest copy would count as stored already.
@@ -169,4 +169,187 @@ async fn too_many_blocks_are_refused() {
         batch(&more)
     })
     .await;
+}
+
+/// Our check against real blocks of every era: it must take each block for the
+/// header that a cardano-node, or we, send for it.
+mod every_era {
+    use super::super::connection_lifecycle::{
+        decode_fetched_block, select_fetch_runs, ExpectedBlocks, PendingHeader,
+    };
+    use super::super::sync::{
+        extract_hash_from_header, extract_header_fetch_info,
+        extract_slot_block_no_from_wrapped_header,
+    };
+    use dugite_network::protocol::chainsync::server::extract_header_for_chainsync;
+    use dugite_primitives::block::Block;
+    use dugite_primitives::era::Era;
+
+    const BYRON_EPOCH_SLOTS: u64 = 21_600;
+
+    /// Stored blocks around every era change of preprod up to Conway, in order:
+    /// each even one is the last of its era, the odd one after it its child.
+    fn era_changes() -> Vec<Vec<u8>> {
+        include_str!("../../tests/fixtures/preprod_era_changes/preprod_era_changes.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(|l| hex::decode(l.rsplit(' ').next().unwrap()).unwrap())
+            .collect()
+    }
+
+    /// No chain has a Dijkstra block yet: cardano-node's golden header, and an
+    /// empty body.
+    fn dijkstra_block() -> Vec<u8> {
+        let golden =
+            include_str!("../../../dugite-network/tests/fixtures/cardano_node_headers.txt");
+        let line = golden.lines().find(|l| l.starts_with("Dijkstra ")).unwrap();
+        let wire = hex::decode(line.rsplit(' ').next().unwrap()).unwrap();
+        let mut d = minicbor::Decoder::new(&wire);
+        d.array().unwrap();
+        d.u64().unwrap();
+        d.tag().unwrap();
+        let header = d.bytes().unwrap();
+        [&[0x82, 8, 0x85], header, &[0x80, 0x80, 0xa0, 0x80]].concat()
+    }
+
+    /// Stored blocks of an era. A new era needs its own.
+    fn blocks_of(era: Era) -> Vec<Vec<u8>> {
+        let tagged = |tag: u8| -> Vec<Vec<u8>> {
+            era_changes().into_iter().filter(|b| b[1] == tag).collect()
+        };
+        match era {
+            Era::Byron => super::super::block_no_tests::preprod_byron_era(),
+            Era::Shelley => tagged(2),
+            Era::Allegra => tagged(3),
+            Era::Mary => tagged(4),
+            Era::Alonzo => tagged(5),
+            Era::Babbage => tagged(6),
+            Era::Conway => tagged(7),
+            Era::Dijkstra => vec![dijkstra_block()],
+        }
+    }
+
+    /// The header as cardano-node sends it (`dugite-network`'s
+    /// `served_header_forms.rs` has its golden files), with the HFC index `index`.
+    fn cardano_node_header(era: Era, index: u8, block: &[u8]) -> Vec<u8> {
+        let (start, end) = dugite_serialization::block_header_span(block).unwrap();
+        let mut wire = Vec::new();
+        let mut enc = minicbor::Encoder::new(&mut wire);
+        enc.array(2).unwrap().u8(index).unwrap();
+        if era == Era::Byron {
+            enc.array(2).unwrap().array(2).unwrap();
+            enc.u8(block[1]).unwrap().u64(block.len() as u64).unwrap();
+        }
+        enc.tag(minicbor::data::Tag::new(24)).unwrap();
+        enc.bytes(&block[start..end]).unwrap();
+        wire
+    }
+
+    fn hfc_index(era: Era) -> u8 {
+        match era {
+            Era::Byron => 0,
+            Era::Shelley => 1,
+            Era::Allegra => 2,
+            Era::Mary => 3,
+            Era::Alonzo => 4,
+            Era::Babbage => 5,
+            Era::Conway => 6,
+            Era::Dijkstra => 7,
+        }
+    }
+
+    /// What the ChainSync client keeps of a header.
+    fn pending(header_cbor: Vec<u8>) -> PendingHeader {
+        let (slot, _) = extract_slot_block_no_from_wrapped_header(&header_cbor, BYRON_EPOCH_SLOTS)
+            .expect("the client reads the slot");
+        let (body_size, prev_hash) = extract_header_fetch_info(&header_cbor);
+        PendingHeader {
+            slot,
+            hash: extract_hash_from_header(&header_cbor),
+            header_cbor,
+            body_size,
+            prev_hash,
+        }
+    }
+
+    fn decode(stored: &[u8]) -> Block {
+        decode_fetched_block(stored, BYRON_EPOCH_SLOTS).expect("a stored block decodes")
+    }
+
+    #[test]
+    fn a_block_of_any_era_matches_its_header() {
+        let eras: Vec<Era> = (0..).map_while(Era::from_era_index).collect();
+        assert_eq!(eras.len(), 8, "a new era goes into this table");
+        for era in eras {
+            let index = hfc_index(era);
+            assert!(!blocks_of(era).is_empty(), "{era:?}");
+            for (i, stored) in blocks_of(era).iter().enumerate() {
+                let case = format!("{era:?}, block {i}");
+                let block = decode(stored);
+                assert_eq!(block.era, era, "{case}");
+                let theirs = cardano_node_header(era, index, stored);
+                let ours = extract_header_for_chainsync(stored).unwrap();
+                assert_eq!(hex::encode(&ours), hex::encode(&theirs), "{case}");
+
+                let header = [pending(ours)];
+                assert_eq!(header[0].slot, block.slot().0, "{case}");
+                assert_eq!(&header[0].hash, block.hash().as_bytes(), "{case}");
+                assert_eq!(
+                    header[0].prev_hash,
+                    Some(*block.prev_hash().as_bytes()),
+                    "{case}"
+                );
+                let mut expected = ExpectedBlocks::new(&header);
+                assert!(expected.finish().is_err(), "{case}: nothing came yet");
+                expected
+                    .check(&block)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                expected.finish().unwrap_or_else(|e| panic!("{case}: {e}"));
+
+                // The same header, said to be of a neighbouring era.
+                for other in [index.wrapping_sub(1), index + 1] {
+                    let mut relabelled = header[0].clone();
+                    relabelled.header_cbor[1] = other;
+                    assert!(
+                        ExpectedBlocks::new(&[relabelled]).check(&block).is_err(),
+                        "{case}, as era index {other}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One range over an era change: the last block of an era and the first one of
+    /// the next, and all of Byron with the first Shelley block.
+    #[test]
+    fn a_range_over_an_era_change_is_taken() {
+        let changes = era_changes();
+        assert_eq!(changes.len(), 12);
+        let mut ranges: Vec<Vec<Vec<u8>>> = changes.chunks(2).map(<[_]>::to_vec).collect();
+        let mut byron = blocks_of(Era::Byron);
+        assert_eq!(byron.last(), changes.first(), "the last Byron block");
+        byron.push(changes[1].clone());
+        ranges.push(byron);
+        for stored in ranges {
+            let headers: Vec<PendingHeader> = stored
+                .iter()
+                .map(|b| pending(extract_header_for_chainsync(b).unwrap()))
+                .collect();
+            let blocks: Vec<Block> = stored.iter().map(|b| decode(b)).collect();
+            let [.., last, first] = &blocks[..] else {
+                panic!("two blocks");
+            };
+            assert_ne!(last.era, first.era);
+            let case = format!("{:?} to {:?}", last.era, first.era);
+            let runs = select_fetch_runs(&headers, |_| false, &Default::default());
+            assert_eq!(runs.len(), 1, "{case}: one range");
+            let mut expected = ExpectedBlocks::new(&runs[0]);
+            for block in &blocks {
+                expected
+                    .check(block)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+            }
+            expected.finish().unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+    }
 }

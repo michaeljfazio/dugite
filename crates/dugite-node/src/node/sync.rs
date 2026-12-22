@@ -2882,17 +2882,11 @@ pub(super) fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
     arr
 }
 
-/// Extract the DECLARED block body size from a wrapped ChainSync header.
-///
-/// Shelley+ headers carry `block_body_size`; Byron headers do not (the
-/// wrapped-header decoder rejects Byron era tags), and malformed headers
-/// return `None` — both fall back to the adaptive average estimate in the
-/// BlockFetch range builder. Used for exact in-flight byte accounting
-/// (#747), mirroring Haskell's `blockFetchSize` which schedules fetch
-/// ranges from header-declared sizes rather than estimates.
 /// Extract `(declared body size, prev_hash)` from a wrapped ChainSync header
 /// in ONE decode (both feed BlockFetch range planning, #747):
-/// - `body_size` → exact per-range byte accounting;
+/// - `body_size` → exact per-range byte accounting, as Haskell's `blockFetchSize`;
+///   `None` for Byron, whose headers have no `block_body_size`, and for malformed
+///   headers: the range builder then takes its adaptive average;
 /// - `prev_hash` → chain-adjacency run splitting. `pending_headers` can be
 ///   SPARSE relative to the peer's chain (headers whose block is already in
 ///   the ChainDB are never pushed — common right after a CSJ dynamo rotation
@@ -2900,7 +2894,7 @@ pub(super) fn extract_hash_from_header(header_cbor: &[u8]) -> [u8; 32] {
 ///   not necessarily consecutive blocks; a `MsgRequestRange` spanning such a
 ///   hidden gap makes the peer deliver the gap blocks too, blowing the byte
 ///   budget (observed live: ranges delivering 1.7-2x their estimate).
-fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Option<[u8; 32]>) {
+pub(super) fn extract_header_fetch_info(header_cbor: &[u8]) -> (Option<u64>, Option<[u8; 32]>) {
     match dugite_serialization::decode_wire_wrapped_block_header(header_cbor) {
         Ok(h) => {
             let mut prev = [0u8; 32];
@@ -3239,7 +3233,7 @@ fn extract_slot_from_wrapped_header(header_cbor: &[u8], byron_epoch_length: u64)
 /// - Byron main: `consensus_data = [[epoch, rel_slot], issuer,
 ///   [difficulty], sig]` — `difficulty` is the Byron chain length.
 /// - Byron EBB: `consensus_data = [epoch, [difficulty]]`.
-fn extract_slot_block_no_from_wrapped_header(
+pub(super) fn extract_slot_block_no_from_wrapped_header(
     header_cbor: &[u8],
     byron_epoch_length: u64,
 ) -> Option<(u64, u64)> {
@@ -6138,7 +6132,7 @@ pub async fn chainsync_client_task(
                         let new_pending = if !already_have {
                             // Header-declared body size (exact range byte-accounting)
                             // + prev_hash (chain-adjacency run splitting), one decode.
-                            // (None, None) for Byron / undecodable headers.
+                            // Byron has no size, an undecodable header neither.
                             let (body_size, prev_hash) = extract_header_fetch_info(&header);
                             Some(PendingHeader {
                                 slot,

@@ -7787,8 +7787,8 @@ impl Node {
     /// BlockFetch client checks `blockMatchesHeader` on receipt, so a
     /// substituted body never reaches chain selection and never enters the
     /// invalid-block set. When the body is not proven bound to the header
-    /// (a Byron block, whose body proof dugite does not check, or a body that
-    /// failed the check), caching the hash would let a peer that serves a
+    /// (a Byron boundary block, which has no body proof, or a body that failed
+    /// the check), caching the hash would let a peer that serves a
     /// corrupted body for an honest header blacklist the honest block. Then
     /// the chain is truncated and the peer punished, but the hash stays
     /// adoptable from another peer.
@@ -9622,7 +9622,8 @@ impl Node {
         // `body_bound_to_header` records whether the check ran and passed. Only
         // then is a ledger failure a property of the block the header hash
         // names, and only then may that hash go into the invalid-block cache
-        // (see `reject_invalid_peer_block`). Byron bodies are not checked.
+        // (see `reject_invalid_peer_block`). A Byron main block is checked against
+        // its body proof below; a boundary block has none.
         let mut body_bound_to_header = false;
         if block.era.is_shelley_based() {
             if let Some(raw_cbor) = block.raw_cbor.as_deref() {
