@@ -1926,6 +1926,36 @@ mod tests {
         }
     }
 
+    /// The secondary index of the last chunk can be written but not read: an append must
+    /// not take it for an empty one and start it over.
+    #[cfg(unix)]
+    #[test]
+    fn a_secondary_index_that_can_only_be_written_is_not_started_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, chain) = stored_until(LEN - 1);
+        let mut db = open(dir.path()).unwrap();
+        let file = chunk_file(dir.path(), 4, "secondary");
+        let before = std::fs::read(&file).unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o200);
+        if std::fs::read(&file).is_ok() {
+            eprintln!("not tested: this user (root?) reads files without permission");
+            return;
+        }
+        let next = &chain[LEN - 1];
+        let refused = db.append_block(next.slot, LEN as u64, &next.hash, &next.cbor, false);
+        mode(0o600);
+        assert!(refused.is_err());
+        assert!(std::fs::read(&file).unwrap() == before, "left alone");
+        db.append_block(next.slot, LEN as u64, &next.hash, &next.cbor, false)
+            .unwrap();
+        db.flush().unwrap();
+        drop(db);
+        assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
+    }
+
     /// The first block must follow the genesis of the configured network. If not,
     /// this is another network's database: it is refused and left alone.
     #[test]
