@@ -551,6 +551,37 @@ async fn a_refusal_by_the_ledger_is_compared_on_every_path() {
     }
 }
 
+/// The ledger refuses a block before any session brings its header: the header is
+/// compared when it comes, whatever the check says of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_before_the_header_comes_is_compared() {
+    let (h, tip, _) = node().await;
+    let m = h.node.metrics.clone();
+    let queue = h.node.header_shadow.without_thread();
+    let good = chain(&h, tip, 2, 1).await.remove(0).1;
+    let forged = sibling(&good, 1);
+    for header in [&good, &forged] {
+        h.node.header_shadow.refused_by_ledger(
+            header_of(header).header_hash,
+            Era::Conway,
+            &ConsensusError::InvalidKesSignature,
+        );
+    }
+    let mut peer = session(&h, &at(tip));
+    send(&mut peer, &good);
+    peer.anchor(&at(tip));
+    send(&mut peer, &forged);
+    assert_eq!(alarms(&m), (0, 0, 0), "control: nothing is judged yet");
+    queue.run();
+    assert_eq!(counted(&m), [("accepted", 1), ("refused", 1)]);
+    assert_eq!(
+        alarms(&m),
+        (0, 1, 0),
+        "the ledger refused what was accepted"
+    );
+    assert_eq!(read(&m.header_check_confirmed_total), 1);
+}
+
 #[derive(Clone, Default)]
 struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
@@ -565,6 +596,22 @@ impl std::io::Write for Log {
 }
 
 impl Log {
+    /// Collect what this thread logs from `INFO` on, until the guard is dropped.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let to = log.clone();
+        crate::test_log::keep_callsites_live();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || to.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        (log, guard)
+    }
+
     fn take(&self) -> String {
         String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
     }
@@ -582,17 +629,7 @@ async fn a_refusal_that_decides_nothing_is_not_logged_as_a_warning() {
     let (h, tip, slot) = node().await;
     let m = h.node.metrics.clone();
     let queue = h.node.header_shadow.without_thread();
-    let log = Log::default();
-    let to = log.clone();
-    crate::test_log::keep_callsites_live();
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::fmt()
-            .with_writer(move || to.clone())
-            .with_ansi(false)
-            .with_max_level(tracing::Level::INFO)
-            .finish(),
-    );
-    tracing::callsite::rebuild_interest_cache();
+    let (log, _guard) = Log::start();
 
     /// Sign the certificate again with the cold key made from `seed`.
     fn certify(hd: &mut BlockHeader, seed: u8) {
@@ -935,9 +972,18 @@ async fn a_stored_block_that_cannot_be_read_is_not_missing() {
         );
     }
 
+    let (log, guard) = Log::start();
     h.node
         .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), vec![hash])
         .await;
+    drop(guard);
+    let log = log.take();
+    assert!(
+        log.contains("a stored block cannot be read")
+            && !log.contains("is not in the ChainDB")
+            && !log.contains("does not decode"),
+        "the replay took it for unreadable, not for missing: {log}"
+    );
     assert_eq!(h.ledger_tip_point().await, at(tip), "not applied");
     assert!(
         h.node.chain_db.read().await.has_block(&hash),

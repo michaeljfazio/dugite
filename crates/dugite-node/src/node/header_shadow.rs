@@ -72,6 +72,10 @@ pub(super) const QUEUE: usize = 256;
 /// blocks: more than a peer can be ahead of it on an honest chain (`3k/f` slots).
 pub(super) const HELD: usize = 8_192;
 
+/// Headers the ledger refused before a session brought them that are remembered.
+/// Each cost its sender a block the ledger had to look at.
+const REFUSED_EARLY: usize = 1_024;
+
 /// Our own chain, as far as judging a header needs it.
 struct OwnChain {
     clock: HeaderClock,
@@ -160,6 +164,22 @@ impl Entry {
 
 type Verdicts = HashMap<HeaderId, Entry>;
 
+/// The headers the ledger refused while no session held them, the oldest first.
+#[derive(Default)]
+struct RefusedEarly(VecDeque<HeaderId>);
+
+impl RefusedEarly {
+    fn add(&mut self, id: HeaderId) {
+        if self.0.contains(&id) {
+            return;
+        }
+        if self.0.len() == REFUSED_EARLY {
+            self.0.pop_front();
+        }
+        self.0.push_back(id);
+    }
+}
+
 struct Job {
     id: HeaderId,
     slot: SlotNo,
@@ -196,6 +216,8 @@ enum Unmeasured {
 struct Shared {
     own: ArcSwapOption<OwnChain>,
     verdicts: parking_lot::Mutex<Verdicts>,
+    /// Locked after `verdicts`, and only while that is held.
+    refused_early: parking_lot::Mutex<RefusedEarly>,
     metrics: Arc<NodeMetrics>,
 }
 
@@ -218,12 +240,20 @@ impl Shared {
             slot,
             accepted: false,
             refused: None,
-            ledger: self
+            ledger: if self
                 .own
                 .load()
                 .as_ref()
                 .is_some_and(|own| own.applied(&id, slot))
-                .then_some(Ledger::Applied),
+            {
+                Some(Ledger::Applied)
+            } else {
+                self.refused_early
+                    .lock()
+                    .0
+                    .contains(&id)
+                    .then_some(Ledger::Refused)
+            },
             confirmed: false,
             alarmed: false,
             holders: 0,
@@ -301,6 +331,7 @@ impl HeaderShadow {
             shared: Arc::new(Shared {
                 own: ArcSwapOption::empty(),
                 verdicts: parking_lot::Mutex::default(),
+                refused_early: parking_lot::Mutex::default(),
                 metrics,
             }),
             queue: OnceLock::new(),
@@ -372,9 +403,12 @@ impl HeaderShadow {
             return;
         }
         let id = (hash, era);
-        if let Some(entry) = self.shared.verdicts.lock().get_mut(&id) {
+        let mut verdicts = self.shared.verdicts.lock();
+        if let Some(entry) = verdicts.get_mut(&id) {
             entry.ledger = Some(Ledger::Refused);
             entry.settle(&id, &self.shared.metrics);
+        } else {
+            self.shared.refused_early.lock().add(id);
         }
     }
 
@@ -774,5 +808,84 @@ impl PeerShadow {
 impl Drop for PeerShadow {
     fn drop(&mut self) {
         self.shadow.shared.release(self.held.drain(..));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two sessions can judge one header from different points of our chain, so an
+    /// accepted header can be refused as well. The refusal is an alarm when the
+    /// ledger applies the block, and the acceptance one when it refuses it: one
+    /// alarm a header, whichever comes first.
+    #[test]
+    fn a_header_both_accepted_and_refused_is_one_alarm() {
+        let peer = "127.0.0.1:1".parse().unwrap();
+        let slot = SlotNo(7);
+        for ledger in [Ledger::Applied, Ledger::Refused] {
+            for order in [
+                [0, 1, 2],
+                [0, 2, 1],
+                [1, 0, 2],
+                [1, 2, 0],
+                [2, 0, 1],
+                [2, 1, 0],
+            ] {
+                let metrics = Arc::new(NodeMetrics::new());
+                let shadow = HeaderShadow::new(metrics.clone());
+                let id = (Hash32::from_bytes([9; 32]), Era::Conway);
+                let mut verdicts = shadow.shared.verdicts.lock();
+                let entry = shadow.shared.hold(&mut verdicts, id, slot);
+                for step in order {
+                    match step {
+                        0 => {
+                            entry.accepted = true;
+                            entry.settle(&id, &metrics);
+                        }
+                        1 => shadow.shared.refuse(
+                            peer,
+                            slot,
+                            &id,
+                            &ConsensusError::InvalidKesSignature,
+                            Some(&mut *entry),
+                        ),
+                        _ => {
+                            entry.ledger = Some(ledger);
+                            entry.settle(&id, &metrics);
+                        }
+                    }
+                }
+                let alarms = (
+                    metrics
+                        .header_check_false_refusals_total
+                        .load(Ordering::Relaxed),
+                    metrics.header_check_missed_total.load(Ordering::Relaxed),
+                );
+                let expected = if ledger == Ledger::Applied {
+                    (1, 0)
+                } else {
+                    (0, 1)
+                };
+                assert_eq!(alarms, expected, "{ledger:?} {order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_newest_early_refusals_are_remembered() {
+        let id = |n: usize| {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            (Hash32::from_bytes(hash), Era::Conway)
+        };
+        let mut early = RefusedEarly::default();
+        for n in 0..=REFUSED_EARLY {
+            early.add(id(n));
+            early.add(id(n));
+        }
+        assert_eq!(early.0.len(), REFUSED_EARLY);
+        assert!(!early.0.contains(&id(0)));
+        assert!(early.0.contains(&id(1)) && early.0.contains(&id(REFUSED_EARLY)));
     }
 }
