@@ -177,6 +177,18 @@ pub(super) struct Harness {
     pub(super) dir: tempfile::TempDir,
 }
 
+thread_local! {
+    static VOLATILE_RETAIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Every node the calling test builds from here on, restarted ones included,
+/// keeps `blocks` blocks volatile. It stands in for `DUGITE_VOLATILE_RETAIN`,
+/// which is process-wide: `cargo test` and `cargo llvm-cov` run a crate's tests
+/// as threads of one process.
+pub(super) fn retain_volatile_blocks(blocks: u64) {
+    VOLATILE_RETAIN.set(Some(blocks));
+}
+
 /// `Node::new` on the database in `dir`, as the harness builds it.
 pub(super) fn build_node(dir: &std::path::Path, storage: dugite_storage::StorageConfig) -> Node {
     try_build_node(dir, storage).expect("Node::new on a temp database")
@@ -227,7 +239,7 @@ pub(super) fn try_build_node_with_credentials(
         Some([vrf, kes, opcert]) => [Some(vrf), Some(kes), Some(opcert)],
         None => [None, None, None],
     };
-    Node::new(NodeArgs {
+    let mut node = Node::new(NodeArgs {
         config,
         topology: Topology::default(),
         topology_path: dir.join("topology.json"),
@@ -254,7 +266,9 @@ pub(super) fn try_build_node_with_credentials(
         storage_config: storage,
         consensus_mode: "praos".into(),
         log_handle: None,
-    })
+    })?;
+    node.volatile_retain_override = VOLATILE_RETAIN.get();
+    Ok(node)
 }
 
 impl Harness {

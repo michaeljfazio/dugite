@@ -311,3 +311,31 @@ fn no_committed_seed_exceeds_its_targets_max_len() {
         violations.join("\n")
     );
 }
+
+/// A libFuzzer harness run as a test target fuzzes until it finds a crash, so
+/// a plain `cargo test` in `fuzz/` must not select one (#1743). `--bins` and
+/// `--all-targets` select every bin whatever this flag says.
+#[test]
+fn no_fuzz_bin_is_a_test_target() {
+    let manifest = std::fs::read_to_string(repo_root().join("fuzz/Cargo.toml"))
+        .expect("fuzz/Cargo.toml is readable");
+    let bins: Vec<&str> = manifest
+        .split("\n[")
+        .filter(|table| table.starts_with("[bin]]"))
+        .collect();
+    assert!(
+        !bins.is_empty(),
+        "no [[bin]] table found in fuzz/Cargo.toml"
+    );
+
+    let selectable: Vec<&str> = bins
+        .iter()
+        .filter(|table| !table.lines().any(|l| l.trim() == "test = false"))
+        .filter_map(|table| table.lines().find(|l| l.starts_with("name = ")))
+        .collect();
+    assert!(
+        selectable.is_empty(),
+        "these fuzz bins need `test = false`:\n{}",
+        selectable.join("\n")
+    );
+}
