@@ -8970,6 +8970,15 @@ impl Node {
                                     &rollback_point,
                                 )
                                 .await;
+                                // Report the peer that delivered these bytes. A node
+                                // checks a header before it offers it (Haskell's
+                                // ChainSync client, `checkValid`), so an honest one
+                                // never relays this. The ledger arm below does not
+                                // report: with diffusion pipelining an honest node may
+                                // pass on a block whose BODY proves invalid
+                                // (ouroboros-consensus 5.5.0.0, `BlockFetch/
+                                // ClientInterface.hs` L218-226).
+                                self.report_stored_block_peer(&fork_block, &cbor);
                                 abandoned = true;
                                 break;
                             }
