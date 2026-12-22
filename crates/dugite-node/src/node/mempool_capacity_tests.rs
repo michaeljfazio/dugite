@@ -486,6 +486,41 @@ async fn reference_script_bytes_are_charged_against_the_conway_capacity() {
     }
 }
 
+/// The forger's selection stops at the per-block reference-script limit (1 MiB from Conway:
+/// `blockCapacityConwayMeasure`, ouroboros-consensus `Shelley/Ledger/Mempool.hs` L739-753). A
+/// pool holds two blocks' worth, so ten admitted txs each referencing a 200 KiB script are
+/// 2 048 000 bytes: a block of all ten is refused with `BodyRefScriptsSizeTooBig`, and the pool
+/// stayed as it was, so every slot this node led was lost while they were pooled (#1889).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pool_past_one_mib_of_reference_scripts_forges_a_block_that_applies() {
+    use super::forge_snapshot::tests::{forge_and_apply, with_tip_in_epoch_4};
+
+    let p = params();
+    let mut ls = ledger_with_funds(10, 1, 200 * 1024, &p);
+    let slot = with_tip_in_epoch_4(&mut ls);
+    let f = fixture(ls);
+    let shape = Shape {
+        fee: 10_000_000,
+        ex_units: None,
+        reference_inputs: 1,
+        datum_len: 0,
+    };
+    for i in 0..10 {
+        f.submit_n2c(&tx_bytes(i, shape, &p)).expect("fits");
+    }
+    assert_eq!(f.mempool.total_ref_scripts_bytes(), 10 * 200 * 1024);
+
+    let ls = f.validator.ledger.read().await;
+    let (forged, verdict) = forge_and_apply(&f.mempool, &ls, slot);
+    verdict.expect("the node's own ledger applies the block it forged");
+    assert_eq!(
+        forged,
+        f.mempool.tx_hashes_ordered()[..5],
+        "the longest FIFO prefix within 1 MiB: 5 x 200 KiB"
+    );
+    assert_eq!(f.mempool.len(), 10, "selection does not evict");
+}
+
 /// Everything an observer can read of the pool: its txs in order, byte for byte, and its measure.
 pub(super) fn pool_snapshot(mempool: &Mempool) -> (Vec<Option<Vec<u8>>>, TxMeasure, usize) {
     let txs = mempool

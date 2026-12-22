@@ -29,8 +29,9 @@ fn filtered_selection_skips_refused_txs_without_removing_them() {
         .collect();
     let refused = hashes[0];
     // Budget for exactly two txs: the refused one must not eat into it.
-    let got =
-        mempool.get_txs_for_block_filtered(10, 200, u64::MAX, u64::MAX, |tx| tx.hash != refused);
+    let got = mempool.get_txs_for_block_filtered(10, 200, u64::MAX, u64::MAX, u64::MAX, |tx| {
+        (tx.hash != refused).then_some(0)
+    });
     let got: Vec<_> = got.iter().map(|t| t.hash).collect();
     assert_eq!(got, vec![hashes[1], hashes[2]]);
     assert!(mempool.contains(&refused), "the pool is not modified");
@@ -56,4 +57,30 @@ fn the_ttl_guard_of_the_unfiltered_selection_is_unchanged() {
         Some(dugite_primitives::time::SlotNo(50)),
     );
     assert_eq!(got.iter().map(|t| t.hash).collect::<Vec<_>>(), vec![lh]);
+}
+
+/// The reference-script budget ends the selection at the first tx that does not fit (a strict
+/// prefix: a later, smaller one is not taken), and a total equal to the budget fits.
+#[test]
+fn the_reference_script_budget_ends_the_selection() {
+    let mempool = Mempool::new(MempoolConfig::default());
+    let hashes: Vec<_> = (1u8..=4)
+        .map(|t| {
+            let tx = tx(t);
+            let h = tx.hash;
+            mempool.add_tx(h, tx, 100).unwrap();
+            h
+        })
+        .collect();
+    let charge = |tx: &Transaction| Some([60u64, 40, 50, 0][tx.hash.as_bytes()[0] as usize - 1]);
+    let select = |max| -> Vec<_> {
+        mempool
+            .get_txs_for_block_filtered(10, 1_000, u64::MAX, u64::MAX, max, charge)
+            .iter()
+            .map(|t| t.hash)
+            .collect()
+    };
+    assert_eq!(select(100), hashes[..2]);
+    assert_eq!(select(99), hashes[..1]);
+    assert_eq!(select(150), hashes);
 }
