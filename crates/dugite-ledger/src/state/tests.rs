@@ -23195,8 +23195,8 @@ mod gov_import {
     use super::*;
     use dugite_serialization::haskell_snapshot::govstate::{HaskellCommittee, HaskellGovRoots};
     use dugite_serialization::haskell_snapshot::types::{
-        HaskellDRepPulsingState, HaskellDRepState, HaskellEnactState, HaskellGovActionId,
-        HaskellGovActionState, HaskellLedgerState,
+        HaskellAccountState, HaskellDRepPulsingState, HaskellDRepState, HaskellEnactState,
+        HaskellGovActionId, HaskellGovActionState, HaskellLedgerState,
     };
 
     /// The epoch the imported snapshot is in. `epoch_length` is 1000 and the
@@ -23395,6 +23395,16 @@ mod gov_import {
         );
     }
 
+    /// A registered account in an imported `dsAccounts`.
+    fn account(pool: Option<Hash28>) -> HaskellAccountState {
+        HaskellAccountState {
+            balance: 0,
+            deposit: 2_000_000,
+            pool_delegation: pool,
+            drep_delegation: None,
+        }
+    }
+
     /// #1762, on real bytes: `psPoolDistr` of a completed Haskell pulser already
     /// holds the proposal deposits (`finishDRepPulser`, `DRepPulser.hs` L398). The
     /// import takes it as it is: adding the deposits again, or rebuilding it from
@@ -23407,11 +23417,16 @@ mod gov_import {
         let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
         let wire = gov.drep_pulsing.as_ref().unwrap().ps_pool_distr.clone();
         assert!(wire.len() > 1, "the fixture's pulser carries pools");
-        // A live proposal whose return account is registered and delegated to one
-        // of those pools: the shape in which a second addition would show.
+        // The imported state holds a proposal whose return account is registered and
+        // delegated to one of those pools: the shape in which a second addition shows.
         let proposal = gov.drep_pulsing.as_ref().unwrap().ps_proposals[0].clone();
         assert!(proposal.procedure.deposit.0 > 0);
-        let account = crate::eras::common::reward_account_to_hash(&proposal.procedure.return_addr);
+        let addr = &proposal.procedure.return_addr;
+        let ret = (
+            u8::from(addr[0] & 0x10 != 0),
+            Hash28::from_bytes(addr[1..29].try_into().unwrap()),
+        );
+        let staker = (0u8, Hash28::from_bytes([0x5A; 28]));
 
         let mut hs = base_hs();
         hs.epoch = EpochNo(1259);
@@ -23419,9 +23434,15 @@ mod gov_import {
         hs.new_epoch_state.cur_pparams = gov.cur_pparams.clone();
         hs.new_epoch_state.prev_pparams = gov.prev_pparams.clone();
         hs.new_epoch_state.gov_state = gov;
-        let mut state = LedgerState::from_haskell_snapshot(&hs);
-        state.certs.reward_accounts.insert(account, Lovelace(0));
-        state.certs.delegations.insert(account, wire[0].0);
+        let accounts = &mut hs.new_epoch_state.cert_state.dstate.accounts;
+        accounts.insert(ret, account(Some(wire[0].0)));
+        let mark = &mut hs.new_epoch_state.snapshots.mark;
+        mark.stake.insert(staker, 1);
+        mark.delegations.insert(staker, wire[0].0);
+        let state = LedgerState::from_haskell_snapshot(&hs);
+        let key = crate::eras::common::reward_account_to_hash(addr);
+        assert!(state.certs.reward_accounts.contains_key(&key));
+        assert_eq!(state.certs.delegations.get(&key), Some(&wire[0].0));
 
         let frozen = &state
             .gov
@@ -23434,6 +23455,29 @@ mod gov_import {
         want.sort();
         assert_eq!(got, want);
         assert_eq!(frozen.total, wire.iter().map(|(_, s)| s).sum::<u64>());
+    }
+
+    /// The imported total keeps the 1 lovelace `nonZeroOr 1` seeds it with when the
+    /// mark has no active stake, on top of the deposits, as a boundary dugite
+    /// processed itself does.
+    #[test]
+    fn the_imported_total_keeps_its_seed_without_active_stake() {
+        let pool = Hash28::from_bytes([0x61; 28]);
+        let staker = (0u8, Hash28::from_bytes([0x5A; 28]));
+        for (stake, total) in [(0, 101), (30, 130)] {
+            let mut pulser = pulser_enacting_param_change(4321);
+            pulser.ps_pool_distr = vec![(pool, stake + 100)];
+            let mut hs = base_hs();
+            hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser);
+            if stake > 0 {
+                let mark = &mut hs.new_epoch_state.snapshots.mark;
+                mark.stake.insert(staker, stake);
+                mark.delegations.insert(staker, pool);
+            }
+            let state = LedgerState::from_haskell_snapshot(&hs);
+            let frozen = &state.gov.governance.pulsing_snapshot().unwrap().pool_distr;
+            assert_eq!(frozen.total, total, "active stake {stake}");
+        }
     }
 
     /// #1133: each `FuturePParams` arm survives the import, and the consumer
@@ -24030,6 +24074,76 @@ mod gov_import_forest {
             .unwrap()
             .children
             .contains(&id(0xA3)));
+    }
+
+    /// #1762: the first boundary after an import builds its own distribution, from the
+    /// new mark and the imported proposals and accounts. The deposits count once, and
+    /// nothing of the imported `psPoolDistr` is carried over.
+    #[test]
+    fn the_first_boundary_after_an_import_counts_each_deposit_once() {
+        use dugite_serialization::haskell_snapshot::types::{
+            HaskellAccountState, HaskellStakePoolState,
+        };
+        const STAKE: u64 = 5_000_000_000;
+        let pool = Hash28::from_bytes([0x61; 28]);
+        let staker = (0u8, Hash28::from_bytes([0x5A; 28]));
+        let ret = (0u8, Hash28::from_bytes([0x77; 28]));
+        let mut hs = base_hs();
+        let raw = proposals_cbor(&[
+            gas_cbor(0xA1, None, 4321, 5, 11),
+            gas_cbor(0xB2, None, 9999, 5, 11),
+        ]);
+        let decoded =
+            dugite_serialization::haskell_snapshot::decode_proposals_with_roots(&raw).unwrap();
+        hs.new_epoch_state.gov_state.proposals_raw = raw;
+        let mut pulser = pulser_enacting_param_change(4321);
+        pulser.ps_proposals = decoded.actions.clone();
+        // Nothing enacts, so both proposals live through the boundary.
+        pulser.rs_enacted = vec![];
+        pulser.rs_enact_state.cur_pparams = super::gov_import::pv10();
+        pulser.rs_enact_state.prev_gov_action_ids = Default::default();
+        pulser.ps_pool_distr = vec![(pool, 777)];
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser);
+        let certs = &mut hs.new_epoch_state.cert_state;
+        for cred in [staker, ret] {
+            certs.dstate.accounts.insert(
+                cred,
+                HaskellAccountState {
+                    balance: 0,
+                    deposit: 2_000_000,
+                    pool_delegation: Some(pool),
+                    drep_delegation: None,
+                },
+            );
+        }
+        certs.pstate.stake_pools.insert(
+            pool,
+            HaskellStakePoolState {
+                vrf_hash: Hash32::from_bytes([0x62; 32]),
+                pledge: 0,
+                cost: 0,
+                margin_num: 0,
+                margin_den: 1,
+                reward_account: [vec![0xe0], vec![0x63; 28]].concat(),
+                owners: vec![],
+                relays: vec![],
+                metadata: None,
+                deposit: 500_000_000,
+            },
+        );
+        hs.new_epoch_state.instant_stake.insert(staker, STAKE);
+
+        let (imported, after) = import_prepare_cross(&hs, |_| {});
+        let distr = |s: &LedgerState| {
+            let d = &s.gov.governance.pulsing_snapshot().unwrap().pool_distr;
+            (d.individual.get(&pool).copied(), d.total)
+        };
+        assert_eq!(distr(&imported).0, Some(777));
+        assert_eq!(live_ids(&after), ["a1", "b2"]);
+        let voting = STAKE + 2 * 100_000_000;
+        assert_eq!(distr(&after), (Some(voting), voting));
+        let mark = after.epochs.snapshots.mark.as_ref().unwrap();
+        assert_eq!(mark.pool_stake[&pool], Lovelace(STAKE));
     }
 
     #[test]

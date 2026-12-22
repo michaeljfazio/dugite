@@ -1859,7 +1859,7 @@ fn set_fresh_drep_pulsing_state(
 /// stake of the boundary that freezes the pulser (#1762).
 ///
 /// The base is the mark SNAP has just built (`Conway/Rules/Epoch.hs` L289-297,
-/// L376, cardano-ledger 95b369053f):
+/// L376, cardano-ledger 8af7a3a915):
 ///
 /// ```haskell
 /// snapshots1 <- trans @(EraRule "SNAP" era) $ TRC (...)

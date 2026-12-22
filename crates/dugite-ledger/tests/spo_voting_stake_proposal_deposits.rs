@@ -1,6 +1,6 @@
 //! SPO voting stake in RATIFY includes proposal deposits (#1762).
 //!
-//! cardano-ledger rev 95b369053fd3, `Conway/Governance/DRepPulser.hs` L221-228
+//! cardano-ledger rev 8af7a3a915a2, `Conway/Governance/DRepPulser.hs` L221-228
 //! (`computeDRepDistr`, folded over the pulser's frozen `dpAccounts`):
 //!
 //! ```haskell
@@ -35,7 +35,7 @@ use dugite_primitives::network::NetworkId;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 use dugite_primitives::transaction::{
-    Anchor, Certificate, GovAction, GovActionId, OutputDatum, PoolParams, ProposalProcedure,
+    Anchor, Certificate, DRep, GovAction, GovActionId, OutputDatum, PoolParams, ProposalProcedure,
     ProtocolParamUpdate, Rational, Transaction, TransactionBody, TransactionInput,
     TransactionOutput, TransactionWitnessSet, Vote, Voter, VotingProcedure,
 };
@@ -363,6 +363,10 @@ impl Chain {
 }
 
 fn pool(id: Hash28) -> Certificate {
+    pool_paying(id, &key(0x99))
+}
+
+fn pool_paying(id: Hash28, reward: &Credential) -> Certificate {
     Certificate::PoolRegistration(PoolParams {
         operator: id,
         vrf_keyhash: Hash32::from_bytes([id.as_bytes()[0]; 32]),
@@ -372,7 +376,7 @@ fn pool(id: Hash28) -> Certificate {
             numerator: 0,
             denominator: 1,
         },
-        reward_account: reward_account(&key(0x99)),
+        reward_account: reward_account(reward),
         pool_owners: vec![],
         relays: vec![],
         pool_metadata: None,
@@ -572,6 +576,161 @@ fn the_deposit_counts_for_every_action_type_pools_vote_on() {
             assert_eq!(live, !enacts, "{name}: enacted at the next boundary");
         }
     }
+}
+
+fn security_param_change() -> GovAction {
+    GovAction::ParameterChange {
+        prev_action_id: None,
+        protocol_param_update: Box::new(ProtocolParamUpdate {
+            max_block_body_size: Some(80_000),
+            ..Default::default()
+        }),
+        policy_hash: None,
+    }
+}
+
+/// Protocol version 9 has no other rule: `computeDRepDistr` is not gated on it. The two
+/// directions for an action that is not a hard fork.
+#[test]
+fn the_deposit_counts_for_a_parameter_change_at_protocol_version_9() {
+    for (yes, side, enacts) in [(2_040_000, pool_a(), true), (2_090_000, pool_b(), false)] {
+        let mut c = Chain::new(9);
+        let id = vote_in_epoch_1(
+            &mut c,
+            yes,
+            2_000_000,
+            delegated_to(side),
+            vec![proposal(security_param_change(), &ret())],
+        );
+        c.enter(2);
+        let planned = &c.ledger.gov.governance.ratify_plan().unwrap().enacted;
+        assert_eq!(planned.contains(&id), enacts, "the frozen plan");
+        c.enter(3);
+        let size = c.ledger.epochs.protocol_params.max_block_body_size;
+        assert_eq!(size == 80_000, enacts, "block body size {size}");
+    }
+}
+
+// ── Pools that do not vote ──────────────────────────────────────────────────
+
+/// Pool A votes Yes, pool B votes No unless `b` is `None`, and a third pool does not
+/// vote; its reward account delegates to `default`. The deposit's return account
+/// delegates to the third pool. Is `action` in the plan frozen at 1->2?
+fn planned_with_a_silent_pool(
+    pv: u64,
+    action: GovAction,
+    a: (u64, Vote),
+    b: Option<u64>,
+    silent: u64,
+    default: DRep,
+) -> bool {
+    let silent_pool = Hash28::from_bytes([0xCC; 28]);
+    let payee = key(0x9A);
+    let mut c = Chain::new(pv);
+    let mut certs = vec![
+        pool(pool_a()),
+        pool_paying(silent_pool, &payee),
+        register(payee.clone()),
+        Certificate::VoteDelegation {
+            credential: payee,
+            drep: default,
+        },
+        register(key(0x0A)),
+        delegate(key(0x0A), pool_a()),
+        register(key(0x0C)),
+        delegate(key(0x0C), silent_pool),
+        register(ret()),
+        delegate(ret(), silent_pool),
+    ];
+    let mut outputs = vec![
+        staked(key(0x0A), a.0 * ADA),
+        staked(key(0x0C), silent * ADA),
+    ];
+    if let Some(b) = b {
+        certs.extend([
+            pool(pool_b()),
+            register(key(0x0B)),
+            delegate(key(0x0B), pool_b()),
+        ]);
+        outputs.push(staked(key(0x0B), b * ADA));
+    }
+    let transaction_id = c.block(
+        EPOCH_LENGTH + 10,
+        Tx {
+            outputs,
+            certs,
+            proposals: vec![proposal(action, &ret())],
+            ..Default::default()
+        },
+    );
+    let id = GovActionId {
+        transaction_id,
+        action_index: 0,
+    };
+    let committee = Voter::ConstitutionalCommittee(key(0xC1));
+    let mut votes = vec![
+        (spo(pool_a()), id.clone(), a.1),
+        (committee, id.clone(), Vote::Yes),
+    ];
+    if b.is_some() {
+        votes.push((spo(pool_b()), id.clone(), Vote::No));
+    }
+    c.block(
+        EPOCH_LENGTH + 20,
+        Tx {
+            votes,
+            ..Default::default()
+        },
+    );
+    c.enter(2);
+    assert_eq!(
+        c.frozen().individual.get(&silent_pool),
+        Some(&((silent + 100_000) * ADA)),
+        "the silent pool holds the deposit"
+    );
+    let plan = c.ledger.gov.governance.ratify_plan().unwrap();
+    plan.enacted.contains(&id)
+}
+
+/// A pool that abstains by default takes the deposit out of the denominator with it:
+/// 2,090,000 / 4,090,000 = 51.10% passes, and 2,090,000 / 4,190,000 = 49.88%, with the
+/// deposit left in, would not. At protocol version 9 every silent pool abstains.
+#[test]
+fn a_deposit_in_a_pool_that_abstains_by_default_leaves_the_ratio_alone() {
+    let a = (2_090_000, Vote::Yes);
+    let b = Some(2_000_000);
+    for (pv, default) in [(10, DRep::Abstain), (9, DRep::NoConfidence)] {
+        assert!(
+            planned_with_a_silent_pool(pv, security_param_change(), a.clone(), b, 500_000, default),
+            "protocol version {pv}"
+        );
+    }
+}
+
+/// A pool whose default is no confidence votes Yes on `NoConfidence` with the deposit
+/// (51.69% with it, 50.50% without), and No on everything else (49.88% with it, 51.10%
+/// without).
+#[test]
+fn a_deposit_in_a_pool_with_a_no_confidence_default_votes_with_it() {
+    let no_confidence = GovAction::NoConfidence {
+        prev_action_id: None,
+    };
+    assert!(planned_with_a_silent_pool(
+        10,
+        no_confidence,
+        (2_000_000, Vote::No),
+        None,
+        2_040_000,
+        DRep::NoConfidence,
+    ));
+    assert!(!planned_with_a_silent_pool(
+        10,
+        security_param_change(),
+        (2_090_000, Vote::Yes),
+        None,
+        2_000_000,
+        DRep::NoConfidence,
+    ));
 }
 
 // ── Which accounts count ────────────────────────────────────────────────────

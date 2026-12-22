@@ -1992,6 +1992,7 @@ impl LedgerState {
             hs.epoch,
             &pool_params_map,
         );
+        let mark_active_stake: u64 = mark_snapshot.pool_stake.values().map(|s| s.0).sum();
         let set_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.set,
             EpochNo(hs.epoch.0.saturating_sub(1)),
@@ -2297,6 +2298,7 @@ impl LedgerState {
                 pulser,
                 hs.epoch,
                 hs.new_epoch_state.treasury,
+                mark_active_stake,
                 &gov,
             );
             info!(

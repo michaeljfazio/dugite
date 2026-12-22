@@ -187,6 +187,7 @@ pub(super) fn convert_drep_pulsing_state(
     p: &HaskellDRepPulsingState,
     epoch: EpochNo,
     treasury: u64,
+    mark_active_stake: u64,
     live: &GovernanceState,
 ) -> DRepPulsingState {
     let ens = &p.rs_enact_state;
@@ -267,14 +268,16 @@ pub(super) fn convert_drep_pulsing_state(
 
     // `psPoolDistr` is `finalVotingStakePoolDistr` (`DRepPulser.hs` L398): the
     // proposal deposits are ALREADY in it, so it is taken verbatim. The total is
-    // not on the wire. It is only read by RATIFY, which has run for this pulser
-    // (its result is `ratify_state` below), and "should be equal to `sum
-    // vspdIndividualStake`" (`Internal.hs` L711-712).
+    // not on the wire. It is the sum of the pools, plus the 1 lovelace that
+    // `nonZeroOr 1` seeds it with when the mark holds no active stake
+    // (`State/Stake.hs` L157-159, cardano-ledger 8af7a3a915). The mark rotates
+    // only at a boundary, so the imported one is the one this pulser was built on.
     let individual: ImblOrdMap<Hash28, u64> = p.ps_pool_distr.iter().copied().collect();
     let total = individual
         .values()
-        .fold(0u64, |acc, s| acc.saturating_add(*s))
-        .max(1);
+        .fold(u64::from(mark_active_stake == 0), |acc, s| {
+            acc.saturating_add(*s)
+        });
     let pool_distr = VotingStakePoolDistr { individual, total };
 
     let snapshot = PulsingSnapshot {

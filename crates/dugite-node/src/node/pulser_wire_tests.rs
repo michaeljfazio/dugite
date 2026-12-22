@@ -164,6 +164,52 @@ async fn the_pulsers_pool_distribution_is_the_frozen_voting_stake() {
     assert_eq!(got, vec![(0x43, 3_000_000), (0x44, 4_000_000)]);
 }
 
+/// `psPoolDistr` after a freeze in which the mark differs from the `set` snapshot, and,
+/// with `deposit_counts`, a proposal's return account delegates to pool 0x11.
+async fn pool_distr_after_a_freeze(deposit_counts: bool) -> Vec<(u8, u64)> {
+    let mut ls = populated();
+    let (p, q) = (
+        Hash28::from_bytes([0x11; 28]),
+        Hash28::from_bytes([0x1c; 28]),
+    );
+    let mark = ls.epochs.snapshots.mark.as_mut().unwrap();
+    mark.pool_stake = [(p, Lovelace(5_000)), (q, Lovelace(7_000))]
+        .into_iter()
+        .collect();
+    let set = ls.epochs.snapshots.set.as_ref().unwrap();
+    assert_eq!(set.pool_stake[&p], Lovelace(1_000_000_000));
+    if deposit_counts {
+        let proposals = &Arc::make_mut(&mut ls.gov.governance).proposals;
+        let procedure = &proposals.get(&gid(0x56)).unwrap().procedure;
+        assert_eq!(procedure.deposit, Lovelace(100_000_000_000));
+        let account = LedgerState::reward_account_to_hash(&procedure.return_addr);
+        let mut others = proposals.clone();
+        others.remove(&gid(0x5a));
+        Arc::make_mut(&mut ls.gov.governance).proposals = others;
+        ls.certs.reward_accounts.insert(account, Lovelace(0));
+        ls.certs.delegations.insert(account, p);
+    }
+    ls.capture_ratification_snapshot();
+    let reply = ask(ls, GET_GOV_STATE).await;
+    let mut d = Decoder::new(at(&reply, &[6, 0, 3]));
+    let n = d.map().unwrap().unwrap();
+    (0..n)
+        .map(|_| (d.bytes().unwrap()[0], d.u64().unwrap()))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pulsers_pool_distribution_is_the_mark_and_not_the_set() {
+    let got = pool_distr_after_a_freeze(false).await;
+    assert_eq!(got, vec![(0x11, 5_000), (0x1c, 7_000)]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_pulsers_pool_distribution_includes_proposal_deposits() {
+    let got = pool_distr_after_a_freeze(true).await;
+    assert_eq!(got, vec![(0x11, 100_000_005_000), (0x1c, 7_000)]);
+}
+
 /// `rsEnactState` is the state after the plan's own enactments (`Conway/Rules/Ratify.hs`
 /// L346-355), so it runs ahead of the live governance state, which keeps its own values in
 /// the same reply. `ensTreasury` is `Coin 0` (L361) whatever the treasury holds.
