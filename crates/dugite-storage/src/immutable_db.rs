@@ -369,19 +369,23 @@ fn dir_fsync_unsupported(e: &std::io::Error) -> bool {
 /// fsync a directory so the entries of the files created in it are durable.
 ///
 /// The ONE directory sync every ImmutableDB path uses (the durability handle,
-/// the primary index, the open-time tail sync). A filesystem that cannot fsync
+/// the primary index, the open-time tail sync), and the rewrite of the VolatileDB
+/// log. A filesystem that cannot fsync
 /// a directory is tolerated with a single WARN; every other error, a failure to
 /// open the directory included, is returned.
-fn sync_dir(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    match std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+    let synced = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    #[cfg(test)]
+    let synced = test_events::dir_fsync_error().map_or(synced, Err);
+    match synced {
         Err(e) if dir_fsync_unsupported(&e) => {
             if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 warn!(
                     dir = %dir.display(),
                     error = %e,
-                    "ImmutableDB: this filesystem cannot fsync a directory; chunk file \
-                     creations are not made durable by directory sync"
+                    "This filesystem cannot fsync a directory; files created or renamed in it \
+                     are not made durable by directory sync"
                 );
             }
             Ok(())
@@ -394,10 +398,20 @@ fn sync_dir(dir: &Path) -> std::io::Result<()> {
 /// before another (a copy of a directory cannot model fsync).
 #[cfg(test)]
 pub(crate) mod test_events {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     thread_local! {
         static LOG: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+        static DIR_FSYNC_ERRNO: Cell<Option<i32>> = const { Cell::new(None) };
+    }
+
+    /// Every directory fsync on this thread fails with `errno` from now on.
+    pub(crate) fn fail_dir_fsync(errno: Option<i32>) {
+        DIR_FSYNC_ERRNO.set(errno);
+    }
+
+    pub(super) fn dir_fsync_error() -> Option<std::io::Error> {
+        DIR_FSYNC_ERRNO.get().map(std::io::Error::from_raw_os_error)
     }
 
     pub(crate) fn record(event: &'static str) {

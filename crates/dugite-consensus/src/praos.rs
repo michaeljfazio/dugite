@@ -34,6 +34,12 @@ pub const CLOCK_SKEW_SLOTS: u64 = 2;
 pub enum ConsensusError {
     #[error("Invalid block: {0}")]
     InvalidBlock(String),
+    /// The size of the header as it was received cannot be told from the block's bytes.
+    /// cardano-node has no such case: its decoder keeps the bytes of every header it
+    /// accepts. So this is about dugite's reading of the bytes, not a rule that the
+    /// block breaks.
+    #[error("Header cannot be measured: {0}")]
+    HeaderUnmeasurable(String),
     /// The block's era tag disagrees with the ledger's era
     /// (`HardForkEnvelopeErrWrongEra`). Distinct from `InvalidBlock` because the
     /// era tag is NOT part of the header hash: a re-tagged copy of an honest

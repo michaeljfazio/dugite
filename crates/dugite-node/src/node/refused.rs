@@ -71,6 +71,8 @@ pub(super) fn by_the_header_rules(error: &ConsensusError) -> bool {
         | ConsensusError::MalformedHeaderField { .. } => true,
         // Only an upgrade of the node changes this one, and peers have the block.
         ConsensusError::ObsoleteNode { .. } => true,
+        // Like `BlockBodyUnmeasurable`: dugite could not read the bytes.
+        ConsensusError::HeaderUnmeasurable(_) => false,
         // The clock, the parent, the reach of the ledger view, or the stored copy. The
         // check of a stored block at the start returns none of the first three
         // (`validate_stored_header_full` looks at neither the clock nor the forecast).
@@ -108,8 +110,8 @@ fn too_old(error: &ConsensusError) -> Option<String> {
 /// The refused blocks removed from the VolatileDB, for the message of a halt.
 #[derive(Default)]
 pub(super) struct Removed {
-    /// Slot and hash of the first one refused.
-    first: Option<(u64, Hash32)>,
+    /// Hash of the first one refused, and its slot if it was still stored.
+    first: Option<(Option<u64>, Hash32)>,
     refused: usize,
     /// With the blocks after them.
     blocks: usize,
@@ -120,10 +122,11 @@ impl Removed {
     /// an ordinary one. `None` when nothing was removed.
     fn advice(&self, volatile: &std::path::Path) -> Option<String> {
         let (slot, hash) = self.first?;
+        let slot = slot.map_or(String::new(), |slot| format!("at slot {slot}, "));
         Some(format!(
-            "The cause is stored blocks that this node refuses: {} since it started, first the one \
-             at slot {slot}, hash {hash} (the log above says why). They and the blocks after them, \
-             {} in all, were removed from {}. The next start does not meet them again and selects \
+            "The cause may be stored blocks that this node refused: {} since it started, first the \
+             one {slot}hash {hash} (the log above says why). They and the blocks after \
+             them, {} in all, were removed from {}. The next start does not meet them again and selects \
              the best chain that is left. It resumes from a ledger snapshot on that chain, or \
              replays from genesis if there is none: that can take hours, and must not be \
              interrupted. Re-importing via `dugite-node mithril-import` is faster.",
@@ -136,6 +139,23 @@ impl Removed {
 }
 
 impl Node {
+    /// Remember a stored block that the rules refuse, for [`Self::drop_refused_blocks`].
+    /// The first one also gets the operator a word on what it can mean.
+    pub(super) fn record_refused(&self, hash: Hash32) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            warn!(
+                "This node refuses a stored block. If the rest of the network accepts it, this \
+                 node is too old, its ledger state is wrong, or dugite has a bug: check the \
+                 version, and report it with the log lines about the block"
+            );
+        });
+        let mut refused = self.refused_blocks.lock();
+        if !refused.contains(&hash) {
+            refused.push(hash);
+        }
+    }
+
     /// Halt because only a start can put the ledger on the selected chain. `remedy` is
     /// for a halt that no refused block caused.
     pub(super) fn halt_for_a_restart(&self, reason: &str, remedy: &str) {
@@ -151,7 +171,7 @@ impl Node {
     /// the store smaller. Returns false, with the ledger halted, when they could not
     /// be removed: the next start would meet them again.
     pub(super) async fn drop_refused_blocks(&self) -> bool {
-        let refused = std::mem::take(&mut *self.refused_blocks.lock());
+        let mut refused = std::mem::take(&mut *self.refused_blocks.lock());
         if refused.is_empty() {
             return true;
         }
@@ -160,9 +180,11 @@ impl Node {
         if gone.is_empty() {
             return true;
         }
-        let first = refused.iter().find_map(|h| {
-            let (slot, ..) = db.get_volatile_block_meta(h)?;
-            Some((slot.0, *h))
+        // One that is gone already counts if blocks after it were still stored.
+        refused.retain(|h| !db.volatile_with_descendants(&[*h]).is_empty());
+        let first = refused.first().map(|h| {
+            let meta = db.get_volatile_block_meta(h);
+            (meta.map(|(slot, ..)| slot.0), *h)
         });
         if let Err(e) = db.remove_volatile_blocks_durable(&gone) {
             drop(db);
@@ -232,13 +254,14 @@ mod tests {
         let volatile = std::path::Path::new("/data/db/volatile");
         let hash = Hash32::from_bytes([7; 32]);
         let removed = super::Removed {
-            first: Some((41, hash)),
+            first: Some((Some(41), hash)),
             refused: 2,
             blocks: 5,
         };
         let advice = removed.advice(volatile).expect("advice");
         for part in [
-            "refuses: 2 since",
+            "may be",
+            "refused: 2 since",
             "slot 41",
             &hash.to_hex(),
             "5 in all",
@@ -271,7 +294,6 @@ mod tests {
             .reject_stored_block(&blocks[0].0, &blocks[0].1, &error, &parent, "test")
             .await;
         assert!(h.node.drop_refused_blocks().await);
-        h.node.chain_db.write().await.persist().expect("persist");
         let image = tempfile::tempdir().expect("tempdir");
         copy_crash_image(h.dir.path(), image.path());
         let node = build_node(image.path(), dugite_storage::StorageConfig::default());
@@ -304,5 +326,118 @@ mod tests {
             let what = error.to_string();
             assert_eq!(stored_after(error).await, [true, true], "{what}");
         }
+    }
+
+    /// The refused block is gone already, the one after it is not: that is removed, and
+    /// a halt still names the refused one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn blocks_after_a_refused_one_that_is_gone_are_removed_and_named() {
+        let mut h = Harness::new(10).await;
+        let one = h.bootstrap(Era::Conway, 10).await;
+        let mut prev = one;
+        let mut hashes = Vec::new();
+        for block_no in 2..=3 {
+            let (slot, cbor) = h
+                .honest_leader_block(Era::Conway, 10, prev.0 + 1, prev.0 + 200, block_no, prev.1)
+                .await;
+            prev = (slot, *h.deliver(&cbor).await.hash());
+            hashes.push(prev.1);
+        }
+        h.node.record_refused(hashes[0]);
+        {
+            let mut db = h.node.chain_db.write().await;
+            db.rollback_to_point(&Point::Specific(SlotNo(one.0), one.1))
+                .expect("rollback");
+            db.remove_volatile_block(&hashes[0]);
+            assert!(
+                !db.has_block(&hashes[0]) && db.has_block(&hashes[1]),
+                "control"
+            );
+        }
+        assert!(h.node.drop_refused_blocks().await);
+        assert!(!h.node.chain_db.read().await.has_block(&hashes[1]));
+        let advice = h.node.refused_removed.lock().advice(h.dir.path());
+        let advice = advice.expect("something was removed");
+        assert!(advice.contains("refused: 1 since it started"), "{advice}");
+        assert!(advice.contains(&hashes[0].to_hex()), "{advice}");
+    }
+
+    /// A rollback below the window halts the node. With `refuse` the ledger has refused
+    /// the last block before. Returns why it halted, and whether that block is stored.
+    async fn halt_below_the_window(
+        storage: dugite_storage::StorageConfig,
+        refuse: bool,
+    ) -> (String, bool) {
+        let mut h = Harness::new_with(10, 40, storage).await;
+        let one = h.bootstrap(Era::Conway, 10).await;
+        let mut prev = one;
+        let mut last = None;
+        for block_no in 2..=3 {
+            let (slot, cbor) = h
+                .honest_leader_block(Era::Conway, 10, prev.0 + 1, prev.0 + 200, block_no, prev.1)
+                .await;
+            let parent = Point::Specific(SlotNo(prev.0), prev.1);
+            let block = h.deliver(&cbor).await;
+            prev = (slot, *block.hash());
+            last = Some((block, cbor, parent));
+        }
+        let (block, cbor, parent) = last.expect("block 3");
+        if refuse {
+            let error = LedgerError::BlockTxValidationFailed {
+                slot: prev.0,
+                tx_hash: String::new(),
+                errors: String::new(),
+            };
+            // Refused twice, removed and counted once.
+            for _ in 0..2 {
+                h.node
+                    .reject_stored_block(&block, &cbor, &error, &parent, "test")
+                    .await;
+            }
+            assert_eq!(h.ledger_tip_point().await, parent, "control");
+        }
+        assert!(h.node.ledger_halted().is_none(), "control");
+        h.node.reanchor_ledger_seq("test").await;
+        let below = Point::Specific(SlotNo(one.0), one.1);
+        assert!(!h.node.handle_ledger_rollback(&below).await, "control");
+        let why = h.node.ledger_halted().expect("halted");
+        assert!(why.contains("below the in-memory rollback window"), "{why}");
+        let stored = h.node.chain_db.read().await.has_block(block.hash());
+        (why, stored)
+    }
+
+    /// Each of the two halts below the window removes what was refused since the last
+    /// removal, and says so; without a refusal it removes nothing and says nothing of it.
+    async fn a_halt_below_the_window_removes_what_was_refused(
+        storage: dugite_storage::StorageConfig,
+        which: &str,
+    ) {
+        let (why, stored) = halt_below_the_window(storage.clone(), true).await;
+        assert!(why.contains(which), "{why}");
+        assert!(!stored, "removed before the halt: {why}");
+        assert!(why.contains("refused: 1 since it started"), "{why}");
+        assert!(!why.contains("Restart the node"), "{why}");
+        let (why, stored) = halt_below_the_window(storage, false).await;
+        assert!(why.contains(which), "{why}");
+        assert!(stored, "{why}");
+        assert!(why.contains("Restart the node"), "{why}");
+        assert!(!why.contains("refused"), "{why}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_halt_below_the_window_removes_what_was_refused_lsm() {
+        a_halt_below_the_window_removes_what_was_refused(
+            crate::node::startup_replay_tests::lsm_storage(),
+            "UTxO store snapshot saved with it",
+        )
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_halt_below_the_window_removes_what_was_refused_in_memory() {
+        let mut storage = dugite_storage::StorageConfig::default();
+        storage.utxo.backend = dugite_storage::UtxoBackend::InMemory;
+        a_halt_below_the_window_removes_what_was_refused(storage, "no canonical ledger snapshot")
+            .await;
     }
 }

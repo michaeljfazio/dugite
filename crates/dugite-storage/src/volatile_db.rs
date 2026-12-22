@@ -286,7 +286,7 @@ impl WalWriter {
         // Without this, a crash could leave the directory entry pointing
         // at the old file.
         if let Some(parent) = self.path.parent() {
-            File::open(parent)?.sync_all()?;
+            crate::immutable_db::sync_dir(parent)?;
         }
         Ok(())
     }
@@ -4794,6 +4794,30 @@ mod tests {
         let db = VolatileDB::open(tmp.path(), Durability::NoImmutableStore).unwrap();
         let stored = [1, 2, 3, 4, 5].map(|i| db.has_block(&mk(i).0));
         assert_eq!(stored, [true, true, false, false, true]);
+    }
+
+    /// A filesystem that cannot fsync a directory does not make a removal fail: the
+    /// rename has been done. Any other error of that fsync does.
+    #[test]
+    fn a_removal_needs_no_directory_fsync_where_there_is_none() {
+        use crate::immutable_db::test_events::fail_dir_fsync;
+        for (errno, removed) in [
+            (libc::EINVAL, true),
+            (libc::ENOTSUP, true),
+            (libc::EIO, false),
+        ] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let hash = Hash32::from_bytes([1; 32]);
+            let mut db = VolatileDB::open(tmp.path(), Durability::NoImmutableStore).unwrap();
+            db.add_block(hash, 100, 1, Hash32::ZERO, vec![1; 8]);
+            fail_dir_fsync(Some(errno));
+            let result = db.remove_blocks_by_hashes(&[hash]);
+            fail_dir_fsync(None);
+            assert_eq!(result.is_ok(), removed, "errno {errno}: {result:?}");
+            drop(db);
+            let db = VolatileDB::open(tmp.path(), Durability::NoImmutableStore).unwrap();
+            assert!(!db.has_block(&hash), "errno {errno}: the log was replaced");
+        }
     }
 
     /// With an ImmutableDB to sync, the same operations go through (the sync

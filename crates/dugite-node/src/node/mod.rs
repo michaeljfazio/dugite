@@ -8267,7 +8267,7 @@ impl Node {
                 .await;
         } else if stored_body_bound_to_header(block, cbor) {
             if verdict {
-                self.refused_blocks.lock().push(hash);
+                self.record_refused(hash);
             }
             self.abandon_failed_fork(hash, reason, parent).await;
         } else {
@@ -8365,8 +8365,9 @@ impl Node {
         warn!(
             bad = %bad_hash.to_hex(),
             reason,
-            "Abandoned failed fork: the block is kept out of chain selection, rolled back to \
-             the intersection (VolatileDB preserved — no resync)"
+            "Abandoned failed fork: the block is kept out of chain selection, and the selected \
+             chain and the ledger are rolled back to the intersection. The node goes on with \
+             this shorter chain until chain selection picks another"
         );
     }
 
@@ -8696,9 +8697,8 @@ impl Node {
         // `originalBytesSize hdr`, `MemoBytes`, never a re-encoding), against
         // the ticked ledger's `maxBlockHeaderSize`, from the same forecast as
         // the body size (#1331).
-        let header_size = block_header_wire_size(block).map_err(|e| {
-            dugite_consensus::ConsensusError::InvalidBlock(format!("envelope check: {e}"))
-        })?;
+        let header_size = block_header_wire_size(block)
+            .map_err(dugite_consensus::ConsensusError::HeaderUnmeasurable)?;
         if let Err(e) = self.consensus.validate_envelope(
             block.slot(),
             block.header.body_size,
@@ -9146,9 +9146,7 @@ impl Node {
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 refused::say_if_the_node_is_too_old(&reason, &fork_block);
                                 if refused::by_the_header_rules(&reason) {
-                                    self.refused_blocks
-                                        .lock()
-                                        .push(fork_block.header.header_hash);
+                                    self.record_refused(fork_block.header.header_hash);
                                 }
                                 self.abandon_failed_fork(
                                     fork_block.header.header_hash,

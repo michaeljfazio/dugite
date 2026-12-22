@@ -324,8 +324,12 @@ async fn a_block_whose_header_cannot_be_measured_is_refused() {
         .await
         .expect_err("a block whose header cannot be measured is refused");
     assert!(
-        matches!(&err, ConsensusError::InvalidBlock(m) if m.contains("cannot be measured")),
+        matches!(&err, ConsensusError::HeaderUnmeasurable(m) if m.contains("cannot be measured")),
         "{err:?}"
+    );
+    assert!(
+        !super::refused::by_the_header_rules(&err),
+        "no verdict on the block: it stays stored"
     );
 
     // Through the real path: the same block arrives on the fetch channel.

@@ -429,7 +429,8 @@ fn several_refused_chains_cost_a_bounded_number_of_starts() {
         assert!(left_now < left, "a start for nothing: {starts:#?}");
         left = left_now;
     }
-    assert!(starts.len() > 1, "control: {starts:#?}");
+    // Two of the refused chains are the longest ones.
+    assert!(starts.len() >= 3, "control: {starts:#?}");
     assert!(starts.len() <= chains + 1, "{starts:#?}");
     let last = start(&scene, &storage, Until::Runs);
     assert_eq!(last.halted, None, "an ordinary start");
