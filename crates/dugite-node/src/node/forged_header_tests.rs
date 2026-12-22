@@ -961,3 +961,42 @@ async fn a_block_found_invalid_later_ends_the_sessions_that_have_it() {
     );
     server.abort();
 }
+
+/// In Genesis mode a peer that has no more headers, or rolls one back, is held to the
+/// age of that header (`HistoricityCheck`): the last one, and the oldest one rolled
+/// back. The genesis of the harness is from 2020.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_chain_ends_long_ago_is_not_synced_from() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let headers = honest_chain(&h, tip).await.0[..2].to_vec();
+    let age = {
+        let start = chrono::DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z").unwrap();
+        (chrono::Utc::now() - start.with_timezone(&chrono::Utc)).num_seconds() as u64
+    };
+    // The last header is a few hundred seconds younger than the genesis.
+    for (cutoff, ends) in [
+        (None, false),
+        (Some(age + 3_600), false),
+        (Some(3_600), true),
+    ] {
+        let (mut lc, mut failures) = manager(&h, tip.0).await;
+        lc.historicity_cutoff_secs = cutoff;
+        let genesis = start_governor(&h, &mut lc).await;
+        let addr: SocketAddr = "127.0.0.1:39851".parse().unwrap();
+        let registry = lc.peer_registry.clone();
+        let (server, task, cancel) = start(&mut lc, addr, tip, headers.clone());
+        let mut state = None;
+        eventually("the answer to the last request", || {
+            state = registry.get(&addr).or(state.take());
+            task.is_finished() || state.as_ref().is_some_and(|p| p.is_idling())
+        })
+        .await;
+        assert_eq!(task.is_finished(), ends, "cutoff {cutoff:?}");
+        assert_eq!(failures.try_recv().is_ok(), ends, "cutoff {cutoff:?}");
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        server.abort();
+        genesis.task.abort();
+    }
+}

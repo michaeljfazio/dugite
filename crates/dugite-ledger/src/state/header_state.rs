@@ -578,6 +578,23 @@ impl HeaderHistory {
         self.position(slot, hash).is_some()
     }
 
+    /// The oldest header a rewind to `point` takes away. `None` when there is none,
+    /// or the point is not in the history.
+    pub fn first_after(&self, point: &Point) -> Option<HeaderTip> {
+        let keep = self.index_of(point)?;
+        (keep < self.undo.len())
+            .then(|| self.tip_at(keep + 1))
+            .flatten()
+    }
+
+    /// Where the state at `point` is.
+    fn index_of(&self, point: &Point) -> Option<usize> {
+        match point {
+            Point::Specific(slot, hash) if !point.denotes_origin() => self.position(*slot, *hash),
+            _ => self.position_of(None),
+        }
+    }
+
     /// The oldest state's tip.
     pub fn oldest(&self) -> Option<HeaderTip> {
         self.tip_at(0)
@@ -588,11 +605,7 @@ impl HeaderHistory {
     /// followed from there.
     #[must_use]
     pub fn rewind(&mut self, point: &Point) -> bool {
-        let keep = match point {
-            Point::Specific(slot, hash) if !point.denotes_origin() => self.position(*slot, *hash),
-            _ => self.position_of(None),
-        };
-        let Some(keep) = keep else {
+        let Some(keep) = self.index_of(point) else {
             return false;
         };
         for undo in self.undo.split_off(keep).iter().rev() {

@@ -635,6 +635,17 @@ impl PeerShadow {
         }
     }
 
+    /// The last point of the peer's chain.
+    pub(crate) fn at(&self) -> &Point {
+        &self.at
+    }
+
+    /// The oldest header a rollback to `point` takes away. `None` also when the
+    /// header states are not known.
+    pub(crate) fn oldest_rewound(&self, point: &Point) -> Option<HeaderTip> {
+        self.chain.as_ref()?.first_after(point)
+    }
+
     /// Follow the peer from our own state at the last point, when we have it.
     fn start_again(&mut self, own: &OwnChain) {
         let mut chain = own.history.clone();

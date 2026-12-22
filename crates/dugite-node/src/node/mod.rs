@@ -34,6 +34,7 @@ mod early_header;
 mod header_check;
 pub(crate) mod header_shadow;
 mod header_wait;
+mod historicity;
 mod invalid_blocks;
 pub(crate) mod ledger_view;
 pub(crate) mod linked_task;

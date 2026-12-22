@@ -614,6 +614,22 @@ fn the_history_counts_the_blocks_after_the_voting_deadline() {
     assert_eq!((n.blocks, n.exact), (0, false));
 }
 
+/// `rewind` also returns the oldest state it takes away.
+#[test]
+fn the_oldest_header_of_a_rewind_is_the_one_after_its_target() {
+    let mut c = Chain::new();
+    c.full_epoch(0, |_| {});
+    let h = c.ledger.header_history();
+    let tips: Vec<_> = c.applied.iter().map(|a| a.live.tip()).collect();
+    for (i, a) in c.applied.iter().enumerate() {
+        let expected = tips.get(i + 1).copied().flatten();
+        assert_eq!(h.first_after(&point(&a.block)), expected, "block {i}");
+    }
+    assert_eq!(h.first_after(&Point::Origin), tips[0]);
+    let elsewhere = Point::Specific(c.applied[0].block.slot(), Hash32::from_bytes([9; 32]));
+    assert_eq!(h.first_after(&elsewhere), None);
+}
+
 /// The voting deadline (offset 100 - 2 * 20 = 60) belongs to the blocks after it:
 /// `blockSlot blk >= votingDeadline` (ouroboros-consensus 5.5.0.0
 /// `Shelley/Ledger/Ledger.hs` L698).
