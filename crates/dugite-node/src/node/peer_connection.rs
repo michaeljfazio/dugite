@@ -1538,6 +1538,11 @@ impl PeerConnection {
         !self.warm_tasks.is_empty()
     }
 
+    /// The hot protocols were started, and every one has ended.
+    pub fn hot_protocols_ended(&self) -> bool {
+        !self.hot_tasks.is_empty() && self.hot_tasks.iter().all(|(_, h, _)| h.is_finished())
+    }
+
     /// Check if hot protocols are currently running.
     pub fn has_hot_protocols(&self) -> bool {
         !self.hot_tasks.is_empty()
