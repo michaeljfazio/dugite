@@ -17,6 +17,7 @@ use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
+use crate::immutable_validation::{shelley_body_check, BodyCheck};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 
 // ---------------------------------------------------------------------------
@@ -369,20 +370,22 @@ impl ChainDB {
         k: usize,
         chunk_size: u64,
     ) -> Result<Self, ChainDBError> {
-        Self::open_with_genesis_parents(db_path, config, k, chunk_size, &[])
+        Self::open_with_genesis_parents(db_path, config, k, chunk_size, &[], shelley_body_check)
     }
 
     /// As [`Self::open_with_chunk_size`], naming the parent hashes (besides the
     /// Shelley null prev hash, `Hash32::ZERO`) that mean "follows genesis": the
     /// Byron genesis hash a Byron chain's epoch-0 EBB carries. With an empty
     /// ImmutableDB, only blocks descending from a genesis parent are candidates
-    /// of the restart selection.
+    /// of the restart selection. `body_check` is Haskell's `checkIntegrity`, for
+    /// the validation of the stored blocks after an unclean stop.
     pub fn open_with_genesis_parents(
         db_path: &Path,
         config: &ImmutableConfig,
         k: usize,
         chunk_size: u64,
         genesis_parents: &[Hash32],
+        body_check: BodyCheck,
     ) -> Result<Self, ChainDBError> {
         debug!(path = %db_path.display(), k, index_type = ?config.index_type, "Opening ChainDB");
         std::fs::create_dir_all(db_path)?;
@@ -396,7 +399,7 @@ impl ChainDB {
         std::fs::create_dir_all(&immutable_dir)?;
 
         let immutable =
-            ImmutableDB::open_for_writing_with_config(&immutable_dir, config, chunk_size)?;
+            ImmutableDB::open_for_writing_checked(&immutable_dir, config, chunk_size, body_check)?;
 
         let immutable_tip = if immutable.total_blocks() > 0 {
             Some((
@@ -418,16 +421,12 @@ impl ChainDB {
 
         // Open VolatileDB with WAL for crash recovery
         let volatile_dir = db_path.join("volatile");
-        let mut volatile = match VolatileDB::open(
+        // An error ends the start, as in cardano-node. Going on without the log
+        // would lose every block that is not immutable at the next stop.
+        let mut volatile = VolatileDB::open(
             &volatile_dir,
             Durability::Store(immutable.durability_handle()),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "Failed to open VolatileDB with WAL, falling back to in-memory");
-                VolatileDB::new(Durability::Store(immutable.durability_handle()))
-            }
-        };
+        )?;
 
         // Crash-recovery validation (Haskell: VolatileDB open-time
         // validation): drop any persisted volatile block not reachable from
@@ -2372,6 +2371,7 @@ mod tests {
             2,
             immutable_chunk_size(2),
             &[make_hash(0xAA)],
+            shelley_body_check,
         )
         .unwrap();
 
@@ -3869,6 +3869,7 @@ mod tests {
             10,
             immutable_chunk_size(10),
             &[genesis],
+            shelley_body_check,
         )
         .unwrap();
         let (tip_hash, _) = *links.last().unwrap();
@@ -4135,6 +4136,7 @@ mod tests {
                     2,
                     immutable_chunk_size(2),
                     &[make_hash(77)],
+                    shelley_body_check,
                 )
                 .unwrap();
                 if stored {

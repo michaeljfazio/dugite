@@ -165,6 +165,7 @@ async fn a_peer_syncs_byron_from_us() {
             K,
             BYRON_EPOCH_SLOTS,
             &[*stored[0].1.prev_hash()],
+            super::stored_body_bound_to_header,
         )
         .unwrap();
         let mut points = Vec::new();

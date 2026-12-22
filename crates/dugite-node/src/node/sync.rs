@@ -29,6 +29,8 @@ use super::Node;
 tokio::task_local! {
     /// A test's `DUGITE_REPLAY_LIMIT`, scoped to the task that replays.
     pub(crate) static REPLAY_LIMIT_FOR_TEST: u64;
+    /// Called for every block of a startup replay, with the source of the block.
+    pub(crate) static REPLAY_STEP_FOR_TEST: std::sync::Arc<dyn Fn(&'static str) + Send + Sync>;
 }
 
 // ─── Genesis block validation (free function, used by tests) ─────────────────
@@ -1942,6 +1944,8 @@ impl Node {
             .slot()
             .map(|s| s.0)
             .unwrap_or(0);
+        #[cfg(test)]
+        let step = REPLAY_STEP_FOR_TEST.try_with(Clone::clone).ok();
         let result = tokio::task::spawn_blocking(move || {
             let start = std::time::Instant::now();
             let mut counts = ChunkReplayCounts::default();
@@ -1977,6 +1981,13 @@ impl Node {
             // chunk list rather than iterating every entry from genesis just
             // to find ~20 blocks to apply.
             let result = crate::mithril::replay_from_chunk_files(&replay_dir, search_from_slot, bel, |cbor| {
+                // The block before this one is done. A replay from genesis has no
+                // snapshot to go on from, so a supervisor must not end it.
+                #[cfg(test)]
+                if let Some(step) = &step {
+                    step("chunks");
+                }
+                metrics.record_progress();
                 // Check shutdown every 1000 blocks
                 let seen = counts.applied + counts.skipped;
                 if seen.is_multiple_of(1000) && *shutdown_rx.borrow() {
@@ -2147,6 +2158,7 @@ impl Node {
                 ls.utxo.utxo_set.set_indexing_enabled(true);
                 info!("Post-replay: rebuilding address index");
                 ls.utxo.utxo_set.rebuild_address_index();
+                metrics.record_progress();
                 // Rebuild stake distribution from the full UTxO set to correct any
                 // residual state from the pre-replay snapshot. After this single
                 // rebuild, incremental tracking is accurate and needs_stake_rebuild
@@ -2158,6 +2170,7 @@ impl Node {
                 // freshly rebuilt stake_distribution and current reward_accounts.
                 info!("Post-replay: recomputing snapshot pool stakes");
                 ls.recompute_snapshot_pool_stakes();
+                metrics.record_progress();
                 debug!("Rebuilt address index, stake distribution, and snapshot pool stakes after chunk replay");
             }
 
@@ -2173,6 +2186,7 @@ impl Node {
                     error!("Failed to save ledger snapshot after replay: {e}");
                 }
             }
+            metrics.record_progress();
             info!("Post-replay: initialization complete");
 
             (result, counts)
@@ -2694,6 +2708,9 @@ impl Node {
                                 published_epoch = ls.epoch;
                             }
                             replayed += 1;
+                            #[cfg(test)]
+                            let _ = REPLAY_STEP_FOR_TEST.try_with(|step| step("ChainDB"));
+                            self.metrics.record_progress();
                             current_slot = next_slot.0;
                             current_hash = next_hash;
 
@@ -2841,6 +2858,7 @@ impl Node {
                 ls.recompute_snapshot_pool_stakes();
                 self.header_shadow.publish_recomputed(&ls);
             }
+            self.metrics.record_progress();
             debug!("Rebuilt address index, stake distribution, and snapshot pool stakes after LSM replay");
         }
 

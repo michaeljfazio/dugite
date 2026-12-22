@@ -485,10 +485,16 @@ pub async fn import_snapshot(
     let dest_immutable = database_path.join("immutable");
     info!("Moving chunk files to permanent storage");
     fs::create_dir_all(database_path)?;
+    // What is there from now on is not clean until this import says so, also if
+    // the removal below stops half-way.
+    dugite_storage::immutable_db::remove_clean_marker(&dest_immutable)
+        .context("removing the clean marker of the old immutable directory")?;
     // Remove any pre-existing immutable directory so stale chunk files from a
     // prior run cannot pollute the new import (hash_index.dat is rebuilt on open).
+    let mut only_the_import = true;
     if dest_immutable.exists() {
         if let Err(e) = fs::remove_dir_all(&dest_immutable) {
+            only_the_import = false;
             warn!(error = %e, "Failed to remove old immutable directory before import");
         }
     }
@@ -568,6 +574,23 @@ pub async fn import_snapshot(
     info!("Cleaning up temporary files");
     if let Err(e) = fs::remove_dir_all(&target_dir) {
         warn!(error = %e, "Failed to remove temporary download directory");
+    }
+
+    // Step 10: The clean marker, last of all. Without it the first start checks
+    // every stored block. The Mithril client writes one for cardano-node too (into
+    // the directory above `immutable/`, and before the verification). Chunks 0..=N
+    // were verified in Step 5 against the certificate; the chunk after them comes
+    // with the signed ancillary archive, and as the last chunk it is checked block by
+    // block at every start.
+    if certificate.is_some() && only_the_import {
+        info!("Writing the imported files through to the disk");
+        dugite_storage::immutable_db::mark_verified_import(&dest_immutable)
+            .context("writing the clean marker of the imported immutable directory")?;
+    } else {
+        warn!(
+            "The imported files were not all verified, so the first start of the node checks \
+             every stored block"
+        );
     }
 
     info!("Mithril import complete");

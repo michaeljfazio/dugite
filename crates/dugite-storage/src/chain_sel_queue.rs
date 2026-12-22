@@ -1018,6 +1018,7 @@ mod tests {
             2,
             crate::chain_db::immutable_chunk_size(2),
             &[Hash32::from_bytes([0xBB; 32])],
+            crate::immutable_validation::shelley_body_check,
         )
         .unwrap();
         for n in 1..=if imported { 3u8 } else { 0 } {

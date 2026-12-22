@@ -116,6 +116,7 @@ async fn stored_first_blocks_are_selected_when_the_genesis_hash_is_corrected() {
                 40,
                 21_600,
                 &[of_the_bytes],
+                super::stored_body_bound_to_header,
             )
             .unwrap()
         };

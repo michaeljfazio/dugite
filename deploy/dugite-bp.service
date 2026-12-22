@@ -54,8 +54,10 @@ ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=10
 
-# Give ChainDB time to flush volatile→immutable before systemd SIGKILL
-TimeoutStopSec=60
+# Time for a clean stop before systemd's SIGKILL: up to 90 s to leave the run
+# loop, 30 s to flush the ChainDB and 120 s to save the ledger snapshot. After a
+# SIGKILL the next start checks every stored block.
+TimeoutStopSec=300
 
 # Many concurrent N2N sockets — keep headroom well above the 1024 default
 LimitNOFILE=65536

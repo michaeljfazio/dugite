@@ -530,8 +530,11 @@ impl MmapBlockIndex {
         let path = dir.join("hash_index.dat");
 
         let mut idx = Self::create_new(&path, capacity, load_factor)?;
-        for (hash, loc) in entries {
+        for (n, (hash, loc)) in entries.iter().enumerate() {
             idx.insert_into_mmap(hash, loc)?;
+            if n % 100_000 == 0 {
+                crate::progress::mark();
+            }
         }
         idx.write_count();
         idx.mmap.flush()?;

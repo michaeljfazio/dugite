@@ -225,6 +225,20 @@ restarts a wedged node) rather than `/ready` (sync progress), so a node that
 is merely still syncing is never restart-looped. See
 [Monitoring](./monitoring.md) for the endpoint semantics.
 
+A long startup needs no `startupProbe`: `/live` answers from before the database is
+opened and stays 200 while the node gets on with its work. `/health` returns 503
+until the database is open.
+
+### Stopping
+
+```yaml
+terminationGracePeriodSeconds: 300
+```
+
+A clean stop flushes the ChainDB and saves the ledger snapshot. If Kubernetes kills
+the node before that, the next start
+[checks every stored block](../reference/troubleshooting.md), so do not lower this.
+
 ### Security contexts
 
 The chart runs as non-root with a read-only root filesystem by default:

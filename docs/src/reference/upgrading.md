@@ -37,6 +37,12 @@ the stale store is wiped, and the new store is filled from the snapshot without
 a replay. A directory left holding only `UTXO_SCHEMA_VERSION.tmp` (a crash
 while the marker was being written, before anything else) opens as a new store.
 
+The replay takes hours on mainnet and saves no snapshot before its end. Do not let
+a supervisor end it: the next start begins it again. `/live` stays 200 while the
+replay applies blocks. In versions up to v2.8.0 it turns 503 after
+`--liveness-threshold-secs` (600), so set the Helm value `livenessThresholdSecs: 0`
+if you start a replay with one of those.
+
 A version mismatch is never destructive. The unreadable snapshot is *renamed*,
 not deleted — to `<name>.bin.v<NN>-unreadable` — and the node logs:
 
