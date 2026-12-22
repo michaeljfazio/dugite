@@ -225,17 +225,12 @@ pub(crate) fn build_pool_distr(
     // every ratio below and the `pdTotalActiveStake` field.
     let total: u64 = snap.pool_stake.values().map(|l| l.0).sum();
     let mut entries: Vec<crate::node::n2c_query::types::PoolDistrEntry> = snap
-        .pool_stake
-        .iter()
+        .pool_distr()
         .map(
-            |(pool_id, stake)| crate::node::n2c_query::types::PoolDistrEntry {
+            |(pool_id, stake, reg)| crate::node::n2c_query::types::PoolDistrEntry {
                 pool_id: pool_id.as_ref().to_vec(),
                 stake: stake.0,
-                vrf_keyhash: snap
-                    .pool_params
-                    .get(pool_id)
-                    .map(|p| p.vrf_keyhash.as_ref().to_vec())
-                    .unwrap_or_default(),
+                vrf_keyhash: reg.vrf_keyhash.as_ref().to_vec(),
                 delegator_count: delegators.get(pool_id).copied().unwrap_or(0),
             },
         )
@@ -4976,6 +4971,19 @@ mod tests {
             .find(|e| e.pool_id == pool_p.as_ref())
             .unwrap();
         assert_eq!((p.stake, p.delegator_count), (5_000_000, 1));
+    }
+
+    /// Haskell's `calculatePoolDistr'` walks `ssStakePoolsSnapShot`, which holds only
+    /// registered pools; `pdTotalActiveStake` still counts the stake.
+    #[test]
+    fn pool_distr_leaves_out_an_unregistered_pool_and_keeps_its_stake_in_the_total() {
+        let (mut snap, pool_p, pool_q) = zero_stake_delegator_snapshot();
+        let dangling = Hash28::from_bytes([0x93; 28]);
+        snap.pool_stake.insert(dangling, Lovelace(1_000_000));
+        let (entries, total) = build_pool_distr(&snap);
+        let ids: Vec<&[u8]> = entries.iter().map(|e| e.pool_id.as_slice()).collect();
+        assert_eq!(ids, vec![pool_p.as_ref(), pool_q.as_ref()]);
+        assert_eq!(total, 6_000_000);
     }
 
     #[test]

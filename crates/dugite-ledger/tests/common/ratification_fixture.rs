@@ -1016,6 +1016,22 @@ fn read_cost_models(v: &serde_json::Value, ctx: &str) -> CostModels {
 // Loader
 // ---------------------------------------------------------------------------
 
+fn minimal_pool(pool_id: Hash28, reward_account: Vec<u8>) -> PoolRegistration {
+    PoolRegistration {
+        pool_id,
+        vrf_keyhash: Hash32::ZERO,
+        pledge: Lovelace(0),
+        cost: Lovelace(0),
+        margin_numerator: 0,
+        margin_denominator: 1,
+        reward_account,
+        owners: Vec::new(),
+        relays: Vec::new(),
+        metadata_url: None,
+        metadata_hash: None,
+    }
+}
+
 impl RatificationFixture {
     /// Load a fixture from a JSON file, panicking on IO or parse errors.
     pub fn load(path: &str) -> Self {
@@ -1042,7 +1058,7 @@ impl RatificationFixture {
     ///   `DRepRegistration` entry so that `compute_total_drep_stake_from`
     ///   and `build_drep_power_cache_from` see the snapshot path as
     ///   non-empty (they short-circuit on an empty distribution map).
-    /// * `epochs.snapshots.mark.pool_stake` from `spo_stake`.
+    /// * `epochs.snapshots.mark.pool_stake` and `.pool_params` from `spo_stake`.
     /// * `certs.pool_params[pool_id]` from `pool_reward_accounts` — the
     ///   minimal subset needed by `default_spo_vote_from`
     ///   (`pool_id` + `reward_account`).
@@ -1315,6 +1331,9 @@ impl RatificationFixture {
         for (pool_hex, stake) in &self.spo_stake {
             let pool_id = parse_hash28(pool_hex, "spo_stake pool id");
             mark_snapshot.pool_stake.insert(pool_id, Lovelace(*stake));
+            // `reStakePoolDistr` holds registered pools only, so each is one here.
+            Arc::make_mut(&mut mark_snapshot.pool_params)
+                .insert(pool_id, minimal_pool(pool_id, Vec::new()));
         }
         ledger.epochs.snapshots.mark = Some(mark_snapshot);
 
@@ -1334,22 +1353,7 @@ impl RatificationFixture {
                         reward_bytes.len()
                     );
                 }
-                pool_params.insert(
-                    pool_id,
-                    PoolRegistration {
-                        pool_id,
-                        vrf_keyhash: Hash32::ZERO,
-                        pledge: Lovelace(0),
-                        cost: Lovelace(0),
-                        margin_numerator: 0,
-                        margin_denominator: 1,
-                        reward_account: reward_bytes,
-                        owners: Vec::new(),
-                        relays: Vec::new(),
-                        metadata_url: None,
-                        metadata_hash: None,
-                    },
-                );
+                pool_params.insert(pool_id, minimal_pool(pool_id, reward_bytes));
             }
         }
 
