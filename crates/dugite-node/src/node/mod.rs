@@ -1288,15 +1288,6 @@ pub struct NodeArgs {
     pub storage_config: dugite_storage::StorageConfig,
     /// Consensus mode: "praos" (default) or "genesis" (enables genesis bootstrap)
     pub consensus_mode: String,
-    /// Issue #655 P2.b — skip apply-time `validate_header_full` for
-    /// headers that already passed eager per-peer validation against
-    /// the same ledger view's epoch. Default OFF until Phase 1 has
-    /// been soaked for 7+ days on preview AND preprod with no
-    /// unexpected disconnect storms (the original #655 acceptance
-    /// criteria). When OFF, body apply continues to fully re-validate
-    /// every header — defense in depth, identical to today.
-    #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
-    pub skip_eagerly_validated_header_crypto: bool,
     /// Handle to the live tracing subscriber.  When present, the SIGHUP handler
     /// re-reads the node config's `LogDirective` and applies it via
     /// `LogHandle::reload`, enabling per-subsystem trace verbosity changes
@@ -1439,20 +1430,6 @@ pub struct Node {
     /// races every other test that does.
     #[cfg(test)]
     pub(crate) volatile_retain_override: Option<u64>,
-    /// Eagerly-validated header hashes (issue #655 P2.b): block hash →
-    /// epoch at which eager validation succeeded. Populated by the
-    /// chainsync receive task on a successful pass through
-    /// `eager_validate_header`. Consumed by the apply-time validator at
-    /// `process_forward_blocks` — when the
-    /// `skip_eagerly_validated_header_crypto` config flag is enabled
-    /// AND `current_epoch == recorded_epoch`, the apply-time
-    /// `validate_header_full` re-check is skipped (the eager pass
-    /// already covered the same crypto against the same snapshot
-    /// pointer). Flag defaults OFF — operators turn it on after
-    /// Phase 1 has soaked clean. Entries are removed on hit AND on
-    /// stale-epoch skip to keep the map bounded.
-    pub(crate) eagerly_validated_headers:
-        Arc<parking_lot::Mutex<HashMap<dugite_primitives::hash::Hash32, u64>>>,
     /// Volatile delta window for O(1) rollback.
     ///
     /// Kept in sync with `ledger_state`: after each `apply_block_with_delta`,
@@ -3237,8 +3214,6 @@ impl Node {
         // when this changes.
         let initial_tip_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(initial_tip_slot);
-        // Issue #655 P2.b — eager-validated header bookkeeping.
-        let eagerly_validated_headers = Arc::new(parking_lot::Mutex::new(HashMap::new()));
 
         let ledger_state = Arc::new(RwLock::new(ledger));
 
@@ -3758,7 +3733,6 @@ impl Node {
             ledger_tip_slot_tx,
             #[cfg(test)]
             volatile_retain_override: None,
-            eagerly_validated_headers,
             ledger_seq,
             consensus,
             mempool,
@@ -6243,8 +6217,6 @@ impl Node {
             // does not need to track Node.consensus.update_tip() because
             // validate_header_full uses its parameters, not `self.tip`.
             Arc::new(self.consensus.clone()),
-            // Issue #655 P2.b — shared apply-time bookkeeping map.
-            self.eagerly_validated_headers.clone(),
             self.byron_epoch_length,
             security_param,
             active_slots_coeff,

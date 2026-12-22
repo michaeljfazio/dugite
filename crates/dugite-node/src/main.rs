@@ -327,19 +327,10 @@ struct RunArgs {
     #[arg(long, hide = true)]
     validate_all_blocks: bool,
 
-    /// Issue #655 P2.b — skip apply-time `validate_header_full` for
-    /// headers that already passed eager per-peer validation against the
-    /// same ledger view's epoch. Default OFF; operators turn it on only
-    /// after Phase 1 has been soaked for 7+ days on preview AND preprod
-    /// with no unexpected disconnect storms (the original #655
-    /// acceptance criteria).
-    ///
-    /// SAFETY: enabling this skips the apply-time re-check that's been
-    /// the source-of-truth for header validity since v1.0. The eager
-    /// pass already covered the same crypto against the same snapshot
-    /// pointer, but any bug in the eager path becomes silently
-    /// load-bearing. Leave OFF until soak passes.
-    #[arg(long, default_value = "false")]
+    /// Accepted so existing command lines keep working; it has no effect, and
+    /// never had one. The header of every fetched block is validated in full
+    /// before the block is applied.
+    #[arg(long, hide = true)]
     skip_eagerly_validated_header_crypto: bool,
 
     /// Path to the Dijkstra-era genesis JSON file.
@@ -2936,6 +2927,12 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
              block is already validated in full"
         );
     }
+    if args.skip_eagerly_validated_header_crypto {
+        tracing::warn!(
+            "--skip-eagerly-validated-header-crypto has no effect and will be removed: the \
+             header of every fetched block is validated in full"
+        );
+    }
 
     // Initialize the node
     let mut node = node::Node::new(node::NodeArgs {
@@ -2964,7 +2961,6 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
         snapshot_bulk_min_secs: args.snapshot_bulk_min_secs,
         storage_config,
         consensus_mode,
-        skip_eagerly_validated_header_crypto: args.skip_eagerly_validated_header_crypto,
         log_handle,
     })?;
 
@@ -2983,6 +2979,25 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     node.run().await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod no_effect_option_tests {
+    use clap::Parser;
+
+    /// A service file with an option that no longer does anything still starts
+    /// the node; an unknown option does not.
+    #[test]
+    fn options_without_effect_are_still_accepted() {
+        let parse = |option| super::Cli::try_parse_from(["dugite-node", "run", option]);
+        for option in [
+            "--validate-all-blocks",
+            "--skip-eagerly-validated-header-crypto",
+        ] {
+            assert!(parse(option).is_ok(), "{option}");
+        }
+        assert!(parse("--no-such-option").is_err());
+    }
 }
 
 /// Shapes the preprod cross-validation could NOT reach.
