@@ -323,4 +323,200 @@ mod tests {
             b.memtable.get(&k).unwrap()
         ));
     }
+
+    /// Two bytes, so a model key has neighbours that are not in the tree.
+    fn wide(k: u16) -> Key {
+        Key::from(k.to_be_bytes())
+    }
+
+    /// A range bound: a possible key, or one that sorts just after it and is
+    /// never in the tree.
+    fn bound() -> impl Strategy<Value = Vec<u8>> {
+        (0u16..1024, any::<bool>()).prop_map(|(k, between)| {
+            let mut bytes = k.to_be_bytes().to_vec();
+            if between {
+                bytes.push(0);
+            }
+            bytes
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Any bounded range, of the tree and of a view, is what a `BTreeMap`
+        /// holds between the same bounds, both included. Most entries are
+        /// unflushed, and some hide or delete a flushed one.
+        #[test]
+        fn a_bounded_range_is_the_models(
+            flushed in prop::collection::vec(0u16..1024, 0..100),
+            recent in prop::collection::btree_map(0u16..1024, any::<Option<u8>>(), 300..700),
+            bounds in prop::collection::vec((bound(), bound()), 64),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let config = LsmConfig { memtable_size: usize::MAX, ..small() };
+            let mut tree = LsmTree::open(dir.path(), config).unwrap();
+            let mut model = BTreeMap::new();
+            for k in flushed {
+                tree.insert(&wide(k), &Value::from([0, 0])).unwrap();
+                model.insert(wide(k), Value::from([0, 0]));
+            }
+            tree.flush().unwrap();
+            for (&k, v) in &recent {
+                match v {
+                    Some(v) => {
+                        tree.insert(&wide(k), &Value::from([*v])).unwrap();
+                        model.insert(wide(k), Value::from([*v]));
+                    }
+                    None => {
+                        tree.delete(&wide(k)).unwrap();
+                        model.remove(&wide(k));
+                    }
+                }
+            }
+            let view = tree.read_view().unwrap();
+            prop_assert_eq!(view.memtable.len(), recent.len());
+
+            // Beside the random ones: a single key, the gap after a key, and
+            // bounds the wrong way round.
+            let fixed = bounds.iter().flat_map(|(a, b)| {
+                let mut gap_end = a.clone();
+                gap_end.push(1);
+                let (low, high) = if a <= b { (a, b) } else { (b, a) };
+                [
+                    (low.clone(), high.clone()),
+                    (high.clone(), low.clone()),
+                    (a.clone(), a.clone()),
+                    ([a.as_slice(), &[0]].concat(), gap_end),
+                ]
+            });
+            for (from, to) in fixed {
+                let (from, to) = (Key::from(from), Key::from(to));
+                let expected: Vec<_> = model
+                    .iter()
+                    .filter(|(k, _)| **k >= from && **k <= to)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                let of_tree: Vec<_> = tree.range(&from, &to).unwrap().collect();
+                let of_view: Vec<_> = view.range(&from, &to).unwrap().collect();
+                prop_assert_eq!(&of_tree, &expected, "tree, {:?} to {:?}", from, to);
+                prop_assert_eq!(&of_view, &expected, "view, {:?} to {:?}", from, to);
+            }
+        }
+    }
+
+    /// The store can be closed and opened again, and written to, while a view
+    /// of the closed one is still read.
+    #[test]
+    fn a_store_reopens_while_a_view_of_it_is_alive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, model) = about_to_compact(dir.path());
+        let view = tree.read_view().unwrap();
+        drop(tree);
+
+        let mut tree = LsmTree::open(dir.path(), small()).unwrap();
+        assert!(
+            holds(&tree.read_view().unwrap(), &model),
+            "the reopened store"
+        );
+        let mut later = model.clone();
+        for k in 0..=u8::MAX {
+            tree.insert(&key(k), &Value::from([1])).unwrap();
+            later.insert(k, vec![1]);
+        }
+        tree.flush().unwrap();
+        assert!(holds(&view, &model), "the view of the closed store");
+        assert!(
+            holds(&tree.read_view().unwrap(), &later),
+            "the store written to"
+        );
+    }
+
+    /// Open handles of this process on the deleted file with inode `ino`.
+    #[cfg(unix)]
+    fn handles_on_deleted(ino: u64) -> usize {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::read_dir("/dev/fd")
+            .unwrap()
+            .filter_map(|e| std::fs::metadata(e.ok()?.path()).ok())
+            .filter(|m| m.ino() == ino && m.nlink() == 0)
+            .count()
+    }
+
+    /// The last view of a run that a compaction deleted closes its file, which
+    /// is what frees the disk space.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_view_releases_the_files_of_deleted_runs() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut tree, model) = about_to_compact(dir.path());
+        let (first, last) = (tree.read_view().unwrap(), tree.read_view().unwrap());
+        let run = Arc::downgrade(&first.runs[0]);
+        let file = crate::run::run_data_path(&dir.path().join("active"), first.runs[0].id);
+        let ino = std::fs::metadata(&file).unwrap().ino();
+
+        tree.flush().unwrap();
+        assert!(!file.exists(), "the compaction deleted the run");
+        assert_eq!(
+            handles_on_deleted(ino),
+            1,
+            "one handle, shared by the views"
+        );
+        drop(first);
+        assert_eq!(handles_on_deleted(ino), 1, "the last view still reads it");
+        assert!(holds(&last, &model));
+        drop(last);
+        assert!(run.upgrade().is_none());
+        assert_eq!(handles_on_deleted(ino), 0, "the last view closed it");
+    }
+
+    /// A reader checks view after view while another thread writes, flushes
+    /// and compacts without pause.
+    #[test]
+    fn views_are_right_during_continuous_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tree = LsmTree::open(dir.path(), small()).unwrap();
+        let mut model = BTreeMap::new();
+        for k in 0..100 {
+            tree.insert(&key(k), &Value::from([k; 8])).unwrap();
+            model.insert(k, vec![k; 8]);
+        }
+        let first = (tree.read_view().unwrap(), model.clone());
+        let published = Mutex::new(Arc::new((tree.read_view().unwrap(), model.clone())));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let start = Barrier::new(2);
+        let right = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                start.wait();
+                loop {
+                    // Read before the check, so the last view is checked too.
+                    let last = done.load(std::sync::atomic::Ordering::Acquire);
+                    let newest = published.lock().clone();
+                    if !holds(&newest.0, &newest.1) || !holds(&first.0, &first.1) {
+                        return false;
+                    }
+                    if last {
+                        return true;
+                    }
+                }
+            });
+            start.wait();
+            for round in 0..200u8 {
+                for k in (round % 7..=u8::MAX).step_by(7) {
+                    if k % 5 == round % 5 {
+                        tree.delete(&key(k)).unwrap();
+                        model.remove(&k);
+                    } else {
+                        tree.insert(&key(k), &Value::from([round; 8])).unwrap();
+                        model.insert(k, vec![round; 8]);
+                    }
+                }
+                *published.lock() = Arc::new((tree.read_view().unwrap(), model.clone()));
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            reader.join().unwrap()
+        });
+        assert!(right, "a view did not hold what it was taken at");
+    }
 }

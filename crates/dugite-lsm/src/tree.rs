@@ -705,7 +705,7 @@ impl LsmTree {
     ///   2. All deletes (spent UTxO inputs as tombstones)
     ///
     /// This ordering does not matter for correctness in the LSM model because
-    /// the memtable is a BTreeMap — the last write to a key wins regardless
+    /// the memtable is an ordered map — the last write to a key wins regardless
     /// of application order within the same "generation" — but inserts first
     /// is safer against any future optimisation that reorders within a batch.
     pub fn apply_batch(&mut self, inserts: &[(Key, Value)], deletes: &[Key]) -> Result<()> {
@@ -723,7 +723,7 @@ impl LsmTree {
         self.wal.log_batch(inserts, deletes)?;
 
         // --- Memtable update -------------------------------------------
-        // Apply all inserts then all deletes. In the memtable (BTreeMap)
+        // Apply all inserts then all deletes. In the memtable (an ordered map)
         // writes are O(log N) per key; collecting them in one pass avoids
         // the per-key flush-threshold check overhead.
         for (key, value) in inserts {
