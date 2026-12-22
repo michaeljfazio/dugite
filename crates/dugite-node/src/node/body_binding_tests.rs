@@ -115,6 +115,7 @@ pub(super) async fn honest_and_substituted(
 async fn deliver_block(h: &mut Harness, block: Block) {
     let fetched = FetchedBlock {
         peer: "127.0.0.1:3001".parse().unwrap(),
+        connection: super::peer_connection::ConnectionNumber::NONE,
         tip_slot: block.slot().0,
         tip_hash: *block.hash().as_bytes(),
         tip_block_number: block.block_number().0,
@@ -138,7 +139,10 @@ pub(super) fn point(p: (u64, Hash32)) -> Point {
 
 fn assert_peer_reported_once(h: &mut Harness) {
     let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(kind, PeerFailureKind::ProtocolFault);
+    assert_eq!(
+        kind,
+        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+    );
     assert!(h.peer_rx.try_recv().is_err(), "reported exactly once");
 }
 
@@ -808,10 +812,11 @@ async fn assert_fork_replay_stops_at(copy: Option<Vec<u8>>) {
         }
         db.rollback_to_point(&point(tip)).unwrap();
     }
-    h.node
-        .stored_block_peers
-        .lock()
-        .record(&child_hash, &child, "127.0.0.1:3001".parse().unwrap());
+    h.node.stored_block_peers.lock().record(
+        &child_hash,
+        &child,
+        std::net::SocketAddr::from(([127, 0, 0, 1], 3001)),
+    );
 
     h.node
         .apply_fork_switch_plan(

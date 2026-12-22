@@ -174,7 +174,13 @@ async fn bridge_rejects_a_volatile_block_the_ledger_rejects() {
         "the selected chain is truncated at the last valid block"
     );
     let (peer, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!((peer, kind), (server(), PeerFailureKind::ProtocolFault));
+    assert_eq!(
+        (peer, kind),
+        (
+            server(),
+            PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+        )
+    );
 }
 
 /// Several blocks: the honest prefix is applied, the invalid block and what
@@ -420,7 +426,13 @@ async fn bridge_discards_a_stored_body_that_does_not_match_its_header() {
     );
     assert_eq!(h.chain_db_tip_point().await, point(tip));
     let (peer, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!((peer, kind), (server(), PeerFailureKind::ProtocolFault));
+    assert_eq!(
+        (peer, kind),
+        (
+            server(),
+            PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+        )
+    );
 }
 
 /// The bridge releases the ledger lock between blocks, so the ledger can be

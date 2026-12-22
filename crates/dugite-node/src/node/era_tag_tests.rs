@@ -583,6 +583,7 @@ impl Harness {
         let block = self.decode(cbor).expect("block decodes");
         let fetched = FetchedBlock {
             peer,
+            connection: super::peer_connection::ConnectionNumber::NONE,
             block: block.clone(),
             tip_slot: block.slot().0,
             tip_hash: *block.hash().as_bytes(),
@@ -682,7 +683,10 @@ async fn assert_rejected(
         "header-validation failure counted exactly once"
     );
     let (_peer, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(kind, PeerFailureKind::ProtocolFault);
+    assert_eq!(
+        kind,
+        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+    );
     assert!(h.peer_rx.try_recv().is_err(), "reported exactly once");
 }
 
@@ -1211,8 +1215,8 @@ fn stored_block_peers_key_on_the_bytes_and_never_overwrite() {
     m.record(&h, b"re-tagged bytes", addr(2));
     // A later delivery of the same bytes does not take the entry over.
     m.record(&h, b"honest bytes", addr(3));
-    assert_eq!(m.take(&h, b"re-tagged bytes"), Some(addr(2)));
-    assert_eq!(m.take(&h, b"honest bytes"), Some(addr(1)));
+    assert_eq!(m.take(&h, b"re-tagged bytes"), Some(addr(2).into()));
+    assert_eq!(m.take(&h, b"honest bytes"), Some(addr(1).into()));
     assert_eq!(m.take(&h, b"honest bytes"), None, "taken once");
     assert_eq!(m.take(&h, b"never stored"), None);
 }
@@ -1235,11 +1239,15 @@ fn stored_block_peers_evict_least_recently_used_not_everything() {
     assert_eq!(m.len(), 4, "bounded, not cleared");
     assert_eq!(
         m.take(&h(0), b"b"),
-        Some(addr(1000)),
+        Some(addr(1000).into()),
         "touched entry survives"
     );
     assert_eq!(m.take(&h(1), b"b"), None);
-    assert_eq!(m.take(&h(12), b"b"), Some(addr(2012)), "newest survive");
+    assert_eq!(
+        m.take(&h(12), b"b"),
+        Some(addr(2012).into()),
+        "newest survive"
+    );
 }
 
 /// Node path: the honest copy is served by P1 and applies; the re-tagged copy of
@@ -1263,14 +1271,17 @@ async fn the_peer_that_served_the_rejected_bytes_is_the_one_faulted() {
     h.deliver_from(addr(3003), &retag(&honest_cbor, 6)).await;
     let (peer, kind) = h.peer_rx.try_recv().expect("a peer is reported");
     assert_eq!(peer, addr(3003), "the server of the rejected bytes");
-    assert_eq!(kind, PeerFailureKind::ProtocolFault);
+    assert_eq!(
+        kind,
+        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+    );
     assert!(h.peer_rx.try_recv().is_err());
 
     let mut peers = h.node.stored_block_peers.lock();
     assert_eq!(peers.len(), 2, "bootstrap block + the honest copy only");
     assert_eq!(
         peers.take(honest.hash(), &honest_cbor),
-        Some(addr(3001)),
+        Some(addr(3001).into()),
         "the honest copy keeps its server"
     );
     assert_eq!(

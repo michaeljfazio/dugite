@@ -30,7 +30,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -401,8 +401,8 @@ pub struct PeerConnection {
     /// error, aborted by [`ConnectionTeardown`]). See [`Self::mux_ended`].
     mux_ended: CancellationToken,
 
-    /// See [`Self::panicked`].
-    panicked: Arc<AtomicBool>,
+    /// See [`ConnectionNumber`].
+    number: ConnectionNumber,
 
     // ── Running protocol task handles ──
     //
@@ -502,6 +502,49 @@ pub enum ClientProtocolOutcome {
     Failed(String),
 }
 
+/// Tells one connection from every other of this run. A `ConnectionId` does not:
+/// a peer that dials from its listening port connects again with the same
+/// addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ConnectionNumber(u64);
+
+impl ConnectionNumber {
+    /// Of a block that no connection delivered.
+    #[cfg(test)]
+    pub(crate) const NONE: Self = Self(0);
+
+    fn next() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Run a task of the connection with `addr`. A panic in it is logged, and `None`
+/// is returned.
+pub(crate) async fn catch_panic<T>(
+    addr: SocketAddr,
+    task: &'static str,
+    run: impl Future<Output = T>,
+) -> Option<T> {
+    use futures::FutureExt;
+    let panic = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+        Ok(outcome) => return Some(outcome),
+        Err(panic) => panic,
+    };
+    let text = panic
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no text");
+    error!(
+        %addr,
+        task,
+        panic = text,
+        "a connection's task panicked, an error of this node and not of the peer: the connection is closed"
+    );
+    None
+}
+
 /// Ends a connection because one of its mini-protocols failed.
 ///
 /// network-mux 1.2.0.0 `Network/Mux.hs` `monitor`: `EventJobResult
@@ -512,7 +555,6 @@ pub enum ClientProtocolOutcome {
 pub struct ConnectionTeardown {
     cancel: CancellationToken,
     mux_abort: tokio::task::AbortHandle,
-    panicked: Arc<AtomicBool>,
     addr: SocketAddr,
 }
 
@@ -535,25 +577,11 @@ impl ConnectionTeardown {
         protocol: &'static str,
         run: impl Future<Output = T>,
     ) -> Option<T> {
-        use futures::FutureExt;
-        let panic = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
-            Ok(outcome) => return Some(outcome),
-            Err(panic) => panic,
-        };
-        let text = panic
-            .downcast_ref::<&'static str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("no text");
-        error!(
-            addr = %self.addr,
-            protocol,
-            panic = text,
-            "a mini-protocol panicked, an error of this node and not of the peer: closing the connection"
-        );
-        self.panicked.store(true, Ordering::Release);
-        self.close();
-        None
+        let outcome = catch_panic(self.addr, protocol, run).await;
+        if outcome.is_none() {
+            self.close();
+        }
+        outcome
     }
 
     fn client_failed(&self, protocol: &'static str, reason: &str) {
@@ -833,7 +861,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended,
-            panicked: Arc::default(),
+            number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1034,7 +1062,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended,
-            panicked: Arc::default(),
+            number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1047,7 +1075,6 @@ impl PeerConnection {
         ConnectionTeardown {
             cancel: self.cancel.clone(),
             mux_abort: self.mux_handle.abort_handle(),
-            panicked: Arc::clone(&self.panicked),
             addr: self.addr,
         }
     }
@@ -1063,9 +1090,9 @@ impl PeerConnection {
         });
     }
 
-    /// One of its mini-protocols panicked.
-    pub fn panicked(&self) -> bool {
-        self.panicked.load(Ordering::Acquire)
+    /// See [`ConnectionNumber`].
+    pub(crate) fn number(&self) -> ConnectionNumber {
+        self.number
     }
 
     /// Run one client protocol; if it fails or panics, end the connection.
@@ -1815,7 +1842,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended: CancellationToken::new(),
-            panicked: Arc::default(),
+            number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1887,7 +1914,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended: CancellationToken::new(),
-            panicked: Arc::default(),
+            number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1963,7 +1990,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended,
-            panicked: Arc::default(),
+            number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -2062,7 +2089,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended: CancellationToken::new(),
-            panicked: Arc::default(),
+            number: ConnectionNumber::next(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),

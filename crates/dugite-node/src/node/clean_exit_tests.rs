@@ -10,7 +10,8 @@
 //! a remote over a real duplex TCP connection.
 
 use super::connection_lifecycle::tests::{
-    announce_big_blocks, has_candidate, lifecycle_on, rollbacks_counted, set_active_slots_and_csj,
+    announce_big_blocks, announce_block, has_candidate, header_at, lifecycle_on, remove_candidate,
+    rollbacks_counted, set_active_slots_and_csj, take_fetched_blocks,
     use_up_the_deactivate_timeout,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
@@ -921,13 +922,14 @@ async fn a_peer_lost_during_a_governor_demotion_counts_no_failure() {
     }
 }
 
-/// The sweep finds the dead connection before the report of the client that ran
+/// The sweep finds the dead connection before the report of a bad block that came
 /// on it is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_report_after_the_sweep_of_a_peer_lost_in_a_demotion_counts_no_failure() {
     let mut us = Us::new();
     let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
     assert_eq!(remote.stream_from_our_tip(0).await, 1);
+    let number = us.lc.connection_numbers(addr)[0];
     us.demote(addr).await;
     remote.conn.shutdown().await;
     let start = Instant::now();
@@ -937,7 +939,7 @@ async fn a_report_after_the_sweep_of_a_peer_lost_in_a_demotion_counts_no_failure
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     us.lc
-        .peer_reported(addr, PeerFailureKind::Slow, &mut us.pm)
+        .peer_reported(addr, PeerFailureKind::ProtocolFault(number), &mut us.pm)
         .await;
     us.sweep().await;
     assert_eq!(us.failures_of(addr), 0);
@@ -997,7 +999,8 @@ async fn a_peer_that_loses_the_stopping_connection_of_two_can_be_promoted() {
 /// The hot connection of two dies though nobody asked it to stop, while headers
 /// stream or while the server waits for its next block. The peer is not hot any
 /// more, nothing of the dead client is left, and the other connection takes the
-/// next run. The dead client reports nothing here: it is cancelled in the sweep.
+/// next run, after the delay of an error (`repromoteErrorDelay`, 10 s, plus up to
+/// 10 s).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
     for at_tip in [false, true] {
@@ -1023,8 +1026,6 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
         while us.lc.connection_count() == 2 {
             assert!(start.elapsed() < Duration::from_secs(5), "not swept");
             tokio::time::sleep(Duration::from_millis(20)).await;
-            // What the clients report is lost.
-            while us.failures.try_recv().is_ok() {}
             us.lc.cleanup_dead_connections(&mut us.pm).await;
         }
         assert_eq!(us.state(addr), PeerState::Warm, "at tip: {at_tip}");
@@ -1032,7 +1033,8 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
         assert!(!has_candidate(&us.lc, addr).await);
         us.client_is_gone(addr, &csj).await;
 
-        assert!(us.promotes_after(addr, Duration::ZERO));
+        assert!(!us.promotes_after(addr, Duration::from_secs(9)));
+        assert!(us.promotes_after(addr, Duration::from_secs(21)));
         us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
         assert_eq!(us.pm.hot_peer_count(), 1);
         let mut chainsync = other.chainsync_server_channel.take().unwrap();
@@ -1041,28 +1043,112 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
     }
 }
 
-/// As above, but the hot connection dies of a panic in a client of ours. The peer
-/// is not promoted on its other connection until the delay after an error is
-/// over (`repromoteErrorDelay`, 10 s, plus up to 10 s).
+/// As above, but the hot connection dies of an error of a client or of a panic in
+/// it. The delay is the same.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_peer_whose_hot_connection_of_two_dies_of_a_panic_waits_on_the_other() {
-    let mut us = Us::new();
-    let (addr, _remote) = us.hot_peer(Opened::ByUs).await;
-    let other = us.pair_with(addr).await;
-    us.lc.a_hot_client_panics(addr);
-    let start = Instant::now();
-    while us.lc.connection_count() == 2 {
-        assert!(start.elapsed() < Duration::from_secs(5), "not swept");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        us.lc.cleanup_dead_connections(&mut us.pm).await;
+async fn a_peer_whose_hot_connection_of_two_fails_waits_on_the_other() {
+    for panics in [true, false] {
+        let mut us = Us::new();
+        let (addr, remote) = us.hot_peer(Opened::ByUs).await;
+        let other = us.pair_with(addr).await;
+        if panics {
+            us.lc.a_hot_client_panics(addr);
+        } else {
+            // Undecodable.
+            let bad = vec![0x81, 0x18, 0x63];
+            remote.chainsync.send(bad).await.unwrap();
+        }
+        let start = Instant::now();
+        while us.lc.connection_count() == 2 {
+            assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            us.sweep().await;
+        }
+        assert!(
+            other.is_alive(),
+            "only the connection that failed is closed"
+        );
+        assert_eq!(us.state(addr), PeerState::Warm);
+        assert!(!us.promotes_after(addr, Duration::from_secs(9)));
+        assert!(us.promotes_after(addr, Duration::from_secs(21)));
     }
+}
+
+/// The candidate of a connection that was closed is gone, and its client does not
+/// put it back: nobody would remove it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_does_not_put_back_the_candidate_that_was_removed() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    remote.stream_from_our_tip(10).await;
+    remove_candidate(&us.lc, addr).await;
+    let next = slot(OUR_LEN) + 1;
+    remote
+        .send_chainsync(ChainSyncMessage::MsgRollForward {
+            header: header_at(OUR_LEN + 1, next),
+            tip_slot: next + 9,
+            tip_hash: [0x77; 32],
+            tip_block_number: OUR_LEN + 10,
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!has_candidate(&us.lc, addr).await);
+}
+
+/// A block carries the number of its connection, by which block apply reports it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fetched_block_names_its_connection() {
+    let mut us = Us::new();
+    let mut fetched = take_fetched_blocks(&mut us.lc);
+    let cbor = super::block_no_tests::preprod_byron_era().pop().unwrap();
+    let block = dugite_serialization::decode_block_with_byron_epoch_length(&cbor, 21_600).unwrap();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    let _other = us.pair_with(addr).await;
+    remote.stream_from_our_tip(10).await;
+    announce_block(&us.lc, addr, *hash(OUR_LEN).as_bytes(), &block).await;
+    let request = recv(&mut remote.blockfetch).await;
+    assert_eq!(request[..2], [0x83, 0x00], "MsgRequestRange");
+
+    let mut deliver = minicbor::Encoder::new(Vec::new());
+    deliver.array(2).unwrap().u8(4).unwrap();
+    deliver.tag(minicbor::data::Tag::new(24)).unwrap();
+    deliver.bytes(&cbor).unwrap();
+    // MsgStartBatch, MsgBlock, MsgBatchDone.
+    for msg in [vec![0x81, 0x02], deliver.into_writer(), vec![0x81, 0x05]] {
+        remote.blockfetch.send(msg).await.unwrap();
+    }
+    let delivered = tokio::time::timeout(Duration::from_secs(5), fetched.recv())
+        .await
+        .expect("the block is delivered")
+        .unwrap();
+    assert_eq!(delivered.block.hash(), block.hash());
+    us.lc
+        .peer_reported(
+            addr,
+            PeerFailureKind::ProtocolFault(delivered.connection),
+            &mut us.pm,
+        )
+        .await;
     assert!(
-        other.is_alive(),
-        "only the connection of the panic is closed"
+        !us.lc.has_connection(&addr),
+        "the report is about a live one"
     );
-    assert_eq!(us.state(addr), PeerState::Warm);
-    assert!(!us.promotes_after(addr, Duration::from_secs(9)));
-    assert!(us.promotes_after(addr, Duration::from_secs(21)));
+    assert_eq!(us.failures_of(addr), 1);
+}
+
+/// The connection dies before its ChainSync client has run at all.
+#[tokio::test]
+async fn a_client_of_a_dead_connection_leaves_no_candidate() {
+    let mut us = Us::new();
+    let (addr, mut conn) = us.warm_peer(Opened::ByUs).await;
+    conn.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // No await that lets the client run between these two.
+    us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+    us.lc.cleanup_dead_connections(&mut us.pm).await;
+    assert!(!us.lc.has_connection(&addr));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!has_candidate(&us.lc, addr).await);
 }
 
 /// The connection that a peer opened itself, when our dial to it completes.
@@ -1248,7 +1334,8 @@ async fn a_peer_that_replaces_the_hot_connection_of_two_is_warm() {
     assert_eq!(us.failures_of(addr), 0);
     assert!(!has_candidate(&us.lc, addr).await);
     assert!(other.is_alive() && new.is_alive());
-    assert!(us.promotes_after(addr, Duration::ZERO));
+    assert!(!us.promotes_after(addr, Duration::from_secs(9)));
+    assert!(us.promotes_after(addr, Duration::from_secs(21)));
     us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
     assert_eq!(us.pm.hot_peer_count(), 1);
 }
@@ -1274,18 +1361,20 @@ async fn a_peer_that_loses_the_idle_connection_of_two_stays_hot() {
     assert_eq!(remote.count_requests().await, 1);
 }
 
-/// The report of a failed client names the peer, not the connection. Before or
-/// after the sweep it ends every connection with the peer and counts one
-/// failure. Either way the peer is not hot, and nothing of the client is left.
+/// A bad block ends every connection with the peer and counts one failure, on
+/// whichever of them it came. The peer is not hot, and nothing of the client is
+/// left. A report about a connection that is gone changes nothing: the peer
+/// stays warm on the other one.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_report_about_the_hot_connection_of_two_makes_the_peer_cold() {
+async fn a_report_of_a_bad_block_is_about_a_connection_that_lives() {
     for after_the_sweep in [false, true] {
         let mut us = Us::new();
         let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
-        let _other = us.pair_with(addr).await;
+        let hot = us.lc.connection_numbers(addr)[0];
+        let other = us.pair_with(addr).await;
         assert!(remote.stream_from_our_tip(10).await > 1);
-        remote.conn.shutdown().await;
         if after_the_sweep {
+            remote.conn.shutdown().await;
             let start = Instant::now();
             while us.lc.connection_count() == 2 {
                 assert!(start.elapsed() < Duration::from_secs(5), "not swept");
@@ -1294,9 +1383,15 @@ async fn a_report_about_the_hot_connection_of_two_makes_the_peer_cold() {
             }
         }
         us.lc
-            .peer_reported(addr, PeerFailureKind::Slow, &mut us.pm)
+            .peer_reported(addr, PeerFailureKind::ProtocolFault(hot), &mut us.pm)
             .await;
         us.sweep().await;
+        if after_the_sweep {
+            assert!(other.is_alive() && us.lc.connection_count() == 1);
+            assert_eq!(us.state(addr), PeerState::Warm);
+            assert_eq!(us.failures_of(addr), 0);
+            continue;
+        }
         assert!(!us.lc.has_connection(&addr));
         assert_eq!(us.pm.hot_peer_count(), 0);
         assert!(!matches!(us.state(addr), PeerState::Warm | PeerState::Hot));

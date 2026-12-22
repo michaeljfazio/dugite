@@ -56,7 +56,7 @@ use crate::node::connection_lifecycle::{
     CandidateChainState, ConnectError, ConnectResult, ConnectionLifecycleManager, FetchedBlock,
     LifecycleError, PeerFailureKind,
 };
-use crate::node::peer_connection::{PeerConnection, PeerConnectionError};
+use crate::node::peer_connection::{ConnectionNumber, PeerConnection, PeerConnectionError};
 
 use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::praos::BlockIssuerInfo;
@@ -1425,11 +1425,37 @@ pub struct NodeArgs {
 /// Who to blame for a wrong-era block being discarded.
 pub(crate) enum WrongEraCulprit<'a> {
     /// The peer that just delivered it.
-    Peer(SocketAddr),
+    Peer(BlockSource),
     /// It was stored earlier: look the server of these exact bytes up.
     StoredBytes(&'a [u8]),
     /// The caller reports the peer itself.
     Reported,
+}
+
+/// The peer that served a block, and the connection it came on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BlockSource {
+    peer: SocketAddr,
+    connection: ConnectionNumber,
+}
+
+impl From<&FetchedBlock> for BlockSource {
+    fn from(fetched: &FetchedBlock) -> Self {
+        Self {
+            peer: fetched.peer,
+            connection: fetched.connection,
+        }
+    }
+}
+
+#[cfg(test)]
+impl From<SocketAddr> for BlockSource {
+    fn from(peer: SocketAddr) -> Self {
+        Self {
+            peer,
+            connection: ConnectionNumber::NONE,
+        }
+    }
 }
 
 /// Which peer served the exact bytes stored under a block hash, so a block that
@@ -1447,7 +1473,7 @@ pub(crate) struct StoredBlockPeers {
             dugite_primitives::hash::Hash32,
             dugite_primitives::hash::Hash32,
         ),
-        SocketAddr,
+        BlockSource,
     >,
     /// Least recently used first.
     order: std::collections::VecDeque<(
@@ -1482,7 +1508,7 @@ impl StoredBlockPeers {
         &mut self,
         hash: &dugite_primitives::hash::Hash32,
         bytes: &[u8],
-        peer: SocketAddr,
+        peer: impl Into<BlockSource>,
     ) {
         let key = Self::key(hash, bytes);
         if self.map.contains_key(&key) {
@@ -1497,7 +1523,7 @@ impl StoredBlockPeers {
                 None => break,
             }
         }
-        self.map.insert(key, peer);
+        self.map.insert(key, peer.into());
         self.order.push_back(key);
     }
 
@@ -1506,7 +1532,7 @@ impl StoredBlockPeers {
         &mut self,
         hash: &dugite_primitives::hash::Hash32,
         bytes: &[u8],
-    ) -> Option<SocketAddr> {
+    ) -> Option<BlockSource> {
         let key = Self::key(hash, bytes);
         let peer = self.map.remove(&key)?;
         self.order.retain(|k| *k != key);
@@ -7487,19 +7513,12 @@ impl Node {
                     }
                 }
 
-                // ── Peer failure reports from protocol tasks ────────────
+                // ── Reports about peers ─────────────────────────────────
                 //
-                // Protocol tasks report failed peers here so we can record
-                // the failure for reputation scoring and backoff without
-                // waiting for the mux to die naturally. `ProtocolFault`
-                // convictions (#751: mis-declared block sizes, undecodable
-                // blocks, agency violations — provable lies) additionally
-                // tear the connection down, mirroring Haskell where every
-                // BlockFetch conviction is a thrown exception that kills
-                // the bearer; without this the convicted peer keeps a hot
-                // connection whose dead BlockFetch worker silently discards
-                // the remaining flood (mux drops frames on a closed
-                // channel without closing TCP).
+                // Block apply convicts a peer that served a bad block, and a
+                // ChainSync client says that it ended cleanly. A client that
+                // failed closes its connection itself, which is the arm of the
+                // death notice.
                 Some((failed_addr, failure_kind)) = peer_failure_rx.recv() => {
                     let mut pm = peer_manager.write().await;
                     if let Some(ref mut lifecycle) = self.connection_lifecycle {
@@ -7986,7 +8005,7 @@ impl Node {
     /// adoptable from another peer.
     async fn reject_invalid_peer_block(
         &self,
-        peer: SocketAddr,
+        source: BlockSource,
         bad_hash: dugite_primitives::hash::Hash32,
         reason: &str,
         parent: &dugite_primitives::block::Point,
@@ -8008,9 +8027,10 @@ impl Node {
         if let Some(ref tx) = self.peer_failure_tx {
             // `try_send`: this runs on the run loop, which is also the
             // channel's only reader, so waiting for room could never end.
-            if let Err(e) = tx.try_send((peer, PeerFailureKind::ProtocolFault)) {
+            let kind = PeerFailureKind::ProtocolFault(source.connection);
+            if let Err(e) = tx.try_send((source.peer, kind)) {
                 warn!(
-                    %peer,
+                    peer = %source.peer,
                     bad = %bad_hash.to_hex(),
                     error = %e,
                     "Could not report the peer that served an invalid block"
@@ -8056,9 +8076,10 @@ impl Node {
     /// Report a peer that served a provably bad block (the run loop demotes it
     /// with reputation + teardown, as for any `ProtocolFault`). A no-op until
     /// `run()` has created the channel.
-    fn report_peer_fault(&self, peer: SocketAddr) {
+    fn report_peer_fault(&self, source: BlockSource) {
         if let Some(ref tx) = self.peer_failure_tx {
-            let _ = tx.try_send((peer, PeerFailureKind::ProtocolFault));
+            let kind = PeerFailureKind::ProtocolFault(source.connection);
+            let _ = tx.try_send((source.peer, kind));
         }
     }
 
@@ -9619,6 +9640,7 @@ impl Node {
     }
 
     async fn apply_fetched_block(&mut self, fetched: FetchedBlock) {
+        let source = BlockSource::from(&fetched);
         let block = fetched.block;
         let block_slot = block.slot();
         let block_number = block.block_number();
@@ -9818,7 +9840,7 @@ impl Node {
                 self.metrics
                     .header_validation_failures_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.report_peer_fault(fetched.peer);
+                self.report_peer_fault(source);
                 return;
             }
         }
@@ -9877,7 +9899,7 @@ impl Node {
                     );
                     // A protocol violation by the peer; the header may be
                     // honest, so its hash stays adoptable.
-                    self.report_peer_fault(fetched.peer);
+                    self.report_peer_fault(source);
                     return;
                 }
                 body_bound_to_header = true;
@@ -9900,7 +9922,7 @@ impl Node {
                      block before storage (substitution / corruption), block hash NOT \
                      marked invalid"
                 );
-                self.report_peer_fault(fetched.peer);
+                self.report_peer_fault(source);
                 return;
             }
             Some(Ok(())) => body_bound_to_header = true,
@@ -9935,7 +9957,7 @@ impl Node {
                 self.stored_block_peers.lock().record(
                     &block_hash,
                     block.raw_cbor.as_deref().unwrap_or(&[]),
-                    fetched.peer,
+                    source,
                 );
             }
             match result {
@@ -10137,7 +10159,7 @@ impl Node {
                 self.discard_wrong_era_block(
                     block_hash,
                     &parent_point,
-                    WrongEraCulprit::Peer(fetched.peer),
+                    WrongEraCulprit::Peer(source),
                 )
                 .await;
                 return;
@@ -10195,7 +10217,7 @@ impl Node {
             };
             // The header itself is invalid, whatever body came with it.
             self.reject_invalid_peer_block(
-                fetched.peer,
+                source,
                 block_hash,
                 "apply-time Praos header validation failed",
                 &parent_point,
@@ -10446,7 +10468,7 @@ impl Node {
                     self.discard_wrong_era_block(
                         block_hash,
                         &parent_point,
-                        WrongEraCulprit::Peer(fetched.peer),
+                        WrongEraCulprit::Peer(source),
                     )
                     .await;
                     return;
@@ -10489,7 +10511,7 @@ impl Node {
                          invalid, chain kept at its parent, peer reported"
                     );
                     self.reject_invalid_peer_block(
-                        fetched.peer,
+                        source,
                         block_hash,
                         "ledger apply failed",
                         &parent_point,

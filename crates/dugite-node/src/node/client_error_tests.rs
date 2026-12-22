@@ -8,7 +8,9 @@
 //! once and records a failure. These tests run the node's own client tasks
 //! against a remote over a real TCP connection.
 
-use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleManager};
+use super::connection_lifecycle::{
+    keepalive_server_task, ConnectionLifecycleManager, PeerFailureKind,
+};
 use super::handshake_reply_tests::{with_node, with_node_then};
 use super::idle_inbound_tests::{closed_after, connect, PING, PONG};
 use super::networking::{NodePeerManager, PeerManagerConfig};
@@ -29,13 +31,16 @@ const AT_ONCE: Duration = Duration::from_millis(1_000);
 
 struct Us {
     lc: ConnectionLifecycleManager,
+    reports: tokio::sync::mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     pm: NodePeerManager,
 }
 
 impl Us {
     fn new() -> Self {
+        let (lc, reports) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
         Self {
-            lc: ConnectionLifecycleManager::new_for_test(),
+            lc,
+            reports,
             pm: NodePeerManager::new(PeerManagerConfig::default()),
         }
     }
@@ -73,7 +78,9 @@ impl Us {
     }
 
     /// The connection to `addr` ends within `limit` with one failure recorded
-    /// against the peer, and the remote sees it close.
+    /// against the peer, and the remote sees it close. The peer connects again
+    /// before the reports of the clients are read, which come later than the
+    /// connection's end: they do not close the new connection.
     async fn assert_torn_down(
         &mut self,
         addr: SocketAddr,
@@ -98,6 +105,36 @@ impl Us {
         })
         .await
         .expect("the remote sees the connection close");
+
+        let new = self.connect_again(addr).await;
+        self.read_reports().await;
+        assert!(self.lc.has_connection(&addr) && new.is_alive());
+        assert_eq!(self.pm.inner.get_peer(&addr).unwrap().failure_count, 1);
+    }
+
+    /// The peer opens a new connection. Returns its end.
+    async fn connect_again(&mut self, addr: SocketAddr) -> PeerConnection {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ours = listener.local_addr().unwrap();
+        let accept = async {
+            let (stream, peer) = listener.accept().await.unwrap();
+            PeerConnection::accept(stream, peer, MAGIC, false, true).await
+        };
+        let (theirs, conn) = tokio::join!(
+            PeerConnection::connect(ours, MAGIC, false, true, None, None),
+            accept
+        );
+        self.lc
+            .register_inbound_connection(addr, conn.unwrap(), 1.0, &mut self.pm)
+            .await
+            .unwrap();
+        theirs.unwrap()
+    }
+
+    async fn read_reports(&mut self) {
+        while let Ok((from, kind)) = self.reports.try_recv() {
+            self.lc.peer_reported(from, kind, &mut self.pm).await;
+        }
     }
 }
 
@@ -440,4 +477,37 @@ async fn a_demotion_to_cold_records_no_failure() {
         us.pm.inner.get_peer(&addr).map(|p| p.failure_count),
         Some(0)
     );
+}
+
+/// A report that is read more than 2 s after the connection's end
+/// (`PEER_FAILURE_COLLAPSE_WINDOW`) would count as a second failure and double the
+/// backoff. A client that failed sends none, and one about a bad block names a
+/// connection that is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_read_late_counts_no_second_failure() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.dial().await;
+    let number = us.lc.connection_numbers(addr)[0];
+    let mut cs = remote.chainsync_server_channel.take().unwrap();
+    us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+    recv(&mut cs).await;
+    cs.send(vec![0x81, 0x18, 0x63]).await.unwrap();
+    us.assert_torn_down(addr, &remote, AT_ONCE).await;
+
+    let new = us.lc.connection_numbers(addr);
+    assert!(new.len() == 1 && new[0] != number, "{new:?}");
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    us.read_reports().await;
+    us.lc
+        .peer_reported(addr, PeerFailureKind::ProtocolFault(number), &mut us.pm)
+        .await;
+    assert_eq!(us.lc.connection_numbers(addr), new);
+    assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 1);
+
+    // One about the new connection counts, and closes it.
+    us.lc
+        .peer_reported(addr, PeerFailureKind::ProtocolFault(new[0]), &mut us.pm)
+        .await;
+    assert!(!us.lc.has_connection(&addr));
+    assert_eq!(us.pm.inner.get_peer(&addr).unwrap().failure_count, 2);
 }

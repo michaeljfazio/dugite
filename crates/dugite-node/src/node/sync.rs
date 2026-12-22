@@ -6070,7 +6070,11 @@ pub(crate) async fn chainsync_client_task(
                             // the eager call. (The window here is short:
                             // bounded by Praos crypto, ~ms.)
                             let mut chains = candidate_chains.write().await;
-                            let entry = chains.entry(peer_addr).or_default();
+                            let Some(entry) = chains.get_mut(&peer_addr) else {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: the connection to {peer_addr} was closed"
+                                ));
+                            };
                             match eager_validate_header(
                                 &peer_addr,
                                 &header,
@@ -6155,15 +6159,11 @@ pub(crate) async fn chainsync_client_task(
                         // access while the write lock is held.
                         let (mut pending_count, prune_hashes) = {
                             let mut chains = candidate_chains.write().await;
-                            let entry = chains.entry(peer_addr).or_insert_with(|| {
-                                CandidateChainState {
-                                    tip_slot: 0,
-                                    tip_hash: [0u8; 32],
-                                    tip_block_number: 0,
-                                    pending_headers: Vec::new(),
-                                    ..Default::default()
-                                }
-                            });
+                            let Some(entry) = chains.get_mut(&peer_addr) else {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: the connection to {peer_addr} was closed"
+                                ));
+                            };
                             entry.tip_slot = tip_slot;
                             entry.tip_hash = tip_hash;
                             entry.tip_block_number = tip_block_number;

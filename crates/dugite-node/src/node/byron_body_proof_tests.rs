@@ -286,6 +286,7 @@ async fn live_byron_substituted_body_is_refused_before_storage() {
     async fn deliver_block(h: &mut Harness, block: Block) {
         let fetched = FetchedBlock {
             peer: "127.0.0.1:3001".parse().unwrap(),
+            connection: crate::node::peer_connection::ConnectionNumber::NONE,
             tip_slot: block.slot().0,
             tip_hash: *block.hash().as_bytes(),
             tip_block_number: block.block_number().0,
@@ -304,7 +305,10 @@ async fn live_byron_substituted_body_is_refused_before_storage() {
     }
     fn peer_faulted_once(h: &mut Harness) {
         let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-        assert_eq!(kind, PeerFailureKind::ProtocolFault);
+        assert_eq!(
+            kind,
+            PeerFailureKind::ProtocolFault(crate::node::peer_connection::ConnectionNumber::NONE)
+        );
         assert!(h.peer_rx.try_recv().is_err(), "reported exactly once");
     }
 

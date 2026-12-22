@@ -7,7 +7,6 @@
 //! 5.5.0.0 `HardFork/Combinator/Block.hs` L62-71): the header hash does not cover
 //! it, so another peer's honest copy would count as stored already.
 
-use super::connection_lifecycle::PeerFailureKind;
 use super::fetch_test_net::{block, chain, Leader, Net, TestBlock, OUR_LEN, SOON, US};
 use dugite_network::protocol::blockfetch::BlockFetchMessage::{
     self, MsgBatchDone, MsgBlock, MsgNoBlocks, MsgStartBatch,
@@ -57,17 +56,22 @@ async fn received(net: &mut Net, count: usize) -> Vec<dugite_primitives::hash::H
     out
 }
 
-/// The peer is reported for a protocol violation, which ends the connection, and
-/// none of the range's blocks is handed on to storage.
+/// The violation ends the connection and counts a failure, and none of the range's
+/// blocks is handed on to storage.
 async fn refused(
     answer: impl FnOnce(&[TestBlock]) -> Vec<BlockFetchMessage>,
 ) -> (Net, Vec<TestBlock>) {
     let (mut net, blocks) = asked_for_three().await;
     net.answer(&answer(&blocks[1..])).await;
-    let failure = tokio::time::timeout(SOON, net.failures.recv())
+    let closed = async {
+        while net.peer().await.0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(SOON, closed)
         .await
-        .expect("the peer is reported");
-    assert_eq!(failure, Some((net.addr, PeerFailureKind::ProtocolFault)));
+        .expect("the connection is closed");
+    assert_eq!(net.peer().await, (false, 1));
     assert!(net.fetched.try_recv().is_err(), "a block was handed on");
     (net, blocks)
 }
@@ -77,7 +81,7 @@ async fn the_blocks_we_asked_for_are_taken() {
     let (mut net, blocks) = asked_for_three().await;
     net.answer(&batch(&blocks[1..])).await;
     assert_eq!(received(&mut net, 3).await, hashes(&blocks[1..]));
-    assert!(net.failures.try_recv().is_err());
+    assert_eq!(net.peer().await, (true, 0));
 }
 
 /// The peer may have left the chain it announced.
@@ -90,7 +94,7 @@ async fn no_blocks_is_not_a_violation() {
         net.asked_for(SOON).await,
         Some((blocks[1].point(), blocks[3].point()))
     );
-    assert!(net.failures.try_recv().is_err());
+    assert_eq!(net.peer().await, (true, 0));
 }
 
 /// An honest block with the tag of the next era: the header, and so the hash, is
@@ -123,9 +127,7 @@ async fn a_block_relabelled_with_another_era_is_refused() {
         got.extend(received(&mut net, range.len()).await);
     }
     assert_eq!(got, hashes(&blocks));
-    while let Ok((addr, kind)) = net.failures.try_recv() {
-        assert_ne!(addr, net.addr, "the next peer is reported: {kind:?}");
-    }
+    assert_eq!(net.peer().await, (true, 0), "the next peer is no liar");
 }
 
 /// Another block of the same slot, parent and leader.

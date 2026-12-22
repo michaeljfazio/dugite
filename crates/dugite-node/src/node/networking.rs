@@ -456,7 +456,7 @@ pub enum BigLedgerPeerAnswer {
 /// The unit Haskell's outbound governor backs off on is a failed *connection
 /// attempt*, not an error report: `jobPromoteColdPeer` applies exactly one
 /// `nextConnectTimes` entry per attempt. A single dugite teardown can raise two
-/// reports — the protocol task's `peer_failure_tx` and the connection-lifecycle
+/// reports — a bad block it served, or the density rule, and the connection-lifecycle
 /// GC that reaps the now-dead mux — so without a collapse window one death would
 /// double-count towards both the exponential backoff exponent and the
 /// `MAX_COLD_PEER_FAILURES` forget threshold.

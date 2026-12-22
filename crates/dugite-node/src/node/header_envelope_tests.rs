@@ -336,6 +336,7 @@ async fn a_block_whose_header_cannot_be_measured_is_refused() {
     let before = header_failures(&h);
     let fetched = super::connection_lifecycle::FetchedBlock {
         peer: "127.0.0.1:3001".parse().unwrap(),
+        connection: super::peer_connection::ConnectionNumber::NONE,
         tip_slot: block.slot().0,
         tip_hash: *block.hash().as_bytes(),
         tip_block_number: block.block_number().0,
@@ -527,6 +528,7 @@ async fn a_tpraos_header_is_judged_by_its_own_declared_major() {
     let before = header_failures(&h);
     let fetched = super::connection_lifecycle::FetchedBlock {
         peer: "127.0.0.1:3001".parse().unwrap(),
+        connection: super::peer_connection::ConnectionNumber::NONE,
         tip_slot: block.slot().0,
         tip_hash: *block.hash().as_bytes(),
         tip_block_number: block.block_number().0,

@@ -217,7 +217,11 @@ async fn judge_apply(
     assert_eq!(h.chain_db_tip_point().await, point(tip), "{what}: selected");
     assert!(h.is_marked_invalid(bad.hash()).await, "{what}: not invalid");
     let (_, kind) = h.peer_rx.try_recv().expect("the peer is reported");
-    assert_eq!(kind, PeerFailureKind::ProtocolFault, "{what}");
+    assert_eq!(
+        kind,
+        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE),
+        "{what}"
+    );
 }
 
 /// The attack: a registered pool signs a block for a slot it did NOT win, with
