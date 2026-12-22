@@ -343,6 +343,10 @@ parts of the node config, without a restart. Fields that require a restart are
 named in the log and ignored (`config_reload: restart-required fields changed —
 ignored`), so a SIGHUP never half-applies a change.
 
+On a node started with block-producer credentials, `SIGHUP` also re-reads those
+files and starts or stops forging accordingly: see
+[Standby Producers](../running/block-producer.md#standby-producers-switching-forging-with-sighup).
+
 1. **Topology reload** — The node re-reads the topology file and updates the peer manager:
 
    ```bash

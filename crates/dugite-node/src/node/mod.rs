@@ -22,6 +22,7 @@ pub(crate) mod connection_lifecycle;
 pub(crate) mod epoch;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
+pub(crate) mod forging_control;
 // #1057: the on-disk marker that makes a restart recover a genesis-divergent node.
 pub(crate) mod ledger_view;
 pub(crate) mod n2c_query;
@@ -1567,8 +1568,13 @@ pub struct Node {
     /// Handle to the live tracing subscriber for runtime filter reload (#473).
     pub(crate) log_handle: Option<crate::logging::LogHandle>,
     pub(crate) metrics: Arc<crate::metrics::NodeMetrics>,
-    /// Block producer credentials (None = relay-only mode)
-    pub(crate) block_producer: Option<crate::forge::BlockProducerCredentials>,
+    /// Whether the node forges, and with which credentials. A SIGHUP replaces
+    /// them; see [`forging_control`].
+    pub(crate) forging: Arc<forging_control::ForgingControl>,
+    /// The credential files named on the command line, reread on SIGHUP.
+    pub(crate) credential_paths: Option<forging_control::CredentialPaths>,
+    /// The directory the configured genesis files are relative to.
+    pub(crate) config_dir: PathBuf,
     /// Block-producer credentials were supplied, whether or not the node
     /// forges (`StartAsNonProducingNode`). The peer-sharing default keys off
     /// this, as cardano-node's keys off `hasProtocolFile` (`POM.hs` L949-953),
@@ -1735,11 +1741,6 @@ pub struct Node {
     /// same slot dozens of times and sign several distinct blocks for it with
     /// one key.
     last_leadership_slot: Option<u64>,
-
-    /// Why forging was stopped, once the forge met a chain-selection outcome
-    /// it has no handling for (see [`Node::stop_forging`]). Forging never
-    /// resumes in this process.
-    forging_stopped: Option<String>,
 
     /// Block ingestion back-pressure flag set by the disk monitor.
     ///
@@ -2335,63 +2336,20 @@ impl Node {
         //    else pure Nothing)
         // With the flag off a named file "is passed over in silence: the file
         // is not opened" (`File.hs` L349-352), so it is not opened here either.
-        let mut dijkstra_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
-        let dijkstra_genesis_file = args
-            .config
-            .dijkstra_genesis_file
-            .as_ref()
-            .filter(|_| args.config.experimental_hard_forks_enabled);
-        if let Some(genesis_path) = dijkstra_genesis_file {
-            let genesis_path = config_dir.join(genesis_path);
-            match load_dijkstra_genesis_with_hash(&genesis_path) {
-                Ok((genesis, hash)) => {
-                    info!(
-                        max_ref_script_size_per_block = genesis.max_ref_script_size_per_block,
-                        max_ref_script_size_per_tx = genesis.max_ref_script_size_per_tx,
-                        ref_script_cost_stride = genesis.ref_script_cost_stride,
-                        ref_script_cost_multiplier = %format!(
-                            "{}/{}",
-                            genesis.ref_script_cost_multiplier.numerator(),
-                            genesis.ref_script_cost_multiplier.denominator(),
-                        ),
-                        "Dijkstra genesis loaded (parse-only — pparams 34-37 not yet wired)",
-                    );
-                    dijkstra_genesis_file_hash = Some(hash);
-                    // `genesis` is intentionally unused at runtime — the
-                    // info-log above is the only consumer until pparams
-                    // 34-37 wiring lands in a follow-up phase.
-                    let _ = genesis;
-                }
-                // FATAL, as in cardano-node: cardano-config 2.2.3.0 `File.hs`
-                // L422-428 (`readExperimentalGenesisOrThrow` throws on any read
-                // or decode error) and, for the flat form, cardano-node 11.2.3
-                // `Protocol/Cardano.hs` L137-143 (`firstExceptT
-                // CardanoProtocolInstantiationDijkstraGenesisReadError`). This
-                // used to `warn!` and start without it.
-                Err(e) => {
-                    error!("Failed to load Dijkstra genesis: {e:#}");
-                    return Err(e.context(format!(
-                        "failed to load the Dijkstra genesis {}",
-                        genesis_path.display()
-                    )));
-                }
-            }
-        }
-
-        // Validate Dijkstra genesis hash if configured.
-        if let Some(ref expected_hex) = args.config.dijkstra_genesis_hash {
-            if let Ok(expected) = dugite_primitives::hash::Hash32::from_hex(expected_hex) {
-                if let Some(ref actual) = dijkstra_genesis_file_hash {
-                    if *actual != expected {
-                        anyhow::bail!(
-                            "Dijkstra genesis hash mismatch: expected {}, got {}",
-                            expected.to_hex(),
-                            actual.to_hex()
-                        );
-                    }
-                    debug!("Dijkstra genesis hash validated: {}", expected.to_hex());
-                }
-            }
+        if let Some((genesis, _)) = load_configured_dijkstra_genesis(&args.config, &config_dir)? {
+            // This info-log is the only consumer until pparams 34-37 wiring
+            // lands in a follow-up phase.
+            info!(
+                max_ref_script_size_per_block = genesis.max_ref_script_size_per_block,
+                max_ref_script_size_per_tx = genesis.max_ref_script_size_per_tx,
+                ref_script_cost_stride = genesis.ref_script_cost_stride,
+                ref_script_cost_multiplier = %format!(
+                    "{}/{}",
+                    genesis.ref_script_cost_multiplier.numerator(),
+                    genesis.ref_script_cost_multiplier.denominator(),
+                ),
+                "Dijkstra genesis loaded (parse-only — pparams 34-37 not yet wired)",
+            );
         }
 
         // Compute network magic early — needed for shelley transition epoch lookup
@@ -3438,75 +3396,19 @@ impl Node {
                 "Block producer mode",
             );
 
-            // Validate KES period at startup: warn if the opcert's KES period
-            // is already expired or will expire soon. This catches the common
-            // misconfiguration of issuing an opcert with --kes-period 0 instead
-            // of the current KES period.
+            // Validate KES period at startup.
             let tip_slot = {
                 let ls = ledger_state
                     .try_read()
                     .expect("ledger_state lock uncontested during init");
                 ls.tip.point.slot().map(|s| s.0).unwrap_or(0)
             };
-            if tip_slot > 0 {
-                let slots_per_kes = consensus.slots_per_kes_period;
-                let max_kes = consensus.max_kes_evolutions;
-                let current_kes_period = tip_slot / slots_per_kes;
-                let opcert_kes_period = creds.opcert_kes_period;
-
-                if current_kes_period < opcert_kes_period {
-                    warn!(
-                        current_kes_period,
-                        opcert_kes_period,
-                        "Operational certificate KES period is in the future — \
-                         the certificate is not yet valid. Block forging will fail \
-                         until slot {}.",
-                        opcert_kes_period * slots_per_kes,
-                    );
-                } else {
-                    let kes_offset = current_kes_period - opcert_kes_period;
-                    if kes_offset >= max_kes {
-                        error!(
-                            current_kes_period,
-                            opcert_kes_period,
-                            kes_offset,
-                            max_kes_evolutions = max_kes,
-                            "KES key is EXPIRED. Offset {} >= max evolutions {}. \
-                             Block forging will fail. Generate new KES keys and \
-                             reissue the operational certificate with \
-                             --kes-period {current_kes_period}.",
-                            kes_offset,
-                            max_kes,
-                        );
-                    } else {
-                        let remaining = max_kes - kes_offset;
-                        let remaining_slots = remaining * slots_per_kes;
-                        info!(
-                            current_kes_period,
-                            opcert_kes_period,
-                            kes_offset,
-                            periods_remaining = remaining,
-                            "KES key valid — {} of {} evolutions used, \
-                             ~{} slots remaining",
-                            kes_offset,
-                            max_kes,
-                            remaining_slots,
-                        );
-                        // Warn when fewer than 10 periods remain (~15 days on
-                        // preview/mainnet with slotsPerKESPeriod=129600).
-                        if remaining <= 10 {
-                            warn!(
-                                periods_remaining = remaining,
-                                "KES key expiring soon — only {} periods remaining. \
-                                 Rotate KES keys and reissue the operational \
-                                 certificate before period {}.",
-                                remaining,
-                                opcert_kes_period + max_kes,
-                            );
-                        }
-                    }
-                }
-            }
+            forging_control::log_kes_validity(
+                &creds,
+                tip_slot,
+                consensus.slots_per_kes_period,
+                consensus.max_kes_evolutions,
+            );
 
             Some(creds)
         };
@@ -3516,16 +3418,28 @@ impl Node {
         //                         then DisabledBlockForging
         //                         else EnabledBlockForging))
         // The credentials above were still loaded and checked. Dropping them
-        // here is what disables the forge ticker and the forge path, which
-        // both key off `block_producer.is_some()`. Before this the setting was
-        // ignored and a standby producer given credentials forged.
+        // here is what disables the forge. It holds until a SIGHUP, which
+        // enables forging whatever this setting says (see `forging_control`).
         let has_forging_credentials = block_producer.is_some();
+        let credential_paths = match (
+            &args.shelley_vrf_key,
+            &args.shelley_kes_key,
+            &args.shelley_operational_certificate,
+        ) {
+            (Some(vrf), Some(kes), Some(opcert)) => Some(forging_control::CredentialPaths {
+                vrf: vrf.clone(),
+                kes: kes.clone(),
+                opcert: opcert.clone(),
+            }),
+            _ => None,
+        };
         let block_producer = match block_producer {
             Some(creds) if args.config.start_as_non_producing_node => {
                 info!(
                     pool = %creds.pool_id,
                     "StartAsNonProducingNode is set: block production is disabled \
-                     even though block-producer credentials were supplied",
+                     even though block-producer credentials were supplied. \
+                     A SIGHUP enables it",
                 );
                 None
             }
@@ -3749,11 +3663,6 @@ impl Node {
                 args.liveness_threshold_secs,
                 std::sync::atomic::Ordering::Relaxed,
             );
-            // Advertise block producer mode so the TUI shows the correct role and
-            // displays the abbreviated pool ID in the Node panel.
-            if let Some(ref creds) = block_producer {
-                m.set_block_producer(&creds.pool_id.to_hex());
-            }
             // Advertise P2P configuration so the TUI can display the real state
             // rather than guessing from peer counts.
             let effective_peer_sharing =
@@ -3911,8 +3820,13 @@ impl Node {
             topology_path: args.topology_path,
             config_path: args.config_path,
             log_handle: args.log_handle,
+            forging: Arc::new(forging_control::ForgingControl::new(
+                block_producer,
+                node_metrics.clone(),
+            )),
             metrics: node_metrics,
-            block_producer,
+            credential_paths,
+            config_dir,
             has_forging_credentials,
             block_announcement_tx: None,
             rollback_announcement_tx: None,
@@ -3963,7 +3877,6 @@ impl Node {
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
-            forging_stopped: None,
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             // Snapshot worker (issue #695): channel + handle are set
@@ -4791,22 +4704,18 @@ impl Node {
 
         // If running as block producer, log the pool's stake in the set snapshot
         // so operators can immediately diagnose eligibility issues.
-        if let Some(ref creds) = self.block_producer {
+        if let Some(pool_id) = self.forging.pool_id().await {
             let ls = self.ledger_state.read().await;
             if let Some(ref set_snap) = ls.epochs.snapshots.set {
                 let total_stake: u64 = set_snap.pool_stake.values().map(|s| s.0).sum();
-                let pool_stake = set_snap
-                    .pool_stake
-                    .get(&creds.pool_id)
-                    .map(|s| s.0)
-                    .unwrap_or(0);
+                let pool_stake = set_snap.pool_stake.get(&pool_id).map(|s| s.0).unwrap_or(0);
                 let relative_stake = if total_stake > 0 {
                     pool_stake as f64 / total_stake as f64
                 } else {
                     0.0
                 };
                 info!(
-                    pool_id = %creds.pool_id,
+                    pool_id = %pool_id,
                     snapshot_epoch = set_snap.epoch.0,
                     pool_stake_lovelace = pool_stake,
                     total_active_stake_lovelace = total_stake,
@@ -4816,20 +4725,20 @@ impl Node {
                 if pool_stake == 0 {
                     // Diagnostic: check if pool is in delegations, pool_params,
                     // and if any credentials delegate to it.
-                    let pool_in_params = ls.certs.pool_params.contains_key(&creds.pool_id);
+                    let pool_in_params = ls.certs.pool_params.contains_key(&pool_id);
                     let delegators_to_pool = set_snap
                         .delegations
                         .values()
-                        .filter(|pid| **pid == creds.pool_id)
+                        .filter(|pid| **pid == pool_id)
                         .count();
                     let main_delegators_to_pool = ls
                         .certs
                         .delegations
                         .values()
-                        .filter(|pid| **pid == creds.pool_id)
+                        .filter(|pid| **pid == pool_id)
                         .count();
                     warn!(
-                        pool_id = %creds.pool_id,
+                        pool_id = %pool_id,
                         snapshot_epoch = set_snap.epoch.0,
                         total_pools_in_snapshot = set_snap.pool_stake.len(),
                         pool_in_params,
@@ -4858,7 +4767,7 @@ impl Node {
                 // had stopped forging, which cost real investigation time; the
                 // actual cause was #1057. State the mechanism, not a verdict.
                 info!(
-                    pool_id = %creds.pool_id,
+                    pool_id = %pool_id,
                     "Block producer: no 'set' snapshot yet — leader election uses the \
                      genesis distribution in `mark` (normal on a Conway-from-genesis chain) \
                      or the live-delegation fallback (normal when genesis has no staking) \
@@ -5538,6 +5447,8 @@ impl Node {
         // Setup SIGHUP handler for topology + config reload (#322, #473, #488)
         //
         // On SIGHUP:
+        //   0. Reconsider block forging (`forging_control`), first as in
+        //      cardano-node's `installSigHUPHandler`.
         //   1. Reload topology: add any new peers to the peer manager.
         //   2. Reload full NodeConfig: partition changed fields into
         //      "applied" (hot-reloadable) vs "ignored" (restart-required).
@@ -5562,6 +5473,7 @@ impl Node {
             let magic_for_sighup = u32::try_from(self.network_magic).unwrap_or(u32::MAX);
             // Snapshot of the boot-time NodeConfig as the comparison baseline.
             let mut live_config = self.config.clone();
+            let forging_reloader = self.forging_reloader();
             let mut hup_shutdown_rx = shutdown_rx.clone();
             tokio::spawn(async move {
                 let mut hup = match signal::unix::signal(signal::unix::SignalKind::hangup()) {
@@ -5574,6 +5486,9 @@ impl Node {
                 loop {
                     tokio::select! {
                         _ = hup.recv() => {
+                            // ── Step 0: block forging ─────────────────────────────
+                            forging_reloader.reload().await;
+
                             info!(
                                 path = %topology_path.display(),
                                 "SIGHUP received — reloading topology"
@@ -5637,6 +5552,15 @@ impl Node {
                                 warn!(
                                     fields = ?plan.ignored,
                                     "config_reload: restart-required fields changed — ignored (restart the node to apply)"
+                                );
+                            }
+                            if new_config.start_as_non_producing_node
+                                && forging_reloader.control.is_enabled()
+                            {
+                                warn!(
+                                    "StartAsNonProducingNode is set but applies at startup only: \
+                                     this node IS forging. To stop it, move, rename or remove a \
+                                     credential file and send SIGHUP"
                                 );
                             }
 
@@ -6567,6 +6491,9 @@ impl Node {
             },
         ));
 
+        // A SIGHUP that replaced the forging credentials.
+        let mut forging_rx = self.forging.subscribe();
+
         // ChainDB maintenance ticker — drives the volatile→immutable copy and
         // chain-fragment anchor advance during live sync (issue: from-genesis
         // apply-rate collapse).  The live `apply_fetched_block` path stores
@@ -6671,6 +6598,17 @@ impl Node {
                     if let Some(stop) = self.on_slot_clock_change(changed, &mut slot_clock).await {
                         clock_fatal = Some(stop);
                         break;
+                    }
+                }
+
+                // ── Forging reconfigured by a SIGHUP ────────────────────
+                // Haskell forks a new forging thread, whose `knownSlotWatcher`
+                // runs for the current slot at once. A slot already checked is
+                // not checked again (`last_leadership_slot`).
+                Ok(()) = forging_rx.changed() => {
+                    let wake = slot_clock.slot_rx.borrow().as_wake();
+                    if let Some(Ok(slot)) = wake {
+                        self.on_clock_wake(Ok(slot)).await;
                     }
                 }
 
@@ -7569,6 +7507,19 @@ impl Node {
         clock_stop_exit(clock_fatal)
     }
 
+    /// What a SIGHUP uses to reconsider block forging.
+    pub(crate) fn forging_reloader(&self) -> forging_control::ForgingReloader {
+        forging_control::ForgingReloader {
+            control: self.forging.clone(),
+            paths: self.credential_paths.clone(),
+            config: self.config.clone(),
+            config_dir: self.config_dir.clone(),
+            ledger_tip_slot: self.ledger_tip_slot_tx.subscribe(),
+            slots_per_kes_period: self.consensus.slots_per_kes_period,
+            max_kes_evolutions: self.consensus.max_kes_evolutions,
+        }
+    }
+
     /// The wall clock the slot clock reads: `Utc::now`, or a test's own clock.
     fn slot_clock_now(&mut self) -> forge_clock::WallClock {
         #[cfg(test)]
@@ -7617,15 +7568,11 @@ impl Node {
     ) -> Option<forge_clock::SystemClockMovedBack> {
         match wake {
             Ok(Some(slot)) => {
-                if self.block_producer.is_some() {
-                    self.try_forge_block_at(slot).await;
-                }
+                self.try_forge_block_at(slot).await;
                 None
             }
             Ok(None) => {
-                if self.block_producer.is_some() {
-                    self.try_forge_block().await;
-                }
+                self.try_forge_block().await;
                 None
             }
             Err(fatal) => {
@@ -12523,6 +12470,49 @@ enum ForgeMode {
     },
 }
 
+/// The Dijkstra genesis the configuration puts in use
+/// ([`crate::config::NodeConfig::dijkstra_genesis`]), decoded and checked against
+/// its configured hash. Startup and the SIGHUP reload both read it here.
+///
+/// A failure is fatal at startup, as in cardano-node: cardano-config 2.2.3.0
+/// `File.hs` L422-428 (`readExperimentalGenesisOrThrow` throws on any read or
+/// decode error) and, for the flat form, cardano-node 11.2.3
+/// `Protocol/Cardano.hs` L137-143 (`firstExceptT
+/// CardanoProtocolInstantiationDijkstraGenesisReadError`).
+pub(crate) fn load_configured_dijkstra_genesis(
+    config: &crate::config::NodeConfig,
+    dir: &std::path::Path,
+) -> Result<
+    Option<(
+        crate::genesis::DijkstraGenesis,
+        dugite_primitives::hash::Hash32,
+    )>,
+> {
+    let (Some(file), expected) = config.dijkstra_genesis() else {
+        return Ok(None);
+    };
+    let path = dir.join(file);
+    let (genesis, actual) = load_dijkstra_genesis_with_hash(&path).map_err(|e| {
+        error!("Failed to load Dijkstra genesis: {e:#}");
+        e.context(format!(
+            "failed to load the Dijkstra genesis {}",
+            path.display()
+        ))
+    })?;
+    if let Some(Ok(expected)) = expected
+        .as_deref()
+        .map(dugite_primitives::hash::Hash32::from_hex)
+    {
+        anyhow::ensure!(
+            actual == expected,
+            "Dijkstra genesis hash mismatch: expected {}, got {}",
+            expected.to_hex(),
+            actual.to_hex()
+        );
+    }
+    Ok(Some((genesis, actual)))
+}
+
 impl Node {
     // ─── try_forge_block() ───────────────────────────────────────────────────
 
@@ -12542,17 +12532,14 @@ impl Node {
     /// chain-selection outcome it has no handling for, so where the ledger
     /// stands against the ChainDB selection is not known, and a block forged
     /// on that ledger could extend a chain the node is not on.
-    fn stop_forging(&mut self, reason: &str) {
+    fn stop_forging(&self, reason: &str) {
         error!(
             target: "forge",
             reason,
             "Forging stopped: unhandled chain-selection outcome for a forged block. \
              Restart the node to resume forging",
         );
-        self.forging_stopped = Some(reason.to_owned());
-        self.metrics
-            .forging_stopped
-            .store(1, std::sync::atomic::Ordering::Relaxed);
+        self.forging.stop_until_restart(reason);
     }
 
     /// Haskell `getIsInvalidBlock` for a forged block: chain selection put it
@@ -12694,17 +12681,16 @@ impl Node {
         &mut self,
         wall_clock_slot: dugite_primitives::time::SlotNo,
     ) {
-        let creds = match &self.block_producer {
-            Some(c) => c,
-            None => return, // relay-only mode
+        // Held until this function returns, so a SIGHUP that disables forging
+        // is not acknowledged while this check or its block is in progress.
+        let forging = self.forging.clone();
+        let Some(session) = forging.begin().await else {
+            return; // forging disabled, stopped until restart, or relay-only mode
         };
+        let creds = session.credentials();
         // A halted ledger is on a tip the chain has left: forging on it
         // would extend a dead fork.
         if self.ledger_halted().is_some() {
-            return;
-        }
-        // The forge met an outcome it cannot account for; see `stop_forging`.
-        if self.forging_stopped.is_some() {
             return;
         }
 
@@ -12712,6 +12698,11 @@ impl Node {
 
         // ── Snapshot ledger tip and immutable tip ────────────────────────────
         let ls = self.ledger_state.read().await;
+        // The credentials are being replaced: this forger is the one Haskell
+        // cancels. The run loop checks the slot with the new ones, if any.
+        if session.superseded() {
+            return;
+        }
         let tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         let prev_point = ls.tip.point.clone();
 
@@ -12757,7 +12748,7 @@ impl Node {
             );
             return;
         }
-        self.last_leadership_slot = Some(current_slot);
+        let previous_leadership_slot = self.last_leadership_slot.replace(current_slot);
 
         // ── Step 1: TraceStartLeadershipCheck ────────────────────────────────
         // Haskell emits this Info trace at the start of every slot tick,
@@ -13201,6 +13192,18 @@ impl Node {
             // boundary a peer (dugite or Haskell) would.
             max_kes_evolutions: self.consensus.max_kes_evolutions,
         };
+
+        // The last point before a signature exists. Nothing was signed for this
+        // slot, so it is not spent: replacement credentials may still check it.
+        if session.superseded() {
+            info!(
+                target: "forge",
+                slot = next_slot.0,
+                "Forging credentials are being replaced — dropping this forge before signing",
+            );
+            self.last_leadership_slot = previous_leadership_slot;
+            return;
+        }
 
         // ── Step 9: Block.forgeBlock — TraceForgedBlock ───────────────────────
         match crate::forge::forge_block(
@@ -14174,6 +14177,8 @@ mod forge_gate_tests;
 mod forge_loe_tests;
 #[cfg(test)]
 mod forge_once_per_slot_tests;
+#[cfg(test)]
+mod forging_reload_tests;
 #[cfg(test)]
 mod fork_reselect_tests;
 #[cfg(test)]

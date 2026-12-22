@@ -52,7 +52,7 @@ The configuration file uses PascalCase keys (matching the cardano-node conventio
 | `PeerSharing` | boolean/null | `null` | Enable the peer sharing mini-protocol. When `null` (default), peer sharing is automatically disabled for block producers (when `--shelley-kes-key` is provided) and enabled for relays (cardano-node's default: off when any protocol key file is given). Set explicitly to override. It is also one of the three inputs of the Genesis HAA association mode: with peer sharing off, no ledger peers and no bootstrap peers, the node trusts only its `trustable` local roots (see [Genesis support](../architecture/genesis-support.md)) |
 | `ConsensusMode` | string | `"PraosMode"` | `"PraosMode"` (default) or `"GenesisMode"` (trustless bulk sync) — the values a real cardano-node config actually uses (verified against cardano-node 11.0.1, which rejects any other spelling). `"Praos"` / `"Genesis"` are accepted as dugite-only legacy aliases. The `--consensus-mode` CLI flag, taking `praos` or `genesis`, overrides this field |
 | `ExperimentalHardForksEnabled` | boolean | `false` | Advertise readiness for the next major protocol version. `false` → the node signals `ProtVer 11 0` in forged headers and rejects headers whose on-chain protocol version exceeds 11; `true` → signals `ProtVer 12 0` (Dijkstra) and accepts up to 12. Must stay `false` on mainnet. The shipped `config/preview/config.json` sets it `true` |
-| `StartAsNonProducingNode` | boolean | `false` | When `true` the node does not forge, even with block-producer credentials. The credentials are still loaded and checked. As in cardano-node, which starts with block forging disabled when it is set. Changing it takes a restart; a SIGHUP reload logs it as restart-required |
+| `StartAsNonProducingNode` | boolean | `false` | When `true` the node does not forge, even with block-producer credentials. The credentials are still loaded and checked. As in cardano-node, it applies at startup only: a SIGHUP enables forging if the credential files are in place, whatever this says. See [Standby Producers](./block-producer.md#standby-producers-switching-forging-with-sighup) |
 
 > **`EnableP2P` is not a Dugite config key.** Dugite is always P2P; there is no
 > non-P2P path to switch off. If your config file carries `EnableP2P` (from a
@@ -290,13 +290,23 @@ fields are partitioned into those that can be applied live and those that need a
 restart; restart-required changes are logged as warnings and the reloadable ones
 are still applied.
 
+> **Warning:** on a node started with block-producer credentials, every `SIGHUP`
+> also re-reads the credential files, and **starts forging** if they are in place,
+> even with `StartAsNonProducingNode: true`. See
+> [Standby Producers](./block-producer.md#standby-producers-switching-forging-with-sighup).
+> A `SIGHUP` sent before the node has finished starting ends the process.
+
 **Hot-reloadable:** all seven `TargetNumberOf*` deadline targets,
 `ChurnIntervalNormalSecs`, `ChurnIntervalSyncSecs`, `LogDirective`,
 `MinSeverity`.
 
+**Block forging:** the credential files named on the command line are re-read,
+which enables, disables or renews forging. See
+[Standby Producers](./block-producer.md#standby-producers-switching-forging-with-sighup).
+
 **Restart required:** `Network`, `NetworkMagic`, every genesis file path and
 hash, `MetricsPort`, `TurnOnLogMetrics`, `DiffusionMode`,
-`ExperimentalHardForksEnabled`, `ConsensusMode` — plus everything set on the
+`ExperimentalHardForksEnabled`, `StartAsNonProducingNode`, `ConsensusMode` — plus everything set on the
 command line (database and socket paths, listen address and port, KES/VRF/OpCert
 paths).
 

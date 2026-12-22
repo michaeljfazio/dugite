@@ -27,7 +27,7 @@ impl Harness {
     /// `mark`, the forecast of the next `set`). No peer is added: Haskell's
     /// forging loop reads no peer state, so a producer forges alone.
     pub(super) async fn enable_forging(&mut self) {
-        self.node.block_producer = Some(pool_credentials().0);
+        self.node.forging.replace(Some(pool_credentials().0)).await;
         let mut ls = self.node.ledger_state.write().await;
         let set = ls.epochs.snapshots.set.clone().expect("set snapshot");
         ls.epochs.snapshots.mark = Some(set);

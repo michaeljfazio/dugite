@@ -1,0 +1,612 @@
+//! SIGHUP reconsiders block forging, as cardano-node 11.2.4 `updateBlockForging`
+//! (`Run.hs` L653-689) does; the rules are quoted in `forging_control`.
+//!
+//! The credentials are real files. The reload is the node's own: the signal
+//! itself against a running `Node::run`, or `ForgingReloader::reload`, the
+//! first thing the signal handler calls. The forge is `Node::try_forge_block_at`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use dugite_crypto::keys::PaymentSigningKey;
+use dugite_primitives::block::{Block, Point};
+use dugite_primitives::era::Era;
+use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::SlotNo;
+
+use super::empty_topology_tests::{counted_clock, with_hang_guard};
+use super::era_tag_tests::{pool_credentials, Harness};
+use super::forging_control::{CredentialPaths, ForgingUpdate};
+use super::opcert_startup_tests::{cbor_bytes, text_envelope};
+
+const PV: u64 = 10;
+const POLL: Duration = Duration::from_millis(5);
+/// How long a reload that must be blocked is watched. A slow machine can only
+/// make these checks weaker, never fail them.
+const SETTLE: Duration = Duration::from_millis(400);
+
+/// The harness pool's credential files, with a certificate numbered `seq` for
+/// the KES key generated from `kes_seed`.
+fn write_credentials(dir: &Path, seq: u8, kes_seed: u8) -> CredentialPaths {
+    assert!(seq < 24, "a one-byte CBOR integer");
+    let (creds, _) = pool_credentials();
+    let vrf = text_envelope(
+        dir,
+        "vrf.skey",
+        "VrfSigningKey_PraosVRF",
+        &cbor_bytes(&creds.vrf_skey),
+    );
+    let (kes_sk, kes_pk) = dugite_crypto::kes::kes_keygen(&[kes_seed; 32]).expect("kes keygen");
+    let kes = text_envelope(
+        dir,
+        "kes.skey",
+        "KesSigningKey_ed25519_kes_2^6",
+        &cbor_bytes(&kes_sk),
+    );
+    let cold = PaymentSigningKey::from_bytes(&[0x11; 32]).expect("the harness cold key");
+    assert_eq!(cold.verification_key().to_bytes(), creds.cold_vkey[..]);
+    let sigma = cold.sign(&dugite_crypto::ocert::ocert_signable_bytes(
+        &kes_pk,
+        u64::from(seq),
+        0,
+    ));
+    let mut cbor = vec![0x82, 0x84];
+    cbor.extend(cbor_bytes(&kes_pk[..32]));
+    cbor.extend([seq, 0x00]);
+    cbor.extend(cbor_bytes(&sigma));
+    cbor.extend(cbor_bytes(&creds.cold_vkey));
+    let opcert = text_envelope(dir, "opcert.cert", "NodeOperationalCertificate", &cbor);
+    CredentialPaths { vrf, kes, opcert }
+}
+
+/// A node on a one-block chain, started with credential files: forging, or a
+/// standby (`StartAsNonProducingNode`).
+async fn node_with_files(standby: bool) -> (Harness, u64, CredentialPaths) {
+    let mut h = Harness::new(PV).await;
+    let (tip, _) = h.bootstrap(Era::Conway, PV).await;
+    let paths = write_credentials(h.dir.path(), 0, 0x33);
+    h.node.credential_paths = Some(paths.clone());
+    h.node.config.start_as_non_producing_node = standby;
+    if standby {
+        assert!(!h.node.forging.is_enabled());
+    } else {
+        h.enable_forging().await;
+    }
+    (h, tip, paths)
+}
+
+fn leader_checks(h: &Harness) -> u64 {
+    h.node.metrics.leader_checks_total.load(Ordering::Relaxed)
+}
+
+fn is_block_producer(h: &Harness) -> u64 {
+    h.node.metrics.is_block_producer.load(Ordering::Relaxed)
+}
+
+/// Wait for `done`, whatever the machine's speed.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never: {what}");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The operational certificate number of the block at the ledger tip.
+async fn tip_certificate(h: &Harness) -> u64 {
+    let Point::Specific(_, hash) = h.ledger_tip_point().await else {
+        panic!("a block tip");
+    };
+    let cert = stored(h, &hash).await.header.operational_cert;
+    cert.sequence_number
+}
+
+fn hide(path: &Path) -> PathBuf {
+    let hidden = path.with_extension("away");
+    std::fs::rename(path, &hidden).expect("move the credential file away");
+    hidden
+}
+
+/// The first slot from `from` on that the harness pool leads.
+async fn leader_slot(h: &Harness, from: u64) -> u64 {
+    let (creds, _) = pool_credentials();
+    let ls = h.node.ledger_state.read().await;
+    (from..from + 100)
+        .find(|slot| {
+            let (pool, total) = ls.pool_distribution_for_slot(*slot, &creds.pool_id);
+            crate::forge::check_slot_leadership(
+                &creds,
+                SlotNo(*slot),
+                &ls.epoch_nonce_for_slot(*slot),
+                pool,
+                total,
+                h.node.consensus.active_slot_coeff_rational,
+            )
+        })
+        .expect("the pool leads a slot")
+}
+
+async fn stored(h: &Harness, hash: &Hash32) -> Block {
+    let cbor = h
+        .node
+        .chain_db
+        .read()
+        .await
+        .get_block(hash)
+        .expect("ChainDB read")
+        .expect("the block is stored");
+    h.decode(&cbor).expect("the block decodes")
+}
+
+/// A missing credential file disables forging, whichever of the three it is;
+/// putting it back and reloading enables it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_without_a_credential_file_stops_forging_and_with_it_resumes() {
+    let (mut h, tip, paths) = node_with_files(false).await;
+    let reloader = h.node.forging_reloader();
+    let mut slot = tip + 1;
+    for file in [&paths.vrf, &paths.opcert, &paths.kes] {
+        let hidden = hide(file);
+        assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+        assert!(!h.node.forging.is_enabled());
+        assert_eq!(is_block_producer(&h), 0);
+        let checks = leader_checks(&h);
+        let before = h.ledger_tip_point().await;
+        for s in slot..slot + 20 {
+            h.node.try_forge_block_at(SlotNo(s)).await;
+        }
+        assert_eq!(leader_checks(&h), checks, "no leadership check: {file:?}");
+        assert_eq!(h.ledger_tip_point().await, before, "no block: {file:?}");
+
+        std::fs::rename(&hidden, file).expect("put the file back");
+        assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+        assert_eq!(is_block_producer(&h), 1);
+        let (forged, _) = h
+            .forge_first_block_in(slot, slot + 25)
+            .await
+            .expect("forging resumed");
+        slot = forged + 1;
+    }
+}
+
+/// `updateBlockForging` never reads `ncStartAsNonProducingNode`: a SIGHUP is
+/// what starts a standby producer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_starts_a_standby_producer() {
+    let (mut h, tip, _paths) = node_with_files(true).await;
+    h.node.try_forge_block_at(SlotNo(tip + 1)).await;
+    assert_eq!(leader_checks(&h), 0, "a standby checks nothing");
+    assert_eq!(
+        h.node.forging_reloader().reload().await,
+        ForgingUpdate::Enabled
+    );
+    h.forge_first_block_in(tip + 1, tip + 100)
+        .await
+        .expect("the standby forges after the reload");
+}
+
+/// Every failure but a missing credential file leaves forging as it was, on or
+/// off (`BlockForgingUpdateError`). The files are read VRF key, certificate, KES
+/// key, and genesis before all three, and the first failure decides.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_that_fails_otherwise_leaves_forging_as_it_was() {
+    for standby in [false, true] {
+        let (h, _, paths) = node_with_files(standby).await;
+        let reloader = h.node.forging_reloader();
+        let unchanged = |what: &str, update: ForgingUpdate| {
+            assert_eq!(update, ForgingUpdate::Unchanged, "{what}");
+            assert_eq!(h.node.forging.is_enabled(), !standby, "{what}");
+        };
+
+        std::fs::write(&paths.kes, "{ not json").unwrap();
+        unchanged("an unparsable KES key", reloader.reload().await);
+
+        write_credentials(h.dir.path(), 0, 0x33);
+        let other = tempfile::tempdir().unwrap();
+        let rotated = write_credentials(other.path(), 1, 0x44);
+        std::fs::copy(&rotated.kes, &paths.kes).unwrap();
+        unchanged("a KES key of another certificate", reloader.reload().await);
+
+        // The VRF key is read first, so its error hides the missing certificate.
+        write_credentials(h.dir.path(), 0, 0x33);
+        std::fs::write(&paths.vrf, "{ not json").unwrap();
+        std::fs::remove_file(&paths.opcert).unwrap();
+        unchanged("a bad VRF key and no certificate", reloader.reload().await);
+
+        // The genesis is read before the credentials.
+        write_credentials(h.dir.path(), 0, 0x33);
+        std::fs::remove_file(&paths.opcert).unwrap();
+        let genesis = h.dir.path().join("shelley-genesis.json");
+        let hidden = hide(&genesis);
+        unchanged("no genesis and no certificate", reloader.reload().await);
+
+        // The certificate is read before the KES key: its absence decides.
+        std::fs::rename(hidden, &genesis).unwrap();
+        std::fs::write(&paths.kes, "{ not json").unwrap();
+        assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+    }
+}
+
+/// Rotated credentials: after the reload the node forges with the new
+/// certificate and KES key, and the block passes the node's own strict header
+/// validation, which verifies the certificate, its counter and the KES
+/// signature.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_reload_blocks_carry_the_new_certificate_and_kes_key() {
+    let (mut h, tip, paths) = node_with_files(false).await;
+    let (slot, first) = h
+        .forge_first_block_in(tip + 1, tip + 100)
+        .await
+        .expect("forges with the first certificate");
+    let cert = stored(&h, &first).await.header.operational_cert;
+    assert_eq!(cert.sequence_number, 0);
+
+    let hidden = hide(&paths.opcert);
+    let reloader = h.node.forging_reloader();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+    std::fs::remove_file(hidden).unwrap();
+    write_credentials(h.dir.path(), 1, 0x44);
+    assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+
+    let next = leader_slot(&h, slot + 1).await;
+    let parent = h.ledger_tip_point().await;
+    h.node.try_forge_block_at(SlotNo(next)).await;
+    let Point::Specific(_, second) = h.ledger_tip_point().await else {
+        panic!("a block tip");
+    };
+    assert_ne!(Some(&second), parent.hash(), "a new block was adopted");
+    let block = stored(&h, &second).await;
+    let cert = &block.header.operational_cert;
+    let (_, kes_pk) = dugite_crypto::kes::kes_keygen(&[0x44; 32]).unwrap();
+    assert_eq!(cert.sequence_number, 1, "the new certificate");
+    assert_eq!(cert.hot_vkey[..], kes_pk[..32], "the new KES key");
+    h.node.consensus.set_strict_verification(true);
+    h.node.skip_block_no_check_for_test = true;
+    h.node
+        .validate_peer_header_full(&block)
+        .await
+        .expect("the header passes strict validation");
+}
+
+/// A demotion that arrives while a leadership check is in progress: the check
+/// is dropped before the leader election, and the demotion is not acknowledged
+/// until it has ended. The check is held at its first step by the ledger lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demotion_drops_a_leadership_check_in_progress() {
+    let (mut h, tip, paths) = node_with_files(false).await;
+    let slot = leader_slot(&h, tip + 1).await;
+    hide(&paths.kes);
+    let reloader = h.node.forging_reloader();
+    let before = h.ledger_tip_point().await;
+    let ledger = h.node.ledger_state.clone().write_owned().await;
+    let started = h.node.forging.replacements_started();
+
+    let forging = h.node.forging.clone();
+
+    let forge = h.node.try_forge_block_at(SlotNo(slot));
+    let demote = async {
+        // The forge is polled first and waits for the ledger.
+        let mut reload = tokio::spawn(async move { reloader.reload().await });
+        until("the replacement starts", || {
+            forging.replacements_started() == started + 1
+        })
+        .await;
+        assert!(
+            tokio::time::timeout(SETTLE, &mut reload).await.is_err(),
+            "acknowledged while a leadership check was in progress"
+        );
+        drop(ledger);
+        reload.await.expect("reload")
+    };
+    let ((), update) = tokio::join!(biased; forge, demote);
+
+    assert_eq!(update, ForgingUpdate::Disabled);
+    assert_eq!(leader_checks(&h), 0, "no election ran");
+    assert_eq!(h.ledger_tip_point().await, before, "nothing was forged");
+    assert_eq!(h.node.last_leadership_slot, None, "the slot is not spent");
+}
+
+/// A demotion that arrives once the block is signed and on its way into the
+/// ChainDB waits for it: after the acknowledgement nothing more appears. The
+/// block is held there by a ChainDB read lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demotion_waits_for_a_signed_block_to_be_processed() {
+    let (mut h, tip, paths) = node_with_files(false).await;
+    let slot = leader_slot(&h, tip + 1).await;
+    let reloader = h.node.forging_reloader();
+    let metrics = h.node.metrics.clone();
+    let chain_db = h.node.chain_db.clone();
+    let db = chain_db.clone().read_owned().await;
+
+    let forge = h.node.try_forge_block_at(SlotNo(slot));
+    let demote = async {
+        until("the leader election", || {
+            metrics.leader_checks_total.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        // The only writer is the submission of the signed block, and a reader
+        // is refused as soon as a writer queues.
+        until("the signed block is submitted", || {
+            chain_db.try_read().is_err()
+        })
+        .await;
+        hide(&paths.kes);
+        let mut reload = tokio::spawn(async move { reloader.reload().await });
+        assert!(
+            tokio::time::timeout(SETTLE, &mut reload).await.is_err(),
+            "acknowledged while a signed block was in flight"
+        );
+        drop(db);
+        let update = reload.await.expect("reload");
+        // Read at the moment of the acknowledgement, not after the join.
+        (update, chain_db.read().await.get_tip().point.slot())
+    };
+    let ((), (update, tip_at_ack)) = tokio::join!(biased; forge, demote);
+
+    assert_eq!(update, ForgingUpdate::Disabled);
+    assert_eq!(
+        tip_at_ack,
+        Some(SlotNo(slot)),
+        "the block was in the ChainDB when the demotion was acknowledged"
+    );
+    let checks = leader_checks(&h);
+    for s in slot + 1..slot + 30 {
+        h.node.try_forge_block_at(SlotNo(s)).await;
+    }
+    assert_eq!(leader_checks(&h), checks);
+}
+
+/// The normal KES rotation: new KES key and certificate written over the old
+/// ones, then ONE reload. Forging stays on throughout and the next block carries
+/// the new certificate.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_reload_rotates_the_kes_key_without_stopping_forging() {
+    let (mut h, tip, _paths) = node_with_files(false).await;
+    let (slot, _) = h
+        .forge_first_block_in(tip + 1, tip + 100)
+        .await
+        .expect("forges with the first certificate");
+    assert_eq!(tip_certificate(&h).await, 0);
+    let mut enabled = h.node.forging.subscribe();
+
+    write_credentials(h.dir.path(), 1, 0x44);
+    let reloader = h.node.forging_reloader();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Enabled);
+    assert!(*enabled.borrow_and_update(), "one change, to enabled");
+    assert_eq!(is_block_producer(&h), 1);
+
+    h.forge_first_block_in(slot + 1, slot + 100)
+        .await
+        .expect("forges with the new certificate");
+    assert_eq!(tip_certificate(&h).await, 1);
+}
+
+/// A forge that won its election and is superseded before signing gives its
+/// slot back, and the new credentials forge in that same slot. The forge is held
+/// between the election and the signature by the ledger lock.
+#[tokio::test(flavor = "multi_thread")]
+async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
+    let (mut h, tip, _paths) = node_with_files(false).await;
+    let slot = leader_slot(&h, tip + 1).await;
+    let before = h.ledger_tip_point().await;
+    let reloader = h.node.forging_reloader();
+    let forging = h.node.forging.clone();
+    let started = forging.replacements_started();
+    let metrics = h.node.metrics.clone();
+    let ledger = h.node.ledger_state.clone();
+    let db = h.node.chain_db.clone().write_owned().await;
+    write_credentials(h.dir.path(), 1, 0x44);
+
+    let forge = h.node.try_forge_block_at(SlotNo(slot));
+    let rotate = async {
+        // The forge reads the ledger, then waits for the ChainDB.
+        until("the forge holds the ledger", || ledger.try_write().is_err()).await;
+        // This writer gets the ledger when the forge lets go of it, before the
+        // forge asks for it again after the election.
+        let writer = tokio::spawn(ledger.clone().write_owned());
+        until("the writer queues", || ledger.try_read().is_err()).await;
+        drop(db);
+        let held = writer.await.expect("the ledger");
+        until("the leader election", || {
+            metrics.leader_checks_total.load(Ordering::Relaxed) == 1
+        })
+        .await;
+        let reload = tokio::spawn(async move { reloader.reload().await });
+        until("the replacement starts", || {
+            forging.replacements_started() == started + 1
+        })
+        .await;
+        drop(held);
+        reload.await.expect("reload")
+    };
+    let ((), update) = tokio::join!(biased; forge, rotate);
+
+    assert_eq!(update, ForgingUpdate::Enabled);
+    assert_eq!(leader_checks(&h), 1, "the first election ran");
+    assert_eq!(h.ledger_tip_point().await, before, "nothing was signed");
+    assert_eq!(h.node.last_leadership_slot, None, "the slot is given back");
+
+    h.node.try_forge_block_at(SlotNo(slot)).await;
+    assert_eq!(h.ledger_tip_point().await.slot(), Some(SlotNo(slot)));
+    assert_eq!(tip_certificate(&h).await, 1);
+}
+
+/// Forging stopped after an unhandled chain-selection outcome: a reload with
+/// good credentials does not resume it, does not say that it did, and leaves
+/// `dugite_is_block_producer` at 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reload_does_not_resume_forging_stopped_until_restart() {
+    let (mut h, tip, paths) = node_with_files(false).await;
+    assert_eq!(is_block_producer(&h), 1);
+    h.node.stop_forging("a test");
+    let stopped = |h: &Harness| {
+        assert!(!h.node.forging.is_enabled());
+        assert_eq!(is_block_producer(h), 0);
+        assert_eq!(h.node.metrics.forging_stopped.load(Ordering::Relaxed), 1);
+    };
+    stopped(&h);
+
+    let reloader = h.node.forging_reloader();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Stopped);
+    stopped(&h);
+    let hidden = hide(&paths.kes);
+    assert_eq!(reloader.reload().await, ForgingUpdate::Disabled);
+    std::fs::rename(hidden, &paths.kes).unwrap();
+    assert_eq!(reloader.reload().await, ForgingUpdate::Stopped);
+    stopped(&h);
+    for slot in tip + 1..tip + 30 {
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+    }
+    assert_eq!(leader_checks(&h), 0);
+}
+
+/// A flat config that names a Dijkstra genesis with
+/// `ExperimentalHardForksEnabled` off, as cardano-node 11.2.4's
+/// `testnet-template-config.json` does: the file is not read (`POM.hs` L361), so
+/// one that does not parse, or is not there, stops neither a demotion nor a
+/// promotion. With the flag on it is read, and a reload changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unused_dijkstra_genesis_does_not_stop_a_reload() {
+    let (mut h, _, paths) = node_with_files(false).await;
+    std::fs::write(h.dir.path().join("dijkstra-genesis.json"), "{ not json").unwrap();
+    for file in ["dijkstra-genesis.json", "absent.json"] {
+        h.node.config.dijkstra_genesis_file = Some(file.to_string());
+        h.node.config.dijkstra_genesis_hash = Some("00".repeat(32));
+        h.node.config.experimental_hard_forks_enabled = false;
+        let reloader = h.node.forging_reloader();
+        let hidden = hide(&paths.opcert);
+        assert_eq!(reloader.reload().await, ForgingUpdate::Disabled, "{file}");
+        std::fs::rename(hidden, &paths.opcert).unwrap();
+        assert_eq!(reloader.reload().await, ForgingUpdate::Enabled, "{file}");
+
+        h.node.config.experimental_hard_forks_enabled = true;
+        let reloader = h.node.forging_reloader();
+        assert_eq!(reloader.reload().await, ForgingUpdate::Unchanged, "{file}");
+        assert!(h.node.forging.is_enabled());
+    }
+}
+
+/// The control of a [`stepped_clock`].
+struct Steps {
+    /// The slots stepped past the first.
+    slot: Arc<AtomicU64>,
+    /// The highest step the node has read, plus one.
+    read: Arc<AtomicU64>,
+}
+
+impl Steps {
+    /// Move the clock one slot on and wait until the node has read it.
+    async fn step(&self) {
+        let n = self.slot.fetch_add(1, Ordering::SeqCst) + 1;
+        until("the node reads the clock", || {
+            self.read.load(Ordering::SeqCst) > n
+        })
+        .await;
+    }
+}
+
+/// A wall clock that stands 100 ms before the end of slot `first` until it is
+/// stepped into the next slot. The slot clock rereads it every 100 ms.
+async fn stepped_clock(h: &Harness, first: u64) -> (super::forge_clock::WallClock, Steps) {
+    // One reading only: 1 ms before the end of `first`.
+    let (end_of_first, _) = counted_clock(h, first, 1).await;
+    let origin = end_of_first() - chrono::Duration::milliseconds(99);
+    let steps = Steps {
+        slot: Arc::default(),
+        read: Arc::default(),
+    };
+    let (slot, read) = (steps.slot.clone(), steps.read.clone());
+    let clock = Box::new(move || {
+        let n = slot.load(Ordering::SeqCst);
+        read.fetch_max(n + 1, Ordering::SeqCst);
+        origin + chrono::Duration::seconds(n as i64)
+    });
+    (clock, steps)
+}
+
+/// The signal itself, against a running node: a standby producer starts forging
+/// on SIGHUP, stops on a SIGHUP with a credential file moved away, and starts
+/// again when it is back. `StartAsNonProducingNode` stays set throughout. Each
+/// start checks the current slot at once, before the clock moves.
+#[test]
+fn sighup_starts_and_stops_a_running_producer() {
+    with_hang_guard("sighup_forging", || async {
+        // Registered first, so a SIGHUP sent before `Node::run`'s own handler
+        // listens does not end the test process.
+        let mut own = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            .expect("a SIGHUP listener");
+        let (mut h, tip, paths) = node_with_files(true).await;
+        let topology = h.dir.path().join("topology.json");
+        std::fs::write(
+            &topology,
+            r#"{ "bootstrapPeers": null, "localRoots": [], "publicRoots": [], "useLedgerAfterSlot": -1 }"#,
+        )
+        .unwrap();
+        h.node.topology = crate::topology::Topology::load(&topology).expect("a valid topology");
+        // A clock that moves only when the test says so: no reload, however
+        // slow, takes it past the forecast window of a node that forges nothing.
+        let (now, slot_now) = stepped_clock(&h, tip + 1).await;
+        h.node.slot_clock_now_for_test = Some(now);
+        let metrics = h.node.metrics.clone();
+        let forging = h.node.forging.clone();
+        let checks = || metrics.leader_checks_total.load(Ordering::Relaxed);
+        let drive = async {
+            // The node reads the clock and checks nothing while it is a standby.
+            for _ in 0..3 {
+                slot_now.step().await;
+            }
+            assert_eq!(checks(), 0, "a standby checks nothing");
+            for want in [true, false, true] {
+                if want {
+                    write_credentials(paths.vrf.parent().unwrap(), 0, 0x33);
+                } else {
+                    std::fs::remove_file(&paths.kes).unwrap();
+                }
+                let before = checks();
+                while forging.is_enabled() != want {
+                    // SAFETY: kill(2) on this process with a signal that the
+                    // listener above handles.
+                    unsafe {
+                        libc::kill(libc::getpid(), libc::SIGHUP);
+                    }
+                    let _ = own.recv().await;
+                    // The reload runs on the node's own task. Signal again only
+                    // if this one was sent before the node listened.
+                    for _ in 0..100 {
+                        if forging.is_enabled() == want {
+                            break;
+                        }
+                        tokio::time::sleep(POLL).await;
+                    }
+                }
+                if want {
+                    // The clock stands still: only the run loop's wake on the
+                    // reload can start this check of the current slot.
+                    until("the current slot is checked on the reload", || {
+                        checks() > before
+                    })
+                    .await;
+                    let at_wake = checks();
+                    slot_now.step().await;
+                    until("the next slot is checked", || checks() > at_wake).await;
+                } else {
+                    let at_ack = checks();
+                    for _ in 0..3 {
+                        slot_now.step().await;
+                    }
+                    assert_eq!(checks(), at_ack, "no leadership check once demoted");
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = drive => {}
+            () = tokio::time::sleep(Duration::from_secs(60)) => {
+                panic!("SIGHUP did not reconfigure forging")
+            }
+        }
+    });
+}
