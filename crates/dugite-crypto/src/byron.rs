@@ -26,9 +26,9 @@
 
 use sha2::{Digest, Sha512};
 
-use curve25519_dalek_fork::edwards::{CompressedEdwardsY, EdwardsPoint};
-use curve25519_dalek_fork::scalar::Scalar;
-use curve25519_dalek_fork::traits::VartimeMultiscalarMul as _;
+use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
+use curve25519_dalek::scalar::Scalar;
+use curve25519_dalek::traits::VartimeMultiscalarMul as _;
 
 /// ed25519-donna-exact signature verification, matching `cardano-crypto`
 /// 1.3.0's `Cardano.Crypto.Wallet.verify` (crypton Ed25519 / ed25519-donna).
@@ -72,10 +72,11 @@ pub fn verify_xsig(xpub: &[u8; 64], msg: &[u8], sig: &[u8; 64]) -> bool {
     let s = Scalar::from_bytes_mod_order(s_arr);
 
     // Step 3: A must decompress; small-order A is accepted.
-    let a_point = match CompressedEdwardsY::from_slice(a_bytes).decompress() {
-        Some(p) => p,
-        None => return false,
-    };
+    let a_point =
+        match CompressedEdwardsY(*xpub.first_chunk().expect("xpub is 64 bytes")).decompress() {
+            Some(p) => p,
+            None => return false,
+        };
 
     // Challenge k = SHA-512(R || A || M) mod L.
     let k = {
@@ -94,7 +95,7 @@ pub fn verify_xsig(xpub: &[u8; 64], msg: &[u8], sig: &[u8; 64]) -> bool {
         [-k, s].iter().copied(),
         [
             a_point,
-            curve25519_dalek_fork::constants::ED25519_BASEPOINT_POINT,
+            curve25519_dalek::constants::ED25519_BASEPOINT_POINT,
         ]
         .iter()
         .copied(),
@@ -146,7 +147,7 @@ pub fn sign_tag_us_vote(magic_cbor: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use curve25519_dalek_fork::constants::ED25519_BASEPOINT_POINT;
+    use curve25519_dalek::constants::ED25519_BASEPOINT_POINT;
 
     /// Build a real, honestly-produced Ed25519 signature via `ed25519_dalek`
     /// so we have a positive fixture without needing an external test
@@ -338,7 +339,7 @@ mod tests {
         let mut bad = [0u8; 32];
         bad[0] = 0x02;
         assert!(
-            CompressedEdwardsY::from_slice(&bad).decompress().is_none(),
+            CompressedEdwardsY(bad).decompress().is_none(),
             "test fixture assumption: 0x02.. must not decompress"
         );
         let mut xpub = [0u8; 64];

@@ -49,7 +49,7 @@ tokio-util = { workspace = true }
 sha3 = { workspace = true }
 blake2b_simd = { workspace = true }
 crc32fast = { workspace = true }
-curve25519-dalek-fork = { workspace = true }
+curve25519-dalek = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

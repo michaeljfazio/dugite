@@ -9,7 +9,7 @@
 
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use dugite_crypto::keys::PaymentSigningKey;
-use dugite_crypto::vrf::verify_vrf_proof;
+use dugite_crypto::vrf::{generate_vrf_keypair_from_secret, generate_vrf_proof, verify_vrf_proof};
 use dugite_primitives::hash::blake2b_224;
 use std::hint::black_box;
 
@@ -92,21 +92,15 @@ fn bench_vrf_verify(c: &mut Criterion) {
     let mut group = c.benchmark_group("vrf_verify");
 
     // Generate a VRF key pair and proof
-    use vrf_dalek::vrf03::{PublicKey03 as VrfPublicKey, SecretKey03 as VrfSecretKey, VrfProof03};
-
-    let vrf_seed = [42u8; 32];
-    let vrf_sk = VrfSecretKey::from_bytes(&vrf_seed);
-    let vrf_pk = VrfPublicKey::from(&vrf_sk);
-    let vrf_pk_bytes = vrf_pk.as_bytes().to_vec();
+    let keys = generate_vrf_keypair_from_secret(&[42u8; 32]);
     let alpha = [0xABu8; 32]; // nonce seed
-    let proof = VrfProof03::generate(&vrf_pk, &vrf_sk, &alpha);
-    let proof_bytes = proof.to_bytes().to_vec();
+    let (proof, _) = generate_vrf_proof(keys.secret_key(), &alpha).unwrap();
 
     group.bench_function("single_proof", |b| {
         b.iter(|| {
             let result = verify_vrf_proof(
-                black_box(&vrf_pk_bytes),
-                black_box(&proof_bytes),
+                black_box(&keys.public_key),
+                black_box(&proof),
                 black_box(&alpha),
             );
             black_box(result.is_ok());

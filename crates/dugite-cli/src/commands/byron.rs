@@ -425,24 +425,24 @@ fn load_byron_signing_key(path: &PathBuf) -> Result<([u8; 64], [u8; 32])> {
 /// Ed25519 scalar (already satisfying the BIP32-Ed25519 clamping invariant).
 /// The public key = scalar × B (Ed25519 base point), compressed to 32 bytes.
 ///
-/// We use `curve25519-dalek`'s `Scalar::from_bits_clamped` + base-point multiplication
+/// We use `curve25519-dalek`'s `Scalar` + base-point multiplication
 /// rather than ed25519-dalek's `ExpandedSecretKey` (which is behind the `hazmat` feature
 /// gate). This mirrors Cardano's `toXPub` → `getPublicKey` operation exactly.
 fn extended_scalar_to_pubkey(sk_extended_64: &[u8; 64]) -> Result<[u8; 32]> {
-    use curve25519_dalek_fork::{constants::ED25519_BASEPOINT_POINT, scalar::Scalar};
+    use curve25519_dalek::{edwards::EdwardsPoint, scalar::Scalar};
 
     // The scalar occupies the first 32 bytes of the extended key.
     let mut scalar_bytes = [0u8; 32];
     scalar_bytes.copy_from_slice(&sk_extended_64[..32]);
 
-    // `from_bits` treats the input as a pre-clamped little-endian scalar
-    // without reducing modulo the group order — which is exactly what BIP32-Ed25519
-    // keys require (the scalar is already clamped by the BIP32 derivation, NOT by
-    // the standard SHA-512 expand-and-clamp used in vanilla Ed25519).
-    let scalar = Scalar::from_bits(scalar_bytes);
+    // The scalar is already clamped by the BIP32 derivation, so it is NOT clamped
+    // again here. Only its low 255 bits count. Reducing it mod the group order does not
+    // change the result: B has exactly that order.
+    scalar_bytes[31] &= 0x7f;
+    let scalar = Scalar::from_bytes_mod_order(scalar_bytes);
 
     // Public key = scalar × B, compressed.
-    let public_point = scalar * ED25519_BASEPOINT_POINT;
+    let public_point = EdwardsPoint::mul_base(&scalar);
     Ok(public_point.compress().to_bytes())
 }
 
