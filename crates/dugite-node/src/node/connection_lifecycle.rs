@@ -2198,7 +2198,7 @@ impl ConnectionLifecycleManager {
 
         let conn = self.connections.get_mut(&cid).unwrap();
         conn.start_hot_protocols(chainsync_fn, blockfetch_fn, txsubmission_fn)?;
-        conn.in_our_use = true;
+        conn.take_into_use();
 
         // Update peer manager: warm -> hot, the failure count cleared 120 s
         // from now unless it fails first.
