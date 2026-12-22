@@ -1003,13 +1003,27 @@ async fn a_peer_whose_chain_ends_long_ago_is_not_synced_from() {
 
 /// A header that finds no room for its check for 300 s ends the session, unjudged,
 /// and the peer is not held to account.
-#[tokio::test(start_paused = true)]
-async fn a_header_nobody_could_check_does_not_go_on() {
-    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
-    let tip = late_tip(&mut h).await;
-    // The later ones answer the requests that are out when the session ends.
-    let headers = honest_chain(&h, tip).await.0;
-    let (mut lc, mut failures) = manager(&h, tip.0).await;
+#[test]
+fn a_header_nobody_could_check_does_not_go_on() {
+    // A block is applied with several threads, the clock stands still with one only.
+    let applies = tokio::runtime::Runtime::new().unwrap();
+    let (h, tip, headers) = applies.block_on(async {
+        let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+        let tip = late_tip(&mut h).await;
+        // The later ones answer the requests that are out when the session ends.
+        let headers = honest_chain(&h, tip).await.0;
+        (h, tip, headers)
+    });
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(nobody_could_check(&h, tip, headers));
+}
+
+async fn nobody_could_check(h: &Harness, tip: (u64, Hash32), headers: Served) {
+    let (mut lc, mut failures) = manager(h, tip.0).await;
     let permits = h.node.header_shadow.permits();
     let all = u32::try_from(permits.available_permits()).unwrap();
     let _held = permits.acquire_many_owned(all).await.unwrap();

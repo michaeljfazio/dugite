@@ -587,12 +587,12 @@ async fn a_restart_does_not_lose_the_blocks_after_the_voting_deadline() {
     const K: u64 = 4;
     const BABBAGE: (Era, u64, u8) = (Era::Babbage, 8, 6);
     for (targets, due) in [
-        (&[40, 52, 64, 76][..], Era::Babbage),
-        (&[40, 52, 60, 68, 76][..], Era::Conway),
+        (&[20, 40, 52, 64, 76][..], Era::Babbage),
+        (&[20, 40, 52, 60, 68, 76][..], Era::Conway),
     ] {
         let mut h = Harness::new_with(8, K, dugite_storage::StorageConfig::default()).await;
         let mut tip = h.bootstrap(Era::Babbage, 8).await;
-        assert!(tip.0 < 40, "control");
+        assert!(tip.0 < 20, "control");
         h.schedule_hard_fork(9).await;
         for (number, target) in (2..).zip(targets) {
             let mut slot = (tip.0 + 1).max(*target);
