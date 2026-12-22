@@ -16,6 +16,7 @@ pub mod node;
 pub mod ping;
 pub mod query;
 pub mod stake_address;
+pub(crate) mod stake_address_info;
 pub mod stake_pool;
 pub mod sub_transaction;
 pub mod text_view;

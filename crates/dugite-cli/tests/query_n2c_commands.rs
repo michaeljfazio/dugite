@@ -1,5 +1,5 @@
 //! `dugite-cli query stake-distribution | era-history | slot-number | leadership-schedule |
-//! utxo | kes-period-info | protocol-state`
+//! utxo | kes-period-info | protocol-state | stake-address-info`
 //! against a mock node that enforces LocalStateQuery's state machine the way cardano-node
 //! does.
 //!
@@ -874,4 +874,73 @@ fn kes_period_info_and_protocol_state_print_what_cardano_cli_prints() {
     ] {
         assert!(names.iter().any(|n| n == wanted), "{wanted}");
     }
+}
+
+/// `stake-address-info`: what cardano-cli 11.7.0.0 printed for hand-made node replies, for a key
+/// and for a script address. The replies are keyed by the queries cardano-cli sent, without its
+/// `GetCBOR` wrapper, so a query for the wrong credential type gets no answer.
+#[test]
+fn stake_address_info_prints_what_cardano_cli_prints() {
+    let golden: serde_json::Value = serde_json::from_str(include_str!(
+        "fixtures/stake_address_info/cardano_cli_11.json"
+    ))
+    .unwrap();
+    let mut answered = 0;
+    let mut refused = 0;
+    for case in golden["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = vec![
+            "stake-address-info",
+            "--address",
+            case["address"].as_str().unwrap(),
+        ];
+        args.extend(
+            case["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap()),
+        );
+        // An address is refused before the node is asked: there is none.
+        if let Some(error) = case["error"].as_str() {
+            let mut command = Command::new(BIN);
+            command.current_dir(dir.path()).arg("query").args(&args);
+            command.args(["--socket-path", "no-node", "--testnet-magic", "1"]);
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(output.status.code(), Some(1), "{name}: {stderr}");
+            assert!(output.stdout.is_empty(), "{name}");
+            // The second line names cardano-cli's own options.
+            let error = error.lines().next().unwrap();
+            assert!(stderr.contains(error), "{name}: {stderr}");
+            refused += 1;
+            continue;
+        }
+        let script = Script(
+            case["replies"]
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(query, reply)| {
+                    let reply = hex::decode(reply.as_str().unwrap()).unwrap();
+                    (hex::decode(query).unwrap(), reply)
+                })
+                .collect(),
+        );
+        let (output, asked) = run_in(dir.path(), &args, script);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr} {asked:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            case["stdout"].as_str().unwrap(),
+            "{name}"
+        );
+        if let Some(file) = case["out_file"].as_str() {
+            let written = std::fs::read_to_string(dir.path().join("out.json")).unwrap();
+            assert_eq!(written, file, "{name}");
+        }
+        answered += 1;
+    }
+    assert_eq!((answered, refused), (26, 10));
 }

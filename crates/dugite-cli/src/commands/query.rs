@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use super::{kes_period_info, leadership};
+use super::{kes_period_info, leadership, stake_address_info};
 
 #[derive(Args, Debug)]
 pub struct QueryCmd {
@@ -67,14 +67,24 @@ enum QuerySubcommand {
         #[arg(long)]
         out_file: Option<PathBuf>,
     },
-    /// Query stake address info
+    /// Query the delegations, the reward balance and the deposits of a stake address
     StakeAddressInfo {
+        /// Stake address (bech32), of a key or of a script
         #[arg(long)]
         address: String,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[arg(long)]
         testnet_magic: Option<u64>,
+        /// Output as JSON (the default)
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Output as YAML
+        #[arg(long)]
+        output_yaml: bool,
+        /// Write the output to a file instead of stdout
+        #[arg(long)]
+        out_file: Option<PathBuf>,
     },
     /// Query governance state (Conway era)
     GovState {
@@ -2569,100 +2579,61 @@ impl QueryCmd {
                 address,
                 socket_path,
                 testnet_magic,
+                output_json: _,
+                output_yaml,
+                out_file,
             } => {
-                // Decode bech32 stake address to extract the 28-byte staking credential hash.
-                // A Shelley reward address has the format: [header(1)] [stake_cred(28)]
-                // The header byte encodes network and credential type; the credential starts at byte 1.
-                let (_, addr_bytes) = bech32::decode(&address)
-                    .map_err(|e| anyhow::anyhow!("Invalid bech32 address: {e}"))?;
-
-                // Extract 28-byte credential hash (bytes 1..29 of the decoded address)
-                let credential_bytes: &[u8] = if addr_bytes.len() >= 29 {
-                    &addr_bytes[1..29]
-                } else {
-                    &addr_bytes
-                };
+                let address = stake_address_info::StakeAddress::parse(&address)?;
+                address.check_network(testnet_magic)?;
+                let (is_script, hash) = (address.is_script, &address.hash);
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
-
-                // Pass the credential to the node so it filters server-side.
-                // This avoids fetching the entire stake address table over the socket.
-                let raw = client
-                    .query_stake_address_info(credential_bytes)
+                require_supported_era(&mut client).await?;
+                let delegation = client
+                    .query_stake_address_info(is_script, hash)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query stake address info: {e}"))?;
-
+                let deposit = client
+                    .query_stake_deleg_deposits(is_script, hash)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query stake deposits: {e}"))?;
+                let drep = client
+                    .query_filtered_vote_delegatees(is_script, hash)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query vote delegation: {e}"))?;
+                let proposals = client
+                    .query_proposals()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query proposals: {e}"))?;
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [array(2) [delegations_map, rewards_map]]]
-                // Haskell: MsgResult tag=4, HFC success wrapper=array(1)[result]
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
+                let (pool, balance) = stake_address_info::parse_delegation_and_balance(
+                    &mut enter_msg_result(&delegation)?,
+                    &address,
+                )?;
+                let info = stake_address_info::StakeAddressInfo {
+                    balance,
+                    pool,
+                    deposit: stake_address_info::parse_deposit(
+                        &mut enter_msg_result(&deposit)?,
+                        &address,
+                    )?,
+                    drep: stake_address_info::parse_drep(&mut enter_msg_result(&drep)?, &address)?,
+                    gov_action_deposits: stake_address_info::parse_gov_action_deposits(
+                        &mut enter_msg_result(&proposals)?,
+                        &address,
+                    )?,
                 }
-                // Strip HFC EitherMismatch success wrapper: array(1)[result]
-                let pos = decoder.position();
-                if let Ok(Some(1)) = decoder.array() {
-                    // Success: array(1) consumed, result follows
+                .to_json(&address)?;
+                let output = if output_yaml {
+                    stake_address_info::render_yaml(&info)
                 } else {
-                    decoder.set_position(pos);
+                    stake_address_info::render_json(&info)?
+                };
+                match out_file {
+                    Some(path) => std::fs::write(path, output)?,
+                    None => print!("{output}"),
                 }
-
-                // Result: array(2) [delegations_map, rewards_map]
-                // delegations_map: Map<Credential, KeyHash StakePool>
-                // rewards_map:     Map<Credential, Coin>
-                let _ = decoder.array(); // array(2)
-
-                // Parse delegations map: Map<Credential, pool_hash>
-                let mut delegations: std::collections::HashMap<String, String> =
-                    std::collections::HashMap::new();
-                // `encodeMap`: indefinite above 23 entries.
-                read_map_items(&mut decoder, |decoder| {
-                    // Credential: [0|1, hash(28)]
-                    let _ = decoder.array();
-                    let _ = decoder.u32(); // credential type (0=key, 1=script)
-                    let cred = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    let pool = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    delegations.insert(cred, pool);
-                });
-
-                // Parse rewards map: Map<Credential, Coin>
-                // Since we filtered server-side the result should contain only the queried address,
-                // but we iterate all entries for robustness.
-                // Collect entries so we can emit well-formed JSON (correct trailing comma)
-                let mut entries: Vec<(String, u64)> = Vec::new();
-                read_map_items(&mut decoder, |decoder| {
-                    let _ = decoder.array();
-                    let _ = decoder.u32(); // credential type
-                    let cred = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    let reward_balance = decoder.u64().unwrap_or(0);
-                    entries.push((cred, reward_balance));
-                });
-
-                // Output JSON array matching cardano-cli 10.x format:
-                // [{"address": "stake1...", "delegation": "pool1...", "rewardAccountBalance": N}]
-                //
-                // cardano-cli returns an empty array [] for addresses that are not registered.
-                // Do NOT synthesize a zero-balance entry — that diverges from cardano-cli.
-                println!("[");
-                let last = entries.len().saturating_sub(1);
-                for (i, (cred, reward_balance)) in entries.iter().enumerate() {
-                    let pool = delegations.get(cred).cloned().unwrap_or_default();
-                    let comma = if i < last { "," } else { "" };
-                    println!("  {{");
-                    println!("    \"address\": \"{address}\",");
-                    if pool.is_empty() {
-                        println!("    \"delegation\": null,");
-                    } else {
-                        println!("    \"delegation\": \"{pool}\",");
-                    }
-                    println!("    \"rewardAccountBalance\": {reward_balance}");
-                    println!("  }}{comma}");
-                }
-                println!("]");
-
                 Ok(())
             }
             QuerySubcommand::GovState {

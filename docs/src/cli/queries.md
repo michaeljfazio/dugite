@@ -130,17 +130,28 @@ dugite-cli query stake-address-info \
   --testnet-magic 2
 ```
 
-Output:
+The address may belong to a key (`stake1u...`, `stake_test1u...`) or to a script (`stake17...`,
+`stake_test17...`). The output is cardano-cli's; `--output-yaml` and `--out-file` work as
+they do there:
 
 ```json
 [
-  {
-    "address": "stake_test1uz...",
-    "delegation": "pool1abc...",
-    "rewardAccountBalance": 5234000
-  }
+    {
+        "address": "stake_test1uz...",
+        "govActionDeposits": {},
+        "rewardAccountBalance": 5234000,
+        "stakeDelegation": {
+            "stakePoolBech32": "pool1...",
+            "stakePoolHex": "44..."
+        },
+        "stakeRegistrationDeposit": 2000000,
+        "voteDelegation": "alwaysAbstain"
+    }
 ]
 ```
+
+`[]` means that the address is not registered. An address that is not a stake address, or that
+belongs to another network than the one given, is refused with exit code 1.
 
 ## Stake Pools
 

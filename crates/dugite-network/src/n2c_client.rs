@@ -671,29 +671,47 @@ impl N2CClient {
         self.send_shelley_query(24).await
     }
 
-    /// Query stake address info (`GetFilteredDelegationsAndRewardAccounts` -- Shelley query tag 10).
+    /// Query the pool delegation and the reward balance of one stake credential.
     ///
-    /// `credential_hash` is the 28-byte staking credential. If empty, queries all.
-    /// Returns raw MsgResult CBOR payload.
+    /// `GetFilteredDelegationsAndRewardAccounts`, tag 10. The node matches the credential type
+    /// as well as the hash.
     pub async fn query_stake_address_info(
         &mut self,
-        credential_hash: &[u8],
+        is_script: bool,
+        credential_hash: &[u8; 28],
     ) -> Result<Vec<u8>, NetworkError> {
-        // Inner: array(2)[10, tag(258) Set<StakeCredential>]
+        let inner = encode_stake_credential_query(10, is_script, credential_hash)?;
+        self.block_query(&inner).await
+    }
+
+    /// Query the registration deposit of one stake credential (`GetStakeDelegDeposits`, tag 22).
+    pub async fn query_stake_deleg_deposits(
+        &mut self,
+        is_script: bool,
+        credential_hash: &[u8; 28],
+    ) -> Result<Vec<u8>, NetworkError> {
+        let inner = encode_stake_credential_query(22, is_script, credential_hash)?;
+        self.block_query(&inner).await
+    }
+
+    /// Query the DRep one stake credential delegates to (`GetFilteredVoteDelegatees`, tag 28).
+    pub async fn query_filtered_vote_delegatees(
+        &mut self,
+        is_script: bool,
+        credential_hash: &[u8; 28],
+    ) -> Result<Vec<u8>, NetworkError> {
+        let inner = encode_stake_credential_query(28, is_script, credential_hash)?;
+        self.block_query(&inner).await
+    }
+
+    /// Query all governance proposals (`GetProposals`, tag 31, with the empty set of ids).
+    pub async fn query_proposals(&mut self) -> Result<Vec<u8>, NetworkError> {
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
-        enc.u32(10).map_err(cbor_err)?; // GetFilteredDelegationsAndRewardAccounts
-        if credential_hash.is_empty() {
-            enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-            enc.array(0).map_err(cbor_err)?;
-        } else {
-            enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-            enc.array(1).map_err(cbor_err)?;
-            enc.array(2).map_err(cbor_err)?;
-            enc.u32(0).map_err(cbor_err)?;
-            enc.bytes(credential_hash).map_err(cbor_err)?;
-        }
+        enc.u32(31).map_err(cbor_err)?;
+        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        enc.array(0).map_err(cbor_err)?;
         self.block_query(&inner).await
     }
 
@@ -1380,6 +1398,24 @@ pub(crate) fn encode_get_stake_snapshots_query(
     enc.array(2).map_err(cbor_err)?;
     enc.u32(20).map_err(cbor_err)?; // GetStakeSnapshots
     encode_maybe_pool_set(&mut enc, (!pool_ids.is_empty()).then_some(pool_ids))?;
+    Ok(inner)
+}
+
+/// `[tag, Set (Credential Staking)]` for one credential, `[0, key hash]` or `[1, script hash]`.
+fn encode_stake_credential_query(
+    tag: u32,
+    is_script: bool,
+    hash: &[u8; 28],
+) -> Result<Vec<u8>, NetworkError> {
+    let mut inner = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut inner);
+    enc.array(2).map_err(cbor_err)?;
+    enc.u32(tag).map_err(cbor_err)?;
+    enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+    enc.array(1).map_err(cbor_err)?;
+    enc.array(2).map_err(cbor_err)?;
+    enc.u8(u8::from(is_script)).map_err(cbor_err)?;
+    enc.bytes(hash).map_err(cbor_err)?;
     Ok(inner)
 }
 
