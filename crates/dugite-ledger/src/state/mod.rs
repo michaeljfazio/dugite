@@ -1539,6 +1539,49 @@ pub(crate) fn drep_expiry_on_registration(
     }
 }
 
+/// The era schedule: the last era due at the start of `epoch` for a chain in
+/// `era`, stepping one era at a time and stopping at the first that is not due.
+///
+/// An era with a `TestXHardForkAtEpoch` trigger is due from that epoch. Without
+/// one, Shelley is due from `shelley_transition_epoch` and a later era once
+/// `protocol_major` has reached the era's first major.
+pub fn era_due_from(
+    mut era: Era,
+    triggers: &std::collections::BTreeMap<Era, u64>,
+    shelley_transition_epoch: u64,
+    protocol_major: u64,
+    epoch: u64,
+) -> Era {
+    const ERAS: [Era; 8] = [
+        Era::Byron,
+        Era::Shelley,
+        Era::Allegra,
+        Era::Mary,
+        Era::Alonzo,
+        Era::Babbage,
+        Era::Conway,
+        Era::Dijkstra,
+    ];
+    while let Some(&candidate) = ERAS.iter().find(|e| **e > era) {
+        let due = match triggers.get(&candidate) {
+            Some(&at) => at <= epoch,
+            None if candidate == Era::Shelley => shelley_transition_epoch <= epoch,
+            None => {
+                // First major of `candidate`: smallest major mapping to it.
+                let first_major = (0..=64u64)
+                    .find(|m| Era::from_protocol_major(*m) == candidate)
+                    .unwrap_or(u64::MAX);
+                protocol_major >= first_major
+            }
+        };
+        if !due {
+            break;
+        }
+        era = candidate;
+    }
+    era
+}
+
 impl LedgerState {
     // NOTE (#989): `reset_to_origin` used to live here. It reset `tip` and
     // `epoch` and nothing else, so a "forced re-replay" restarted at slot 0
@@ -2847,37 +2890,13 @@ impl LedgerState {
     /// add a proposal or a vote; only the epoch-keyed rules (`TestX` triggers,
     /// the Shelley transition epoch) can add a fork at a later boundary.
     pub fn era_due_at_epoch(&self, target_epoch: u64) -> Era {
-        const ERAS: [Era; 8] = [
-            Era::Byron,
-            Era::Shelley,
-            Era::Allegra,
-            Era::Mary,
-            Era::Alonzo,
-            Era::Babbage,
-            Era::Conway,
-            Era::Dijkstra,
-        ];
-        let next_epoch = target_epoch;
-        let next_pv = self.next_epoch_protocol_major();
-        let mut era = self.era;
-        while let Some(&candidate) = ERAS.iter().find(|e| **e > era) {
-            let due = match self.hard_fork_triggers.get(&candidate) {
-                Some(&at) => at <= next_epoch,
-                None if candidate == Era::Shelley => self.shelley_transition_epoch <= next_epoch,
-                None => {
-                    // First major of `candidate`: smallest major mapping to it.
-                    let first_major = (0..=64u64)
-                        .find(|m| Era::from_protocol_major(*m) == candidate)
-                        .unwrap_or(u64::MAX);
-                    next_pv >= first_major
-                }
-            };
-            if !due {
-                break;
-            }
-            era = candidate;
-        }
-        era
+        era_due_from(
+            self.era,
+            &self.hard_fork_triggers,
+            self.shelley_transition_epoch,
+            self.next_epoch_protocol_major(),
+            target_epoch,
+        )
     }
 
     /// The protocol-version major in force when a block at `slot` is validated:
