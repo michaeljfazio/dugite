@@ -70,9 +70,8 @@ impl Document {
     }
 
     /// Make the value at `path` equal `value`, touching only what differs:
-    /// where both are objects, members are compared one by one. A member the
-    /// file has and `value` lacks is left alone. Missing objects along the path
-    /// are created.
+    /// where both are objects, members are compared one by one, and a member
+    /// `value` lacks is removed. Missing objects along the path are created.
     pub fn set(&mut self, path: &[String], value: &Value) -> Result<()> {
         let Some((key, parent)) = path.split_last() else {
             bail!("a configuration file is edited one member at a time");
@@ -87,6 +86,9 @@ impl Document {
                         sub.push(k.clone());
                         self.set(&sub, v)?;
                     }
+                }
+                for k in current.keys().filter(|k| !wanted.contains_key(*k)) {
+                    self.remove(path, k);
                 }
                 Ok(())
             }
@@ -111,6 +113,27 @@ impl Document {
         Ok(())
     }
 
+    /// Remove a member of the object at `parent`, every time it is given, with
+    /// the comma and the white space that go with it.
+    fn remove(&mut self, parent: &[String], key: &str) {
+        loop {
+            let root = self.scan();
+            let Some(object) = root.find(parent) else {
+                return;
+            };
+            let members = object.members.as_deref().unwrap_or_default();
+            let Some(i) = members.iter().position(|m| m.key == key) else {
+                return;
+            };
+            let range = match (members.get(i + 1), i.checked_sub(1)) {
+                (Some(next), _) => members[i].start..next.start,
+                (None, Some(previous)) => members[previous].value.end..members[i].value.end,
+                (None, None) => object.start + 1..object.end - 1,
+            };
+            self.text.replace_range(range, "");
+        }
+    }
+
     /// Add a member to the object at `parent`: in key order if its keys are in
     /// order, else at the end.
     fn insert(&mut self, parent: &[String], key: &str, value: &Value) -> Result<()> {
@@ -131,8 +154,9 @@ impl Document {
             let new = if unit.is_empty() {
                 format!("{{{quoted}: {}}}", self.render(value, ""))
             } else {
+                let eol = self.eol();
                 format!(
-                    "{{\n{inner}{quoted}: {}\n{outer}}}",
+                    "{{{eol}{inner}{quoted}: {}{eol}{outer}}}",
                     self.render(value, &inner)
                 )
             };
@@ -192,7 +216,16 @@ impl Document {
         serde::Serialize::serialize(value, &mut ser).expect("a JSON value serialises");
         String::from_utf8(out)
             .expect("JSON is UTF-8")
-            .replace('\n', &format!("\n{indent}"))
+            .replace('\n', &format!("{}{indent}", self.eol()))
+    }
+
+    /// The line ending the file uses.
+    fn eol(&self) -> &'static str {
+        if self.text.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        }
     }
 
     /// The white space that starts the line `at` is on.
@@ -354,14 +387,53 @@ mod tests {
         assert_eq!(edit(FILE, &["b"], json!(3)), FILE.replace("2.0", "3"));
         assert_eq!(edit(FILE, &["z", "y"], json!(5)), FILE.replace("1e3", "5"));
         assert_eq!(edit(FILE, &["b"], json!(2.0)), FILE);
-        // Only the member that differs, and none of those left out.
         assert_eq!(
             edit(FILE, &["b"], json!("é\n")),
             FILE.replace("2.0", "\"é\\n\"")
         );
-        let mut doc = Document::new(FILE.to_string()).unwrap();
-        doc.set(&["z".to_string()], &json!({ "y": 7 })).unwrap();
-        assert_eq!(doc.text(), FILE.replace("1e3", "7"));
+        // Only the member that differs.
+        assert_eq!(
+            edit(FILE, &["z"], json!({ "x": [1, { "q": "}\"]" }], "y": 7 })),
+            FILE.replace("1e3", "7")
+        );
+    }
+
+    #[test]
+    fn a_member_the_new_value_lacks_is_removed() {
+        assert_eq!(
+            edit(FILE, &["z"], json!({ "y": 1e3 })),
+            FILE.replace("\"x\": [1, {\"q\": \"}\\\"]\"}], ", "")
+        );
+        assert_eq!(
+            edit(FILE, &["z"], json!({ "x": [1, { "q": "}\"]" }] })),
+            FILE.replace(", \"y\" : 1e3", "")
+        );
+        assert_eq!(
+            edit(FILE, &["z"], json!({})),
+            FILE.replace("{ \"x\": [1, {\"q\": \"}\\\"]\"}], \"y\" : 1e3 }", "{}")
+        );
+        // Every time it is given, or an earlier value would come back.
+        assert_eq!(
+            edit(
+                r#"{"o": {"k": 1, "l": 2, "k": 3}}"#,
+                &["o"],
+                json!({ "l": 2 })
+            ),
+            r#"{"o": {"l": 2}}"#
+        );
+    }
+
+    #[test]
+    fn added_lines_end_as_the_files_do() {
+        let file = "{\r\n  \"a\": {},\r\n  \"b\": 1\r\n}\r\n";
+        let text = edit(file, &["c"], json!({ "k": [1] }));
+        let text = {
+            let mut doc = Document::new(text).unwrap();
+            doc.set(&["a".to_string()], &json!({ "x": 1 })).unwrap();
+            doc.text().to_string()
+        };
+        assert_eq!(text.matches('\n').count(), 12 - 1, "{text:?}");
+        assert_eq!(text.matches("\r\n").count(), 11, "{text:?}");
     }
 
     #[test]

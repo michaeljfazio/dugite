@@ -19,7 +19,7 @@ cp target/release/dugite-config /usr/local/bin/
 |---------|-------------|
 | `edit` | Launch the full-screen TUI editor, optionally attaching to a running node |
 | `init` | Write a default configuration file for a named network |
-| `validate` | Validate a configuration file against the parameter schema |
+| `validate` | Check a configuration file against the parameter schema and the node's own reader |
 | `get` | Print the value of a single parameter |
 | `set` | Set the value of a single parameter non-interactively |
 
@@ -34,6 +34,8 @@ cp target/release/dugite-config /usr/local/bin/
 > `Configuration.Network.DeadlineTargetNumberOfActivePeers`. A save changes the
 > edited values and nothing else: key order, formatting and unknown keys stay.
 > `Network`, `NetworkMagic` and `Protocol` do not exist in an envelope.
+> A file that gives a section under both its current and its old name (`Network`
+> and `NetworkConfig`) is refused, because the node ignores the old one.
 > `config/cardano-node-release.manifest` pins the shipped files, so in a checkout
 > of this repository edit a copy.
 
@@ -76,7 +78,8 @@ dugite-config init --network mainnet
 
 ### validate
 
-Check a configuration file against the schema without modifying it. Exits 0 when
+Check a configuration file against the schema, and as `dugite-node` reads it,
+without modifying it. Exits 0 when
 valid and 1 when it contains errors, so it drops straight into CI:
 
 ```bash
@@ -87,6 +90,13 @@ Known keys are validated against their declared type and range. Keys that are
 not in the schema are reported as **warnings**, not errors — this is how a stray
 `EnableP2P` or a typo'd key name gets surfaced, since the node itself ignores
 unknown keys silently.
+
+The file is also read with the node's own code, so what the node refuses at
+startup is an error here: an unsupported `Version`, a missing genesis file name
+or hash, `LowLevelGenesisOptions` without `GenesisMode`, peer targets out of
+order. If the genesis files are there, they must have the hashes the config
+gives. If one is not, that is a warning and no genesis hash is checked. The
+checkpoints file is not opened.
 
 Output on success (written to stderr):
 
@@ -184,7 +194,13 @@ Validation runs on confirmation against the schema's declared type and range.
 Every save — from `Ctrl+S`, `Ctrl+R`, or the `set` subcommand — first copies the
 original file to `<path>.bak`. Only one level of backup is kept; the previous
 `.bak` is overwritten. Only the values you changed are rewritten; the rest of the
-file, its key order and its formatting stay as they were.
+file, its key order and its formatting stay as they were. Setting a nested value
+replaces all of it: a member the new value lacks is removed.
+
+If the path is a symbolic link, the file it names is rewritten and the link
+stays. The file keeps its owner, group and mode. When the owner cannot be kept,
+or a group that has access only through the group bits, the save fails and the
+file is not changed; run `dugite-config` as that user or as root.
 
 Parameters that are absent from the file are shown in the tree seeded from their
 schema default, and are only written out if you actually change them — so saving

@@ -6,7 +6,7 @@
 //! |------------|-----------------------------------------------------------|
 //! | edit       | Open a config file in the interactive TUI editor          |
 //! | init       | Generate a default config for a named network             |
-//! | validate   | Validate a config file against the parameter schema       |
+//! | validate   | Check a config file as the schema and dugite-node read it |
 //! | get        | Print the value of a single parameter                     |
 //! | set        | Update the value of a single parameter in a config file   |
 //!
@@ -40,6 +40,8 @@ mod discover;
 mod document;
 mod layout;
 mod path;
+#[cfg(test)]
+mod save_tests;
 mod schema;
 mod search;
 mod selector;
@@ -121,7 +123,8 @@ enum Commands {
         out: Option<PathBuf>,
     },
 
-    /// Validate a configuration file against the parameter schema.
+    /// Validate a configuration file against the parameter schema and
+    /// dugite-node's own reader.
     ///
     /// Exits with code 0 if the file is valid, 1 if it contains errors.
     /// Suitable for use in CI/CD pipelines.
@@ -495,11 +498,12 @@ fn run_init(network_str: &str, out: Option<&Path>) -> Result<()> {
 // `validate` subcommand
 // ---------------------------------------------------------------------------
 
-/// Validate a config file against the parameter schema.
+/// Validate a config file against the parameter schema and the node's reader.
 ///
 /// Validation rules:
 /// - Must be a valid JSON object.
 /// - Every known key must have a value that passes [`schema::ParamType::validate`].
+/// - dugite-node must accept it: see [`check_as_the_node`].
 /// - Unknown keys are reported as warnings (not errors).
 fn run_validate(path: &Path) -> Result<()> {
     let loaded =
@@ -508,10 +512,14 @@ fn run_validate(path: &Path) -> Result<()> {
     let lookup = build_lookup();
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
+    let mut unknown = 0;
 
     for entry in &loaded.entries {
         match lookup.get(entry.key.as_str()) {
+            // Not an object, or its members would be listed: the node says so.
+            Some(_) if !loaded.layout.has(&entry.key) && entry.key == "Network" => {}
             Some(_) if !loaded.layout.has(&entry.key) => {
+                unknown += 1;
                 warnings.push(format!(
                     "  '{}': not read from a cardano-config envelope",
                     entry.key
@@ -520,6 +528,10 @@ fn run_validate(path: &Path) -> Result<()> {
             Some(def) => {
                 // Known parameter — validate the value.
                 let raw = entry.display_value();
+                // Whether `null` will do for "not set" is the node's to say.
+                if entry.value.is_null() {
+                    continue;
+                }
                 // Two values the node reads in a flat file besides the schema's.
                 let flat = loaded.layout == layout::Layout::Flat;
                 let legacy = match def.key {
@@ -535,12 +547,17 @@ fn run_validate(path: &Path) -> Result<()> {
                 }
             }
             None => {
+                unknown += 1;
                 warnings.push(format!(
                     "  '{}': unknown parameter (not in schema)",
                     entry.key
                 ));
             }
         }
+    }
+
+    if let Err(e) = check_as_the_node(path, &mut warnings) {
+        errors.push(format!("  dugite-node refuses the file: {e:#}"));
     }
 
     if !warnings.is_empty() {
@@ -555,7 +572,7 @@ fn run_validate(path: &Path) -> Result<()> {
             "OK — '{}' is valid ({} parameters, {} unknown).",
             path.display(),
             loaded.entries.len(),
-            warnings.len()
+            unknown
         );
         Ok(())
     } else {
@@ -570,6 +587,47 @@ fn run_validate(path: &Path) -> Result<()> {
             errors.len()
         );
     }
+}
+
+/// Read the file with dugite-node's own code and apply the checks of
+/// `NodeConfig::validate`.
+///
+/// A genesis file that is not there is a warning, so that a config can be
+/// checked before it is put beside its genesis files. When all are there, they
+/// must have the hashes the config gives.
+fn check_as_the_node(path: &Path, warnings: &mut Vec<String>) -> Result<()> {
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path)?)?;
+    if dugite_node::config_envelope::is_envelope(&doc) {
+        let envelope = dugite_node::config_envelope::read_envelope(&doc)?;
+        warnings.extend(
+            envelope
+                .warnings
+                .iter()
+                .map(|w| format!("  dugite-node: {w}")),
+        );
+    }
+    let node = dugite_node::config::NodeConfig::load(path)?;
+    node.validate_values()?;
+
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let genesis_files = [
+        &node.byron_genesis_file,
+        &node.shelley_genesis_file,
+        &node.alonzo_genesis_file,
+        &node.conway_genesis_file,
+        node.dijkstra_genesis().0,
+    ];
+    let mut missing = genesis_files
+        .into_iter()
+        .flatten()
+        .filter(|f| !dir.join(f).exists());
+    if let Some(file) = missing.next() {
+        warnings.push(format!(
+            "  genesis file '{file}' not found, so no genesis hash was checked;              dugite-node needs the file to start"
+        ));
+        return Ok(());
+    }
+    node.validate_genesis_files(dir)
 }
 
 // ---------------------------------------------------------------------------

@@ -17,11 +17,9 @@
 use anyhow::{bail, Result};
 use serde_json::{Map, Value};
 
-use crate::document::Document;
+use dugite_node::config_envelope::CURRENT_FORMAT_VERSION;
 
-/// The newest envelope version the node reads (`config_envelope.rs`
-/// `CURRENT_FORMAT_VERSION`).
-const NEWEST_VERSION: f64 = 2.0;
+use crate::document::Document;
 
 /// The envelope's own keys, which are not parameters.
 const ANNOTATIONS: &[&str] = &["$schema", "Version", "MinNodeVersion", "Configuration"];
@@ -129,6 +127,40 @@ fn owner(key: &str) -> Option<&'static str> {
         .map(|(s, _)| *s)
 }
 
+/// The places a section can have, the one to add to first: inside
+/// `Configuration` or beside it, under its current or its old name.
+///
+/// The node merges what sits beside `Configuration` into it, and drops an old
+/// name whose current name is there too, at either level (`config_envelope.rs`
+/// `reshape`). So a file with both has values the node ignores, and is refused.
+/// `Protocol` with a string is the flat parameter, which the node drops first.
+fn section_places(doc: &Document, section: &str) -> Result<Vec<Vec<String>>> {
+    let old = format!("{section}Config");
+    let mut found: Vec<Vec<String>> = Vec::new();
+    for name in [section, &old] {
+        for place in [path(&["Configuration", name]), path(&[name])] {
+            let there = match doc.get(&place) {
+                Some(Value::Object(_)) => true,
+                Some(_) => section != "Protocol" || name == old,
+                None => false,
+            };
+            if there {
+                found.push(place);
+            }
+        }
+    }
+    let named = |name: &str| found.iter().find(|p| p.last().is_some_and(|k| k == name));
+    if let (Some(current), Some(old)) = (named(section), named(&old)) {
+        bail!(
+            "the section '{section}' is given twice, at {} and under its old name at {}, which \
+             dugite-node ignores; move what it should read to the first and remove the second",
+            current.join("."),
+            old.join(".")
+        );
+    }
+    Ok(found)
+}
+
 impl Layout {
     /// The node's own test for an envelope: a top-level `Configuration` key.
     pub fn of(doc: &Document) -> Result<Self> {
@@ -136,10 +168,12 @@ impl Layout {
             return Ok(Self::Flat);
         }
         let version = doc.get(&path(&["Version"]));
-        if let Some(v) = version.filter(|v| v.as_f64().is_none_or(|v| v > NEWEST_VERSION)) {
+        if let Some(v) =
+            version.filter(|v| v.as_f64().is_none_or(|v| v > CURRENT_FORMAT_VERSION as f64))
+        {
             bail!(
                 "unsupported configuration version {v}: this editor and dugite-node read \
-                 cardano-config format versions up to {NEWEST_VERSION}"
+                 cardano-config format versions up to {CURRENT_FORMAT_VERSION}"
             );
         }
         Ok(Self::Envelope)
@@ -164,6 +198,9 @@ impl Layout {
         if self == Self::Flat {
             let keys = doc.keys(&[]).into_iter();
             return Ok(keys.map(|k| (k.clone(), vec![k])).collect());
+        }
+        for (name, _) in SECTIONS {
+            section_places(doc, name)?;
         }
         // cardano-config also takes what sits beside `Configuration`.
         let beside = doc.keys(&[]).into_iter().map(|k| vec![k]);
@@ -218,20 +255,18 @@ impl Layout {
         let Some(section) = owner(key) else {
             return Ok(path(&["Configuration", key]));
         };
-        let old = format!("{section}Config");
-        let present = doc.keys(&path(&["Configuration"]));
-        let section = if present.contains(&old) {
-            &old
-        } else {
-            section
-        };
+        let mut places = section_places(doc, section)?.into_iter();
+        let mut place = places
+            .next()
+            .unwrap_or_else(|| path(&["Configuration", section]));
         let renamed = format!("Deadline{key}");
         let name = if key.starts_with("TargetNumberOf") {
             &renamed
         } else {
             key
         };
-        Ok(path(&["Configuration", section, name]))
+        place.push(name.to_string());
+        Ok(place)
     }
 
     /// A value read from the file, under the editor's names.

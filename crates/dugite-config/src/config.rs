@@ -74,17 +74,22 @@ impl ConfigEntry {
     }
 
     /// Apply a string edit to this entry's value, coercing to the appropriate
-    /// JSON type based on the existing value type.
+    /// JSON type: the one the schema gives the parameter, or for a parameter
+    /// it does not have, that of the existing value.
     ///
     /// - Existing bool: parses "true"/"false".
     /// - Existing number: tries integer parse then float.
     /// - Existing string: stores as-is.
     /// - Existing object or array: parses JSON of the same kind.
     ///
+    /// The new value is wholly the user's: no part of it is a default to leave
+    /// out of the file.
+    ///
     /// Returns `Err` if the parse fails.
     pub fn apply_edit(&mut self, raw: &str) -> Result<()> {
-        self.value = coerce(&self.value, raw)?;
+        self.value = coerce(&self.value, schema_type(&self.key, &[]), raw)?;
         self.modified = true;
+        self.synthetic_paths.clear();
         Ok(())
     }
 
@@ -135,7 +140,7 @@ impl ConfigEntry {
             .value
             .pointer_mut(&pointer)
             .with_context(|| format!("no value at '{pointer}'"))?;
-        *slot = coerce(slot, raw)?;
+        *slot = coerce(slot, schema_type(&self.key, path), raw)?;
         self.modified = true;
         self.synthetic_paths.remove(&pointer);
         Ok(())
@@ -205,9 +210,31 @@ impl ConfigEntry {
     }
 }
 
-/// Read `raw` as a value of the same JSON type as `existing`.
-fn coerce(existing: &Value, raw: &str) -> Result<Value> {
-    Ok(match existing {
+/// The schema's type for the parameter `key`, or for the member at `path` in it.
+fn schema_type(key: &str, path: &[String]) -> Option<&'static ParamType> {
+    let mut found = &KNOWN_PARAMS.iter().find(|d| d.key == key)?.param_type;
+    for step in path {
+        let ParamType::Object { fields } = found else {
+            return None;
+        };
+        found = &fields.iter().find(|f| f.key == step)?.param_type;
+    }
+    Some(found)
+}
+
+/// Read `raw` as a value of the schema's type, or without one, of the same JSON
+/// type as `existing`. A scalar in the file does not decide the type of a known
+/// parameter: it may be `null`, or a number someone wrote as a string.
+fn coerce(existing: &Value, param_type: Option<&ParamType>, raw: &str) -> Result<Value> {
+    let like = match param_type {
+        Some(_) if existing.is_object() || existing.is_array() => existing.clone(),
+        Some(ParamType::Bool) => Value::Bool(false),
+        Some(ParamType::U64 { .. } | ParamType::F64 { .. }) => Value::from(0),
+        Some(ParamType::Object { .. }) => Value::Object(serde_json::Map::new()),
+        Some(ParamType::String | ParamType::Path | ParamType::Enum { .. }) => Value::Null,
+        None => existing.clone(),
+    };
+    Ok(match like {
         Value::Bool(_) => raw
             .parse::<bool>()
             .map(Value::Bool)
@@ -245,7 +272,8 @@ fn coerce(existing: &Value, raw: &str) -> Result<Value> {
 /// strings recorded use RFC 6901 form (see `path::path_to_json_pointer`).
 ///
 /// Pre-condition: `value` is a `Value::Object` (or `Value::Null`, which is
-/// promoted to an empty object before walking).
+/// promoted to an empty object before walking and recorded as inserted, so that
+/// [`restore_nulls`] can put it back).
 pub(crate) fn hydrate_object(
     value: &mut Value,
     fields: &[SubParamDef],
@@ -254,6 +282,7 @@ pub(crate) fn hydrate_object(
 ) {
     if value.is_null() {
         *value = Value::Object(serde_json::Map::new());
+        synthetic_paths.insert(path_to_json_pointer(path));
     }
     let Some(map) = value.as_object_mut() else {
         return; // Type mismatch — leave the user's value alone.
@@ -348,6 +377,30 @@ pub(crate) fn prune_synthetic_defaults(
     }
 }
 
+/// Put back each `null` of `original` that hydration replaced with an object
+/// and that pruning emptied again: the node reads `"Tls": null` as no TLS, and
+/// refuses `"Tls": {}`.
+fn restore_nulls(value: &mut Value, original: &Value, synthetic_paths: &HashSet<String>) {
+    // The outer ones first: one inside a restored null has nowhere to go.
+    let mut pointers: Vec<&String> = synthetic_paths.iter().collect();
+    pointers.sort();
+    for pointer in pointers {
+        if !original.pointer(pointer).is_some_and(Value::is_null) {
+            continue;
+        }
+        match pointer.rsplit_once('/') {
+            None if value.as_object().is_some_and(|o| o.is_empty()) => *value = Value::Null,
+            None => {}
+            Some((parent, key)) => {
+                // A key of the schema, which has nothing to unescape.
+                if let Some(Value::Object(o)) = value.pointer_mut(parent) {
+                    o.entry(key).or_insert(Value::Null);
+                }
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Loaded config
 // ---------------------------------------------------------------------------
@@ -369,6 +422,9 @@ pub struct LoadedConfig {
     document: Document,
     /// Where each parameter the file has sits in it.
     places: HashMap<String, Vec<String>>,
+    /// The parameters some save since the load has written. `modified` starts
+    /// again with each save, but every save starts from the file as loaded.
+    written: HashSet<String>,
 }
 
 impl LoadedConfig {
@@ -473,6 +529,7 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
         layout,
         document,
         places: parameters.into_iter().collect(),
+        written: HashSet::new(),
     })
 }
 
@@ -485,7 +542,8 @@ pub fn load_config(path: &Path) -> Result<LoadedConfig> {
 /// Steps:
 /// 1. Copy the current file to `<path>.bak` (overwriting any existing backup).
 /// 2. Write each changed value into the text the file had when it was loaded.
-/// 3. Write atomically via a temp file in the same directory then rename.
+/// 3. Write atomically via a temp file in the same directory then rename. A
+///    symbolic link is followed: the file it names is the one replaced.
 ///
 /// If the backup or write fails, the original file is left untouched.
 pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
@@ -504,7 +562,13 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
         .collect();
 
     let mut document = config.document.clone();
+    let changed = config.entries.iter().filter(|e| e.modified);
+    let changed: Vec<String> = changed.map(|e| e.key.clone()).collect();
+    config.written.extend(changed);
     for entry in &config.entries {
+        if !config.written.contains(&entry.key) {
+            continue;
+        }
         // Per-Object sub-field prune (operates on a clone — entry stays hydrated
         // so the UI keeps its current view after save).
         let mut emit_value = entry.value.clone();
@@ -528,6 +592,10 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
             None => config.layout.place(&config.document, &entry.key)?,
         };
         let current = config.document.get(&place);
+        if let Some(current) = &current {
+            let original = config.layout.read(&entry.key, current.clone());
+            restore_nulls(&mut emit_value, &original, &entry.synthetic_paths);
+        }
         let value = config
             .layout
             .write(&entry.key, emit_value, current.as_ref());
@@ -547,13 +615,18 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
     // `test_save_*` (2026-05-17).  The previous hardcoded
     // `.dugite-config.tmp` filename meant the second writer overwrote
     // the first, then the first's rename ENOENT'd.
+    let path = link_target(&path)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     let mut tmp = NamedTempFile::new_in(dir)
         .with_context(|| format!("creating temp file for atomic write in '{}'", dir.display()))?;
     tmp.write_all(document.text().as_bytes())
         .with_context(|| format!("writing temp file '{}'", tmp.path().display()))?;
-    // A temp file is private to its owner; the config keeps the mode it had.
+    // A temp file is private to whoever runs the editor; the config keeps the
+    // owner and the mode it had, or the node may not be able to read it.
     if let Ok(original) = fs::metadata(&path) {
+        #[cfg(unix)]
+        keep_owner(tmp.path(), &original)
+            .with_context(|| format!("'{}' was not changed", path.display()))?;
         fs::set_permissions(tmp.path(), original.permissions())
             .with_context(|| format!("setting the mode of '{}'", tmp.path().display()))?;
     }
@@ -563,6 +636,10 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
     tmp.persist(&path)
         .map_err(|e| e.error)
         .with_context(|| format!("renaming temp file to '{}'", path.display()))?;
+    // Make the rename itself durable. The new file is in place by now, so a
+    // file system that cannot sync a directory is no reason to report failure.
+    #[cfg(unix)]
+    let _ = fs::File::open(dir).and_then(|d| d.sync_all());
 
     // Mark all entries clean now that the file is on disk.
     config.mark_clean();
@@ -573,6 +650,50 @@ pub fn save_config(config: &mut LoadedConfig) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The file `path` names once every symbolic link is followed. Renaming onto
+/// the link itself would replace the link and leave the file as it was.
+fn link_target(path: &Path) -> Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(target) => Ok(target),
+        // The file is gone since it was loaded: write it again.
+        Err(_) if fs::symlink_metadata(path).is_err() => Ok(path.to_path_buf()),
+        Err(e) => Err(e).with_context(|| format!("following the link '{}'", path.display())),
+    }
+}
+
+/// Give `new` the owner and the group of the file it is about to replace.
+///
+/// Fails when the owner cannot be kept, or a group that the file's mode gives
+/// more access than it gives everyone: the node may be running as that user or
+/// in that group.
+#[cfg(unix)]
+fn keep_owner(new: &Path, original: &fs::Metadata) -> Result<()> {
+    use std::os::unix::fs::{chown, MetadataExt};
+    let now = fs::metadata(new)?;
+    let (uid, gid) = (original.uid(), original.gid());
+    if now.gid() != gid {
+        let kept = chown(new, None, Some(gid));
+        let mode = original.mode();
+        if (mode >> 3) & 0o7 & !mode != 0 {
+            kept.with_context(|| {
+                format!(
+                    "saving would take the file from group {gid} and could leave dugite-node \
+                     unable to read it; run dugite-config as root or as a member of that group"
+                )
+            })?;
+        }
+    }
+    if now.uid() != uid {
+        chown(new, Some(uid), None).with_context(|| {
+            format!(
+                "saving would take the file from its owner, user {uid}, and could leave \
+                 dugite-node unable to read it; run dugite-config as that user or as root"
+            )
+        })?;
+    }
+    Ok(())
+}
 
 /// Copy `path` to `<path>.bak`, silently overwriting any existing backup.
 fn backup_file(path: &Path) -> Result<()> {
@@ -1412,5 +1533,23 @@ mod tests {
         save_config(&mut config).unwrap();
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
+    }
+
+    /// Without root a file cannot be given to someone else, so this takes the
+    /// metadata of one that belongs to root.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_owner_cannot_be_kept_is_not_replaced() {
+        use std::os::unix::fs::MetadataExt;
+        let f = write_temp("{}");
+        let root = fs::metadata("/").unwrap();
+        if fs::metadata(f.path()).unwrap().uid() == root.uid() {
+            eprintln!("skipped: running as root, who can keep every owner");
+            return;
+        }
+        let e = format!("{:#}", keep_owner(f.path(), &root).unwrap_err());
+        assert!(e.contains("run dugite-config as"), "{e}");
+        let own = fs::metadata(f.path()).unwrap();
+        keep_owner(f.path(), &own).unwrap();
     }
 }
