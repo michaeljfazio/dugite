@@ -2710,8 +2710,9 @@ impl ConnectionLifecycleManager {
             warn!(%cid, was_hot, "removed dead connection (peer still has another)");
             // Its hot protocols have ended with it, asked to or not:
             // `settle_clean_ends` makes the peer warm on the other one.
-            // cardano-node has no such case. Its governor knows one
-            // connection per peer, whose loss makes the peer cold.
+            // cardano-node can hold two connections with a peer as well, but
+            // its governor follows one of them; losing it makes the peer cold
+            // with a failure.
             if let Some(end) = self.clean_ends.get(&addr).filter(|_| was_hot) {
                 end.stop.cancel();
             }
@@ -4490,7 +4491,8 @@ impl ConnectionLifecycleManager {
                             }
                             let short_batched =
                                 received_hashes.len() < headers_to_fetch.len();
-                            if short_batched {
+                            // Asked to stop, we did not ask for the rest ourselves.
+                            if short_batched && !clean_end.stop.is_cancelled() {
                                 info!(
                                     %addr,
                                     requested = headers_to_fetch.len(),
@@ -5793,12 +5795,12 @@ pub(crate) mod tests {
         assert_eq!(lc.connection_count(), 0);
     }
 
-    /// Same-ConnectionId collision (true simultaneous open with bound
-    /// listen-port outbound) overwrites the existing entry — matches
-    /// Haskell's `Overwritten` semantic. The lifecycle manager's
-    /// `register_inbound_connection` shuts down the displaced entry before
-    /// inserting; the HashMap-level invariant that same-CID inserts replace
-    /// is verified here as a structural prerequisite.
+    /// A connection with the ConnectionId of one we still hold takes its place
+    /// in the map. That is a peer that has connected again from the same port
+    /// after the old connection died, before the sweep: TCP has one connection
+    /// for one pair of addresses. `register_inbound_connection` settles the old
+    /// one like a dead one before it inserts the new one; this test covers only
+    /// the map.
     #[test]
     fn same_connection_id_hashmap_replaces_existing_entry() {
         use std::collections::hash_map::DefaultHasher;
