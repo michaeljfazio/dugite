@@ -130,6 +130,34 @@ async fn a_shorter_denser_fork_never_wins_whatever_version_our_tip_states() {
     assert!(wrong.is_empty(), "a shorter chain was selected: {wrong:?}");
 }
 
+/// The same with the numbers of a mainnet tip: one block and 40 slots.
+#[tokio::test]
+async fn an_orphan_one_block_shorter_does_not_replace_a_mainnet_tip_that_states_major_1() {
+    let at = |parent, block_no, slot, pool, major| {
+        restated(
+            Era::Conway,
+            Spec {
+                parent,
+                slot,
+                block_no,
+                pool,
+                vrf_first: 0x80,
+                major,
+            },
+        )
+    };
+    let r = at(base(), 12_999_998, 169_999_900, 1, 9);
+    let a1 = at(r.hash, 12_999_999, 169_999_970, 2, 9);
+    let tip = at(a1.hash, 13_000_000, 170_000_000, 2, 1);
+    let orphan = at(r.hash, 12_999_999, 169_999_960, 3, 9);
+    let net = Net::new();
+    for f in [&r, &a1, &tip] {
+        net.submit(f).await;
+    }
+    assert_eq!(net.submit(&orphan).await, AddBlockResult::StoredAsFork);
+    assert_eq!(net.tip().await, tip.hash);
+}
+
 /// Submit two equally long forks and report whether the second displaced the first.
 /// `second_at` is the second tip's slot relative to the first's.
 async fn second_wins(first_major: u8, second_major: u8, second_at: i32) -> bool {
@@ -400,5 +428,94 @@ async fn a_byron_boundary_block_wins_over_a_main_block_of_the_same_number() {
 
         let net = Net::on(reopened_with(&order));
         assert_eq!(net.tip().await, ebb.hash, "after a restart");
+    }
+}
+
+/// Two tips of equal length, ours at slot 50 and theirs with a lower VRF output
+/// around it, with every pair of stated versions: the cases where we do not do what
+/// `window` (whether the 5-slot limit applies) asks for.
+async fn wrong_choices(ours: Era, theirs: Era, window: bool) -> Vec<(u8, u8, u32)> {
+    let mut wrong = Vec::new();
+    for our_major in [2u8, 8, 9, 11] {
+        for their_major in [2u8, 8, 9, 11] {
+            for at in [30u32, 44, 45, 55, 56, 70] {
+                let net = Net::new();
+                let r = block(Era::Babbage, base(), 0, 0, 1, 0x80, 8);
+                let a = block(ours, r.hash, 1, 50, 2, 0x80, our_major);
+                let b = block(theirs, r.hash, 1, at, 3, 0x10, their_major);
+                for f in [&r, &a, &b] {
+                    net.submit(f).await;
+                }
+                let stays = window && at.abs_diff(50) > 5;
+                if net.tip().await != if stays { a.hash } else { b.hash } {
+                    wrong.push((our_major, their_major, at));
+                }
+            }
+        }
+    }
+    wrong
+}
+
+/// Babbage has no limit. A Babbage block of cardano-node 11.2.4 states the version
+/// its node supports, 9 or more, and must not get Conway's limit for it.
+#[tokio::test]
+async fn a_babbage_tip_has_no_slot_limit_whatever_version_it_states() {
+    let wrong = wrong_choices(Era::Babbage, Era::Babbage, false).await;
+    assert!(wrong.is_empty(), "(ours, theirs, slot): {wrong:?}");
+}
+
+/// Between two eras the rule of the LATER one holds, also when our tip is the
+/// earlier one.
+#[tokio::test]
+async fn a_conway_candidate_brings_its_slot_limit_against_a_babbage_tip() {
+    let wrong = wrong_choices(Era::Babbage, Era::Conway, true).await;
+    assert!(wrong.is_empty(), "(ours, theirs, slot): {wrong:?}");
+}
+
+/// The same with our tip in the later era.
+#[tokio::test]
+async fn a_conway_tip_keeps_its_slot_limit_against_a_babbage_candidate() {
+    let wrong = wrong_choices(Era::Conway, Era::Babbage, true).await;
+    assert!(wrong.is_empty(), "(ours, theirs, slot): {wrong:?}");
+}
+
+/// Byron against a later era at one block number: our chain stays, whichever it
+/// is. A Byron tip has no VRF output, which must not count as the lowest one.
+#[tokio::test]
+async fn byron_and_shelley_tips_of_equal_length_do_not_displace_each_other() {
+    let hex = include_str!("../../dugite-serialization/tests/test_vectors/shelley.hex");
+    let shelley = fixture(unhex(hex));
+    let decoded = dugite_serialization::decode_block_minimal(&shelley.cbor).unwrap();
+    assert_eq!(decoded.era, Era::Shelley);
+    let parent = *decoded.prev_hash();
+    let byron = boundary(
+        parent,
+        (shelley.slot / 21600) as u32 + 1,
+        shelley.block_no as u32,
+    );
+    for (ours, theirs) in [(&shelley, &byron), (&byron, &shelley)] {
+        let net = Net::new();
+        net.submit_parent_of(&shelley, parent).await;
+        net.submit(ours).await;
+        assert_eq!(net.tip().await, ours.hash);
+        assert_eq!(net.submit(theirs).await, AddBlockResult::StoredAsFork);
+        assert_eq!(net.tip().await, ours.hash);
+    }
+}
+
+/// `comparePraos`, case `(True, EQ, True, _)`: one issuer, one slot, one issue
+/// number, and the lower VRF output wins.
+#[tokio::test]
+async fn equal_issue_numbers_leave_the_choice_to_the_vrf_output() {
+    for (first, second, second_wins) in [(0x80, 0x10, true), (0x10, 0x80, false)] {
+        let net = Net::new();
+        let r = root();
+        let a = block(Era::Conway, r.hash, 1, 50, 2, first, 9);
+        let b = block(Era::Conway, r.hash, 1, 50, 2, second, 9);
+        for f in [&r, &a, &b] {
+            net.submit(f).await;
+        }
+        let expected = if second_wins { &b } else { &a };
+        assert_eq!(net.tip().await, expected.hash);
     }
 }
