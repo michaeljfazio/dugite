@@ -3134,4 +3134,43 @@ mod tests {
         let r = handle.reprocess_loe().await.unwrap();
         assert_eq!(r, AddBlockResult::StoredAsFork, "no-op reprocess");
     }
+
+    /// A new LoE is read even when it sits at the address of the one the last
+    /// selection used. Two publications between two selections are enough: the
+    /// first frees the old value, the second can be allocated in its place.
+    /// Chain selection recognised its cached view by that address alone, went on
+    /// with the old limit, and the reprocess of the new LoE did nothing.
+    ///
+    /// `Arc::make_mut` stands in for the allocator: it writes in place exactly
+    /// when nothing else holds the old value.
+    #[tokio::test]
+    async fn loe_a_new_value_at_the_address_of_the_old_one_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        // k = 0: the selection may reach the LoE tip and no further.
+        let old = loe_fragment(None, &[(10, 1)], 0);
+        let new = loe_fragment(None, &[(10, 1), (20, 2)], 0);
+        let loe = install_loe(&chain_db, old.clone()).await;
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner_task = tokio::spawn(runner);
+        handle
+            .submit_block(h(1), SlotNo(10), BlockNo(1), Hash32::ZERO, vec![1])
+            .await
+            .unwrap();
+        let r = handle
+            .submit_block(h(2), SlotNo(20), BlockNo(2), h(1), vec![2])
+            .await
+            .unwrap();
+        assert_eq!(r, AddBlockResult::StoredAsFork, "past the old limit");
+
+        let mut slot = loe.swap(Arc::new(old));
+        *Arc::make_mut(&mut slot) = new;
+        loe.store(slot);
+        handle.reprocess_loe().await.unwrap();
+        assert_eq!(
+            chain_db.read().await.get_tip_info().map(|(_, h_, _)| h_),
+            Some(h(2)),
+            "within the new limit"
+        );
+    }
 }

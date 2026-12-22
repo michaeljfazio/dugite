@@ -22,16 +22,13 @@
 //! the immutable tip during Byron PreSyncing and grew the VolatileDB without
 //! bound).
 //!
-//! `compute_loe_slot()` reports the selection-eagerness ceiling for diagnostics
-//! and for future selection-side wiring (GDD trimming of candidate fragments):
-//! - **PreSyncing**: `Some(0)` — no eager selection until the HAA holds.
-//! - **Syncing**: `Some(min_intersection)` — the minimum intersection slot
-//!   across all tracked peers.
-//! - **CaughtUp**: `None` — unconstrained.
+//! State to LoE (Haskell `setGetLoEFragment`, `Node/Genesis.hs` L260-278):
+//! - **PreSyncing**: the empty fragment at the immutable tip, so selection may
+//!   reach `k` blocks past it.
+//! - **Syncing**: the peers' shared candidate prefix from the immutable tip.
+//! - **CaughtUp**: disabled.
 //!
-//! NOTE: dugite's live chain-selection path does not yet apply this LoE to
-//! candidate selection (the GDD selection-trimming is incomplete), so genesis
-//! mode currently selects + finalises like Praos (longest chain, k-final).
+//! `compute_loe_slot()` reports the LoE tip's slot, for diagnostics only.
 //!
 //! ## GDD (Genesis Density Disconnector)
 //!
@@ -52,9 +49,6 @@
 //! - **`GddAction`** (mpsc): disconnect commands sent to the peer manager
 //!
 //! ## Current Limitations
-//!
-//! - **Lightweight checkpointing**: The Ouroboros Genesis specification calls
-//!   for lightweight checkpoints to speed up initial sync. Not yet implemented.
 //!
 //! - **Genesis-specific peer selection**: Full Genesis requires a dedicated
 //!   peer selection policy that prioritises big ledger peers (BLPs). Currently,
@@ -139,6 +133,10 @@ pub enum GsmEvent {
         /// candidate-vs-selection comparison baseline (Haskell
         /// `getCurrentSelection` in `blockUntilCaughtUp`).
         selection_block_no: u64,
+        /// Header hash of the current selection tip (`None` = Origin): two
+        /// selections are the same when their head points are (Haskell
+        /// `equivalent = (==) `on` (AF.headPoint . fst)`, `NodeKernel.hs` L308).
+        selection_hash: Option<[u8; 32]>,
         /// LIVE age of the selection tip in seconds (now − slot wallclock):
         /// the `durationUntilTooOld` input. Computed by the emitter each
         /// tick — never a scrape-refreshed gauge (audit gsm-11).
@@ -214,13 +212,16 @@ pub struct GsmConfig {
     /// Minimum active big ledger peers to transition PreSyncing → Syncing.
     pub min_active_blp: usize,
     /// Maximum tip age (seconds) to consider the node "caught up".
-    /// Used in the Syncing → CaughtUp transition guard.
+    /// Used at startup and to leave CaughtUp; not to enter it from Syncing.
     pub max_caught_up_age_secs: u64,
-    /// Minimum time (seconds) to stay in CaughtUp before allowing regression.
-    /// Prevents thundering-herd oscillations between CaughtUp and PreSyncing.
+    /// Time (seconds) the node stays in CaughtUp after entering it from
+    /// Syncing, whatever its selection's age (Haskell `minCaughtUpDuration`,
+    /// `Node/GSM.hs` L310-313). A node that starts in CaughtUp has none.
     pub min_caught_up_dwell_secs: u64,
-    /// Maximum random jitter (seconds) added to the dwell time.
-    /// Prevents multiple nodes from regressing simultaneously.
+    /// Maximum random bonus (seconds) added to `max_caught_up_age_secs` for a
+    /// selection seen young, drawn once per stay in CaughtUp (Haskell
+    /// `uniformR (0, 300)`, `Node/GSM.hs` L320-338), so that the nodes of a
+    /// network do not all leave CaughtUp at once.
     pub anti_thundering_herd_max_secs: u64,
     /// Minimum interval (milliseconds) between GDD evaluations.
     /// Rate-limits the pairwise comparison to avoid CPU spikes with many peers.
@@ -230,25 +231,11 @@ pub struct GsmConfig {
     pub security_param_k: u64,
     /// Path for the caught_up marker file.
     pub marker_path: PathBuf,
-    /// Stability window in seconds (`sgen × slot_length_secs`, i.e.
-    /// `ceil(3k/f) × slot_length_secs`).
-    ///
-    /// When the node starts without a `caught_up.marker` **and** the tip age
-    /// at startup is less than this threshold, it transitions directly to
-    /// **Syncing** instead of staying in PreSyncing.
-    ///
-    /// Rationale: a Mithril-bootstrapped node near the live tip has already
-    /// had its chain certified by the Mithril certificate chain; the HAA
-    /// (honest-availability-assumption) check that normally gates
-    /// PreSyncing → Syncing is therefore satisfied by construction, and
-    /// requiring additional big-ledger-peer connections before extending the
-    /// chain would cause a permanent k-block stall (issue #757).
-    ///
-    /// This is a Dugite extension — the Haskell node relies on a
-    /// `peerSnapshotFile` to seed BLPs instantly at startup and so never
-    /// encounters this scenario.  A value of `0` disables the optimisation
-    /// (keeps strict Haskell semantics: absent marker → PreSyncing always).
-    pub syncing_startup_threshold_secs: u64,
+    /// Whether the LoE and the GDD run (`EnableLoEAndGDD`, default true). When
+    /// they do not, the LoE stays disabled in every state, no peer is
+    /// disconnected for density and chain selection is never re-triggered
+    /// (Haskell `LoEAndGDDDisabled`, `NodeKernel.hs` L347-348).
+    pub loe_and_gdd_enabled: bool,
 }
 
 impl Default for GsmConfig {
@@ -261,9 +248,7 @@ impl Default for GsmConfig {
             gdd_rate_limit_ms: 1000,            // 1 GDD tick per second
             security_param_k: 2160,             // mainnet default
             marker_path: PathBuf::from("caught_up.marker"),
-            // Default: sgen for mainnet/preprod = ceil(3×2160/0.05) × 1s = 129 600 s ≈ 36 h.
-            // This is a safe upper bound; real value is set from the genesis file.
-            syncing_startup_threshold_secs: 129_600,
+            loe_and_gdd_enabled: true,
         }
     }
 }
@@ -284,12 +269,15 @@ pub struct GenesisStateMachine {
     enabled: bool,
     /// Lossless per-peer chain state, written by the ChainSync tasks.
     registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
-    /// Timestamp of when the GSM entered CaughtUp state, or `None` if it
-    /// has never been CaughtUp (or has since regressed).
-    caught_up_since: Option<Instant>,
-    /// Random jitter (seconds) added to `min_caught_up_dwell_secs` to
-    /// prevent multiple nodes from regressing simultaneously.
-    anti_thundering_herd_jitter_secs: u64,
+    /// When the GSM entered CaughtUp from Syncing, until the minimum stay is
+    /// over. `None` in every other state and when the GSM started in CaughtUp.
+    min_stay_since: Option<Instant>,
+    /// The selection whose age is being watched in CaughtUp and the bonus of
+    /// this stay, `None` until the first look at the selection.
+    watched: Option<Watched>,
+    /// Test override of the random bonus.
+    #[cfg(test)]
+    fixed_jitter: Option<u64>,
     /// Set of peers with an unresolved CSJ objection (diagnostics-grade CSJ
     /// gate; NOT Haskell's Limit on Patience — the real LoP is the leaky
     /// bucket in the ChainSync client).
@@ -299,118 +287,110 @@ pub struct GenesisStateMachine {
     last_loe_tip_slot: u64,
 }
 
+/// The selection tip as the GSM reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectionTip {
+    /// Block number, compared with the candidates' heads.
+    pub block_no: u64,
+    /// Header hash, `None` = Origin.
+    pub hash: Option<[u8; 32]>,
+}
+
+/// A selection known only by its block number, for tests.
+#[cfg(test)]
+impl From<u64> for SelectionTip {
+    fn from(block_no: u64) -> Self {
+        SelectionTip {
+            block_no,
+            hash: None,
+        }
+    }
+}
+
+/// See [`GenesisStateMachine::watched`].
+#[derive(Debug, Clone, Copy)]
+struct Watched {
+    selection: SelectionTip,
+    bonus_secs: u64,
+}
+
+/// Haskell `initializationGsmState` (`Node/GSM.hs` L181-207): the state the
+/// node starts in. Removes the marker when it is stale.
+///
+/// | marker  | tip age                | initial state               |
+/// |---------|------------------------|-----------------------------|
+/// | absent  | any                    | PreSyncing                  |
+/// | present | `None` (no age limit)  | CaughtUp                    |
+/// | present | `< maxCaughtUpAge`     | CaughtUp                    |
+/// | present | `>= maxCaughtUpAge`    | PreSyncing + marker removed |
+///
+/// `enabled = false` (Praos mode) is dugite's own: CaughtUp, marker untouched.
+pub fn initialization_gsm_state(
+    config: &GsmConfig,
+    enabled: bool,
+    tip_age_secs: Option<u64>,
+) -> GenesisSyncState {
+    if !enabled {
+        return GenesisSyncState::CaughtUp;
+    }
+    if !config.marker_path.exists() {
+        return GenesisSyncState::PreSyncing;
+    }
+    match tip_age_secs {
+        Some(age) if too_old(config, age) => {
+            info!(
+                age_secs = age,
+                "Genesis: caught_up marker is STALE (tip too old) — \
+                 removing marker, starting in PreSyncing"
+            );
+            remove_marker(&config.marker_path);
+            GenesisSyncState::PreSyncing
+        }
+        _ => {
+            info!("Genesis: caught_up marker found, starting in CaughtUp state");
+            GenesisSyncState::CaughtUp
+        }
+    }
+}
+
+/// `if limit <= now then Already else After (limit - now)` (`Node/GSM.hs`
+/// L499-502).
+fn too_old(config: &GsmConfig, age_secs: u64) -> bool {
+    age_secs >= config.max_caught_up_age_secs
+}
+
+/// Remove the caught_up marker file, if it is there.
+fn remove_marker(path: &std::path::Path) {
+    if path.exists() {
+        if let Err(e) = std::fs::remove_file(path) {
+            warn!(
+                path = %path.display(),
+                "Failed to remove caught_up marker: {e}"
+            );
+        }
+    }
+}
+
 impl GenesisStateMachine {
     /// Create a new GSM. If not enabled, it immediately enters CaughtUp
     /// and all constraints are disabled.
-    /// `initial_tip_age_secs`: live age of the selection tip at startup —
-    /// the `durationUntilTooOld` input for Haskell's
-    /// `initializationGsmState` marker-staleness table (extended for #757):
-    ///
-    /// | marker  | tip age                                  | initial state                |
-    /// |---------|------------------------------------------|------------------------------|
-    /// | absent  | `None` or ≥ `syncing_startup_threshold`  | PreSyncing                   |
-    /// | absent  | < `syncing_startup_threshold` (recent)   | Syncing  (Dugite ext. #757)  |
-    /// | present | `None` (no age limit)                    | CaughtUp                     |
-    /// | present | young enough                             | CaughtUp                     |
-    /// | present | already too old                          | PreSyncing + marker DELETED  |
-    ///
-    /// The "absent marker + recent tip → Syncing" row is a Dugite extension
-    /// that handles Mithril snapshot bootstrap near the live tip.  In Haskell
-    /// an absent marker always yields PreSyncing; Haskell avoids the
-    /// resulting k-block stall by requiring a `peerSnapshotFile` in the
-    /// topology so that big-ledger-peers are seeded instantly.  Dugite adds
-    /// this shortcut for deployments without a peer snapshot file.
+    /// `initial_tip_age_secs`: see [`initialization_gsm_state`].
     pub fn new(
         config: GsmConfig,
         enabled: bool,
         registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
         initial_tip_age_secs: Option<u64>,
     ) -> Self {
-        let initial_state = if enabled {
-            if config.marker_path.exists() {
-                let too_old = initial_tip_age_secs
-                    .map(|age| age > config.max_caught_up_age_secs)
-                    .unwrap_or(false);
-                if too_old {
-                    info!(
-                        age_secs = initial_tip_age_secs,
-                        "Genesis: caught_up marker is STALE (tip too old) — \
-                         removing marker, starting in PreSyncing"
-                    );
-                    let _ = std::fs::remove_file(&config.marker_path);
-                    GenesisSyncState::PreSyncing
-                } else {
-                    info!("Genesis: caught_up marker found, starting in CaughtUp state");
-                    GenesisSyncState::CaughtUp
-                }
-            } else {
-                // No marker file.
-                // Haskell: always PreSyncing (requires peerSnapshotFile to
-                // seed BLPs so the HAA gate fires quickly).
-                //
-                // Dugite extension (issue #757): when the selection tip is
-                // recent enough (age < syncing_startup_threshold_secs, i.e.
-                // within one stability window of the current time), the node
-                // was either just bootstrapped from a Mithril snapshot near
-                // the live tip, or restarted shortly after being caught up.
-                // In both cases the Mithril certificate chain (or the prior
-                // run's chain-state) has already proven chain validity, so
-                // the HAA is satisfied by construction.  Skip straight to
-                // Syncing so the LoE fragment is computed from live peer
-                // candidate prefixes rather than the restrictive
-                // immutable-tip anchor that caps selection at k blocks and
-                // permanently stalls the node when no peer-snapshot-file is
-                // configured and ledger-peer discovery hasn't fired yet.
-                let recent = matches!(
-                    initial_tip_age_secs,
-                    Some(age) if config.syncing_startup_threshold_secs > 0
-                        && age < config.syncing_startup_threshold_secs
-                );
-                if recent {
-                    info!(
-                        tip_age_secs = initial_tip_age_secs,
-                        threshold_secs = config.syncing_startup_threshold_secs,
-                        "Genesis: tip is recent (no marker) — starting in \
-                         Syncing (Mithril snapshot / fast-restart path, issue #757)"
-                    );
-                    GenesisSyncState::Syncing
-                } else {
-                    GenesisSyncState::PreSyncing
-                }
-            }
-        } else {
-            GenesisSyncState::CaughtUp
-        };
-
-        // Compute anti-thundering-herd jitter using PID + high-resolution
-        // timestamp. This provides good per-node uniqueness without needing
-        // an RNG dependency. Different from Haskell's randomRIO but achieves
-        // the same goal: preventing a fleet of nodes from regressing simultaneously.
-        let jitter = if config.anti_thundering_herd_max_secs > 0 {
-            let pid = std::process::id() as u64;
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .subsec_nanos() as u64;
-            let seed = pid.wrapping_mul(6364136223846793005).wrapping_add(nanos);
-            seed % (config.anti_thundering_herd_max_secs + 1)
-        } else {
-            0
-        };
-
-        let caught_up_since = if initial_state == GenesisSyncState::CaughtUp {
-            Some(Instant::now())
-        } else {
-            None
-        };
-
+        let initial_state = initialization_gsm_state(&config, enabled, initial_tip_age_secs);
         GenesisStateMachine {
             config,
             state: initial_state,
             enabled,
             registry,
-            caught_up_since,
-            anti_thundering_herd_jitter_secs: jitter,
+            min_stay_since: None,
+            watched: None,
+            #[cfg(test)]
+            fixed_jitter: None,
             pending_objections: HashSet::new(),
             last_loe_tip_slot: 0,
         }
@@ -441,14 +421,15 @@ impl GenesisStateMachine {
     ///
     /// # Arguments
     /// - `active_blp_count`: number of ACTIVE (hot) big ledger peers (HAA)
-    /// - `selection_block_no`: block number of the current selection tip
+    /// - `selection`: the current selection tip
     /// - `tip_age_secs`: LIVE age of the selection tip in seconds
     pub fn evaluate(
         &mut self,
         active_blp_count: usize,
-        selection_block_no: u64,
+        selection: impl Into<SelectionTip>,
         tip_age_secs: u64,
     ) -> Option<GenesisSyncState> {
+        let selection = selection.into();
         if !self.enabled {
             return None;
         }
@@ -469,98 +450,50 @@ impl GenesisStateMachine {
                 }
             }
             GenesisSyncState::Syncing => {
-                // HAA LOSS: if we drop below the minimum BLP count, regress to
-                // PreSyncing — but ONLY when the tip is also stale.
-                //
-                // Haskell alignment: in `UseBootstrapPeers` mode the HAA
-                // (`outboundConnectionsState = TrustedStateWithExternalPeers`)
-                // is satisfied by ≥1 active BOOTSTRAP PEER, not by big-ledger
-                // peers.  `haa_satisfied` implements this as the bootstrap
-                // branch of its (bootstrapPeersFlag, consensusMode) case
-                // split (#933): while the branch's closure holds, the
-                // SyncStatus emitter reports the synthetic `min`; when it
-                // breaks (e.g. bootstrap relays all disconnect), the
-                // reported count drops to the real active-BLP count.
-                //
-                // When the node started in Syncing because its tip was recent
-                // (the Mithril-bootstrap path — `syncing_startup_threshold_secs`
-                // > 0 and tip age < threshold) it already passed the
-                // certified-chain check at startup.  GDD provides safety during
-                // the bounded gap to the live tip.  HAA-loss regression here
-                // would re-enter the k-block stall that issue #757 was opened to
-                // fix.
-                //
-                // Rule (mirrors Haskell `enterSyncing'` semantics for the
-                // UseBootstrapPeers case): regress to PreSyncing ONLY when BOTH
-                // conditions hold simultaneously:
-                //   (a) HAA is lost (BLP count < min), AND
-                //   (b) the tip is STALE (age ≥ syncing_startup_threshold_secs)
-                //
-                // When the tip is still recent (a) alone does NOT trigger
-                // regression.  Once the tip goes stale the node IS in the
-                // from-genesis-vulnerable regime and must re-establish the HAA.
-                // When `syncing_startup_threshold_secs = 0` the bypass is
-                // disabled and the original strict behaviour is preserved.
-                let haa_lost = active_blp_count < self.config.min_active_blp;
-                let tip_stale = self.config.syncing_startup_threshold_secs == 0
-                    || tip_age_secs >= self.config.syncing_startup_threshold_secs;
-
-                if haa_lost && tip_stale {
+                // `(Nothing <$ blockWhileHonestAvailabilityAssumption)
+                //   `orElse` (Just <$> blockUntilCaughtUp)` (GSM.hs L294-315):
+                // losing the HAA comes first, and nothing else is asked.
+                if active_blp_count < self.config.min_active_blp {
                     self.state = GenesisSyncState::PreSyncing;
-                    self.remove_marker();
                     warn!(
                         active_blp = active_blp_count,
                         min = self.config.min_active_blp,
-                        tip_age_secs,
-                        "Genesis: HAA lost (tip stale), regressing to PreSyncing"
+                        "Genesis: HAA lost, regressing to PreSyncing"
                     );
-                } else if haa_lost {
-                    // HAA temporarily lost but tip is still recent — suppress
-                    // regression; log at DEBUG so it is observable without noise.
-                    debug!(
-                        active_blp = active_blp_count,
-                        min = self.config.min_active_blp,
-                        tip_age_secs,
-                        threshold = self.config.syncing_startup_threshold_secs,
-                        "Genesis: HAA transiently lost but tip is recent — \
-                         staying in Syncing (UseBootstrapPeers path, issue #757)"
-                    );
-                } else if self.caught_up_predicate(selection_block_no) {
+                } else if self.caught_up_predicate(selection.block_no) {
                     // Haskell `blockUntilCaughtUp`: at least one peer, every
                     // peer idling (MsgAwaitReply), and no candidate better
                     // than the selection. (Plus the dugite CSJ-diagnostics
-                    // gate, folded into the predicate.) On entry: write the
-                    // marker; the dwell below enforces minCaughtUpDuration.
+                    // gate, folded into the predicate.) The selection's age is
+                    // not asked.
                     self.state = GenesisSyncState::CaughtUp;
-                    self.caught_up_since = Some(Instant::now());
+                    self.min_stay_since = Some(Instant::now());
+                    self.watched = None;
                     self.write_marker();
                     info!(
-                        selection_block_no,
+                        selection_block_no = selection.block_no,
                         "Genesis: all peers idle and no better candidate — CaughtUp"
                     );
                 }
             }
             GenesisSyncState::CaughtUp => {
-                // Regress to PreSyncing if tip becomes stale, but only after
-                // the minimum dwell time has elapsed. Jitter is added to the
-                // tip-age threshold (not dwell) matching Haskell's antiThunderingHerd.
-                let dwell_ok = self
-                    .caught_up_since
-                    .map(|t| t.elapsed().as_secs() >= self.config.min_caught_up_dwell_secs)
-                    .unwrap_or(true);
-
-                if dwell_ok {
-                    let threshold =
-                        self.config.max_caught_up_age_secs + self.anti_thundering_herd_jitter_secs;
-                    if tip_age_secs > threshold {
-                        self.state = GenesisSyncState::PreSyncing;
-                        self.caught_up_since = None;
-                        self.remove_marker();
-                        warn!(
-                            tip_age_secs,
-                            threshold, "Genesis: tip stale, regressing to PreSyncing"
-                        );
+                // `threadDelay minCaughtUpDuration` (GSM.hs L310-313), only on
+                // the way in from Syncing.
+                if let Some(since) = self.min_stay_since {
+                    if since.elapsed().as_secs() < self.config.min_caught_up_dwell_secs {
+                        return None;
                     }
+                    self.min_stay_since = None;
+                }
+                if self.selection_expired(selection, tip_age_secs) {
+                    self.state = GenesisSyncState::PreSyncing;
+                    self.watched = None;
+                    remove_marker(&self.config.marker_path);
+                    warn!(
+                        tip_age_secs,
+                        max_age_secs = self.config.max_caught_up_age_secs,
+                        "Genesis: tip stale, regressing to PreSyncing"
+                    );
                 }
             }
         }
@@ -570,6 +503,39 @@ impl GenesisStateMachine {
         } else {
             None
         }
+    }
+
+    /// `blockWhileCaughtUp` (GSM.hs L317-375): whether `selection` ends this
+    /// stay in CaughtUp. A selection first seen when it is already too old does
+    /// so at once (`Just Already`, L355-357); one first seen young does once it
+    /// is the bonus past the limit (`registerDelay (dur + bonus)`, L358-359).
+    /// The bonus is drawn once per stay, at the first look.
+    fn selection_expired(&mut self, selection: SelectionTip, tip_age_secs: u64) -> bool {
+        let bonus_secs = match self.watched {
+            Some(w) if w.selection == selection => {
+                return tip_age_secs
+                    >= self
+                        .config
+                        .max_caught_up_age_secs
+                        .saturating_add(w.bonus_secs);
+            }
+            Some(w) => w.bonus_secs,
+            None => self.draw_bonus_secs(),
+        };
+        self.watched = Some(Watched {
+            selection,
+            bonus_secs,
+        });
+        too_old(&self.config, tip_age_secs)
+    }
+
+    fn draw_bonus_secs(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(fixed) = self.fixed_jitter {
+            return fixed;
+        }
+        use rand::Rng;
+        rand::rng().random_range(0..=self.config.anti_thundering_herd_max_secs)
     }
 
     /// The `Syncing → CaughtUp` entry predicate.
@@ -679,7 +645,7 @@ impl GenesisStateMachine {
     /// The REAL LoE (an anchored fragment) is published by the actor to
     /// chain selection via `arc_swap` — see `run_gsm_actor`. This scalar is
     /// the fragment's tip slot, for observability only:
-    /// - **PreSyncing**: `Some(0)` — selection frozen near the immutable tip.
+    /// - **PreSyncing**: `Some(0)` — selection held within k of the immutable tip.
     /// - **Syncing**: tip slot of the last computed shared candidate prefix.
     /// - **CaughtUp**: `None` — unconstrained.
     pub fn compute_loe_slot(&self) -> Option<u64> {
@@ -705,36 +671,50 @@ impl GenesisStateMachine {
         }
     }
 
-    /// Remove the caught_up marker file.
-    fn remove_marker(&self) {
-        if self.config.marker_path.exists() {
-            if let Err(e) = std::fs::remove_file(&self.config.marker_path) {
-                warn!(
-                    path = %self.config.marker_path.display(),
-                    "Failed to remove caught_up marker: {e}"
-                );
-            }
-        }
-    }
-
     /// Override the jitter value (for deterministic testing).
     #[cfg(test)]
     fn set_jitter(&mut self, jitter: u64) {
-        self.anti_thundering_herd_jitter_secs = jitter;
+        self.fixed_jitter = Some(jitter);
+    }
+}
+
+// ── Chain-selection re-trigger ──────────────────────────────────────────────
+
+/// A request to run chain selection again over the stored blocks, Haskell's
+/// `ChainDB.triggerChainSelectionAsync` (which queues
+/// `ChainSelReprocessLoEBlocks`). Requests made before one is served are
+/// served together: each pass looks at every stored block.
+#[derive(Debug, Default)]
+pub struct ReselectSignal {
+    pending: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl ReselectSignal {
+    /// Ask for a pass. What the pass reads (the LoE above all) must be
+    /// published before this.
+    pub fn request(&self) {
+        self.pending
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_one();
+    }
+
+    /// Take the pending request, if there is one.
+    pub fn take(&self) -> bool {
+        self.pending
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Wait for a request and take it. Cancel-safe.
+    pub async fn requested(&self) {
+        while !self.take() {
+            self.notify.notified().await;
+        }
     }
 }
 
 // ── GSM Actor ───────────────────────────────────────────────────────────────
 
-/// Run the GSM actor as a background task.
-///
-/// Owns the `GenesisStateMachine` and processes events from the sync
-/// pipeline. On a rate-limited cadence (Haskell `defaultGDDRateLimit` 1 s,
-/// re-armed only when per-peer state changed — the `gddWatcher` fingerprint)
-/// it recomputes the LoE fragment (`sharedCandidatePrefix`) and the GDD
-/// verdicts (`densityDisconnect`), publishes the LoE to chain selection via
-/// `loe_out`, and emits `GddAction::DisconnectPeer` for density losers.
-///
 /// The LoE the GSM actor publishes in a state whose LoE reads no peer data
 /// (Haskell `setGetLoEFragment`): CaughtUp → disabled; PreSyncing → an empty
 /// fragment anchored at the immutable tip `imm_tip` (`None` = Origin), so
@@ -757,11 +737,227 @@ pub(crate) fn loe_without_peers(
     }
 }
 
+/// What the governor (Haskell `gddWatcher`) reads and writes, and the head of
+/// the last LoE fragment it computed.
+struct Governor {
+    k: u64,
+    registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
+    chain_db: std::sync::Arc<tokio::sync::RwLock<dugite_storage::ChainDB>>,
+    era_history: std::sync::Arc<tokio::sync::RwLock<dugite_consensus::EraHistory>>,
+    loe_out: std::sync::Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
+    reselect: std::sync::Arc<ReselectSignal>,
+    action_tx: mpsc::Sender<GddAction>,
+    /// `AF.headHash` of `varLoEFrag`, `None` = genesis, which is where
+    /// `NodeKernel.hs` L350 starts it. Only Syncing writes it, so it outlives a
+    /// stay in another state.
+    last_loe_head: Option<[u8; 32]>,
+}
+
+/// The action channel closed: the node is going down.
+struct ActionsClosed;
+
+impl Governor {
+    /// One run of `gddWatcher`'s `wNotify` (`Genesis/Governor.hs` L167-188) for
+    /// the GSM's state, with the LoE published for chain selection first.
+    /// `true` when a peer was disconnected, which calls for another run.
+    async fn run(&mut self, gsm: &mut GenesisStateMachine) -> Result<bool, ActionsClosed> {
+        if !gsm.enabled || !gsm.config.loe_and_gdd_enabled {
+            return Ok(false);
+        }
+        let imm_tip: Option<(u64, [u8; 32])> = {
+            let db = self.chain_db.read().await;
+            match db.get_immutable_tip_point() {
+                None | Some(dugite_primitives::block::Point::Origin) => None,
+                Some(dugite_primitives::block::Point::Specific(slot, hash)) => {
+                    Some((slot.0, *hash.as_bytes()))
+                }
+            }
+        };
+        match loe_without_peers(gsm.state(), imm_tip, self.k) {
+            Some(loe) => {
+                self.loe_out.store(std::sync::Arc::new(loe));
+                Ok(false)
+            }
+            None => self.evaluate_gdd(gsm, imm_tip).await,
+        }
+    }
+
+    /// `evaluateGDD` and what `wNotify` does with its fragment
+    /// (`Genesis/Governor.hs` L176-188, L215-288).
+    ///
+    /// The LoE is Haskell's `sharedCandidatePrefix curChain candidates`
+    /// (L294-311): anchored at the immutable tip, the common prefix of the
+    /// PEERS' candidates; with no peer, the empty fragment there. Our selection
+    /// is not a candidate; it reaches the LoE only as far as the peers' chains
+    /// share it, so a block of ours past the point where a peer's chain leaves
+    /// ours is trimmed (`trimToLoE`'s `candPrefix`), own forged blocks included.
+    async fn evaluate_gdd(
+        &mut self,
+        gsm: &mut GenesisStateMachine,
+        imm_tip: Option<(u64, [u8; 32])>,
+    ) -> Result<bool, ActionsClosed> {
+        use crate::genesis_peer_state::{CandidateFragment, FragEntry, WithOrigin};
+        use dugite_consensus::loe::{LoePoint, LoeState};
+        use dugite_primitives::hash::Hash32;
+
+        // Keep each peer's fragment from the immutable tip on (Haskell trims a
+        // candidate to its part after the immutable tip,
+        // `splitAfterImmutableTip`).
+        let peers = self.registry.all();
+        if let Some((s, h)) = imm_tip {
+            for (_, st) in &peers {
+                let _ = st.reanchor_to_immutable_tip(s, &h);
+            }
+        }
+        let frags: Vec<(SocketAddr, CandidateFragment)> = {
+            let db = self.chain_db.read().await;
+            let selection: Vec<FragEntry> = db
+                .volatile_selected_points()
+                .into_iter()
+                .filter_map(|(slot, hash)| {
+                    db.get_volatile_block_meta(&Hash32::from_bytes(hash))
+                        .map(|(_, bn)| FragEntry {
+                            slot,
+                            hash,
+                            block_no: bn.0,
+                        })
+                })
+                .collect();
+            let stored_parent = |hash: &[u8; 32]| {
+                db.get_volatile_block_link(&Hash32::from_bytes(*hash))
+                    .map(|(slot, bn, prev)| {
+                        (
+                            FragEntry {
+                                slot: slot.0,
+                                hash: *hash,
+                                block_no: bn.0,
+                            },
+                            *prev.as_bytes(),
+                        )
+                    })
+            };
+            peers
+                .iter()
+                .map(|(a, st)| {
+                    let frag = st.fragment_snapshot();
+                    (
+                        *a,
+                        crate::genesis_governor::candidate_from_immutable_tip(
+                            imm_tip,
+                            &selection,
+                            stored_parent,
+                            &frag,
+                        ),
+                    )
+                })
+                .collect()
+        };
+
+        let sp = crate::genesis_governor::shared_candidate_prefix(imm_tip, &frags);
+        let new_loe = LoeState::Fragment {
+            anchor: imm_tip.map(|(s, h)| LoePoint { slot: s, hash: h }),
+            entries: sp.prefix.clone(),
+            k: self.k,
+        };
+        let new_head = new_loe.fragment_tip();
+        let loe_tip = match new_head {
+            Some(p) => WithOrigin::At(p.slot),
+            None => WithOrigin::Origin,
+        };
+        self.loe_out.store(std::sync::Arc::new(new_loe));
+        gsm.set_loe_tip_slot(new_head.map_or(0, |p| p.slot));
+        // `when (AF.headHash oldLoEFrag /= AF.headHash loeFrag)` (L180-184).
+        // The hash, not the slot: two peers' blocks can share a slot.
+        let new_head = new_head.map(|p| p.hash);
+        if self.last_loe_head != new_head {
+            self.last_loe_head = new_head;
+            self.reselect.request();
+        }
+
+        // ── GDD (densityDisconnect) ──────────────────────────────────────
+        // The genesis window of the slot after the LoE tip. Past the horizon
+        // there is none (`msgen = Nothing`, L238-259): no density comparison
+        // this time. The fragment above stands all the same.
+        let next_slot = match loe_tip {
+            WithOrigin::Origin => 0,
+            WithOrigin::At(s) => s.saturating_add(1),
+        };
+        let sgen = self
+            .era_history
+            .read()
+            .await
+            .genesis_window_for_slot(dugite_primitives::time::SlotNo(next_slot));
+        let Ok(sgen) = sgen else {
+            debug!(
+                next_slot,
+                "GDD: genesis window past horizon — no density comparison"
+            );
+            return Ok(false);
+        };
+        let gdd_peers: Vec<crate::genesis_governor::GddPeer> = sp
+            .suffixes
+            .iter()
+            .map(|(addr, suffix)| {
+                let st = peers.iter().find(|(a, _)| a == addr).map(|(_, st)| st);
+                crate::genesis_governor::GddPeer {
+                    addr: *addr,
+                    suffix: suffix.clone(),
+                    idling: st.is_some_and(|s| s.is_idling()),
+                    latest_slot: st.and_then(|s| s.latest_slot()),
+                }
+            })
+            .collect();
+        let bounds = crate::genesis_governor::density_bounds(loe_tip, sgen, self.k, &gdd_peers);
+        let losers = crate::genesis_governor::losing_peers(&bounds);
+        if losers.is_empty() {
+            return Ok(false);
+        }
+        info!(
+            disconnecting = losers.len(),
+            total_peers = gdd_peers.len(),
+            "GDD: disconnecting peers with insufficient chain density"
+        );
+        for addr in losers {
+            if self
+                .action_tx
+                .send(GddAction::DisconnectPeer(addr))
+                .await
+                .is_err()
+            {
+                warn!("GSM actor: action channel closed, stopping GDD");
+                return Err(ActionsClosed);
+            }
+            self.registry.deregister(&addr);
+        }
+        Ok(true)
+    }
+}
+
+/// Run the GSM actor as a background task.
+///
+/// Owns the `GenesisStateMachine` and processes events from the sync
+/// pipeline. On a rate-limited cadence (Haskell `defaultGDDRateLimit` 1 s,
+/// re-armed only when per-peer state changed — the `gddWatcher` fingerprint)
+/// and at every change of state it recomputes the LoE fragment
+/// (`sharedCandidatePrefix`) and the GDD verdicts (`densityDisconnect`),
+/// publishes the LoE to chain selection via `loe_out`, and emits
+/// `GddAction::DisconnectPeer` for density losers.
+///
 /// State → LoE mapping (Haskell `setGetLoEFragment`):
-/// - disabled (praos) → `LoeState::Disabled`
+/// - disabled (praos, or `EnableLoEAndGDD` false) → the LoE is left alone
 /// - PreSyncing → empty fragment anchored at the immutable tip
-/// - Syncing → live shared candidate prefix (zero peers → `SelectionTip`)
+/// - Syncing → live shared candidate prefix from the immutable tip
 /// - CaughtUp → `LoeState::Disabled`
+///
+/// Haskell reads the GSM state each time it reads the LoE, so the two never
+/// disagree. Here they are two values, so a new state's LoE is published
+/// before the state is and before `reselect` is asked for: whoever acts on either
+/// finds the new LoE.
+///
+/// `reselect` is requested where `gddWatcher` calls
+/// `triggerChainSelectionAsync` (`Genesis/Governor.hs` L167-188): on CaughtUp,
+/// at startup or on entry (`wInitial = Nothing`, L123), and in Syncing when the
+/// LoE fragment's head hash changes. Never in PreSyncing.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_gsm_actor(
     config: GsmConfig,
@@ -770,34 +966,58 @@ pub async fn run_gsm_actor(
     chain_db: std::sync::Arc<tokio::sync::RwLock<dugite_storage::ChainDB>>,
     era_history: std::sync::Arc<tokio::sync::RwLock<dugite_consensus::EraHistory>>,
     loe_out: std::sync::Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
+    reselect: std::sync::Arc<ReselectSignal>,
     initial_tip_age_secs: Option<u64>,
     mut event_rx: mpsc::Receiver<GsmEvent>,
     snapshot_tx: watch::Sender<GsmSnapshot>,
     action_tx: mpsc::Sender<GddAction>,
 ) {
-    use dugite_consensus::loe::{LoePoint, LoeState};
-
     let gdd_interval_ms = config.gdd_rate_limit_ms;
-    let k = config.security_param_k;
-    let mut gsm = GenesisStateMachine::new(config, enabled, registry.clone(), initial_tip_age_secs);
-
-    // Publish initial snapshot.
-    let initial_snapshot = GsmSnapshot {
-        state: gsm.state(),
-        loe_slot: gsm.compute_loe_slot(),
+    let mut governor = Governor {
+        k: config.security_param_k,
+        registry: registry.clone(),
+        chain_db,
+        era_history,
+        loe_out,
+        reselect: reselect.clone(),
+        action_tx,
+        last_loe_head: None,
     };
-    let _ = snapshot_tx.send(initial_snapshot);
+    let triggers = enabled && config.loe_and_gdd_enabled;
+    let mut gsm = GenesisStateMachine::new(config, enabled, registry, initial_tip_age_secs);
+
+    let publish = |gsm: &GenesisStateMachine| {
+        let snapshot = GsmSnapshot {
+            state: gsm.state(),
+            loe_slot: gsm.compute_loe_slot(),
+        };
+        snapshot_tx.send_if_modified(|s| {
+            let changed = *s != snapshot;
+            *s = snapshot;
+            changed
+        });
+    };
+
+    // The initial state's LoE, then the state, then the re-trigger.
+    let Ok(mut dirty) = governor.run(&mut gsm).await else {
+        return;
+    };
+    publish(&gsm);
+    if triggers && gsm.state() == GenesisSyncState::CaughtUp {
+        reselect.request();
+    }
 
     let mut gdd_interval = tokio::time::interval(Duration::from_millis(gdd_interval_ms));
     // Don't compensate for missed ticks — just skip them.
     gdd_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    // Haskell gddWatcher fingerprint: re-evaluate only when per-peer state
-    // (csLatestSlot, csIdling) changed. Our GsmEvents are emitted at exactly
-    // those sites, so any received event marks the governor dirty. The first
-    // tick always evaluates (wInitial = Nothing — fires once on startup).
-    let mut dirty = true;
-    let mut last_published_loe_tip: Option<Option<LoePoint>> = None;
+    // `dirty`: an event has come since the last evaluation. This is wider than
+    // Haskell's gddWatcher fingerprint (per-peer csLatestSlot and csIdling):
+    // `SyncStatus` comes every second, so the governor runs about once a second
+    // whether or not a peer changed. That also moves the published fragment on
+    // with the immutable tip, which Haskell reads when it uses the LoE
+    // (`sanitizeLoEFrag`). The re-trigger has its own gate, the head of the
+    // fragment.
 
     loop {
         tokio::select! {
@@ -808,7 +1028,6 @@ pub async fn run_gsm_actor(
                     break;
                 };
 
-                let mut state_changed = false;
                 dirty = true;
 
                 match event {
@@ -825,13 +1044,24 @@ pub async fn run_gsm_actor(
                     GsmEvent::SyncStatus {
                         active_blp_count,
                         selection_block_no,
+                        selection_hash,
                         tip_age_secs,
                     } => {
-                        if gsm
-                            .evaluate(active_blp_count, selection_block_no, tip_age_secs)
-                            .is_some()
+                        let selection = SelectionTip {
+                            block_no: selection_block_no,
+                            hash: selection_hash,
+                        };
+                        if let Some(state) =
+                            gsm.evaluate(active_blp_count, selection, tip_age_secs)
                         {
-                            state_changed = true;
+                            let Ok(again) = governor.run(&mut gsm).await else {
+                                return;
+                            };
+                            dirty = again;
+                            publish(&gsm);
+                            if triggers && state == GenesisSyncState::CaughtUp {
+                                reselect.request();
+                            }
                         }
                     }
 
@@ -847,234 +1077,25 @@ pub async fn run_gsm_actor(
                     GsmEvent::ObjectionRaised { peer, lo, hi } => {
                         debug!(%peer, ?lo, ?hi, "GSM: CSJ objection raised");
                         gsm.raise_objection(peer);
-                        state_changed = true;
                     }
 
                     GsmEvent::ObjectionResolved { peer, outcome } => {
                         debug!(%peer, ?outcome, "GSM: CSJ objection resolved");
                         gsm.resolve_objection(&peer, outcome);
-                        state_changed = true;
                     }
-                }
-
-                if state_changed {
-                    let snapshot = GsmSnapshot {
-                        state: gsm.state(),
-                        loe_slot: gsm.compute_loe_slot(),
-                    };
-                    let _ = snapshot_tx.send(snapshot);
                 }
             }
 
             _ = gdd_interval.tick() => {
-                if !gsm.enabled {
-                    continue;
-                }
-                // Fingerprint gate: skip the evaluation when nothing changed
-                // since the last one (Haskell wFingerprint on
-                // {peer → (csLatestSlot, csIdling)}).
+                // Nothing has come since the last evaluation.
                 if !dirty {
                     continue;
                 }
-                dirty = false;
-
-                // ── LoE per state (setGetLoEFragment) ────────────────────
-                // In Syncing the LoE is Haskell's `sharedCandidatePrefix
-                // curChain candidates` (`Genesis/Governor.hs` L294-311,
-                // ouroboros-consensus 5.5.0.0): anchored at the immutable tip,
-                // the common prefix of the PEERS' candidates. Our selection is
-                // not a candidate; it reaches the LoE only as far as the peers'
-                // chains share it, so a block of ours past the point where a
-                // peer's chain leaves ours is trimmed (`trimToLoE`'s
-                // `candPrefix`), own forged blocks included.
-                let imm_tip: Option<(u64, [u8; 32])> = {
-                    let db = chain_db.read().await;
-                    match db.get_immutable_tip_point() {
-                        None | Some(dugite_primitives::block::Point::Origin) => None,
-                        Some(dugite_primitives::block::Point::Specific(slot, hash)) => {
-                            Some((slot.0, *hash.as_bytes()))
-                        }
-                    }
+                let Ok(again) = governor.run(&mut gsm).await else {
+                    return;
                 };
-
-                match gsm.state() {
-                    state @ (GenesisSyncState::CaughtUp | GenesisSyncState::PreSyncing) => {
-                        if let Some(loe) = loe_without_peers(state, imm_tip, k) {
-                            loe_out.store(std::sync::Arc::new(loe));
-                        }
-                    }
-                    GenesisSyncState::Syncing => {
-                        // Keep each peer's fragment from the immutable tip on
-                        // (Haskell trims a candidate to its part after the
-                        // immutable tip, `splitAfterImmutableTip`).
-                        let peers = registry.all();
-                        if let Some((s, h)) = imm_tip {
-                            for (_, st) in &peers {
-                                let _ = st.reanchor_to_immutable_tip(s, &h);
-                            }
-                        }
-                        let frags: Vec<(SocketAddr, crate::genesis_peer_state::CandidateFragment)> = {
-                            let db = chain_db.read().await;
-                            let selection: Vec<crate::genesis_peer_state::FragEntry> = db
-                                .volatile_selected_points()
-                                .into_iter()
-                                .filter_map(|(slot, hash)| {
-                                    db.get_volatile_block_meta(&dugite_primitives::hash::Hash32::from_bytes(hash))
-                                        .map(|(_, bn)| crate::genesis_peer_state::FragEntry {
-                                            slot,
-                                            hash,
-                                            block_no: bn.0,
-                                        })
-                                })
-                                .collect();
-                            let stored_parent = |hash: &[u8; 32]| {
-                                db.get_volatile_block_link(&dugite_primitives::hash::Hash32::from_bytes(*hash))
-                                    .map(|(slot, bn, prev)| {
-                                        (
-                                            crate::genesis_peer_state::FragEntry {
-                                                slot: slot.0,
-                                                hash: *hash,
-                                                block_no: bn.0,
-                                            },
-                                            *prev.as_bytes(),
-                                        )
-                                    })
-                            };
-                            peers
-                                .iter()
-                                .map(|(a, st)| {
-                                    let frag = st.fragment_snapshot();
-                                    (
-                                        *a,
-                                        crate::genesis_governor::candidate_from_immutable_tip(
-                                            imm_tip,
-                                            &selection,
-                                            stored_parent,
-                                            &frag,
-                                        ),
-                                    )
-                                })
-                                .collect()
-                        };
-
-                        if frags.is_empty() {
-                            // No candidates: `stripCommonPrefix` gives
-                            // `AF.Empty sharedAnchor`, the empty fragment at the
-                            // immutable tip (which is what `SelectionTip`
-                            // trims to).
-                            loe_out.store(std::sync::Arc::new(LoeState::SelectionTip { k }));
-                            let selection_tip = chain_db
-                                .read()
-                                .await
-                                .get_tip_info()
-                                .map(|(slot, _, _)| slot.0);
-                            gsm.set_loe_tip_slot(selection_tip.unwrap_or(0));
-                        } else {
-                            let sp = crate::genesis_governor::shared_candidate_prefix(
-                                imm_tip, &frags,
-                            );
-                            let loe_entries: Vec<LoePoint> = sp.prefix.clone();
-                            let loe_tip = match loe_entries.last() {
-                                Some(p) => crate::genesis_peer_state::WithOrigin::At(p.slot),
-                                None => match imm_tip {
-                                    Some((s, _)) => {
-                                        crate::genesis_peer_state::WithOrigin::At(s)
-                                    }
-                                    None => crate::genesis_peer_state::WithOrigin::Origin,
-                                },
-                            };
-
-                            // Per-era genesis window at (LoE tip + 1) —
-                            // PastHorizon ⇒ skip this entire evaluation
-                            // (Haskell: msgen = Nothing).
-                            let next_slot = match loe_tip {
-                                crate::genesis_peer_state::WithOrigin::Origin => 0,
-                                crate::genesis_peer_state::WithOrigin::At(s) => {
-                                    s.saturating_add(1)
-                                }
-                            };
-                            let sgen = {
-                                let eh = era_history.read().await;
-                                eh.genesis_window_for_slot(dugite_primitives::time::SlotNo(
-                                    next_slot,
-                                ))
-                            };
-                            let Ok(sgen) = sgen else {
-                                debug!(
-                                    next_slot,
-                                    "GDD: genesis window past horizon — skipping evaluation"
-                                );
-                                continue;
-                            };
-
-                            let new_loe = LoeState::Fragment {
-                                anchor: imm_tip.map(|(s, h)| LoePoint { slot: s, hash: h }),
-                                entries: loe_entries,
-                                k,
-                            };
-                            let new_tip = new_loe.fragment_tip();
-                            loe_out.store(std::sync::Arc::new(new_loe));
-                            gsm.set_loe_tip_slot(match loe_tip {
-                                crate::genesis_peer_state::WithOrigin::Origin => 0,
-                                crate::genesis_peer_state::WithOrigin::At(s) => s,
-                            });
-                            if last_published_loe_tip != Some(new_tip) {
-                                last_published_loe_tip = Some(new_tip);
-                                // LoE tip advanced — chain selection should
-                                // reprocess deferred blocks (Haskell
-                                // triggerChainSelectionAsync). Wired to the
-                                // ChainSelQueue in the trimToLoE task.
-                            }
-
-                            // ── GDD (densityDisconnect) ──────────────────
-                            let gdd_peers: Vec<crate::genesis_governor::GddPeer> = sp
-                                .suffixes
-                                .iter()
-                                .map(|(addr, suffix)| {
-                                    let st = peers
-                                        .iter()
-                                        .find(|(a, _)| a == addr)
-                                        .map(|(_, st)| st.clone());
-                                    crate::genesis_governor::GddPeer {
-                                        addr: *addr,
-                                        suffix: suffix.clone(),
-                                        idling: st
-                                            .as_ref()
-                                            .map(|s| s.is_idling())
-                                            .unwrap_or(false),
-                                        latest_slot: st.as_ref().and_then(|s| s.latest_slot()),
-                                    }
-                                })
-                                .collect();
-                            let bounds = crate::genesis_governor::density_bounds(
-                                loe_tip, sgen, k, &gdd_peers,
-                            );
-                            let losers = crate::genesis_governor::losing_peers(&bounds);
-                            if !losers.is_empty() {
-                                info!(
-                                    disconnecting = losers.len(),
-                                    total_peers = gdd_peers.len(),
-                                    "GDD: disconnecting peers with insufficient chain density"
-                                );
-                            }
-                            for addr in losers {
-                                if action_tx.send(GddAction::DisconnectPeer(addr)).await.is_err() {
-                                    warn!("GSM actor: action channel closed, stopping GDD");
-                                    return;
-                                }
-                                registry.deregister(&addr);
-                            }
-                        }
-                    }
-                }
-
-                let snapshot = GsmSnapshot {
-                    state: gsm.state(),
-                    loe_slot: gsm.compute_loe_slot(),
-                };
-                if *snapshot_tx.borrow() != snapshot {
-                    let _ = snapshot_tx.send(snapshot);
-                }
+                dirty = again;
+                publish(&gsm);
             }
         }
     }
@@ -1097,8 +1118,10 @@ mod tests {
     }
 
     /// Helper: create a GSM with test-friendly defaults and a fresh registry.
-    fn make_gsm(enabled: bool, marker_path: &str) -> (GenesisStateMachine, Arc<PeerStateRegistry>) {
-        let _ = std::fs::remove_file(marker_path);
+    fn make_gsm(
+        enabled: bool,
+        marker_path: &std::path::Path,
+    ) -> (GenesisStateMachine, Arc<PeerStateRegistry>) {
         let config = GsmConfig {
             min_active_blp: 3,
             max_caught_up_age_secs: 600,
@@ -1106,7 +1129,7 @@ mod tests {
             anti_thundering_herd_max_secs: 0,
             gdd_rate_limit_ms: 100,
             security_param_k: 2160,
-            marker_path: PathBuf::from(marker_path),
+            marker_path: marker_path.to_path_buf(),
             ..Default::default()
         };
         let registry = PeerStateRegistry::new();
@@ -1132,7 +1155,9 @@ mod tests {
 
     #[test]
     fn test_state_presyncing_to_syncing() {
-        let (mut gsm, _reg) = make_gsm(true, "/tmp/gsm_t1.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let (mut gsm, _reg) = make_gsm(true, &marker);
         assert_eq!(gsm.state(), GenesisSyncState::PreSyncing);
         // Below HAA: stays.
         assert!(gsm.evaluate(2, 0, 9_999).is_none());
@@ -1143,10 +1168,9 @@ mod tests {
 
     #[test]
     fn test_state_haa_loss_regresses_to_presyncing() {
-        // HAA loss must regress when the tip is STALE (≥ syncing_startup_threshold).
-        // `make_gsm` uses Default which sets syncing_startup_threshold_secs=129_600;
-        // a tip age of 200_000 s is well past the threshold.
-        let (mut gsm, _reg) = make_gsm(true, "/tmp/gsm_t2.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let (mut gsm, _reg) = make_gsm(true, &marker);
         gsm.evaluate(5, 0, 200_000);
         assert_eq!(gsm.state(), GenesisSyncState::Syncing);
         assert_eq!(
@@ -1157,7 +1181,9 @@ mod tests {
 
     #[test]
     fn test_state_syncing_to_caught_up() {
-        let (mut gsm, reg) = make_gsm(true, "/tmp/gsm_t3.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let (mut gsm, reg) = make_gsm(true, &marker);
         gsm.evaluate(5, 0, 9_999);
         // ZERO peers → never CaughtUp (Haskell `not (Map.null states)`).
         assert!(gsm.evaluate(5, 100, 10).is_none());
@@ -1166,15 +1192,16 @@ mod tests {
         add_idling_peer(&reg, 1, 90);
         assert_eq!(gsm.evaluate(5, 100, 10), Some(GenesisSyncState::CaughtUp));
         // Marker written.
-        assert!(PathBuf::from("/tmp/gsm_t3.marker").exists());
-        let _ = std::fs::remove_file("/tmp/gsm_t3.marker");
+        assert!(marker.exists());
     }
 
     #[test]
     fn test_better_candidate_blocks_caught_up() {
         // Haskell stage 2: a candidate fragment head with a HIGHER block
         // number than the selection blocks CaughtUp.
-        let (mut gsm, reg) = make_gsm(true, "/tmp/gsm_t3b.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let (mut gsm, reg) = make_gsm(true, &marker);
         gsm.evaluate(5, 0, 9_999);
         add_idling_peer(&reg, 1, 150); // candidate bn 150 > selection bn 100
         assert!(
@@ -1183,12 +1210,13 @@ mod tests {
         );
         // Selection catches up to bn 150 → no candidate better → CaughtUp.
         assert_eq!(gsm.evaluate(5, 150, 10), Some(GenesisSyncState::CaughtUp));
-        let _ = std::fs::remove_file("/tmp/gsm_t3b.marker");
     }
 
     #[test]
     fn test_non_idling_peer_blocks_caught_up() {
-        let (mut gsm, reg) = make_gsm(true, "/tmp/gsm_t4.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let (mut gsm, reg) = make_gsm(true, &marker);
         gsm.evaluate(5, 0, 9_999);
         // One peer, NOT idling → blocks CaughtUp.
         let st = reg.register(taddr(1), FragAnchor::Origin);
@@ -1196,7 +1224,6 @@ mod tests {
         // Peer goes idle (candidate empty → not better) → CaughtUp.
         st.on_await_reply();
         assert_eq!(gsm.evaluate(5, 100, 10), Some(GenesisSyncState::CaughtUp));
-        let _ = std::fs::remove_file("/tmp/gsm_t4.marker");
     }
 
     #[test]
@@ -1204,18 +1231,20 @@ mod tests {
         // Haskell initializationGsmState: marker + too-old tip → marker
         // deleted, PreSyncing; marker + fresh tip → CaughtUp; marker +
         // unknown age → CaughtUp.
-        let marker = "/tmp/gsm_t5.marker";
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let marker = marker.as_path();
         std::fs::write(marker, "caught_up").unwrap();
         let config = GsmConfig {
             max_caught_up_age_secs: 600,
-            marker_path: PathBuf::from(marker),
+            marker_path: marker.to_path_buf(),
             ..Default::default()
         };
         // Stale tip (age 601 > 600): PreSyncing + marker removed.
         let gsm =
             GenesisStateMachine::new(config.clone(), true, PeerStateRegistry::new(), Some(601));
         assert_eq!(gsm.state(), GenesisSyncState::PreSyncing);
-        assert!(!PathBuf::from(marker).exists(), "stale marker deleted");
+        assert!(!marker.exists(), "stale marker deleted");
 
         // Fresh tip: CaughtUp.
         std::fs::write(marker, "caught_up").unwrap();
@@ -1226,13 +1255,13 @@ mod tests {
         // Unknown age: trust the marker.
         let gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), None);
         assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        let _ = std::fs::remove_file(marker);
     }
 
     #[test]
     fn test_caught_up_dwell_blocks_regression() {
-        let marker = "/tmp/gsm_t6.marker";
-        let _ = std::fs::remove_file(marker);
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let marker = marker.as_path();
         let config = GsmConfig {
             min_active_blp: 1,
             max_caught_up_age_secs: 600,
@@ -1240,7 +1269,7 @@ mod tests {
             anti_thundering_herd_max_secs: 0,
             gdd_rate_limit_ms: 100,
             security_param_k: 2160,
-            marker_path: PathBuf::from(marker),
+            marker_path: marker.to_path_buf(),
             ..Default::default()
         };
         let registry = PeerStateRegistry::new();
@@ -1253,249 +1282,284 @@ mod tests {
         // Stale tip but dwell not elapsed → stays CaughtUp.
         assert!(gsm.evaluate(5, 100, 99_999).is_none());
         assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        let _ = std::fs::remove_file(marker);
     }
 
     #[test]
     fn test_caught_up_stale_tip_regresses_and_removes_marker() {
-        let marker = "/tmp/gsm_t7.marker";
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let marker = marker.as_path();
         let (mut gsm, reg) = make_gsm(true, marker);
         add_idling_peer(&reg, 1, 50);
         gsm.evaluate(5, 100, 9_999);
         gsm.evaluate(5, 100, 10);
         assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        assert!(PathBuf::from(marker).exists());
+        assert!(marker.exists());
         assert_eq!(
             gsm.evaluate(5, 100, 601),
             Some(GenesisSyncState::PreSyncing)
         );
-        assert!(!PathBuf::from(marker).exists(), "marker removed on regress");
+        assert!(!marker.exists(), "marker removed on regress");
     }
 
     #[test]
     fn test_marker_fast_restart() {
-        let marker = "/tmp/gsm_t8.marker";
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let marker = marker.as_path();
         std::fs::write(marker, "caught_up").unwrap();
         let config = GsmConfig {
-            marker_path: PathBuf::from(marker),
+            marker_path: marker.to_path_buf(),
             ..Default::default()
         };
         let gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), None);
         assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        let _ = std::fs::remove_file(marker);
     }
 
-    // ── Issue #757: Mithril snapshot bootstrap startup state ─────────────
+    // ── `initializationGsmState` (GSM.hs L181-207) ───────────────────────
 
-    /// A node that has no marker file but whose tip is very recent (well within
-    /// the stability window) should start in **Syncing**, not PreSyncing.
-    ///
-    /// Root cause: PreSyncing LoE caps selection at k blocks past the snapshot
-    /// tip. For a Mithril snapshot (~2h old) BLPs never arrive fast enough to
-    /// satisfy the HAA before LoE fires, so the node stalls at exactly
-    /// k=snapshot_tip+2160 blocks.
-    ///
-    /// Fix: `syncing_startup_threshold_secs` (≈ sgen × slot_length = 129,600 s
-    /// on mainnet/preprod) allows the no-marker path to start in Syncing when
-    /// the tip age is < threshold.
-    #[test]
-    fn test_mithril_snapshot_bootstrap_starts_in_syncing() {
-        let marker = "/tmp/gsm_t757a.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
-            marker_path: PathBuf::from(marker),
-            // Default threshold is 129_600s; tip age 7_200s (2 h) << threshold.
-            syncing_startup_threshold_secs: 129_600,
-            ..Default::default()
-        };
-        // Tip age 2 hours — typical for a fresh Mithril snapshot.
-        let gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), Some(7_200));
-        assert_eq!(
-            gsm.state(),
-            GenesisSyncState::Syncing,
-            "recent tip (7200s) with no marker should start in Syncing, not PreSyncing"
-        );
-    }
-
-    /// A node whose tip is STALE (age ≥ syncing_startup_threshold) should still
-    /// start in PreSyncing — it requires proper HAA bootstrap.
-    #[test]
-    fn test_stale_tip_no_marker_starts_in_presyncing() {
-        let marker = "/tmp/gsm_t757b.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
-            marker_path: PathBuf::from(marker),
-            syncing_startup_threshold_secs: 129_600,
-            ..Default::default()
-        };
-        // Tip age > stability window — this is a genuine from-genesis sync.
-        let gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), Some(200_000));
-        assert_eq!(
-            gsm.state(),
-            GenesisSyncState::PreSyncing,
-            "stale tip (200000s > 129600s threshold) with no marker should be PreSyncing"
-        );
-    }
-
-    /// When `initial_tip_age_secs` is `None` (unknown, e.g. empty ChainDB),
-    /// the node must NOT start in Syncing — default to PreSyncing.
-    #[test]
-    fn test_unknown_tip_age_no_marker_starts_in_presyncing() {
-        let marker = "/tmp/gsm_t757c.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
-            marker_path: PathBuf::from(marker),
-            syncing_startup_threshold_secs: 129_600,
-            ..Default::default()
-        };
-        let gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), None);
-        assert_eq!(
-            gsm.state(),
-            GenesisSyncState::PreSyncing,
-            "unknown tip age with no marker must be PreSyncing (cannot trust recent heuristic)"
-        );
-    }
-
-    /// Setting `syncing_startup_threshold_secs = 0` disables the optimisation
-    /// entirely — strict Haskell semantics; even a very recent tip starts PreSyncing.
-    #[test]
-    fn test_threshold_zero_disables_syncing_startup() {
-        let marker = "/tmp/gsm_t757d.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
-            marker_path: PathBuf::from(marker),
-            syncing_startup_threshold_secs: 0, // disabled
-            ..Default::default()
-        };
-        let gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), Some(100));
-        assert_eq!(
-            gsm.state(),
-            GenesisSyncState::PreSyncing,
-            "threshold=0 must disable the Mithril-bootstrap optimisation"
-        );
-    }
-
-    /// Tip age exactly at the boundary (age == threshold) must be PreSyncing —
-    /// the condition is strict `<`, not `<=`.
-    #[test]
-    fn test_tip_age_at_threshold_boundary_is_presyncing() {
-        let marker = "/tmp/gsm_t757e.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
-            marker_path: PathBuf::from(marker),
-            syncing_startup_threshold_secs: 129_600,
-            ..Default::default()
-        };
-        // Age exactly equal to threshold — should be PreSyncing (not recent).
-        let gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), Some(129_600));
-        assert_eq!(
-            gsm.state(),
-            GenesisSyncState::PreSyncing,
-            "tip age == threshold is NOT recent; boundary must be exclusive"
-        );
-    }
-
-    // ── Issue #757 corrected fix: evaluate() HAA-loss suppression ────────
-
-    /// LIVE-DISPROVEN v1 regression: a node that started in Syncing (recent tip,
-    /// no marker) must NOT regress to PreSyncing when HAA is transiently lost
-    /// while the tip is still recent.
-    ///
-    /// Scenario: Mithril-bootstrapped preprod node — 0 BLPs (only bootstrap
-    /// peers in topology), 0 local roots.  `active_blp_count` reported as 0 by
-    /// the SyncStatus emitter.  Before this fix `evaluate()` immediately
-    /// regressed to PreSyncing on the first tick after startup, re-entering the
-    /// k-block stall.
-    #[test]
-    fn test_recent_tip_syncing_haa_loss_suppressed() {
-        // Start in Syncing (recent tip path).
-        let marker = "/tmp/gsm_t757f.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
+    fn config_at(marker: &std::path::Path) -> GsmConfig {
+        GsmConfig {
             min_active_blp: 5,
             max_caught_up_age_secs: 600,
             min_caught_up_dwell_secs: 0,
             anti_thundering_herd_max_secs: 0,
             gdd_rate_limit_ms: 100,
             security_param_k: 2160,
-            marker_path: PathBuf::from(marker),
-            syncing_startup_threshold_secs: 129_600,
-        };
-        // Tip age 7 200 s — node started in Syncing via recent-tip path.
-        let mut gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), Some(7_200));
-        gsm.set_jitter(0);
-        assert_eq!(
-            gsm.state(),
-            GenesisSyncState::Syncing,
-            "should start Syncing"
-        );
-
-        // First evaluate: active_blp=0, tip still recent (7 300 s < 129 600 s).
-        // Must NOT regress.
-        assert!(
-            gsm.evaluate(0, 100, 7_300).is_none(),
-            "HAA lost but tip recent — must stay Syncing"
-        );
-        assert_eq!(gsm.state(), GenesisSyncState::Syncing);
-
-        // Repeated ticks with active_blp=0, tip still recent.
-        assert!(gsm.evaluate(0, 200, 10_000).is_none());
-        assert!(gsm.evaluate(0, 300, 50_000).is_none());
-        assert_eq!(gsm.state(), GenesisSyncState::Syncing);
-        let _ = std::fs::remove_file(marker);
+            marker_path: marker.to_path_buf(),
+            ..Default::default()
+        }
     }
 
-    /// Once the tip goes stale (age ≥ syncing_startup_threshold_secs) while
-    /// HAA is still unmet, the node MUST regress to PreSyncing — this is the
-    /// from-genesis cold-start scenario where real HAA protection is required.
+    /// `if not wasCaughtUp then pure PreSyncing` (GSM.hs L195-197): without
+    /// the marker the tip's age is not looked at.
+    ///
+    /// Before: a tip younger than 36 h started in Syncing.
     #[test]
-    fn test_syncing_haa_loss_with_stale_tip_regresses() {
-        let marker = "/tmp/gsm_t757g.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
-            min_active_blp: 5,
-            max_caught_up_age_secs: 600,
-            min_caught_up_dwell_secs: 0,
-            anti_thundering_herd_max_secs: 0,
-            gdd_rate_limit_ms: 100,
-            security_param_k: 2160,
-            marker_path: PathBuf::from(marker),
-            syncing_startup_threshold_secs: 129_600,
-        };
-        // Start in Syncing via recent-tip path.
-        let mut gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), Some(7_200));
-        gsm.set_jitter(0);
-        assert_eq!(gsm.state(), GenesisSyncState::Syncing);
+    fn without_the_marker_the_gsm_starts_in_presyncing_whatever_the_tip_age() {
+        let dir = tempfile::tempdir().unwrap();
+        for age in [Some(0), Some(100), Some(7_200), Some(200_000), None] {
+            let gsm = GenesisStateMachine::new(
+                config_at(&dir.path().join("m")),
+                true,
+                PeerStateRegistry::new(),
+                age,
+            );
+            assert_eq!(gsm.state(), GenesisSyncState::PreSyncing, "tip age {age:?}");
+        }
+    }
 
-        // Tip goes stale AND HAA is lost → must regress.
-        let result = gsm.evaluate(0, 100, 130_000); // age > threshold
+    /// `if limit <= now then Already` (GSM.hs L499-502): a tip exactly
+    /// `maxCaughtUpAge` old is too old, and the marker is removed (L205-207).
+    ///
+    /// Before: the marker was trusted at exactly the limit.
+    #[test]
+    fn a_marker_with_a_tip_exactly_at_the_age_limit_is_too_old() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        for (age, want) in [
+            (599, GenesisSyncState::CaughtUp),
+            (600, GenesisSyncState::PreSyncing),
+            (601, GenesisSyncState::PreSyncing),
+        ] {
+            std::fs::write(&marker, "").unwrap();
+            let gsm = GenesisStateMachine::new(
+                config_at(&marker),
+                true,
+                PeerStateRegistry::new(),
+                Some(age),
+            );
+            assert_eq!(gsm.state(), want, "tip age {age}");
+            assert_eq!(marker.exists(), want == GenesisSyncState::CaughtUp);
+        }
+    }
+
+    // ── Syncing (`enterSyncing'`, GSM.hs L290-315) ───────────────────────
+
+    /// `(Nothing <$ blockWhileHonestAvailabilityAssumption) `orElse` ...`
+    /// (GSM.hs L294-304): losing the HAA takes Syncing to PreSyncing at once,
+    /// however recent the tip.
+    ///
+    /// Before: the GSM stayed in Syncing while the tip was under 36 h old.
+    #[test]
+    fn haa_loss_in_syncing_goes_to_presyncing_whatever_the_tip_age() {
+        let dir = tempfile::tempdir().unwrap();
+        for age in [0, 100, 7_300, 129_599, 200_000] {
+            let mut gsm = GenesisStateMachine::new(
+                config_at(&dir.path().join("m")),
+                true,
+                PeerStateRegistry::new(),
+                None,
+            );
+            assert_eq!(gsm.evaluate(5, 100, age), Some(GenesisSyncState::Syncing));
+            assert_eq!(
+                gsm.evaluate(4, 100, age),
+                Some(GenesisSyncState::PreSyncing),
+                "tip age {age}"
+            );
+        }
+    }
+
+    /// The same `orElse`: when the HAA is lost and the node is caught up in
+    /// the same step, the HAA loss is the one taken.
+    #[test]
+    fn haa_loss_wins_over_caught_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let registry = PeerStateRegistry::new();
+        let mut gsm = GenesisStateMachine::new(config_at(&marker), true, registry.clone(), None);
+        gsm.evaluate(5, 100, 10);
+        add_idling_peer(&registry, 1, 90);
+        assert_eq!(gsm.evaluate(4, 100, 10), Some(GenesisSyncState::PreSyncing));
+        assert!(!marker.exists());
+    }
+
+    // ── CaughtUp (`enterCaughtUp'`, `blockWhileCaughtUp`, L271-279, L317-375) ─
+
+    /// A GSM that starts in CaughtUp enters `enterCaughtUp'` directly (L261-264);
+    /// `threadDelay minCaughtUpDuration` is only on the way in from Syncing
+    /// (L305-315). So it leaves as soon as its tip is too old.
+    ///
+    /// Before: it stayed for the minimum duration, on a stale tip.
+    #[test]
+    fn started_in_caught_up_there_is_no_minimum_stay() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        std::fs::write(&marker, "").unwrap();
+        let config = GsmConfig {
+            min_caught_up_dwell_secs: 10_000,
+            ..config_at(&marker)
+        };
+        let mut gsm = GenesisStateMachine::new(config, true, PeerStateRegistry::new(), Some(590));
+        gsm.set_jitter(0);
+        assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
+        assert!(gsm.evaluate(5, 100, 599).is_none());
         assert_eq!(
-            result,
-            Some(GenesisSyncState::PreSyncing),
-            "HAA lost AND tip stale must regress to PreSyncing"
+            gsm.evaluate(5, 100, 601),
+            Some(GenesisSyncState::PreSyncing)
         );
-        assert_eq!(gsm.state(), GenesisSyncState::PreSyncing);
-        let _ = std::fs::remove_file(marker);
+        assert!(!marker.exists(), "setCaughtUpPersistentMark False (L275)");
+    }
+
+    /// `registerDelay (dur + bonus)` (L358-359): the selection seen young is
+    /// left once it is `maxCaughtUpAge + bonus` old, and the limit itself is
+    /// already too old.
+    ///
+    /// Before: one second later.
+    #[test]
+    fn a_selection_seen_young_is_left_at_the_limit_plus_the_bonus() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        std::fs::write(&marker, "").unwrap();
+        let mut gsm =
+            GenesisStateMachine::new(config_at(&marker), true, PeerStateRegistry::new(), Some(10));
+        gsm.set_jitter(50);
+        assert!(gsm.evaluate(5, 100, 10).is_none());
+        assert!(gsm.evaluate(5, 100, 600).is_none(), "inside the bonus");
+        assert!(gsm.evaluate(5, 100, 649).is_none(), "inside the bonus");
+        assert_eq!(
+            gsm.evaluate(5, 100, 650),
+            Some(GenesisSyncState::PreSyncing)
+        );
+    }
+
+    /// `Just Already -> pure $ GsmEventLeaveCaughtUp` (L355-357): a selection
+    /// that is too old when it is first looked at is left at once, without the
+    /// bonus. Entering CaughtUp does not look at the age (L377-407), so a node
+    /// whose peers are all idle on an old chain enters and leaves.
+    ///
+    /// Before: the bonus was added there too.
+    #[test]
+    fn a_selection_already_too_old_when_first_seen_is_left_without_the_bonus() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PeerStateRegistry::new();
+        add_idling_peer(&registry, 1, 90);
+        let mut gsm =
+            GenesisStateMachine::new(config_at(&dir.path().join("m")), true, registry, None);
+        gsm.set_jitter(300);
+        gsm.evaluate(5, 100, 700);
+        assert_eq!(gsm.evaluate(5, 100, 700), Some(GenesisSyncState::CaughtUp));
+        assert_eq!(
+            gsm.evaluate(5, 100, 700),
+            Some(GenesisSyncState::PreSyncing)
+        );
+    }
+
+    /// `blockWhileCaughtUpHelper bonus selection'` (L375): a new selection seen
+    /// young starts a new wait for its own age, with the bonus this stay drew.
+    #[test]
+    fn a_new_selection_in_caught_up_restarts_the_limit_with_the_same_bonus() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        std::fs::write(&marker, "").unwrap();
+        let mut gsm =
+            GenesisStateMachine::new(config_at(&marker), true, PeerStateRegistry::new(), Some(10));
+        gsm.set_jitter(50);
+        assert!(gsm.evaluate(5, 100, 10).is_none());
+        assert!(gsm.evaluate(5, 100, 640).is_none(), "inside the bonus");
+        // A second draw would give another bonus.
+        gsm.set_jitter(200);
+        assert!(gsm.evaluate(5, 101, 20).is_none(), "a new, young selection");
+        assert!(gsm.evaluate(5, 101, 649).is_none(), "inside the bonus");
+        assert_eq!(
+            gsm.evaluate(5, 101, 650),
+            Some(GenesisSyncState::PreSyncing)
+        );
+    }
+
+    /// The same step with `Just Already` (L355-357): a new selection that is
+    /// already too old is left at once, however long the bonus.
+    #[test]
+    fn a_new_selection_already_too_old_leaves_caught_up_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        std::fs::write(&marker, "").unwrap();
+        let mut gsm =
+            GenesisStateMachine::new(config_at(&marker), true, PeerStateRegistry::new(), Some(10));
+        gsm.set_jitter(300);
+        assert!(gsm.evaluate(5, 100, 10).is_none());
+        assert_eq!(
+            gsm.evaluate(5, 101, 600),
+            Some(GenesisSyncState::PreSyncing)
+        );
+    }
+
+    /// `threadDelay minCaughtUpDuration` (L310-313) holds a stale selection for
+    /// that long after Syncing, and no longer.
+    #[test]
+    fn once_the_minimum_stay_has_passed_a_stale_selection_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PeerStateRegistry::new();
+        add_idling_peer(&registry, 1, 90);
+        let config = GsmConfig {
+            min_caught_up_dwell_secs: 5,
+            ..config_at(&dir.path().join("m"))
+        };
+        let mut gsm = GenesisStateMachine::new(config, true, registry, None);
+        gsm.set_jitter(0);
+        gsm.evaluate(5, 100, 700);
+        assert_eq!(gsm.evaluate(5, 100, 700), Some(GenesisSyncState::CaughtUp));
+        assert!(gsm.evaluate(5, 100, 700).is_none(), "the minimum stay");
+        gsm.min_stay_since = Instant::now().checked_sub(Duration::from_secs(6));
+        assert!(gsm.min_stay_since.is_some());
+        assert_eq!(
+            gsm.evaluate(5, 100, 700),
+            Some(GenesisSyncState::PreSyncing)
+        );
     }
 
     /// PRAOS mode: `evaluate()` must be a no-op regardless of active_blp or
     /// tip age — enabled=false means genesis constraints are off entirely.
     #[test]
     fn test_praos_evaluate_noop_with_recent_tip() {
-        let marker = "/tmp/gsm_t757h.marker";
-        let _ = std::fs::remove_file(marker);
-        let config = GsmConfig {
-            min_active_blp: 5,
-            max_caught_up_age_secs: 600,
-            min_caught_up_dwell_secs: 0,
-            anti_thundering_herd_max_secs: 0,
-            gdd_rate_limit_ms: 100,
-            security_param_k: 2160,
-            marker_path: PathBuf::from(marker),
-            syncing_startup_threshold_secs: 129_600,
-        };
-        // Praos mode (enabled=false) — always starts CaughtUp, evaluate is inert.
-        let mut gsm = GenesisStateMachine::new(config, false, PeerStateRegistry::new(), Some(100));
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let mut gsm = GenesisStateMachine::new(
+            config_at(&marker),
+            false,
+            PeerStateRegistry::new(),
+            Some(100),
+        );
         assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
         assert!(gsm.evaluate(0, 0, 100).is_none(), "praos: evaluate noop");
         assert!(
@@ -1503,27 +1567,28 @@ mod tests {
             "praos: evaluate noop even with stale tip"
         );
         assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
-        assert!(
-            !PathBuf::from(marker).exists(),
-            "praos: marker never written"
-        );
+        assert!(!marker.exists(), "praos: marker never written");
     }
 
     #[test]
     fn test_disabled_mode_is_inert() {
-        let (mut gsm, _reg) = make_gsm(false, "/tmp/gsm_t9.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let (mut gsm, _reg) = make_gsm(false, &marker);
         assert_eq!(gsm.state(), GenesisSyncState::CaughtUp);
         assert!(gsm.evaluate(0, 0, 99_999).is_none());
         assert_eq!(gsm.compute_loe_slot(), None);
         // Marker never written in praos mode.
-        assert!(!PathBuf::from("/tmp/gsm_t9.marker").exists());
+        assert!(!marker.exists());
     }
 
     // ── LoE metric view ──────────────────────────────────────────────────
 
     #[test]
     fn test_loe_slot_metric_per_state() {
-        let (mut gsm, reg) = make_gsm(true, "/tmp/gsm_t10.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let (mut gsm, reg) = make_gsm(true, &marker);
         assert_eq!(gsm.compute_loe_slot(), Some(0), "PreSyncing pins 0");
         gsm.evaluate(5, 100, 9_999);
         gsm.set_loe_tip_slot(1234);
@@ -1531,13 +1596,11 @@ mod tests {
         add_idling_peer(&reg, 1, 50);
         gsm.evaluate(5, 100, 10);
         assert_eq!(gsm.compute_loe_slot(), None, "CaughtUp unconstrained");
-        let _ = std::fs::remove_file("/tmp/gsm_t10.marker");
     }
 
     // ── CSJ objection gate ───────────────────────────────────────────────
 
-    fn make_syncing_gsm(marker: &str) -> GenesisStateMachine {
-        let _ = std::fs::remove_file(marker);
+    fn make_syncing_gsm(marker: &std::path::Path) -> GenesisStateMachine {
         let config = GsmConfig {
             min_active_blp: 1,
             max_caught_up_age_secs: 600,
@@ -1545,7 +1608,7 @@ mod tests {
             anti_thundering_herd_max_secs: 0,
             gdd_rate_limit_ms: 100,
             security_param_k: 2160,
-            marker_path: PathBuf::from(marker),
+            marker_path: marker.to_path_buf(),
             ..Default::default()
         };
         let registry = PeerStateRegistry::new();
@@ -1560,26 +1623,28 @@ mod tests {
 
     #[test]
     fn test_csj_objection_blocks_caught_up() {
-        let mut gsm = make_syncing_gsm("/tmp/gsm_t11.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let mut gsm = make_syncing_gsm(&marker);
         gsm.raise_objection(taddr(1));
         assert!(!gsm.csj_gate_satisfied());
         assert!(gsm.evaluate(5, 100, 10).is_none(), "objection blocks");
         gsm.resolve_objection(&taddr(1), CsjObjectionOutcome::DynamoWins);
         assert!(gsm.csj_gate_satisfied());
         assert_eq!(gsm.evaluate(5, 100, 10), Some(GenesisSyncState::CaughtUp));
-        let _ = std::fs::remove_file("/tmp/gsm_t11.marker");
     }
 
     #[test]
     fn test_csj_multiple_objections_all_must_resolve() {
-        let mut gsm = make_syncing_gsm("/tmp/gsm_t12.marker");
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("m");
+        let mut gsm = make_syncing_gsm(&marker);
         gsm.raise_objection(taddr(1));
         gsm.raise_objection(taddr(2));
         gsm.resolve_objection(&taddr(1), CsjObjectionOutcome::ObjectorWins);
         assert!(!gsm.csj_gate_satisfied());
         gsm.resolve_objection(&taddr(2), CsjObjectionOutcome::DynamoWins);
         assert!(gsm.csj_gate_satisfied());
-        let _ = std::fs::remove_file("/tmp/gsm_t12.marker");
     }
 
     // ── Actor integration (governor: LoE publication + GDD kills) ───────
@@ -1596,12 +1661,28 @@ mod tests {
         action_rx: mpsc::Receiver<GddAction>,
         registry: Arc<PeerStateRegistry>,
         loe: Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
+        reselect: Arc<ReselectSignal>,
         _tmp: tempfile::TempDir,
     }
 
     fn spawn_actor(enabled: bool, min_blp: usize, k: u64) -> ActorHarness {
+        spawn_actor_with(enabled, min_blp, k, true, false)
+    }
+
+    /// `marker`: a caught-up marker is there, so the actor starts in CaughtUp
+    /// (the tip's age is not given).
+    fn spawn_actor_with(
+        enabled: bool,
+        min_blp: usize,
+        k: u64,
+        loe_and_gdd_enabled: bool,
+        marker_there: bool,
+    ) -> ActorHarness {
         let tmp = tempfile::tempdir().expect("tempdir");
         let marker = tmp.path().join("caught_up.marker");
+        if marker_there {
+            std::fs::write(&marker, "caught_up").expect("write the marker");
+        }
         let config = GsmConfig {
             min_active_blp: min_blp,
             max_caught_up_age_secs: 600,
@@ -1610,7 +1691,7 @@ mod tests {
             gdd_rate_limit_ms: 20, // fast ticks for tests
             security_param_k: k,
             marker_path: marker,
-            ..Default::default()
+            loe_and_gdd_enabled,
         };
         let registry = PeerStateRegistry::new();
         let chain_db = Arc::new(tokio::sync::RwLock::new(
@@ -1628,6 +1709,7 @@ mod tests {
         let loe = Arc::new(arc_swap::ArcSwap::from_pointee(
             dugite_consensus::loe::LoeState::Disabled,
         ));
+        let reselect = Arc::new(ReselectSignal::default());
         let (event_tx, event_rx) = mpsc::channel(256);
         let (snapshot_tx, snapshot_rx) = watch::channel(GsmSnapshot {
             state: GenesisSyncState::PreSyncing,
@@ -1641,6 +1723,7 @@ mod tests {
             chain_db,
             era_history,
             loe.clone(),
+            reselect.clone(),
             None,
             event_rx,
             snapshot_tx,
@@ -1652,6 +1735,7 @@ mod tests {
             action_rx,
             registry,
             loe,
+            reselect,
             _tmp: tmp,
         }
     }
@@ -1661,6 +1745,7 @@ mod tests {
             .send(GsmEvent::SyncStatus {
                 active_blp_count: 5,
                 selection_block_no: 0,
+                selection_hash: None,
                 tip_age_secs: 9_999,
             })
             .await
@@ -1707,22 +1792,55 @@ mod tests {
         }
     }
 
+    /// `sharedCandidatePrefix` of no candidates is `stripCommonPrefix
+    /// sharedAnchor []`, the empty fragment at the current chain's anchor, the
+    /// immutable tip (`Genesis/Governor.hs` L294-311).
+    ///
+    /// Before: a separate `SelectionTip` value.
     #[tokio::test(start_paused = true)]
-    async fn test_actor_syncing_zero_peers_publishes_selection_tip() {
+    async fn syncing_with_no_peers_publishes_the_empty_fragment_at_the_immutable_tip() {
         let h = spawn_actor(true, 1, 10);
         drive_to_syncing(&h).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match &**h.loe.load() {
+            dugite_consensus::loe::LoeState::Fragment { anchor, entries, k } => {
+                assert_eq!(*anchor, None, "nothing is immutable: Origin");
+                assert!(entries.is_empty());
+                assert_eq!(*k, 10);
+            }
+            other => panic!("expected the empty fragment, got {other:?}"),
+        }
+    }
+
+    /// Chain selection reads the LoE through the GSM state (`setGetLoEFragment`,
+    /// `Node/Genesis.hs` L260-278), so whoever sees CaughtUp selects with the
+    /// LoE disabled, the reprocess that state triggers included
+    /// (`Genesis/Governor.hs` L172-174).
+    ///
+    /// Before: the snapshot went out first and the LoE up to one governor tick
+    /// later, so that reprocess ran under Syncing's LoE.
+    #[tokio::test(start_paused = true)]
+    async fn the_loe_is_already_off_when_caught_up_is_published() {
+        let h = spawn_actor(true, 1, 10);
+        drive_to_syncing(&h).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!h.loe.load().is_disabled(), "Syncing: the LoE is on");
+        add_idling_peer(&h.registry, 9, 50);
+        let mut rx = h.snapshot_rx.clone();
+        rx.borrow_and_update();
         h.event_tx
-            .send(GsmEvent::PeerActive { addr: taddr(1) })
+            .send(GsmEvent::SyncStatus {
+                active_blp_count: 5,
+                selection_block_no: 1_000,
+                selection_hash: None,
+                tip_age_secs: 10,
+            })
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(
-            matches!(
-                &**h.loe.load(),
-                dugite_consensus::loe::LoeState::SelectionTip { k: 10 }
-            ),
-            "zero peers: LoE = selection (constraint effectively lifted)"
-        );
+        while rx.borrow_and_update().state != GenesisSyncState::CaughtUp {
+            rx.changed().await.unwrap();
+        }
+        assert!(h.loe.load().is_disabled());
     }
 
     #[tokio::test(start_paused = true)]
@@ -1794,6 +1912,7 @@ mod tests {
             .send(GsmEvent::SyncStatus {
                 active_blp_count: 5,
                 selection_block_no: 1_000,
+                selection_hash: None,
                 tip_age_secs: 10,
             })
             .await
@@ -1833,6 +1952,7 @@ mod tests {
             .send(GsmEvent::SyncStatus {
                 active_blp_count: 5,
                 selection_block_no: 1_000,
+                selection_hash: None,
                 tip_age_secs: 10,
             })
             .await
@@ -1851,6 +1971,7 @@ mod tests {
             .send(GsmEvent::SyncStatus {
                 active_blp_count: 5,
                 selection_block_no: 1_000,
+                selection_hash: None,
                 tip_age_secs: 10,
             })
             .await
@@ -1866,6 +1987,150 @@ mod tests {
         })
         .await
         .expect("CaughtUp after objection resolution");
+    }
+
+    // ── Re-triggered chain selection (`gddWatcher`, Genesis/Governor.hs L167-188) ─
+
+    async fn wake(h: &ActorHarness) {
+        h.event_tx
+            .send(GsmEvent::PeerActive { addr: taddr(1) })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    fn entry(slot: u64, hash: u8, block_no: u64) -> FragEntry {
+        FragEntry {
+            slot,
+            hash: h2(hash),
+            block_no,
+        }
+    }
+
+    /// `when (AF.headHash oldLoEFrag /= AF.headHash loeFrag) $
+    /// triggerChainSelectionAsync` (L180-184): the head's hash decides, so a
+    /// new head at the old head's slot re-triggers, and the same head does not
+    /// even though the LoE is published again.
+    #[tokio::test(start_paused = true)]
+    async fn in_syncing_a_new_loe_head_requests_a_reselection_even_at_the_same_slot() {
+        let h = spawn_actor(true, 1, 10);
+        drive_to_syncing(&h).await;
+        let peer = h.registry.register(taddr(1), FragAnchor::Origin);
+        wake(&h).await;
+        assert!(
+            !h.reselect.take(),
+            "the head is still genesis, where `varLoEFragment` starts"
+        );
+
+        peer.on_roll_forward(entry(5, 0xaa, 1));
+        wake(&h).await;
+        assert!(h.reselect.take(), "genesis to the block at slot 5");
+
+        let published = h.loe.load_full();
+        wake(&h).await;
+        assert!(
+            !Arc::ptr_eq(&published, &h.loe.load_full()),
+            "the governor ran again"
+        );
+        assert!(!h.reselect.take(), "the same head");
+
+        // The peer goes; another one is on a different block of the same slot.
+        h.registry.deregister(&taddr(1));
+        h.registry
+            .register(taddr(2), FragAnchor::Origin)
+            .on_roll_forward(entry(5, 0xbb, 1));
+        wake(&h).await;
+        assert_eq!(
+            h.loe.load().fragment_tip().map(|p| (p.slot, p.hash)),
+            Some((5, h2(0xbb)))
+        );
+        assert!(h.reselect.take(), "another block at the same slot");
+    }
+
+    /// `GSM.PreSyncing -> pure ()` (L171): nothing is re-triggered, on the way
+    /// in or in it.
+    #[tokio::test(start_paused = true)]
+    async fn in_presyncing_no_reselection_is_requested() {
+        let h = spawn_actor(true, 5, 10);
+        h.registry
+            .register(taddr(1), FragAnchor::Origin)
+            .on_roll_forward(entry(5, 0xaa, 1));
+        wake(&h).await;
+        assert_eq!(h.snapshot_rx.borrow().state, GenesisSyncState::PreSyncing);
+        assert!(!h.reselect.take());
+    }
+
+    /// `GSM.CaughtUp -> triggerChainSelectionAsync` (L172-174), on entry and,
+    /// as the watcher's initial fingerprint is `Nothing` (L123), at startup.
+    /// The LoE is disabled by then.
+    #[tokio::test(start_paused = true)]
+    async fn caught_up_requests_a_reselection_at_startup_and_on_entry() {
+        let h = spawn_actor_with(true, 1, 10, true, true);
+        h.reselect.requested().await;
+        assert_eq!(h.snapshot_rx.borrow().state, GenesisSyncState::CaughtUp);
+        assert!(h.loe.load().is_disabled());
+
+        let h = spawn_actor(true, 1, 10);
+        drive_to_syncing(&h).await;
+        // Idle with an empty fragment: the LoE's head stays at genesis.
+        h.registry
+            .register(taddr(9), FragAnchor::Origin)
+            .on_await_reply();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!h.reselect.take());
+        h.event_tx
+            .send(GsmEvent::SyncStatus {
+                active_blp_count: 5,
+                selection_block_no: 1_000,
+                selection_hash: None,
+                tip_age_secs: 10,
+            })
+            .await
+            .unwrap();
+        h.reselect.requested().await;
+        assert_eq!(h.snapshot_rx.borrow().state, GenesisSyncState::CaughtUp);
+        assert!(h.loe.load().is_disabled());
+    }
+
+    /// `LoEAndGDDDisabled -> pure ()` (`NodeKernel.hs` L347-348): the states go
+    /// on, the LoE stays off and nothing is re-triggered.
+    #[tokio::test(start_paused = true)]
+    async fn with_the_loe_and_gdd_off_the_governor_does_nothing() {
+        let h = spawn_actor_with(true, 1, 10, false, false);
+        drive_to_syncing(&h).await;
+        h.registry
+            .register(taddr(1), FragAnchor::Origin)
+            .on_roll_forward(entry(5, 0xaa, 1));
+        wake(&h).await;
+        assert!(h.loe.load().is_disabled());
+        assert!(!h.reselect.take());
+    }
+
+    /// `bonus <- uniformR (0, 300)` is drawn by `blockWhileCaughtUp`
+    /// (GSM.hs L320-338), once for each stay in CaughtUp.
+    ///
+    /// Before: once for the life of the process.
+    #[test]
+    fn the_bonus_is_drawn_again_for_each_stay_in_caught_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = PeerStateRegistry::new();
+        add_idling_peer(&registry, 1, 90);
+        let config = GsmConfig {
+            anti_thundering_herd_max_secs: 300,
+            ..config_at(&dir.path().join("m"))
+        };
+        let mut gsm = GenesisStateMachine::new(config, true, registry, None);
+        let mut left_at = HashSet::new();
+        for _ in 0..32 {
+            gsm.evaluate(5, 100, 10);
+            assert_eq!(gsm.evaluate(5, 100, 10), Some(GenesisSyncState::CaughtUp));
+            assert!(gsm.evaluate(5, 100, 10).is_none());
+            let age = (600..=900)
+                .find(|age| gsm.evaluate(5, 100, *age).is_some())
+                .expect("left at the latest at the limit plus 300 s");
+            left_at.insert(age);
+        }
+        assert!(left_at.len() > 1, "always left at {left_at:?}");
     }
 
     fn h2(b: u8) -> [u8; 32] {

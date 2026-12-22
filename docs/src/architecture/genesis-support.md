@@ -27,31 +27,42 @@ When not enabled (the default `praos` mode), the GSM immediately enters `CaughtU
 
 ```mermaid
 stateDiagram-v2
-    [*] --> PreSyncing: no marker, tip stale
-    [*] --> Syncing: no marker, tip recent (dugite ext.)
+    [*] --> PreSyncing: no marker
     [*] --> CaughtUp: marker file present, tip fresh
     [*] --> PreSyncing: marker present but tip too old (marker deleted)
     PreSyncing --> Syncing: HAA satisfied
-    Syncing --> CaughtUp: all peers idle + tip fresh
+    Syncing --> PreSyncing: HAA lost
+    Syncing --> CaughtUp: at least one peer, all idle, none with a better chain
     CaughtUp --> PreSyncing: tip becomes stale
 ```
 
-A `caught_up.marker` file is written to the database directory when the node reaches `CaughtUp`, enabling fast restart without re-evaluating the Genesis bootstrap. The startup state is chosen from the marker's presence and the current tip's age (mirroring Haskell's `initializationGsmState`):
+The transitions are those of cardano-node 11.2.4 (`Node/GSM.hs` in ouroboros-consensus 5.5.0.0):
+
+- Losing the HAA takes the node from `Syncing` back to `PreSyncing` at once, however recent its tip,
+  and comes first when the node is caught up at the same moment.
+- `CaughtUp` is entered whatever the tip's age, but never without a peer.
+- After entering `CaughtUp` from `Syncing` the node stays there for at least 20 minutes. After that
+  it leaves once its tip is 20 minutes old plus a random 0 to 300 seconds (drawn for each stay), or
+  at once if the tip was already 20 minutes old when first looked at.
+
+A `caught_up.marker` file is written to the database directory when the node reaches `CaughtUp` and
+removed when it leaves. The startup state is chosen from the marker and the age of the current tip
+(for an empty chain, the time since the system start), as in Haskell's `initializationGsmState`:
 
 | Marker | Tip age at startup | Initial state |
 |--------|---------------------|----------------|
-| Absent | Unknown, or >= the stability-window threshold | `PreSyncing` |
-| Absent | Recent (< threshold) | `Syncing` — **dugite extension** (see below) |
-| Present | Young enough | `CaughtUp` |
-| Present | Too old | `PreSyncing`, and the marker is deleted |
+| Absent | Any | `PreSyncing` |
+| Present | Under 20 minutes | `CaughtUp` |
+| Present | 20 minutes or more | `PreSyncing`, and the marker is deleted |
 
-The "absent marker + recent tip → `Syncing`" row does not exist in Haskell, where an absent
-marker always starts in `PreSyncing`. Haskell avoids the resulting stall by requiring a
-`peerSnapshotFile` in the topology so big-ledger peers are known at once; dugite adds this
-startup shortcut instead, for deployments (e.g. fresh Mithril-snapshot bootstraps) without a peer
-snapshot file — without it, a node that is already near the live tip (its chain already certified
-by the Mithril certificate chain) would otherwise wait through a full HAA bootstrap it doesn't
-need, and could stall for k blocks in the interim.
+In `PreSyncing` the node selects at most k blocks past its immutable tip. A node started from a
+Mithril snapshot in Genesis mode has no marker, so it stops there until the HAA holds, as
+cardano-node does. Give such a node ledger peers and a recent `peerSnapshotFile`, so that it finds
+big ledger peers at once, or run it in the default `praos` mode.
+
+Blocks the Limit on Eagerness keeps from being selected stay stored. Chain selection looks at them
+again when the head of the LoE fragment changes in `Syncing`, and when the node starts in or enters
+`CaughtUp`, where the LoE is off.
 
 ### The Historical Availability Assumption (HAA) in detail
 

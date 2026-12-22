@@ -24,11 +24,9 @@
 //! - GSM PreSyncing → `Fragment` with empty entries anchored at the immutable
 //!   tip (selection may still extend up to k past the anchor — PreSyncing is
 //!   NOT a total freeze).
-//! - GSM Syncing → `Fragment` (live shared candidate prefix); with ZERO
-//!   eligible peers `sharedCandidatePrefix` degenerates to the current
-//!   selection, expressed here as [`LoeState::SelectionTip`] (full k-block
-//!   freedom past the selection tip — "losing all peers effectively disables
-//!   the LoE constraint until new peers connect").
+//! - GSM Syncing → `Fragment` (live shared candidate prefix); with no peers it
+//!   is the empty fragment at the immutable tip (`stripCommonPrefix` of no
+//!   fragments, `Genesis/Governor.hs` L294-311), PreSyncing's.
 
 /// A `(slot, header-hash)` chain point on the LoE fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,13 +41,6 @@ pub enum LoeState {
     /// LoE disabled — selection behaves exactly as Praos (`trimToLoE
     /// LoEDisabled diff = diff`).
     Disabled,
-    /// Degenerate Syncing state with no eligible candidate fragments: the
-    /// LoE fragment equals the current selection, so any candidate may
-    /// extend at most `k` blocks past its intersection with the selection.
-    SelectionTip {
-        /// Security parameter `k` — max blocks past the LoE tip.
-        k: u64,
-    },
     /// A real LoE fragment anchored at the immutable tip.
     Fragment {
         /// The immutable tip the fragment is anchored at (`None` = Origin).
@@ -66,7 +57,7 @@ pub enum LoeState {
 impl LoeState {
     /// The LoE tip point: last fragment entry, or the anchor.
     /// `None` means the tip is Origin (fresh chain) or the LoE is
-    /// disabled/selection-shaped (no concrete point).
+    /// disabled.
     pub fn fragment_tip(&self) -> Option<LoePoint> {
         match self {
             LoeState::Fragment {
