@@ -511,7 +511,7 @@ mod tests {
         entry
     }
 
-    fn replayed(log: &[u8]) -> Vec<WalOp> {
+    fn replay_bytes(log: &[u8]) -> Vec<WalOp> {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("wal-000001.log"), log).unwrap();
         replay_wal(dir.path()).unwrap()
@@ -537,7 +537,7 @@ mod tests {
                 "{len}: the format is the old one"
             );
 
-            let ops = replayed(&written);
+            let ops = replay_bytes(&written);
             assert_eq!(ops.len(), 3, "{len}");
             for op in &ops[..2] {
                 let WalOp::Insert(k, v) = op else {
@@ -553,9 +553,13 @@ mod tests {
     /// The stored length is still a check: an entry it does not fit is damage.
     #[test]
     fn test_wal_refuses_a_value_that_does_not_fit_its_stored_length() {
-        assert_eq!(replayed(&old_insert(&[5; 300], 300)).len(), 1, "control");
+        assert_eq!(
+            replay_bytes(&old_insert(&[5; 300], 300)).len(),
+            1,
+            "control"
+        );
         for stored in [0, 299, 301] {
-            assert!(replayed(&old_insert(&[5; 300], stored)).is_empty());
+            assert!(replay_bytes(&old_insert(&[5; 300], stored)).is_empty());
         }
     }
 
