@@ -50,7 +50,7 @@ use crate::codec::Point;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
 use crate::protocol::CBOR_TAG_EMBEDDED;
-use crate::BlockProvider;
+use crate::{BlockLookupError, BlockProvider};
 
 use super::{decode_message, encode_message, BlockFetchMessage, TAG_BLOCK};
 
@@ -75,6 +75,21 @@ pub const MAX_BLOCKS_PER_BATCH: usize = 2000;
 /// 50-block lock chunk so the chunked-lock optimisation (which keeps
 /// `get_blocks_in_range` off the per-block `blocking_read` path) is preserved.
 pub const STREAM_CHUNK: usize = 200;
+
+/// The end of a session over a range that we cannot read.
+fn unreadable(from_slot: u64, to_slot: u64, source: BlockLookupError) -> ProtocolError {
+    tracing::error!(
+        from_slot,
+        to_slot,
+        error = %source,
+        "blockfetch server: cannot read the requested range of the local chain; ending \
+         the session"
+    );
+    ProtocolError::LocalBlockUnreadable {
+        protocol: "BlockFetch",
+        source,
+    }
+}
 
 /// BlockFetch server that serves block ranges to peers.
 pub struct BlockFetchServer;
@@ -237,9 +252,14 @@ impl BlockFetchServer {
         // of ours with another slot is not a block we have.
         // Asked before anything is read, which spares the reads, and again after
         // the first blocks are read: a switch in between shows.
-        let end_is_on_chain =
-            || to_hash.is_none_or(|h| block_provider.canonical_point_slot(&h) == Some(to_slot));
-        if !end_is_on_chain() {
+        // An index that cannot be read says nothing about the chain, so it is not
+        // `MsgNoBlocks`: `ChainDB.stream` throws, which ends the connection.
+        let end_is_on_chain = || match to_hash.map(|h| block_provider.canonical_point_slot(&h)) {
+            None => Ok(true),
+            Some(Ok(slot)) => Ok(slot == Some(to_slot)),
+            Some(Err(source)) => Err(unreadable(to_slot, to_slot, source)),
+        };
+        if !end_is_on_chain()? {
             let no_blocks = encode_message(&BlockFetchMessage::MsgNoBlocks);
             channel.send(no_blocks).await.map_err(ProtocolError::from)?;
             return Ok(());
@@ -260,24 +280,12 @@ impl BlockFetchServer {
         'chunks: loop {
             let chunk = block_provider
                 .get_blocks_in_range(cursor_slot, to_slot, chunk_size)
-                .map_err(|source| {
-                    tracing::error!(
-                        from_slot = cursor_slot,
-                        to_slot,
-                        error = %source,
-                        "blockfetch server: cannot read the requested range of the local \
-                         chain; ending the session"
-                    );
-                    ProtocolError::LocalBlockUnreadable {
-                        protocol: "BlockFetch",
-                        source,
-                    }
-                })?;
+                .map_err(|source| unreadable(cursor_slot, to_slot, source))?;
             if chunk.is_empty() {
                 break;
             }
             let full_chunk = chunk.len() >= chunk_size;
-            if !started && !end_is_on_chain() {
+            if !started && !end_is_on_chain()? {
                 break;
             }
             let last_slot = chunk.last().unwrap().0;
@@ -432,7 +440,7 @@ impl BlockFetchServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BlockLookupError, ServedBlock, TipInfo};
+    use crate::{ServedBlock, TipInfo};
     use bytes::Bytes;
     use minicbor::Decoder;
     use tokio::sync::mpsc;
@@ -483,9 +491,9 @@ mod tests {
                     block_number: 0,
                 })
         }
-        fn canonical_point_slot(&self, hash: &[u8; 32]) -> Option<u64> {
+        fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
             let block = self.blocks.iter().find(|(_, h, _)| h == hash);
-            block.map(|(slot, _, _)| *slot)
+            Ok(block.map(|(slot, _, _)| *slot))
         }
         fn get_next_block_after_slot(
             &self,
@@ -1041,14 +1049,17 @@ mod tests {
             let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
             if switched { &self.chain } else { &self.left }.has_block(hash)
         }
-        fn canonical_point_slot(&self, hash: &[u8; 32]) -> Option<u64> {
+        fn canonical_point_slot(&self, hash: &[u8; 32]) -> Result<Option<u64>, BlockLookupError> {
             let switched = self.switched.load(std::sync::atomic::Ordering::SeqCst);
             if switched { &self.chain } else { &self.left }.canonical_point_slot(hash)
         }
         fn get_tip(&self) -> TipInfo {
             self.chain.get_tip()
         }
-        fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        fn get_next_block_after_slot(
+            &self,
+            after_slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             self.switched
                 .store(true, std::sync::atomic::Ordering::SeqCst);
             self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
