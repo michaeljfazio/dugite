@@ -227,6 +227,16 @@ impl BlockFetchServer {
             Point::Origin => None,
         };
 
+        // We may have switched to another chain since we announced `to`. The
+        // blocks that we have between the two slots now are not the range the
+        // client asked for. cardano-node looks both ends up by hash and answers
+        // `MsgNoBlocks` ("The range is not in the ChainDB or it forks off more
+        // than @k@ blocks back", ouroboros-consensus 5.5.0.0
+        // `MiniProtocol/BlockFetch/Server.hs`). Unlike cardano-node we do not
+        // serve a range on a fork that we still have.
+        // Asked once, after the first blocks are read: a switch before that shows.
+        let end_is_on_chain = || to_hash.is_none_or(|h| block_provider.is_on_chain(&h));
+
         let mut cursor_slot = from_slot;
         // Hash of the last block emitted in the previous chunk. Because a slot
         // can hold two blocks (EBB + main) we advance the cursor by slot but
@@ -259,6 +269,9 @@ impl BlockFetchServer {
                 break;
             }
             let full_chunk = chunk.len() >= chunk_size;
+            if !started && !end_is_on_chain() {
+                break;
+            }
             let last_slot = chunk.last().unwrap().0;
             let last_hash = chunk.last().unwrap().1;
 
