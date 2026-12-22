@@ -380,7 +380,7 @@ async fn a_replay_that_panics_halts() {
     let raw = preprod_byron_era();
     let store_dir = tempfile::tempdir().unwrap();
     let mut ledger = preprod_ledger_at_genesis_ebb(&raw[0]);
-    assert!(ledger.utxo.utxo_set.len() > 0, "control: genesis outputs");
+    assert!(!ledger.utxo.utxo_set.is_empty(), "control: genesis outputs");
     let store = dugite_ledger::UtxoStore::open(store_dir.path()).unwrap();
     ledger.attach_utxo_store(store).unwrap();
     ledger.save_utxo_snapshot().unwrap();

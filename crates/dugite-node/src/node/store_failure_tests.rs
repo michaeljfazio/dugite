@@ -10,7 +10,9 @@ use dugite_primitives::transaction::TransactionInput;
 
 use super::empty_topology_tests::{counted_clock, with_hang_guard};
 use super::era_tag_tests::{build_node, Harness};
-use super::utxo_pairing_tests::{crash_n_ahead, key, lsm, out, restart_and_replay, Variant};
+use super::utxo_pairing_tests::{
+    crash_n_ahead, deliver_tx, key, lsm, out, restart_and_replay, spend, Variant,
+};
 
 const PV: u64 = 10;
 
@@ -218,12 +220,15 @@ async fn a_failed_read_in_the_run_loop_is_returned_with_the_reason() {
     assert_eq!(panic.downcast_ref::<&str>(), Some(&"not the store"));
 }
 
-/// A task beside the run loop, as a client's query is, meets the failure. Its
-/// panic ends that task only; the node stops all the same.
+/// A client's query meets the failure. Its panic ends the client's session only;
+/// the node stops all the same.
 #[test]
-fn a_failed_read_in_another_task_stops_a_running_node() {
-    with_hang_guard("a_failed_read_in_another_task", || async {
-        let mut h = Harness::new_with(PV, 40, lsm()).await;
+fn a_failed_read_for_a_client_stops_a_running_node() {
+    with_hang_guard("a_failed_read_for_a_client", || async {
+        let mut storage = lsm();
+        // A cached page would answer the second query, and rightly.
+        storage.utxo.block_cache_size_mb = 0;
+        let mut h = Harness::new_with(PV, 40, storage).await;
         let (tip, _) = h.bootstrap(Era::Conway, PV).await;
         add_output(&h, 1).await;
         h.node.save_ledger_snapshot().await;
@@ -233,19 +238,31 @@ fn a_failed_read_in_another_task_stops_a_running_node() {
         h.node.topology_path = path;
         let (clock, _) = counted_clock(&h, tip + 1, 1_000_000).await;
         h.node.slot_clock_now_for_test = Some(clock);
-        let ledger = h.node.ledger_state.clone();
         let socket = h.node.socket_path.clone();
         let active = active(&h);
-        let query = tokio::spawn(async move {
-            // The node is up once it answers its clients.
-            while tokio::net::UnixStream::connect(&socket).await.is_err() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
+        let client = tokio::spawn(async move {
+            // A real client: `query utxo --tx-in`, answered and then not.
+            let mut client = loop {
+                match dugite_network::N2CClient::connect(&socket, 42).await {
+                    Ok(client) => break client,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            };
+            let wanted = [(input(1).transaction_id.as_bytes().to_vec(), 0)];
+            client.acquire().await.expect("acquire");
+            let answer = client.query_utxo_by_txin(&wanted).await.expect("answer");
+            let id = input(1).transaction_id;
+            assert!(
+                answer.windows(32).any(|w| w == id.as_bytes()),
+                "control: the output is in the answer"
+            );
             empty_the_run_files(&active);
-            let _ = ledger.read().await.utxo.utxo_set.lookup(&input(1));
+            client.query_utxo_by_txin(&wanted).await
         });
         let stopped = tokio::time::timeout(Duration::from_secs(60), h.node.run()).await;
-        assert!(query.await.expect_err("the lookup fails").is_panic());
+        let answer = tokio::time::timeout(Duration::from_secs(20), client).await;
+        let answer = answer.expect("the session ends").expect("no panic");
+        assert!(answer.is_err(), "no answer that the output is not there");
         let e = stopped.expect("the node goes on").expect_err("an error");
         let e = e.to_string();
         assert!(e.contains("UTxO store lookup get failed"), "{e}");
@@ -276,12 +293,209 @@ async fn the_first_reason_to_halt_is_kept_and_names_the_cause() {
         h.node.halt_ledger("something else.", "Wait.");
         assert_eq!(h.node.ledger_halted(), Some(first));
     }
-    let h = Harness::new_with(PV, 40, lsm()).await;
-    h.node.halt_ledger("something else.", "Wait.");
-    super::halt_for_store_failure(&h.node.ledger_halt, &failure(true, false));
-    let kept = h.node.ledger_halted();
-    assert_eq!(
-        kept.as_deref(),
-        Some("ledger halted: something else. Wait.")
-    );
+    // Whatever halts first: the ledger, the UTxO store or the ImmutableDB.
+    let store = failure(true, false);
+    let block = dugite_storage::StorageFailure {
+        chunk: 3,
+        first_slot: 60,
+        last_slot: 79,
+        reason: "refused".into(),
+        os_error: None,
+    };
+    type Halt = tokio::sync::watch::Sender<Option<String>>;
+    let halts: [(&str, Box<dyn Fn(&Halt)>); 3] = [
+        (
+            "ledger halted: something else. Wait.",
+            Box::new(|h| super::halt_for_ledger(h, "something else.", "Wait.")),
+        ),
+        (
+            "UTxO store flush failed: ",
+            Box::new(|h| super::halt_for_store_failure(h, &store)),
+        ),
+        (
+            "storage failure: ",
+            Box::new(|h| super::halt_for_storage_failure(h, &block)),
+        ),
+    ];
+    for (i, (expected, first)) in halts.iter().enumerate() {
+        let halt = Halt::new(None);
+        first(&halt);
+        let kept = halt.borrow().clone().expect("halted");
+        assert!(kept.starts_with(expected), "{kept}");
+        for (j, (_, later)) in halts.iter().enumerate() {
+            if i != j {
+                later(&halt);
+                assert_eq!(*halt.borrow(), Some(kept.clone()));
+            }
+        }
+    }
+}
+
+/// A block at the tip cannot be written. Nothing takes the half-applied ledger
+/// for the state after the block: the node halts and saves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_of_a_block_at_the_tip_halts() {
+    use futures::FutureExt;
+    let mut storage = lsm();
+    // The memtable is flushed before each write.
+    storage.utxo.memtable_size_mb = 0;
+    let mut h = Harness::new_with(PV, 40, storage).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    add_output(&h, 1).await;
+    h.node.save_ledger_snapshot().await;
+    let tx = spend(&key(), input(1), 5_000_000);
+    let next = TransactionInput {
+        transaction_id: tx.hash,
+        index: 0,
+    };
+    let tip = deliver_tx(&mut h, tip, 2, tx).await;
+    let before = saved(&h);
+
+    block_flushes(&active(&h));
+    let tx = spend(&key(), next, 4_600_000);
+    let applied = std::panic::AssertUnwindSafe(deliver_tx(&mut h, tip, 3, tx));
+    assert!(applied.catch_unwind().await.is_err(), "control: it fails");
+    let reason = h.node.ledger_halted().expect("halted");
+    // The spent input is the first write of the block.
+    let expected = "UTxO store delete failed: ";
+    assert!(reason.starts_with(expected), "{reason}");
+    for how in [Save::Shutdown, Save::Periodic, Save::Replay] {
+        save(&mut h, how).await;
+    }
+    assert_eq!(saved(&h), before);
+}
+
+/// The last snapshot of an orderly stop fails: `run` returns the reason, so the
+/// process does not exit as after a clean stop. The clock moving back is what
+/// stops this node.
+#[test]
+fn a_failed_snapshot_at_shutdown_is_not_a_clean_stop() {
+    with_hang_guard("a_failed_snapshot_at_shutdown", || async {
+        let mut h = Harness::new_with(PV, 40, lsm()).await;
+        let (tip, _) = h.bootstrap(Era::Conway, PV).await;
+        let path = h.dir.path().join("topology.json");
+        std::fs::write(&path, r#"{ "localRoots": [], "publicRoots": [] }"#).unwrap();
+        h.node.topology = crate::topology::Topology::load(&path).unwrap();
+        h.node.topology_path = path;
+        // Late enough that a minute earlier is still after the system start: a
+        // time before it has no slot, and the clock would only wait.
+        let (clock, readings) = counted_clock(&h, tip + 100, 1_000_000).await;
+        h.node.slot_clock_now_for_test = Some(Box::new(move || {
+            let now = clock();
+            if readings.load(std::sync::atomic::Ordering::SeqCst) > 5 {
+                now - chrono::Duration::seconds(60)
+            } else {
+                now
+            }
+        }));
+        let (ledger, active) = (h.node.ledger_state.clone(), active(&h));
+        h.node.in_run_for_test = Some(Box::new(move || {
+            let mut ledger = ledger.try_write().expect("nothing else runs yet");
+            let utxo = &mut ledger.utxo.utxo_set;
+            utxo.insert(input(1), out(&key(), 5_000_000));
+            block_flushes(&active);
+        }));
+        let e = h
+            .node
+            .run()
+            .await
+            .expect_err("not a clean stop")
+            .to_string();
+        let expected = "UTxO store snapshot failed: ";
+        assert!(e.starts_with(expected), "{e}");
+    });
+}
+
+/// The store fails while `Node::new` still builds the index from it, here on a
+/// value that does not decode. The reason and the remedy are logged there too,
+/// and the store is left as it is: every start says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failure_while_the_store_is_opened_names_the_remedy() {
+    let _serial = super::forge_clock_tests::one_log_test_at_a_time().await;
+    // Three blocks after the snapshot: a start only uses one that is k = 2 deep.
+    let crash = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let copy = |from: &Path| {
+        let to = tempfile::tempdir().unwrap();
+        super::utxo_pairing_tests::copy_image(from, to.path());
+        to
+    };
+    let sound = copy(crash.image.path());
+    let node = build_node(sound.path(), lsm());
+    let tip = node.ledger_state.read().await.tip.point.clone();
+    assert_ne!(tip, Point::Origin, "control: it starts from the snapshot");
+    drop(node);
+
+    let store_of = |image: &Path| image.join("db").join("utxo-store");
+    {
+        let config = dugite_lsm::LsmConfig::default();
+        let mut tree = dugite_lsm::LsmTree::open(store_of(crash.image.path()), config).unwrap();
+        let mut bad = Hash32::from_bytes([2; 32]).as_bytes().to_vec();
+        bad.extend([0; 4]);
+        let garbage = dugite_lsm::Value::from(&[0xDE_u8, 0xAD][..]);
+        tree.insert(&dugite_lsm::Key::from(&bad[..]), &garbage)
+            .unwrap();
+        let names = tree.list_snapshots();
+        assert!(!names.is_empty(), "control: a store snapshot");
+        for name in names {
+            let label = tree.snapshot_label(&name).unwrap();
+            tree.save_snapshot(&name, &label).unwrap();
+        }
+    }
+    let mut image = crash.image;
+    for start in 1..=2 {
+        // A copy: the lock of the start before may still be held for a moment.
+        image = copy(image.path());
+        let (logs, _guard) = super::forge_clock_tests::capture_logs();
+        let started = std::panic::AssertUnwindSafe(|| build_node(image.path(), lsm()));
+        assert!(std::panic::catch_unwind(started).is_err(), "start {start}");
+        let halts = logs.lines_with("UTXO STORE HALT");
+        assert_eq!(halts.len(), 1, "start {start}: {halts:?}");
+        assert!(halts[0].contains("does not decode"), "{halts:?}");
+        assert!(halts[0].contains("mithril-import"), "{halts:?}");
+    }
+}
+
+const STUCK_CHILD: &str = "DUGITE_TEST_STUCK_CHILD";
+
+/// A halt ends the process also when the run loop never gets to see it, as a
+/// signal does. The node runs in a child process, which must exit by itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_halt_ends_a_node_whose_run_loop_is_stuck() {
+    if std::env::var_os(STUCK_CHILD).is_some() {
+        let mut h = Harness::new_with(PV, 40, lsm()).await;
+        h.bootstrap(Era::Conway, PV).await;
+        let halt = h.node.ledger_halt.clone();
+        h.node.in_run_for_test = Some(Box::new(move || {
+            super::halt_node(&halt, "a test".into());
+            std::thread::sleep(Duration::from_secs(600));
+        }));
+        let _ = h.node.run().await;
+        return;
+    }
+    let name = "node::store_failure_tests::a_halt_ends_a_node_whose_run_loop_is_stuck";
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args([name, "--exact", "--test-threads=1", "--nocapture"])
+        .env(STUCK_CHILD, "1")
+        .env("DUGITE_SHUTDOWN_DEADLINE_SECS", "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("start the child test process");
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break Some(status);
+        }
+        if started.elapsed() > Duration::from_secs(60) {
+            child.kill().expect("kill");
+            child.wait().expect("wait");
+            break None;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let status = status.expect("the child was still running after 60 s");
+    let mut out = String::new();
+    let mut pipe = child.stdout.take().expect("piped");
+    std::io::Read::read_to_string(&mut pipe, &mut out).expect("output");
+    assert_eq!(status.code(), Some(1), "{out}");
+    assert!(out.contains("run loop did not break"), "{out}");
 }
