@@ -706,6 +706,9 @@ async fn run_dump_snapshot(args: DumpSnapshotArgs) -> Result<()> {
         genesis.apply_to_protocol_params(&mut protocol_params);
         info!(epoch_len = genesis.epoch_length, "Shelley genesis loaded");
         shelley_genesis_hash = Some(hash);
+        if let Some(byron) = &byron_genesis_loaded {
+            genesis::check_one_security_param(byron, &genesis)?;
+        }
         shelley_genesis_opt = Some(genesis);
     }
 

@@ -17214,7 +17214,7 @@ fn finalize_genesis_state_populates_mark_and_set_snapshots() {
         metadata_url: None,
         metadata_hash: None,
     });
-    state.seed_genesis_delegation(stake_cred, pool_id);
+    state.seed_genesis_delegation(stake_cred, pool_id, None);
 
     // Seed a UTxO with a BaseAddress binding payment → stake_cred so that
     // `rebuild_stake_distribution` (called inside `finalize_genesis_state`)

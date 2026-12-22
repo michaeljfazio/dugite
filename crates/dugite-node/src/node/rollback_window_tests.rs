@@ -559,10 +559,10 @@ async fn adopt_paired_snapshot_repairs_missing_pool_deposits() {
                 "pools": { genesis_pool.to_hex(): {
                     "cost": 340000000, "margin": 0.0, "metadata": null, "owners": [],
                     "pledge": 0,
-                    "publicKey": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
+                    "poolId": genesis_pool.to_hex(), "vrf": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
                     "relays": [],
                     "rewardAccount": {
-                        "credential": { "keyHash": "00000000000000000000000000000099" },
+                        "credential": { "keyHash": "00000000000000000000000000000000000000000000000000000099" },
                         "network": "Testnet"
                     }
                 } },
