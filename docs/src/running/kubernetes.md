@@ -355,8 +355,12 @@ Block producers should **never** be exposed directly to the internet.
 ### Metrics port exposure
 
 The liveness and readiness probes use the metrics port. Keep it away from the
-public network: a host that floods it with connections can delay a probe until the
-kubelet restarts the pod.
+public network, and inside the cluster put it behind a NetworkPolicy that admits
+only your Prometheus: a client that floods it with connections can make probes fail.
+A lost probe or two does not restart the pod. With the chart's values the kubelet
+restarts it after 5 failed liveness probes in a row, 30 seconds apart, and takes it
+out of its Services after 3 failed readiness probes, 10 seconds apart. Do not lower
+`failureThreshold` to 1.
 
 - The Service carries the metrics port beside the N2N port. With `service.type`
   `LoadBalancer` or `NodePort`, to make a relay reachable, **the metrics port is

@@ -40,18 +40,21 @@ const MIN_ACCEPT_LIMIT: u32 = 16;
 /// A socket, and a lookup for LocalChainSync.
 const PER_N2C_CONNECTION: u64 = 1 + PER_LOOKUP;
 
-/// For the LSM UTxO store. A model with a margin, not a hard bound: it can have
-/// about (2 + live read views) x 40 + 8 files open, and nothing takes a read view
-/// today, so 84 to 88 at its peak. Raise this when something does. A flush or
-/// compaction that gets no descriptor panics.
+/// For the LSM UTxO store. Today it opens a run's file for each read and needs
+/// only a few. This anticipates the change that keeps the files open: then it can
+/// have about (2 + live read views) x 40 + 8, and as nothing takes a read view, 84
+/// to 88 at its peak. That is a model with a margin, not a hard bound. Raise this
+/// when something takes one. A flush or compaction that gets no descriptor panics.
 const UTXO_STORE: u64 = 128;
 
 /// For all else that does not grow with the number of connections: the standard
 /// streams, the runtime, the listeners, the VolatileDB's log, lock files and
 /// directories, the files a flush to the ImmutableDB or a ledger snapshot reads
-/// and writes, name lookups, and connections being opened or closed. An
-/// estimate, chosen well above what these add up to. gRPC connections, which have
-/// no limit, are not in it.
+/// and writes, name lookups, connections being opened or closed, and what a
+/// `/metrics` response opens: files in `/proc` on Linux; on macOS the pipes to `ps`
+/// (twice) and `sysctl`, one after the other, for as many responses at a time as
+/// there are worker threads. An estimate, chosen above what these add up to. gRPC
+/// connections, which have no limit, are not in it.
 const OTHER: u64 = 128;
 
 /// The most file descriptors the configured limits let the node need.
@@ -177,30 +180,55 @@ fn limit() -> std::io::Result<libc::rlimit> {
     }
 }
 
+/// The most files the system lets a process open, whatever its limit says. macOS
+/// accepts any limit up to `RLIM_INFINITY`, reports it back, and stops at this.
+#[cfg(target_os = "macos")]
+fn system_limit() -> u64 {
+    let mut value: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&value);
+    // SAFETY: sysctlbyname(3) reads the name, a C string, and writes at most
+    // `size` bytes to `value`.
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            std::ptr::from_mut(&mut value).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    match u64::try_from(value) {
+        Ok(value) if result == 0 && value > 0 => value,
+        _ => u64::MAX,
+    }
+}
+
+/// Linux lets no process set a limit above its own (`fs.nr_open`).
+#[cfg(not(target_os = "macos"))]
+fn system_limit() -> u64 {
+    u64::MAX
+}
+
 /// Raise the soft limit to the hard limit if it is lower than `need`. A limit
 /// that is high enough is left alone, and so is one the system refuses to raise.
+/// Neither counts for more than [`system_limit`].
 fn raise(need: u64) -> std::io::Result<Limit> {
-    let before = limit()?;
-    if before.rlim_cur < need {
-        let set = |soft| {
-            let raised = libc::rlimit {
-                rlim_cur: soft,
-                rlim_max: before.rlim_max,
-            };
-            // SAFETY: setrlimit(2) reads the struct it is given.
-            match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
+    let set = limit()?;
+    let most = system_limit();
+    let (before, hard) = (set.rlim_cur.min(most), set.rlim_max.min(most));
+    if before < need.min(hard) {
+        let raised = libc::rlimit {
+            rlim_cur: hard,
+            rlim_max: set.rlim_max,
         };
-        // macOS has no hard limit by default and refuses that as a soft limit.
-        let _ = set(before.rlim_max).or_else(|_| set(need.min(before.rlim_max)));
+        // SAFETY: setrlimit(2) reads the struct it is given. If it fails, the limit
+        // read below is the old one.
+        unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) };
     }
-    // Read again: the system may set less than it was asked for (macOS does).
     Ok(Limit {
-        before: before.rlim_cur,
-        now: limit()?.rlim_cur,
-        hard: before.rlim_max,
+        before,
+        now: limit()?.rlim_cur.min(most),
+        hard,
     })
 }
 
@@ -413,8 +441,9 @@ mod tests {
         checked_in_a_child("a_high_hard_limit_changes_no_accept_limit", 5000, None);
     }
 
-    /// With the soft limit of a macOS shell, the default configuration gets all
-    /// it can need: a socket for every connection, and a file to read.
+    /// With the soft limit of a macOS shell, a configuration gets all it can need:
+    /// a socket for every connection, and a file to read. Its need is below 1024,
+    /// a common hard limit.
     #[test]
     fn a_low_soft_limit_is_raised_to_the_hard_limit() {
         if child_test::child_dir().is_none() {
@@ -424,18 +453,29 @@ mod tests {
                 dir.path(),
             ));
         }
-        let need = Need::of(&config("{}"), &topology("{}"), true);
-        child_test::set_limit(256, child_test::limit().1);
+        let few = r#"{"AcceptedConnectionsLimit": {"hardLimit": 40}}"#;
+        let need = Need::of(&config(few), &topology("{}"), true);
+        let hard = child_test::limit().1;
+        assert!(
+            hard > need.total(),
+            "this test needs a hard limit on open files above {}, it is {hard}",
+            need.total()
+        );
+        child_test::set_limit(256, hard);
         let open = |count: u64| -> std::io::Result<Vec<std::fs::File>> {
             (0..count)
                 .map(|_| std::fs::File::open("/dev/null"))
                 .collect()
         };
         assert!(open(need.total() - OTHER).is_err());
-        check(&mut config("{}"), &topology("{}"), true);
+        check(&mut config(few), &topology("{}"), true);
         let held = open(need.total() - OTHER).expect("a descriptor for each");
         assert!(std::fs::File::open("/dev/null").is_ok());
         drop(held);
+        // What it reports is what the system will grant, also without a hard limit.
+        assert_eq!(raise(u64::MAX).unwrap().now, hard.min(system_limit()));
+        child_test::set_limit(hard, hard);
+        assert_eq!(raise(1).unwrap().now, hard.min(system_limit()));
 
         // From here on with a hard limit, which cannot be raised again.
         child_test::set_limit(100, 250);

@@ -7,6 +7,7 @@ use std::net::TcpStream;
 use std::time::Instant;
 
 const REQUEST: &[u8] = b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
+const PROBE: &[u8] = b"GET /live HTTP/1.1\r\nHost: localhost\r\n\r\n";
 const WAIT: Duration = Duration::from_secs(60);
 
 /// The metrics server on a free port of this process.
@@ -73,14 +74,21 @@ fn is_closed(connection: &mut TcpStream, wait: Duration) -> bool {
     }
 }
 
-fn is_served(port: u16) -> bool {
+/// Whether a client that has sent nothing yet gets a response. Not to `/metrics`:
+/// with the small send buffer that one takes more than a second on Linux, and
+/// clients served in turn would reach the end of the time for their request.
+fn is_served(mut client: impl Read + Write) -> bool {
     let mut response = String::new();
-    TcpStream::connect(address(port)).is_ok_and(|mut connection| {
-        connection.set_read_timeout(Some(WAIT)).unwrap();
-        connection.write_all(REQUEST).is_ok()
-            && connection.read_to_string(&mut response).is_ok()
-            && response.starts_with("HTTP/1.1 200 OK")
-    })
+    client.write_all(PROBE).is_ok()
+        && client.read_to_string(&mut response).is_ok()
+        && response.starts_with("HTTP/1.1 200 OK")
+}
+
+/// A client that waits [`WAIT`] at most.
+fn connect(port: u16) -> TcpStream {
+    let connection = TcpStream::connect(address(port)).unwrap();
+    connection.set_read_timeout(Some(WAIT)).unwrap();
+    connection
 }
 
 fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
@@ -120,9 +128,7 @@ fn one_host_holds_a_few_connections_and_the_oldest_makes_room() {
 fn assert_probe_is_answered(mut probe: TcpStream) {
     let start = Instant::now();
     probe.set_read_timeout(Some(WAIT)).unwrap();
-    probe
-        .write_all(b"GET /live HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
+    probe.write_all(PROBE).unwrap();
     let mut response = String::new();
     probe.read_to_string(&mut response).unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
@@ -164,7 +170,9 @@ fn assert_probe_is_answered_among_slow_readers(server: &Server, count: usize) {
     let ids = || -> Vec<u64> { server.connections.0.lock().iter().map(|c| c.id).collect() };
     wait_for("every place is held by a slow reader", || {
         let open = server.connections.0.lock();
-        open.len() == count && open.iter().all(|c| c.answered)
+        // The oldest is certain to go only when none is within its grace.
+        let old = |c: &Connection| c.answered && c.since.elapsed() >= GRACE;
+        open.len() == count && open.iter().all(old)
     });
     let before = ids();
     assert_probe_is_answered(TcpStream::connect(address(server.port)).unwrap());
@@ -250,7 +258,7 @@ fn without_file_descriptors_the_listener_waits_and_then_goes_on() {
         ));
     }
     let server = serve();
-    assert!(is_served(server.port));
+    assert!(is_served(connect(server.port)));
     let clients = [(); 5].map(|()| {
         let (domain, kind) = (socket2::Domain::IPV4, socket2::Type::STREAM);
         socket2::Socket::new(domain, kind, None).unwrap()
@@ -279,20 +287,45 @@ fn without_file_descriptors_the_listener_waits_and_then_goes_on() {
     );
 
     let served = clients
-        .into_iter()
+        .iter()
         .filter(|client| {
-            let mut response = String::new();
-            let mut client = client;
             client.set_read_timeout(Some(WAIT)).unwrap();
-            client.write_all(REQUEST).is_ok()
-                && client.read_to_string(&mut response).is_ok()
-                && response.starts_with("HTTP/1.1 200 OK")
+            is_served(*client)
         })
         .count();
     // macOS closes one for each failed `accept`: one a second.
     let lost = if cfg!(target_os = "macos") { 4 } else { 0 };
     assert!(served >= 5 - lost, "{served} of 5 were served");
-    assert!(is_served(server.port));
+    assert!(is_served(connect(server.port)));
+}
+
+/// The clock is paused, so it moves only if the loop waits for a timer. With a wait
+/// before every `accept`, however short, a flood fills the queue of the listener,
+/// and the system drops the connections of others before the limits here count.
+#[tokio::test(start_paused = true)]
+async fn waiting_connections_are_accepted_without_a_pause() {
+    let listener = bind_metrics_listener(0).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let clients = [(); 5].map(|()| TcpStream::connect(address(port)).unwrap());
+    // Between two ticks of the timer.
+    tokio::time::advance(Duration::from_micros(500)).await;
+    let start = tokio::time::Instant::now();
+    let (accepted, mut times) = tokio::sync::mpsc::unbounded_channel();
+    let (_stop, stopped) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(accept_loop(
+        listener,
+        Arc::new(NodeMetrics::new()),
+        stopped,
+        Arc::default(),
+        move |peer| {
+            accepted.send(tokio::time::Instant::now()).unwrap();
+            peer.ip()
+        },
+    ));
+    for _ in &clients {
+        assert_eq!(times.recv().await.unwrap() - start, Duration::ZERO);
+    }
+    server.abort();
 }
 
 /// Run a connection against a client that never sends a byte more than `sent`
@@ -382,6 +415,7 @@ fn the_oldest_that_has_not_sent_its_request_or_else_the_oldest_makes_room() {
             id,
             address: from(address),
             answered: false,
+            since: tokio::time::Instant::now(),
             task: None,
         });
     };
@@ -421,6 +455,43 @@ fn the_oldest_that_has_not_sent_its_request_or_else_the_oldest_makes_room() {
     open(21, 5);
     assert!(connections.begin_response(21));
     assert_eq!(room(5), Some(3));
+}
+
+/// Slow readers must not make a probe the first to go in the moment between its
+/// connect and its request.
+#[tokio::test(start_paused = true)]
+async fn a_new_connection_has_a_moment_to_send_its_request() {
+    let connections = Connections::default();
+    let from = |n: u8| IpAddr::from([10, 0, 0, n]);
+    let open = |id: u64| {
+        connections.0.lock().push(Connection {
+            id,
+            address: from(id as u8),
+            answered: false,
+            since: tokio::time::Instant::now(),
+            task: None,
+        });
+    };
+    let room = || connections.make_room(from(100)).map(|c| c.id);
+    for id in 0..15 {
+        open(id);
+        assert!(connections.begin_response(id));
+    }
+    tokio::time::advance(GRACE).await;
+    open(15);
+    assert_eq!(room(), Some(0), "the oldest that is being answered");
+    open(16);
+    // After that a silent one goes before the others again.
+    tokio::time::advance(GRACE).await;
+    assert_eq!(room(), Some(15));
+    open(17);
+    // Its request starts the time again for the response.
+    assert!(connections.begin_response(16));
+    for expected in 1..15 {
+        assert_eq!(room(), Some(expected));
+        open(17 + expected);
+    }
+    assert_eq!(room(), Some(17), "all are new: the oldest silent one");
 }
 
 #[test]

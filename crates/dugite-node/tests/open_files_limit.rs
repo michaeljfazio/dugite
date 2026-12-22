@@ -1,6 +1,7 @@
 //! The real binary compares its limit on open files with its configuration and
-//! raises it, or accepts fewer connections, before it opens a listener. It is given a storage profile that does
-//! not exist, so it ends right after that and never becomes a running node.
+//! raises it, or accepts fewer connections, before it opens a listener. It is given
+//! a storage profile that does not exist, so it ends right after that and never
+//! becomes a running node.
 #![cfg(unix)]
 
 use std::os::unix::process::CommandExt;

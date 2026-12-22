@@ -2700,6 +2700,13 @@ const MAX_CONNECTIONS_PER_ADDRESS: usize = 5;
 const REQUEST_TIME: Duration = Duration::from_secs(5);
 /// The time a client has to take the response.
 const RESPONSE_TIME: Duration = Duration::from_secs(10);
+/// A connection younger than this, or whose request was complete less than this
+/// ago, is not closed for a new one while there is an older one. A probe sends its
+/// request right after it connects, but the server may accept several more
+/// connections before it reads the request. It is short because it helps only while
+/// some connection is older: against fewer than [`MAX_CONNECTIONS`] new ones in
+/// this time.
+const GRACE: Duration = Duration::from_millis(10);
 /// The size of a request, up to the empty line. Prometheus sends a few hundred
 /// bytes; a proxy in between can add some.
 const MAX_REQUEST_SIZE: usize = 8 * 1024;
@@ -2721,14 +2728,17 @@ struct Connection {
     address: IpAddr,
     /// Its request is complete.
     answered: bool,
+    /// When it was accepted, or when its request was complete.
+    since: Instant,
     task: Option<JoinHandle<()>>,
 }
 
 impl Connections {
     /// Make sure there is a place for a connection from `address`. Returns the
     /// connection that has to be closed for it, already taken off the list: the
-    /// oldest that has not sent its request, or else the oldest. It is one from
-    /// `address` if that has all it may have.
+    /// oldest that has not sent its request, or else the oldest, and one within its
+    /// [`GRACE`] only if all are. It is one from `address` if that has all it may
+    /// have.
     fn make_room(&self, address: IpAddr) -> Option<Connection> {
         let mut open = self.0.lock();
         let from_address = open.iter().filter(|c| c.address == address).count();
@@ -2736,11 +2746,12 @@ impl Connections {
         if !own && open.len() < MAX_CONNECTIONS {
             return None;
         }
-        let oldest = |answered: bool| {
-            open.iter()
-                .position(|c| (!own || c.address == address) && c.answered == answered)
-        };
-        let index = oldest(false).or_else(|| oldest(true))?;
+        // The first of those with the same key is the oldest.
+        let (index, _) = open
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !own || c.address == address)
+            .min_by_key(|(_, c)| (c.since.elapsed() < GRACE, c.answered))?;
         Some(open.remove(index))
     }
 
@@ -2751,6 +2762,7 @@ impl Connections {
         let connection = open.iter_mut().find(|c| c.id == id);
         connection.is_some_and(|c| {
             c.answered = true;
+            c.since = Instant::now();
             true
         })
     }
@@ -2833,7 +2845,10 @@ async fn accept_loop(
     loop {
         tokio::select! {
             accept_result = async {
-                tokio::time::sleep(std::mem::take(&mut pause)).await;
+                // Even a sleep of zero waits for the next tick of the timer, 1 ms.
+                if !pause.is_zero() {
+                    tokio::time::sleep(std::mem::take(&mut pause)).await;
+                }
                 listener.accept().await
             } => {
                 let (stream, peer) = match accept_result {
@@ -2875,6 +2890,7 @@ async fn accept_loop(
                     id,
                     address,
                     answered: false,
+                    since: Instant::now(),
                     task: None,
                 });
                 let place = Place {
@@ -2945,8 +2961,9 @@ async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> std::io::Result<
 ///
 /// Reads the request, generates the response, and writes it back, each within
 /// its time limit, and closes the connection. `begin_response` is called when the
-/// request is complete, and says whether to answer it. Called from a spawned task so that one slow or abandoned
-/// connection cannot block the accept loop from serving subsequent scrapers.
+/// request is complete, and says whether to answer it. Called from a spawned task
+/// so that one slow or abandoned connection cannot block the accept loop from
+/// serving subsequent scrapers.
 async fn handle_metrics_connection(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     metrics: &NodeMetrics,

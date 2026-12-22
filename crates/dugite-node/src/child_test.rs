@@ -5,18 +5,16 @@
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-const CHILD: &str = "DUGITE_TEST_CHILD_DIR";
-
 /// In the child: the directory the parent passed. `None` in the parent.
 pub(crate) fn child_dir() -> Option<PathBuf> {
-    std::env::var_os(CHILD).map(PathBuf::from)
+    std::env::var_os("DUGITE_TEST_CHILD_DIR").map(PathBuf::from)
 }
 
 /// Start the test `name` (its full path) in a child process.
 pub(crate) fn start(name: &str, dir: &Path) -> Child {
     Command::new(std::env::current_exe().expect("test binary"))
         .args([name, "--exact", "--test-threads=1", "--nocapture"])
-        .env(CHILD, dir)
+        .env("DUGITE_TEST_CHILD_DIR", dir)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

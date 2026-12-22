@@ -100,7 +100,8 @@ What a client can take from the node is limited:
 
 A connection is closed after its response. When a limit on open connections is
 reached, a new connection takes the place of the oldest one that has not sent its
-request, or else of the oldest one. None is refused. So clients that hold
+request, or else of the oldest one. A connection younger than 10 milliseconds
+is spared while there is an older one. None is refused. So clients that hold
 connections open do not shut out a scrape or a health probe. A host that keeps
 opening new ones can still delay or break them. Clients behind one NAT or proxy
 count as one address.
