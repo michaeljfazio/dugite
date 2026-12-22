@@ -587,3 +587,69 @@ async fn the_era_history_is_written_before_the_ledger_is_published() {
     assert_eq!(ours(), Some(*block.hash()), "control: it is now");
     assert_eq!(history.read().await.current_era(), Era::Conway);
 }
+
+/// A node that starts inside the voting window does not have the blocks before its
+/// first state in its header states. It counts them in the store, and the era of the
+/// next epoch is that of `shelleyAfterVoting >= k`, as if it had never stopped. A
+/// store that cannot tell makes the header wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_lose_the_blocks_after_the_voting_deadline() {
+    // The window is 3k/f = 24 slots, and the deadline 100 - 2 * 24 = 52.
+    const K: u64 = 4;
+    const BABBAGE: (Era, u64, u8) = (Era::Babbage, 8, 6);
+    for (targets, due) in [
+        (&[40, 52, 64, 76][..], Era::Babbage),
+        (&[40, 52, 60, 68, 76][..], Era::Conway),
+    ] {
+        let mut h = Harness::new_with(8, K, dugite_storage::StorageConfig::default()).await;
+        let mut tip = h.bootstrap(Era::Babbage, 8).await;
+        assert!(tip.0 < 40, "control");
+        h.schedule_hard_fork(9).await;
+        for (number, target) in (2..).zip(targets) {
+            let mut slot = (tip.0 + 1).max(*target);
+            tip = loop {
+                let mut won = false;
+                let cbor =
+                    signed_block(&h, BABBAGE, slot, number, tip.1, |hd| won = wins(hd)).await;
+                if won {
+                    break (slot, *h.deliver(&cbor).await.hash());
+                }
+                slot += 1;
+            };
+            assert_eq!(h.ledger_tip_point().await, at(tip), "control: it applies");
+        }
+        assert!((76..EPOCH_LENGTH).contains(&tip.0), "control");
+        let next = |peer| async move {
+            let cancel = CancellationToken::new();
+            let mut peer: PeerShadow = peer;
+            let mut waiting = Box::pin(wait(&mut peer, EPOCH_LENGTH, &cancel));
+            over(&mut waiting).await
+        };
+        let ready = Some(Gate::Ready { due: Some(due) });
+        assert_eq!(next(session(&h, &at(tip))).await, ready, "never stopped");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ledger");
+        h.node
+            .ledger_state
+            .read()
+            .await
+            .save_snapshot(&path)
+            .unwrap();
+        let loaded = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+        let start = loaded.header_history().current().mark().after_voting;
+        assert_eq!(start.blocks, 0, "control: the history starts again");
+        assert_eq!(start.uncounted.map(|t| t.hash), Some(tip.1));
+        let restarted = |shadow: HeaderShadow| {
+            shadow.publish(&loaded);
+            let addr = "127.0.0.1:1".parse().unwrap();
+            let mut peer = PeerShadow::new(Arc::new(shadow), &h.node.consensus, addr);
+            peer.anchor(&at(tip));
+            peer
+        };
+        let new = || HeaderShadow::new(Arc::new(NodeMetrics::new()));
+        let stored = new().with_chain_db(h.node.chain_db.clone());
+        assert_eq!(next(restarted(stored)).await, ready, "started again");
+        assert_eq!(next(restarted(new())).await, None, "nothing to count in");
+    }
+}

@@ -61,6 +61,7 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
+use dugite_storage::ChainDB;
 
 use super::header_check::{
     extra_entropy, prepare, slot_view, wrong_era, Arrived, Chain, CryptoCheck, Prepared, Wait,
@@ -77,6 +78,9 @@ pub(super) const HELD: usize = 8_192;
 /// Headers the ledger refused before a session brought them that are remembered.
 /// Each cost its sender a block the ledger had to look at.
 const REFUSED_EARLY: usize = 1_024;
+
+/// Counts of blocks after a voting deadline that are kept.
+const VOTES: usize = 64;
 
 /// Our own chain, as far as judging a header needs it.
 struct OwnChain {
@@ -220,6 +224,8 @@ struct Shared {
     verdicts: parking_lot::Mutex<Verdicts>,
     /// Locked after `verdicts`, and only while that is held.
     refused_early: parking_lot::Mutex<RefusedEarly>,
+    /// The blocks after the voting deadline up to a block ([`HeaderShadow::count_votes`]).
+    votes: parking_lot::Mutex<HashMap<Hash32, u64>>,
     metrics: Arc<NodeMetrics>,
 }
 
@@ -230,6 +236,8 @@ pub(crate) struct HeaderShadow {
     changed: tokio::sync::watch::Sender<()>,
     slot_times: Option<SlotTimes>,
     invalid_blocks: InvalidBlocks,
+    /// `None` in tests that count nothing.
+    chain_db: Option<Arc<tokio::sync::RwLock<ChainDB>>>,
 }
 
 /// What gives a slot its time.
@@ -243,6 +251,19 @@ fn count(counter: &AtomicU64, by: usize) {
 }
 
 impl Shared {
+    /// With the blocks our header history has not seen, once they are counted.
+    fn with_votes(&self, mut mark: HeaderMark) -> HeaderMark {
+        let votes = &mut mark.after_voting;
+        if let Some(n) = votes
+            .uncounted
+            .and_then(|tip| self.votes.lock().get(&tip.hash).copied())
+        {
+            votes.blocks = votes.blocks.saturating_add(n);
+            votes.uncounted = None;
+        }
+        mark
+    }
+
     /// The entry of a header, held by one arrival more.
     ///
     /// [`HeaderShadow::publish`] stores our chain before it locks the table: a
@@ -344,13 +365,52 @@ impl HeaderShadow {
                 own: ArcSwapOption::empty(),
                 verdicts: parking_lot::Mutex::default(),
                 refused_early: parking_lot::Mutex::default(),
+                votes: parking_lot::Mutex::default(),
                 metrics,
             }),
             queue: OnceLock::new(),
             changed: tokio::sync::watch::Sender::new(()),
             slot_times: None,
             invalid_blocks: InvalidBlocks::default(),
+            chain_db: None,
         }
+    }
+
+    /// The store that has the blocks before our header states.
+    pub(crate) fn with_chain_db(mut self, db: Arc<tokio::sync::RwLock<ChainDB>>) -> Self {
+        self.chain_db = Some(db);
+        self
+    }
+
+    /// Count the blocks from the voting deadline of `tip`'s epoch up to `tip`, from
+    /// the store. False when it cannot tell.
+    pub(crate) async fn count_votes(&self, tip: HeaderTip) -> bool {
+        let (Some(own), Some(db)) = (self.shared.own.load_full(), &self.chain_db) else {
+            return false;
+        };
+        let deadline = own.clock.voting_deadline(tip.slot);
+        let counted = db.read().await.count_blocks_back_from(&tip.hash, deadline);
+        let blocks = match counted {
+            // The first block of a chain has number 0. A number that may be too low
+            // is as good when it is enough.
+            Ok(Some(c))
+                if c.complete || c.blocks > tip.block_no.0 || c.blocks >= own.security_param =>
+            {
+                c.blocks
+            }
+            Ok(_) => return false,
+            Err(e) => {
+                warn!("Header check: the blocks after the voting deadline are unreadable: {e}");
+                return false;
+            }
+        };
+        let mut votes = self.shared.votes.lock();
+        // One entry for each state our header history was started from.
+        if votes.len() >= VOTES {
+            votes.clear();
+        }
+        votes.insert(tip.hash, blocks);
+        true
     }
 
     /// The blocks chain selection knows to be invalid.
@@ -684,6 +744,7 @@ impl PeerShadow {
             .and_then(|c| c.intersection(&own.history))
             .ok_or(Unplaced::NoState)?;
         self.compare(&own, intersection);
+        let intersection = self.shadow.shared.with_votes(intersection);
         Ok((own, intersection))
     }
 

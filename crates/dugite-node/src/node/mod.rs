@@ -4069,13 +4069,14 @@ impl Node {
         Ok(Node {
             config: args.config,
             topology: args.topology,
-            chain_db,
+            chain_db: Arc::clone(&chain_db),
             ledger_state,
             ledger_view,
             ledger_tip_slot_tx,
             header_shadow: Arc::new(
                 header_shadow::HeaderShadow::new(node_metrics.clone())
                     .with_invalid_blocks(Arc::clone(&chain_sel_handle.invalid_cache))
+                    .with_chain_db(Arc::clone(&chain_db))
                     .with_slot_times(system_start.map(|utc_time| header_shadow::SlotTimes {
                         era_history: Arc::clone(&era_history),
                         system_start: dugite_primitives::time::SystemStart { utc_time },

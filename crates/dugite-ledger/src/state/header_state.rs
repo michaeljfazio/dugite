@@ -111,7 +111,7 @@ impl HeaderClock {
 
     /// `votingDeadline` of the epoch `slot` is in (`Shelley/Ledger/Ledger.hs`
     /// L720-721): two stability windows before the epoch ends.
-    fn voting_deadline(&self, slot: SlotNo) -> u64 {
+    pub fn voting_deadline(&self, slot: SlotNo) -> u64 {
         let next = self.epoch_of_slot(slot).0.saturating_add(1);
         self.first_slot_of_epoch(next)
             .saturating_sub(self.window_3kf.saturating_mul(2))
@@ -147,15 +147,15 @@ impl Nonces {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterVoting {
     pub blocks: u64,
-    /// `false` when the history starts at a ledger loaded inside the window: the
-    /// blocks before it are not in `blocks`, which is then a lower bound.
-    pub exact: bool,
+    /// Set when the history starts at a ledger loaded inside the window, whose last
+    /// block this is: `blocks` counts only those after it, and is a lower bound.
+    pub uncounted: Option<HeaderTip>,
 }
 
 impl AfterVoting {
     const NONE: Self = Self {
         blocks: 0,
-        exact: true,
+        uncounted: None,
     };
 }
 
@@ -229,7 +229,7 @@ impl HeaderState {
             nonces: Nonces::of(c),
             after_voting: AfterVoting {
                 blocks: 0,
-                exact: tip.is_none_or(|t| t.slot.0 < clock.voting_deadline(t.slot)),
+                uncounted: tip.filter(|t| t.slot.0 >= clock.voting_deadline(t.slot)),
             },
             opcert_counters: c.opcert_counters.iter().map(|(k, v)| (*k, *v)).collect(),
         }
@@ -541,7 +541,7 @@ impl HeaderHistory {
             }
             // The count starts where the history does, and a boundary block's
             // epoch depends on its slot.
-            let votes_agree = !(a.after_voting.exact && b.after_voting.exact)
+            let votes_agree = a.after_voting.uncounted != b.after_voting.uncounted
                 || a.tip != b.tip
                 || a.after_voting == b.after_voting;
             let counters_agree = match (i.checked_sub(1), j.checked_sub(1)) {

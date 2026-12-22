@@ -417,15 +417,18 @@ async fn a_new_era_is_known_once_k_blocks_followed_the_voting_deadline() {
     let mut views = HeaderViews::default();
     views.update(&ls, EpochNo(0));
     let own = ls.header_history();
-    for (blocks, exact, due) in [
-        (K - 1, true, Era::Babbage),
-        (K, true, Era::Conway),
-        // Loaded after the deadline: the count may be short.
-        (0, false, Era::Conway),
+    let start = own.current().tip();
+    for (blocks, uncounted, due) in [
+        (K - 1, None, Some(Era::Babbage)),
+        (K, None, Some(Era::Conway)),
+        // Loaded after the deadline: the count may be short, or is enough already.
+        (0, start, None),
+        (K - 1, start, None),
+        (K, start, Some(Era::Conway)),
     ] {
         let mut intersection = own.current().mark();
         intersection.after_voting.blocks = blocks;
-        intersection.after_voting.exact = exact;
+        intersection.after_voting.uncounted = uncounted;
         for b in &headers {
             let got = prepare(
                 &HeaderClock::of(&ls),
@@ -442,10 +445,18 @@ async fn a_new_era_is_known_once_k_blocks_followed_the_voting_deadline() {
                     size: 900,
                 },
             );
-            let case = format!("{blocks} blocks, exact {exact}, a {} header", b.era);
+            let case = format!(
+                "{blocks} blocks, uncounted {uncounted:?}, a {} header",
+                b.era
+            );
             match got {
-                Prepared::Check(_) => assert_eq!(b.era, due, "{case}"),
-                Prepared::Bad(ConsensusError::WrongEra(_)) => assert_ne!(b.era, due, "{case}"),
+                Prepared::Check(_) => assert_eq!(Some(b.era), due, "{case}"),
+                Prepared::Bad(ConsensusError::WrongEra(_)) => {
+                    assert!(due.is_some_and(|due| due != b.era), "{case}")
+                }
+                Prepared::Wait(Wait::UnknownVotes(at)) => {
+                    assert_eq!((due, Some(at)), (None, start), "{case}")
+                }
                 Prepared::Bad(e) => panic!("{case}: {e}"),
                 Prepared::Wait(w) => panic!("{case}: waits, {w:?}"),
                 Prepared::OlderEra => panic!("{case}: not a Praos header"),

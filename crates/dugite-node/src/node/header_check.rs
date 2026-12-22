@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use dugite_consensus::praos::{BlockIssuerInfo, ConsensusError, OuroborosPraos};
 use dugite_ledger::state::header_state::{
-    EpochHeaderView, HeaderClock, HeaderMark, HeaderState, HeaderViews, ViewLookup,
+    EpochHeaderView, HeaderClock, HeaderMark, HeaderState, HeaderTip, HeaderViews, ViewLookup,
 };
 use dugite_primitives::block::BlockHeader;
 use dugite_primitives::era::Era;
@@ -45,6 +45,10 @@ pub(crate) enum Wait {
     /// The header is in a later epoch than the views from the intersection reach
     /// (only where an epoch is shorter than the forecast range).
     BeyondIntersection,
+    /// How many blocks followed the voting deadline on the chain that ends with this
+    /// one is not known, and with it whether a hard fork is (`shelleyAfterVoting`).
+    /// Haskell has the number in its ledger state.
+    UnknownVotes(HeaderTip),
     /// We have no view for the epoch. Haskell cannot get here: a lasting one is
     /// a defect of ours.
     NoView,
@@ -112,15 +116,19 @@ pub(crate) fn slot_view(
     };
     // A hard fork by protocol version is known at the intersection once k blocks
     // followed the voting deadline (`ShelleyHFC.hs`: `guard $ shelleyAfterVoting
-    // >= fromIntegral k`). A count that may be short does not hold a header back.
-    // In the new era itself both views are the same one.
+    // >= fromIntegral k`). In the new era itself both views are the same one.
     let after_voting = intersection.after_voting;
     let mut era = view.era;
-    if view.era_by_version && after_voting.exact && after_voting.blocks < security_param {
+    if view.era_by_version && after_voting.blocks < security_param {
         if let ViewLookup::Known(before) =
             views.lookup(intersection_epoch, intersection_epoch, intersection_epoch)
         {
-            era = before.era;
+            if before.era != view.era {
+                if let Some(tip) = after_voting.uncounted {
+                    return Err(Wait::UnknownVotes(tip));
+                }
+                era = before.era;
+            }
         }
     }
     Ok((view, era))

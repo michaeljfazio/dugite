@@ -598,7 +598,7 @@ fn the_history_counts_the_blocks_after_the_voting_deadline() {
         let mut h = h.clone();
         assert!(h.rewind(&point(&a.block)));
         let n = h.current().mark().after_voting;
-        assert_eq!((n.blocks, n.exact), (expected, true), "slot {slot}");
+        assert_eq!((n.blocks, n.uncounted), (expected, None), "slot {slot}");
     }
 
     let last = c
@@ -611,7 +611,7 @@ fn the_history_counts_the_blocks_after_the_voting_deadline() {
         .state_at(last.block.slot(), last.block.hash())
         .unwrap();
     let n = loaded.header_history().current().mark().after_voting;
-    assert_eq!((n.blocks, n.exact), (0, false));
+    assert_eq!((n.blocks, n.uncounted), (0, last.live.tip()));
 }
 
 /// `rewind` also returns the oldest state it takes away.
@@ -639,13 +639,17 @@ fn a_block_on_the_voting_deadline_is_counted() {
     for (slot, blocks, exact) in [(59, 0, true), (60, 1, false), (61, 2, false)] {
         c.apply(slot);
         let n = c.ledger.header_history().current().mark().after_voting;
-        assert_eq!((n.blocks, n.exact), (blocks, true), "slot {slot}");
+        assert_eq!((n.blocks, n.uncounted), (blocks, None), "slot {slot}");
 
         // Loaded at this block, a ledger knows the count only before the deadline.
         let tip = &c.applied.last().unwrap().block;
         let loaded = c.seq.state_at(tip.slot(), tip.hash()).unwrap();
         let n = loaded.header_history().current().mark().after_voting;
-        assert_eq!((n.blocks, n.exact), (0, exact), "loaded at slot {slot}");
+        assert_eq!(
+            (n.blocks, n.uncounted.is_none()),
+            (0, exact),
+            "loaded at slot {slot}"
+        );
     }
 }
 
