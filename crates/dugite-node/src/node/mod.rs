@@ -14517,6 +14517,8 @@ mod era_shape_tests;
 #[cfg(test)]
 mod era_tag_tests;
 #[cfg(test)]
+mod fetch_better_chain_tests;
+#[cfg(test)]
 mod fetch_test_net;
 #[cfg(test)]
 mod fetched_block_check_tests;

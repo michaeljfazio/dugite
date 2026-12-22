@@ -7256,6 +7256,24 @@ pub(crate) mod tests {
         (ch, ingress_tx, egress_rx)
     }
 
+    /// The peer's candidate fragment, as the ChainSync client keeps it: a chain
+    /// from Origin with these `(slot, hash)` headers.
+    fn peer_announced(
+        lc: &ConnectionLifecycleManager,
+        addr: std::net::SocketAddr,
+        headers: &[(u64, [u8; 32])],
+    ) {
+        use crate::genesis_peer_state::{FragAnchor, FragEntry};
+        let peer = lc.peer_registry.register(addr, FragAnchor::Origin);
+        for (block_no, (slot, hash)) in (0..).zip(headers) {
+            peer.on_roll_forward(FragEntry {
+                slot: *slot,
+                hash: *hash,
+                block_no,
+            });
+        }
+    }
+
     /// (a) BlockFetch task must exit within 1 second when cancelled while
     /// `recv_batch` is blocked waiting for `MsgBlock` from the peer.
     ///
@@ -7278,6 +7296,7 @@ pub(crate) mod tests {
         let task_fn = lc.make_blockfetch_task(addr);
 
         // Inject a candidate chain entry so the blockfetch task has headers to fetch.
+        peer_announced(&lc, addr, &[(1, [0x01; 32])]);
         {
             let mut chains = lc.candidate_chains.write().await;
             chains.insert(addr, {
@@ -7356,6 +7375,7 @@ pub(crate) mod tests {
         let (channel, ingress_tx, mut egress_rx) = make_mux_channel_pair();
 
         // Inject two pending headers.
+        peer_announced(&lc, addr, &[(1, [0x02; 32]), (2, [0x03; 32])]);
         {
             let mut chains = lc.candidate_chains.write().await;
             chains.insert(addr, {
