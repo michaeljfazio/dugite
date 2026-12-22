@@ -12,7 +12,9 @@ use super::connection_lifecycle::{keepalive_server_task, ConnectionLifecycleMana
 use super::handshake_reply_tests::{with_node, with_node_then};
 use super::idle_inbound_tests::{closed_after, connect, PING, PONG};
 use super::networking::{NodePeerManager, PeerManagerConfig};
-use super::peer_connection::{PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn};
+use super::peer_connection::{
+    ClientProtocolOutcome, PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn,
+};
 use crate::config::{AcceptedConnectionsLimit, NodeConfig};
 use dugite_network::peer::governor::GovernorAction;
 use dugite_network::peer::manager::PeerSource;
@@ -40,6 +42,14 @@ impl Us {
 
     /// Dial a remote whose responders the test plays by hand.
     async fn dial(&mut self) -> (SocketAddr, PeerConnection) {
+        self.dial_and(|_| {}).await
+    }
+
+    /// As [`Self::dial`], with something done to our end first.
+    async fn dial_and(
+        &mut self,
+        prepare: impl FnOnce(&mut PeerConnection),
+    ) -> (SocketAddr, PeerConnection) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         self.pm.inner.add_peer(addr, PeerSource::Ledger);
@@ -50,9 +60,10 @@ impl Us {
                 .unwrap()
         };
         let dial = async {
-            let conn = PeerConnection::connect(addr, MAGIC, false, true, None, None)
+            let mut conn = PeerConnection::connect(addr, MAGIC, false, true, None, None)
                 .await
                 .unwrap();
+            prepare(&mut conn);
             self.lc
                 .register_warm_connection(addr, conn, 1.0, &mut self.pm)
                 .unwrap();
@@ -184,6 +195,134 @@ async fn an_undecodable_peer_sharing_reply_ends_the_connection() {
         ps.send(vec![0x81, 0x18, 0x63]).await.unwrap();
         us.assert_torn_down(addr, &remote, AT_ONCE).await;
     }
+}
+
+#[derive(Clone, Default)]
+struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Log {
+    fn errors(&self) -> Vec<String> {
+        let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        log.lines()
+            .filter(|line| line.contains("ERROR"))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let to = log.clone();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || to.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+        (log, guard)
+    }
+}
+
+/// A panic in a client ends its connection, as any exception in a mini-protocol
+/// does in cardano-node, and no other one. It counts as one failure, so that the
+/// peer is dialled again only after the delay. The log names the protocol, the
+/// panic, and whose error it is.
+#[tokio::test]
+async fn a_panic_in_a_client_ends_that_connection_only() {
+    let (log, _guard) = Log::capture();
+    let mut us = Us::new();
+    let (other, other_remote) = us.dial().await;
+    let panic_now = std::sync::Arc::new(tokio::sync::Notify::new());
+    let when = std::sync::Arc::clone(&panic_now);
+    let (addr, remote) = us
+        .dial_and(|conn| {
+            let channel = conn.txsubmission_client_channel.take().unwrap();
+            conn.spawn_client(
+                "txsubmission",
+                Box::new(move |_channel, _cancel| {
+                    Box::pin(async move {
+                        when.notified().await;
+                        let seven = 7;
+                        assert_eq!(seven, 8, "a test");
+                        ClientProtocolOutcome::Ended
+                    })
+                }),
+                channel,
+                Default::default(),
+            );
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(remote.is_alive(), "test setup");
+
+    panic_now.notify_one();
+    us.assert_torn_down(addr, &remote, AT_ONCE).await;
+    let peer = us.pm.inner.get_peer(&addr).unwrap();
+    assert!(peer
+        .next_connect_after
+        .is_some_and(|at| at > std::time::Instant::now() + Duration::from_secs(2)));
+    assert!(us.lc.has_connection(&other) && other_remote.is_alive());
+
+    let errors = log.errors();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    for part in ["txsubmission", "a test", "an error of this node"] {
+        assert!(errors[0].contains(part), "{part}: {}", errors[0]);
+    }
+}
+
+/// A panic in a responder ends the connection too, and the responder does not
+/// count as running any more.
+#[tokio::test]
+async fn a_panic_in_a_responder_ends_the_connection() {
+    let (log, _guard) = Log::capture();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accept = async {
+        let (stream, peer) = listener.accept().await.unwrap();
+        PeerConnection::accept(stream, peer, MAGIC, false, true)
+            .await
+            .unwrap()
+    };
+    let (mut ours, theirs) = tokio::join!(
+        accept,
+        PeerConnection::connect(addr, MAGIC, false, true, None, None)
+    );
+    let mut theirs = theirs.unwrap();
+    let panics = || -> ServerProtocolTaskFn {
+        std::sync::Arc::new(|_channel, _cancel| Box::pin(async { panic!("a test") }))
+    };
+    ours.start_server_protocols(panics(), panics(), panics(), panics(), panics())
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(ours.is_alive() && ours.responders() == (0, 0), "test setup");
+
+    let mut blockfetch = theirs.blockfetch_client_channel.take().unwrap();
+    blockfetch.send(vec![0x81, 0x01]).await.unwrap();
+    tokio::time::timeout(AT_ONCE, async {
+        while ours.is_alive() || theirs.is_alive() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both ends see the connection close");
+    assert_eq!(ours.responders(), (0, 1), "running, started");
+    let errors = log.errors();
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("blockfetch") && e.contains("a test")),
+        "{errors:?}"
+    );
 }
 
 /// A PeerSharing request has 60 s for its reply: `timeLimitsPeerSharing`'s

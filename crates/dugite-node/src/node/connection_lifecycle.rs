@@ -1394,6 +1394,8 @@ struct CleanEnd {
     result: Arc<std::sync::OnceLock<ChainSyncClientResult>>,
     /// Asked for by the governor: no failure is counted if it does not work.
     by_governor: bool,
+    /// Their connection ended because a mini-protocol on it panicked.
+    panicked: bool,
     /// When `settle_clean_ends` first saw `stop`.
     since: Option<tokio::time::Instant>,
 }
@@ -1413,20 +1415,63 @@ impl CleanEnd {
     /// `connections`). There is none for a client that ended because the
     /// governor asked it to. One that got to `ForkTooDeep` or another end of its
     /// own while the governor's demotion was under way keeps its delay: the next
-    /// promotion would end the same way.
+    /// promotion would end the same way. After a panic it is that of an error, so
+    /// that a peer with another connection cannot cause the next one at once.
     fn repromote_delay(&self) -> Option<Duration> {
-        let result = *self.result.get()?;
-        if self.by_governor && result == ChainSyncClientResult::AskedToTerminate {
-            return None;
-        }
+        let delay = if self.panicked {
+            REPROMOTE_ERROR_DELAY
+        } else {
+            let result = *self.result.get()?;
+            if self.by_governor && result == ChainSyncClientResult::AskedToTerminate {
+                return None;
+            }
+            result.repromote_delay()
+        };
         let fuzz = rand::Rng::random_range(&mut rand::rng(), 0.1..10.0);
-        Some(result.repromote_delay() + Duration::from_secs_f64(fuzz))
+        Some(delay + Duration::from_secs_f64(fuzz))
     }
 }
+
+/// `repromoteErrorDelay` (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs`
+/// L82).
+const REPROMOTE_ERROR_DELAY: Duration = Duration::from_secs(10);
 
 /// `defaultTimeWaitTimeout` (ouroboros-network 2.1.1.0
 /// `ConnectionManager/Core.hs` L274).
 const DEFAULT_TIME_WAIT: Duration = Duration::from_secs(60);
+
+/// Gives a claimed PeerSharing request slot back when the request is over,
+/// however it ends: the slots are shared by every peer.
+struct InFlightSlot(Arc<std::sync::atomic::AtomicU32>);
+
+impl Drop for InFlightSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The requests for one PeerSharing client. Each has claimed a slot when it was
+/// queued; those never taken give theirs back when the client ends.
+struct ShareRequests {
+    queue: mpsc::Receiver<u8>,
+    in_flight: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl ShareRequests {
+    async fn next(&mut self) -> Option<(u8, InFlightSlot)> {
+        let amount = self.queue.recv().await?;
+        Some((amount, InFlightSlot(Arc::clone(&self.in_flight))))
+    }
+}
+
+impl Drop for ShareRequests {
+    fn drop(&mut self) {
+        self.queue.close();
+        while self.queue.try_recv().is_ok() {
+            drop(InFlightSlot(Arc::clone(&self.in_flight)));
+        }
+    }
+}
 
 /// Manages per-peer connections and temperature transitions.
 ///
@@ -2867,8 +2912,10 @@ impl ConnectionLifecycleManager {
         let addr = cid.remote;
 
         let mut was_hot = false;
+        let mut panicked = false;
         if let Some(conn) = self.take_connection(&cid) {
             was_hot = conn.has_hot_protocols();
+            panicked = conn.panicked();
             // The mux is dead; its tasks are stopped off the held peer-manager
             // lock, as in `demote_to_cold`.
             self.spawn_shutdown(vec![conn], Duration::ZERO);
@@ -2907,7 +2954,8 @@ impl ConnectionLifecycleManager {
             // cardano-node can hold two connections with a peer as well, but
             // its governor follows one of them; losing it makes the peer cold
             // with a failure.
-            if let Some(end) = self.clean_ends.get(&addr).filter(|_| was_hot) {
+            if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
+                end.panicked = panicked;
                 end.stop.cancel();
             }
         }
@@ -2923,6 +2971,17 @@ impl ConnectionLifecycleManager {
     /// Check if any connection (inbound or outbound) exists for the given remote.
     pub fn has_connection(&self, addr: &SocketAddr) -> bool {
         self.has_any_to(*addr)
+    }
+
+    /// A client panics on the connection with the peer's hot protocols.
+    #[cfg(test)]
+    pub(crate) fn a_hot_client_panics(&self, addr: SocketAddr) {
+        self.connections
+            .iter()
+            .find(|(cid, conn)| cid.remote == addr && conn.has_hot_protocols())
+            .expect("a hot connection")
+            .1
+            .a_client_panics();
     }
 
     /// How many responders run for the peer, and how many it has started.
@@ -3134,99 +3193,73 @@ impl ConnectionLifecycleManager {
         conn: &mut super::peer_connection::PeerConnection,
         cancel: tokio_util::sync::CancellationToken,
     ) -> Option<mpsc::Sender<u8>> {
-        /// Gives a claimed request slot back when the request is over, however
-        /// it ends: the slots are shared by every peer.
-        struct InFlightSlot(Arc<std::sync::atomic::AtomicU32>);
-        impl Drop for InFlightSlot {
-            fn drop(&mut self) {
-                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        let channel = conn.take_peersharing_client_channel()?;
 
-        let mut channel = conn.take_peersharing_client_channel()?;
-        let teardown = conn.teardown();
-
-        let (req_tx, mut req_rx) = mpsc::channel::<u8>(4);
+        let (req_tx, req_rx) = mpsc::channel::<u8>(4);
         let peer_manager = self.peer_manager_for_servers.clone();
-        let in_flight = self.peersharing_in_flight.clone();
+        let mut requests = ShareRequests {
+            queue: req_rx,
+            in_flight: self.peersharing_in_flight.clone(),
+        };
 
-        tokio::spawn(async move {
-            use dugite_network::protocol::peersharing::client::PeerSharingClient;
-            debug!(%addr, "peersharing client task started");
+        let run: ProtocolTaskFn = Box::new(move |mut channel, cancel| {
+            Box::pin(async move {
+                use dugite_network::protocol::peersharing::client::PeerSharingClient;
+                debug!(%addr, "peersharing client task started");
 
-            loop {
-                // Wait for a request amount from the governor, or exit when
-                // the channel is closed (connection teardown) or cancelled.
-                let amount: u8 = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        debug!(%addr, "peersharing client task cancelled");
-                        break;
-                    }
-                    maybe_amount = req_rx.recv() => {
-                        match maybe_amount {
-                            Some(a) => a,
-                            None => {
-                                // Sender dropped (connection torn down by lifecycle manager).
-                                debug!(%addr, "peersharing client task: request channel closed, exiting");
-                                break;
+                loop {
+                    // Wait for a request amount from the governor, or exit when
+                    // the channel is closed (connection teardown) or cancelled.
+                    let next = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        next = requests.next() => next,
+                    };
+                    let Some((amount, _slot)) = next else {
+                        debug!(%addr, "peersharing client task exited");
+                        return ClientProtocolOutcome::Ended;
+                    };
+
+                    debug!(%addr, amount, "peersharing: sending MsgShareRequest");
+                    let reply = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            debug!(%addr, "peersharing client task cancelled");
+                            return ClientProtocolOutcome::Ended;
+                        }
+                        r = tokio::time::timeout(
+                            PEERSHARING_REPLY_TIMEOUT,
+                            PeerSharingClient::request_peers(&mut channel, amount),
+                        ) => r,
+                    };
+                    match reply {
+                        Err(_) => {
+                            return ClientProtocolOutcome::Failed(
+                                "no reply within the time limit".into(),
+                            )
+                        }
+                        Ok(Err(e)) => return ClientProtocolOutcome::Failed(e.to_string()),
+                        Ok(Ok(peers)) if peers.is_empty() => {
+                            debug!(%addr, "PeerSharing: peer returned no addresses");
+                        }
+                        Ok(Ok(peers)) => {
+                            let discovered = peers.len();
+                            let mut pm = peer_manager.write().await;
+                            for peer_addr in peers {
+                                pm.add_shared_peer(peer_addr);
                             }
+                            drop(pm);
+                            info!(
+                                %addr,
+                                discovered,
+                                "PeerSharing: added peers to cold set"
+                            );
                         }
-                    }
-                };
-
-                let _slot = InFlightSlot(Arc::clone(&in_flight));
-                debug!(%addr, amount, "peersharing: sending MsgShareRequest");
-                let reply = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        debug!(%addr, "peersharing client task cancelled");
-                        break;
-                    }
-                    r = tokio::time::timeout(
-                        PEERSHARING_REPLY_TIMEOUT,
-                        PeerSharingClient::request_peers(&mut channel, amount),
-                    ) => r,
-                };
-                let reply = match reply {
-                    Ok(reply) => reply,
-                    Err(_) => {
-                        teardown.client_failed("peersharing", "no reply within the time limit");
-                        break;
-                    }
-                };
-                match reply {
-                    Ok(peers) if !peers.is_empty() => {
-                        let discovered = peers.len();
-                        let mut pm = peer_manager.write().await;
-                        for peer_addr in peers {
-                            pm.add_shared_peer(peer_addr);
-                        }
-                        drop(pm);
-                        info!(
-                            %addr,
-                            discovered,
-                            "PeerSharing: added peers to cold set"
-                        );
-                    }
-                    Ok(_) => {
-                        debug!(%addr, "PeerSharing: peer returned no addresses");
-                    }
-                    Err(e) => {
-                        teardown.client_failed("peersharing", &e.to_string());
-                        break;
                     }
                 }
-            }
-
-            // Requests queued behind the last one had claimed their slots too.
-            req_rx.close();
-            while req_rx.try_recv().is_ok() {
-                drop(InFlightSlot(Arc::clone(&in_flight)));
-            }
-
-            debug!(%addr, "peersharing client task exited");
+            })
         });
+        conn.spawn_client("peersharing", run, channel, cancel);
 
         Some(req_tx)
     }
@@ -7223,6 +7256,29 @@ pub(crate) mod tests {
             0,
             "dispatch for unknown peer must not change in-flight counter"
         );
+    }
+
+    /// A client that panics during a request gives back the slot of that request
+    /// and of the ones queued behind it.
+    #[tokio::test]
+    async fn a_panic_gives_back_every_peersharing_slot() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let in_flight = Arc::new(AtomicU32::new(2));
+        let (tx, queue) = mpsc::channel::<u8>(4);
+        for _ in 0..2 {
+            tx.try_send(8).unwrap();
+        }
+        let mut requests = super::ShareRequests {
+            queue,
+            in_flight: Arc::clone(&in_flight),
+        };
+        let slots = Arc::clone(&in_flight);
+        let client = tokio::spawn(async move {
+            let _request = requests.next().await.expect("a queued request");
+            assert_eq!(slots.load(Ordering::Relaxed), 3, "a test");
+        });
+        assert!(client.await.unwrap_err().is_panic());
+        assert_eq!(in_flight.load(Ordering::Relaxed), 0);
     }
 
     /// `PEERSHARING_MAX_IN_FLIGHT` is pinned to 2 to match Haskell's

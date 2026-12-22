@@ -30,13 +30,14 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use dugite_network::handshake::n2n::N2NVersionData;
 use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_server};
@@ -400,6 +401,9 @@ pub struct PeerConnection {
     /// error, aborted by [`ConnectionTeardown`]). See [`Self::mux_ended`].
     mux_ended: CancellationToken,
 
+    /// See [`Self::panicked`].
+    panicked: Arc<AtomicBool>,
+
     // ── Running protocol task handles ──
     //
     // Each entry carries a `&'static str` protocol name alongside the handle
@@ -508,11 +512,51 @@ pub enum ClientProtocolOutcome {
 pub struct ConnectionTeardown {
     cancel: CancellationToken,
     mux_abort: tokio::task::AbortHandle,
+    panicked: Arc<AtomicBool>,
     addr: SocketAddr,
 }
 
 impl ConnectionTeardown {
-    pub fn client_failed(&self, protocol: &'static str, reason: &str) {
+    fn close(&self) {
+        self.cancel.cancel();
+        self.mux_abort.abort();
+    }
+
+    /// Run a mini-protocol. A panic in it closes this connection, and `None` is
+    /// returned.
+    ///
+    /// In cardano-node any exception in a mini-protocol ends the mux
+    /// (network-mux 1.2.0.0 `Network/Mux.hs` `jobHandler`), and one no policy
+    /// knows closes that connection only (`RethrowPolicy.hs`, `ShutdownPeer`).
+    /// The governor counts a failure whoever is to blame. A failure of the store
+    /// that must stop the node has set the halt before it panics; that stands.
+    async fn catch_panic<T>(
+        &self,
+        protocol: &'static str,
+        run: impl Future<Output = T>,
+    ) -> Option<T> {
+        use futures::FutureExt;
+        let panic = match std::panic::AssertUnwindSafe(run).catch_unwind().await {
+            Ok(outcome) => return Some(outcome),
+            Err(panic) => panic,
+        };
+        let text = panic
+            .downcast_ref::<&'static str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no text");
+        error!(
+            addr = %self.addr,
+            protocol,
+            panic = text,
+            "a mini-protocol panicked, an error of this node and not of the peer: closing the connection"
+        );
+        self.panicked.store(true, Ordering::Release);
+        self.close();
+        None
+    }
+
+    fn client_failed(&self, protocol: &'static str, reason: &str) {
         // Already being torn down: this is a consequence, not a cause.
         if !self.cancel.is_cancelled() {
             warn!(
@@ -522,8 +566,7 @@ impl ConnectionTeardown {
                 "client protocol failed, tearing down the connection"
             );
         }
-        self.cancel.cancel();
-        self.mux_abort.abort();
+        self.close();
     }
 }
 
@@ -790,6 +833,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended,
+            panicked: Arc::default(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -990,6 +1034,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended,
+            panicked: Arc::default(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -998,33 +1043,44 @@ impl PeerConnection {
         })
     }
 
-    /// The handle a client protocol task run outside [`Self::spawn_client`]
-    /// (PeerSharing) ends the connection with.
-    pub fn teardown(&self) -> ConnectionTeardown {
+    fn teardown(&self) -> ConnectionTeardown {
         ConnectionTeardown {
             cancel: self.cancel.clone(),
             mux_abort: self.mux_handle.abort_handle(),
+            panicked: Arc::clone(&self.panicked),
             addr: self.addr,
         }
     }
 
+    /// A client of this connection panics.
+    #[cfg(test)]
+    pub(crate) fn a_client_panics(&self) {
+        let teardown = self.teardown();
+        tokio::spawn(async move {
+            teardown
+                .catch_panic("chainsync", async { panic!("a test") })
+                .await
+        });
+    }
+
+    /// One of its mini-protocols panicked.
+    pub fn panicked(&self) -> bool {
+        self.panicked.load(Ordering::Acquire)
+    }
+
     /// Run one client protocol; if it fails or panics, end the connection.
-    fn spawn_client(
+    pub(crate) fn spawn_client(
         &self,
         protocol: &'static str,
         factory: ProtocolTaskFn,
         channel: MuxChannel,
         token: CancellationToken,
     ) -> JoinHandle<()> {
-        use futures::FutureExt;
         let teardown = self.teardown();
         tokio::spawn(async move {
             let run = async move { (factory)(channel, token).await };
-            let outcome = std::panic::AssertUnwindSafe(run)
-                .catch_unwind()
-                .await
-                .unwrap_or_else(|_| ClientProtocolOutcome::Failed("the task panicked".into()));
-            if let ClientProtocolOutcome::Failed(reason) = outcome {
+            let outcome = teardown.catch_panic(protocol, run).await;
+            if let Some(ClientProtocolOutcome::Failed(reason)) = outcome {
                 teardown.client_failed(protocol, &reason);
             }
         })
@@ -1331,9 +1387,7 @@ impl PeerConnection {
                 factory,
                 channel,
                 task_token.clone(),
-                self.cancel.clone(),
-                self.mux_handle.abort_handle(),
-                self.addr,
+                self.teardown(),
                 Arc::clone(&self.remote_use),
             );
             self.server_tasks.push((label, handle, task_token));
@@ -1345,9 +1399,9 @@ impl PeerConnection {
 
     /// Run one responder to termination, then apply the upstream policy.
     ///
-    /// Tearing down means BOTH `conn_cancel.cancel()` and `mux_abort.abort()`.
-    /// The token alone is not enough and would have been a silent no-op for the
-    /// purpose at hand: nothing in the node aborts the mux when the connection
+    /// Tearing down ([`ConnectionTeardown::close`]) means BOTH cancelling the
+    /// connection's token and aborting its mux. The token alone is not enough and
+    /// would have been a silent no-op for the purpose at hand: nothing in the node aborts the mux when the connection
     /// token fires — `shutdown()` cancels the token and aborts `mux_handle` as
     /// two separate steps, and `is_alive()` reads only the mux handle. Cancel
     /// on its own would therefore stop the five protocol tasks while leaving
@@ -1365,11 +1419,10 @@ impl PeerConnection {
         factory: ServerProtocolTaskFn,
         initial_channel: MuxChannel,
         task_token: CancellationToken,
-        conn_cancel: CancellationToken,
-        mux_abort: tokio::task::AbortHandle,
-        addr: SocketAddr,
+        connection: ConnectionTeardown,
         remote_use: Arc<watch::Sender<RemoteUse>>,
     ) -> JoinHandle<()> {
+        let addr = connection.addr;
         let mut any_started = remote_use.subscribe();
         tokio::spawn(async move {
             let mut channel = initial_channel;
@@ -1391,8 +1444,7 @@ impl PeerConnection {
                     data = channel.wait_for_data() => {
                         if let Err(e) = data {
                             debug!(%addr, protocol = label, error = %e, "connection closed");
-                            conn_cancel.cancel();
-                            mux_abort.abort();
+                            connection.close();
                             return;
                         }
                         true
@@ -1415,7 +1467,8 @@ impl PeerConnection {
                     remote.starts += u64::from(by_peer);
                 });
                 let (lent, mut returned) = channel.lend();
-                let outcome = (factory)(lent, task_token.clone()).await;
+                let run = async { (factory)(lent, task_token.clone()).await };
+                let outcome = connection.catch_panic(label, run).await;
                 remote_use.send_modify(|remote| {
                     remote.running -= 1;
                     if remote.running == 0 {
@@ -1423,6 +1476,9 @@ impl PeerConnection {
                     }
                 });
                 rearmed_at = Some(tokio::time::Instant::now() + KEEPALIVE_REARM_DELAY);
+                let Some(outcome) = outcome else {
+                    return;
+                };
                 match outcome {
                     ServerProtocolOutcome::Cancelled => {
                         debug!(%addr, protocol = label, "server protocol cancelled");
@@ -1440,8 +1496,7 @@ impl PeerConnection {
                             "server protocol failed — tearing down the connection \
                              (a mini-protocol error is fatal to the whole mux upstream)"
                         );
-                        conn_cancel.cancel();
-                        mux_abort.abort();
+                        connection.close();
                         return;
                     }
                     ServerProtocolOutcome::ClientDone => {
@@ -1463,8 +1518,7 @@ impl PeerConnection {
                                 "server protocol restarted too often — treating as \
                                  abusive and tearing down the connection"
                             );
-                            conn_cancel.cancel();
-                            mux_abort.abort();
+                            connection.close();
                             return;
                         }
 
@@ -1491,8 +1545,7 @@ impl PeerConnection {
                                     "responder ended but the route cannot be re-armed \
                                      — tearing down rather than going silent"
                                 );
-                                conn_cancel.cancel();
-                                mux_abort.abort();
+                                connection.close();
                                 return;
                             }
                         }
@@ -1762,6 +1815,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended: CancellationToken::new(),
+            panicked: Arc::default(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1833,6 +1887,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended: CancellationToken::new(),
+            panicked: Arc::default(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1908,6 +1963,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended,
+            panicked: Arc::default(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -2006,6 +2062,7 @@ impl PeerConnection {
             cancel,
             server_cancel,
             mux_ended: CancellationToken::new(),
+            panicked: Arc::default(),
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),

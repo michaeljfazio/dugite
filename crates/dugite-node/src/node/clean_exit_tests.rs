@@ -1041,6 +1041,30 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
     }
 }
 
+/// As above, but the hot connection dies of a panic in a client of ours. The peer
+/// is not promoted on its other connection until the delay after an error is
+/// over (`repromoteErrorDelay`, 10 s, plus up to 10 s).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_hot_connection_of_two_dies_of_a_panic_waits_on_the_other() {
+    let mut us = Us::new();
+    let (addr, _remote) = us.hot_peer(Opened::ByUs).await;
+    let other = us.pair_with(addr).await;
+    us.lc.a_hot_client_panics(addr);
+    let start = Instant::now();
+    while us.lc.connection_count() == 2 {
+        assert!(start.elapsed() < Duration::from_secs(5), "not swept");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        us.lc.cleanup_dead_connections(&mut us.pm).await;
+    }
+    assert!(
+        other.is_alive(),
+        "only the connection of the panic is closed"
+    );
+    assert_eq!(us.state(addr), PeerState::Warm);
+    assert!(!us.promotes_after(addr, Duration::from_secs(9)));
+    assert!(us.promotes_after(addr, Duration::from_secs(21)));
+}
+
 /// The connection that a peer opened itself, when our dial to it completes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Theirs {
