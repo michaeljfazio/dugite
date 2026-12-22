@@ -260,9 +260,9 @@ fn every_shipped_checkpoint_is_loaded_under_its_block_number() {
 
 /// Every block of a real mainnet ImmutableDB (EBBs included) whose number is checkpointed has
 /// the checkpointed hash, with the number and hash dugite's decoder gives it: what the node
-/// compares. Needs a database, so it is run by hand:
-/// `DUGITE_MAINNET_IMMUTABLE=<db>/immutable cargo nextest run -p dugite-node --run-ignored only
-/// --no-capture mainnet_checkpoints_agree_with_a_real_immutable_db`.
+/// compares. Needs a database, and takes longer than nextest's timeout, so it is run by hand:
+/// `DUGITE_MAINNET_IMMUTABLE=<db>/immutable cargo test -p dugite-node --test
+/// shipped_network_files -- --ignored --nocapture`.
 #[test]
 #[ignore = "needs a mainnet ImmutableDB in DUGITE_MAINNET_IMMUTABLE"]
 fn mainnet_checkpoints_agree_with_a_real_immutable_db() {
