@@ -208,3 +208,31 @@ async fn a_loe_fragment_behind_the_immutable_tip_is_read_as_empty_there() {
     // The fourth is past k.
     assert_eq!(c.add(0xF8, 8, 0xF7).await, AddBlockResult::StoredAsFork);
 }
+
+/// The same when nothing new is published: a flush alone moves the immutable tip,
+/// and the fragment is read again relative to it.
+#[tokio::test]
+async fn a_flush_changes_how_the_same_loe_fragment_is_read() {
+    let c = Chain::open(2);
+    let at = |b: u8| LoePoint {
+        slot: u64::from(b) * 10,
+        hash: [b; 32],
+    };
+    c.publish(LoeState::Fragment {
+        anchor: None,
+        entries: vec![at(1), at(2), at(3)],
+        k: 3,
+    })
+    .await;
+    c.add_line(6).await;
+    c.db.write().await.flush_to_immutable().unwrap();
+    assert_eq!(
+        c.db.read().await.get_immutable_tip().block_number,
+        BlockNo(4),
+        "control: the fragment is below the immutable tip"
+    );
+
+    c.add(0xF6, 6, 5).await;
+    let r = c.add(0xF7, 7, 0xF6).await;
+    assert_eq!(applied(&r), [h(0xF6), h(0xF7)]);
+}

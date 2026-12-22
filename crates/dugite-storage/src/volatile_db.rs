@@ -570,8 +570,8 @@ pub struct VolatileBlock {
     pub cbor: Vec<u8>,
 }
 
-/// The default delay before orphaned fork blocks are garbage-collected.
-/// Matches Haskell cardano-node's 60-second GC delay for VolatileDB.
+/// The delay before a block that `rollback_to_point` took off the selection is
+/// garbage-collected.
 const GC_DELAY: Duration = Duration::from_secs(60);
 
 /// Plan for switching from one chain to another in the VolatileDB.
@@ -2084,11 +2084,20 @@ impl VolatileDB {
         hash: &Hash32,
         invalid: &HashSet<Hash32>,
     ) -> bool {
-        let selected: HashSet<&Hash32> = self.selected_chain.iter().collect();
+        // Asked for every added block while there is an invalid one, so without a
+        // set of the whole selection. The index holds one block per number, and a
+        // Byron epoch boundary block shares its number with the block before it:
+        // where it hides that one, the walk goes on to the next selected block,
+        // past selected blocks only, which are not invalid.
+        let selected = |h: &Hash32| {
+            self.blocks
+                .get(h)
+                .is_some_and(|b| self.block_no_index.get(&b.block_no) == Some(h))
+        };
         let mut seen: HashSet<Hash32> = HashSet::from([*hash]);
         let mut cur = *hash;
         while let Some(prev) = self.blocks.get(&cur).map(|b| b.prev_hash) {
-            if selected.contains(&prev) || !seen.insert(prev) {
+            if selected(&prev) || !seen.insert(prev) {
                 return false;
             }
             if invalid.contains(&prev) {
@@ -2378,10 +2387,10 @@ impl VolatileDB {
             return None;
         }
 
-        let now = Instant::now();
-        for h in &rollback {
-            self.gc_schedule.insert(*h, now);
-        }
+        // The blocks rolled back stay stored until the ImmutableDB has passed
+        // their slot ([`Self::gc_orphaned_blocks`]). They are valid, and the next
+        // block on them brings them back: only a candidate that contains the added
+        // block is looked at, and it needs every block down to the selection.
         for h in &apply {
             self.gc_schedule.remove(h);
         }
@@ -2579,18 +2588,43 @@ impl VolatileDB {
         self.recompute_tip();
     }
 
-    /// GC orphaned fork blocks whose delay has expired. Returns count removed.
-    pub fn gc_orphaned_blocks(&mut self) -> usize {
+    /// Stored blocks off the selected chain from before `immutable_slot`. No
+    /// candidate can hold one any more.
+    fn passed_by(&self, immutable_slot: u64) -> Vec<Hash32> {
+        let mut passed: Vec<Hash32> = self
+            .slot_index
+            .range(..immutable_slot)
+            .flat_map(|(_, hashes)| hashes)
+            .copied()
+            .collect();
+        if !passed.is_empty() {
+            let selected: HashSet<&Hash32> = self.selected_chain.iter().collect();
+            passed.retain(|h| !selected.contains(h));
+        }
+        passed
+    }
+
+    /// Remove the blocks no chain selection needs. Returns count removed.
+    ///
+    /// - Every block off the selected chain from before `immutable_slot`, the slot
+    ///   of the ImmutableDB tip: `garbageCollect` removes the blocks "with a slot
+    ///   less than" it (ouroboros-consensus 5.5.0.0 `Storage/VolatileDB/API.hs`).
+    /// - Blocks that `rollback_to_point` took off the selection, `GC_DELAY` after
+    ///   that, unless [`Self::keep_out_of_gc`] was asked to keep them.
+    pub fn gc_orphaned_blocks(&mut self, immutable_slot: Option<u64>) -> usize {
         let now = Instant::now();
-        if self.gc_would_rewrite_wal(now) && self.refuse_while_flush_unsynced("gc_orphaned_blocks")
+        let passed = immutable_slot.map_or_else(Vec::new, |slot| self.passed_by(slot));
+        if (!passed.is_empty() || self.gc_would_rewrite_wal(now))
+            && self.refuse_while_flush_unsynced("gc_orphaned_blocks")
         {
             return 0;
         }
-        let expired: Vec<Hash32> = self
+        let expired: HashSet<Hash32> = self
             .gc_schedule
             .iter()
             .filter(|(_, at)| now.duration_since(**at) >= GC_DELAY)
             .map(|(hash, _)| *hash)
+            .chain(passed)
             .collect();
         let count = expired.len();
         for hash in &expired {
@@ -5055,6 +5089,64 @@ mod tests {
             std::fs::metadata(&wal_path).unwrap().len() > floor,
             "WAL grew with appends but was not recompacted back to the floor"
         );
+    }
+
+    /// A switch leaves the blocks it rolls back stored, however long ago it was,
+    /// until the ImmutableDB has passed their slot. So does a fork that was never
+    /// selected.
+    #[test]
+    fn fork_blocks_stay_until_the_immutable_tip_has_passed_them() {
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(1), 10, 1, Hash32::ZERO, vec![1]);
+        db.add_block(h(2), 20, 2, h(1), vec![2]);
+        db.add_block(h(0xF2), 25, 2, h(1), vec![3]);
+        db.add_block(h(0xF3), 30, 3, h(0xF2), vec![4]);
+        db.add_block(h(0xE2), 26, 2, h(1), vec![5]);
+        let plan = db
+            .switch_chain(&h(0xF3), None, 10, false)
+            .expect("a switch");
+        assert_eq!(plan.rollback, [h(2)], "control");
+        db.expire_gc_schedule_for_test();
+        for slot in [None, Some(20)] {
+            assert_eq!(db.gc_orphaned_blocks(slot), 0, "{slot:?}");
+        }
+        assert_eq!(db.gc_orphaned_blocks(Some(26)), 1, "block 2 at slot 20");
+        assert!(!db.has_block(&h(2)));
+        assert!(
+            db.has_block(&h(0xE2)),
+            "the slot of the immutable tip itself"
+        );
+        assert_eq!(db.gc_orphaned_blocks(Some(30)), 1);
+        assert!(db.has_block(&h(0xF2)), "the selected chain is not touched");
+        assert_eq!(db.selected_chain, [h(1), h(0xF2), h(0xF3)]);
+    }
+
+    /// Where a walk back meets the selected chain does not depend on the length of
+    /// the chain, and is right below a boundary block, which hides the block before
+    /// it in the index by number.
+    #[test]
+    fn an_invalid_ancestor_is_found_up_to_the_selection_only() {
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(1), 10, 1, Hash32::ZERO, vec![1]);
+        db.add_block(h(2), 20, 2, h(1), vec![2]);
+        db.add_block(h(0xEB), 21, 2, h(2), vec![3]);
+        db.add_block(h(3), 30, 3, h(0xEB), vec![4]);
+        for (from, prev) in [(0x10u8, 1u8), (0x20, 2), (0x30, 0xEB), (0x40, 3)] {
+            db.add_block_gated(h(from), 40, 4, h(prev), vec![5], false);
+            db.add_block_gated(h(from + 1), 41, 5, h(from), vec![6], false);
+            let ask = |bad: u8| {
+                let invalid = HashSet::from([h(bad)]);
+                db.has_invalid_ancestor_off_selection(&h(from + 1), &invalid)
+            };
+            assert!(ask(from), "{from:x}: the parent, off the selection");
+            assert!(
+                !ask(from + 1),
+                "{from:x}: the block itself is not asked about"
+            );
+            assert!(!ask(0x77), "{from:x}: a block elsewhere");
+        }
     }
 
     /// `keep_out_of_gc` takes rolled-back blocks out of the fork-GC schedule.

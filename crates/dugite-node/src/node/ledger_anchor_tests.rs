@@ -118,8 +118,8 @@ async fn run_leaves_a_selection_at_the_ledger_tip_untouched() {
 }
 
 /// A VolatileDB block the settle step finds ahead of the ledger is not adopted,
-/// even when the ledger would accept it: the normal validated path fetches it
-/// again. This one carries a header that fails Praos validation. (The startup
+/// even when the ledger would accept it: it stays stored, and the reselection
+/// validates it. This one carries a header that fails Praos validation. (The startup
 /// replay itself validates the ledger rules only, not headers: #1329.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_volatile_block_with_a_bad_header_is_not_adopted_by_the_settle_step() {
@@ -160,7 +160,48 @@ async fn a_volatile_block_with_a_bad_header_is_not_adopted_by_the_settle_step() 
         ledger,
         "and not kept as the tip"
     );
-    assert!(!h.node.chain_db.read().await.has_block(block.hash()));
+    assert!(
+        h.node.chain_db.read().await.has_block(block.hash()),
+        "nothing has judged it yet"
+    );
+    h.node.reprocess_stored_blocks().await;
+    assert_eq!(h.ledger_tip_point().await, ledger, "refused");
+    assert_eq!(h.chain_db_tip_point().await, ledger);
+}
+
+/// A replay that stopped short of a valid stored block for a reason of its own (a
+/// read error) costs no block: no peer may have one we forged. It is on disk after the
+/// settle step, and the reselection takes it without a peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_block_the_replay_did_not_reach_is_kept_and_selected_again() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
+        .await;
+    let block = h.decode(&cbor).expect("decodes");
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(*block.hash(), SlotNo(slot), BlockNo(2), tip.1, cbor)
+            .expect("store");
+        db.persist().expect("persist");
+    }
+
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
+
+    assert_eq!(h.chain_db_tip_point().await, point(tip), "cut");
+    let image = tempfile::tempdir().expect("tempdir");
+    super::startup_replay_tests::copy_crash_image(h.dir.path(), image.path());
+    let node =
+        super::era_tag_tests::build_node(image.path(), dugite_storage::StorageConfig::default());
+    assert!(
+        node.chain_db.read().await.has_block(block.hash()),
+        "a crash now does not lose it"
+    );
+    h.node.reprocess_stored_blocks().await;
+    let best = point((slot, *block.hash()));
+    assert_eq!(h.ledger_tip_point().await, best);
+    assert_eq!(h.chain_db_tip_point().await, best);
 }
 
 /// The ledger's own block must be on the CANONICAL chain before the selection is

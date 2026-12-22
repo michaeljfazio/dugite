@@ -1565,9 +1565,13 @@ impl ChainDB {
         self.volatile.valid_prefix_tip(tip_hash, invalid)
     }
 
-    /// GC orphaned fork blocks from volatile. Returns count removed.
+    /// See [`VolatileDB::gc_orphaned_blocks`]. Returns count removed.
     pub fn gc_volatile(&mut self) -> usize {
-        self.volatile.gc_orphaned_blocks()
+        let immutable_slot = self
+            .get_immutable_tip_point()
+            .and_then(|p| p.slot())
+            .map(|s| s.0);
+        self.volatile.gc_orphaned_blocks(immutable_slot)
     }
 
     // -- Flush / Lifecycle --------------------------------------------------

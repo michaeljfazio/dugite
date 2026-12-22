@@ -473,3 +473,234 @@ async fn the_ledger_reaching_genesis_asks_for_a_reselection() {
     h.node.publish_ledger_can_reach_origin().await;
     assert!(!h.node.reselect.take(), "once");
 }
+
+// ── A pending reselection is served ─────────────────────────────────────────
+
+/// Select `blocks` in the ChainDB as an earlier run would have left them, past
+/// the ledger and without a check.
+async fn store_unchecked(h: &Harness, blocks: &[Undelivered]) {
+    for b in blocks {
+        let block: Block = h.decode(&b.cbor).unwrap();
+        h.node
+            .chain_db
+            .write()
+            .await
+            .add_block(
+                *block.hash(),
+                block.slot(),
+                block.block_number(),
+                *block.prev_hash(),
+                b.cbor.clone(),
+            )
+            .expect("store");
+    }
+}
+
+/// At the start the selection is cut to the ledger's tip. The best stored chain is
+/// then selected without a new block, as Haskell's `initialChainSelection` goes on
+/// to its next candidate, also in Praos mode.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_that_cuts_the_selection_selects_the_best_stored_chain() {
+    let (mut h, a) = harness().await;
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, a.0 + 1, a.0 + 200, 2, a.1)
+        .await;
+    let cbor = forge_with(&mut h, slot, 2, a.1, vec![missing_input_spend()]).await;
+    let bad = *h.decode(&cbor).unwrap().hash();
+    let mut selected = vec![Undelivered {
+        cbor,
+        at: (slot, bad),
+    }];
+    selected.extend(forge_chain(&mut h, slot + 1, bad, 3..=5).await);
+    let fork = forge_chain(&mut h, slot + 60, a.1, 2..=3).await;
+    store_unchecked(&h, &selected).await;
+    store_unchecked(&h, &fork).await;
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        point(selected[3].at),
+        "control"
+    );
+    h.node.reselect.take();
+
+    let (_stop, rx) = tokio::sync::watch::channel(false);
+    h.node.settle_chain_db_with_ledger(&rx).await;
+    assert_tip(&h, a, "control: cut to the ledger").await;
+    assert!(serve_reselect(&mut h).await, "a reselection is asked for");
+    assert_tip(&h, fork[1].at, "the best chain that is valid").await;
+}
+
+/// More refused forks than one selection goes through: the node stays on its
+/// chain, looks again after a while with no new block, and reaches the good one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_selection_that_ends_at_the_cap_goes_on_later() {
+    let (mut h, a) = harness().await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    publish_loe(&h, &[a, x]);
+    // F2, and on it F3 and as many forks with a refused block 3 and a block 4.
+    let f = forge_chain(&mut h, x.0 + 20, a.1, 2..=3).await;
+    let mut from = f[1].at.0 + 1;
+    let mut stored: Vec<Vec<u8>> = f.iter().map(|b| b.cbor.clone()).collect();
+    for _ in 0..super::MAX_RESELECT_ROUNDS + 4 {
+        let (slot, _) = h
+            .honest_leader_block(Era::Conway, PV, from, from + 200, 3, f[0].at.1)
+            .await;
+        let bad = forge_with(&mut h, slot, 3, f[0].at.1, vec![missing_input_spend()]).await;
+        let hash = *h.decode(&bad).unwrap().hash();
+        stored.push(bad);
+        stored.push(
+            forge_chain(&mut h, slot + 1, hash, 4..=4)
+                .await
+                .remove(0)
+                .cbor,
+        );
+        from = slot + 1;
+    }
+    for cbor in &stored {
+        h.deliver(cbor).await;
+    }
+    assert_tip(&h, x, "control: the LoE holds the forks back").await;
+    h.node.loe_out.store(Arc::new(LoeState::Disabled));
+    h.node.reselect.take();
+
+    h.node.reprocess_stored_blocks().await;
+    assert_ne!(
+        h.ledger_tip_point().await,
+        point(f[1].at),
+        "control: the cap"
+    );
+    assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
+    assert!(
+        !h.node.reselect.is_pending(),
+        "not at once: it must not spin"
+    );
+
+    let again = std::time::Duration::from_secs(20);
+    tokio::time::timeout(again, h.node.reselect.requested())
+        .await
+        .expect("asked for again");
+    h.node.reprocess_stored_blocks().await;
+    assert_tip(&h, f[1].at, "the good fork").await;
+}
+
+/// The wait doubles while selections end at the cap, up to about a minute, and
+/// starts again after one that settled.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_after_the_cap_grows_and_is_bounded() {
+    let (mut h, a) = harness().await;
+    let waits: Vec<u64> = (0..9)
+        .map(|_| h.node.ask_for_a_later_reselection().as_secs())
+        .collect();
+    assert_eq!(waits, [1, 2, 4, 8, 16, 32, 64, 64, 64]);
+    // A switch that settles.
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    for block in forge_chain(&mut h, x.0 + 20, a.1, 2..=3).await {
+        h.deliver(&block.cbor).await;
+    }
+    assert_eq!(h.node.ask_for_a_later_reselection().as_secs(), 1);
+}
+
+/// A held block is not collected before its slot comes, unless that is too far
+/// ahead. Nor is a chain that a switch rolled back.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_and_rolled_back_blocks_are_not_scheduled_for_collection() {
+    let (mut h, a) = harness().await;
+    let b = forge_chain(&mut h, a.0 + 50, a.1, 2..=2).await.remove(0);
+    h.node.wall_clock_slot_for_test = Some(a.0);
+    h.deliver(&b.cbor).await;
+    assert_tip(&h, a, "control: held").await;
+    assert!(!h.is_marked_invalid(&b.at.1).await, "control: held");
+    let db = h.node.chain_db.clone();
+    assert_eq!(db.read().await.volatile_gc_pending(), 0);
+
+    // The harness forges no block that is this far ahead, so its slot is made up.
+    let (mut h, a) = harness().await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    h.node.wall_clock_slot_for_test = Some(a.0);
+    let far = a.0 + 50 + dugite_storage::InvalidBlockCache::MAX_KEPT_EARLY_SLOTS;
+    let far = dugite_primitives::time::SlotNo(far);
+    h.node.hold_early_block(x.1, far, &point(a)).await;
+    assert_eq!(h.node.chain_db.read().await.volatile_gc_pending(), 1);
+
+    let (mut h, a) = harness().await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    for block in forge_chain(&mut h, x.0 + 20, a.1, 2..=3).await {
+        h.deliver(&block.cbor).await;
+    }
+    assert_ne!(h.chain_db_tip_point().await, point(x), "control: a switch");
+    let db = h.node.chain_db.read().await;
+    assert_eq!(db.volatile_gc_pending(), 0);
+    assert!(db.has_block(&x.1));
+}
+
+/// A producer whose slot comes while a reselection is pending forges on its result.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_reselection_is_served_before_the_leadership_check() {
+    let (mut h, a) = harness().await;
+    h.enable_forging().await;
+    // The switch goes back to `a`: the stake of the forging pool must be there too.
+    h.node.reanchor_ledger_seq("test: a forging pool").await;
+    let [_, best] = with_a_deferred_better_fork(&mut h, a).await;
+    let (slot, _) = h
+        .honest_leader_block(Era::Conway, PV, best.0 + 1, best.0 + 200, 6, best.1)
+        .await;
+    h.node.reselect.request();
+    h.node.wall_clock_slot_for_test = Some(slot);
+
+    let wake = Ok(Some(dugite_primitives::time::SlotNo(slot)));
+    assert!(h.node.on_clock_wake(wake).await.is_none());
+
+    let db = h.node.chain_db.read().await;
+    assert!(db.is_on_chain(&best.1), "the better fork is selected");
+    let tip = db.get_tip().point;
+    assert_eq!(
+        tip.slot(),
+        Some(dugite_primitives::time::SlotNo(slot)),
+        "and the forged block is on it"
+    );
+}
+
+/// The run loop serves a request while nothing else happens: no block, no slot.
+#[test]
+fn the_run_loop_serves_a_reselection() {
+    use super::empty_topology_tests::{counted_clock, empty_topology, with_hang_guard};
+    with_hang_guard("the_run_loop_serves_a_reselection", || async {
+        let (mut h, a) = harness().await;
+        // Held back by the LoE, which is on another chain. An extension, not a fork: the run starts with an empty
+        // rollback window and no snapshot, so it could not leave `a`.
+        publish_loe(&h, &[a, (a.0 + 1, Hash32::from_bytes([0x99; 32]))]);
+        let block = forge_chain(&mut h, a.0 + 1, a.1, 2..=2).await.remove(0);
+        h.deliver(&block.cbor).await;
+        assert_tip(&h, a, "control: held back").await;
+        let best = block.at;
+        h.node.topology = empty_topology(&h);
+        // A clock that stands still, so that no slot comes.
+        let (clock, _) = counted_clock(&h, best.0 + 5, 1).await;
+        let now = clock();
+        h.node.slot_clock_now_for_test = Some(Box::new(move || now));
+        let (reselect, loe) = (h.node.reselect.clone(), h.node.loe_out.clone());
+        let tip = h.node.ledger_tip_slot_tx.subscribe();
+        let drive = async {
+            let pause = std::time::Duration::from_millis(20);
+            reselect.request();
+            while reselect.is_pending() {
+                tokio::time::sleep(pause).await;
+            }
+            // The first slot has been handled by now.
+            tokio::time::sleep(pause * 50).await;
+            assert_ne!(*tip.borrow(), best.0, "control: held back");
+            loe.store(Arc::new(LoeState::Disabled));
+            reselect.request();
+            while *tip.borrow() != best.0 {
+                tokio::time::sleep(pause).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = drive => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(60)) => {
+                panic!("the request was not served")
+            }
+        }
+    });
+}

@@ -312,13 +312,24 @@ impl InvalidBlockCache {
         self.entries.keys().copied().collect()
     }
 
+    /// How many held blocks are kept in the store until their slot comes.
+    pub const MAX_KEPT_EARLY: usize = 256;
+
+    /// How far ahead of the clock the slot of such a block may be.
+    pub const MAX_KEPT_EARLY_SLOTS: u64 = 3_600;
+
     /// Keep the stored block `hash` out of chain selection until its slot comes.
+    /// Returns whether it should also be kept in the store until then: `latest` is
+    /// the last slot that has come, and a peer must not fill the store with blocks
+    /// from any later one.
     ///
     /// Haskell never adds such a block: its ChainSync client waits for the slot
     /// or drops the peer (`InFutureCheck`). dugite finds out when it applies the
     /// block, which is stored by then.
-    pub fn hold_early(&mut self, hash: BlockHeaderHash, slot: SlotNo) {
+    pub fn hold_early(&mut self, hash: BlockHeaderHash, slot: SlotNo, latest: SlotNo) -> bool {
         self.early.insert(hash, slot);
+        self.early.len() <= Self::MAX_KEPT_EARLY
+            && slot.0 <= latest.0.saturating_add(Self::MAX_KEPT_EARLY_SLOTS)
     }
 
     /// The blocks held until their slot comes.
@@ -2147,6 +2158,29 @@ mod tests {
         let reason = cache.get(&hash).expect("should be in cache");
         assert_eq!(reason, "bad VRF proof");
         assert_eq!(cache.len(), 1);
+    }
+
+    /// Every early block is held out of selection; only so many, and only so far
+    /// ahead, are worth keeping in the store.
+    #[test]
+    fn early_blocks_kept_in_the_store_are_bounded() {
+        let (max, far) = (
+            InvalidBlockCache::MAX_KEPT_EARLY,
+            InvalidBlockCache::MAX_KEPT_EARLY_SLOTS,
+        );
+        let hash = |n: usize| {
+            let mut b = [0u8; 32];
+            b[..8].copy_from_slice(&(n as u64).to_be_bytes());
+            Hash32::from_bytes(b)
+        };
+        let mut cache = InvalidBlockCache::new();
+        assert!(!cache.hold_early(hash(0), SlotNo(100 + far + 1), SlotNo(100)));
+        assert!(cache.excluded().unwrap().contains(&hash(0)));
+        for n in 1..max {
+            assert!(cache.hold_early(hash(n), SlotNo(100 + far), SlotNo(100)));
+        }
+        assert!(!cache.hold_early(hash(max), SlotNo(101), SlotNo(100)));
+        assert_eq!(cache.excluded().unwrap().len(), max + 1);
     }
 
     #[test]
