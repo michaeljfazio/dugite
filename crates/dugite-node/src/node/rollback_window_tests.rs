@@ -85,7 +85,7 @@ fn list_snaps(dir: &std::path::Path, tag: &str) {
 }
 
 /// A copy of the node's directory as a crash would leave it.
-async fn crash_image(h: Harness) -> tempfile::TempDir {
+pub(super) async fn crash_image(h: Harness) -> tempfile::TempDir {
     {
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist");

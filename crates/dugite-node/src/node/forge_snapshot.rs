@@ -143,47 +143,63 @@ pub(crate) fn revalidate_pool_after_rollback(
     )
 }
 
-/// The inputs a block's top-level transactions spent, for the per-block sweep's cheap first
-/// pass: what the ledger's UTXO rule removed for them.
-///
-/// A Phase-2-valid tx spends its `inputs`. A tx whose verdict is `is_valid = false` spends ONLY
-/// its collateral inputs (`Babbage.updateUTxOState`, `Phase2Invalid`:
-/// `utxoKeep = collateralInputs ⋪ utxo`; Alonzo likewise): its regular inputs stay unspent, so a
-/// pooled tx that spends them is still valid after the block. Reference inputs are never spent.
-/// The mempool sync reapplies every pooled tx against the post-block ledger with no consumed-input
-/// shortcut (`implSyncWithLedger` -> `revalidateTxsFor'`), so this set must not be wider than the
-/// ledger's own removal. It can be narrower: the inputs spent by a Dijkstra block tx's
-/// sub-transactions are not listed, and the ledger pass over the pool judges those.
-pub(crate) fn block_consumed_inputs(
-    txs: &[Transaction],
-) -> std::collections::HashSet<TransactionInput> {
-    let mut consumed = std::collections::HashSet::new();
-    for tx in txs {
-        if tx.is_valid {
-            consumed.extend(tx.body.inputs.iter().cloned());
-        } else {
-            consumed.extend(tx.body.collateral.iter().cloned());
+/// What the blocks applied since the last mempool sync did to the pool: the transactions they
+/// confirmed and the inputs these spent.
+#[derive(Default)]
+pub(crate) struct ConfirmedTxs {
+    hashes: Vec<dugite_primitives::hash::TransactionHash>,
+    consumed: std::collections::HashSet<TransactionInput>,
+}
+
+impl ConfirmedTxs {
+    pub(crate) fn of(block_txs: &[Transaction]) -> Self {
+        let mut confirmed = Self::default();
+        confirmed.add(block_txs);
+        confirmed
+    }
+
+    /// Add the next block's transactions, and the inputs its top-level transactions spent (for
+    /// the sweep's cheap first pass): what the ledger's UTXO rule removed for them.
+    ///
+    /// A Phase-2-valid tx spends its `inputs`. A tx whose verdict is `is_valid = false` spends ONLY
+    /// its collateral inputs (`Babbage.updateUTxOState`, `Phase2Invalid`:
+    /// `utxoKeep = collateralInputs ⋪ utxo`; Alonzo likewise): its regular inputs stay unspent, so a
+    /// pooled tx that spends them is still valid after the block. Reference inputs are never spent.
+    /// The mempool sync reapplies every pooled tx against the post-block ledger with no consumed-input
+    /// shortcut (`implSyncWithLedger` -> `revalidateTxsFor'`), so this set must not be wider than the
+    /// ledger's own removal. It can be narrower: the inputs spent by a Dijkstra block tx's
+    /// sub-transactions are not listed, and the ledger pass over the pool judges those.
+    pub(crate) fn add(&mut self, block_txs: &[Transaction]) {
+        for tx in block_txs {
+            self.hashes.push(tx.hash);
+            let spent = if tx.is_valid {
+                &tx.body.inputs
+            } else {
+                &tx.body.collateral
+            };
+            self.consumed.extend(spent.iter().cloned());
         }
     }
-    consumed
+
+    pub(crate) fn hashes(&self) -> &[dugite_primitives::hash::TransactionHash] {
+        &self.hashes
+    }
 }
 
 /// The per-block sweep (`post_block_apply_updates`): after a block is applied, every pooled tx
-/// that the new tip invalidates leaves the pool, in FIFO order. `block_txs` are the block's
-/// transactions: the sweep derives the inputs the block spent from them itself
-/// ([`block_consumed_inputs`]), so no caller can hand it a wider set. Returns the hashes the sweep refused; their in-pool descendants
-/// leave with them but are NOT listed (unlike [`revalidate_pool_after_rollback`], which lists
-/// every hash that left).
+/// that the new tip invalidates leaves the pool, in FIFO order. `confirmed` derives the inputs
+/// the block spent itself, so no caller can hand the sweep a wider set. Returns the hashes the
+/// sweep refused; their in-pool descendants leave with them but are NOT listed (unlike
+/// [`revalidate_pool_after_rollback`], which lists every hash that left).
 pub(crate) fn sweep_pool_after_block(
     pool: &dugite_mempool::Mempool,
     ls: &LedgerState,
     tip_slot: u64,
-    block_txs: &[Transaction],
+    confirmed: &ConfirmedTxs,
     slot_config: &dugite_ledger::plutus::SlotConfig,
     ctx: &ValidationContext,
     rerun_phase2: bool,
 ) -> Vec<dugite_primitives::hash::TransactionHash> {
-    let consumed = block_consumed_inputs(block_txs);
     // The live pool, not a snapshot: see [`LivePoolView`].
     let utxo_view = LivePoolView {
         on_chain: &ls.utxo.utxo_set,
@@ -192,7 +208,12 @@ pub(crate) fn sweep_pool_after_block(
     pool.revalidate_all(|tx| {
         // Cheap first pass: an input consumed by the block just applied is gone even though
         // the virtual-UTxO overlay may still list it.
-        if tx.body.inputs.iter().any(|i| consumed.contains(i)) {
+        if tx
+            .body
+            .inputs
+            .iter()
+            .any(|i| confirmed.consumed.contains(i))
+        {
             return false;
         }
         if let Some(ttl) = tx.body.ttl {
@@ -1155,7 +1176,15 @@ pub(super) mod tests {
         let block = [tx(0xE1, outpoint(0xA1, 0), 10_000_000, 400_000)];
         let ctx = ls.mempool_validation_context();
         let slot = ls.first_slot_of_epoch(4) + 10;
-        let removed = sweep_pool_after_block(&pool, &ls, slot, &block, &slot_config(), &ctx, false);
+        let removed = sweep_pool_after_block(
+            &pool,
+            &ls,
+            slot,
+            &ConfirmedTxs::of(&block),
+            &slot_config(),
+            &ctx,
+            false,
+        );
         // C depends on A through the input it reads (a reference or collateral input is a
         // dependency edge like a spent one), so it leaves WITH A as its descendant, and the
         // sweep lists only what it judged and refused: A.
@@ -1172,7 +1201,15 @@ pub(super) mod tests {
         let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
         let (a_h, c_h) = (a.hash, c.hash);
         let kept = self::pool(vec![a, c]);
-        let removed = sweep_pool_after_block(&kept, &ls, slot, &[], &slot_config(), &ctx, false);
+        let removed = sweep_pool_after_block(
+            &kept,
+            &ls,
+            slot,
+            &ConfirmedTxs::default(),
+            &slot_config(),
+            &ctx,
+            false,
+        );
         assert!(
             removed.is_empty(),
             "a reader of a kept parent stays: {removed:?}"
@@ -1276,7 +1313,15 @@ pub(super) mod tests {
     ) -> Vec<Hash32> {
         let ctx = ls.mempool_validation_context();
         let slot = ls.first_slot_of_epoch(4) + 10;
-        sweep_pool_after_block(pool, ls, slot, block_txs, &slot_config(), &ctx, false)
+        sweep_pool_after_block(
+            pool,
+            ls,
+            slot,
+            &ConfirmedTxs::of(block_txs),
+            &slot_config(),
+            &ctx,
+            false,
+        )
     }
 
     /// The ledger consumes only the COLLATERAL of a tx whose Phase-2 verdict is false
@@ -1501,8 +1546,15 @@ pub(super) mod tests {
             assert_eq!(after_rollback.tx_hashes_ordered(), expected_pool);
 
             let after_block = pool(vec![voter.clone(), plain.clone()]);
-            let swept =
-                sweep_pool_after_block(&after_block, &ls, slot, &[], &slot_config(), &ctx, false);
+            let swept = sweep_pool_after_block(
+                &after_block,
+                &ls,
+                slot,
+                &ConfirmedTxs::default(),
+                &slot_config(),
+                &ctx,
+                false,
+            );
             assert_eq!(swept, expected_removed, "block sweep, elected={elected}");
             assert_eq!(after_block.tx_hashes_ordered(), expected_pool);
 
@@ -1568,7 +1620,15 @@ pub(super) mod tests {
         let removed = if by_sweep {
             let block = [tx(0xE2, outpoint(0xA9, 0), 10_000_000, 400_000)];
             let ctx = ls.mempool_validation_context();
-            sweep_pool_after_block(&pool, &ls, slot, &block, &slot_config(), &ctx, false)
+            sweep_pool_after_block(
+                &pool,
+                &ls,
+                slot,
+                &ConfirmedTxs::of(&block),
+                &slot_config(),
+                &ctx,
+                false,
+            )
         } else {
             rollback_pass(&pool, &ls, slot)
         };

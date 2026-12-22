@@ -154,7 +154,7 @@ impl ServeCore {
 
             match msg {
                 ChainSyncMessage::MsgFindIntersect(points) => {
-                    self.handle_find_intersect(channel, block_provider, &points)
+                    self.handle_find_intersect(channel, block_provider, &points, &mut rollback_rx)
                         .await?;
                 }
                 ChainSyncMessage::MsgRequestNext => {
@@ -225,7 +225,13 @@ impl ServeCore {
         channel: &mut MuxChannel,
         block_provider: &B,
         points: &[Point],
+        rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
     ) -> Result<(), ProtocolError> {
+        // The cuts queued so far are older than a point found below on the
+        // chain as it is now: a found intersection leaves them behind. Taken
+        // before the lookup, so a cut that comes after it is kept. If nothing is
+        // found the cursor stays, and so does its queue.
+        let cuts_from_now = rollback_rx.resubscribe();
         let tip = block_provider.get_tip();
 
         // Walk points in order (most recent first), find the first one we have.
@@ -237,6 +243,7 @@ impl ServeCore {
                     self.cursor_hash = [0; 32];
                     self.cursor_initialized = true;
                     self.cursor_at_origin = true;
+                    *rollback_rx = cuts_from_now;
 
                     let response = encode_message(&ChainSyncMessage::MsgIntersectFound {
                         point: Point::Origin,
@@ -254,6 +261,7 @@ impl ServeCore {
                             self.cursor_hash = *hash;
                             self.cursor_initialized = true;
                             self.cursor_at_origin = false;
+                            *rollback_rx = cuts_from_now;
 
                             let response = encode_message(&ChainSyncMessage::MsgIntersectFound {
                                 point: point.clone(),
@@ -315,18 +323,6 @@ impl ServeCore {
         announcement_rx: &mut broadcast::Receiver<BlockAnnouncement>,
         rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
     ) -> Result<(), ProtocolError> {
-        // ── Check for pending rollbacks before serving ──────────────────────
-        // Drain any rollback announcements that arrived between the last
-        // MsgRequestNext and now.  If the cursor is beyond the rollback point,
-        // we must send MsgRollBackward instead of the next block.
-        if let Some(rb) = Self::drain_rollback(rollback_rx) {
-            if self.cursor_slot > rb.slot
-                || (self.cursor_slot == rb.slot && self.cursor_hash != rb.hash)
-            {
-                return self.send_rollback(channel, block_provider, &rb).await;
-            }
-        }
-
         // ── Drain buffered block announcements ──────────────────────────────
         // Block announcements are broadcast as dugite forges/relays blocks,
         // and are buffered in the receiver.  The direct `next_block` lookup
@@ -349,7 +345,10 @@ impl ServeCore {
         // Try to find and serve the next block after our cursor.
         let task_id = self as *const _ as usize;
         let pre_lookup_cursor = self.cursor_slot;
-        if self.try_serve_next_block(channel, block_provider).await? {
+        if self
+            .try_serve_next_block(channel, block_provider, rollback_rx)
+            .await?
+        {
             tracing::debug!(
                 task_id,
                 protocol = self.protocol,
@@ -404,33 +403,23 @@ impl ServeCore {
                 // when the chain switches to a better fork.
                 rollback = rollback_rx.recv() => {
                     match rollback {
-                        Ok(rb) => {
-                            // Only send rollback if cursor is at or beyond the
-                            // rollback point.  If cursor is behind, the peer
-                            // hasn't seen the rolled-back blocks yet and will
-                            // naturally follow the new fork.
-                            if self.cursor_slot > rb.slot
-                                || (self.cursor_slot == rb.slot && self.cursor_hash != rb.hash)
-                            {
-                                self.send_rollback(channel, block_provider, &rb).await?;
-                                true
-                            } else {
-                                // Cursor is behind the rollback point — route
-                                // through `try_serve_next_block` so cursor
-                                // revalidation (Bug J) still applies on the
-                                // post-rollback chain.
-                                self.try_serve_next_block(channel, block_provider).await?
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => {
-                            // Missed rollback events — send rollback to current tip.
-                            let tip = block_provider.get_tip();
-                            let rb = RollbackAnnouncement {
-                                slot: tip.slot,
-                                hash: tip.hash,
-                            };
-                            self.send_rollback(channel, block_provider, &rb).await?;
+                        // Only a follower on the dropped suffix is sent back
+                        // (see `follow_cuts`). For any other this is no news: it
+                        // goes on waiting, and hears of a chain it is not on when
+                        // a block of that chain is announced.
+                        Ok(rb) if rb.dropped.contains(&self.cursor_hash) => {
+                            let at = (rb.slot, rb.hash);
+                            let to = Self::displaced(at, block_provider, rollback_rx)
+                                .unwrap_or(at);
+                            self.send_rollback(channel, block_provider, to).await?;
                             true
+                        }
+                        Ok(_) => false,
+                        // The cuts that were missed may concern the cursor: ask
+                        // the store.
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            self.try_serve_next_block(channel, block_provider, rollback_rx)
+                                .await?
                         }
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
@@ -456,25 +445,9 @@ impl ServeCore {
                             // MsgRequestNext to re-serve the first block, which
                             // Haskell rejects with `UnexpectedBlockNo`.
                             //
-                            // Bug J fix (2026-05-16): defence-in-depth — drain
-                            // any queued rollback first so the
-                            // announcement-first race is closed even if
-                            // `try_serve_next_block`'s cursor revalidation
-                            // somehow missed (e.g., the cursor was still on
-                            // the old chain but the rollback queue had a
-                            // pending event).
-                            if let Some(rb) = Self::drain_rollback(rollback_rx) {
-                                if self.cursor_slot > rb.slot
-                                    || (self.cursor_slot == rb.slot && self.cursor_hash != rb.hash)
-                                {
-                                    self.send_rollback(channel, block_provider, &rb).await?;
-                                    true
-                                } else {
-                                    self.try_serve_next_block(channel, block_provider).await?
-                                }
-                            } else {
-                                self.try_serve_next_block(channel, block_provider).await?
-                            }
+                            // It follows the queued rollbacks first.
+                            self.try_serve_next_block(channel, block_provider, rollback_rx)
+                                .await?
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(
@@ -484,7 +457,8 @@ impl ServeCore {
                             );
                             // Route through `try_serve_next_block` so cursor
                             // revalidation still applies after the lag.
-                            self.try_serve_next_block(channel, block_provider).await?
+                            self.try_serve_next_block(channel, block_provider, rollback_rx)
+                                .await?
                         }
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
@@ -497,7 +471,8 @@ impl ServeCore {
                         timeout_seconds = timeout.as_secs(),
                         "chainsync server: StMustReply timed out — re-polling block provider for next block"
                     );
-                    self.try_serve_next_block(channel, block_provider).await?
+                    self.try_serve_next_block(channel, block_provider, rollback_rx)
+                                .await?
                 }
             };
 
@@ -539,47 +514,49 @@ impl ServeCore {
         &mut self,
         channel: &mut MuxChannel,
         block_provider: &B,
+        rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
     ) -> Result<bool, ProtocolError> {
         let task_id = self as *const _ as usize;
-        // ── Cursor revalidation (Bug J) ─────────────────────────────────────
-        // Skip when the cursor is at Origin — the all-zero hash is by design
-        // not a stored block, so `is_on_chain` would always be false and we'd
-        // emit a redundant Origin → Origin rollback.
-        if !self.cursor_at_origin && !block_provider.is_on_chain(&self.cursor_hash) {
-            let rb = match block_provider.find_chain_ancestor(&self.cursor_hash) {
-                Some((slot, hash, _bn)) => RollbackAnnouncement { slot, hash },
-                // No ancestor reachable on chain — rewind all the way to
-                // Origin and let the peer resync from genesis.
-                None => RollbackAnnouncement {
-                    slot: 0,
-                    hash: [0u8; 32],
-                },
-            };
-            tracing::info!(
-                task_id,
-                protocol = self.protocol,
-                cursor_slot = self.cursor_slot,
-                rewind_slot = rb.slot,
-                "chainsync server: cursor rolled off chain; \
-                 sending MsgRollBackward to ancestor"
-            );
-            self.send_rollback(channel, block_provider, &rb).await?;
-            return Ok(true);
-        }
-
-        // When cursor_at_origin is true, use the inclusive `>=` lookup so that
-        // a block at slot 0 is not skipped.  The strict `>` lookup would miss
-        // it since cursor_slot is 0.
-        //
-        // Otherwise advance by POINT, not by slot: a Byron EBB shares its
-        // absolute slot with the first main block of the epoch, and a
-        // slot-only advance from the EBB would skip that main block,
-        // serving the peer a chain with a hole in it.
         let lookup_start = std::time::Instant::now();
-        let next_block = if self.cursor_at_origin {
-            block_provider.get_block_at_or_after_slot(0)
-        } else {
-            block_provider.get_next_block_after_point(self.cursor_slot, &self.cursor_hash)
+        let next_block = loop {
+            // ── Cursor revalidation (Bug J) ─────────────────────────────────
+            // Skip when the cursor is at Origin — the all-zero hash is by design
+            // not a stored block, so `is_on_chain` would always be false and we'd
+            // emit a redundant Origin → Origin rollback.
+            let mut cursor = (self.cursor_slot, self.cursor_hash);
+            if self.cursor_at_origin {
+                Self::follow_cuts(&mut cursor, rollback_rx);
+            } else if let Some(to) = Self::displaced(cursor, block_provider, rollback_rx) {
+                tracing::info!(
+                    task_id,
+                    protocol = self.protocol,
+                    cursor_slot = self.cursor_slot,
+                    rewind_slot = to.0,
+                    "chainsync server: cursor rolled off chain; \
+                     sending MsgRollBackward to ancestor"
+                );
+                self.send_rollback(channel, block_provider, to).await?;
+                return Ok(true);
+            }
+
+            // When cursor_at_origin is true, use the inclusive `>=` lookup so that
+            // a block at slot 0 is not skipped.  The strict `>` lookup would miss
+            // it since cursor_slot is 0.
+            //
+            // Otherwise advance by POINT, not by slot: a Byron EBB shares its
+            // absolute slot with the first main block of the epoch, and a
+            // slot-only advance from the EBB would skip that main block,
+            // serving the peer a chain with a hole in it.
+            let next = if self.cursor_at_origin {
+                block_provider.get_block_at_or_after_slot(0)
+            } else {
+                block_provider.get_next_block_after_point(self.cursor_slot, &self.cursor_hash)
+            };
+            // The chain was cut between the two lookups: `next` may not be the
+            // cursor's child. Judge the cursor again.
+            if rollback_rx.is_empty() {
+                break next;
+            }
         };
         let lookup_elapsed = lookup_start.elapsed();
         if lookup_elapsed.as_millis() > 50 {
@@ -648,25 +625,61 @@ impl ServeCore {
         Ok(true)
     }
 
-    /// Drain any pending rollback announcements, returning the most recent one.
+    /// Take the queued rollback announcements and move `at` as they move a
+    /// follower that stands there. Returns whether any did.
     ///
-    /// Multiple rollbacks may have queued up between calls — only the latest
-    /// matters because each successive rollback supersedes the previous one.
-    pub(crate) fn drain_rollback(
+    /// A cut moves only a follower that is ON the dropped suffix, as Haskell's
+    /// `switchFork` does (Follower.hs L543-564, ouroboros-consensus 5.5.0.0). A
+    /// higher slot says nothing: the follower can be on an older fork, or have
+    /// intersected the new chain since. Each cut applies to where the ones
+    /// before it left the follower (L556-557, a follower already in
+    /// `RollBackTo`).
+    pub(crate) fn follow_cuts(
+        at: &mut (u64, [u8; 32]),
         rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
-    ) -> Option<RollbackAnnouncement> {
-        let mut latest: Option<RollbackAnnouncement> = None;
+    ) -> bool {
+        let mut moved = false;
         loop {
             match rollback_rx.try_recv() {
-                Ok(rb) => latest = Some(rb),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    // Missed some — continue draining to get latest.
-                    continue;
+                Ok(rb) if rb.dropped.contains(&at.1) => {
+                    *at = (rb.slot, rb.hash);
+                    moved = true;
                 }
-                Err(_) => break,
+                // The oldest were lost: `displaced` asks the store in any case.
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                Err(_) => return moved,
             }
         }
-        latest
+    }
+
+    /// Where a follower at `at` has to go back to, or `None` if it is on the
+    /// chain and no queued cut concerns it.
+    ///
+    /// The answer comes from the store, never from the queue alone: a chain
+    /// switch is not announced as a cut, and a slow receiver loses the oldest
+    /// cuts. The queue is needed for a block that was REMOVED from the store,
+    /// which has no ancestor to look up. Such a removal is announced before the
+    /// store can be read again, so if the lookups were the ones to find the
+    /// block gone, the queue read after them holds its announcement. Origin is
+    /// left for a block that is gone and whose announcement was lost.
+    fn displaced<B: BlockProvider>(
+        mut at: (u64, [u8; 32]),
+        block_provider: &B,
+        rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
+    ) -> Option<(u64, [u8; 32])> {
+        let mut moved = Self::follow_cuts(&mut at, rollback_rx);
+        loop {
+            if block_provider.is_on_chain(&at.1) {
+                return moved.then_some(at);
+            }
+            if let Some((slot, hash, _)) = block_provider.find_chain_ancestor(&at.1) {
+                return Some((slot, hash));
+            }
+            if !Self::follow_cuts(&mut at, rollback_rx) {
+                return Some((0, [0u8; 32]));
+            }
+            moved = true;
+        }
     }
 
     /// Send `MsgRollBackward` to the downstream peer and rewind the cursor.
@@ -674,18 +687,18 @@ impl ServeCore {
         &mut self,
         channel: &mut MuxChannel,
         block_provider: &B,
-        rb: &RollbackAnnouncement,
+        (slot, hash): (u64, [u8; 32]),
     ) -> Result<(), ProtocolError> {
         let tip = block_provider.get_tip();
-        let point = if rb.slot == 0 && rb.hash == [0u8; 32] {
+        let point = if slot == 0 && hash == [0u8; 32] {
             Point::Origin
         } else {
-            Point::Specific(rb.slot, rb.hash)
+            Point::Specific(slot, hash)
         };
 
         tracing::info!(
             protocol = self.protocol,
-            rollback_slot = rb.slot,
+            rollback_slot = slot,
             cursor_slot = self.cursor_slot,
             "chainsync server: sending MsgRollBackward to downstream peer"
         );
@@ -699,8 +712,8 @@ impl ServeCore {
         channel.send(response).await.map_err(ProtocolError::from)?;
 
         // Rewind cursor to the rollback point.
-        self.cursor_slot = rb.slot;
-        self.cursor_hash = rb.hash;
+        self.cursor_slot = slot;
+        self.cursor_hash = hash;
         self.cursor_at_origin = matches!(point, Point::Origin);
 
         Ok(())
