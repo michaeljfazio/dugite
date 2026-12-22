@@ -153,6 +153,13 @@ pub struct PeerInfo {
     /// the same formula as Haskell's `jobPromoteColdPeer`:
     /// `delay = 5 * 2^(min(failCount-1, 5))` seconds ± 2s fuzz.
     pub next_connect_after: Option<Instant>,
+    /// Earliest time a warm peer may be promoted to hot: Haskell's
+    /// `nextActivateTimes`, set when the peer left hot by itself. It binds
+    /// local roots too, and goes when the peer is no longer established.
+    pub next_activate_after: Option<Instant>,
+    /// The peer counts as warm and its hot protocols are still stopping. Until
+    /// they have, it is neither promoted nor demoted further.
+    pub deactivating: bool,
 }
 
 /// How a peer was discovered.
@@ -185,7 +192,20 @@ impl PeerInfo {
             peer_sharing: false,
             source,
             next_connect_after: None,
+            next_activate_after: None,
+            deactivating: false,
         }
+    }
+
+    /// Whether a warm peer may be promoted to hot now.
+    pub fn can_activate(&self, now: Instant) -> bool {
+        !self.deactivating && self.next_activate_after.is_none_or(|t| now >= t)
+    }
+
+    /// `EstablishedPeers.delete` forgets when the peer may be activated.
+    fn left_established(&mut self) {
+        self.next_activate_after = None;
+        self.deactivating = false;
     }
 
     /// Update latency with a new RTT measurement (EWMA).
@@ -361,6 +381,29 @@ impl PeerManager {
         false
     }
 
+    /// A hot peer counts as warm from now on, while its hot protocols stop.
+    pub fn begin_deactivation(&mut self, addr: &SocketAddr) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            if matches!(peer.state, PeerState::Hot | PeerState::Warm) {
+                peer.state = PeerState::Warm;
+                peer.deactivating = true;
+            }
+        }
+    }
+
+    /// A peer's hot protocols have stopped and its connection is idle.
+    /// `next_activate_after` is when it may be promoted again, if it has to
+    /// wait.
+    pub fn finish_deactivation(&mut self, addr: &SocketAddr, next_activate_after: Option<Instant>) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            if matches!(peer.state, PeerState::Hot | PeerState::Warm) {
+                peer.state = PeerState::Warm;
+                peer.deactivating = false;
+                peer.next_activate_after = next_activate_after;
+            }
+        }
+    }
+
     /// Demote a peer from warm → cold.
     ///
     /// Per Haskell convention (`Ouroboros.Network.PeerSelection.Governor`),
@@ -379,6 +422,7 @@ impl PeerManager {
                 || peer.state == PeerState::Cooling
             {
                 peer.state = PeerState::Cold;
+                peer.left_established();
                 return true;
             }
         }
@@ -397,6 +441,7 @@ impl PeerManager {
         if let Some(peer) = self.peers.get_mut(addr) {
             if peer.state == PeerState::Warm || peer.state == PeerState::Hot {
                 peer.state = PeerState::Cooling;
+                peer.left_established();
                 return true;
             }
         }

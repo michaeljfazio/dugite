@@ -411,7 +411,9 @@ impl Governor {
                 .iter()
                 .copied()
                 .filter(|a| {
-                    !self.in_progress_promote_warm.contains(a) && !demoting_to_cold.contains(a)
+                    !self.in_progress_promote_warm.contains(a)
+                        && !demoting_to_cold.contains(a)
+                        && peer_manager.get_peer(a).is_some_and(|p| !p.deactivating)
                 })
                 .collect();
             available.sort();
@@ -574,6 +576,18 @@ impl Governor {
         let hot_count = non_big(PeerState::Hot);
         let cold_count = non_big(PeerState::Cold);
 
+        // `EstablishedPeers.availableToActivate`: warm peers that are not
+        // waiting out a re-promotion delay, nor still stopping.
+        let not_activatable: HashSet<SocketAddr> = peer_manager
+            .peers_in_state(PeerState::Warm)
+            .into_iter()
+            .filter(|a| {
+                peer_manager
+                    .get_peer(a)
+                    .is_some_and(|p| !p.can_activate(now))
+            })
+            .collect();
+
         // ── Per-group local root promotions (belowTargetLocal) ─────────
         // Each local root group is checked independently against its own
         // warm and hot valency targets, matching Haskell's belowTargetLocal.
@@ -656,7 +670,7 @@ impl Governor {
                         continue;
                     }
                     if let Some(peer) = peer_manager.get_peer(addr) {
-                        if peer.state == PeerState::Warm {
+                        if peer.state == PeerState::Warm && peer.can_activate(now) {
                             actions.push(GovernorAction::PromoteToHot(*addr));
                             self.in_progress_promote_warm.insert(*addr);
                             already_promoted.insert(*addr);
@@ -751,7 +765,7 @@ impl Governor {
                 let warm_blps: Vec<SocketAddr> = peer_manager
                     .peers_in_state(PeerState::Warm)
                     .into_iter()
-                    .filter(|a| big_ledger_peers.contains(a))
+                    .filter(|a| big_ledger_peers.contains(a) && !not_activatable.contains(a))
                     .collect();
                 for addr in warm_blps {
                     if promoted >= needed {
@@ -863,6 +877,9 @@ impl Governor {
             for &addr in &warm_peers {
                 if promoted >= needed {
                     break;
+                }
+                if not_activatable.contains(&addr) {
+                    continue;
                 }
                 if already_promoted.contains(&addr) {
                     continue;
@@ -1139,7 +1156,9 @@ impl Governor {
                 actions.push(GovernorAction::DemoteToWarm(churn_out));
                 self.record_demote(churn_out, now);
             }
-            if let Some(churn_in) = select_best_warm(peer_manager, &not_churned) {
+            let not_promoted: HashSet<SocketAddr> =
+                not_churned.union(&not_activatable).copied().collect();
+            if let Some(churn_in) = select_best_warm(peer_manager, &not_promoted) {
                 // Don't promote a peer that's in cooldown — picking another
                 // candidate keeps the churn cycle productive.
                 // Also skip immature inbound peers (#703 fix B).
@@ -1177,7 +1196,13 @@ impl Governor {
         // hot-flap path #671 addresses, so we do NOT record a cooldown.
         if now.saturating_duration_since(self.last_warm_churn) >= self.config.warm_churn_interval {
             if warm_count > self.config.targets.target_warm {
-                if let Some(worst) = select_worst_warm(peer_manager, &not_churned) {
+                let not_demoted: HashSet<SocketAddr> = not_activatable
+                    .iter()
+                    .copied()
+                    .filter(|a| peer_manager.get_peer(a).is_some_and(|p| p.deactivating))
+                    .chain(not_churned.iter().copied())
+                    .collect();
+                if let Some(worst) = select_worst_warm(peer_manager, &not_demoted) {
                     actions.push(GovernorAction::DemoteToCold(worst));
                 }
             }

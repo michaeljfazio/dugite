@@ -850,4 +850,90 @@ mod tests {
             b_result.unwrap_err()
         );
     }
+
+    /// The mux reads a frame in three parts from a buffered bearer. However the
+    /// bytes arrive, each frame is delivered once, whole and in order: many
+    /// frames in one read, one that is larger than the buffer of a Unix socket,
+    /// and frames cut in the header, in the payload and after the first byte.
+    async fn frames_survive_buffering<B: Bearer + 'static>(
+        bearer: B,
+        mut peer: impl tokio::io::AsyncWrite + Unpin,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        let frame = |payload: &[u8]| {
+            let header = SduHeader {
+                timestamp: 0,
+                protocol_id: 2,
+                direction: Direction::InitiatorDir,
+                payload_length: payload.len() as u16,
+            };
+            [&encode_header(&header)[..], payload].concat()
+        };
+        let small: Vec<Vec<u8>> = (0..100u8).map(|n| vec![0x82, 0x18, n, 0x07]).collect();
+        // A CBOR byte string of 20,000 bytes.
+        let mut large = vec![0x59, 0x4e, 0x20];
+        large.extend((0..20_000u32).map(|n| (n % 251) as u8));
+
+        let mut mux = Mux::new(bearer, false);
+        let mut channel = mux.subscribe(2, Direction::ResponderDir, 65_536);
+
+        // All in the socket before the mux reads for the first time.
+        let burst: Vec<u8> = small.iter().flat_map(|message| frame(message)).collect();
+        peer.write_all(&burst).await.unwrap();
+        peer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let running = tokio::spawn(mux.run());
+
+        let mut next = async || {
+            let message = tokio::time::timeout(Duration::from_secs(20), channel.recv());
+            message.await.expect("a message in time").unwrap().to_vec()
+        };
+        for message in &small {
+            assert_eq!(&next().await, message);
+        }
+
+        let bytes = [frame(&large), frame(&small[1]), frame(&small[2])].concat();
+        let second = frame(&large).len();
+        let mut from = 0;
+        for to in [
+            1,
+            5,
+            8,
+            9,
+            9_000,
+            second - 1,
+            second + 1,
+            second + 10,
+            bytes.len(),
+        ] {
+            peer.write_all(&bytes[from..to]).await.unwrap();
+            peer.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            from = to;
+        }
+        assert_eq!(next().await, large);
+        assert_eq!(next().await, small[1]);
+        assert_eq!(next().await, small[2]);
+
+        drop(peer);
+        let end = tokio::time::timeout(Duration::from_secs(20), running).await;
+        end.expect("the mux ends with the bearer").unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn frames_survive_buffering_over_tcp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (peer, accepted) =
+            tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        let bearer = TcpBearer::new(accepted.unwrap().0).unwrap();
+        frames_survive_buffering(bearer, peer.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn frames_survive_buffering_over_a_unix_socket() {
+        let (ours, peer) = tokio::net::UnixStream::pair().unwrap();
+        frames_survive_buffering(crate::bearer::unix::UnixBearer::new(ours), peer).await;
+    }
 }
