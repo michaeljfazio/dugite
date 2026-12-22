@@ -45,9 +45,22 @@ fn bad_kes(honest: &[u8], h: &Harness) -> Vec<u8> {
     flip_in(honest, &b.header.kes_signature)
 }
 
+/// A byte of the VRF proof flipped, and the header signed again with the pool's
+/// KES key: the KES signature of a Praos header is judged before its VRF
+/// certificate and covers it, so only a signed bad proof reaches the VRF check.
 fn bad_vrf(honest: &[u8], h: &Harness) -> Vec<u8> {
-    let b = h.decode(honest).unwrap();
-    flip_in(honest, &b.header.vrf_result.proof)
+    let proof = h.decode(honest).unwrap().header.vrf_result.proof;
+    let mut bad = flip_in(honest, &proof);
+    let header = h.decode(&bad).unwrap().header;
+    assert_eq!(header.operational_cert.hot_vkey, h.creds.kes_vkey);
+    let body = dugite_serialization::encode_header_body_for_kes(&header);
+    let (signature, _) = dugite_crypto::kes::kes_sign_bytes(&h.creds.kes_skey, &body).expect("kes");
+    let at = bad
+        .windows(header.kes_signature.len())
+        .position(|w| w == header.kes_signature)
+        .expect("the signature is in the block bytes");
+    bad[at..at + signature.len()].copy_from_slice(&signature);
+    bad
 }
 
 /// Bytes of a block at the first slot after `after` where the pool is NOT

@@ -3,10 +3,12 @@
 //! Background: Haskell cardano-base's fixed-size DSIGN/VRF/KES newtypes reject
 //! wrong-length fields at CBOR decode time via `failSizeCheck`. Pallas decodes
 //! header fields as variable-length `Bytes`, so dugite enforces the invariant
-//! via `OuroborosPraos::check_header_field_sizes`. This fuzz target stresses
-//! the structural check with arbitrarily-sized fields to ensure:
+//! via `OuroborosPraos::check_header_field_sizes`, and the length of the
+//! certified VRF outputs, which Haskell decodes at any length and refuses in the
+//! VRF check, via `check_certified_output_sizes`. This fuzz target stresses
+//! both checks with arbitrarily-sized fields to ensure:
 //!   1. The check never panics on attacker-chosen field lengths.
-//!   2. In strict mode, every non-zero non-canonical length is rejected
+//!   2. In strict mode, every non-canonical length, zero included, is rejected
 //!      with the exact `MalformedHeaderField` predicate.
 //!   3. In non-strict mode, the check always returns `Ok(())` (preserving
 //!      pre-#539 silent-skip semantics for sync replay).
@@ -118,7 +120,8 @@ fuzz_target!(|data: &[u8]| {
     };
 
     // The structural pre-flight must never panic.
-    let result = OuroborosPraos::check_header_field_sizes(&header, strict);
+    let result = OuroborosPraos::check_header_field_sizes(&header, strict)
+        .and_then(|()| OuroborosPraos::check_certified_output_sizes(&header, strict));
 
     if !strict {
         // Non-strict mode: ALWAYS Ok (preserves pre-#539 silent-skip).
@@ -129,20 +132,18 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // In strict mode the check rejects the *first* malformed non-zero field.
-    // Determine which fields are malformed (non-zero, non-canonical length).
+    // In strict mode the check rejects the *first* malformed field.
+    // Determine which fields are malformed (non-canonical length).
     let is_tpraos = proto_major < 7;
 
-    let issuer_malformed = issuer_vkey_len != 0 && issuer_vkey_len != EXPECTED_ISSUER_VKEY;
-    let vrf_vkey_malformed = vrf_vkey_len != 0 && vrf_vkey_len != EXPECTED_VRF_VKEY;
-    let vrf_output_malformed = vrf_output_len != 0 && vrf_output_len != EXPECTED_VRF_OUTPUT;
-    let sigma_malformed = sigma_len != 0 && sigma_len != EXPECTED_SIGMA;
-    let hot_vkey_malformed = hot_vkey_len != 0 && hot_vkey_len != EXPECTED_HOT_VKEY;
-    let kes_sig_malformed = kes_sig_len != 0 && kes_sig_len != EXPECTED_KES_SIG;
-    let nonce_proof_malformed =
-        is_tpraos && nonce_proof_len != 0 && nonce_proof_len != EXPECTED_NONCE_PROOF;
-    let nonce_output_malformed =
-        is_tpraos && nonce_output_len != 0 && nonce_output_len != EXPECTED_NONCE_OUTPUT;
+    let issuer_malformed = issuer_vkey_len != EXPECTED_ISSUER_VKEY;
+    let vrf_vkey_malformed = vrf_vkey_len != EXPECTED_VRF_VKEY;
+    let vrf_output_malformed = vrf_output_len != EXPECTED_VRF_OUTPUT;
+    let sigma_malformed = sigma_len != EXPECTED_SIGMA;
+    let hot_vkey_malformed = hot_vkey_len != EXPECTED_HOT_VKEY;
+    let kes_sig_malformed = kes_sig_len != EXPECTED_KES_SIG;
+    let nonce_proof_malformed = is_tpraos && nonce_proof_len != EXPECTED_NONCE_PROOF;
+    let nonce_output_malformed = is_tpraos && nonce_output_len != EXPECTED_NONCE_OUTPUT;
 
     let any_malformed = issuer_malformed
         || vrf_vkey_malformed
@@ -167,51 +168,43 @@ fuzz_target!(|data: &[u8]| {
                     "issuer_vkey" => {
                         assert_eq!(expected_len, EXPECTED_ISSUER_VKEY);
                         assert_eq!(actual_len, issuer_vkey_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     "vrf_vkey" => {
                         assert_eq!(expected_len, EXPECTED_VRF_VKEY);
                         assert_eq!(actual_len, vrf_vkey_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     "vrf_result.output" => {
                         assert_eq!(expected_len, EXPECTED_VRF_OUTPUT);
                         assert_eq!(actual_len, vrf_output_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     "opcert.sigma" => {
                         assert_eq!(expected_len, EXPECTED_SIGMA);
                         assert_eq!(actual_len, sigma_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     "opcert.hot_vkey" => {
                         assert_eq!(expected_len, EXPECTED_HOT_VKEY);
                         assert_eq!(actual_len, hot_vkey_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     "kes_signature" => {
                         assert_eq!(expected_len, EXPECTED_KES_SIG);
                         assert_eq!(actual_len, kes_sig_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     "nonce_vrf_proof" => {
                         assert!(is_tpraos, "nonce_vrf_proof only checked for TPraos");
                         assert_eq!(expected_len, EXPECTED_NONCE_PROOF);
                         assert_eq!(actual_len, nonce_proof_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     "nonce_vrf_output" => {
                         assert!(is_tpraos, "nonce_vrf_output only checked for TPraos");
                         assert_eq!(expected_len, EXPECTED_NONCE_OUTPUT);
                         assert_eq!(actual_len, nonce_output_len);
-                        assert_ne!(actual_len, 0);
                         assert_ne!(actual_len, expected_len);
                     }
                     other => panic!("unexpected field name: {other}"),
@@ -228,10 +221,10 @@ fuzz_target!(|data: &[u8]| {
             ),
         }
     } else {
-        // All non-zero lengths are canonical (or empty, delegated upstream).
+        // All lengths are canonical.
         assert!(
             result.is_ok(),
-            "strict mode with canonical/empty sizes must accept: result={result:?}"
+            "strict mode with canonical sizes must accept: result={result:?}"
         );
     }
 });

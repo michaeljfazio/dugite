@@ -3380,10 +3380,17 @@ pub(crate) fn decide_skip_apply_header_crypto(
 /// Called from the MsgRollForward integration site after slot extraction,
 /// Byron skip, and forecast back-pressure. Decodes the wrapped header into
 /// a [`BlockHeader`], looks up the issuer pool in the lock-free
-/// [`super::ledger_view::LedgerView`]'s `set` snapshot, and runs the full
-/// Praos validation against `peer_counters` via
-/// `validate_header_full_with_counters` (clone-and-swap so the global
-/// `OuroborosPraos.opcert_counters` is not touched — #652 C1).
+/// [`super::ledger_view::LedgerView`]'s `set` snapshot, and validates it
+/// against `peer_counters` via `validate_header_full_with_counters`
+/// (clone-and-swap so the global `OuroborosPraos.opcert_counters` is not
+/// touched — #652 C1).
+///
+/// The mode is `ValidationMode::Replay`, so this is NOT the full Praos check
+/// that Haskell's ChainSync client runs. Judged here: field sizes, the KES
+/// period, the opcert counter, the pool's registration and VRF key, the size of
+/// the certified output, and the leader threshold on that output as claimed.
+/// NOT judged here, only when the body is applied: that the VRF proof verifies
+/// and yields that output, the opcert signature and the KES signature.
 ///
 /// Returns:
 /// - `Ok(true)`  — header passed eager validation; caller proceeds to
@@ -6014,8 +6021,8 @@ pub async fn chainsync_client_task(
                         }
 
                         // Issue #654 P1.b — eager per-peer header
-                        // validation (full VRF/KES/opcert + envelope +
-                        // forecast). Defense in depth: this is purely
+                        // validation (everything but the VRF, opcert and
+                        // KES proofs, see `eager_validate_header`). Defense in depth: this is purely
                         // additive; body apply continues to re-validate.
                         // Phase 1 scope: only Conway+ (era_tag >= 7).
                         // Early eras + Byron are skipped silently.

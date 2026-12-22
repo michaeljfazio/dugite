@@ -8,7 +8,9 @@
 //! `cbits/vrf03/verify.c:68-71`), so cardano-node rejects such a block.
 
 use dugite_consensus::praos::{ConsensusError, OuroborosPraos};
+use dugite_consensus::slot_leader::vrf_input;
 use dugite_consensus::ValidationMode;
+use dugite_crypto::vrf::verify_vrf_proof;
 use dugite_primitives::block::BlockHeader;
 use dugite_primitives::hash::Hash32;
 use dugite_serialization::decode_block;
@@ -85,10 +87,24 @@ fn a_response_of_l_or_more_is_refused_in_every_certificate() {
         assert!(validate(&header).is_ok(), "{fixture}: control");
         add_group_order(&mut header.vrf_result.proof);
         let result = validate(&header);
-        assert!(
-            matches!(result, Err(ConsensusError::VrfVerification(_))),
-            "{fixture}: s + L in the leader proof gave {result:?}"
-        );
+        if header.is_tpraos() {
+            assert!(
+                matches!(result, Err(ConsensusError::VrfVerification(_))),
+                "{fixture}: s + L in the leader proof gave {result:?}"
+            );
+        } else {
+            // Praos judges the KES signature, which covers the proof, before the
+            // certificate, so the certificate is also judged by itself.
+            assert!(
+                matches!(result, Err(ConsensusError::InvalidKesSignature)),
+                "{fixture}: s + L in the leader proof gave {result:?}"
+            );
+            let seed = vrf_input(&header.epoch_nonce, header.slot);
+            let judge = |proof: &[u8]| verify_vrf_proof(&header.vrf_vkey, proof, &seed);
+            let honest = real_header(fixture, nonce).vrf_result.proof;
+            assert!(judge(&honest).is_ok(), "{fixture}: control");
+            assert!(judge(&header.vrf_result.proof).is_err(), "{fixture}");
+        }
         let mut header = real_header(fixture, nonce);
         if !header.nonce_vrf_proof.is_empty() {
             nonce_certs += 1;

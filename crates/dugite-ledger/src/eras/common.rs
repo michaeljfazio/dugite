@@ -1038,30 +1038,24 @@ pub(crate) fn compute_shelley_nonce(
     d_den: u64,
     consensus: &mut ConsensusSubState,
 ) {
-    // Update evolving nonce if nonce_vrf_output is present.
-    if !header.nonce_vrf_output.is_empty() {
-        // Compute eta = blake2b_256(nonce_vrf_output), then
-        // evolving' = blake2b_256(evolving || eta).
-        let eta_hash = blake2b_256(&header.nonce_vrf_output);
-        let mut data = Vec::with_capacity(64);
-        data.extend_from_slice(consensus.evolving_nonce.as_bytes());
-        data.extend_from_slice(eta_hash.as_bytes());
-        consensus.evolving_nonce = blake2b_256(&data);
+    // Every block folds its nonce contribution, whatever the output's length:
+    // Haskell's `bnonce = mkNonceFromOutputVRF . certifiedOutput . bheaderEta`
+    // (cardano-ledger 95b369053f `TPraos/BlockHeader.hs` L468-469) hashes the
+    // output bytes, and UPDN folds the result unconditionally. That an output is
+    // the proof's 64 bytes is the header check's business, which runs before the
+    // block is applied; skipping the fold here would leave a nonce no other node
+    // has. Byron headers never come here: the Byron rules do not call this.
+    //
+    // eta = blake2b_256(nonce_vrf_output), evolving' = blake2b_256(evolving || eta).
+    let eta_hash = blake2b_256(&header.nonce_vrf_output);
+    let mut data = Vec::with_capacity(64);
+    data.extend_from_slice(consensus.evolving_nonce.as_bytes());
+    data.extend_from_slice(eta_hash.as_bytes());
+    consensus.evolving_nonce = blake2b_256(&data);
 
-        // Candidate nonce tracks evolving nonce outside the stability window.
-        if block_slot.saturating_add(stability_window) < first_slot_of_next_epoch {
-            consensus.candidate_nonce = consensus.evolving_nonce;
-        }
-    } else {
-        // Every Shelley+ block carries a nonce VRF output; an empty one here
-        // would silently SKIP the ηv update, dropping a contribution and
-        // permanently diverging the randomness chain (Haskell folds ηv on every
-        // block). Flag it — this is a decode/extraction anomaly, not valid state.
-        tracing::warn!(
-            slot = block_slot,
-            issuer = %dugite_primitives::hash::blake2b_224(&header.issuer_vkey),
-            "Shelley+ block with EMPTY nonce_vrf_output — evolving-nonce update skipped"
-        );
+    // Candidate nonce tracks evolving nonce outside the stability window.
+    if block_slot.saturating_add(stability_window) < first_slot_of_next_epoch {
+        consensus.candidate_nonce = consensus.evolving_nonce;
     }
 
     // lab_nonce = prevHashToNonce(block.prevHash).
@@ -1946,16 +1940,20 @@ mod tests {
         assert!(consensus.epoch_blocks_by_pool.get(&pool2_id).is_none());
     }
 
+    /// An empty output is hashed and folded like any other, as Haskell's
+    /// `mkNonceFromOutputVRF` does: the update is never skipped.
     #[test]
     fn test_compute_shelley_nonce_empty_vrf_output() {
         let mut consensus = empty_consensus_sub();
-        let initial_evolving = consensus.evolving_nonce;
+        let mut expected = consensus.evolving_nonce.as_bytes().to_vec();
+        expected.extend_from_slice(blake2b_256(&[]).as_bytes());
 
         let header = make_header(vec![], Hash32::from_bytes([10u8; 32]), vec![]);
 
         compute_shelley_nonce(&header, 100, 0, 43200, 1000, 0, 1, &mut consensus);
 
-        assert_eq!(consensus.evolving_nonce, initial_evolving);
+        assert_eq!(consensus.evolving_nonce, blake2b_256(&expected));
+        assert_eq!(consensus.candidate_nonce, consensus.evolving_nonce);
         assert_eq!(consensus.lab_nonce, header.prev_hash);
         assert_eq!(consensus.epoch_block_count, 1);
     }
