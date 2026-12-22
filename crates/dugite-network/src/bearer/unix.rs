@@ -3,7 +3,7 @@
 //! SDU payload size: 32,768 bytes (matching Haskell pipe bearer).
 //! Used for local connections from cardano-cli and other tools via the node socket.
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
 use super::Bearer;
@@ -70,14 +70,14 @@ impl Bearer for UnixBearer {
     ) {
         let (read_half, write_half) = self.stream.into_split();
         (
-            Box::new(UnixBearerReader(read_half)),
+            Box::new(UnixBearerReader(BufReader::new(read_half))),
             Box::new(UnixBearerWriter(write_half)),
         )
     }
 }
 
-/// Read half of a split Unix bearer.
-struct UnixBearerReader(tokio::net::unix::OwnedReadHalf);
+/// Read half of a split Unix bearer. Buffered, as for TCP.
+struct UnixBearerReader(BufReader<tokio::net::unix::OwnedReadHalf>);
 
 #[async_trait::async_trait]
 impl super::BearerReader for UnixBearerReader {
