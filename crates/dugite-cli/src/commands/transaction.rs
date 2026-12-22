@@ -2,7 +2,7 @@ use super::{key_file, script_data};
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::{Hash28, Hash32};
-use dugite_primitives::transaction::{ExUnits, PlutusData, Redeemer, RedeemerTag};
+use dugite_primitives::transaction::{ExUnits, PlutusData};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -124,11 +124,12 @@ struct BuildArgs {
     read_only_tx_in_reference: Vec<String>,
     /// Inline datum value for a transaction output (CIP-32).
     /// Format: INDEX:JSON or just JSON (defaults to output 0).
-    /// Uses the cardano-cli JSON PlutusData schema.
-    #[arg(long)]
+    /// The JSON has no schema: `42` is a number and `{"int": 42}` a map, as in cardano-cli.
+    #[arg(long, allow_hyphen_values = true)]
     tx_out_inline_datum_value: Vec<String>,
     /// Inline datum file for a transaction output (CIP-32).
     /// Format: INDEX:FILE or just FILE (defaults to output 0).
+    /// The file has the detailed JSON schema: `{"int": 42}`.
     #[arg(long)]
     tx_out_inline_datum_file: Vec<String>,
     /// Reference script file for a transaction output (CIP-33).
@@ -431,11 +432,7 @@ fn attach_output_metadata(
                 outputs.len()
             );
         }
-        let json: serde_json::Value = serde_json::from_str(json_str)
-            .map_err(|e| anyhow::anyhow!("Invalid JSON in --tx-out-inline-datum-value: {e}"))?;
-        let datum = parse_plutus_data_json(&json)?;
-        let cbor = encode_plutus_data_to_cbor(&datum);
-        outputs[idx].inline_datum_cbor = Some(cbor);
+        outputs[idx].inline_datum_cbor = Some(script_data::from_value(json_str)?);
     }
     for arg in inline_datum_files {
         let (idx, file_str) = parse_indexed_arg(arg)?;
@@ -445,9 +442,8 @@ fn attach_output_metadata(
                 outputs.len()
             );
         }
-        let datum = load_plutus_data_file(&PathBuf::from(file_str))?;
-        let cbor = encode_plutus_data_to_cbor(&datum);
-        outputs[idx].inline_datum_cbor = Some(cbor);
+        let datum = script_data::from_json_file(&PathBuf::from(file_str))?;
+        outputs[idx].inline_datum_cbor = Some(datum);
     }
     for arg in script_ref_files {
         let (idx, file_str) = parse_indexed_arg(arg)?;
@@ -1201,92 +1197,6 @@ fn cbor_unwrap_bytes(data: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// Parse a cardano-cli PlutusData JSON value into `PlutusData`.
-///
-/// Supported schemas (matching cardano-cli / cardano-api):
-/// - `{"int": <number>}`  →  `PlutusData::Integer`
-/// - `{"bytes": "<hex>"}` →  `PlutusData::Bytes`
-/// - `{"list": [...]}`    →  `PlutusData::List`
-/// - `{"map": [{"k": ..., "v": ...}, ...]}` → `PlutusData::Map`
-/// - `{"constructor": <N>, "fields": [...]}` → `PlutusData::Constr`
-pub(crate) fn parse_plutus_data_json(json: &serde_json::Value) -> Result<PlutusData> {
-    if let Some(n) = json.get("int") {
-        let i = n
-            .as_i64()
-            .ok_or_else(|| anyhow::anyhow!("PlutusData 'int' must be an integer, got: {n}"))?;
-        return Ok(PlutusData::Integer(num_bigint::BigInt::from(i)));
-    }
-
-    if let Some(b) = json.get("bytes") {
-        let hex_str = b
-            .as_str()
-            .ok_or_else(|| anyhow::anyhow!("PlutusData 'bytes' must be a hex string"))?;
-        let bytes = hex::decode(hex_str)
-            .map_err(|e| anyhow::anyhow!("Invalid hex in PlutusData 'bytes': {e}"))?;
-        return Ok(PlutusData::Bytes(bytes));
-    }
-
-    if let Some(list) = json.get("list") {
-        let arr = list
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("PlutusData 'list' must be an array"))?;
-        let items = arr
-            .iter()
-            .map(parse_plutus_data_json)
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(PlutusData::List(items));
-    }
-
-    if let Some(map) = json.get("map") {
-        let arr = map
-            .as_array()
-            .ok_or_else(|| anyhow::anyhow!("PlutusData 'map' must be an array of {{k,v}} pairs"))?;
-        let mut entries = Vec::with_capacity(arr.len());
-        for entry in arr {
-            let k = entry
-                .get("k")
-                .ok_or_else(|| anyhow::anyhow!("PlutusData map entry missing 'k'"))?;
-            let v = entry
-                .get("v")
-                .ok_or_else(|| anyhow::anyhow!("PlutusData map entry missing 'v'"))?;
-            entries.push((parse_plutus_data_json(k)?, parse_plutus_data_json(v)?));
-        }
-        return Ok(PlutusData::Map(entries));
-    }
-
-    if let Some(ctor) = json.get("constructor") {
-        let tag = ctor.as_u64().ok_or_else(|| {
-            anyhow::anyhow!("PlutusData 'constructor' must be a non-negative integer")
-        })?;
-        let fields_json = json
-            .get("fields")
-            .and_then(|f| f.as_array())
-            .ok_or_else(|| anyhow::anyhow!("PlutusData constructor missing 'fields' array"))?;
-        let fields = fields_json
-            .iter()
-            .map(parse_plutus_data_json)
-            .collect::<Result<Vec<_>>>()?;
-        return Ok(PlutusData::Constr(tag, fields));
-    }
-
-    bail!(
-        "Unrecognised PlutusData JSON schema. Expected one of: \
-         {{\"int\": N}}, {{\"bytes\": \"hex\"}}, {{\"list\": [...]}}, \
-         {{\"map\": [...]}}, {{\"constructor\": N, \"fields\": [...]}}.  \
-         Got: {json}"
-    )
-}
-
-/// Load and parse a PlutusData JSON file.
-pub(crate) fn load_plutus_data_file(path: &PathBuf) -> Result<PlutusData> {
-    let content = std::fs::read_to_string(path).map_err(|e| {
-        anyhow::anyhow!("Cannot read datum/redeemer file '{}': {e}", path.display())
-    })?;
-    let json: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("Invalid JSON in '{}': {e}", path.display()))?;
-    parse_plutus_data_json(&json).map_err(|e| anyhow::anyhow!("In '{}': {e}", path.display()))
-}
-
 /// Parse a `--tx-in-execution-units` string like `"1000000,500000000"`.
 pub(crate) fn parse_execution_units(s: &str) -> Result<ExUnits> {
     let (mem_str, steps_str) = s
@@ -1303,138 +1213,46 @@ pub(crate) fn parse_execution_units(s: &str) -> Result<ExUnits> {
     Ok(ExUnits { mem, steps })
 }
 
-/// Encode a `PlutusData` value to CBOR using the Cardano wire encoding.
-///
-/// Self-contained implementation that mirrors `dugite_serialization::cbor::encode_plutus_data`
-/// without depending on it, keeping the CLI crate independent of internal
-/// serialization helpers.
-fn encode_plutus_data_to_cbor(data: &PlutusData) -> Vec<u8> {
-    // No depth limit (Haskell has none); the stack grows on demand.
-    dugite_primitives::grow(|| encode_plutus_data_level(data))
+/// The value of CBOR that `script_data` has written.
+fn decode_script_data(cbor: &[u8]) -> PlutusData {
+    dugite_serialization::decode_plutus_data_cbor(cbor).expect("script data that we have encoded")
 }
 
-fn encode_plutus_data_level(data: &PlutusData) -> Vec<u8> {
-    match data {
-        PlutusData::Integer(n) => {
-            use num_bigint::Sign;
-            use num_traits::{Signed, ToPrimitive};
-            if !n.is_negative() {
-                // Non-negative path
-                if let Some(v) = n.to_u64() {
-                    // CBOR major type 0 (unsigned)
-                    let mut buf = Vec::new();
-                    minicbor::Encoder::new(&mut buf).u64(v).unwrap();
-                    buf
-                } else {
-                    // Positive bignum: tag(2) + bytes(big-endian magnitude)
-                    let (_, bytes) = n.to_bytes_be();
-                    let mut buf = Vec::new();
-                    {
-                        let mut enc = minicbor::Encoder::new(&mut buf);
-                        enc.tag(minicbor::data::Tag::new(2)).unwrap();
-                        enc.bytes(&bytes).unwrap();
-                    }
-                    buf
-                }
-            } else if let Some(v) = n.to_i64() {
-                // Small negative: CBOR major type 1
-                let mut buf = Vec::new();
-                minicbor::Encoder::new(&mut buf).i64(v).unwrap();
-                buf
-            } else {
-                // Negative bignum: tag(3) + bytes(big-endian of -(1+n))
-                let abs = -n - num_bigint::BigInt::from(1);
-                let (sign, bytes) = abs.to_bytes_be();
-                debug_assert_eq!(sign, Sign::Plus);
-                let mut buf = Vec::new();
-                {
-                    let mut enc = minicbor::Encoder::new(&mut buf);
-                    enc.tag(minicbor::data::Tag::new(3)).unwrap();
-                    enc.bytes(&bytes).unwrap();
-                }
-                buf
-            }
-        }
-        PlutusData::Bytes(b) => {
-            let mut buf = Vec::new();
-            minicbor::Encoder::new(&mut buf).bytes(b).unwrap();
-            buf
-        }
-        PlutusData::List(items) => {
-            let mut header = Vec::new();
-            minicbor::Encoder::new(&mut header)
-                .array(items.len() as u64)
-                .unwrap();
-            let mut buf = header;
-            for item in items {
-                buf.extend_from_slice(&encode_plutus_data_to_cbor(item));
-            }
-            buf
-        }
-        PlutusData::Map(entries) => {
-            let mut header = Vec::new();
-            minicbor::Encoder::new(&mut header)
-                .map(entries.len() as u64)
-                .unwrap();
-            let mut buf = header;
-            for (k, v) in entries {
-                buf.extend_from_slice(&encode_plutus_data_to_cbor(k));
-                buf.extend_from_slice(&encode_plutus_data_to_cbor(v));
-            }
-            buf
-        }
-        PlutusData::Constr(tag, fields) => {
-            // Small constructors 0–6: CBOR tag 121+n
-            // Constructors 7–127: CBOR tag 1280+(n-7)
-            // Anything else: CBOR tag 102 with [constructor, fields]
-            let (cbor_tag, wrap_in_pair): (u64, bool) = if *tag < 7 {
-                (121 + tag, false)
-            } else if *tag < 128 {
-                (1280 + (tag - 7), false)
-            } else {
-                (102, true)
-            };
-
-            let mut header = Vec::new();
-            {
-                let mut enc = minicbor::Encoder::new(&mut header);
-                enc.tag(minicbor::data::Tag::new(cbor_tag)).unwrap();
-                if wrap_in_pair {
-                    // General form: tag(102) [constructor_index, [fields...]]
-                    enc.array(2).unwrap();
-                    enc.u64(*tag).unwrap();
-                }
-                enc.array(fields.len() as u64).unwrap();
-            }
-            let mut buf = header;
-            for f in fields {
-                buf.extend_from_slice(&encode_plutus_data_to_cbor(f));
-            }
-            buf
-        }
+/// The redeemers term (key 5), in the Conway map form `{ [tag, index] => [data, ex_units] }`,
+/// ascending by index. The data keeps the bytes that `script_data` gave it: re-encoding them
+/// would lose cardano-cli's lists without a length. Shared by [`build_plutus_witness_set_cbor`]
+/// and [`compute_script_data_hash_offline`], so that the hash is over the bytes that are sent.
+fn conway_redeemers_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
+    const SPEND: u8 = 0;
+    let mut sorted: Vec<&ScriptWitness> = witnesses.iter().collect();
+    sorted.sort_by_key(|w| w.redeemer_index);
+    // `encodeMap` of cardano-ledger-binary: a length up to 23 entries, none above
+    let open_ended = sorted.len() > 23;
+    let mut buf = Vec::new();
+    let mut enc = minicbor::Encoder::new(&mut buf);
+    if open_ended {
+        enc.begin_map().expect("infallible");
+    } else {
+        enc.map(sorted.len() as u64).expect("infallible");
     }
-}
-
-/// Build the `Redeemer` list for a set of script witnesses.
-///
-/// One `Spend` redeemer per witness, indexed by witness position (= sorted
-/// tx-input position). Shared by [`build_plutus_witness_set_cbor`] (key 5) and
-/// [`compute_script_data_hash_offline`] so the redeemers term in the witness
-/// set and the one fed into the script-integrity hash are built identically.
-fn conway_redeemers(witnesses: &[ScriptWitness]) -> Vec<Redeemer> {
-    witnesses
-        .iter()
-        .map(|w| {
-            let data =
-                decode_plutus_data_cbor(&w.redeemer_data_cbor).unwrap_or(PlutusData::Bytes(vec![]));
-            Redeemer {
-                tag: RedeemerTag::Spend,
-                index: w.redeemer_index,
-                data,
-                ex_units: w.ex_units,
-            }
-        })
-        .collect()
+    for w in sorted {
+        let mut enc = minicbor::Encoder::new(&mut buf);
+        enc.array(2)
+            .and_then(|e| e.u8(SPEND))
+            .and_then(|e| e.u32(w.redeemer_index))
+            .and_then(|e| e.array(2))
+            .expect("infallible");
+        buf.extend_from_slice(&w.redeemer_data_cbor);
+        minicbor::Encoder::new(&mut buf)
+            .array(2)
+            .and_then(|e| e.u64(w.ex_units.mem))
+            .and_then(|e| e.u64(w.ex_units.steps))
+            .expect("infallible");
+    }
+    if open_ended {
+        buf.push(0xff);
+    }
+    buf
 }
 
 /// Encode the datums witness term (key 4) as the ledger writes `TxDats`.
@@ -1552,9 +1370,7 @@ pub(crate) fn compute_script_data_hash_offline(
     }
 
     // Redeemers: Conway map form, shared byte-for-byte with witness-set key 5.
-    let redeemers = conway_redeemers(witnesses);
-    let redeemers_term =
-        dugite_serialization::encode_redeemers(&redeemers, /*map_form=*/ true);
+    let redeemers_term = conway_redeemers_term(witnesses);
 
     // Datums: bare array of the raw per-witness datum bytes, shared with key 4.
     let datums_term = conway_datums_term(witnesses);
@@ -1563,7 +1379,7 @@ pub(crate) fn compute_script_data_hash_offline(
     // the original datum encoding (and therefore each datum hash) is preserved.
     let plutus_data: Vec<PlutusData> = witnesses
         .iter()
-        .map(|w| decode_plutus_data_cbor(&w.datum_cbor).unwrap_or(PlutusData::Bytes(vec![])))
+        .map(|w| decode_script_data(&w.datum_cbor))
         .collect();
 
     Ok(Some(dugite_serialization::compute_script_data_hash(
@@ -1662,101 +1478,11 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
 
     // Key 5: redeemers — Conway **map** form `{ [tag, index] => [data, ex_units] }`
     // (era-correct; the legacy array form is hard-rejected from PV12, #885).
-    // Encoded via the canonical `dugite_serialization::encode_redeemers`
-    // (ascending `(tag, index)`), shared byte-for-byte with the
-    // script_data_hash preimage (#884).
+    // Shared byte-for-byte with the script_data_hash preimage (#884).
     minicbor::Encoder::new(&mut buf).u32(5).expect("infallible");
-    let redeemers = conway_redeemers(witnesses);
-    buf.extend_from_slice(&dugite_serialization::encode_redeemers(
-        &redeemers, /*map_form=*/ true,
-    ));
+    buf.extend_from_slice(&conway_redeemers_term(witnesses));
 
     buf
-}
-
-/// Decode a single CBOR-encoded PlutusData item back into the `PlutusData` type.
-///
-/// Used when round-tripping pre-encoded CBOR through the redeemer builder.
-/// On any decode failure returns `None`.
-fn decode_plutus_data_cbor(cbor: &[u8]) -> Option<PlutusData> {
-    // We use our own decode logic via minicbor to reconstruct PlutusData.
-    decode_plutus_cbor_inner(&mut minicbor::Decoder::new(cbor))
-}
-
-/// Recursive CBOR PlutusData decoder (mirrors `encode_plutus_data`).
-fn decode_plutus_cbor_inner(dec: &mut minicbor::Decoder<'_>) -> Option<PlutusData> {
-    // No depth limit (Haskell has none); the stack grows on demand.
-    dugite_primitives::grow(|| decode_plutus_cbor_level(dec))
-}
-
-fn decode_plutus_cbor_level(dec: &mut minicbor::Decoder<'_>) -> Option<PlutusData> {
-    use minicbor::data::Type;
-    match dec.datatype().ok()? {
-        Type::Tag => {
-            // Constr: tag 121+n (constructor 0–6) or 1280+n (7–127) or 102 general
-            let tag = dec.tag().ok()?.as_u64();
-            if tag == 102 {
-                // General constructor: [index, fields]
-                let _ = dec.array().ok()?;
-                let index = dec.u64().ok()?;
-                let arr_len = dec.array().ok()??;
-                let mut fields = Vec::new();
-                for _ in 0..arr_len {
-                    fields.push(decode_plutus_cbor_inner(dec)?);
-                }
-                Some(PlutusData::Constr(index, fields))
-            } else if (121..=127).contains(&tag) {
-                let constructor = tag - 121;
-                let arr_len = dec.array().ok()??;
-                let mut fields = Vec::new();
-                for _ in 0..arr_len {
-                    fields.push(decode_plutus_cbor_inner(dec)?);
-                }
-                Some(PlutusData::Constr(constructor, fields))
-            } else if tag >= 1280 {
-                let constructor = tag - 1280 + 7;
-                let arr_len = dec.array().ok()??;
-                let mut fields = Vec::new();
-                for _ in 0..arr_len {
-                    fields.push(decode_plutus_cbor_inner(dec)?);
-                }
-                Some(PlutusData::Constr(constructor, fields))
-            } else {
-                None
-            }
-        }
-        Type::Map => {
-            let len = dec.map().ok()?? as usize;
-            let mut entries = Vec::new();
-            for _ in 0..len {
-                let k = decode_plutus_cbor_inner(dec)?;
-                let v = decode_plutus_cbor_inner(dec)?;
-                entries.push((k, v));
-            }
-            Some(PlutusData::Map(entries))
-        }
-        Type::Array => {
-            let len = dec.array().ok()?? as usize;
-            let mut items = Vec::new();
-            for _ in 0..len {
-                items.push(decode_plutus_cbor_inner(dec)?);
-            }
-            Some(PlutusData::List(items))
-        }
-        Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
-            let n = dec.u64().ok()?;
-            Some(PlutusData::Integer(num_bigint::BigInt::from(n)))
-        }
-        Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
-            let n = dec.i64().ok()?;
-            Some(PlutusData::Integer(num_bigint::BigInt::from(n)))
-        }
-        Type::Bytes => {
-            let b = dec.bytes().ok()?.to_vec();
-            Some(PlutusData::Bytes(b))
-        }
-        _ => None,
-    }
 }
 
 /// Decode and print a summary of a transaction output from CBOR.
@@ -2318,8 +2044,8 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
     for i in 0..script_witness_count {
         let (version, script_bytes) = load_plutus_script(&tx_in_script_file[i])?;
 
-        let datum_data = if i < tx_in_datum_file.len() {
-            load_plutus_data_file(&tx_in_datum_file[i])?
+        let datum_cbor = if i < tx_in_datum_file.len() {
+            script_data::from_json_file(&tx_in_datum_file[i])?
         } else {
             bail!(
                 "--tx-in-datum-file not provided for script witness at position {i}. \
@@ -2327,8 +2053,8 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
             );
         };
 
-        let redeemer_data = if i < tx_in_redeemer_file.len() {
-            load_plutus_data_file(&tx_in_redeemer_file[i])?
+        let redeemer_data_cbor = if i < tx_in_redeemer_file.len() {
+            script_data::from_json_file(&tx_in_redeemer_file[i])?
         } else {
             bail!(
                 "--tx-in-redeemer-file not provided for script witness at position {i}. \
@@ -2344,12 +2070,6 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
                  Each --tx-in-script-file requires a matching --tx-in-execution-units."
             );
         };
-
-        // Pre-encode datum and redeemer to CBOR — this avoids round-trip
-        // encoding loss when injecting into the witness set and computing the
-        // script_data_hash.
-        let datum_cbor = encode_plutus_data_to_cbor(&datum_data);
-        let redeemer_data_cbor = encode_plutus_data_to_cbor(&redeemer_data);
 
         // The i-th script witness spends the i-th `--tx-in`; its redeemer
         // points at that input's position in the body's input `Set`.
@@ -4515,197 +4235,6 @@ mod tests {
         assert!(tokens.is_empty());
     }
 
-    // ── Plutus data JSON parsing tests ───────────────────────────────────────
-
-    #[test]
-    fn test_parse_plutus_data_int() {
-        let json = serde_json::json!({"int": 42});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(data, PlutusData::Integer(num_bigint::BigInt::from(42i64)));
-    }
-
-    #[test]
-    fn test_parse_plutus_data_negative_int() {
-        let json = serde_json::json!({"int": -100});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(data, PlutusData::Integer(num_bigint::BigInt::from(-100i64)));
-    }
-
-    #[test]
-    fn test_parse_plutus_data_bytes() {
-        let json = serde_json::json!({"bytes": "deadbeef"});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(data, PlutusData::Bytes(vec![0xde, 0xad, 0xbe, 0xef]));
-    }
-
-    #[test]
-    fn test_parse_plutus_data_empty_bytes() {
-        let json = serde_json::json!({"bytes": ""});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(data, PlutusData::Bytes(vec![]));
-    }
-
-    #[test]
-    fn test_parse_plutus_data_list() {
-        let json = serde_json::json!({"list": [{"int": 1}, {"int": 2}]});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(
-            data,
-            PlutusData::List(vec![
-                PlutusData::Integer(num_bigint::BigInt::from(1i64)),
-                PlutusData::Integer(num_bigint::BigInt::from(2i64))
-            ])
-        );
-    }
-
-    #[test]
-    fn test_parse_plutus_data_empty_list() {
-        let json = serde_json::json!({"list": []});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(data, PlutusData::List(vec![]));
-    }
-
-    #[test]
-    fn test_parse_plutus_data_map() {
-        let json = serde_json::json!({
-            "map": [
-                {"k": {"int": 1}, "v": {"bytes": "aabb"}}
-            ]
-        });
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(
-            data,
-            PlutusData::Map(vec![(
-                PlutusData::Integer(num_bigint::BigInt::from(1i64)),
-                PlutusData::Bytes(vec![0xaa, 0xbb])
-            )])
-        );
-    }
-
-    #[test]
-    fn test_parse_plutus_data_constructor_small() {
-        // Constructor 0 with one field
-        let json = serde_json::json!({"constructor": 0, "fields": [{"int": 42}]});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(
-            data,
-            PlutusData::Constr(
-                0,
-                vec![PlutusData::Integer(num_bigint::BigInt::from(42i64))]
-            )
-        );
-    }
-
-    #[test]
-    fn test_parse_plutus_data_constructor_empty_fields() {
-        let json = serde_json::json!({"constructor": 1, "fields": []});
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(data, PlutusData::Constr(1, vec![]));
-    }
-
-    #[test]
-    fn test_parse_plutus_data_nested() {
-        // Nested constructor with list inside
-        let json = serde_json::json!({
-            "constructor": 0,
-            "fields": [
-                {"list": [{"int": 10}, {"bytes": "ff"}]}
-            ]
-        });
-        let data = parse_plutus_data_json(&json).unwrap();
-        assert_eq!(
-            data,
-            PlutusData::Constr(
-                0,
-                vec![PlutusData::List(vec![
-                    PlutusData::Integer(num_bigint::BigInt::from(10i64)),
-                    PlutusData::Bytes(vec![0xff])
-                ])]
-            )
-        );
-    }
-
-    #[test]
-    fn test_parse_plutus_data_invalid_schema() {
-        let json = serde_json::json!({"unknown": "value"});
-        assert!(parse_plutus_data_json(&json).is_err());
-    }
-
-    #[test]
-    fn test_parse_plutus_data_invalid_bytes_hex() {
-        let json = serde_json::json!({"bytes": "zzzz"});
-        assert!(parse_plutus_data_json(&json).is_err());
-    }
-
-    // ── Plutus data CBOR encoding tests ─────────────────────────────────────
-
-    #[test]
-    fn test_encode_plutus_integer_zero() {
-        let cbor = encode_plutus_data_to_cbor(&PlutusData::Integer(num_bigint::BigInt::from(0i64)));
-        // CBOR uint(0) = 0x00
-        assert_eq!(cbor, vec![0x00]);
-    }
-
-    #[test]
-    fn test_encode_plutus_integer_positive() {
-        let cbor =
-            encode_plutus_data_to_cbor(&PlutusData::Integer(num_bigint::BigInt::from(42i64)));
-        // CBOR uint(42) = 0x18 0x2a
-        let mut dec = minicbor::Decoder::new(&cbor);
-        assert_eq!(dec.u64().unwrap(), 42);
-    }
-
-    #[test]
-    fn test_encode_plutus_integer_negative() {
-        let cbor =
-            encode_plutus_data_to_cbor(&PlutusData::Integer(num_bigint::BigInt::from(-1i64)));
-        // CBOR negative int -1 = 0x20
-        assert_eq!(cbor, vec![0x20]);
-    }
-
-    #[test]
-    fn test_encode_plutus_bytes() {
-        let cbor = encode_plutus_data_to_cbor(&PlutusData::Bytes(vec![0xde, 0xad]));
-        let mut dec = minicbor::Decoder::new(&cbor);
-        assert_eq!(dec.bytes().unwrap(), &[0xde, 0xad]);
-    }
-
-    #[test]
-    fn test_encode_plutus_list() {
-        let cbor = encode_plutus_data_to_cbor(&PlutusData::List(vec![
-            PlutusData::Integer(num_bigint::BigInt::from(1i64)),
-            PlutusData::Integer(num_bigint::BigInt::from(2i64)),
-        ]));
-        let mut dec = minicbor::Decoder::new(&cbor);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u64().unwrap(), 1);
-        assert_eq!(dec.u64().unwrap(), 2);
-    }
-
-    #[test]
-    fn test_encode_plutus_constr_small() {
-        // Constructor 0 → CBOR tag 121
-        let cbor = encode_plutus_data_to_cbor(&PlutusData::Constr(
-            0,
-            vec![PlutusData::Integer(num_bigint::BigInt::from(42i64))],
-        ));
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let tag = dec.tag().unwrap();
-        assert_eq!(tag.as_u64(), 121); // 121 + 0
-        assert_eq!(dec.array().unwrap(), Some(1));
-        assert_eq!(dec.u64().unwrap(), 42);
-    }
-
-    #[test]
-    fn test_encode_plutus_constr_large() {
-        // Constructor 7 → CBOR tag 1280
-        let cbor = encode_plutus_data_to_cbor(&PlutusData::Constr(7, vec![]));
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let tag = dec.tag().unwrap();
-        assert_eq!(tag.as_u64(), 1280); // 1280 + (7-7)
-        assert_eq!(dec.array().unwrap(), Some(0));
-    }
-
     // ── Execution unit parsing tests ─────────────────────────────────────────
 
     #[test]
@@ -4773,10 +4302,47 @@ mod tests {
         ScriptWitness {
             version,
             script_bytes: vec![0x01],
-            datum_cbor: encode_plutus_data_to_cbor(&PlutusData::Integer(1i64.into())),
-            redeemer_data_cbor: encode_plutus_data_to_cbor(&PlutusData::Integer(0i64.into())),
+            datum_cbor: dugite_serialization::encode_plutus_data(&PlutusData::Integer(1i64.into())),
+            redeemer_data_cbor: dugite_serialization::encode_plutus_data(&PlutusData::Integer(
+                0i64.into(),
+            )),
             ex_units: ExUnits { mem: 1, steps: 2 },
             redeemer_index: 0,
+        }
+    }
+
+    /// Order, map header and execution units are those of the encoder that the node uses. The
+    /// witnesses come in descending order, 24 of them need a map without a length.
+    #[test]
+    fn redeemers_term_is_that_of_the_ledgers_encoder() {
+        use dugite_primitives::transaction::{Redeemer, RedeemerTag};
+        for count in [1u32, 23, 24, 300] {
+            let mut witnesses = Vec::new();
+            let mut redeemers = Vec::new();
+            for index in (0..count).rev() {
+                let data = PlutusData::Integer(i64::from(index).into());
+                let ex_units = ExUnits {
+                    mem: u64::from(index) * 1000,
+                    steps: u64::MAX - u64::from(index),
+                };
+                witnesses.push(ScriptWitness {
+                    redeemer_data_cbor: dugite_serialization::encode_plutus_data(&data),
+                    ex_units,
+                    redeemer_index: index,
+                    ..spend_witness(PlutusVersion::V2)
+                });
+                redeemers.push(Redeemer {
+                    tag: RedeemerTag::Spend,
+                    index,
+                    data,
+                    ex_units,
+                });
+            }
+            assert_eq!(
+                conway_redeemers_term(&witnesses),
+                dugite_serialization::encode_redeemers(&redeemers, true),
+                "{count}"
+            );
         }
     }
 
@@ -4789,7 +4355,7 @@ mod tests {
         let hash = compute_script_data_hash_offline(std::slice::from_ref(&w), &test_cost_models())
             .unwrap()
             .unwrap();
-        let mut preimage = dugite_serialization::encode_redeemers(&conway_redeemers(&[w]), true);
+        let mut preimage = conway_redeemers_term(&[w]);
         preimage.extend(conway_datums_term(&[spend_witness(PlutusVersion::V1)]));
         preimage.extend_from_slice(&[0xa1, 0x41, 0x00, 0x44, 0x9f, 0x07, 0x08, 0xff]);
         assert_eq!(hash, dugite_primitives::hash::blake2b_256(&preimage));
@@ -4823,8 +4389,8 @@ mod tests {
         let w = ScriptWitness {
             version: PlutusVersion::V2,
             script_bytes: vec![0x01, 0x02, 0x03],
-            datum_cbor: encode_plutus_data_to_cbor(&datum),
-            redeemer_data_cbor: encode_plutus_data_to_cbor(&redeemer),
+            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1_000_000,
                 steps: 500_000_000,
@@ -4847,8 +4413,8 @@ mod tests {
         let w = ScriptWitness {
             version: PlutusVersion::V1,
             script_bytes: vec![0xde, 0xad],
-            datum_cbor: encode_plutus_data_to_cbor(&datum),
-            redeemer_data_cbor: encode_plutus_data_to_cbor(&redeemer),
+            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 100,
                 steps: 200,
@@ -4875,8 +4441,8 @@ mod tests {
         let mk = |v, i| ScriptWitness {
             version: v,
             script_bytes: vec![0xaa, 0xbb],
-            datum_cbor: encode_plutus_data_to_cbor(&datum),
-            redeemer_data_cbor: encode_plutus_data_to_cbor(&redeemer),
+            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1234,
                 steps: 5678,
@@ -4886,8 +4452,7 @@ mod tests {
         let witnesses = vec![mk(PlutusVersion::V3, 0), mk(PlutusVersion::V2, 1)];
 
         // Redeemers term (key 5) must be Conway map form: `a2` (map(2)) header.
-        let redeemers = conway_redeemers(&witnesses);
-        let redeemers_term = dugite_serialization::encode_redeemers(&redeemers, true);
+        let redeemers_term = conway_redeemers_term(&witnesses);
         assert_eq!(
             redeemers_term[0], 0xa2,
             "Conway redeemers must be a map(2), got {:#x}",
@@ -4960,8 +4525,8 @@ mod tests {
         let w = ScriptWitness {
             version: PlutusVersion::V2,
             script_bytes: vec![0x01],
-            datum_cbor: encode_plutus_data_to_cbor(&datum),
-            redeemer_data_cbor: encode_plutus_data_to_cbor(&redeemer),
+            datum_cbor: dugite_serialization::encode_plutus_data(&datum),
+            redeemer_data_cbor: dugite_serialization::encode_plutus_data(&redeemer),
             ex_units: ExUnits {
                 mem: 1000,
                 steps: 2000,
@@ -5238,8 +4803,9 @@ mod tests {
             bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("addr_test").unwrap(), &[0x00; 57])
                 .unwrap();
         // Inline datum: PlutusData Integer(42) → CBOR encoding: 0x18 0x2a
-        let datum_cbor =
-            encode_plutus_data_to_cbor(&PlutusData::Integer(num_bigint::BigInt::from(42i64)));
+        let datum_cbor = dugite_serialization::encode_plutus_data(&PlutusData::Integer(
+            num_bigint::BigInt::from(42i64),
+        ));
         let outputs = vec![ParsedTxOutput {
             address: addr,
             lovelace: 2_000_000,
@@ -5384,8 +4950,9 @@ mod tests {
             bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("addr_test").unwrap(), &[0x00; 57])
                 .unwrap();
         let policy = "a".repeat(56);
-        let datum_cbor =
-            encode_plutus_data_to_cbor(&PlutusData::Integer(num_bigint::BigInt::from(99i64)));
+        let datum_cbor = dugite_serialization::encode_plutus_data(&PlutusData::Integer(
+            num_bigint::BigInt::from(99i64),
+        ));
         let outputs = vec![ParsedTxOutput {
             address: addr,
             lovelace: 3_000_000,
@@ -5448,7 +5015,8 @@ mod tests {
         let addr =
             bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("addr_test").unwrap(), &[0x00; 57])
                 .unwrap();
-        let datum_cbor = encode_plutus_data_to_cbor(&PlutusData::Bytes(vec![0xde, 0xad]));
+        let datum_cbor =
+            dugite_serialization::encode_plutus_data(&PlutusData::Bytes(vec![0xde, 0xad]));
         let outputs = vec![ParsedTxOutput {
             address: addr,
             lovelace: 10_000_000,
@@ -5538,29 +5106,6 @@ mod tests {
     fn test_parse_execution_units_empty_steps() {
         // Trailing comma with empty steps must fail
         assert!(parse_execution_units("1000000,").is_err());
-    }
-
-    // ── encode_plutus_data_to_cbor: constructor tags not yet covered ──────────
-
-    #[test]
-    fn test_encode_plutus_data_constr_tag6() {
-        // Constructor 6: CBOR tag 127 (= 121 + 6)
-        let cbor = encode_plutus_data_to_cbor(&PlutusData::Constr(6, vec![]));
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let tag = dec.tag().unwrap();
-        assert_eq!(tag.as_u64(), 127);
-    }
-
-    #[test]
-    fn test_encode_plutus_data_constr_general_form() {
-        // Constructor >= 128: CBOR tag 102, then array(2)[constructor, fields_array]
-        let cbor = encode_plutus_data_to_cbor(&PlutusData::Constr(200, vec![]));
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let tag = dec.tag().unwrap();
-        assert_eq!(tag.as_u64(), 102);
-        assert_eq!(dec.array().unwrap(), Some(2));
-        assert_eq!(dec.u64().unwrap(), 200);
-        assert_eq!(dec.array().unwrap(), Some(0)); // empty fields array
     }
 
     // ── cbor_unwrap_bytes: tagged bytestring ─────────────────────────────────

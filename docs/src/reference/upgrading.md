@@ -145,6 +145,13 @@ chart set the address themselves, but the chart no longer publishes the port on 
 [Who can reach it](../running/monitoring.md#who-can-reach-it) and
 [Metrics port exposure](../running/kubernetes.md#metrics-port-exposure).
 
+**dugite-cli writes datums in the same bytes as cardano-cli.** An output that was
+locked with the hash of the old bytes (lists and fields with their length in
+front) can no longer be spent with `--tx-in-datum-file`; inline datums are not
+affected. Put the old CBOR into a file, check it with `dugite-cli transaction
+hash-script-data --script-data-cbor-file`, and spend the output with
+`cardano-cli transaction build --tx-in-datum-cbor-file`.
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

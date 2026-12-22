@@ -39,19 +39,25 @@ transaction build-raw` work unchanged.
 | Argument | Description |
 |----------|-------------|
 | `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) to attach to the most recently specified `--tx-in`. The Nth occurrence pairs with the Nth `--tx-in` by declaration order |
-| `--tx-in-datum-file` | Datum JSON file (cardano-cli PlutusData schema) for the script-bearing input at the same position |
+| `--tx-in-datum-file` | Datum JSON file in the detailed schema, `{"int": 42}`, for the script-bearing input at the same position |
 | `--tx-in-redeemer-file` | Redeemer JSON file (same schema) for the script-bearing input at the same position |
 | `--tx-in-execution-units` | Execution units budget for the script-bearing input, format `mem,steps` |
 | `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |
 | `--read-only-tx-in-reference` | Reference input visible to Plutus scripts but not consumed (CIP-31), format `tx_hash#index` (can be repeated) |
-| `--tx-out-inline-datum-value` | Inline datum for a transaction output (CIP-32), format `INDEX:JSON` or bare `JSON` (defaults to output 0) |
-| `--tx-out-inline-datum-file` | Inline datum file for a transaction output (CIP-32), format `INDEX:FILE` or bare `FILE` |
+| `--tx-out-inline-datum-value` | Inline datum for a transaction output (CIP-32), format `INDEX:JSON` or bare `JSON` (defaults to output 0). JSON without a schema: `42` is a number, `{"int": 42}` is a map |
+| `--tx-out-inline-datum-file` | Inline datum file for a transaction output (CIP-32), format `INDEX:FILE` or bare `FILE`. The detailed JSON schema: `{"int": 42}` |
 | `--tx-out-reference-script-file` | Reference script for a transaction output (CIP-33), format `INDEX:FILE` or bare `FILE` |
 | `--vote-file` | Vote file to include (Conway governance, can be repeated) |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
+
+Datums and redeemers get the same bytes as in cardano-cli. A datum hash is over the bytes, so an
+output that was locked with the hash of the same value in other bytes, for example with lists that
+start with their length, needs exactly those bytes. Put them into a file and check it with
+`transaction hash-script-data --script-data-cbor-file`; `cardano-cli transaction build` takes the
+file as `--tx-in-datum-cbor-file`.
 
 #### Auto-balance mode
 

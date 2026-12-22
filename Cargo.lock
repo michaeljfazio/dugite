@@ -1460,7 +1460,6 @@ dependencies = [
  "hex",
  "minicbor 0.26.5",
  "num-bigint",
- "num-traits",
  "rand 0.9.4",
  "reqwest 0.12.28",
  "serde",
