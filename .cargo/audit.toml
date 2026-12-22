@@ -31,11 +31,6 @@ ignore = [
     # Owner: https://github.com/michaeljfazio/dugite/issues/1878
     "RUSTSEC-2026-0387",
 
-    # imbl-sized-chunks 0.1.3, double free on panicking Drop; fix is 0.2.0
-    # (via imbl 7.0.2), not a lockfile-only patch of this crate.
-    # Owner: https://github.com/michaeljfazio/dugite/issues/1876
-    "RUSTSEC-2026-0292",
-
     # tokio 1.52.3, AsyncFd I/O-safety unsoundness; no patched 1.52.x, the fix
     # is tokio >= 1.53.3 (a minor bump). dugite does not call AsyncFd itself.
     # Owner: https://github.com/michaeljfazio/dugite/issues/1877
@@ -45,15 +40,6 @@ ignore = [
     # container; 2.x comes from mithril-common. No maintained release exists.
     # Owner: https://github.com/michaeljfazio/dugite/issues/1879
     "RUSTSEC-2025-0141",
-
-    # bitmaps 3.2.1, unmaintained (via imbl 7.0.0). No maintained release exists.
-    # Owner: https://github.com/michaeljfazio/dugite/issues/1879
-    "RUSTSEC-2026-0247",
-
-    # bitmaps 3.2.1, unsound Bitmap::try_from(&[u8]) (via imbl 7.0.0); no
-    # patched release, imbl 7.0.2 drops the dependency.
-    # Owner: https://github.com/michaeljfazio/dugite/issues/1879
-    "RUSTSEC-2025-0167",
 
     # chrono 0.4.45, unmaintained. A direct workspace dependency; no maintained
     # release exists.
