@@ -1533,12 +1533,8 @@ impl ImmutableDB {
     /// Returns `None` for an unknown hash — including a VolatileDB-only block,
     /// which the caller must resolve against the volatile selected chain.
     ///
-    /// Byron EBBs are excluded: per the Haskell convention the secondary index's
-    /// slot field holds the **epoch number** for an EBB, not an absolute slot,
-    /// so it is not a value a caller may compare against a wire `Point`. (The
-    /// on-disk entry does not carry the EBB flag, but an epoch number can never
-    /// equal the EBB's absolute slot for any epoch past 0, so such a point is
-    /// rejected by the caller's slot-match check anyway — the same outcome.)
+    /// A Byron EBB is a point like any other: its slot is the first of its epoch,
+    /// though the secondary index holds the epoch number (see [`Self::entry_slot`]).
     pub fn slot_of(&self, hash: &Hash32) -> Option<u64> {
         // Active chunk: entries are still in memory, not yet in a .secondary file.
         if let Some(ref active) = self.active_chunk {
@@ -1547,7 +1543,7 @@ impl ImmutableDB {
                 .iter()
                 .find(|e| &Hash32::from_bytes(e.header_hash) == hash)
             {
-                return if e.is_ebb { None } else { Some(e.slot) };
+                return Some(e.slot);
             }
         }
 
@@ -1569,7 +1565,8 @@ impl ImmutableDB {
             if read_be_u64(&entry[0..8]) == Some(loc.block_offset)
                 && entry[16..48] == hash.as_bytes()[..]
             {
-                return read_be_u64(&entry[48..56]);
+                let block_or_ebb = read_be_u64(&entry[48..56])?;
+                return Some(self.entry_slot(loc.chunk_num, block_or_ebb, pos == 0));
             }
             pos += SECONDARY_ENTRY_SIZE;
         }
