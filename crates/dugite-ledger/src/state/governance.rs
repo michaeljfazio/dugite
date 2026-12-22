@@ -1859,7 +1859,7 @@ fn set_fresh_drep_pulsing_state(
 /// stake of the boundary that freezes the pulser (#1762).
 ///
 /// The base is the mark SNAP has just built (`Conway/Rules/Epoch.hs` L289-297,
-/// L376, cardano-ledger 95b369053f):
+/// L376, cardano-ledger 8af7a3a915):
 ///
 /// ```haskell
 /// snapshots1 <- trans @(EraRule "SNAP" era) $ TRC (...)
@@ -2016,14 +2016,12 @@ fn build_pulsing_snapshot(
         // boundary's post-RUPD treasury, exactly one boundary stale.
         treasury,
         drep_distr,
-        // Haskell `dpDRepState`, frozen with the rest of the pulser. Carried so
-        // `dRepAcceptedRatio` can apply expiry at CONSUMPTION against the epoch
-        // it runs in, which a boolean decided here cannot express.
-        drep_expiry: gov
+        // Haskell `dpDRepState`, frozen with the rest of the pulser.
+        drep_state: gov
             .governance
             .dreps
             .iter()
-            .map(|(k, d)| (*k, d.drep_expiry))
+            .map(|(k, d)| (*k, d.clone()))
             .collect(),
         drep_no_confidence,
         drep_abstain,

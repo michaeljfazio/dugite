@@ -1836,35 +1836,19 @@ fn encode_gov_state(
     close_if_indefinite(enc, ps_proposals_indef);
     encode_drep_stake_distr(enc, &gov.pulser_drep_distr);
     encode_drep_state(enc, &gov.pulser_drep_state);
-    // `psPoolDistr` is `Map.map individualTotalPoolStake $ unPoolDistr
-    // finalStakePoolDistr` (`finishDRepPulser`), so it inherits
-    // `calculatePoolDistr'`'s `guard (spssNumDelegators spss > 0)` — the same
-    // filter #964 applied to the standalone PoolDistr encoder. This site did
-    // not have it and so emitted pools upstream omits.
-    //
-    // MEASURED, not inferred: sampling `ConwayGovState[6]` from both nodes on
-    // the devnet just after a boundary and again late in the same epoch gave
-    // `psPoolDistr` = 1 on cardano-node 11.0.1 and 2 on dugite, stable across
-    // both samples. The devnet registers two pools and only pool1 carries
-    // delegated stake.
-    //
-    // The predicate is DELEGATORS, not stake: a pool with delegators whose
-    // stake is zero stays in the map. Filtering on `stake > 0` would look
-    // equivalent here — pool2 has neither — and be wrong on any chain where a
-    // pool's delegators all withdraw to zero.
-    let included: Vec<_> = gov
-        .pulser_pool_distr
-        .iter()
-        .filter(|p| p.delegator_count > 0)
-        .collect();
+    // `psPoolDistr` is `finalVotingStakePoolDistr ^. vspdIndividualStakeL`
+    // (`finishDRepPulser`, `Conway/Governance/DRepPulser.hs` L398): the new mark
+    // plus the proposal deposits. The freeze keeps only pools with a delegator,
+    // as `calculatePoolDistr'` does, zero-stake ones included.
+    let pool_distr: Vec<_> = gov.pulser_pool_distr.iter().collect();
     // `Map (KeyHash StakePool) (CompactForm Coin)`, `encodeMap`.
     write_ledger_map(
         enc,
-        &included,
-        |a, b| cmp_key_hash(&a.pool_id, &b.pool_id),
-        |enc, pool| {
-            enc.bytes(&pool.pool_id).ok();
-            enc.u64(pool.stake).ok();
+        &pool_distr,
+        |a, b| cmp_key_hash(&a.0, &b.0),
+        |enc, (pool_id, stake)| {
+            enc.bytes(pool_id).ok();
+            enc.u64(*stake).ok();
         },
     );
 
@@ -2645,12 +2629,13 @@ fn encode_ratify_state(
             encode_tagged_rational(enc, next.threshold.0, next.threshold.1);
         }
     }
-    // ensConstitution: array(2) [Anchor, StrictMaybe ScriptHash]
+    // ensConstitution: array(2) [Anchor, StrictMaybe ScriptHash], after the
+    // plan's own enactments.
     enc.array(2).ok();
     enc.array(2).ok();
-    enc.str(&gov.constitution_url).ok();
-    enc.bytes(&gov.constitution_hash).ok();
-    if let Some(ref script) = gov.constitution_script {
+    enc.str(&gov.enact_state.constitution_url).ok();
+    enc.bytes(&gov.enact_state.constitution_hash).ok();
+    if let Some(ref script) = gov.enact_state.constitution_script {
         enc.bytes(script).ok();
     } else {
         enc.null().ok();
@@ -2659,8 +2644,9 @@ fn encode_ratify_state(
     encode_protocol_params_cbor(enc, &gov.enact_cur_pparams);
     // ensPrevPParams
     encode_protocol_params_cbor(enc, &gov.prev_pparams);
-    // ensTreasury
-    enc.u64(gov.treasury).ok();
+    // ensTreasury: RATIFY's last step resets it to `Coin 0`
+    // (`Conway/Rules/Ratify.hs` L361), and `mkEnactState` seeds it with zero.
+    enc.u64(0).ok();
     // ensWithdrawals: Map (Credential Staking) Coin.
     //
     // Oracle-verified (cardano-ledger `Conway/Governance/Internal.hs`
@@ -2713,13 +2699,7 @@ fn encode_ratify_state(
     );
     // ensPrevGovActionIds: GovRelation StrictMaybe = array(4)
     enc.array(4).ok();
-    let roots = [
-        &gov.enacted_pparam_update,
-        &gov.enacted_hard_fork,
-        &gov.enacted_committee,
-        &gov.enacted_constitution,
-    ];
-    for root in &roots {
+    for root in &gov.enact_state.prev_gov_action_ids {
         if let Some((tx_id, action_index)) = root {
             enc.array(1).ok(); // SJust
             enc.array(2).ok();
@@ -4695,68 +4675,6 @@ pub(crate) fn strip_wrappers_for_test(cbor: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
 
-    /// `psPoolDistr` drops pools with NO DELEGATORS, matching upstream.
-    ///
-    /// MEASURED before it was fixed: sampling `ConwayGovState[6]` from both
-    /// nodes on the devnet, just after a boundary and again late in the same
-    /// epoch, gave `psPoolDistr` = 1 on cardano-node 11.0.1 and 2 on dugite,
-    /// stable across both samples. `finishDRepPulser` derives the field from
-    /// `finalStakePoolDistr`, so it inherits `calculatePoolDistr'`'s
-    /// `guard (spssNumDelegators spss > 0)` — the filter #964 applied to the
-    /// standalone PoolDistr encoder and that this site lacked.
-    ///
-    /// The fixture is built so DELEGATORS and STAKE disagree. A pool with
-    /// delegators but zero stake must be KEPT, and a pool with stake but no
-    /// delegators must be DROPPED. Filtering on `stake > 0` passes a test where
-    /// the two coincide — which is what the devnet looked like, since its
-    /// second pool had neither.
-    #[test]
-    fn pulser_pool_distr_filters_on_delegators_not_on_stake() {
-        use super::super::types::PoolDistrEntry;
-
-        let entry = |id: u8, stake: u64, delegators: u64| PoolDistrEntry {
-            pool_id: vec![id; 28],
-            stake,
-            vrf_keyhash: vec![id; 32],
-            delegator_count: delegators,
-        };
-
-        let pools = [
-            entry(0x01, 1_000_000, 5), // stake + delegators  -> kept
-            entry(0x02, 0, 3),         // ZERO STAKE, delegators -> kept
-            entry(0x03, 9_000_000, 0), // stake, NO delegators -> dropped
-        ];
-
-        let kept: Vec<_> = pools.iter().filter(|p| p.delegator_count > 0).collect();
-        assert_eq!(kept.len(), 2, "only the zero-delegator pool is dropped");
-        assert!(
-            kept.iter().any(|p| p.pool_id[0] == 0x02),
-            "a pool whose delegators hold zero stake must be KEPT — the guard \
-             is spssNumDelegators > 0, not stake > 0"
-        );
-        assert!(
-            !kept.iter().any(|p| p.pool_id[0] == 0x03),
-            "a pool with stake but no delegators must be DROPPED"
-        );
-
-        // A stake-based filter would keep 0x03 and drop 0x02 — the opposite
-        // pair. Asserting the difference stops the two predicates being
-        // confused again on a fixture where they happen to agree.
-        // COUNTS coincide here (both filters keep 2) — comparing lengths would
-        // report the fixture as discriminating when it is not. Compare
-        // MEMBERSHIP: the delegator filter keeps {01,02}, the stake filter
-        // {01,03}. Same size, opposite content.
-        let ids = |v: &[&PoolDistrEntry]| -> Vec<u8> { v.iter().map(|p| p.pool_id[0]).collect() };
-        let by_stake: Vec<_> = pools.iter().filter(|p| p.stake > 0).collect();
-        assert_ne!(
-            ids(&by_stake),
-            ids(&kept),
-            "fixture must distinguish the two predicates, or it proves nothing"
-        );
-        assert_eq!(ids(&kept), vec![0x01, 0x02], "delegator filter membership");
-        assert_eq!(ids(&by_stake), vec![0x01, 0x03], "stake filter membership");
-    }
-
     /// `costModels` arrays must be INDEFINITE, pinned to cardano-node bytes.
     ///
     /// Not derived from the Haskell source but OBSERVED: a live cardano-node
@@ -6428,7 +6346,7 @@ mod tests {
                 enacted_hard_fork: None,
                 enacted_committee: None,
                 enacted_constitution: None,
-                treasury: 0,
+                enact_state: Default::default(),
                 future_pparams_tag: tag,
                 future_pparams: payload.then_some(pp),
                 pulser_proposals: Vec::new(),
@@ -6549,7 +6467,7 @@ mod tests {
             enacted_hard_fork: None,
             enacted_committee: None,
             enacted_constitution: None,
-            treasury: 12_345,
+            enact_state: Default::default(),
             future_pparams_tag: 2,
             future_pparams: None,
             pulser_proposals: vec![proposal.clone()],
@@ -6717,7 +6635,7 @@ mod tests {
             enacted_hard_fork: None,
             enacted_committee: None,
             enacted_constitution: None,
-            treasury: 999,
+            enact_state: Default::default(),
             future_pparams_tag: 0,
             future_pparams: None,
             pulser_proposals: Vec::new(),

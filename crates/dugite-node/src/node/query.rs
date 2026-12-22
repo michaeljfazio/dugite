@@ -376,7 +376,6 @@ fn build_snapshot_stake_data(
 pub(crate) fn build_drep_snapshots(
     ls: &dugite_ledger::LedgerState,
 ) -> Vec<crate::node::n2c_query::DRepSnapshot> {
-    use crate::node::n2c_query::DRepSnapshot;
     // Build DRep snapshots with delegator lookup.
     //
     // Previously this was an O(N_dreps × N_delegations) scan — for each
@@ -411,18 +410,132 @@ pub(crate) fn build_drep_snapshots(
         .map(|(hash, drep)| {
             let expiry = query_drep_expiry(drep, ls.gov.governance.num_dormant_epochs, ls.epoch);
             let delegators = delegators_by_drep.remove(hash).unwrap_or_default();
-            DRepSnapshot {
-                // DRep hash keys are Hash32 padded from 28-byte credential hashes.
-                credential_hash: hash32_padded_to_28_bytes(hash),
-                // DRepRegistration stores the full Credential enum, so we can derive the type
-                // directly: 0 = VerificationKey (KeyHashObj), 1 = Script (ScriptHashObj).
-                credential_type: drep.credential.is_script() as u8,
-                deposit: drep.deposit.0,
-                anchor_url: drep.anchor.as_ref().map(|a| a.url.clone()),
-                anchor_hash: drep.anchor.as_ref().map(|a| a.data_hash.as_ref().to_vec()),
-                expiry_epoch: expiry,
-                delegators,
-            }
+            drep_snapshot(hash, drep, expiry, delegators)
+        })
+        .collect()
+}
+
+/// `psDRepState` of the frozen pulser: `dpDRepState`, which is `vsDReps` as the
+/// boundary left it (cardano-ledger 8af7a3a915a2, `Conway/Governance.hs`
+/// `setFreshDRepPulsingState`). The expiry is the stored one: the dormant refund
+/// belongs to `queryDRepState` alone. Empty without a pulser.
+fn build_pulser_drep_state(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::DRepSnapshot> {
+    ls.gov
+        .governance
+        .pulsing_snapshot()
+        .iter()
+        .flat_map(|snap| snap.drep_state.iter())
+        .map(|(hash, drep)| {
+            let delegators = drep.delegs.iter().map(typed_hash32_to_credential).collect();
+            drep_snapshot(hash, drep, drep.drep_expiry.0, delegators)
+        })
+        .collect()
+}
+
+fn drep_snapshot(
+    hash: &dugite_primitives::hash::Hash32,
+    drep: &dugite_ledger::state::DRepRegistration,
+    expiry_epoch: u64,
+    delegators: Vec<(u8, Vec<u8>)>,
+) -> crate::node::n2c_query::DRepSnapshot {
+    crate::node::n2c_query::DRepSnapshot {
+        // DRep hash keys are Hash32 padded from 28-byte credential hashes.
+        credential_hash: hash32_padded_to_28_bytes(hash),
+        // DRepRegistration stores the full Credential enum, so we can derive the type
+        // directly: 0 = VerificationKey (KeyHashObj), 1 = Script (ScriptHashObj).
+        credential_type: drep.credential.is_script() as u8,
+        deposit: drep.deposit.0,
+        anchor_url: drep.anchor.as_ref().map(|a| a.url.clone()),
+        anchor_hash: drep.anchor.as_ref().map(|a| a.data_hash.as_ref().to_vec()),
+        expiry_epoch,
+        delegators,
+    }
+}
+
+/// `rsEnactState`'s constitution and roots. Without a pulser this is
+/// `mkEnactState` of the governance state, as the translation into Conway sets it
+/// (cardano-ledger 8af7a3a915a2, `Conway/Translation.hs` L76-84).
+fn build_enact_state(
+    ls: &dugite_ledger::LedgerState,
+) -> crate::node::n2c_query::types::EnactStateSnapshot {
+    let gov = &ls.gov.governance;
+    let (constitution, roots) = match gov.ratify_plan().map(|p| &p.enact_state) {
+        Some(ens) => {
+            let r = &ens.prev_gov_action_ids;
+            (
+                ens.constitution.as_ref(),
+                [&r.pparam, &r.hard_fork, &r.committee, &r.constitution],
+            )
+        }
+        None => (
+            gov.constitution.as_ref(),
+            [
+                &gov.enacted_pparam_update,
+                &gov.enacted_hard_fork,
+                &gov.enacted_committee,
+                &gov.enacted_constitution,
+            ],
+        ),
+    };
+    crate::node::n2c_query::types::EnactStateSnapshot {
+        constitution_url: constitution.map_or_else(String::new, |c| c.anchor.url.clone()),
+        constitution_hash: constitution
+            .map_or_else(|| vec![0u8; 32], |c| c.anchor.data_hash.as_ref().to_vec()),
+        constitution_script: constitution
+            .and_then(|c| c.script_hash.as_ref())
+            .map(|h| h.as_ref().to_vec()),
+        prev_gov_action_ids: roots.map(|root| {
+            root.as_ref()
+                .map(|id| (id.transaction_id.as_ref().to_vec(), id.action_index))
+        }),
+    }
+}
+
+/// `psProposals`: the frozen candidates, with the votes as of the freeze. Empty
+/// without a pulser.
+fn build_frozen_proposals(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<crate::node::n2c_query::ProposalSnapshot> {
+    ls.gov
+        .governance
+        .pulsing_snapshot()
+        .map_or_else(Vec::new, |snap| {
+            build_proposal_snapshot_list(
+                &snap.proposals,
+                &snap.votes_by_action,
+                snap.enacted_pparam_update.as_ref(),
+                snap.enacted_hard_fork.as_ref(),
+                snap.enacted_committee.as_ref(),
+                snap.enacted_constitution.as_ref(),
+            )
+        })
+}
+
+/// `rsEnacted`: the actions the pulser's result enacts at the next boundary, as
+/// the `GovActionState`s it ran over (`rsEnactedL %~ (Seq.:|> gas)`,
+/// `Conway/Rules/Ratify.hs` L346-355), so with the votes as of the freeze. Empty
+/// without a pulser.
+fn build_ratify_enacted(
+    ls: &dugite_ledger::LedgerState,
+) -> Vec<(
+    crate::node::n2c_query::ProposalSnapshot,
+    crate::node::n2c_query::GovActionId,
+)> {
+    let gov = &ls.gov.governance;
+    let (Some(snap), Some(plan)) = (gov.pulsing_snapshot(), gov.ratify_plan()) else {
+        return Vec::new();
+    };
+    plan.enacted
+        .iter()
+        .filter_map(|id| snap.proposals.get(id).map(|state| (id, state)))
+        .map(|(id, state)| {
+            let gov_id = crate::node::n2c_query::GovActionId {
+                tx_id: id.transaction_id.as_ref().to_vec(),
+                action_index: id.action_index,
+            };
+            (proposal_snapshot(id, state, &snap.votes_by_action), gov_id)
         })
         .collect()
 }
@@ -1321,23 +1434,8 @@ impl Node {
         // (`RatifySignal dpProposals`). Reusing it here means #903 and #922
         // share one source of truth for "what did the pulser last freeze".
         //
-        // `None` only at genesis or when loading a ledger-state snapshot that
-        // predates the field; `ratify_proposals()` itself falls back to the
-        // live state in that case (see `state/mod.rs`'s `PulsingSnapshot`
-        // doc comment), so mirror that fallback here rather than reporting an
-        // empty list.
-        let governance_proposals_frozen: Vec<ProposalSnapshot> =
-            match ls.gov.governance.pulsing_snapshot() {
-                Some(snap) => build_proposal_snapshot_list(
-                    &snap.proposals,
-                    &snap.votes_by_action,
-                    snap.enacted_pparam_update.as_ref(),
-                    snap.enacted_hard_fork.as_ref(),
-                    snap.enacted_committee.as_ref(),
-                    snap.enacted_constitution.as_ref(),
-                ),
-                None => governance_proposals.clone(),
-            };
+        // Without a pulser the answer is empty, as `DRComplete def` is.
+        let governance_proposals_frozen = build_frozen_proposals(&ls);
 
         // Build committee snapshot.
         // Iterate committee_expiration (the canonical member list) rather than
@@ -1440,22 +1538,17 @@ impl Node {
         // epoch's — and on a fresh chain, where `blocksBefore` must be EMPTY, dugite
         // reported blocks there and nothing in `blocksCurrent`.
         //
-        // There IS a previous-epoch source: the MARK snapshot is captured at the epoch
-        // boundary from the epoch that just ended, and carries that epoch's own
-        // per-pool block record. So mark's counts are exactly nesBprev, and no new
-        // tracking is needed.
+        // The ledger holds nesBprev itself (`bprev_blocks_by_pool`), which the reward
+        // calculation reads and a Haskell snapshot import fills. The mark snapshot's
+        // copy of the ended epoch's counts equals it on a chain dugite applied, but a
+        // Haskell mark snapshot carries no block counts.
         let prev_epoch_blocks_by_pool: Vec<(Vec<u8>, u64)> = ls
             .epochs
             .snapshots
-            .mark
-            .as_ref()
-            .map(|snap| {
-                snap.epoch_blocks_by_pool
-                    .iter()
-                    .map(|(pool_id, count)| (pool_id.as_ref().to_vec(), *count))
-                    .collect()
-            })
-            .unwrap_or_default();
+            .bprev_blocks_by_pool
+            .iter()
+            .map(|(pool_id, count)| (pool_id.as_ref().to_vec(), *count))
+            .collect();
         let epoch_blocks_by_pool: Vec<(Vec<u8>, u64)> = ls
             .consensus
             .epoch_blocks_by_pool
@@ -1572,63 +1665,11 @@ impl Node {
         // live vs frozen), #950 (GetDRepStakeDistr live vs frozen) and #966
         // (RATIFY reading the live treasury).
         //
-        // `pulsed_ratify_state` carries only the action IDs, so the full
-        // `ProposalState` is looked up in the frozen proposal set the pulser
-        // ran over — falling back to the live set for an action already swept
-        // out of it.
+        // Without a pulser (before the first Conway boundary) all three are
+        // empty: the translation into Conway sets `DRComplete def` over a
+        // `RatifyState` with nothing enacted or expired.
         let pulsed = ls.gov.governance.ratify_plan();
-        let ratify_source: Vec<(
-            dugite_primitives::transaction::GovActionId,
-            dugite_ledger::state::ProposalState,
-        )> = match pulsed {
-            Some(p) => {
-                let frozen = ls.gov.governance.pulsing_snapshot().map(|s| &s.proposals);
-                p.enacted
-                    .iter()
-                    .filter_map(|id| {
-                        frozen
-                            .and_then(|m| m.get(id))
-                            .or_else(|| ls.gov.governance.proposals.get(id))
-                            .map(|st| (id.clone(), st.clone()))
-                    })
-                    .collect()
-            }
-            // No pulser yet (pre-Conway, or the first boundary after an
-            // upgrade): fall back to the last applied result rather than
-            // answering with nothing.
-            None => ls.gov.governance.last_ratified.to_vec(),
-        };
-        let ratify_enacted = ratify_source
-            .iter()
-            .map(|(action_id, state)| {
-                let action_type = gov_action_type_str(&state.procedure.gov_action);
-                let (committee_votes, drep_votes, spo_votes) =
-                    build_vote_maps(&ls.gov.governance.votes_by_action, action_id);
-                let proposal = ProposalSnapshot {
-                    tx_id: action_id.transaction_id.as_ref().to_vec(),
-                    action_index: action_id.action_index,
-                    action_type: action_type.to_string(),
-                    proposed_epoch: state.proposed_epoch.0,
-                    expires_epoch: state.expires_epoch.0,
-                    yes_votes: state.yes_votes,
-                    no_votes: state.no_votes,
-                    abstain_votes: state.abstain_votes,
-                    deposit: state.procedure.deposit.0,
-                    return_addr: state.procedure.return_addr.clone(),
-                    anchor_url: state.procedure.anchor.url.clone(),
-                    anchor_hash: state.procedure.anchor.data_hash.as_ref().to_vec(),
-                    gov_action: state.procedure.gov_action.clone(),
-                    committee_votes,
-                    drep_votes,
-                    spo_votes,
-                };
-                let gov_id = super::n2c_query::GovActionId {
-                    tx_id: action_id.transaction_id.as_ref().to_vec(),
-                    action_index: action_id.action_index,
-                };
-                (proposal, gov_id)
-            })
-            .collect();
+        let ratify_enacted = build_ratify_enacted(&ls);
 
         let snapshot = super::n2c_query::NodeStateSnapshot {
             tip: ls.tip.clone(),
@@ -1656,6 +1697,8 @@ impl Node {
             ratify_cur_protocol_params,
             stake_pools,
             drep_entries,
+            pulser_drep_state: build_pulser_drep_state(&ls),
+            enact_state: build_enact_state(&ls),
             governance_proposals,
             governance_proposals_frozen,
             enacted_pparam_update: ls
@@ -1808,9 +1851,8 @@ impl Node {
             // Same source as `ratify_enacted`: the frozen pulser, not the last
             // applied result (#988).
             ratify_expired: pulsed
-                .map(|p| &p.expired)
-                .unwrap_or(&ls.gov.governance.last_expired)
                 .iter()
+                .flat_map(|p| &p.expired)
                 .map(|id| super::n2c_query::GovActionId {
                     tx_id: id.transaction_id.as_ref().to_vec(),
                     action_index: id.action_index,
@@ -1834,9 +1876,7 @@ impl Node {
                 }
                 _ => None,
             },
-            ratify_delayed: pulsed
-                .map(|p| p.delayed)
-                .unwrap_or(ls.gov.governance.last_ratify_delayed),
+            ratify_delayed: pulsed.is_some_and(|p| p.delayed),
             epoch_nonce: ls.consensus.epoch_nonce.as_ref().to_vec(),
             previous_epoch_nonce: ls.consensus.previous_epoch_nonce.as_ref().to_vec(),
             last_epoch_block_nonce: ls.consensus.last_epoch_block_nonce.as_ref().to_vec(),
@@ -2170,7 +2210,6 @@ fn build_proposal_snapshot_list(
     enacted_committee: Option<&dugite_primitives::transaction::GovActionId>,
     enacted_constitution: Option<&dugite_primitives::transaction::GovActionId>,
 ) -> Vec<super::n2c_query::ProposalSnapshot> {
-    use super::n2c_query::ProposalSnapshot;
     use dugite_primitives::transaction::GovAction;
 
     // Haskell returns proposals in on-chain SUBMISSION order, not sorted by
@@ -2261,30 +2300,41 @@ fn build_proposal_snapshot_list(
 
     sorted_proposals
         .into_iter()
-        .map(|(action_id, state)| {
-            let action_type = gov_action_type_str(&state.procedure.gov_action);
-            let (committee_votes, drep_votes, spo_votes) =
-                build_vote_maps(votes_by_action, action_id);
-            ProposalSnapshot {
-                tx_id: action_id.transaction_id.as_ref().to_vec(),
-                action_index: action_id.action_index,
-                action_type: action_type.to_string(),
-                proposed_epoch: state.proposed_epoch.0,
-                expires_epoch: state.expires_epoch.0,
-                yes_votes: state.yes_votes,
-                no_votes: state.no_votes,
-                abstain_votes: state.abstain_votes,
-                deposit: state.procedure.deposit.0,
-                return_addr: state.procedure.return_addr.clone(),
-                anchor_url: state.procedure.anchor.url.clone(),
-                anchor_hash: state.procedure.anchor.data_hash.as_ref().to_vec(),
-                gov_action: state.procedure.gov_action.clone(),
-                committee_votes,
-                drep_votes,
-                spo_votes,
-            }
-        })
+        .map(|(action_id, state)| proposal_snapshot(action_id, state, votes_by_action))
         .collect()
+}
+
+/// One `GovActionState`, with its votes taken from `votes_by_action`.
+fn proposal_snapshot(
+    action_id: &dugite_primitives::transaction::GovActionId,
+    state: &dugite_ledger::state::ProposalState,
+    votes_by_action: &imbl::OrdMap<
+        dugite_primitives::transaction::GovActionId,
+        imbl::OrdMap<
+            dugite_primitives::transaction::Voter,
+            dugite_primitives::transaction::VotingProcedure,
+        >,
+    >,
+) -> super::n2c_query::ProposalSnapshot {
+    let (committee_votes, drep_votes, spo_votes) = build_vote_maps(votes_by_action, action_id);
+    super::n2c_query::ProposalSnapshot {
+        tx_id: action_id.transaction_id.as_ref().to_vec(),
+        action_index: action_id.action_index,
+        action_type: gov_action_type_str(&state.procedure.gov_action).to_string(),
+        proposed_epoch: state.proposed_epoch.0,
+        expires_epoch: state.expires_epoch.0,
+        yes_votes: state.yes_votes,
+        no_votes: state.no_votes,
+        abstain_votes: state.abstain_votes,
+        deposit: state.procedure.deposit.0,
+        return_addr: state.procedure.return_addr.clone(),
+        anchor_url: state.procedure.anchor.url.clone(),
+        anchor_hash: state.procedure.anchor.data_hash.as_ref().to_vec(),
+        gov_action: state.procedure.gov_action.clone(),
+        committee_votes,
+        drep_votes,
+        spo_votes,
+    }
 }
 
 /// Build per-credential committee/DRep/SPO vote vectors for a governance action.

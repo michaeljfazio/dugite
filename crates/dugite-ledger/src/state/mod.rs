@@ -886,25 +886,21 @@ pub struct PulsingSnapshot {
     /// missing by 306, with a dropped DRep reappearing later carrying a LARGER
     /// value, i.e. filtered out rather than destroyed.
     pub drep_distr: ImblHashMap<Hash32, u64>,
-    /// Frozen `drepExpiry` per registered DRep — Haskell's `dpDRepState`.
+    /// `psDRepState` (`dpDRepState`): every registered DRep as it stood at the
+    /// freeze, with its expiry, anchor, deposit and delegators.
     ///
-    /// Expiry enters the pipeline at exactly ONE point, `dRepAcceptedRatio`
-    /// (`Conway/Rules/Ratify.hs`), which tests `reCurrentEpoch` against the
-    /// expiry held in this FROZEN state. Both halves matter: the state is as of
-    /// the freeze, the epoch is the one RATIFY runs in — one boundary later — so
-    /// a boolean decided at capture cannot express it. A DRep whose expiry
-    /// equals the capture epoch is counted at capture and excluded at
-    /// consumption.
+    /// RATIFY reads the expiry, at exactly one point: `dRepAcceptedRatio`
+    /// (`Conway/Rules/Ratify.hs`) tests it against `reCurrentEpoch`. A boolean
+    /// decided at capture would hide which epoch that comparison uses. The
+    /// other fields are reported: the pulser goes out whole in `GetGovState`,
+    /// so a DRep registered, updated or retired mid-epoch must not show there.
     ///
-    /// An ORDERED map, unlike its siblings here, and deliberately: the snapshot
-    /// serialiser writes map fields in iteration order, and `imbl::HashMap`
-    /// iterates in hash order, which varies between processes. Adding this field
-    /// as a hash map made `snapshot_format_hash_stability` produce a DIFFERENT
-    /// digest on two runs of identical code. Every other map field in the
-    /// fixture happens to hold at most one entry, so that check has never had
-    /// the chance to observe the nondeterminism it would otherwise catch — see
-    /// the issue filed alongside this change.
-    pub drep_expiry: ImblOrdMap<Hash32, EpochNo>,
+    /// The stored expiry is `drepExpiry` itself, without the dormant-epoch
+    /// refund that `queryDRepState` adds for `GetDRepState`.
+    ///
+    /// An ORDERED map: the snapshot serialiser writes map fields in iteration
+    /// order, and `imbl::HashMap` iterates in hash order.
+    pub drep_state: ImblOrdMap<Hash32, DRepRegistration>,
     /// Total stake delegated to `AlwaysNoConfidence` at freeze time.
     pub drep_no_confidence: u64,
     /// Total stake delegated to `AlwaysAbstain` at freeze time.
@@ -955,12 +951,12 @@ impl PulsingSnapshot {
     /// replay at epoch 577 when a later transaction withdrew the account's true
     /// balance.
     ///
-    /// A credential absent from `drep_expiry` is treated as NOT expired: absence
+    /// A credential absent from `drep_state` is treated as NOT expired: absence
     /// means the frozen registry had no entry, and a DRep with no registration
     /// never reaches the distribution in the first place.
     pub fn drep_is_expired(&self, cred: &Hash32) -> bool {
-        match self.drep_expiry.get(cred) {
-            Some(expiry) => self.snapshot_epoch.0 > expiry.0,
+        match self.drep_state.get(cred) {
+            Some(drep) => self.snapshot_epoch.0 > drep.drep_expiry.0,
             None => false,
         }
     }
@@ -1858,6 +1854,7 @@ impl LedgerState {
             hs.epoch,
             &pool_params_map,
         );
+        let mark_active_stake: u64 = mark_snapshot.pool_stake.values().map(|s| s.0).sum();
         let set_snapshot = convert_stake_snapshot(
             &hs.new_epoch_state.snapshots.set,
             EpochNo(hs.epoch.0.saturating_sub(1)),
@@ -2163,6 +2160,7 @@ impl LedgerState {
                 pulser,
                 hs.epoch,
                 hs.new_epoch_state.treasury,
+                mark_active_stake,
                 &gov,
             );
             info!(

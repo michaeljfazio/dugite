@@ -217,7 +217,10 @@ fn snapshot_format_hash_stability() {
     // #1762 — SNAPSHOT_VERSION 48 -> 49. `PulsingSnapshot` gains `pool_distr`,
     // the SPO voting stake with proposal deposits. The fixture's holds two pools
     // and a total that is not their sum.
-    const EXPECTED_HASH: &str = "40b6c97c34b96c7c98c3e7aa68d52085032104c0938d91ca95915c8393653f80";
+    //
+    // #1761 — SNAPSHOT_VERSION 49 -> 50. `PulsingSnapshot.drep_expiry` becomes
+    // `drep_state`, the whole frozen DRep registration.
+    const EXPECTED_HASH: &str = "a56026941711227469c05728c816bbd3609496167fa0d16b43c120e022921331";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -268,7 +271,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 49;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 50;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -351,6 +354,11 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         49,
         "40b6c97c34b96c7c98c3e7aa68d52085032104c0938d91ca95915c8393653f80",
+    ),
+    // #1761: `PulsingSnapshot.drep_state`, the frozen DRep registrations.
+    (
+        50,
+        "a56026941711227469c05728c816bbd3609496167fa0d16b43c120e022921331",
     ),
 ];
 

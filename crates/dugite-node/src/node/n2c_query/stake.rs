@@ -246,7 +246,7 @@ pub(crate) fn handle_pool_distr2(
 /// IndividualPoolStake (rational + VRF hash). GetSPOStakeDistr returns a plain
 /// map from pool key hash to absolute stake in lovelace: the stake RATIFY counts,
 /// frozen in the DRep pulser with the proposal deposits in it
-/// (cardano-ledger 95b369053f, `Api/State/Query.hs` L288-299):
+/// (cardano-ledger 8af7a3a915, `Api/State/Query.hs` L288-299):
 ///
 /// ```haskell
 /// querySPOStakeDistr nes keys

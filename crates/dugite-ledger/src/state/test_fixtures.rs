@@ -714,14 +714,15 @@ pub fn populated_ledger_state() -> LedgerState {
         // A second entry (#1088): `drep_distr` is an `ImblHashMap` and a
         // single credential leaves it with nothing to reorder.
         pulser.snapshot.drep_distr.insert(h32(0x48), 750_000);
-        // Frozen `dpDRepState`. Two entries on purpose, straddling the
-        // consumption epoch, so the fixture exercises both arms of
-        // `drep_is_expired` rather than only the live one.
-        pulser
-            .snapshot
-            .drep_expiry
-            .insert(h32(0x41), EpochNo(9_999));
-        pulser.snapshot.drep_expiry.insert(h32(0x42), EpochNo(1));
+        // Frozen `dpDRepState`, unlike the live registry in two ways: a DRep
+        // with another expiry, and one that has since retired. The two expiries
+        // exercise both arms of `drep_is_expired`.
+        let mut drep = pulser.snapshot.drep_state[&h32(0x41)].clone();
+        drep.drep_expiry = EpochNo(9_999);
+        pulser.snapshot.drep_state.insert(h32(0x41), drep.clone());
+        drep.credential = dugite_primitives::credentials::Credential::VerificationKey(h28(0x42));
+        drep.drep_expiry = EpochNo(1);
+        pulser.snapshot.drep_state.insert(h32(0x42), drep);
         pulser.snapshot.drep_no_confidence = 10;
         pulser.snapshot.drep_abstain = 20;
         pulser.snapshot.drep_no_confidence_delegated = true;

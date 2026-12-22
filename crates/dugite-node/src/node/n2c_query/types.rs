@@ -1250,6 +1250,25 @@ pub struct DRepSnapshot {
     pub delegators: Vec<(u8, Vec<u8>)>,
 }
 
+/// The terms of `rsEnactState` that the plan's own enactments may have moved
+/// past the live governance state.
+///
+/// RATIFY starts from `mkEnactState` of the governance state at the freeze and
+/// returns the state after every action it accepted (cardano-ledger 8af7a3a915a2,
+/// `Conway/Rules/Ratify.hs` L346-355). The committee and the parameters are
+/// carried separately (`committee_after_enacted`, `enact_cur_pparams`), and
+/// `ensTreasury` is always 0 (L361; `mkEnactState`, `Conway/Governance.hs` L336).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EnactStateSnapshot {
+    /// `ensConstitution`: anchor URL, anchor data hash, guardrail script hash.
+    pub constitution_url: String,
+    pub constitution_hash: Vec<u8>,
+    pub constitution_script: Option<Vec<u8>>,
+    /// `ensPrevGovActionIds`, in `GovRelation` field order: parameter update,
+    /// hard fork, committee, constitution.
+    pub prev_gov_action_ids: [Option<(Vec<u8>, u32)>; 4],
+}
+
 /// Snapshot of Conway governance state for array(7) CBOR encoding.
 ///
 /// ConwayGovState = array(7):
@@ -1284,8 +1303,9 @@ pub struct GovStateSnapshot {
     pub enacted_hard_fork: Option<(Vec<u8>, u32)>,
     pub enacted_committee: Option<(Vec<u8>, u32)>,
     pub enacted_constitution: Option<(Vec<u8>, u32)>,
-    /// Treasury balance (lovelace) — needed for EnactState in DRepPulsingState
-    pub treasury: u64,
+    /// `rsEnactState`'s constitution and roots, which are NOT the live ones above
+    /// when this epoch's plan enacts something.
+    pub enact_state: EnactStateSnapshot,
     /// `futurePParams` (#977): 0 = NoPParamsUpdate, 1 = DefinitePParamsUpdate,
     /// 2 = PotentialPParamsUpdate. The payload is present for tag 1 always and
     /// for tag 2 when the update is already known.
@@ -1307,14 +1327,13 @@ pub struct GovStateSnapshot {
     pub pulser_proposals: Vec<ProposalSnapshot>,
     /// `psDRepDistr` — same source as `GetDRepStakeDistr` (tag 26).
     pub pulser_drep_distr: Vec<DRepStakeEntry>,
-    /// `psDRepState` — same source as `GetDRepState` (tag 25).
+    /// `psDRepState`: the DReps as of the freeze. NOT what `GetDRepState`
+    /// (tag 25) serves, which is the live registry with the dormant refund.
     pub pulser_drep_state: Vec<DRepSnapshot>,
-    /// `psPoolDistr` — same source as `GetStakeDistribution` (tag 5).
-    /// `psPoolDistr`. `PoolDistrEntry`, not `StakePoolSnapshot`, because
-    /// `finishDRepPulser` derives it from `finalStakePoolDistr` and so
-    /// inherits `calculatePoolDistr'`'s `spssNumDelegators > 0` guard —
-    /// which needs the delegator count `StakePoolSnapshot` does not carry.
-    pub pulser_pool_distr: Vec<PoolDistrEntry>,
+    /// `psPoolDistr`: the SPO voting stake, proposal deposits included, as
+    /// `(pool id, lovelace)`. Same source as `GetSPOStakeDistr` (tag 30), and
+    /// not the `set` snapshot that `GetStakeDistribution` serves.
+    pub pulser_pool_distr: Vec<(Vec<u8>, u64)>,
     /// `rsEnacted` — what WILL enact at the next boundary, and since #988
     /// step 2 what the boundary actually applies.
     pub ratify_enacted: Vec<(ProposalSnapshot, GovActionId)>,
@@ -1575,6 +1594,10 @@ pub struct NodeStateSnapshot {
     pub spo_voting_stake: Vec<(Vec<u8>, u64)>,
     /// DRep registration data
     pub drep_entries: Vec<DRepSnapshot>,
+    /// `psDRepState`: the DReps frozen in the pulser, with their stored expiry.
+    pub pulser_drep_state: Vec<DRepSnapshot>,
+    /// `rsEnactState` of the pulser's result.
+    pub enact_state: EnactStateSnapshot,
     /// Governance proposals — LIVE view, embedded in `GetGovState`'s
     /// (tag 24) `ConwayGovState.cgsProposals`. Haskell's `ConwayGovState`
     /// carries the live `Proposals` structure directly (distinct from the
@@ -1594,9 +1617,8 @@ pub struct NodeStateSnapshot {
     ///
     /// Sourced from `GovernanceState::ratification_snapshot`, dugite's
     /// existing `dpProposals`-equivalent captured at each epoch boundary for
-    /// the #903 ratification-input fix. `None` (genesis, or a state
-    /// predating the field) falls back to the live list, mirroring
-    /// `ratify_proposals()`'s own fallback.
+    /// the #903 ratification-input fix. Empty without a pulser, like
+    /// Haskell's `DRComplete def`.
     pub governance_proposals_frozen: Vec<ProposalSnapshot>,
     /// Enacted governance action roots (for GovState query)
     pub enacted_pparam_update: Option<(Vec<u8>, u32)>,
@@ -1644,8 +1666,7 @@ pub struct NodeStateSnapshot {
     /// Per-pool block counts for the current epoch (pool_id → count)
     pub epoch_blocks_by_pool: Vec<(Vec<u8>, u64)>,
     /// Per-pool blocks made in the PREVIOUS epoch (`nesBprev`, rendered by
-    /// cardano-cli as `blocksBefore`). Sourced from the mark snapshot, which is
-    /// captured at the boundary from the epoch that just ended.
+    /// cardano-cli as `blocksBefore`), from the ledger's own `nesBprev`.
     pub prev_epoch_blocks_by_pool: Vec<(Vec<u8>, u64)>,
     /// Pool parameters for pool-params queries
     pub pool_params_entries: Vec<PoolParamsSnapshot>,
@@ -1699,11 +1720,11 @@ pub struct NodeStateSnapshot {
     pub update_quorum: u64,
     /// Maximum lovelace supply (genesis value)
     pub max_lovelace_supply: u64,
-    /// Last ratified proposals (from most recent epoch transition) for GetRatifyState
+    /// `rsEnacted`: what the pulser decided the next boundary enacts.
     pub ratify_enacted: Vec<(ProposalSnapshot, GovActionId)>,
-    /// Last expired proposal IDs (from most recent epoch transition) for GetRatifyState
+    /// `rsExpired`, from the same result.
     pub ratify_expired: Vec<GovActionId>,
-    /// Whether ratification was delayed by a delaying action
+    /// `rsDelayed`, from the same result.
     pub ratify_delayed: bool,
     /// `futurePParams` variant for `GetGovState` (#977).
     pub future_pparams_tag: u8,
@@ -1760,6 +1781,11 @@ impl Default for NodeStateSnapshot {
             pool_distr_total_active_stake: 0,
             spo_voting_stake: Vec::new(),
             drep_entries: Vec::new(),
+            pulser_drep_state: Vec::new(),
+            enact_state: EnactStateSnapshot {
+                constitution_hash: vec![0u8; 32],
+                ..Default::default()
+            },
             governance_proposals: Vec::new(),
             governance_proposals_frozen: Vec::new(),
             enacted_pparam_update: None,
@@ -1970,7 +1996,6 @@ mod tests {
         assert!(gs.enacted_hard_fork.is_none());
         assert!(gs.enacted_committee.is_none());
         assert!(gs.enacted_constitution.is_none());
-        assert_eq!(gs.treasury, 0);
         // GovStateSnapshot embeds a default ProtocolParamsSnapshot for both
         // cur/prev — verify the boxed defaults survive round-trip.
         assert_eq!(gs.cur_pparams.min_fee_a, 44);
