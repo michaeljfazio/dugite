@@ -99,6 +99,19 @@ const TXSUBMISSION_INGRESS_LIMIT: usize = 8 * 1024 * 1024;
 /// forcibly aborted.
 const PROTOCOL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long an answered version query leaves the close to the peer:
+/// `handshake_QUERY_SHUTDOWN_DELAY` (ouroboros-network 2.1.1.0
+/// `Protocol/Handshake.hs` L283).
+const QUERY_SHUTDOWN_DELAY: Duration = Duration::from_secs(20);
+
+/// How long a handshake reply may take to be written: `sduHandshakeTimeout`
+/// (ouroboros-network 2.1.1.0 `ConnectionHandler.hs` L101-102).
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How many queried connections, node-to-node and node-to-client together,
+/// may wait for their peer to close them. See [`AnsweredQueries`].
+const MAX_ANSWERED_QUERIES: usize = 32;
+
 /// Default TCP connect timeout.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -145,6 +158,91 @@ impl Drop for MuxAbortGuard {
         if let Some(handle) = self.0.take() {
             handle.abort();
         }
+    }
+}
+
+/// Wait until a handshake reply is on the socket, so that closing the
+/// connection does not lose it: cardano-node writes it with `sendAll`
+/// (network-mux 1.2.0.0 `Bearer/Socket.hs` L484) before it closes.
+///
+/// `written` is the mux's [`Mux::first_write`], `ended` is cancelled when the
+/// mux ends.
+pub(crate) async fn reply_written(written: &CancellationToken, ended: &CancellationToken) {
+    let _ = tokio::time::timeout(REPLY_WRITE_TIMEOUT, async {
+        tokio::select! {
+            () = written.cancelled() => {}
+            () = ended.cancelled() => {}
+        }
+    })
+    .await;
+}
+
+/// A connection whose version query has been answered. No mini-protocol runs on
+/// it, and the peer is to close it. Dropping this closes it.
+///
+/// The channels of the mini-protocols are gone, so what the peer still sends is
+/// read and discarded.
+pub struct AnsweredQuery {
+    _mux: MuxAbortGuard,
+    /// Cancelled when the mux ends, so also when the peer closes.
+    ended: CancellationToken,
+}
+
+impl AnsweredQuery {
+    pub fn new(mux: JoinHandle<Result<(), MuxError>>, ended: CancellationToken) -> Self {
+        Self {
+            _mux: MuxAbortGuard::new(mux),
+            ended,
+        }
+    }
+
+    /// Give the peer [`QUERY_SHUTDOWN_DELAY`] to close the connection, then
+    /// close it.
+    pub(crate) async fn close(self) {
+        let _ = tokio::time::timeout(QUERY_SHUTDOWN_DELAY, self.ended.cancelled()).await;
+    }
+}
+
+impl std::fmt::Debug for AnsweredQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AnsweredQuery")
+    }
+}
+
+/// The connections waiting for their peer to close them after a version query.
+///
+/// Haskell drops a queried connection from the connection manager's state
+/// before the wait (`terminateInboundWithErrorOrQuery`, ouroboros-network
+/// 2.1.1.0 `ConnectionManager/Core.hs`), so it takes no inbound slot and
+/// nothing bounds how many wait. Here at most [`MAX_ANSWERED_QUERIES`] do. Past
+/// that a connection is closed at once: its reply is on the socket already, and
+/// only the peer's chance to close first is lost.
+#[derive(Clone)]
+pub struct AnsweredQueries(Arc<tokio::sync::Semaphore>);
+
+impl AnsweredQueries {
+    pub fn new() -> Self {
+        Self::with_capacity(MAX_ANSWERED_QUERIES)
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(capacity)))
+    }
+
+    /// Leave the close to the peer, in a task of its own, if there is room.
+    pub fn leave_open(&self, query: AnsweredQuery) {
+        if let Ok(slot) = Arc::clone(&self.0).try_acquire_owned() {
+            tokio::spawn(async move {
+                query.close().await;
+                drop(slot);
+            });
+        }
+    }
+}
+
+impl Default for AnsweredQueries {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -636,6 +734,7 @@ impl PeerConnection {
 
         // Create mux (we are responder).
         let mut mux = Mux::new(bearer, false);
+        let replied = mux.first_write();
 
         // Subscribe handshake channel on ResponderDir.
         let mut handshake_ch = mux.subscribe(
@@ -727,9 +826,15 @@ impl PeerConnection {
 
         // Run N2N handshake as server.
         let our_data = N2NVersionData::new(network_magic, initiator_only, peer_sharing);
-        let handshake_result = run_n2n_handshake_server(&mut handshake_ch, &our_data)
-            .await
-            .map_err(|e| PeerConnectionError::Handshake(addr, e.to_string()))?;
+        let handshake_result = match run_n2n_handshake_server(&mut handshake_ch, &our_data).await {
+            Ok(result) => result,
+            Err(e) => {
+                if e.refused_the_peer() {
+                    reply_written(&replied, &server_cancel).await;
+                }
+                return Err(PeerConnectionError::Handshake(addr, e.to_string()));
+            }
+        };
 
         // #880: a query-mode handshake enumerated our versions (we already sent
         // MsgQueryReply) and the peer closes — no mini-protocols run on it, so
@@ -737,9 +842,13 @@ impl PeerConnection {
         // socket the peer is closing.
         if handshake_result.query {
             info!(%addr, "N2N query-mode handshake — closing connection (no protocols)");
-            return Err(PeerConnectionError::Handshake(
+            reply_written(&replied, &server_cancel).await;
+            return Err(PeerConnectionError::Queried(
                 addr,
-                "query-mode connection (version enumeration only)".to_string(),
+                AnsweredQuery {
+                    _mux: mux_guard,
+                    ended: server_cancel,
+                },
             ));
         }
 
@@ -1361,6 +1470,9 @@ pub enum PeerConnectionError {
     Connect(SocketAddr, String),
     /// N2N handshake failed.
     Handshake(SocketAddr, String),
+    /// The peer asked for our versions and has the answer: no mini-protocol
+    /// runs on this connection.
+    Queried(SocketAddr, AnsweredQuery),
     /// Requested protocol channel is unavailable (already taken or not subscribed).
     ChannelUnavailable(&'static str),
     /// Mux error during operation.
@@ -1373,6 +1485,7 @@ impl std::fmt::Display for PeerConnectionError {
             Self::ConnectTimeout(addr) => write!(f, "TCP connect timeout to {addr}"),
             Self::Connect(addr, reason) => write!(f, "connect to {addr} failed: {reason}"),
             Self::Handshake(addr, reason) => write!(f, "handshake with {addr} failed: {reason}"),
+            Self::Queried(addr, _) => write!(f, "{addr} queried our versions"),
             Self::ChannelUnavailable(proto) => {
                 write!(f, "{proto} channel unavailable (already taken)")
             }
