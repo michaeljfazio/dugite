@@ -264,7 +264,6 @@ async fn bridge_reapplies_immutable_blocks_without_validation() {
         );
         assert!(db.has_block(x.hash()));
     }
-    h.node.chain_db.write().await.persist().expect("persist");
 
     // The ledger falls back to B1 and replays up to the chain tip: X from the
     // ImmutableDB, the blocks above it from the VolatileDB.

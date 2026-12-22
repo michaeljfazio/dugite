@@ -17,5 +17,5 @@ pub use config::{
     BlockIndexType, ImmutableConfig, StorageConfig, StorageConfigJson, StorageProfile, UtxoBackend,
     UtxoConfig,
 };
-pub use immutable_db::ImmutableDB;
+pub use immutable_db::{ImmutableDB, StorageFailure};
 pub use volatile_db::{Durability, SwitchPlan, UnreachablePrune, VolatileDB};

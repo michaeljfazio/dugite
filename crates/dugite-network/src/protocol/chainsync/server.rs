@@ -248,8 +248,10 @@ mod tests {
         ForkAwareMockProvider, MockBlockProvider, MutableMockBlockProvider,
     };
     use super::*;
+    use crate::{BlockLookupError, ServedBlock};
     use bytes::Bytes;
     use minicbor::Encoder;
+    use std::sync::atomic::Ordering::Relaxed;
     use tokio::sync::mpsc;
 
     // ─── helpers ──────────────────────────────────────────────────────────────
@@ -1398,9 +1400,11 @@ mod tests {
     type OnLookup = Box<dyn FnOnce(&MutableMockBlockProvider) + Send>;
 
     /// Blocks 1, 2, .. at slots 10, 20, .., with something that happens to the
-    /// store right after the first lookup of a next block.
+    /// store right after the first lookup of a next block, and a number of first
+    /// lookups that fail.
     struct Racing {
         store: MutableMockBlockProvider,
+        failures: std::sync::atomic::AtomicUsize,
         after_lookup: std::sync::Mutex<Option<OnLookup>>,
     }
 
@@ -1414,9 +1418,20 @@ mod tests {
         fn get_tip(&self) -> crate::TipInfo {
             self.store.get_tip()
         }
-        fn get_next_block_after_slot(&self, slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        fn get_next_block_after_slot(
+            &self,
+            slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             if let Some(race) = self.after_lookup.lock().unwrap().take() {
                 race(&self.store);
+            }
+            let one_less = |left: usize| left.checked_sub(1);
+            if self
+                .failures
+                .fetch_update(Relaxed, Relaxed, one_less)
+                .is_ok()
+            {
+                return Err(BlockLookupError("not readable".into()));
             }
             self.store.get_next_block_after_slot(slot)
         }
@@ -1446,11 +1461,20 @@ mod tests {
             blocks: u8,
             race: impl FnOnce(broadcast::Sender<RollbackAnnouncement>) -> Option<OnLookup>,
         ) -> Self {
+            Self::with_failures(0, blocks, race)
+        }
+
+        fn with_failures(
+            failures: usize,
+            blocks: u8,
+            race: impl FnOnce(broadcast::Sender<RollbackAnnouncement>) -> Option<OnLookup>,
+        ) -> Self {
             let (mut channel, egress, ingress) = make_test_channel();
             let (ann_tx, ann_rx) = broadcast::channel(4);
             let (rb_tx, rb_rx) = broadcast::channel(4);
             let provider = Racing {
                 store: MutableMockBlockProvider::new((1..=blocks).map(numbered).collect()),
+                failures: failures.into(),
                 after_lookup: std::sync::Mutex::new(race(rb_tx.clone())),
             };
             tokio::spawn(async move {
@@ -1564,6 +1588,48 @@ mod tests {
             matches!(next, ChainSyncMessage::MsgRollForward { tip_slot: 40, .. }),
             "{next:?}"
         );
+    }
+
+    /// A lookup fails because its cursor was cut off the chain meanwhile: the
+    /// follower is sent back, and served from there. The error of a cursor that is
+    /// still on the chain ends the session, before the cut or after it.
+    #[tokio::test]
+    async fn a_failed_lookup_is_judged_again_after_a_cut() {
+        for (failures, cut) in [(1, true), (2, true), (1, false)] {
+            let mut peer = Peer::with_failures(failures, 3, |cuts| {
+                Some(Box::new(move |store| {
+                    if cut {
+                        store.blocks.lock().unwrap().truncate(2);
+                        cuts.send(cut_to(2, &[3])).unwrap();
+                        store.blocks.lock().unwrap().push(numbered(4));
+                    }
+                }))
+            });
+            peer.intersect(3).await;
+            if cut {
+                let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
+                assert!(
+                    matches!(&next, ChainSyncMessage::MsgRollBackward { point, .. }
+                        if *point == Point::Specific(20, [2; 32])),
+                    "{next:?}"
+                );
+            }
+            if failures == 1 && cut {
+                let next = peer.ask(ChainSyncMessage::MsgRequestNext).await;
+                assert!(
+                    matches!(next, ChainSyncMessage::MsgRollForward { tip_slot: 40, .. }),
+                    "{next:?}"
+                );
+                continue;
+            }
+            let request = encode_message(&ChainSyncMessage::MsgRequestNext);
+            peer.ingress.send(Bytes::from(request)).await.unwrap();
+            let sent = tokio::time::timeout(Duration::from_secs(5), peer.egress.recv()).await;
+            assert!(
+                sent.expect("the server ends").is_none(),
+                "failures {failures}, cut {cut}: the session ends without an answer"
+            );
+        }
     }
 
     /// Verify that the server handles MsgFindIntersect with multiple points,

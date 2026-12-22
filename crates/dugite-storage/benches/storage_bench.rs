@@ -803,12 +803,50 @@ fn bench_immutabledb_slot_range(c: &mut Criterion) {
             let mut rng = 42u64;
             b.iter(|| {
                 let start = (lcg_next(&mut rng) % (size - 100)) + 1;
-                let blocks = db.get_blocks_in_slot_range(start, start + 100);
+                let blocks = db.get_blocks_in_slot_range(start, start + 100).unwrap();
                 black_box(blocks.len());
             });
         });
     }
 
+    group.finish();
+}
+
+/// A follower that steps by point through one mainnet-sized chunk (21,600 slots,
+/// 1,080 blocks of 20 kB), while the chunk is being written and once it is
+/// finished. The time is for the whole chunk.
+fn bench_immutabledb_step_chunk(c: &mut Criterion) {
+    const CHUNK_SLOTS: u64 = 21_600;
+    const BLOCKS: u64 = 1_080;
+    let hash = |n: u64| {
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(&n.to_be_bytes());
+        Hash32::from_bytes(bytes)
+    };
+    let mut group = c.benchmark_group("immutabledb/step_chunk");
+    group.sample_size(20);
+    for state in ["open", "finished"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = ImmutableDB::open_for_writing(dir.path(), CHUNK_SLOTS).unwrap();
+        // One more block, in the next chunk, finishes the first one.
+        let last = if state == "open" { BLOCKS } else { BLOCKS + 1 };
+        for n in 0..last {
+            db.append_block(n * 20, n, &hash(n), &[n as u8; 20_000], false)
+                .unwrap();
+        }
+        group.bench_function(BenchmarkId::new("1080_blocks", state), |b| {
+            b.iter(|| {
+                for n in 0..BLOCKS - 1 {
+                    let (slot, _, cbor) = db
+                        .get_next_block_after_point(n * 20, &hash(n))
+                        .unwrap()
+                        .expect("a successor");
+                    assert_eq!(slot, (n + 1) * 20);
+                    black_box(cbor.len());
+                }
+            });
+        });
+    }
     group.finish();
 }
 
@@ -1035,6 +1073,7 @@ criterion_group!(
     bench_immutabledb_has_block,
     bench_immutabledb_append,
     bench_immutabledb_slot_range,
+    bench_immutabledb_step_chunk,
 );
 
 criterion_group!(

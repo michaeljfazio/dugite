@@ -240,7 +240,21 @@ impl BlockFetchServer {
         let mut sent = 0usize;
 
         'chunks: loop {
-            let chunk = block_provider.get_blocks_in_range(cursor_slot, to_slot, chunk_size);
+            let chunk = block_provider
+                .get_blocks_in_range(cursor_slot, to_slot, chunk_size)
+                .map_err(|source| {
+                    tracing::error!(
+                        from_slot = cursor_slot,
+                        to_slot,
+                        error = %source,
+                        "blockfetch server: cannot read the requested range of the local \
+                         chain; ending the session"
+                    );
+                    ProtocolError::LocalBlockUnreadable {
+                        protocol: "BlockFetch",
+                        source,
+                    }
+                })?;
             if chunk.is_empty() {
                 break;
             }
@@ -394,7 +408,7 @@ impl BlockFetchServer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TipInfo;
+    use crate::{BlockLookupError, ServedBlock, TipInfo};
     use bytes::Bytes;
     use minicbor::Decoder;
     use tokio::sync::mpsc;
@@ -445,24 +459,28 @@ mod tests {
                     block_number: 0,
                 })
         }
-        fn get_next_block_after_slot(&self, after_slot: u64) -> Option<(u64, [u8; 32], Vec<u8>)> {
-            self.blocks
+        fn get_next_block_after_slot(
+            &self,
+            after_slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
+            Ok(self
+                .blocks
                 .iter()
                 .find(|(s, _, _)| *s > after_slot)
-                .cloned()
+                .cloned())
         }
 
         fn get_next_block_after_point(
             &self,
             slot: u64,
             hash: &[u8; 32],
-        ) -> Option<(u64, [u8; 32], Vec<u8>)> {
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
             if let Some(pos) = self
                 .blocks
                 .iter()
                 .position(|(s, h, _)| *s == slot && h == hash)
             {
-                return self.blocks.get(pos + 1).cloned();
+                return Ok(self.blocks.get(pos + 1).cloned());
             }
             self.get_next_block_after_slot(slot)
         }
@@ -862,7 +880,7 @@ mod tests {
         };
 
         // Use the default trait implementation.
-        let result = provider.get_blocks_in_range(10, 50, 100);
+        let result = provider.get_blocks_in_range(10, 50, 100).unwrap();
         assert_eq!(result.len(), 5, "should return all 5 blocks in range");
         for (i, (slot, hash, _cbor)) in result.iter().enumerate() {
             assert_eq!(*slot, (i as u64) * 10 + 10);
@@ -870,15 +888,15 @@ mod tests {
         }
 
         // Partial range.
-        let partial = provider.get_blocks_in_range(20, 40, 100);
+        let partial = provider.get_blocks_in_range(20, 40, 100).unwrap();
         assert_eq!(partial.len(), 3, "should return blocks at slots 20, 30, 40");
 
         // Limit enforcement.
-        let limited = provider.get_blocks_in_range(10, 50, 2);
+        let limited = provider.get_blocks_in_range(10, 50, 2).unwrap();
         assert_eq!(limited.len(), 2, "limit should cap at 2 blocks");
 
         // Empty range.
-        let empty = provider.get_blocks_in_range(100, 200, 100);
+        let empty = provider.get_blocks_in_range(100, 200, 100).unwrap();
         assert_eq!(empty.len(), 0, "no blocks in range should return empty vec");
     }
 
