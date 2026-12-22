@@ -30,7 +30,9 @@
 use crate::block_index::{BlockIndex, BlockLocation, InMemoryBlockIndex};
 use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
-use crate::immutable_validation::{remove_if_there, shelley_body_check, validate, BodyCheck};
+use crate::immutable_validation::{
+    read_file, remove_if_there, shelley_body_check, validate, BodyCheck,
+};
 use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -2345,11 +2347,12 @@ impl ImmutableDB {
         let chunk_path = self.dir.join(format!("{chunk_num:05}.chunk"));
         let secondary_path = self.dir.join(format!("{chunk_num:05}.secondary"));
 
-        let current_offset = chunk_path.metadata().map(|m| m.len()).unwrap_or(0);
+        // The chunk is on disk (`last_chunk_on_disk`).
+        let current_offset = chunk_path.metadata()?.len();
 
         // Reconciliation at open already truncated both files to a mutually
         // consistent prefix (#926), so what is here is what we continue from.
-        let secondary_data = fs::read(&secondary_path).unwrap_or_default();
+        let secondary_data = read_file(&secondary_path)?.unwrap_or_default();
         let mut secondary_entries = Vec::with_capacity(secondary_data.len() / SECONDARY_ENTRY_SIZE);
         for (i, raw) in secondary_data
             .chunks_exact(SECONDARY_ENTRY_SIZE)
@@ -2372,7 +2375,7 @@ impl ImmutableDB {
             // `0x82 0x01`.
             let is_ebb = i == 0
                 && block_or_ebb == chunk_num
-                && Self::first_block_is_ebb_envelope(&chunk_path);
+                && Self::first_block_is_ebb_envelope(&chunk_path)?;
             secondary_entries.push(SecondaryEntry {
                 block_offset,
                 header_hash,
@@ -2426,13 +2429,13 @@ impl ImmutableDB {
     /// Shelley+ block carries its own era tag. Cheap — two bytes, once per
     /// chunk reopen — and it is the only way to separate chunk 0's EBB from
     /// chunk 0's slot-0 block, which are indistinguishable in the index.
-    fn first_block_is_ebb_envelope(chunk_path: &Path) -> bool {
+    fn first_block_is_ebb_envelope(chunk_path: &Path) -> std::io::Result<bool> {
         use std::io::Read;
-        let mut buf = [0u8; 2];
-        std::fs::File::open(chunk_path)
-            .and_then(|mut f| f.read_exact(&mut buf))
-            .is_ok()
-            && buf == [0x82, 0x00]
+        let mut envelope = Vec::with_capacity(2);
+        std::fs::File::open(chunk_path)?
+            .take(2)
+            .read_to_end(&mut envelope)?;
+        Ok(envelope == [0x82, 0x00])
     }
 
     /// Write the three files for a chunk that contains no blocks.

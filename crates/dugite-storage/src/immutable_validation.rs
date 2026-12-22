@@ -93,7 +93,7 @@ thread_local! {
 }
 
 /// Called before each change to the files.
-fn change() -> io::Result<()> {
+pub(crate) fn change() -> io::Result<()> {
     #[cfg(test)]
     return FAIL_CHANGE.with(|f| match &mut *f.borrow_mut() {
         Some((0, code)) => Err(io::Error::from_raw_os_error(*code)),
@@ -108,7 +108,7 @@ fn change() -> io::Result<()> {
 }
 
 /// A file's bytes; `None`: there is no such file. Every other error is one.
-fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_file(path: &Path) -> io::Result<Option<Vec<u8>>> {
     match std::fs::read(path) {
         Ok(data) => Ok(Some(data)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -1062,6 +1062,16 @@ mod tests {
         }
     }
 
+    /// The first `len` blocks of the chain on disk, after a clean stop.
+    fn stored_until(len: usize) -> (tempfile::TempDir, Vec<Stored>) {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = chain();
+        let mut db = open(dir.path()).unwrap();
+        append(&mut db, &chain[..len]);
+        db.flush().unwrap();
+        (dir, chain)
+    }
+
     /// The whole chain on disk, after a clean stop or an unclean one.
     fn stored(clean: bool) -> (tempfile::TempDir, Vec<Stored>) {
         let dir = tempfile::tempdir().unwrap();
@@ -1826,6 +1836,93 @@ mod tests {
                 let orphan = dir.path().join("00004.chunk.orphaned");
                 assert_eq!(orphan.exists(), set_aside, "{what}");
             }
+        }
+    }
+
+    /// The hash index is built while the marker stands, so it gets its name when all of
+    /// it is on disk: an interrupted build leaves no `hash_index.dat`, and the next start
+    /// builds it.
+    #[test]
+    fn a_hash_index_has_its_name_only_when_it_is_whole() {
+        let (dir, chain) = stored(true);
+        let config = ImmutableConfig {
+            index_type: crate::config::BlockIndexType::Mmap,
+            ..ImmutableConfig::default()
+        };
+        let open = || ImmutableDB::open_for_writing_with_config(dir.path(), &config, CHUNK);
+        let index = dir.path().join("hash_index.dat");
+        let marker = dir.path().join(CLEAN_MARKER);
+        let _ = std::fs::remove_file(&index);
+        let mut steps = 0;
+        loop {
+            FAIL_CHANGE.with(|f| *f.borrow_mut() = Some((steps, libc::EIO)));
+            let opened = open().is_ok();
+            FAIL_CHANGE.with(|f| *f.borrow_mut() = None);
+            if opened {
+                break;
+            }
+            assert!(marker.exists(), "control: step {steps}");
+            assert!(!index.exists(), "step {steps}");
+            steps += 1;
+        }
+        assert!(steps >= 2, "control: before the build and before the name");
+        let holds = |what: &str| {
+            let db = open().unwrap();
+            for block in &chain {
+                assert_eq!(
+                    db.get_block(&block.hash).as_ref(),
+                    Some(&block.cbor),
+                    "{what}"
+                );
+            }
+        };
+        holds("built");
+        // An old index stays until the new one is whole.
+        let (shorter, _) = stored_until(3);
+        drop(ImmutableDB::open_for_writing_with_config(shorter.path(), &config, CHUNK).unwrap());
+        let old = std::fs::read(shorter.path().join("hash_index.dat")).unwrap();
+        std::fs::write(&index, &old).unwrap();
+        for step in 0..steps {
+            FAIL_CHANGE.with(|f| *f.borrow_mut() = Some((step, libc::EIO)));
+            assert!(open().is_err());
+            FAIL_CHANGE.with(|f| *f.borrow_mut() = None);
+            assert_eq!(std::fs::read(&index).unwrap(), old, "step {step}");
+        }
+        holds("built again");
+    }
+
+    /// The last chunk is continued only if its files could be read: with an index taken
+    /// as empty, the blocks before the new one would be lost.
+    #[test]
+    fn a_last_chunk_that_cannot_be_read_is_not_continued() {
+        for broken in ["secondary", "chunk"] {
+            let (dir, chain) = stored_until(LEN - 1);
+            let mut db = open(dir.path()).unwrap();
+            let file = chunk_file(dir.path(), 4, broken);
+            let aside = dir.path().join("aside");
+            std::fs::rename(&file, &aside).unwrap();
+            if broken == "secondary" {
+                // It is there, and cannot be read as a file.
+                std::fs::create_dir(&file).unwrap();
+            }
+            let before = files(dir.path());
+            let next = &chain[LEN - 1];
+            let append = |db: &mut ImmutableDB| {
+                db.append_block(next.slot, LEN as u64, &next.hash, &next.cbor, false)
+            };
+            assert!(append(&mut db).is_err(), "{broken}");
+            let mut after = files(dir.path());
+            // The marker goes before the append is tried.
+            after.insert(CLEAN_MARKER.into(), before[CLEAN_MARKER].clone());
+            assert!(after == before, "{broken}: a file was changed");
+            if broken == "secondary" {
+                std::fs::remove_dir(&file).unwrap();
+            }
+            std::fs::rename(&aside, &file).unwrap();
+            append(&mut db).unwrap();
+            db.flush().unwrap();
+            drop(db);
+            assert_holds(&open(dir.path()).unwrap(), &chain, LEN);
         }
     }
 
