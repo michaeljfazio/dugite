@@ -9027,11 +9027,13 @@ impl Node {
                                 // Report the peer that delivered these bytes. A node
                                 // checks a header before it offers it (Haskell's
                                 // ChainSync client, `checkValid`), so an honest one
-                                // never relays this. The ledger arm below does not
-                                // report: with diffusion pipelining an honest node may
-                                // pass on a block whose BODY proves invalid
-                                // (ouroboros-consensus 5.5.0.0, `BlockFetch/
-                                // ClientInterface.hs` L218-226).
+                                // never relays this.
+                                // The ledger arm below reports nobody yet (#1944). Haskell
+                                // disconnects the peer whose block made this fork win when a
+                                // block before that one proves invalid (`BlockPrefix`), and
+                                // forgives, with diffusion pipelining, only that block itself
+                                // (`BlockItself`): ouroboros-consensus 5.5.0.0, `BlockFetch/
+                                // ClientInterface.hs` L218-226.
                                 self.report_stored_block_peer(&fork_block, &cbor);
                                 abandoned = true;
                                 break;
