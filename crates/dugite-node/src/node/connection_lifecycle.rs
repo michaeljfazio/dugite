@@ -2717,7 +2717,8 @@ impl ConnectionLifecycleManager {
 
     /// Close the connections of a peer whose protocols failed: a failure of the
     /// peer, unless it came while the governor demoted it
-    /// (`Governor/ActivePeers.hs`, `jobDemoteActivePeer`).
+    /// (`Governor/ActivePeers.hs`, `jobDemoteActivePeer`: its handler counts none,
+    /// whatever failed, an invalid block among it).
     async fn end_peer(
         &mut self,
         addr: SocketAddr,
@@ -2922,10 +2923,15 @@ impl ConnectionLifecycleManager {
             // `settle_clean_ends` makes the peer warm on the other one.
             // cardano-node can hold two connections with a peer as well, but
             // its governor follows one of them; losing it makes the peer cold
-            // with a failure.
+            // with a failure (`Governor/Monitor.hs`, `connections`). Here the
+            // peer keeps its place on the other one, and the failure is counted
+            // all the same, unless the governor was demoting the peer.
             if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
                 end.died = true;
                 end.stop.cancel();
+                if !end.by_governor {
+                    peer_manager.count_failure(&addr);
+                }
             }
         }
     }

@@ -5516,22 +5516,24 @@ pub(crate) async fn chainsync_client_task(
         });
     {
         let mut chains = candidate_chains.write().await;
-        chains.insert(
-            peer_addr,
-            CandidateChainState {
-                tip_slot: intersection_slot,
-                tip_hash: intersection
-                    .as_ref()
-                    .map(|p| match p {
-                        CodecPoint::Specific(_, h) => *h,
-                        CodecPoint::Origin => [0u8; 32],
-                    })
-                    .unwrap_or([0u8; 32]),
-                tip_block_number: 0,
-                pending_headers: Vec::new(),
-                ..Default::default()
-            },
-        );
+        let Some(entry) = chains.get_mut(&peer_addr) else {
+            return Err(anyhow::anyhow!(
+                "ChainSync: the connection to {peer_addr} was closed"
+            ));
+        };
+        *entry = CandidateChainState {
+            tip_slot: intersection_slot,
+            tip_hash: intersection
+                .as_ref()
+                .map(|p| match p {
+                    CodecPoint::Specific(_, h) => *h,
+                    CodecPoint::Origin => [0u8; 32],
+                })
+                .unwrap_or([0u8; 32]),
+            tip_block_number: 0,
+            pending_headers: Vec::new(),
+            ..Default::default()
+        };
     }
 
     // Emit PeerRegistered to the GSM actor after successful intersection.

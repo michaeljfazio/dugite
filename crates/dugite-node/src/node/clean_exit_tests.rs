@@ -984,7 +984,7 @@ async fn a_peer_that_loses_the_stopping_connection_of_two_can_be_promoted() {
         assert_eq!(us.lc.connection_count(), 1, "the other connection is kept");
         assert!(other.is_alive());
         assert_eq!(us.state(addr), PeerState::Warm);
-        assert_eq!(us.failures_of(addr), 0);
+        assert_eq!(us.failures_of(addr), u32::from(!by_governor));
         assert_eq!(us.promotes_after(addr, Duration::ZERO), by_governor);
         assert_eq!(
             us.promotes_after(addr, Duration::from_secs(115)),
@@ -1029,6 +1029,7 @@ async fn a_peer_that_loses_the_hot_connection_of_two_is_warm_on_the_other() {
             us.lc.cleanup_dead_connections(&mut us.pm).await;
         }
         assert_eq!(us.state(addr), PeerState::Warm, "at tip: {at_tip}");
+        assert_eq!(us.failures_of(addr), 1);
         assert_eq!(us.pm.hot_peer_count(), 0);
         assert!(!has_candidate(&us.lc, addr).await);
         us.client_is_gone(addr, &csj).await;
@@ -1069,15 +1070,26 @@ async fn a_peer_whose_hot_connection_of_two_fails_waits_on_the_other() {
             "only the connection that failed is closed"
         );
         assert_eq!(us.state(addr), PeerState::Warm);
+        us.sweep().await;
+        assert_eq!(us.failures_of(addr), 1, "one failure for one death");
         assert!(!us.promotes_after(addr, Duration::from_secs(9)));
         assert!(us.promotes_after(addr, Duration::from_secs(21)));
     }
 }
 
 /// The candidate of a connection that was closed is gone, and its client does not
-/// put it back: nobody would remove it again.
+/// put it back: nobody would remove it again. Neither with the next header nor
+/// with the answer to its first message.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_client_does_not_put_back_the_candidate_that_was_removed() {
+    let mut us = Us::new();
+    let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
+    remote.expect_find_intersect().await;
+    remove_candidate(&us.lc, addr).await;
+    remote.intersect_at(OUR_LEN, OUR_LEN + 10).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!has_candidate(&us.lc, addr).await);
+
     let mut us = Us::new();
     let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
     remote.stream_from_our_tip(10).await;
@@ -1163,7 +1175,8 @@ enum Theirs {
 
 /// `Node::run` promotes after every dial. A peer that is hot on its own
 /// connection gets no second ChainSync client, and when that connection is swept
-/// it can be promoted at once on ours.
+/// it can be promoted on ours: after the delay of an error, unless the governor
+/// was demoting it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dial_that_completes_late_starts_no_second_client() {
     for theirs in [Theirs::Hot, Theirs::Stopping, Theirs::Dead] {
@@ -1214,7 +1227,9 @@ async fn a_dial_that_completes_late_starts_no_second_client() {
             us.lc.cleanup_dead_connections(&mut us.pm).await;
         }
         assert_eq!(us.state(addr), PeerState::Warm);
-        assert!(us.promotes_after(addr, Duration::ZERO), "{theirs:?}");
+        let at_once = us.promotes_after(addr, Duration::from_secs(9));
+        assert_eq!(at_once, theirs == Theirs::Stopping, "{theirs:?}");
+        assert!(us.promotes_after(addr, Duration::from_secs(21)));
         us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
         let find = decode_message(&recv(&mut chainsync).await).unwrap();
         assert!(matches!(find, ChainSyncMessage::MsgFindIntersect(_)));
@@ -1224,7 +1239,7 @@ async fn a_dial_that_completes_late_starts_no_second_client() {
 /// A peer that the peer manager calls warm holds hot protocols that nobody
 /// asked to stop. It could never be hot again: the governor's promotion closes
 /// its connection, with a failure, and it is dialled again. If the connection is
-/// dead, the sweep does that.
+/// dead, the promotion does nothing: the sweep removes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_warm_peer_with_forgotten_hot_protocols_is_closed() {
     for dead in [false, true] {
@@ -1331,7 +1346,7 @@ async fn a_peer_that_replaces_the_hot_connection_of_two_is_warm() {
     let new = us.reconnect(addr, &mut remote.conn).await;
     assert_eq!(us.state(addr), PeerState::Warm);
     assert_eq!(us.pm.hot_peer_count(), 0);
-    assert_eq!(us.failures_of(addr), 0);
+    assert_eq!(us.failures_of(addr), 1);
     assert!(!has_candidate(&us.lc, addr).await);
     assert!(other.is_alive() && new.is_alive());
     assert!(!us.promotes_after(addr, Duration::from_secs(9)));
@@ -1389,7 +1404,7 @@ async fn a_report_of_a_bad_block_is_about_a_connection_that_lives() {
         if after_the_sweep {
             assert!(other.is_alive() && us.lc.connection_count() == 1);
             assert_eq!(us.state(addr), PeerState::Warm);
-            assert_eq!(us.failures_of(addr), 0);
+            assert_eq!(us.failures_of(addr), 1, "the death, not the report");
             continue;
         }
         assert!(!us.lc.has_connection(&addr));

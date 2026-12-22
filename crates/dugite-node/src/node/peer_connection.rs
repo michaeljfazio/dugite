@@ -506,12 +506,12 @@ pub enum ClientProtocolOutcome {
 /// a peer that dials from its listening port connects again with the same
 /// addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ConnectionNumber(u64);
+pub struct ConnectionNumber(u64);
 
 impl ConnectionNumber {
     /// Of a block that no connection delivered.
     #[cfg(test)]
-    pub(crate) const NONE: Self = Self(0);
+    pub const NONE: Self = Self(0);
 
     fn next() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -540,7 +540,7 @@ pub(crate) async fn catch_panic<T>(
         %addr,
         task,
         panic = text,
-        "a connection's task panicked, an error of this node and not of the peer: the connection is closed"
+        "a connection's task panicked, an error of this node and not of the peer"
     );
     None
 }
@@ -1081,7 +1081,7 @@ impl PeerConnection {
 
     /// A client of this connection panics.
     #[cfg(test)]
-    pub(crate) fn a_client_panics(&self) {
+    pub fn a_client_panics(&self) {
         let teardown = self.teardown();
         tokio::spawn(async move {
             teardown
@@ -1091,7 +1091,7 @@ impl PeerConnection {
     }
 
     /// See [`ConnectionNumber`].
-    pub(crate) fn number(&self) -> ConnectionNumber {
+    pub fn number(&self) -> ConnectionNumber {
         self.number
     }
 

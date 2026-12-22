@@ -88,11 +88,16 @@ impl Us {
         limit: Duration,
     ) {
         let died = self.lc.death_notice();
-        tokio::time::timeout(limit, died.notified())
-            .await
-            .expect("the connection's end is reported at once");
-        self.lc.cleanup_dead_connections(&mut self.pm).await;
-        assert!(!self.lc.has_connection(&addr), "the connection is gone");
+        // A notice can be about another connection that ended before. Nothing but a
+        // notice has us look again.
+        tokio::time::timeout(limit, async {
+            while self.lc.has_connection(&addr) {
+                died.notified().await;
+                self.lc.cleanup_dead_connections(&mut self.pm).await;
+            }
+        })
+        .await
+        .expect("the connection's end is reported at once");
         assert_eq!(
             self.pm.inner.get_peer(&addr).map(|p| p.failure_count),
             Some(1),
@@ -343,7 +348,7 @@ async fn a_panic_in_a_responder_ends_the_connection() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(ours.is_alive() && ours.responders() == (0, 0), "test setup");
 
-    let mut blockfetch = theirs.blockfetch_client_channel.take().unwrap();
+    let blockfetch = theirs.blockfetch_client_channel.take().unwrap();
     blockfetch.send(vec![0x81, 0x01]).await.unwrap();
     tokio::time::timeout(AT_ONCE, async {
         while ours.is_alive() || theirs.is_alive() {
