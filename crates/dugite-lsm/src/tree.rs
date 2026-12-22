@@ -2892,13 +2892,12 @@ mod tests {
         }
     }
 
-    /// Every file system call of every writing operation fails in turn, each
+    /// Every file system call of the writing operation `op` fails in turn, each
     /// time it is made. After each failure: the call returned an error, the
     /// running store holds exactly what it held before the call, so does a
     /// store opened from the files as they are now, an older snapshot of the
     /// same name is whole, and the operation succeeds when repeated.
-    #[test]
-    fn test_a_failure_at_any_step_leaves_the_store_as_it_was() {
+    fn a_failure_at_any_step_leaves_the_store_as_it_was(op: Op) {
         let steps = [
             Step::RunData,
             Step::RunBloom,
@@ -2916,90 +2915,113 @@ mod tests {
             Step::SnapshotRename,
         ];
         let mut failures: std::collections::BTreeMap<String, usize> = Default::default();
-        for op in [Op::Flush, Op::Insert, Op::Delete, Op::Batch, Op::Snapshot] {
-            for step in steps {
-                for wal_enabled in [true, false] {
-                    for skip in 0.. {
-                        let label = format!("{op:?}, {step:?} after {skip}, WAL {wal_enabled}");
-                        let dir = tempfile::tempdir().unwrap();
-                        let db = dir.path().join("db");
-                        let (mut tree, mut model) = tree_before_a_flush(&db, wal_enabled);
-                        // An older snapshot "s" of the three runs only.
-                        let old = {
-                            let copy = dir.path().join("old");
-                            copy_dir(&db, &copy);
-                            fs::remove_dir_all(copy.join("wal")).ok();
-                            let mut t = LsmTree::open(&copy, quiet_config()).unwrap();
-                            t.save_snapshot("s", "old").unwrap();
-                            copy_dir(&copy.join("snapshots"), &db.join("snapshots"));
-                            contents(&t)
-                        };
-                        assert_ne!(old, model);
-
-                        crate::fault::arm(step, skip);
-                        let result = op.run(&mut tree);
-                        if crate::fault::disarm() == 0 {
-                            result.unwrap();
-                            break;
-                        }
-                        *failures.entry(format!("{op:?} {step:?}")).or_default() += 1;
-                        assert!(result.is_err(), "{label}: the failure is reported");
-                        assert_eq!(contents(&tree), model, "{label}: the running store");
-
-                        let copy = dir.path().join("copy");
+        for step in steps {
+            for wal_enabled in [true, false] {
+                for skip in 0.. {
+                    let label = format!("{op:?}, {step:?} after {skip}, WAL {wal_enabled}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let db = dir.path().join("db");
+                    let (mut tree, mut model) = tree_before_a_flush(&db, wal_enabled);
+                    // An older snapshot "s" of the three runs only.
+                    let old = {
+                        let copy = dir.path().join("old");
                         copy_dir(&db, &copy);
-                        let reopened = LsmTree::open(&copy, quiet_config()).unwrap();
-                        if wal_enabled {
-                            assert_eq!(contents(&reopened), model, "{label}: reopened");
-                        }
-                        assert_no_stray_run(&reopened, &label);
-                        drop(reopened);
-                        assert_eq!(snapshot::list_snapshots(&copy.join("snapshots")), ["s"]);
-                        let restored = LsmTree::open_snapshot(&copy, "s").unwrap();
-                        assert_eq!(contents(&restored), old, "{label}: the old snapshot");
+                        fs::remove_dir_all(copy.join("wal")).ok();
+                        let mut t = LsmTree::open(&copy, quiet_config()).unwrap();
+                        t.save_snapshot("s", "old").unwrap();
+                        copy_dir(&copy.join("snapshots"), &db.join("snapshots"));
+                        contents(&t)
+                    };
+                    assert_ne!(old, model);
 
-                        op.run(&mut tree).unwrap();
-                        op.apply_to(&mut model);
-                        assert_eq!(contents(&tree), model, "{label}: repeated");
-                        // The step can lie past the flush: then this is one more.
-                        tree.flush().unwrap();
-                        tree.save_snapshot("s", "new").unwrap();
-                        assert_eq!(contents(&tree), model, "{label}: flushed");
-                        drop(tree);
-                        let tree = LsmTree::open(&db, quiet_config()).unwrap();
-                        assert_eq!(contents(&tree), model, "{label}: reopened at the end");
-                        assert_no_stray_run(&tree, &label);
-                        drop(tree);
-                        let tree = LsmTree::open_snapshot(&db, "s").unwrap();
-                        assert_eq!(contents(&tree), model, "{label}: the new snapshot");
+                    crate::fault::arm(step, skip);
+                    let result = op.run(&mut tree);
+                    if crate::fault::disarm() == 0 {
+                        result.unwrap();
+                        break;
                     }
+                    *failures.entry(format!("{step:?}")).or_default() += 1;
+                    assert!(result.is_err(), "{label}: the failure is reported");
+                    assert_eq!(contents(&tree), model, "{label}: the running store");
+
+                    let copy = dir.path().join("copy");
+                    copy_dir(&db, &copy);
+                    let reopened = LsmTree::open(&copy, quiet_config()).unwrap();
+                    if wal_enabled {
+                        assert_eq!(contents(&reopened), model, "{label}: reopened");
+                    }
+                    assert_no_stray_run(&reopened, &label);
+                    drop(reopened);
+                    assert_eq!(snapshot::list_snapshots(&copy.join("snapshots")), ["s"]);
+                    let restored = LsmTree::open_snapshot(&copy, "s").unwrap();
+                    assert_eq!(contents(&restored), old, "{label}: the old snapshot");
+
+                    op.run(&mut tree).unwrap();
+                    op.apply_to(&mut model);
+                    assert_eq!(contents(&tree), model, "{label}: repeated");
+                    // The step can lie past the flush: then this is one more.
+                    tree.flush().unwrap();
+                    tree.save_snapshot("s", "new").unwrap();
+                    assert_eq!(contents(&tree), model, "{label}: flushed");
+                    drop(tree);
+                    let tree = LsmTree::open(&db, quiet_config()).unwrap();
+                    assert_eq!(contents(&tree), model, "{label}: reopened at the end");
+                    assert_no_stray_run(&tree, &label);
+                    drop(tree);
+                    let tree = LsmTree::open_snapshot(&db, "s").unwrap();
+                    assert_eq!(contents(&tree), model, "{label}: the new snapshot");
                 }
             }
         }
-        // Each operation reached the steps it has, flush and compaction both.
-        for op in ["Flush", "Insert", "Delete", "Batch", "Snapshot"] {
-            for (step, at_least) in [
-                ("RunData", 4),
-                ("RunBloom", 4),
-                ("RunIndex", 4),
-                ("RunSync", 4),
-                ("CompactionRead", 8),
-                ("ManifestWrite", 4),
-                ("ManifestRename", 4),
-                ("ManifestDirSync", 4),
-                ("WalDelete", 5),
-                ("WalOpen", 1),
-            ] {
-                let n = failures.get(&format!("{op} {step}")).copied();
-                assert!(n >= Some(at_least), "{op} {step}: {n:?} failures");
+        // The operation reached the steps it has, flush and compaction both.
+        let mut expected = vec![
+            ("RunData", 4),
+            ("RunBloom", 4),
+            ("RunIndex", 4),
+            ("RunSync", 4),
+            ("CompactionRead", 8),
+            ("ManifestWrite", 4),
+            ("ManifestRename", 4),
+            ("ManifestDirSync", 4),
+            ("WalDelete", 5),
+            ("WalOpen", 1),
+        ];
+        match op {
+            Op::Flush => {}
+            Op::Insert | Op::Delete | Op::Batch => expected.push(("WalAppend", 1)),
+            Op::Snapshot => {
+                expected.extend(["SnapshotLink", "SnapshotMeta", "SnapshotRename"].map(|s| (s, 1)))
             }
         }
-        for op in ["Insert", "Delete", "Batch"] {
-            assert!(failures.contains_key(&format!("{op} WalAppend")), "{op}");
+        for (step, at_least) in expected {
+            let n = failures.get(step).copied();
+            assert!(n >= Some(at_least), "{op:?} {step}: {n:?} failures");
         }
-        for step in ["SnapshotLink", "SnapshotMeta", "SnapshotRename"] {
-            assert!(failures.contains_key(&format!("Snapshot {step}")), "{step}");
-        }
+    }
+
+    #[test]
+    fn test_a_failure_at_any_step_of_a_flush_leaves_the_store_as_it_was() {
+        a_failure_at_any_step_leaves_the_store_as_it_was(Op::Flush);
+    }
+
+    #[test]
+    fn test_a_failure_at_any_step_of_an_insert_leaves_the_store_as_it_was() {
+        a_failure_at_any_step_leaves_the_store_as_it_was(Op::Insert);
+    }
+
+    #[test]
+    fn test_a_failure_at_any_step_of_a_delete_leaves_the_store_as_it_was() {
+        a_failure_at_any_step_leaves_the_store_as_it_was(Op::Delete);
+    }
+
+    #[test]
+    fn test_a_failure_at_any_step_of_a_batch_leaves_the_store_as_it_was() {
+        a_failure_at_any_step_leaves_the_store_as_it_was(Op::Batch);
+    }
+
+    #[test]
+    fn test_a_failure_at_any_step_of_a_snapshot_leaves_the_store_as_it_was() {
+        a_failure_at_any_step_leaves_the_store_as_it_was(Op::Snapshot);
     }
 
     /// A failure before the new manifest is in place takes back all the flush
