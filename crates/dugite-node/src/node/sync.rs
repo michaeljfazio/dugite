@@ -1071,6 +1071,19 @@ impl Node {
                             parent,
                         });
                         break;
+                    } else if let Err(error) = self
+                        .consensus
+                        .validate_if_checkpoint(block.block_number().0, block.hash())
+                    {
+                        // Nor of the checkpoints, the next envelope check.
+                        let parent = ls.tip.point.clone();
+                        rejected = Some(Rejected::Header {
+                            block: Box::new(block),
+                            cbor,
+                            error,
+                            parent,
+                        });
+                        break;
                     }
                 }
                 if let Err(e) = ls.apply_block(&block, BlockValidationMode::ApplyOnly) {
@@ -2530,6 +2543,29 @@ impl Node {
                                         &e,
                                         &parent_point,
                                         "startup replay: block number check failed",
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                // Nor of the checkpoints, the next envelope check.
+                                if let Err(e) = self
+                                    .consensus
+                                    .validate_if_checkpoint(block.block_number().0, block.hash())
+                                {
+                                    let parent_point = ls.tip.point.clone();
+                                    drop(ls);
+                                    error!(
+                                        slot = next_slot.0,
+                                        hash = %next_hash.to_hex(),
+                                        "Replay: VolatileDB block contradicts a checkpoint: \
+                                         {e} — chain kept at its parent"
+                                    );
+                                    self.reject_stored_block_header(
+                                        &block,
+                                        &cbor,
+                                        &e,
+                                        &parent_point,
+                                        "startup replay: checkpoint mismatch",
                                     )
                                     .await;
                                     break;
@@ -5914,6 +5950,21 @@ pub async fn chainsync_client_task(
                                      number at slot {slot}: {e}; disconnecting"
                                 ));
                             }
+                        }
+
+                        // Checkpoints, right after the block-number check as in
+                        // Haskell's `validateEnvelope`, for every era: the eager
+                        // validation below covers neither Byron nor the eras
+                        // before Conway. A mismatch ends the session as Haskell's
+                        // `HeaderError` does (`Client.hs` `checkValid`, `disconnect`).
+                        if let Err(e) = consensus_seed.validate_if_checkpoint(
+                            header_block_no,
+                            &dugite_primitives::hash::Hash32::from_bytes(hash),
+                        ) {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header that contradicts a \
+                                 checkpoint at slot {slot}: {e}; disconnecting"
+                            ));
                         }
 
                         // Issue #654 — eager forecast-horizon check (Phase 1 of #652).

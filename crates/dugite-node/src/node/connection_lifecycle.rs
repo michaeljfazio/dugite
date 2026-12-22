@@ -9120,6 +9120,18 @@ mod forecast_horizon_intake_tests {
         last
     }
 
+    /// Babbage headers skip the eager validation: the checkpoints still stop the
+    /// session at the header that contradicts one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pre_conway_header_that_contradicts_a_checkpoint_ends_the_session() {
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        let other = dugite_primitives::hash::Hash32::from_bytes([0xcc; 32]);
+        Arc::make_mut(&mut lc.consensus_seed).set_checkpoints(HashMap::from([(5, other)]));
+        let addr: SocketAddr = "127.0.0.1:39602".parse().unwrap();
+        // Header number n is at slot (n + 1) * SLOT_STEP.
+        assert_eq!(highest_accepted_slot(&mut lc, addr).await, 5 * SLOT_STEP);
+    }
+
     /// A ledger at Origin that never advances: the peer's headers are accepted
     /// only below `3k/f` (129 600 slots on mainnet/preview parameters), not
     /// below `4k/f` (172 800), and a reconnect after a fault does not move it.
@@ -9322,6 +9334,58 @@ mod byron_intake_tests {
         lc.byron_epoch_length = PREPROD_BYRON_EPOCH_SLOTS;
         lc.security_param = K;
         lc
+    }
+
+    /// A Byron header, EBB or main, whose number is checkpointed with another hash
+    /// ends the session where it arrives; with the real hashes checkpointed the
+    /// whole era flows. (The eager validation never sees a Byron header.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_byron_header_that_contradicts_a_checkpoint_ends_the_session() {
+        use dugite_primitives::hash::Hash32;
+        let all = preprod_byron_headers();
+        let headers: Vec<Vec<u8>> = all.iter().map(|(_, h)| h.clone()).collect();
+        let real: HashMap<u64, Hash32> = super::super::block_no_tests::preprod_byron_era()
+            .iter()
+            .map(|cbor| {
+                let block = dugite_serialization::decode_block_with_byron_epoch_length(
+                    cbor,
+                    PREPROD_BYRON_EPOCH_SLOTS,
+                )
+                .expect("decodes");
+                (block.block_number().0, *block.hash())
+            })
+            .collect();
+        assert_eq!(real.len(), all.len());
+
+        let mut lc = manager();
+        Arc::make_mut(&mut lc.consensus_seed).set_checkpoints(real.clone());
+        let addr: SocketAddr = "127.0.0.1:39703".parse().unwrap();
+        let accepted = session(&mut lc, addr, headers.clone(), true, all.len()).await;
+        assert_eq!(accepted.len(), all.len(), "the checkpointed chain flows");
+
+        for (port, bad) in [(39_704, 0usize), (39_705, 7)] {
+            let mut checkpoints = real.clone();
+            checkpoints.insert(bad as u64, Hash32::from_bytes([0xcc; 32]));
+            let (failure_tx, mut failures) = mpsc::channel(4);
+            let mut lc = manager();
+            lc.peer_failure_tx = failure_tx;
+            Arc::make_mut(&mut lc.consensus_seed).set_checkpoints(checkpoints);
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            let reported = tokio::select! {
+                r = failures.recv() => r,
+                slots = session(&mut lc, addr, headers.clone(), true, all.len()) => {
+                    panic!("header {bad} did not end the session: {} accepted", slots.len())
+                }
+            };
+            assert_eq!(reported.expect("the peer is reported").0, addr);
+            let accepted = lc
+                .candidate_chains
+                .read()
+                .await
+                .get(&addr)
+                .map_or(0, |c| c.pending_headers.len());
+            assert_eq!(accepted, bad, "only what came before header {bad}");
+        }
     }
 
     /// With the ledger stuck at Origin only headers below `2k` slots are
