@@ -13,9 +13,12 @@ use dugite_primitives::block::Block;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 
+use super::announce_order_tests::{fund, input};
 use super::body_binding_tests::{forge_with, honest_and_substituted, missing_input_spend, point};
 use super::era_tag_tests::Harness;
-use super::startup_replay_tests::extend;
+use super::forge_era_tests::signed_spend_with_ttl;
+use super::rollback_window_tests::block_on;
+use super::startup_replay_tests::{extend, signed_spend, spender};
 
 const PV: u64 = 10;
 
@@ -114,4 +117,160 @@ async fn failed_fork_replay_adopts_the_valid_prefix_when_it_is_preferred() {
     assert_eq!(h.chain_db_tip_point().await, h.ledger_tip_point().await);
     assert_ne!(h.ledger_tip_point().await, point(x));
     let _: Hash32 = x.1;
+}
+
+/// A and its child B, both pooled: A spends a funded output, B spends A's change.
+async fn pooled_parent_and_child(
+    h: &Harness,
+) -> (dugite_primitives::transaction::Transaction, Hash32) {
+    fund(h, &[0x51]).await;
+    let a = signed_spend(&spender(), input(0x51), 10_000_000);
+    let change = dugite_primitives::transaction::TransactionInput {
+        transaction_id: a.hash,
+        index: 0,
+    };
+    let b = signed_spend(&spender(), change, 9_600_000);
+    let b_hash = b.hash;
+    for tx in [a.clone(), b] {
+        h.node.mempool.add_tx(tx.hash, tx, 600).expect("pooled");
+    }
+    (a, b_hash)
+}
+
+/// Selected chain A -> X; the fork A -> P1 -> P2 -> P3 replaces it, and the FIRST of its three
+/// blocks holds a pooled tx. The tx is confirmed, and its pooled child, whose input is now on
+/// chain, stays (`revalidateTxsFor` re-applies the pool to the new ledger state).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_confirms_the_txs_of_every_replayed_block() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let (tx, child) = pooled_parent_and_child(&h).await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+    let x = extend(&mut h, x.0 + 1, 3, x.1).await;
+
+    let (p1_slot, p1_cbor) = block_on(&mut h, x.0 + 20, 2, a.1, vec![tx.clone()]).await;
+    let p1 = store_only(&mut h, &p1_cbor).await;
+    let (p2_slot, p2_cbor) = block_on(&mut h, p1_slot + 1, 3, *p1.hash(), vec![]).await;
+    let p2 = store_only(&mut h, &p2_cbor).await;
+    let (p3_slot, p3_cbor) = block_on(&mut h, p2_slot + 1, 4, *p2.hash(), vec![]).await;
+    let p3 = h.deliver(&p3_cbor).await;
+
+    assert_eq!(h.ledger_tip_point().await, point((p3_slot, *p3.hash())));
+    assert_eq!(
+        h.node.mempool.tx_hashes_ordered(),
+        vec![child],
+        "the confirmed tx left the pool and its child did not"
+    );
+}
+
+/// The replay of the fork A -> P1 -> P2 -> P3 is cut short at P2 and the chain stays at X: P1,
+/// which had applied, is not on the chain, so the tx it holds is not confirmed and stays pooled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_fails_confirms_no_tx() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let (tx, child) = pooled_parent_and_child(&h).await;
+    let x = extend(&mut h, a.0 + 1, 2, a.1).await;
+
+    let (p1_slot, p1_cbor) = block_on(&mut h, x.0 + 20, 2, a.1, vec![tx.clone()]).await;
+    let p1 = store_only(&mut h, &p1_cbor).await;
+    let (p2_slot, p2_honest, p2_bad) =
+        honest_and_substituted(&mut h, (p1_slot, *p1.hash()), 3).await;
+    let p2 = h.decode(&p2_honest).unwrap();
+    store_only(&mut h, &p2_bad).await;
+    let (_, p3_cbor) = block_on(&mut h, p2_slot + 1, 4, *p2.hash(), vec![]).await;
+    h.deliver(&p3_cbor).await;
+
+    assert_eq!(h.ledger_tip_point().await, point(x), "the switch failed");
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![tx.hash, child]);
+}
+
+/// The same failed switch, with a pooled tx that spends an output X made. The ledger is at A when
+/// the replay is cut short and the output is gone from it, but the chain goes back to X: the tx
+/// was never invalid on any chain the node selected, and stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_that_fails_keeps_the_txs_that_depend_on_the_current_chain() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let (tx, child) = pooled_parent_and_child(&h).await;
+    let (_, x_cbor) = block_on(&mut h, a.0 + 1, 2, a.1, vec![tx]).await;
+    let x = h.deliver(&x_cbor).await;
+    let x = (x.slot().0, *x.hash());
+    assert_eq!(h.ledger_tip_point().await, point(x));
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![child]);
+
+    let (p1_slot, p1_cbor) = block_on(&mut h, x.0 + 20, 2, a.1, vec![]).await;
+    let p1 = store_only(&mut h, &p1_cbor).await;
+    let (p2_slot, p2_honest, p2_bad) =
+        honest_and_substituted(&mut h, (p1_slot, *p1.hash()), 3).await;
+    let p2 = h.decode(&p2_honest).unwrap();
+    store_only(&mut h, &p2_bad).await;
+    let (_, p3_cbor) = block_on(&mut h, p2_slot + 1, 4, *p2.hash(), vec![]).await;
+    h.deliver(&p3_cbor).await;
+
+    assert!(
+        !h.node.chain_db.read().await.has_block(p2.hash()),
+        "the switch was tried and failed at P2"
+    );
+    assert_eq!(h.ledger_tip_point().await, point(x));
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![child]);
+}
+
+/// Selected chain A -> X; the replay of A -> P1 -> P2 is cut short at P2 and nothing is selected
+/// after it, so the node stays at A. Metrics and mempool follow A: a tx that spends an output of X
+/// is gone, and one that expires before P1 is not judged at P1's slot.
+async fn a_switch_that_ends_at_the_intersection(p2_fails_in_the_ledger: bool) {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let a = h.bootstrap(Era::Conway, PV).await;
+    let (tx, child) = pooled_parent_and_child(&h).await;
+    let (_, x_cbor) = block_on(&mut h, a.0 + 1, 2, a.1, vec![tx]).await;
+    let x = h.deliver(&x_cbor).await;
+    let x = (x.slot().0, *x.hash());
+    assert_eq!(h.ledger_tip_point().await, point(x));
+    fund(&h, &[0x52]).await;
+    let ttl = dugite_primitives::time::SlotNo(x.0 + 10);
+    let expiring = signed_spend_with_ttl(&spender(), input(0x52), 10_000_000, Some(ttl));
+    let expiring_hash = expiring.hash;
+    h.node
+        .mempool
+        .add_tx(expiring_hash, expiring, 600)
+        .expect("pooled");
+    assert_eq!(
+        h.node.mempool.tx_hashes_ordered(),
+        vec![child, expiring_hash]
+    );
+
+    let (p1_slot, p1_cbor) = block_on(&mut h, x.0 + 20, 2, a.1, vec![]).await;
+    let p1 = store_only(&mut h, &p1_cbor).await;
+    let p1 = (p1_slot, *p1.hash());
+    let p2_cbor = if p2_fails_in_the_ledger {
+        let (slot, _) = h
+            .honest_leader_block(Era::Conway, PV, p1.0 + 1, p1.0 + 200, 3, p1.1)
+            .await;
+        forge_with(&mut h, slot, 3, p1.1, vec![missing_input_spend()]).await
+    } else {
+        honest_and_substituted(&mut h, p1, 3).await.2
+    };
+    let p2 = store_only(&mut h, &p2_cbor).await;
+
+    h.node.chain_sel_handle = None;
+    let a_slot = dugite_primitives::time::SlotNo(a.0);
+    h.node
+        .apply_fork_switch_plan(a.1, a_slot, vec![x.1], vec![p1.1, *p2.hash()])
+        .await;
+
+    assert_eq!(h.ledger_tip_point().await, point(a));
+    assert_eq!(h.node.mempool.tx_hashes_ordered(), vec![expiring_hash]);
+    let slot = &h.node.metrics.slot_number;
+    assert_eq!(slot.load(std::sync::atomic::Ordering::Relaxed), a.0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_the_ledger_ends_at_the_intersection_is_followed() {
+    a_switch_that_ends_at_the_intersection(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_a_bad_body_ends_at_the_intersection_is_followed() {
+    a_switch_that_ends_at_the_intersection(false).await;
 }

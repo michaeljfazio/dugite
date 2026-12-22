@@ -292,8 +292,9 @@ impl ChainDB {
 
     /// Open or create a ChainDB with an explicit ImmutableDB chunk size.
     ///
-    /// Only tests and tools should need this; production passes
-    /// `immutable_chunk_size(k)` via [`Self::open_with_config`].
+    /// Only tests and tools should need this; the node opens through
+    /// [`Self::open_with_genesis_parents`], with the consensus `k` (the rollback
+    /// window), the chunk size of the genesis `k` and its genesis parents.
     pub fn open_with_chunk_size(
         db_path: &Path,
         config: &ImmutableConfig,
@@ -460,15 +461,6 @@ impl ChainDB {
     /// blocks above it that did not connect (dropped, re-fetched).
     pub fn open_prune(&self) -> UnreachablePrune {
         self.open_prune
-    }
-
-    /// Open with settings for bulk import (e.g. Mithril snapshot).
-    ///
-    /// Identical to `open()` for the new architecture since ImmutableDB
-    /// chunk files don't need special configuration for bulk writes.
-    pub fn open_for_bulk_import(path: &Path) -> Result<Self, ChainDBError> {
-        debug!(path = %path.display(), "Opening ChainDB for bulk import");
-        Self::open(path)
     }
 
     /// The security parameter k used by this ChainDB instance.
@@ -2613,9 +2605,9 @@ mod tests {
     }
 
     #[test]
-    fn test_bulk_import() {
+    fn test_put_blocks_batch() {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open_for_bulk_import(dir.path()).unwrap();
+        let mut db = ChainDB::open(dir.path()).unwrap();
 
         let hash1 = make_hash(1);
         let hash2 = make_hash(2);

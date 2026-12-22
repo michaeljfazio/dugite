@@ -332,7 +332,7 @@ async fn forged_block_inside_the_epoch_keeps_a_tx_the_next_boundary_would_refuse
 }
 
 /// A signed Conway spend of `input` (worth `coin`, fee 400_000) to `sk`, with `ttl`.
-fn signed_spend_with_ttl(
+pub(super) fn signed_spend_with_ttl(
     sk: &dugite_crypto::keys::PaymentSigningKey,
     input: dugite_primitives::transaction::TransactionInput,
     coin: u64,

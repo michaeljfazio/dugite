@@ -247,6 +247,14 @@ impl ChunkReplayHalt {
 
 // ─── Node impl: sync loop ─────────────────────────────────────────────────────
 
+/// (slot, hash) of `point` as ChainSync names it; Origin is slot 0 and zeros.
+fn wire_point(point: &Point) -> (u64, [u8; 32]) {
+    match (point.slot(), point.hash()) {
+        (Some(slot), Some(hash)) => (slot.0, *hash.as_bytes()),
+        _ => (0, [0; 32]),
+    }
+}
+
 impl Node {
     /// Validate genesis blocks against expected hashes from the configuration.
     #[allow(dead_code)] // retained for networking rewrite
@@ -406,33 +414,43 @@ impl Node {
             ));
     }
 
-    /// Notify connected N2N/N2C peers of a chain rollback by broadcasting a
-    /// `RollbackAnnouncement`.  Both the N2N ChainSync server and the N2C
-    /// LocalChainSync server subscribe to this channel and translate the
-    /// announcement into `MsgRollBackward` messages for their downstream peers.
-    pub async fn notify_rollback(&self, rollback_point: &Point) {
-        let rb_slot = rollback_point.slot().map(|s| s.0).unwrap_or(0);
-        let rb_hash = rollback_point
-            .hash()
-            .map(|h| {
-                let bytes: &[u8] = h.as_ref();
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(bytes);
-                arr
-            })
-            .unwrap_or([0u8; 32]);
-
+    /// Tell the followers that the selected chain was cut back to `point`, and
+    /// which blocks left it. Call it with the store still locked for the cut: a
+    /// ChainSync server that finds its follower's block gone looks for the reason
+    /// in its queue.
+    ///
+    /// A block is on the selected chain, and so served, from its storage until
+    /// the ledger refuses it. A follower that was sent one must go back to the
+    /// intersection at once, as Haskell's does: `switchFork` (Follower.hs
+    /// L543-564, ouroboros-consensus 5.5.0.0) sets every follower on the old
+    /// suffix to `RollBackTo` the intersection point, in the transaction that
+    /// changes the chain (ChainSel.hs L957, and L1216-1223 for a tentative
+    /// header whose block is refused).
+    pub(super) fn announce_cut(&self, dropped: &[dugite_primitives::hash::Hash32], point: &Point) {
+        if dropped.is_empty() {
+            return;
+        }
         if let Some(ref tx) = self.rollback_announcement_tx {
+            let (slot, hash) = wire_point(point);
             let _ = tx.send(RollbackAnnouncement {
-                slot: rb_slot,
-                hash: rb_hash,
+                slot,
+                hash,
+                dropped: dropped.iter().map(|h| *h.as_bytes()).collect(),
             });
         }
+        self.announce_tip_reset(point);
+    }
+
+    /// Tell the tip feed (RPC `FollowTip`) that the chain goes on from `point`.
+    ///
+    /// The feed names applied blocks only, so a client may never have heard of the
+    /// blocks that were dropped. The reset is right for it all the same: either
+    /// `point` is the last block it was sent, or the blocks it was sent after
+    /// `point` are off the chain, and are sent again if they come back.
+    fn announce_tip_reset(&self, point: &Point) {
         if let Some(ref tb) = self.tip_broadcaster {
-            tb.announce_rollback(crate::node::tip_broadcast::TipRollback {
-                slot: rb_slot,
-                hash: rb_hash,
-            });
+            let (slot, hash) = wire_point(point);
+            tb.announce_rollback(crate::node::tip_broadcast::TipRollback { slot, hash });
         }
     }
 
@@ -1575,10 +1593,8 @@ impl Node {
         //
         // Roll back the chain fragment to the rollback point so that the
         // fragment stays in sync with the ChainDB.  Downstream ChainSync peers
-        // that are following our chain will be sent a MsgRollBackward by the
-        // `notify_rollback` call below; the fragment must reflect the new tip
-        // before that happens so that subsequent `find_intersect` queries
-        // return correct results.
+        // that follow our chain are told by the store's own cut
+        // (`announce_cut`), or by the next block of the chain switched to.
         {
             let mut fragment = self.chain_fragment.write().await;
             fragment.rollback_to(rollback_point);
@@ -1698,8 +1714,13 @@ impl Node {
             // included, so the next applied block's sweep re-runs Phase-2 once.
         }
 
-        // 4. Notify peers
-        self.notify_rollback(rollback_point).await;
+        // 4. The tip feed follows the ledger. ChainSync followers follow the store,
+        //    which the caller has changed already: a cut announced itself, and after
+        //    a switch each follower finds its place when the first block is announced
+        //    (the LedgerSeq fast path above tells them nothing either). To roll them
+        //    back here would move followers of the current chain for a fork that may
+        //    yet be refused.
+        self.announce_tip_reset(rollback_point);
 
         true
     }
