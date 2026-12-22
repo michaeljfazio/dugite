@@ -344,3 +344,38 @@ fn epoch0_trigger_without_staking_leaves_every_snapshot_unset() {
     assert!(snaps.set.is_none(), "no staking: set unset");
     assert!(snaps.go.is_none(), "no staking: go unset");
 }
+
+/// cardano-node refuses a genesis that delegates to a pool it does not list:
+/// `error $ delegationInvariantMsg` (cardano-ledger 8af7a3a915a2,
+/// `Shelley/Transition.hs` L299 and L586).
+#[test]
+#[should_panic(expected = "which the genesis does not register")]
+fn a_genesis_delegation_to_an_unlisted_pool_is_refused() {
+    let mut genesis = devnet_genesis();
+    let staking = genesis.staking.as_mut().expect("the devnet genesis stakes");
+    assert!(!staking.stake.is_empty());
+    staking.pools.clear();
+    ledger_for(&genesis, DEVNET_MAGIC);
+}
+
+/// Every shipped genesis still seeds a ledger, and so does a staked one made by
+/// `cardano-cli conway genesis create-testnet-data`, which the local devnet uses.
+#[test]
+fn the_shipped_and_devnet_genesis_files_still_seed_a_ledger() {
+    for (file, pools, stake) in [
+        ("../../config/mainnet/shelley-genesis.json", 0, 0),
+        ("../../config/preprod/shelley-genesis.json", 0, 0),
+        ("../../config/preview/shelley-genesis.json", 0, 0),
+        (
+            "tests/fixtures/cardano-cli-11.7-genesis/shelley-genesis.json",
+            1,
+            20,
+        ),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let (genesis, _) = ShelleyGenesis::load_with_hash(&path).expect(file);
+        let ledger = ledger_for(&genesis, genesis.network_magic);
+        assert_eq!(ledger.certs.pool_params.len(), pools, "{file}");
+        assert_eq!(ledger.certs.delegations.len(), stake, "{file}");
+    }
+}
