@@ -663,6 +663,26 @@ async fn a_peer_starts_a_protocol_again_in_the_frame_that_ends_it() {
     net.responders(1, 2).await;
 }
 
+/// Bytes after the end of a mini-protocol that are no message of it: they are
+/// the first message of the next run, which fails, and the connection with it.
+/// An unused connection would be closed too, but not before 5 s.
+#[tokio::test]
+async fn bytes_that_do_not_decode_after_the_end_of_a_protocol_end_the_connection() {
+    // A message with an unknown tag, and CBOR that is no message.
+    for bytes in [&[0x81, 0x18, 0x63][..], &[0x07]] {
+        let mut net = accepted(true).await;
+        let mut keepalive = net.remote.keepalive_client_channel.take().unwrap();
+        // Not in one write with the rest: a reply that is still queued when a
+        // mini-protocol fails is lost, as in network-mux (1.2.0.0 `Mux.hs`
+        // L614-621).
+        ping(&mut keepalive).await;
+        let ended = [&KEEPALIVE_DONE[..], bytes].concat();
+        keepalive.send(ended).await.unwrap();
+        let end = net.end(3).await;
+        assert!(matches!(end, End::Dead(_)), "{bytes:?}: {end:?}");
+    }
+}
+
 /// A chain without a block.
 struct NoBlocks;
 
