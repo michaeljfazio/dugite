@@ -565,18 +565,18 @@ async fn offer(
     taken
 }
 
-/// The first header the pool wins at or after `from`, on `tip`: the block, and the
-/// header as an honest peer sends it, with the wire's era tag `tag`.
+/// The first header the pool wins at or after `from`, with that number and parent: the
+/// block, and the header as an honest peer sends it, with the wire's era tag `tag`.
 async fn won(
     h: &Harness,
     era: (Era, u64, u8),
     from: u64,
-    tip: (u64, Hash32),
+    (number, parent): (u64, Hash32),
     tag: u8,
 ) -> (Vec<u8>, (u64, [u8; 32], Vec<u8>)) {
     for slot in from.. {
         let mut won = false;
-        let cbor = signed_block(h, era, slot, 2, tip.1, |hd| {
+        let cbor = signed_block(h, era, slot, number, parent, |hd| {
             won = wins(&hd.vrf_result.output);
         })
         .await;
@@ -631,8 +631,21 @@ async fn a_header_with_the_tag_of_another_era_ends_the_session() {
             let mut ls = h.node.ledger_state.write().await;
             ls.set_hard_fork_triggers(triggers);
         }
-        let tip = h.bootstrap(ours.0, ours.1).await;
-        let (cbor, honest) = won(&h, block, from.max(tip.0 + 1), tip, tag).await;
+        let mut tip = h.bootstrap(ours.0, ours.1).await;
+        let mut number = 2;
+        if from >= WINDOW {
+            // Our tip is near enough for the range to reach the next epoch.
+            let (cbor, _) = won(&h, ours, from / 2, (number, tip.1), tag).await;
+            let near = h.deliver(&cbor).await;
+            tip = (near.slot().0, *near.hash());
+            assert_eq!(
+                h.ledger_tip_point().await,
+                Point::Specific(near.slot(), tip.1)
+            );
+            number += 1;
+        }
+        let from = from.max(tip.0 + 1);
+        let (cbor, honest) = won(&h, block, from, (number, tip.1), tag).await;
         for (i, other) in wrong.into_iter().enumerate() {
             let relabelled = with_tag(&honest, other);
             let end = offer(&h, tip, 40_001 + i as u16, relabelled).await;
@@ -663,9 +676,9 @@ async fn a_header_from_the_future_ends_the_session() {
     .await;
     let tip = h.bootstrap(CONWAY.0, CONWAY.1).await;
     assert!(tip.0 < 30, "control: in the past");
-    let (_, past) = won(&h, CONWAY, tip.0 + 1, tip, WIRE_CONWAY).await;
+    let (_, past) = won(&h, CONWAY, tip.0 + 1, (2, tip.1), WIRE_CONWAY).await;
     assert_eq!(offer(&h, tip, 40_001, past).await, Ok(()), "control");
-    let (_, future) = won(&h, CONWAY, 75, tip, WIRE_CONWAY).await;
+    let (_, future) = won(&h, CONWAY, 75, (2, tip.1), WIRE_CONWAY).await;
     assert_eq!(offer(&h, tip, 40_002, future).await, Err(()));
 }
 
@@ -763,6 +776,12 @@ async fn the_jumpers_jump_while_the_header_of_the_dynamo_waits() {
     // Only the header past the window is far enough on for a jump.
     let csj = CsjRegistry::new(true, WINDOW);
     lc.csj = Some(csj.clone());
+    // Nobody jumps once the node has caught up.
+    let (_state, state_rx) = tokio::sync::watch::channel(GsmSnapshot {
+        state: GenesisSyncState::Syncing,
+        loe_slot: Some(0),
+    });
+    lc.gsm_snapshot_rx = state_rx;
     let dynamo: SocketAddr = "127.0.0.1:39821".parse().unwrap();
     let jumper: SocketAddr = "127.0.0.1:39822".parse().unwrap();
     let pace = Arc::new(tokio::sync::Semaphore::new(0));

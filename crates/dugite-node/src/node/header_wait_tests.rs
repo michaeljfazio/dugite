@@ -414,7 +414,8 @@ async fn a_hard_fork_within_an_era_does_not_change_the_era_due() {
     let mut tip = h.bootstrap(Era::Conway, 10).await;
     let m = h.node.metrics.clone();
     let queue = h.node.header_shadow.without_thread();
-    let first_epoch = [EPOCH_LENGTH];
+    // Each block is within the forecast range of the one before it.
+    let first_epoch = [20, 40, 60, 80, EPOCH_LENGTH];
     let fork = 2 * EPOCH_LENGTH;
     let rest = BEFORE_THE_FORK.map(|slot| EPOCH_LENGTH + slot);
     for (number, from) in (2..).zip(first_epoch.into_iter().chain(rest)) {
@@ -443,7 +444,7 @@ async fn a_hard_fork_within_an_era_does_not_change_the_era_due() {
     for slot in [fork - 1, fork] {
         assert_eq!(gate(session(&h, &at(tip)), slot).await, due(Era::Conway));
     }
-    let (first, block) = won_block(&h, AFTER, fork, 11, tip.1).await;
+    let (first, block) = won_block(&h, AFTER, fork, 15, tip.1).await;
     let mut peer = session(&h, &at(tip));
     send(&mut peer, &conway_wire_header(&block));
     queue.run();
@@ -466,7 +467,8 @@ async fn a_hard_fork_within_an_era_does_not_change_the_era_due() {
 /// with that era in it: the history is written before the ledger is published.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_era_history_is_written_before_the_ledger_is_published() {
-    let mut h = Harness::new_with(8, FORK_K, dugite_storage::StorageConfig::default()).await;
+    // The first block of the next epoch is within 3k/f = 102 slots of our tip.
+    let mut h = Harness::new_with(8, 17, dugite_storage::StorageConfig::default()).await;
     let tip = h.bootstrap(Era::Babbage, 8).await;
     h.schedule_hard_fork(9).await;
     let mut peer = session(&h, &at(tip));

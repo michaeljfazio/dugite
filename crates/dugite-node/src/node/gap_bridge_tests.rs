@@ -546,7 +546,11 @@ fn both_admission_paths_build_their_validator_through_the_node_constructor() {
 async fn the_bridge_shows_the_header_check_every_epoch_it_goes_over() {
     // The pool has no stake after two epochs. The views are what this is about, so
     // the bridge applies the blocks without judging them.
-    std::env::set_var("DUGITE_TRUSTED_CATCHUP", "1");
+    if !super::stored_header_tests::run_in_trusted_catchup_child(
+        "gap_bridge_tests::the_bridge_shows_the_header_check_every_epoch_it_goes_over",
+    ) {
+        return;
+    }
     let (mut h, tip) = harness().await;
     let at_tip = h.node.ledger_state.read().await.clone();
     let mut last = tip;
