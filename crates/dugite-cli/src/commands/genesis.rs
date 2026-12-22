@@ -173,8 +173,12 @@ fn write_envelope(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(&env)?)?;
-    Ok(())
+    let text = serde_json::to_string_pretty(&env)?;
+    if type_str.contains("SigningKey") {
+        super::secret_file::write_key(path, text)
+    } else {
+        Ok(std::fs::write(path, text)?)
+    }
 }
 
 /// Parse an optional ISO-8601 UTC timestamp (e.g. "2024-01-15T00:00:00Z").
@@ -543,7 +547,10 @@ impl GenesisCmd {
                     "cborHex": hex::encode(simple_cbor_wrap(&vk.to_bytes()))
                 });
 
-                std::fs::write(&signing_key_file, serde_json::to_string_pretty(&sk_env)?)?;
+                super::secret_file::write_key(
+                    &signing_key_file,
+                    serde_json::to_string_pretty(&sk_env)?,
+                )?;
                 std::fs::write(
                     &verification_key_file,
                     serde_json::to_string_pretty(&vk_env)?,

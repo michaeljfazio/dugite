@@ -41,7 +41,7 @@
 
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Byron key operations.
 #[derive(Args, Debug)]
@@ -158,7 +158,7 @@ impl ByronKeyCmd {
 
 /// `signing-key-address` — derive the Byron address for a signing key.
 fn cmd_signing_key_address(
-    secret_path: &PathBuf,
+    secret_path: &Path,
     shelley_formats: bool,
     testnet_magic: Option<u32>,
 ) -> Result<()> {
@@ -213,7 +213,7 @@ fn cmd_signing_key_address(
 }
 
 /// `signing-key-public` — print the hex public key from a signing key.
-fn cmd_signing_key_public(secret_path: &PathBuf) -> Result<()> {
+fn cmd_signing_key_public(secret_path: &Path) -> Result<()> {
     let (sk_bytes, chain_code) = load_byron_signing_key(secret_path)
         .with_context(|| format!("{}", secret_path.display()))?;
     let pubkey = extended_scalar_to_pubkey(&sk_bytes)?;
@@ -228,11 +228,7 @@ fn cmd_signing_key_public(secret_path: &PathBuf) -> Result<()> {
 }
 
 /// `migrate-delegate-key-from` — re-wrap a Byron (or legacy) delegate key.
-fn cmd_migrate_delegate_key_from(
-    from_path: &PathBuf,
-    to_path: &PathBuf,
-    is_legacy: bool,
-) -> Result<()> {
+fn cmd_migrate_delegate_key_from(from_path: &Path, to_path: &Path, is_legacy: bool) -> Result<()> {
     let content = std::fs::read_to_string(from_path)
         .with_context(|| format!("reading {}", from_path.display()))?;
     let envelope: serde_json::Value = serde_json::from_str(&content)
@@ -277,7 +273,7 @@ fn cmd_migrate_delegate_key_from(
         "description": "Byron Signing Key",
         "cborHex": hex::encode(cbor_wrap(&canonical_96))
     });
-    std::fs::write(to_path, serde_json::to_string_pretty(&out_envelope)?)
+    super::secret_file::write_key(to_path, serde_json::to_string_pretty(&out_envelope)?)
         .with_context(|| format!("writing {}", to_path.display()))?;
 
     println!("Byron delegate key migrated to: {}", to_path.display());
@@ -285,7 +281,7 @@ fn cmd_migrate_delegate_key_from(
 }
 
 /// `convert-byron-key` — convert a Byron signing key to a Shelley Ed25519BIP32 envelope.
-fn cmd_convert_byron_key(from_path: &PathBuf, out_path: &PathBuf) -> Result<()> {
+fn cmd_convert_byron_key(from_path: &Path, out_path: &Path) -> Result<()> {
     let (sk_extended, chain_code) =
         load_byron_signing_key(from_path).with_context(|| format!("{}", from_path.display()))?;
 
@@ -299,7 +295,7 @@ fn cmd_convert_byron_key(from_path: &PathBuf, out_path: &PathBuf) -> Result<()> 
         "description": "Payment Signing Key",
         "cborHex": hex::encode(cbor_wrap(&key96))
     });
-    std::fs::write(out_path, serde_json::to_string_pretty(&out_envelope)?)
+    super::secret_file::write_key(out_path, serde_json::to_string_pretty(&out_envelope)?)
         .with_context(|| format!("writing {}", out_path.display()))?;
 
     println!(
@@ -310,7 +306,7 @@ fn cmd_convert_byron_key(from_path: &PathBuf, out_path: &PathBuf) -> Result<()> 
 }
 
 /// `convert-byron-genesis-vkey` — convert a Byron genesis vkey to the Shelley format.
-fn cmd_convert_byron_genesis_vkey(from_path: &PathBuf, out_path: &PathBuf) -> Result<()> {
+fn cmd_convert_byron_genesis_vkey(from_path: &Path, out_path: &Path) -> Result<()> {
     let content = std::fs::read_to_string(from_path)
         .with_context(|| format!("reading {}", from_path.display()))?;
     let envelope: serde_json::Value = serde_json::from_str(&content)
@@ -362,7 +358,7 @@ fn cmd_convert_byron_genesis_vkey(from_path: &PathBuf, out_path: &PathBuf) -> Re
 /// Accepted envelope types (in order of preference):
 /// - `ByronSigningKey`         — 96-byte payload (current format)
 /// - `ByronLegacySigningKey`   — 128-byte payload (cardano-sl legacy)
-fn load_byron_signing_key(path: &PathBuf) -> Result<([u8; 64], [u8; 32])> {
+fn load_byron_signing_key(path: &Path) -> Result<([u8; 64], [u8; 32])> {
     let content =
         std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
     let envelope: serde_json::Value = serde_json::from_str(&content)
@@ -681,7 +677,7 @@ mod tests {
         }
 
         let f = write_byron_sk_envelope(&key96);
-        let (sk, cc) = load_byron_signing_key(&f.path().to_path_buf()).unwrap();
+        let (sk, cc) = load_byron_signing_key(f.path()).unwrap();
 
         assert_eq!(sk, key96[..64]);
         assert_eq!(cc, key96[64..96]);
@@ -706,7 +702,7 @@ mod tests {
         }
 
         let f = write_byron_legacy_sk_envelope(&key128);
-        let (sk, cc) = load_byron_signing_key(&f.path().to_path_buf()).unwrap();
+        let (sk, cc) = load_byron_signing_key(f.path()).unwrap();
 
         // Extended scalar = bytes 0..64
         assert_eq!(&sk[..], &key128[..64]);
@@ -730,7 +726,7 @@ mod tests {
         let src = write_byron_sk_envelope(&key96);
         let dst = NamedTempFile::new().unwrap();
 
-        cmd_convert_byron_key(&src.path().to_path_buf(), &dst.path().to_path_buf()).unwrap();
+        cmd_convert_byron_key(src.path(), dst.path()).unwrap();
 
         // Read back and verify
         let content = std::fs::read_to_string(dst.path()).unwrap();
@@ -762,8 +758,7 @@ mod tests {
         let src = write_byron_genesis_vkey_envelope(&vkey64);
         let dst = NamedTempFile::new().unwrap();
 
-        cmd_convert_byron_genesis_vkey(&src.path().to_path_buf(), &dst.path().to_path_buf())
-            .unwrap();
+        cmd_convert_byron_genesis_vkey(src.path(), dst.path()).unwrap();
 
         let content = std::fs::read_to_string(dst.path()).unwrap();
         let env: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -804,8 +799,8 @@ mod tests {
         let dst = NamedTempFile::new().unwrap();
 
         cmd_migrate_delegate_key_from(
-            &src.path().to_path_buf(),
-            &dst.path().to_path_buf(),
+            src.path(),
+            dst.path(),
             true, // is_legacy
         )
         .unwrap();
@@ -840,8 +835,8 @@ mod tests {
         let dst = NamedTempFile::new().unwrap();
 
         cmd_migrate_delegate_key_from(
-            &src.path().to_path_buf(),
-            &dst.path().to_path_buf(),
+            src.path(),
+            dst.path(),
             false, // not legacy — parse from actual type
         )
         .unwrap();
@@ -926,8 +921,8 @@ mod tests {
         let fa = write_byron_sk_envelope(&key96_a);
         let fb = write_byron_sk_envelope(&key96_b);
 
-        let (sk_a, cc_a) = load_byron_signing_key(&fa.path().to_path_buf()).unwrap();
-        let (sk_b, cc_b) = load_byron_signing_key(&fb.path().to_path_buf()).unwrap();
+        let (sk_a, cc_a) = load_byron_signing_key(fa.path()).unwrap();
+        let (sk_b, cc_b) = load_byron_signing_key(fb.path()).unwrap();
 
         let pk_a = extended_scalar_to_pubkey(&sk_a).unwrap();
         let pk_b = extended_scalar_to_pubkey(&sk_b).unwrap();

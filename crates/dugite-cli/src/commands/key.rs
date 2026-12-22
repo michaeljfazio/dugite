@@ -250,7 +250,7 @@ impl KeyCmd {
                 let sk_json = serde_json::to_string_pretty(&sk_envelope)?;
                 let vk_json = serde_json::to_string_pretty(&vk_envelope)?;
 
-                std::fs::write(&signing_key_file, sk_json)?;
+                super::secret_file::write_key(&signing_key_file, sk_json)?;
                 std::fs::write(&verification_key_file, vk_json)?;
 
                 println!(
@@ -276,7 +276,7 @@ impl KeyCmd {
                 let sk_json = serde_json::to_string_pretty(&sk_envelope)?;
                 let vk_json = serde_json::to_string_pretty(&vk_envelope)?;
 
-                std::fs::write(&signing_key_file, sk_json)?;
+                super::secret_file::write_key(&signing_key_file, sk_json)?;
                 std::fs::write(&verification_key_file, vk_json)?;
 
                 println!(
@@ -388,9 +388,14 @@ impl KeyCmd {
                     "description": "",
                     "cborHex": hex::encode(cbor_wrap_bytes(&bytes)),
                 });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&envelope)?).map_err(
-                    |e| anyhow::anyhow!("failed to write '{}': {e}", out_file.display()),
-                )?;
+                let text = serde_json::to_string_pretty(&envelope)?;
+                if is_verification {
+                    std::fs::write(&out_file, text).map_err(|e| {
+                        anyhow::anyhow!("failed to write '{}': {e}", out_file.display())
+                    })?;
+                } else {
+                    super::secret_file::write_key(&out_file, text)?;
+                }
                 Ok(())
             }
             KeySubcommand::ConvertByronGenesisVkey {

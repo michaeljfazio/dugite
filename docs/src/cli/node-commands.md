@@ -2,6 +2,11 @@
 
 The `dugite-cli node` subcommands manage cold keys, KES keys, VRF keys, and operational certificates for block producer setup.
 
+> Signing keys are written with mode `0600` (owner only), also over an existing file with wider
+> rights. A payment, stake, cold, genesis, DRep or committee key never overwrites a read-only
+> file, so `chmod 400` protects it. KES and VRF keys replace whatever is there. cardano-node
+> refuses to start with a VRF key file that other users can access.
+
 ## key-gen
 
 Generate a cold key pair and an operational certificate issue counter:

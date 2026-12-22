@@ -157,6 +157,8 @@ fn key_output_format(
 /// `hrp` is the bech32 human-readable prefix cardano-cli uses for this key
 /// role (e.g. `kes_vk`, `vrf_sk`); `payload` is the RAW key bytes, which the
 /// text-envelope path CBOR-wraps and the bech32 path encodes directly.
+///
+/// A signing key is written by [`super::secret_file`].
 fn write_key_file(
     path: &std::path::Path,
     format: KeyOutputFormat,
@@ -165,21 +167,24 @@ fn write_key_file(
     description: &str,
     payload: &[u8],
 ) -> Result<()> {
-    match format {
-        KeyOutputFormat::TextEnvelope => {
-            let env = serde_json::json!({
-                "type": envelope_type,
-                "description": description,
-                "cborHex": hex::encode(simple_cbor_wrap(payload)),
-            });
-            std::fs::write(path, serde_json::to_string_pretty(&env)?)?;
-        }
+    let text = match format {
+        KeyOutputFormat::TextEnvelope => serde_json::to_string_pretty(&serde_json::json!({
+            "type": envelope_type,
+            "description": description,
+            "cborHex": hex::encode(simple_cbor_wrap(payload)),
+        }))?,
         KeyOutputFormat::Bech32 => {
-            let encoded = bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp)?, payload)?;
-            std::fs::write(path, encoded)?;
+            bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp)?, payload)?
         }
+    };
+    match envelope_type {
+        "StakePoolSigningKey_ed25519" => super::secret_file::write_key(path, text),
+        "KesSigningKey_ed25519_kes_2^6" | "VrfSigningKey_PraosVRF" => {
+            super::secret_file::write_node_key(path, text)
+        }
+        t if t.contains("SigningKey") => anyhow::bail!("no rule for writing a {t}"),
+        _ => Ok(std::fs::write(path, text)?),
     }
-    Ok(())
 }
 
 fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {

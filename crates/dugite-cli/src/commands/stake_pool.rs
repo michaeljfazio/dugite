@@ -172,7 +172,7 @@ impl StakePoolCmd {
                     "cborHex": hex::encode(&counter_cbor)
                 });
 
-                std::fs::write(
+                super::secret_file::write_key(
                     &cold_signing_key_file,
                     serde_json::to_string_pretty(&sk_env)?,
                 )?;
@@ -224,7 +224,10 @@ impl StakePoolCmd {
                     "cborHex": hex::encode(simple_cbor_wrap(&kp.public_key))
                 });
 
-                std::fs::write(&signing_key_file, serde_json::to_string_pretty(&sk_env)?)?;
+                super::secret_file::write_node_key(
+                    &signing_key_file,
+                    serde_json::to_string_pretty(&sk_env)?,
+                )?;
                 std::fs::write(
                     &verification_key_file,
                     serde_json::to_string_pretty(&vk_env)?,
@@ -258,7 +261,10 @@ impl StakePoolCmd {
                     "cborHex": hex::encode(simple_cbor_wrap(&pk_bytes))
                 });
 
-                std::fs::write(&signing_key_file, serde_json::to_string_pretty(&sk_env)?)?;
+                super::secret_file::write_node_key(
+                    &signing_key_file,
+                    serde_json::to_string_pretty(&sk_env)?,
+                )?;
                 std::fs::write(
                     &verification_key_file,
                     serde_json::to_string_pretty(&vk_env)?,
