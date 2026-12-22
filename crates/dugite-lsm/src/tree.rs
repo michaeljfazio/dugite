@@ -256,7 +256,7 @@ impl LsmTree {
         // Validate the snapshot BEFORE anything is wiped: an unknown name or
         // a snapshot missing a run file must leave the store as it was.
         let config = LsmConfig::default();
-        let metadata = validate_snapshot(&snapshots_dir, name, config.page_size)?;
+        let (metadata, _) = validate_snapshot(&snapshots_dir, name, config.page_size)?;
 
         // The highest next_run_id the replaced state could have used: its
         // manifest's, and one past any run file still on disk.
@@ -388,7 +388,7 @@ impl LsmTree {
             wal_enabled: false,
             ..LsmConfig::default()
         };
-        let metadata = validate_snapshot(&snapshots_dir, name, config.page_size)?;
+        let (metadata, _) = validate_snapshot(&snapshots_dir, name, config.page_size)?;
         let snap_dir = snapshots_dir.join(name);
 
         let mut levels: Vec<Level> = Vec::new();
@@ -642,7 +642,7 @@ impl LsmTree {
             return Err(Error::ReadOnly);
         }
         let snapshots_dir = snapshot::snapshot_dir(&self.db_path);
-        validate_snapshot(&snapshots_dir, name, self.config.page_size)?;
+        let (_, mut validated) = validate_snapshot(&snapshots_dir, name, self.config.page_size)?;
         self.restoring = true;
 
         // Discard the memtable — snapshot state is authoritative.
@@ -672,7 +672,15 @@ impl LsmTree {
             }
             levels[level_num].add_run(run_id);
             point(Step::RestoreOpen)?;
-            let run = Run::open(&self.active_dir, run_id, self.config.page_size)?;
+            // Opening a run reads all of it, and the validation has done that.
+            // Only a file that had to be copied is another one than it read.
+            let snap_dir = snapshots_dir.join(name);
+            let run = match validated.remove(&run_id) {
+                Some(run) if snapshot::same_run_files(&snap_dir, &self.active_dir, run_id) => {
+                    run.moved_to(&self.active_dir)
+                }
+                _ => Run::open(&self.active_dir, run_id, self.config.page_size)?,
+            };
             runs.insert(run_id, run);
         }
         if levels.is_empty() {
@@ -686,7 +694,7 @@ impl LsmTree {
         self.save_manifest()?;
 
         for run_id in old_ids {
-            Run::delete_files(&self.active_dir, run_id)?;
+            self.delete_run_files(run_id);
         }
 
         // Invalidate the block cache — entries from the old state are stale.
@@ -754,6 +762,12 @@ impl LsmTree {
         Ok(())
     }
 
+    /// Whether an in-place restore has begun and not finished. Every read and
+    /// write then fails with [`Error::RestoreInProgress`].
+    pub fn is_restoring(&self) -> bool {
+        self.restoring
+    }
+
     /// Enable or disable the write-ahead log at runtime.
     ///
     /// Disabling the WAL during bulk replay (e.g., from Mithril import or
@@ -807,7 +821,7 @@ impl LsmTree {
         ) {
             Ok(run) => run,
             Err(e) => {
-                self.discard_run(run_id);
+                self.delete_run_files(run_id);
                 return Err(e);
             }
         };
@@ -830,12 +844,12 @@ impl LsmTree {
         self.maybe_compact()
     }
 
-    /// Delete what was written of a run after an error, which is the one to
-    /// report. A file that stays is not named by a manifest: the next run with
-    /// this id overwrites it, or the next open deletes it.
-    fn discard_run(&self, run_id: u64) {
+    /// Delete the files of a run that no manifest names. A failure is only
+    /// reported: a file that stays is overwritten by the next run with this id,
+    /// or deleted by the next open.
+    fn delete_run_files(&self, run_id: u64) {
         if let Err(e) = Run::delete_files(&self.active_dir, run_id) {
-            tracing::warn!("Failed to delete the files of unfinished run {run_id}: {e}");
+            tracing::warn!("Failed to delete the files of unused run {run_id}: {e}");
         }
     }
 
@@ -861,7 +875,7 @@ impl LsmTree {
             } = match compact_level(&params, level_idx) {
                 Ok(done) => done,
                 Err(e) => {
-                    self.discard_run(new_id);
+                    self.delete_run_files(new_id);
                     return Err(e);
                 }
             };
@@ -883,7 +897,7 @@ impl LsmTree {
             }
 
             for id in consumed {
-                Run::delete_files(&self.active_dir, id)?;
+                self.delete_run_files(id);
             }
         }
         Ok(())
@@ -912,7 +926,7 @@ impl LsmTree {
         }
         .and_then(|()| self.stage_manifest(&levels, new_id + 1));
         if let Err(e) = staged {
-            self.discard_run(new_id);
+            self.delete_run_files(new_id);
             return Err(e);
         }
         self.next_run_id = new_id + 1;
@@ -998,13 +1012,13 @@ fn remove_orphan_runs(active_dir: &Path, named: &std::collections::HashSet<u64>)
 }
 
 /// Validate the snapshot `name` without changing anything, and return its
-/// metadata: it exists, every run file is present, and every run opens (page
+/// metadata and its opened runs: it exists, every run file is present, and every run opens (page
 /// count, fence index, file length).
 fn validate_snapshot(
     snapshots_dir: &Path,
     name: &str,
     page_size: usize,
-) -> Result<SnapshotMetadata> {
+) -> Result<(SnapshotMetadata, HashMap<u64, Run>)> {
     if !snapshots_dir.join(name).exists() {
         return Err(Error::SnapshotNotFound(name.to_string()));
     }
@@ -1019,15 +1033,17 @@ fn validate_snapshot(
             }
         }
     }
+    let mut runs = HashMap::new();
     for &(_, run_id) in &metadata.runs {
-        Run::open(&snapshots_dir.join(name), run_id, page_size).map_err(|e| {
+        let run = Run::open(&snapshots_dir.join(name), run_id, page_size).map_err(|e| {
             Error::RunUnavailable {
                 run_id,
                 source: Box::new(e),
             }
         })?;
+        runs.insert(run_id, run);
     }
-    Ok(metadata)
+    Ok((metadata, runs))
 }
 
 /// Load the manifest and reconstruct levels/runs. With no manifest the state is
@@ -3083,6 +3099,38 @@ mod tests {
         fs::remove_file(crate::run::run_bloom_path(&snap, id.unwrap())).unwrap();
         assert!(tree.restore_from_snapshot("s").is_err());
         assert_eq!(contents(&tree), before);
+    }
+
+    /// An in-place restore reads each run of the snapshot once, and the runs it
+    /// keeps are read from `active/`: they outlive the snapshot.
+    #[test]
+    fn test_an_in_place_restore_reads_the_snapshot_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("db");
+        let (mut tree, model) = tree_before_a_flush(&db, true);
+        tree.save_snapshot("s", "l").unwrap();
+        let runs = tree.runs.len();
+        tree.config.memtable_size = usize::MAX;
+        flush_batches(&mut tree, 4..9);
+        let opened = || crate::run::OPENED.with(|n| n.get());
+        let before = opened();
+        tree.restore_from_snapshot("s").unwrap();
+        assert_eq!(opened() - before, runs);
+        tree.delete_snapshot("s").unwrap();
+        assert_eq!(contents(&tree), model);
+    }
+
+    /// Deleting a run reports a file that cannot be deleted, and goes on with
+    /// the others. One that is not there is no error.
+    #[test]
+    fn test_a_run_file_that_cannot_be_deleted_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        Run::delete_files(dir.path(), 7).unwrap();
+        let [data, bloom, _] = snapshot::run_file_paths(dir.path(), 7);
+        fs::create_dir(&data).unwrap();
+        fs::write(&bloom, b"x").unwrap();
+        assert!(Run::delete_files(dir.path(), 7).is_err());
+        assert!(!bloom.exists());
     }
 
     /// The snapshot of a run whose file is gone is an error, never a snapshot

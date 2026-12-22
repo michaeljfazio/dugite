@@ -84,6 +84,12 @@ impl SnapshotMetadata {
 /// into place. [`list_snapshots`] never returns such a directory.
 pub const STAGING_SUFFIX: &str = ".staging";
 
+/// The suffix of the directory a replaced snapshot is moved to until it is
+/// deleted (see [`rename_snapshot`]). A crash or a failed delete leaves it, and
+/// it keeps the files of its runs on disk, so whoever prunes snapshots must
+/// prune it as the snapshot it was. It ends in [`STAGING_SUFFIX`].
+pub const REPLACED_SUFFIX: &str = ".replaced.staging";
+
 /// Save a snapshot by hard-linking run files and writing metadata.
 ///
 /// The snapshot is built in `<name>.staging` and then renamed to `<name>`
@@ -187,16 +193,16 @@ pub fn delete_snapshot(snapshots_dir: &Path, name: &str) -> Result<()> {
 /// the directory moves it whole. The old `to` is moved aside first and deleted
 /// last, and is moved back when the rename fails: deleting it first would leave
 /// neither, or a half-deleted one that still has its metadata. A process crash
-/// between the two renames leaves `to` missing and `from` intact. The directory is synced after the rename, but the snapshot's
-/// own files are not: this orders the rename, it does not make the snapshot
-/// survive a power loss.
+/// between the two renames leaves `to` missing and `from` intact. The directory
+/// is synced after the rename, but the snapshot's own files are not: this orders
+/// the rename, it does not make the snapshot survive a power loss.
 pub fn rename_snapshot(snapshots_dir: &Path, from: &str, to: &str) -> Result<()> {
     let src = snapshots_dir.join(from);
     if !src.exists() {
         return Err(Error::SnapshotNotFound(from.to_string()));
     }
     let dst = snapshots_dir.join(to);
-    let aside = snapshots_dir.join(format!("{to}.replaced{STAGING_SUFFIX}"));
+    let aside = snapshots_dir.join(format!("{to}{REPLACED_SUFFIX}"));
     if aside.exists() {
         fs::remove_dir_all(&aside)?;
     }
@@ -295,6 +301,12 @@ pub fn link_snapshot_runs_replacing(
         }
     }
     Ok(metadata)
+}
+
+/// Whether run `run_id` has the same three files in both directories.
+pub(crate) fn same_run_files(a: &Path, b: &Path, run_id: u64) -> bool {
+    let (a, b) = (run_file_paths(a, run_id), run_file_paths(b, run_id));
+    a.iter().zip(&b).all(|(a, b)| same_file(a, b))
 }
 
 #[cfg(unix)]
