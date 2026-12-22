@@ -14266,6 +14266,8 @@ mod opcert_startup_tests;
 #[cfg(test)]
 mod pulser_wire_tests;
 #[cfg(test)]
+mod required_signer_form_tests;
+#[cfg(test)]
 mod restart_rollback_tests;
 #[cfg(test)]
 mod rollback_window_tests;
