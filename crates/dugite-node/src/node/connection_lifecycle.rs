@@ -1624,6 +1624,10 @@ pub struct ConnectionLifecycleManager {
     /// reputation-only.
     peer_failure_tx: mpsc::Sender<(SocketAddr, PeerFailureKind)>,
 
+    /// Signalled when a registered connection's mux ends. See
+    /// [`Self::connection_died`].
+    connection_died: Arc<tokio::sync::Notify>,
+
     /// Channel for KeepAlive tasks to report per-pong RTT measurements.
     ///
     /// Each successful KeepAlive pong sends `(peer_addr, rtt_ms)` here so the
@@ -1838,6 +1842,7 @@ impl ConnectionLifecycleManager {
             metrics,
             mempool,
             peer_failure_tx,
+            connection_died: Arc::new(tokio::sync::Notify::new()),
             keepalive_rtt_tx,
             gsm_event_tx,
             peer_registry,
@@ -2693,6 +2698,13 @@ impl ConnectionLifecycleManager {
             self.clean_ends.remove(&addr);
             self.end_peer(addr, by_governor, peer_manager).await;
         }
+    }
+
+    /// Signalled as soon as a registered connection's mux ends, whatever ended
+    /// it: the run loop then calls [`Self::cleanup_dead_connections`] at once
+    /// instead of at its next sweep.
+    pub fn connection_died(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.connection_died)
     }
 
     /// Remove dead connections whose mux has terminated.
@@ -10220,5 +10232,80 @@ mod blockfetch_leftover_tests {
         );
         assert!(validator.0.lock().unwrap().is_empty(), "never validated");
         assert!(!mempool.contains(&tx.hash));
+    }
+}
+
+#[cfg(test)]
+mod redial_tests {
+    use super::*;
+    use crate::node::bind_n2n_listener;
+    use crate::node::networking::PeerManagerConfig;
+
+    const MAGIC: u64 = 764_824_073;
+
+    /// After we demote a peer to cold, we do not dial it again until the old
+    /// connection is closed and `TimeWaitTimeout` (60 s) has passed:
+    /// `releaseOutboundConnection` leaves it in `TerminatingState`
+    /// (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L2022), its
+    /// cleanup closes the socket and then sleeps `timeWaitTimeout` (L668), and
+    /// `acquireOutboundConnection` retries in that state (L1379).
+    ///
+    /// With a client that ignores its stop signal the close itself takes
+    /// PROTOCOL_SHUTDOWN_TIMEOUT, and the old connection holds the address
+    /// pair for that long.
+    #[tokio::test]
+    async fn a_redial_waits_out_the_time_wait_of_our_own_demotion() {
+        for stubborn in [false, true] {
+            let (mut lc, mut pm, remote, _accepted) = connected(stubborn).await;
+            let addr = remote.local_addr().unwrap();
+            lc.demote_to_cold(addr, &mut pm).await.unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            lc.spawn_connect(addr, false, tx);
+            tokio::select! {
+                _ = rx.recv() => panic!("the dial ended early, stubborn={stubborn}"),
+                _ = remote.accept() => panic!("dialled early, stubborn={stubborn}"),
+                () = tokio::time::sleep(Duration::from_secs(7)) => {}
+            }
+        }
+    }
+
+    /// Our node, warm on a connection to a remote that accepts by hand.
+    async fn connected(
+        stubborn: bool,
+    ) -> (
+        ConnectionLifecycleManager,
+        NodePeerManager,
+        tokio::net::TcpListener,
+        PeerConnection,
+    ) {
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ours = bind_n2n_listener(loopback).unwrap().local_addr().unwrap();
+        let remote = bind_n2n_listener(loopback).unwrap();
+        let addr = remote.local_addr().unwrap();
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        lc.set_local_listen_addr(ours);
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+
+        let dial = PeerConnection::connect(addr, MAGIC, false, false, None, Some(ours));
+        let (conn, accepted) = tokio::join!(dial, accept(&remote));
+        let mut conn = conn.unwrap();
+        if stubborn {
+            conn.start_warm_protocols(Box::new(|_ch, _stop| Box::pin(std::future::pending())))
+                .unwrap();
+        }
+        let cid = ConnectionId {
+            local: conn.local_addr,
+            remote: addr,
+        };
+        pm.peer_connected(&addr, ConnectionDirection::Outbound);
+        lc.connections.insert(cid, conn);
+        (lc, pm, remote, accepted)
+    }
+
+    async fn accept(remote: &tokio::net::TcpListener) -> PeerConnection {
+        let (stream, peer) = remote.accept().await.unwrap();
+        PeerConnection::accept(stream, peer, MAGIC, false, false)
+            .await
+            .unwrap()
     }
 }

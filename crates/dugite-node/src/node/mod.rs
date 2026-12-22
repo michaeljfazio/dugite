@@ -555,6 +555,13 @@ fn bind_n2n_listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListene
     tokio::net::TcpListener::from_std(std_listener)
 }
 
+/// Accept one N2N connection.
+async fn accept_n2n(
+    listener: &tokio::net::TcpListener,
+) -> std::io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    listener.accept().await
+}
+
 /// Count a failed connect against `addr`, unless the peer dialled us first: its
 /// connection then holds the address pair, and serves as the peer's.
 fn charge_failed_connect(
@@ -6124,7 +6131,7 @@ impl Node {
                 // is enforced via the shared ConnectionManager (n2n_conn_mgr).
                 loop {
                     tokio::select! {
-                        accept_result = accept_failures.pause_before(tcp_listener.accept()) => {
+                        accept_result = accept_failures.pause_before(accept_n2n(&tcp_listener)) => {
                             match accept_result {
                                 Ok((stream, peer_addr)) => {
                                     // G1 (#547): per-IP sliding-window rate limit
@@ -14662,6 +14669,8 @@ mod checkpoint_tests;
 mod chunk_replay_start_tests;
 #[cfg(test)]
 mod clean_exit_tests;
+#[cfg(test)]
+mod client_error_tests;
 #[cfg(test)]
 mod clock_and_genesis_wiring_tests;
 #[cfg(test)]
