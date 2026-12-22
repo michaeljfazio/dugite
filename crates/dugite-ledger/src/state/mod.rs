@@ -94,7 +94,7 @@ use imbl::OrdSet as ImblOrdSet;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use tracing::{debug, info, trace};
+use tracing::{debug, info, trace, warn};
 
 /// Total ADA supply (45 billion ADA = 45 * 10^15 lovelace)
 pub const MAX_LOVELACE_SUPPLY: u64 = 45_000_000_000_000_000;
@@ -3753,6 +3753,39 @@ impl LedgerState {
             .stake_key_deposits
             .entry(stake_credential)
             .or_insert(key_deposit);
+    }
+
+    /// Apply one entry of the Conway genesis `delegs`: `processDelegation` (cardano-ledger
+    /// 8af7a3a915, `Conway/Rules/Deleg.hs` L308-380) on the state the Shelley genesis staking
+    /// and the genesis DReps left.
+    ///
+    /// It changes an existing account only. A credential without one gets none, but a
+    /// registered DRep it names still lists it (`isNothing mAccountState`).
+    pub fn seed_genesis_conway_delegation(
+        &mut self,
+        credential: &Credential,
+        pool_id: Option<Hash28>,
+        drep: Option<&DRep>,
+    ) {
+        let key = credential.to_typed_hash32();
+        let governance = Arc::make_mut(&mut self.gov.governance);
+        if self.certs.reward_accounts.contains_key(&key) {
+            if let Some(pool_id) = pool_id {
+                self.certs.delegations.insert(key, pool_id);
+            }
+            if let Some(drep) = drep {
+                governance::delegate_vote(false, key, drep, governance);
+            }
+            return;
+        }
+        warn!(
+            credential = %key.to_hex(),
+            "The Conway genesis delegates a credential that has no stake account"
+        );
+        let target = drep.and_then(|d| d.credential_hash32());
+        if let Some(drep) = target.and_then(|t| governance.dreps.get_mut(&t)) {
+            drep.delegs.insert(key);
+        }
     }
 
     /// Finalize genesis state for cold-start block production.

@@ -20911,7 +20911,7 @@ fn adopting_a_snapshot_applies_the_whole_genesis_configuration() {
     config.network_magic = 7;
     config.hard_fork_triggers = [(Era::Conway, 3)].into_iter().collect();
     config.conway_genesis_init = Some(crate::eras::ConwayGenesisInit {
-        initial_dreps: vec![(Hash28::from_bytes([0x09; 28]), 5)],
+        committee_members: vec![([0x09; 32], 5)],
         ..Default::default()
     });
     config.genesis_hash = Some(Hash32::from_bytes([0x0a; 32]));
@@ -20945,7 +20945,7 @@ fn adopting_a_snapshot_applies_the_whole_genesis_configuration() {
     assert_eq!(
         node.conway_genesis_init
             .as_ref()
-            .map(|c| c.initial_dreps.len()),
+            .map(|c| c.committee_members.len()),
         Some(1)
     );
     assert!(

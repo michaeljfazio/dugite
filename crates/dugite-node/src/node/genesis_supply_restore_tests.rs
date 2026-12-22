@@ -52,7 +52,15 @@ fn config_for(g: &ShelleyGenesis) -> dugite_ledger::GenesisConfig {
 /// The ledger at genesis, through the production genesis start.
 fn boot(g: &ShelleyGenesis) -> LedgerState {
     let params = params_for(g);
-    Node::init_fresh_ledger(&params, &params, Some(g), &config_for(g), &[], None)
+    Node::init_fresh_ledger(
+        &params,
+        &params,
+        Some(g),
+        &config_for(g),
+        &[],
+        None,
+        &Default::default(),
+    )
 }
 
 /// A restart from the snapshot the node wrote: the snapshot file loaded, then the fixup

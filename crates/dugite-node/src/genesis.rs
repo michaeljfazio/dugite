@@ -1,15 +1,16 @@
 use anyhow::{Context, Result};
 use dugite_ledger::SlotConfig;
+use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::GenesisSlotLength;
-use dugite_primitives::transaction::Rational;
+use dugite_primitives::transaction::{DRep, Rational};
 use dugite_primitives::value::Lovelace;
 use num_bigint::{BigInt, BigUint};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 // ──────────────────────────────────────────────────────────────────────────
 // Byron genesis
@@ -584,6 +585,10 @@ impl<K, V> Default for ListMap<K, V> {
 }
 
 impl<K, V> ListMap<K, V> {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -1484,15 +1489,14 @@ impl<'de, K: GenesisKey, V: Deserialize<'de>> Deserialize<'de> for FileOrder<K, 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AlonzoGenesis {
-    pub lovelace_per_u_tx_o_word: Option<u64>,
+    pub lovelace_per_u_tx_o_word: u64,
     pub execution_prices: AlonzoExPrices,
     pub max_tx_ex_units: AlonzoExUnits,
     pub max_block_ex_units: AlonzoExUnits,
     pub max_value_size: u64,
     pub collateral_percentage: u64,
     pub max_collateral_inputs: u64,
-    #[serde(default)]
-    pub cost_models: HashMap<String, serde_json::Value>,
+    pub cost_models: AlonzoCostModels,
     /// Haskell `agExtraConfig :: StrictMaybe AlonzoExtraConfig` (#1046).
     ///
     /// Written by `cardano-cli ... create-testnet-data`, absent from
@@ -1511,7 +1515,140 @@ pub struct AlonzoGenesis {
 #[serde(rename_all = "camelCase")]
 pub struct AlonzoExtraConfig {
     #[serde(default)]
-    pub cost_models: HashMap<String, serde_json::Value>,
+    pub cost_models: InjectedCostModels,
+}
+
+/// The Alonzo genesis `costModels`: a PlutusV1 model and nothing else.
+///
+/// cardano-ledger 95b369053fd3, `Alonzo/Genesis.hs` L227 and L235-237:
+///
+/// ```haskell
+/// cms <- parseCostModels False [PlutusV1] =<< o .: "costModels"
+/// ...
+///   case Map.toList (costModelsValid cms) of
+///     [] -> fail "Expected \"PlutusV1\" cost model to be supplied"
+/// ```
+///
+/// `parseCostModels False [PlutusV1]` (`Plutus/CostModels.hs` L207-237) looks up the
+/// `PlutusV1` key only: a model under any other language is not read, and does not reach the
+/// protocol parameters. The model must have exactly the 166 parameters PlutusV1 started with
+/// (`guardNumberOfParameters`, L260-269).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(try_from = "RawCostModels")]
+pub struct AlonzoCostModels {
+    pub plutus_v1: Vec<i64>,
+}
+
+/// `extraConfig.costModels`: `parseCostModels True []` (`Alonzo/Genesis.hs` L110-114), so any
+/// language may be there and an array may have any length.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(try_from = "Option<RawCostModels>")]
+pub struct InjectedCostModels {
+    pub plutus_v1: Option<Vec<i64>>,
+    pub plutus_v2: Option<Vec<i64>>,
+    pub plutus_v3: Option<Vec<i64>>,
+}
+
+/// One `Object`-or-`Array` cost model per language key; every other key is ignored, as
+/// `o .:? fromString (show lang)` never asks for it.
+#[derive(Deserialize)]
+struct RawCostModels {
+    #[serde(rename = "PlutusV1")]
+    plutus_v1: Option<RawCostModel>,
+    #[serde(rename = "PlutusV2")]
+    plutus_v2: Option<serde_json::Value>,
+    #[serde(rename = "PlutusV3")]
+    plutus_v3: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "expected an array or an object of integers")]
+enum RawCostModel {
+    Array(Vec<i64>),
+    Object(BTreeMap<String, i64>),
+}
+
+/// The PlutusV1 parameter names of an Alonzo genesis file, one per line, in the order of the
+/// `ParamName` enumeration (`plutusV1ParamNames`, `Plutus/CostModels.hs` L311-324), which for
+/// these names is the alphabetical one.
+const PLUTUS_V1_PARAM_NAMES: &str = include_str!("plutus_v1_genesis_param_names.txt");
+const PLUTUS_V1_INIT_PARAM_COUNT: usize = 166;
+const PLUTUS_V3_INIT_PARAM_COUNT: usize = 251;
+
+impl RawCostModel {
+    fn len(&self) -> usize {
+        match self {
+            RawCostModel::Array(a) => a.len(),
+            RawCostModel::Object(o) => o.len(),
+        }
+    }
+
+    /// The parameters in `ParamName` order. An object must name each of them
+    /// (`costModelFromMap`, L271-281).
+    fn into_plutus_v1(self) -> std::result::Result<Vec<i64>, String> {
+        match self {
+            RawCostModel::Array(costs) => Ok(costs),
+            RawCostModel::Object(named) => PLUTUS_V1_PARAM_NAMES
+                .lines()
+                .map(|name| {
+                    named.get(name).copied().ok_or_else(|| {
+                        format!("PlutusV1: parameter name missing from cost model: {name:?}")
+                    })
+                })
+                .collect(),
+        }
+    }
+}
+
+impl TryFrom<RawCostModels> for AlonzoCostModels {
+    type Error = String;
+
+    fn try_from(raw: RawCostModels) -> std::result::Result<Self, String> {
+        let v1 = raw
+            .plutus_v1
+            .ok_or("costModels: expected \"PlutusV1\" cost model to be supplied")?;
+        check_param_count("PlutusV1", v1.len(), PLUTUS_V1_INIT_PARAM_COUNT)?;
+        Ok(AlonzoCostModels {
+            plutus_v1: v1.into_plutus_v1()?,
+        })
+    }
+}
+
+impl TryFrom<Option<RawCostModels>> for InjectedCostModels {
+    type Error = String;
+
+    fn try_from(raw: Option<RawCostModels>) -> std::result::Result<Self, String> {
+        let Some(raw) = raw else {
+            return Ok(Self::default());
+        };
+        // Haskell also takes an object of parameter names here. cardano-cli writes arrays,
+        // and the PlutusV2/V3 name order is not known to this parser, so an object is
+        // refused rather than read in a wrong order.
+        let array = |lang: &str, value: Option<serde_json::Value>| {
+            value
+                .map(|v| {
+                    serde_json::from_value::<Vec<i64>>(v).map_err(|e| {
+                        format!("extraConfig.costModels.{lang}: expected an array of integers: {e}")
+                    })
+                })
+                .transpose()
+        };
+        Ok(InjectedCostModels {
+            plutus_v1: raw.plutus_v1.map(|m| m.into_plutus_v1()).transpose()?,
+            plutus_v2: array("PlutusV2", raw.plutus_v2)?,
+            plutus_v3: array("PlutusV3", raw.plutus_v3)?,
+        })
+    }
+}
+
+/// `guardNumberOfParameters` (`Plutus/CostModels.hs` L260-269).
+fn check_param_count(lang: &str, got: usize, want: usize) -> std::result::Result<(), String> {
+    if got == want {
+        return Ok(());
+    }
+    Err(format!(
+        "{lang}: number of parameters supplied {got} does not match the expected number of {want}"
+    ))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1683,13 +1820,6 @@ where
     D: serde::Deserializer<'de>,
 {
     de_ratio(d, "activeSlotsCoeff", RatioBounds::PositiveUnit)
-}
-
-fn zero_ratio() -> AlonzoRational {
-    AlonzoRational {
-        numerator: 0,
-        denominator: 1,
-    }
 }
 
 impl TryFrom<Box<serde_json::value::RawValue>> for AlonzoRational {
@@ -2015,60 +2145,32 @@ impl AlonzoGenesis {
         params.max_collateral_inputs = self.max_collateral_inputs;
 
         // UTxO cost
-        if let Some(lovelace_per_word) = self.lovelace_per_u_tx_o_word {
-            // Convert lovelacePerUTxOWord -> adaPerUTxOByte using the exact
-            // formula from cardano-ledger's Babbage translation:
-            //
-            //   coinsPerUTxOWordToCoinsPerUTxOByte (CoinPerWord (Coin c)) =
-            //       CoinPerByte (CompactCoin (fromIntegral (c `div` 8)))
-            //
-            // ref: eras/babbage/impl/src/Cardano/Ledger/Babbage/PParams.hs
-            //      (function `coinsPerUTxOWordToCoinsPerUTxOByte`)
-            //
-            // This is the canonical Haskell-side conversion, not an
-            // approximation — the Alonzo genesis value is denominated in
-            // lovelace per 8-byte word and Babbage exposes the per-byte rate
-            // by integer division.  Babbage+ chains override this via a
-            // protocol-parameter update before any UTxO costs are checked
-            // against it, so the (rare, single-lovelace) rounding loss from
-            // integer division is unobservable at consensus level.
-            params.ada_per_utxo_byte = Lovelace(lovelace_per_word / 8);
-            // Preserve the exact word-denominated value too (issue #919):
-            // Alonzo's own `utxoEntrySize * coinsPerUTxOWord` minimum-UTxO
-            // formula needs the LOSSLESS word value, not the lossy `/8`
-            // byte-denominated derivation above (which is Babbage/Conway's
-            // formula and must never be applied while PV <= 6 is in force).
-            params.coins_per_utxo_word = Lovelace(lovelace_per_word);
-        }
+        let lovelace_per_word = self.lovelace_per_u_tx_o_word;
+        // Convert lovelacePerUTxOWord -> adaPerUTxOByte using the exact
+        // formula from cardano-ledger's Babbage translation:
+        //
+        //   coinsPerUTxOWordToCoinsPerUTxOByte (CoinPerWord (Coin c)) =
+        //       CoinPerByte (CompactCoin (fromIntegral (c `div` 8)))
+        //
+        // ref: eras/babbage/impl/src/Cardano/Ledger/Babbage/PParams.hs
+        //      (function `coinsPerUTxOWordToCoinsPerUTxOByte`)
+        //
+        // This is the canonical Haskell-side conversion, not an
+        // approximation — the Alonzo genesis value is denominated in
+        // lovelace per 8-byte word and Babbage exposes the per-byte rate
+        // by integer division.  Babbage+ chains override this via a
+        // protocol-parameter update before any UTxO costs are checked
+        // against it, so the (rare, single-lovelace) rounding loss from
+        // integer division is unobservable at consensus level.
+        params.ada_per_utxo_byte = Lovelace(lovelace_per_word / 8);
+        // Preserve the exact word-denominated value too (issue #919):
+        // Alonzo's own `utxoEntrySize * coinsPerUTxOWord` minimum-UTxO
+        // formula needs the LOSSLESS word value, not the lossy `/8`
+        // byte-denominated derivation above (which is Babbage/Conway's
+        // formula and must never be applied while PV <= 6 is in force).
+        params.coins_per_utxo_word = Lovelace(lovelace_per_word);
 
-        // Cost models
-        if let Some(v1_value) = self.cost_models.get("PlutusV1") {
-            if let Some(costs) = parse_cost_model(v1_value) {
-                debug!(count = costs.len(), "Loaded PlutusV1 cost model");
-                params.cost_models.plutus_v1 = Some(costs);
-            } else {
-                warn!(
-                    "Alonzo genesis PlutusV1 cost model could not be parsed: PlutusV1 has no \
-                     cost model, and a block that runs a PlutusV1 script is refused with NoCostModel"
-                );
-            }
-        }
-        if let Some(v2_value) = self.cost_models.get("PlutusV2") {
-            if let Some(costs) = parse_cost_model(v2_value) {
-                debug!(count = costs.len(), "Loaded PlutusV2 cost model");
-                params.cost_models.plutus_v2 = Some(costs);
-            }
-        }
-        // PlutusV3 may also appear in Alonzo genesis on newer testnets
-        if let Some(v3_value) = self.cost_models.get("PlutusV3") {
-            if let Some(costs) = parse_cost_model(v3_value) {
-                debug!(
-                    count = costs.len(),
-                    "Loaded PlutusV3 cost model from Alonzo genesis"
-                );
-                params.cost_models.plutus_v3 = Some(costs);
-            }
-        }
+        params.cost_models.plutus_v1 = Some(self.cost_models.plutus_v1.clone());
     }
 
     /// Apply `extraConfig.costModels` — Haskell `alonzoInjectCostModels` /
@@ -2122,84 +2224,33 @@ impl AlonzoGenesis {
         let Some(extra) = self.extra_config.as_ref() else {
             return;
         };
-        for (lang, value) in extra.cost_models.iter() {
-            let Some(costs) = parse_cost_model(value) else {
-                warn!(
-                    lang = %lang,
-                    "Alonzo genesis extraConfig.costModels entry could not be parsed — ignoring"
+        let injected = &extra.cost_models;
+        for (lang, from, to) in [
+            (
+                "PlutusV1",
+                &injected.plutus_v1,
+                &mut params.cost_models.plutus_v1,
+            ),
+            (
+                "PlutusV2",
+                &injected.plutus_v2,
+                &mut params.cost_models.plutus_v2,
+            ),
+            (
+                "PlutusV3",
+                &injected.plutus_v3,
+                &mut params.cost_models.plutus_v3,
+            ),
+        ] {
+            if let Some(costs) = from {
+                *to = Some(costs.clone());
+                debug!(
+                    lang,
+                    count = costs.len(),
+                    "Applied cost model from Alonzo genesis extraConfig (curPParams only)"
                 );
-                continue;
-            };
-            let count = costs.len();
-            match lang.as_str() {
-                "PlutusV1" => params.cost_models.plutus_v1 = Some(costs),
-                "PlutusV2" => params.cost_models.plutus_v2 = Some(costs),
-                "PlutusV3" => params.cost_models.plutus_v3 = Some(costs),
-                other => {
-                    warn!(
-                        lang = %other,
-                        "Alonzo genesis extraConfig.costModels names an unknown Plutus \
-                         language — ignoring"
-                    );
-                    continue;
-                }
-            }
-            debug!(
-                lang = %lang,
-                count,
-                "Applied cost model from Alonzo genesis extraConfig (Haskell \
-                 alonzoInjectCostModels — curPParams only)"
-            );
-        }
-    }
-}
-
-/// Parse a cost model from JSON.
-///
-/// Cost models come in several formats:
-/// - Array of integers: `[val1, val2, ...]`
-/// - Indexed map: `{"key-0": val, "key-1": val, ...}` (Conway genesis)
-/// - Named map: `{"paramName": val, ...}` (Alonzo genesis) — sorted alphabetically
-fn parse_cost_model(value: &serde_json::Value) -> Option<Vec<i64>> {
-    match value {
-        serde_json::Value::Array(arr) => {
-            let costs: Vec<i64> = arr.iter().filter_map(|v| v.as_i64()).collect();
-            if costs.len() == arr.len() {
-                Some(costs)
-            } else {
-                None
             }
         }
-        serde_json::Value::Object(map) => {
-            if map.is_empty() {
-                return None;
-            }
-            // Check if keys are "key-N" format (indexed)
-            // Safety: map.is_empty() is checked above, so .next() always returns Some
-            let first_key = map.keys().next().expect("map is non-empty (checked above)");
-            if first_key.starts_with("key-") {
-                let mut indexed: Vec<(usize, i64)> = Vec::new();
-                for (k, v) in map {
-                    if let Some(idx) = k.strip_prefix("key-").and_then(|s| s.parse::<usize>().ok())
-                    {
-                        if let Some(val) = v.as_i64() {
-                            indexed.push((idx, val));
-                        }
-                    }
-                }
-                indexed.sort_by_key(|(idx, _)| *idx);
-                Some(indexed.into_iter().map(|(_, v)| v).collect())
-            } else {
-                // Named parameters (Alonzo genesis format) — sort alphabetically
-                let mut named: Vec<(&String, i64)> = map
-                    .iter()
-                    .filter_map(|(k, v)| v.as_i64().map(|val| (k, val)))
-                    .collect();
-                named.sort_by_key(|(k, _)| k.to_owned());
-                Some(named.into_iter().map(|(_, v)| v).collect())
-            }
-        }
-        _ => None,
     }
 }
 
@@ -2207,22 +2258,117 @@ fn parse_cost_model(value: &serde_json::Value) -> Option<Vec<i64>> {
 // Conway genesis
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Constitution section of the Conway genesis file.
+/// The Conway genesis constitution: `anchor` required, `script` optional (cardano-ledger
+/// 95b369053fd3, `Conway/Governance/Procedures.hs` L1025-1029).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct ConwayGenesisConstitution {
     pub anchor: ConwayGenesisAnchor,
-    /// Hex-encoded guardrail script hash (optional).
+    /// The guardrail script hash.
     #[serde(default)]
-    pub script: Option<String>,
+    pub script: Option<Hash28>,
 }
 
-/// Anchor embedded in the Conway genesis constitution section.
+/// `FromJSON Anchor` (`BaseTypes.hs` L1020-1024): both fields required.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ConwayGenesisAnchor {
     pub url: String,
     #[serde(rename = "dataHash")]
-    pub data_hash: String,
+    pub data_hash: Hash32,
+}
+
+impl ConwayGenesisAnchor {
+    pub fn to_ledger(&self) -> dugite_primitives::transaction::Anchor {
+        dugite_primitives::transaction::Anchor {
+            url: self.url.clone(),
+            data_hash: self.data_hash,
+        }
+    }
+}
+
+/// `parseCredential` (`Credential.hs` L170-189): `scriptHash-<hex>` or `keyHash-<hex>`, the
+/// hex being exactly 28 bytes.
+impl GenesisKey for Credential {
+    fn from_key(key: &str) -> std::result::Result<Self, String> {
+        let (credential, hash): (fn(Hash28) -> Credential, _) = match key.split_once('-') {
+            Some(("scriptHash", hash)) => (Credential::Script, hash),
+            Some(("keyHash", hash)) => (Credential::VerificationKey, hash),
+            _ => return Err(format!("invalid credential: {key:?}")),
+        };
+        Hash28::from_hex(hash)
+            .map(credential)
+            .map_err(|e| format!("invalid hash {hash:?}: {e}"))
+    }
+}
+
+/// A genesis DRep: `FromJSON DRepState` (`DRep.hs` L213-221). `expiry` and `deposit` are
+/// required, `anchor` is not, and any `delegators` are ignored.
+#[derive(Debug, Clone, Deserialize)]
+pub struct GenesisDRepState {
+    pub expiry: u64,
+    #[serde(default)]
+    pub anchor: Option<ConwayGenesisAnchor>,
+    pub deposit: u64,
+}
+
+/// The part of `ConwayExtraConfig` (`Conway/Genesis.hs` L99-103) dugite injects.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ConwayExtraConfig {
+    #[serde(default, rename = "initialDReps")]
+    pub initial_dreps: Option<InjectionData<Credential, GenesisDRepState>>,
+    #[serde(default)]
+    pub delegs: Option<InjectionData<Credential, GenesisDelegatee>>,
+}
+
+/// The value of a `delegs` entry (cardano-ledger 8af7a3a915, `Conway/TxCert.hs` L401-409): a
+/// `poolId`, a `dRep` or both; an object with neither is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawDelegatee")]
+pub struct GenesisDelegatee {
+    pub pool_id: Option<Hash28>,
+    pub drep: Option<DRep>,
+}
+
+#[derive(Deserialize)]
+struct RawDelegatee {
+    #[serde(default, rename = "poolId")]
+    pool_id: Option<Hash28>,
+    #[serde(default, rename = "dRep")]
+    drep: Option<String>,
+}
+
+impl TryFrom<RawDelegatee> for GenesisDelegatee {
+    type Error = String;
+
+    fn try_from(raw: RawDelegatee) -> std::result::Result<Self, String> {
+        if raw.pool_id.is_none() && raw.drep.is_none() {
+            return Err("Object does not contain a dRep or a poolId field".into());
+        }
+        Ok(GenesisDelegatee {
+            pool_id: raw.pool_id,
+            drep: raw.drep.as_deref().map(parse_drep).transpose()?,
+        })
+    }
+}
+
+/// `parseDRep` (`DRep.hs` L148-155): `drep-alwaysAbstain`, `drep-alwaysNoConfidence`,
+/// `drep-keyHash-<hex>` or `drep-scriptHash-<hex>`.
+fn parse_drep(text: &str) -> std::result::Result<DRep, String> {
+    match text.split_once('-') {
+        Some(("drep", "alwaysAbstain")) => Ok(DRep::Abstain),
+        Some(("drep", "alwaysNoConfidence")) => Ok(DRep::NoConfidence),
+        Some(("drep", credential)) => Ok(match Credential::from_key(credential)? {
+            Credential::VerificationKey(hash) => DRep::KeyHash(hash.to_hash32_padded()),
+            Credential::Script(hash) => DRep::ScriptHash(hash),
+        }),
+        _ => Err(format!("Invalid DRep: {text:?}")),
+    }
+}
+
+/// What a Conway genesis injects into a chain that starts in Conway.
+#[derive(Debug, Clone, Default)]
+pub struct ConwayInjection {
+    pub initial_dreps: ListMap<Credential, GenesisDRepState>,
+    pub delegs: ListMap<Credential, GenesisDelegatee>,
 }
 
 /// Conway genesis configuration (compatible with cardano-node conway-genesis.json)
@@ -2243,62 +2389,56 @@ pub struct ConwayGenesis {
     /// `ucppMinFeeRefScriptCostPerByte :: NonNegativeInterval` (cardano-ledger 95b369053fd3,
     /// `Conway/PParams.hs` L756, read by `o .: "minFeeRefScriptCostPerByte"` L1095): any exact
     /// decimal or `{numerator, denominator}` Word64 ratio, not only an integer.
-    #[serde(default, deserialize_with = "de_min_fee_ref_script_cost_per_byte")]
-    pub min_fee_ref_script_cost_per_byte: Option<AlonzoRational>,
-    #[serde(default)]
-    pub plutus_v3_cost_model: Option<Vec<i64>>,
-    #[serde(default)]
-    pub constitution: Option<ConwayGenesisConstitution>,
-    /// `initialDReps` is kept as a raw `serde_json::Value` because the schema
-    /// varies across networks; `initial_dreps_as_entries()` extracts typed
-    /// entries defensively.
+    #[serde(deserialize_with = "de_min_fee_ref_script_cost_per_byte")]
+    pub min_fee_ref_script_cost_per_byte: AlonzoRational,
+    /// `parseCostModelAsArray False PlutusV3` (`Conway/PParams.hs` L1096): an array of exactly
+    /// 251 integers.
+    #[serde(deserialize_with = "de_plutus_v3_cost_model")]
+    pub plutus_v3_cost_model: Vec<i64>,
+    pub constitution: ConwayGenesisConstitution,
     #[serde(default, rename = "initialDReps")]
-    pub initial_dreps: serde_json::Value,
-    #[serde(default, deserialize_with = "de_committee")]
-    pub committee: Option<GenesisCommittee>,
+    pub initial_dreps: ListMap<Credential, GenesisDRepState>,
+    #[serde(default)]
+    pub delegs: ListMap<Credential, GenesisDelegatee>,
+    pub committee: GenesisCommittee,
+    #[serde(default)]
+    pub extra_config: Option<ConwayExtraConfig>,
 }
 
-/// The genesis `committee` object. `members` stays a `serde_json::Value` (credential keys and
-/// epoch numbers, which are integers); `threshold` is `committeeThreshold :: UnitInterval`
-/// (cardano-ledger 95b369053fd3, `Conway/Governance/Procedures.hs` L613-618, read by
-/// `o .: "threshold"` L656-662), parsed from the exact JSON text.
-#[derive(Debug, Clone)]
+/// The genesis `committee` object: `members` and `threshold`, both required (cardano-ledger
+/// 95b369053fd3, `Conway/Governance/Procedures.hs` L656-662). `threshold` is a `UnitInterval`,
+/// parsed from the exact JSON text.
+#[derive(Debug, Clone, Deserialize)]
 pub struct GenesisCommittee {
-    members: serde_json::Value,
-    threshold: Option<AlonzoRational>,
+    pub members: ListMap<Credential, u64>,
+    #[serde(deserialize_with = "de_committee_threshold")]
+    pub threshold: AlonzoRational,
 }
 
 fn de_min_fee_ref_script_cost_per_byte<'de, D>(
     d: D,
-) -> std::result::Result<Option<AlonzoRational>, D::Error>
+) -> std::result::Result<AlonzoRational, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    de_ratio(d, "minFeeRefScriptCostPerByte", RatioBounds::NonNegative).map(Some)
+    de_ratio(d, "minFeeRefScriptCostPerByte", RatioBounds::NonNegative)
 }
 
-fn de_committee<'de, D>(d: D) -> std::result::Result<Option<GenesisCommittee>, D::Error>
+fn de_committee_threshold<'de, D>(d: D) -> std::result::Result<AlonzoRational, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    let raw = Option::<Box<serde_json::value::RawValue>>::deserialize(d)?;
-    let Some(raw) = raw else { return Ok(None) };
-    let fields: HashMap<String, Box<serde_json::value::RawValue>> = serde_json::from_str(raw.get())
-        .map_err(|e| serde::de::Error::custom(format!("committee: {e}")))?;
-    let threshold = match fields.get("threshold") {
-        Some(t) => Some(
-            parse_bounded_ratio_word64(t.get(), RatioBounds::Unit)
-                .map_err(|e| serde::de::Error::custom(format!("committee.threshold: {e}")))?,
-        ),
-        None => None,
-    };
-    let members = fields
-        .get("members")
-        .map(|m| serde_json::from_str(m.get()))
-        .transpose()
-        .map_err(|e| serde::de::Error::custom(format!("committee.members: {e}")))?
-        .unwrap_or(serde_json::Value::Null);
-    Ok(Some(GenesisCommittee { members, threshold }))
+    de_ratio(d, "committee.threshold", RatioBounds::Unit)
+}
+
+fn de_plutus_v3_cost_model<'de, D>(d: D) -> std::result::Result<Vec<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let costs = Vec::<i64>::deserialize(d)?;
+    check_param_count("PlutusV3", costs.len(), PLUTUS_V3_INIT_PARAM_COUNT)
+        .map_err(serde::de::Error::custom)?;
+    Ok(costs)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -2312,7 +2452,7 @@ pub struct PoolVotingThresholds {
     pub hard_fork_initiation: AlonzoRational,
     #[serde(deserialize_with = "de_pvt_motion_no_confidence")]
     pub motion_no_confidence: AlonzoRational,
-    #[serde(default = "zero_ratio", deserialize_with = "de_pvt_pp_security_group")]
+    #[serde(deserialize_with = "de_pvt_pp_security_group")]
     pub pp_security_group: AlonzoRational,
 }
 
@@ -2329,13 +2469,13 @@ pub struct DRepVotingThresholds {
     pub update_to_constitution: AlonzoRational,
     #[serde(deserialize_with = "de_dvt_hard_fork_initiation")]
     pub hard_fork_initiation: AlonzoRational,
-    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_network_group")]
+    #[serde(deserialize_with = "de_dvt_pp_network_group")]
     pub pp_network_group: AlonzoRational,
-    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_economic_group")]
+    #[serde(deserialize_with = "de_dvt_pp_economic_group")]
     pub pp_economic_group: AlonzoRational,
-    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_technical_group")]
+    #[serde(deserialize_with = "de_dvt_pp_technical_group")]
     pub pp_technical_group: AlonzoRational,
-    #[serde(default = "zero_ratio", deserialize_with = "de_dvt_pp_gov_group")]
+    #[serde(deserialize_with = "de_dvt_pp_gov_group")]
     pub pp_gov_group: AlonzoRational,
     #[serde(deserialize_with = "de_dvt_treasury_withdrawal")]
     pub treasury_withdrawal: AlonzoRational,
@@ -2398,9 +2538,8 @@ impl ConwayGenesis {
         params.dvt_pp_technical_group = dvt.pp_technical_group.to_rational();
         params.dvt_pp_gov_group = dvt.pp_gov_group.to_rational();
 
-        if let Some(cost) = &self.min_fee_ref_script_cost_per_byte {
-            params.min_fee_ref_script_cost_per_byte = cost.to_rational();
-        }
+        params.min_fee_ref_script_cost_per_byte =
+            self.min_fee_ref_script_cost_per_byte.to_rational();
 
         // PlutusV3 cost model from Conway genesis — ONLY when genesis itself
         // declares a Conway-or-later protocol version.
@@ -2441,21 +2580,20 @@ impl ConwayGenesis {
         // Measured across the real files — mainnet 2, preprod 2, preview 6,
         // devnet 10 — so the split lands exactly on the networks that need each
         // branch.
-        if let Some(v3) = &self.plutus_v3_cost_model {
-            if params.protocol_version_major >= CONWAY_PROTOCOL_MAJOR {
-                debug!(
-                    count = v3.len(),
-                    pv = params.protocol_version_major,
-                    "Loaded PlutusV3 cost model from Conway genesis (genesis begins in Conway)"
-                );
-                params.cost_models.plutus_v3 = Some(v3.clone());
-            } else {
-                debug!(
-                    pv = params.protocol_version_major,
-                    "Conway genesis carries a PlutusV3 cost model, but genesis begins \
-                     before Conway — leaving it to the Babbage->Conway translation"
-                );
-            }
+        let v3 = &self.plutus_v3_cost_model;
+        if params.protocol_version_major >= CONWAY_PROTOCOL_MAJOR {
+            debug!(
+                count = v3.len(),
+                pv = params.protocol_version_major,
+                "Loaded PlutusV3 cost model from Conway genesis (genesis begins in Conway)"
+            );
+            params.cost_models.plutus_v3 = Some(v3.clone());
+        } else {
+            debug!(
+                pv = params.protocol_version_major,
+                "Conway genesis carries a PlutusV3 cost model, but genesis begins \
+                 before Conway — leaving it to the Babbage->Conway translation"
+            );
         }
 
         // #1046: NO default PlutusV2 injection.
@@ -2488,96 +2626,100 @@ impl ConwayGenesis {
         params.pvt_pp_security_group = pvt.pp_security_group.to_rational();
     }
 
-    /// Extract the committee quorum threshold from Conway genesis.
-    /// Returns (numerator, denominator) if the committee section has a threshold.
-    pub fn committee_threshold(&self) -> Option<(u64, u64)> {
-        let t = self.committee.as_ref()?.threshold.as_ref()?;
-        Some((t.numerator(), t.denominator()))
+    /// The committee quorum threshold, `(numerator, denominator)`.
+    pub fn committee_threshold(&self) -> (u64, u64) {
+        let t = &self.committee.threshold;
+        (t.numerator(), t.denominator())
     }
 
-    /// Extract committee members from Conway genesis.
-    ///
-    /// Returns a list of (credential_hash_bytes, expiration_epoch) pairs.
-    /// Keys in genesis are formatted as "scriptHash-<hex>" or "keyHash-<hex>".
+    /// The committee members and their expiry epochs. Byte 28 of the key is the credential
+    /// type (`Credential::to_typed_hash32`).
     pub fn committee_members(&self) -> Vec<([u8; 32], u64)> {
-        let committee = match self.committee.as_ref() {
-            Some(c) => c,
-            None => return Vec::new(),
-        };
-        let members = match committee.members.as_object() {
-            Some(m) => m,
-            None => return Vec::new(),
-        };
+        self.committee
+            .members
+            .iter()
+            .map(|(cred, expiry)| (*cred.to_typed_hash32().as_bytes(), *expiry))
+            .collect()
+    }
 
-        let mut result = Vec::new();
-        for (key, expiry) in members {
-            let expiration = match expiry.as_u64() {
-                Some(e) => e,
-                None => continue,
-            };
-            // Parse "scriptHash-<hex>" or "keyHash-<hex>" format
-            let (hex_str, is_script) = if let Some(h) = key.strip_prefix("scriptHash-") {
-                (h, true)
-            } else if let Some(h) = key.strip_prefix("keyHash-") {
-                (h, false)
-            } else {
-                continue;
-            };
-            if let Ok(bytes) = hex::decode(hex_str) {
-                // Committee credentials are 28 bytes; pad to 32 for our Hash32 representation.
-                // Byte 28 encodes the credential type: 0x00=key, 0x01=script
-                // (matching Credential::to_typed_hash32).
-                let mut hash = [0u8; 32];
-                let len = bytes.len().min(28);
-                hash[..len].copy_from_slice(&bytes[..len]);
-                if is_script {
-                    hash[28] = 0x01;
-                }
-                result.push((hash, expiration));
+    pub fn to_ledger_constitution(&self) -> dugite_primitives::transaction::Constitution {
+        dugite_primitives::transaction::Constitution {
+            anchor: self.constitution.anchor.to_ledger(),
+            script_hash: self.constitution.script,
+        }
+    }
+
+    /// Everything to inject into a chain that starts in Conway, from this file in `base_dir`.
+    ///
+    /// Stricter than cardano-node in one point: a delegation to a pool the Shelley genesis does
+    /// not register is refused. There the account keeps the delegation to a pool that does not
+    /// exist; for `staking.stake` it refuses the same thing itself (`delegationInvariantMsg`).
+    pub fn injection(
+        &self,
+        base_dir: Option<&Path>,
+        shelley: Option<&ShelleyGenesis>,
+    ) -> Result<ConwayInjection> {
+        let mainnet = shelley.is_some_and(|g| g.network_id == "Mainnet");
+        let delegs = self.delegs(base_dir, mainnet)?;
+        let staking = shelley.and_then(|g| g.staking.as_ref());
+        for (credential, delegatee) in delegs.iter() {
+            if let Some(pool) = &delegatee.pool_id {
+                anyhow::ensure!(
+                    staking.is_some_and(|s| s.pools.iter().any(|(id, _)| id == pool)),
+                    "delegs: {credential:?} delegates to pool {pool}, which the Shelley genesis \
+                     does not register (dugite is stricter than cardano-node here)"
+                );
             }
         }
-        result
-    }
-
-    /// Convert the parsed constitution into the ledger's [`Constitution`] type.
-    /// Returns `None` if no constitution is declared in genesis or the encoded
-    /// hashes fail to parse.
-    pub fn to_ledger_constitution(&self) -> Option<dugite_primitives::transaction::Constitution> {
-        use dugite_primitives::hash::{Hash28, Hash32};
-        use dugite_primitives::transaction::{Anchor, Constitution};
-        let cg = self.constitution.as_ref()?;
-        let data_hash = Hash32::from_hex(&cg.anchor.data_hash).ok()?;
-        let script_hash = cg.script.as_ref().and_then(|s| Hash28::from_hex(s).ok());
-        Some(Constitution {
-            anchor: Anchor {
-                url: cg.anchor.url.clone(),
-                data_hash,
-            },
-            script_hash,
+        Ok(ConwayInjection {
+            initial_dreps: self.initial_dreps(base_dir, mainnet)?,
+            delegs,
         })
     }
 
-    /// Extract initial DReps as `(credential_hash28, deposit)` pairs.
-    ///
-    /// Returns an empty `Vec` if `initialDReps` is absent or schema-mismatched.
-    /// The `initialDReps` JSON is a map from hex-encoded credential hashes to
-    /// an object containing at least a `deposit` field. Anchor parsing is
-    /// omitted for now (preview/preprod genesis has no anchors on initial
-    /// DReps, so there is no verified schema to parse against).
-    pub fn initial_dreps_as_entries(&self) -> Vec<(dugite_primitives::hash::Hash28, u64)> {
-        use dugite_primitives::hash::Hash28;
-        let Some(obj) = self.initial_dreps.as_object() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for (hex_cred, entry) in obj {
-            let Ok(cred) = Hash28::from_hex(hex_cred) else {
-                continue;
-            };
-            let deposit = entry.get("deposit").and_then(|v| v.as_u64()).unwrap_or(0);
-            out.push((cred, deposit));
+    /// `delegs` or `extraConfig.delegs`, never both, and refused on Mainnet, as
+    /// [`Self::initial_dreps`].
+    fn delegs(
+        &self,
+        base_dir: Option<&Path>,
+        mainnet: bool,
+    ) -> Result<ListMap<Credential, GenesisDelegatee>> {
+        if mainnet && !self.delegs.is_empty() {
+            anyhow::bail!("Injection of delegs is not allowed on Mainnet");
         }
-        out
+        resolve_injection(
+            "delegs",
+            self.extra_config
+                .as_ref()
+                .and_then(|extra| extra.delegs.as_ref()),
+            self.delegs.clone(),
+            base_dir,
+            mainnet,
+        )
+    }
+
+    /// The DReps to inject into a chain that starts in Conway: `initialDReps` or
+    /// `extraConfig.initialDReps`, never both (`conwayRegisterInitialFundsThenStaking`,
+    /// `Conway/Transition.hs` L164-175). Refused on Mainnet, whichever holds them
+    /// (`injectDRepsThenDelegs` L95, `tcInitialDRepsL` L147-151). `base_dir` is the genesis
+    /// file's directory.
+    pub fn initial_dreps(
+        &self,
+        base_dir: Option<&Path>,
+        mainnet: bool,
+    ) -> Result<ListMap<Credential, GenesisDRepState>> {
+        if mainnet && !self.initial_dreps.is_empty() {
+            anyhow::bail!("Injection of initialDReps is not allowed on Mainnet");
+        }
+        resolve_injection(
+            "initialDReps",
+            self.extra_config
+                .as_ref()
+                .and_then(|extra| extra.initial_dreps.as_ref()),
+            self.initial_dreps.clone(),
+            base_dir,
+            mainnet,
+        )
     }
 }
 
@@ -3119,16 +3261,16 @@ mod genesis_rational_exactness_tests {
             load(with_threshold(r#"{"numerator": 2, "denominator": 3}"#))
                 .unwrap()
                 .committee_threshold(),
-            Some((2, 3))
+            (2, 3)
         );
         // a plain decimal threshold was silently dropped (`None`) before
         assert_eq!(
             load(with_threshold("0.5")).unwrap().committee_threshold(),
-            Some((1, 2))
+            (1, 2)
         );
         assert_eq!(
             load(with_threshold("1")).unwrap().committee_threshold(),
-            Some((1, 1))
+            (1, 1)
         );
         for (v, why) in [
             ("1.5", "outside of bounds"),
@@ -3162,8 +3304,9 @@ mod alonzo_price_bounds_tests {
                 "maxValueSize": 5000,
                 "collateralPercentage": 150,
                 "maxCollateralInputs": 3,
-                "costModels": {{}}
-            }}"#
+                "costModels": {{ "PlutusV1": {v1:?} }}
+            }}"#,
+            v1 = [0i64; PLUTUS_V1_INIT_PARAM_COUNT]
         );
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("alonzo-genesis.json");
@@ -3463,6 +3606,18 @@ mod byron_fee_policy_tests {
 mod tests {
     use super::*;
 
+    /// `json` with every key Haskell requires that it does not give taken from the shipped
+    /// preview Conway genesis.
+    fn conway_with_the_rest(json: &str) -> ConwayGenesis {
+        let mut all: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(include_str!("../../../config/preview/conway-genesis.json"))
+                .unwrap();
+        all.extend(
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).unwrap(),
+        );
+        serde_json::from_str(&serde_json::to_string(&all).unwrap()).expect("conway genesis parses")
+    }
+
     #[test]
     fn test_conway_genesis_parses_constitution() {
         let json = r#"{
@@ -3488,17 +3643,15 @@ mod tests {
                 }
             }
         }"#;
-        let genesis: ConwayGenesis = serde_json::from_str(json).unwrap();
-        let ledger_const = genesis
-            .to_ledger_constitution()
-            .expect("constitution parsed");
+        let genesis = conway_with_the_rest(json);
+        let ledger_const = genesis.to_ledger_constitution();
         assert_eq!(
             ledger_const.anchor.url,
             "https://example.com/constitution.md"
         );
         assert!(ledger_const.script_hash.is_none());
         // initialDReps absent → empty
-        assert!(genesis.initial_dreps_as_entries().is_empty());
+        assert!(genesis.initial_dreps(None, false).unwrap().is_empty());
     }
 
     /// A Conway genesis carrying a PlutusV3 cost model, minimal but complete
@@ -3519,10 +3672,11 @@ mod tests {
             },
             "committeeMinSize": 0, "committeeMaxTermLength": 365,
             "govActionLifetime": 6, "govActionDeposit": 1000000000,
-            "dRepDeposit": 500000000, "dRepActivity": 20,
-            "plutusV3CostModel": [11, 22, 33]
+            "dRepDeposit": 500000000, "dRepActivity": 20
         }"#;
-        serde_json::from_str(json).expect("conway genesis parses")
+        let mut genesis = conway_with_the_rest(json);
+        genesis.plutus_v3_cost_model = vec![11, 22, 33];
+        genesis
     }
 
     /// A genesis that begins BEFORE Conway must not carry a PlutusV3 cost model
@@ -3590,11 +3744,12 @@ mod tests {
             "collateralPercentage": 150,
             "maxCollateralInputs": 3,
             "costModels": {
-                "PlutusV1": {}
+                "PlutusV1": PV1
             }
-        }"#;
+        }"#
+        .replace("PV1", &format!("{:?}", [0i64; PLUTUS_V1_INIT_PARAM_COUNT]));
 
-        let genesis: AlonzoGenesis = serde_json::from_str(json).unwrap();
+        let genesis: AlonzoGenesis = serde_json::from_str(&json).unwrap();
         assert_eq!(genesis.max_value_size, 5000);
         assert_eq!(genesis.collateral_percentage, 150);
         assert_eq!(genesis.max_collateral_inputs, 3);
@@ -3642,7 +3797,7 @@ mod tests {
             "minFeeRefScriptCostPerByte": 15
         }"#;
 
-        let genesis: ConwayGenesis = serde_json::from_str(json).unwrap();
+        let genesis = conway_with_the_rest(json);
         assert_eq!(genesis.committee_min_size, 7);
         assert_eq!(genesis.d_rep_deposit, 500000000);
         assert_eq!(genesis.gov_action_deposit, 100000000000);
@@ -3657,10 +3812,6 @@ mod tests {
         // DRep voting thresholds
         assert_eq!(pp.dvt_constitution.numerator, 3);
         assert_eq!(pp.dvt_constitution.denominator, 4); // 0.75
-
-        // No committee section → empty members and no threshold
-        assert!(genesis.committee_threshold().is_none());
-        assert!(genesis.committee_members().is_empty());
     }
 
     #[test]
@@ -3685,16 +3836,16 @@ mod tests {
             "committee": {
                 "members": {
                     "scriptHash-ff9babf23fef3f54ec29132c07a8e23807d7b395b143ecd8ff79f4c7": 1000,
-                    "keyHash-aabbccdd00112233445566778899aabbccddeeff00112233445566778899aabb": 500
+                    "keyHash-aabbccdd00112233445566778899aabbccddeeff0011223344556677": 500
                 },
                 "threshold": { "numerator": 2, "denominator": 3 }
             }
         }"#;
 
-        let genesis: ConwayGenesis = serde_json::from_str(json).unwrap();
+        let genesis = conway_with_the_rest(json);
 
         // Threshold
-        let (num, den) = genesis.committee_threshold().unwrap();
+        let (num, den) = genesis.committee_threshold();
         assert_eq!(num, 2);
         assert_eq!(den, 3);
 
@@ -4775,9 +4926,10 @@ mod tests {
               "maxValueSize": 5000,
               "collateralPercentage": 150,
               "maxCollateralInputs": 3,
-              "costModels": {{ "PlutusV1": [1, 2, 3] }}
+              "costModels": {{ "PlutusV1": {v1:?} }}
               {extra}
-            }}"#
+            }}"#,
+            v1 = [1i64; PLUTUS_V1_INIT_PARAM_COUNT]
         )
     }
 
@@ -4802,7 +4954,7 @@ mod tests {
         g.apply_to_protocol_params(&mut params);
         g.apply_extra_config_cost_models(&mut params);
 
-        assert_eq!(params.cost_models.plutus_v1, Some(vec![1, 2, 3]));
+        assert_eq!(params.cost_models.plutus_v1, Some(vec![1; 166]));
         assert_eq!(
             params.cost_models.plutus_v2, None,
             "no extraConfig ⇒ NO PlutusV2 cost model (#1046); cardano-ledger has \
@@ -4860,16 +5012,8 @@ mod tests {
         )))
         .unwrap();
 
-        assert!(
-            !g.cost_models.contains_key("PlutusV2"),
-            "top-level costModels has no V2 — that field is V1-only on every \
-             real alonzo-genesis"
-        );
         assert_eq!(
-            g.extra_config
-                .as_ref()
-                .and_then(|e| e.cost_models.get("PlutusV2"))
-                .and_then(parse_cost_model),
+            g.extra_config.and_then(|e| e.cost_models.plutus_v2),
             Some(vec![99]),
             "V2 lives in extraConfig.costModels"
         );

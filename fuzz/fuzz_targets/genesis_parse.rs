@@ -366,14 +366,13 @@ fn check_ratio_fields(
         &["minFeeRefScriptCostPerByte"],
         NonNegative,
         c_ok,
-        c.and_then(|g| g.min_fee_ref_script_cost_per_byte.as_ref())
-            .map(r),
+        c.map(|g| r(&g.min_fee_ref_script_cost_per_byte)),
     );
     judge(
         &["committee", "threshold"],
         Unit,
         c_ok,
-        c.and_then(|g| g.committee_threshold()),
+        c.map(|g| g.committee_threshold()),
     );
     // genesis staking pools' `margin :: UnitInterval`
     if let Some(pools) = raw_literal(text, &["staking", "pools"]) {

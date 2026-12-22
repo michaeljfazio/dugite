@@ -2537,7 +2537,6 @@ mod tests {
         // Seed a non-trivial Conway state. Every field must survive the
         // transition byte-identical (translateEraDijkstra is the identity).
         let genesis = ConwayGenesisInit {
-            initial_dreps: vec![(Hash28::from_bytes([0xCC; 28]), 500_000_000)],
             committee_members: vec![([0xDD; 32], 800)],
             committee_threshold: Some((2, 3)),
             constitution: Some(Constitution {
@@ -2655,7 +2654,7 @@ mod tests {
 
     /// Sanity check that `DijkstraRules::on_era_transition` does not
     /// inadvertently re-run the Babbage→Conway init steps (which would
-    /// re-seed DReps from genesis and zero pending donations). This is the
+    /// re-seed the committee from genesis and zero pending donations). This is the
     /// proper fix for issue #467 — the Conway-side guard becomes
     /// belt-and-braces.
     #[test]
@@ -2665,10 +2664,9 @@ mod tests {
         let delegates: HashMap<Hash28, (Hash28, Hash32)> = HashMap::new();
 
         // Non-empty genesis: if (incorrectly) re-applied, it would push
-        // a DRep into the state. We assert it does NOT.
+        // a committee member into the state. We assert it does NOT.
         let genesis = ConwayGenesisInit {
-            initial_dreps: vec![(Hash28::from_bytes([0x77; 28]), 1)],
-            committee_members: vec![],
+            committee_members: vec![([0x77; 32], 1)],
             committee_threshold: None,
             constitution: None,
             plutus_v3_cost_model: None,
@@ -2693,11 +2691,12 @@ mod tests {
             )
             .unwrap();
 
-        // Genesis DRep was NOT seeded — Dijkstra translation is identity.
+        // The committee was NOT seeded: the Dijkstra translation is identity.
         assert!(
-            gov.governance.dreps.is_empty(),
-            "DijkstraRules must not re-seed DReps from ConwayGenesis"
+            gov.governance.committee_expiration.is_empty(),
+            "DijkstraRules must not re-seed the committee from ConwayGenesis"
         );
+        assert!(gov.governance.dreps.is_empty());
         // pending_donations preserved (NOT zeroed as Conway init would).
         assert_eq!(utxo.pending_donations.0, 42);
     }

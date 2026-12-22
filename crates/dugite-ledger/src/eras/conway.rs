@@ -1402,30 +1402,9 @@ impl EraRules for ConwayRules {
         if let Some(genesis) = ctx.conway_genesis {
             let governance = Arc::make_mut(&mut gov.governance);
 
-            // Step 2: Seed initial DReps from genesis.
-            for (hash28, deposit) in &genesis.initial_dreps {
-                // Hash28 -> Hash32: pad with trailing zeros (matching 28-byte
-                // credential convention — VerificationKey type, last 4 bytes 0).
-                let cred_hash = Hash32::from_bytes({
-                    let mut buf = [0u8; 32];
-                    buf[..28].copy_from_slice(hash28.as_bytes());
-                    buf
-                });
-                governance
-                    .dreps
-                    .entry(cred_hash)
-                    .or_insert(DRepRegistration {
-                        credential: Credential::VerificationKey(*hash28),
-                        deposit: Lovelace(*deposit),
-                        drep_expiry: EpochNo(ctx.current_epoch.0 + ctx.params.drep_activity),
-                        anchor: None,
-                        registered_epoch: ctx.current_epoch,
-                        active: true,
-                        // `ConwayRegDRep` starts `drepDelegs = mempty`; a
-                        // genesis DRep has no delegators until one delegates.
-                        delegs: Default::default(),
-                    });
-            }
+            // No genesis DReps here: `translateCertState` (cardano-ledger 95b369053fd3,
+            // `Conway/Translation.hs`) starts the `VState` from `def`. `initialDReps` are
+            // injected only into a chain that starts in Conway, when its ledger is built.
 
             // Step 4a: Seed committee members from genesis.
             for (cred_bytes, expiry) in &genesis.committee_members {
@@ -1448,10 +1427,8 @@ impl EraRules for ConwayRules {
                 governance.constitution = Some(constitution.clone());
             }
 
-            let drep_count = genesis.initial_dreps.len();
             let committee_count = genesis.committee_members.len();
             tracing::info!(
-                drep_count,
                 committee_count,
                 has_constitution = genesis.constitution.is_some(),
                 "Conway: seeded governance state from ConwayGenesis"
@@ -4992,86 +4969,6 @@ mod tests {
     // on_era_transition — ConwayGenesis seeding tests
     // -----------------------------------------------------------------------
 
-    /// Verify DReps are populated from ConwayGenesis during era transition.
-    #[test]
-    fn test_on_era_transition_seeds_initial_dreps() {
-        use crate::eras::ConwayGenesisInit;
-
-        let rules = ConwayRules::new();
-        let mut params = ProtocolParameters::mainnet_defaults();
-        params.drep_activity = 100;
-        let genesis = ConwayGenesisInit {
-            initial_dreps: vec![
-                (Hash28::from_bytes([0x01; 28]), 500_000_000),
-                (Hash28::from_bytes([0x02; 28]), 1_000_000_000),
-            ],
-            ..Default::default()
-        };
-        let delegates = Box::leak(Box::new(HashMap::new()));
-        let ctx = RuleContext {
-            params: &params,
-            current_slot: 100,
-            current_epoch: EpochNo(10),
-            era: Era::Conway,
-            slot_config: None,
-            node_network: None,
-            genesis_delegates: delegates,
-            update_quorum: 5,
-            epoch_length: 432000,
-            shelley_transition_epoch: 0,
-            byron_epoch_length: 21600,
-            stability_window: 129600,
-            stability_window_3kf: 129600,
-            randomness_stabilisation_window: 129600,
-            tx_index: 0,
-            conway_genesis: Some(&genesis),
-            max_lovelace_supply: crate::state::MAX_LOVELACE_SUPPLY,
-        };
-
-        let mut utxo = make_utxo_sub(vec![]);
-        let mut certs = make_cert_sub();
-        let mut gov = make_gov_sub();
-        let mut consensus = make_consensus_sub();
-        let mut epochs = make_epoch_sub();
-        epochs.ptr_stake_excluded = false;
-
-        rules
-            .on_era_transition(
-                Era::Babbage,
-                &ctx,
-                &mut utxo,
-                &mut certs,
-                &mut gov,
-                &mut consensus,
-                &mut epochs,
-            )
-            .expect("era transition should succeed");
-
-        // Verify two DReps were seeded.
-        assert_eq!(gov.governance.dreps.len(), 2);
-
-        // Check first DRep.
-        let key1 = Hash32::from_bytes({
-            let mut buf = [0u8; 32];
-            buf[..28].copy_from_slice(&[0x01; 28]);
-            buf
-        });
-        let drep1 = gov.governance.dreps.get(&key1).expect("drep1 must exist");
-        assert_eq!(drep1.deposit.0, 500_000_000);
-        assert_eq!(drep1.drep_expiry, EpochNo(110)); // 10 + 100
-        assert!(drep1.active);
-        assert_eq!(drep1.registered_epoch, EpochNo(10));
-
-        // Check second DRep.
-        let key2 = Hash32::from_bytes({
-            let mut buf = [0u8; 32];
-            buf[..28].copy_from_slice(&[0x02; 28]);
-            buf
-        });
-        let drep2 = gov.governance.dreps.get(&key2).expect("drep2 must exist");
-        assert_eq!(drep2.deposit.0, 1_000_000_000);
-    }
-
     /// Babbage→Conway must seed the PlutusV3 cost model from ConwayGenesis as a
     /// per-language INSERT: V3 is set, V1/V2 carried from Babbage are untouched,
     /// and an already-present V3 (e.g. a governance update) is NOT overwritten.
@@ -5540,7 +5437,6 @@ mod tests {
         // the Babbage->Conway re-seeding would overwrite our mutated state and
         // the assertions below would fail loudly.
         let genesis = ConwayGenesisInit {
-            initial_dreps: vec![(Hash28::from_bytes([0xAA; 28]), 12_345_000)],
             committee_members: vec![([0xBB; 32], 99)],
             committee_threshold: Some((1, 7)),
             constitution: Some(Constitution {
