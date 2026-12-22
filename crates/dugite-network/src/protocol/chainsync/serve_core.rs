@@ -319,12 +319,10 @@ impl ServeCore {
         // Drain any rollback announcements that arrived between the last
         // MsgRequestNext and now.  If the cursor is beyond the rollback point,
         // we must send MsgRollBackward instead of the next block.
-        if let Some(rb) = Self::drain_rollback(rollback_rx) {
-            if self.cursor_slot > rb.slot
-                || (self.cursor_slot == rb.slot && self.cursor_hash != rb.hash)
-            {
-                return self.send_rollback(channel, block_provider, &rb).await;
-            }
+        if let Some(rb) =
+            Self::drain_rollbacks_for((self.cursor_slot, self.cursor_hash), rollback_rx)
+        {
+            return self.send_rollback(channel, block_provider, &rb).await;
         }
 
         // ── Drain buffered block announcements ──────────────────────────────
@@ -463,15 +461,12 @@ impl ServeCore {
                             // somehow missed (e.g., the cursor was still on
                             // the old chain but the rollback queue had a
                             // pending event).
-                            if let Some(rb) = Self::drain_rollback(rollback_rx) {
-                                if self.cursor_slot > rb.slot
-                                    || (self.cursor_slot == rb.slot && self.cursor_hash != rb.hash)
-                                {
-                                    self.send_rollback(channel, block_provider, &rb).await?;
-                                    true
-                                } else {
-                                    self.try_serve_next_block(channel, block_provider).await?
-                                }
+                            if let Some(rb) = Self::drain_rollbacks_for(
+                                (self.cursor_slot, self.cursor_hash),
+                                rollback_rx,
+                            ) {
+                                self.send_rollback(channel, block_provider, &rb).await?;
+                                true
                             } else {
                                 self.try_serve_next_block(channel, block_provider).await?
                             }
@@ -648,25 +643,35 @@ impl ServeCore {
         Ok(true)
     }
 
-    /// Drain any pending rollback announcements, returning the most recent one.
+    /// Drain the pending rollback announcements and return where they leave a
+    /// follower at `cursor` (slot, hash): the point to roll it back to, or
+    /// `None` if none of them concerns it.
     ///
-    /// Multiple rollbacks may have queued up between calls — only the latest
-    /// matters because each successive rollback supersedes the previous one.
-    pub(crate) fn drain_rollback(
+    /// Each rollback applies to where the ones before it left the follower, as
+    /// Haskell applies `switchFork` to a follower already in `RollBackTo`
+    /// (Follower.hs L550-560, ouroboros-consensus 5.5.0.0). The latest one alone
+    /// is not enough: after "back to P", new blocks on P and "back to X" above
+    /// P, a follower still on the block dropped first has never seen X.
+    pub(crate) fn drain_rollbacks_for(
+        cursor: (u64, [u8; 32]),
         rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
     ) -> Option<RollbackAnnouncement> {
-        let mut latest: Option<RollbackAnnouncement> = None;
+        let mut at = cursor;
+        let mut target = None;
         loop {
             match rollback_rx.try_recv() {
-                Ok(rb) => latest = Some(rb),
-                Err(broadcast::error::TryRecvError::Lagged(_)) => {
-                    // Missed some — continue draining to get latest.
-                    continue;
+                Ok(rb) => {
+                    if at.0 > rb.slot || (at.0 == rb.slot && at.1 != rb.hash) {
+                        at = (rb.slot, rb.hash);
+                        target = Some(rb);
+                    }
                 }
+                // Missed some: go on with those still queued.
+                Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
                 Err(_) => break,
             }
         }
-        latest
+        target
     }
 
     /// Send `MsgRollBackward` to the downstream peer and rewind the cursor.

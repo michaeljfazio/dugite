@@ -43,14 +43,14 @@ fn subscribe(h: &mut Harness) -> broadcast::Receiver<BlockAnnouncement> {
     rx
 }
 
-fn input(tag: u8) -> TransactionInput {
+pub(super) fn input(tag: u8) -> TransactionInput {
     TransactionInput {
         transaction_id: Hash32::from_bytes([tag; 32]),
         index: 0,
     }
 }
 
-async fn fund(h: &Harness, tags: &[u8]) {
+pub(super) async fn fund(h: &Harness, tags: &[u8]) {
     let sk = spender();
     let mut ls = h.node.ledger_state.write().await;
     for tag in tags {
@@ -180,21 +180,16 @@ async fn a_peer_block_is_announced_after_it_applies_and_before_the_mempool_sync(
     );
 }
 
-/// A forged block the ledger refuses is not announced, and its eviction of the block's txs runs
-/// inside a sync window AFTER the ledger's write guard is released: with the pool's state held,
-/// the forge waits for the state with the ledger free to read (a submitter holding the state
-/// waits for exactly that read, so a window under the guard would deadlock).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_the_ledger_guard() {
-    let mut h = Harness::new(9).await;
-    let parent = h.bootstrap(Era::Conway, 9).await;
+/// Make the node (at PV 9) forge, and pool two txs whose block its own ledger refuses: one
+/// whose script fails, which the pool wrongly believes in, and a good one. Returns their hashes.
+pub(super) async fn pool_a_refused_block(h: &mut Harness) -> (Hash32, Hash32) {
     h.enable_forging().await;
     let sk = spender();
     let cost_models = CostModels {
         plutus_v1: Some(vec![100; 166]),
         ..Default::default()
     };
-    fund(&h, &[0x6a, 0x6b, 0x6c]).await;
+    fund(h, &[0x6a, 0x6b, 0x6c]).await;
     {
         let mut ls = h.node.ledger_state.write().await;
         ls.epochs.protocol_params.cost_models = cost_models.clone();
@@ -210,11 +205,23 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
     }
     let failing = signed_failing_mint(&sk, input(0x6a), input(0x6b), &cost_models);
     let other = signed_spend(&sk, input(0x6c), 10_000_000);
-    let (failing_h, other_h) = (failing.hash, other.hash);
-    let pool = h.node.mempool.clone();
+    let hashes = (failing.hash, other.hash);
     for tx in [failing, other] {
-        pool.add_tx(tx.hash, tx, 600).expect("pooled");
+        h.node.mempool.add_tx(tx.hash, tx, 600).expect("pooled");
     }
+    hashes
+}
+
+/// A forged block the ledger refuses is not announced, and its eviction of the block's txs runs
+/// inside a sync window AFTER the ledger's write guard is released: with the pool's state held,
+/// the forge waits for the state with the ledger free to read (a submitter holding the state
+/// waits for exactly that read, so a window under the guard would deadlock).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_the_ledger_guard() {
+    let mut h = Harness::new(9).await;
+    let parent = h.bootstrap(Era::Conway, 9).await;
+    let (failing_h, other_h) = pool_a_refused_block(&mut h).await;
+    let pool = h.node.mempool.clone();
     let mut rx = subscribe(&mut h);
     let ledger = h.node.ledger_state.clone();
     let h_chain_db = h.node.chain_db.clone();
@@ -266,7 +273,8 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         parent_point,
         "the ledger is where it was"
     );
-    // Every other tip the node serves or forges on is the parent too.
+    // The store's tip, which ChainSync, N2C and the next forge read, is still the parent. (What
+    // a follower that was already served the block is told: `refused_block_follower_tests`.)
     assert_eq!(h_chain_db.read().await.get_tip().point, parent_point);
     let invalid = h.node.chain_sel_handle.as_ref().expect("chain selection");
     let invalid = invalid.invalid_cache.read().await.hash_set();
@@ -274,16 +282,6 @@ async fn a_forged_block_the_ledger_refuses_is_not_announced_and_evicts_outside_t
         invalid.len(),
         1,
         "the refused block is recorded as invalid (`ChainSel.hs`, `cdbInvalid`)"
-    );
-    assert!(
-        h.node
-            .chain_fragment
-            .read()
-            .await
-            .headers()
-            .iter()
-            .all(|header| !invalid.contains(&header.header_hash)),
-        "ChainSync's fragment does not hold the refused block"
     );
 
     // The next block this node forges extends the parent.

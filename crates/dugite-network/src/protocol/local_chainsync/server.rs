@@ -107,12 +107,14 @@ impl LocalChainSyncServer {
             .await
     }
 
-    /// Drain any pending rollback announcements, returning the most recent one.
+    /// Drain the pending rollback announcements: where they leave a follower at
+    /// `cursor` (slot, hash), if they concern it.
     #[doc(hidden)]
-    pub fn drain_rollback(
+    pub fn drain_rollbacks_for(
+        cursor: (u64, [u8; 32]),
         rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
     ) -> Option<RollbackAnnouncement> {
-        ServeCore::drain_rollback(rollback_rx)
+        ServeCore::drain_rollbacks_for(cursor, rollback_rx)
     }
 }
 
@@ -972,12 +974,11 @@ mod tests {
         assert!(result.is_ok(), "MsgDone should terminate server cleanly");
     }
 
-    // ─── drain_rollback tests ────────────────────────────────────────────────
+    // ─── drain_rollbacks_for tests ────────────────────────────────────────────────
 
     #[test]
-    fn drain_rollback_returns_latest() {
-        // drain_rollback should return the most recent rollback announcement
-        // when multiple are buffered.
+    fn drain_rollbacks_goes_as_far_back_as_any() {
+        // A second rollback below the first one: the follower ends at the second.
         let (tx, mut rx) = broadcast::channel(16);
         tx.send(RollbackAnnouncement {
             slot: 10,
@@ -990,17 +991,17 @@ mod tests {
         })
         .unwrap();
 
-        let result = LocalChainSyncServer::drain_rollback(&mut rx);
+        let result = LocalChainSyncServer::drain_rollbacks_for((20, [0x20; 32]), &mut rx);
         assert!(result.is_some());
         let rb = result.unwrap();
-        assert_eq!(rb.slot, 5, "should return the last (most recent) rollback");
+        assert_eq!(rb.slot, 5, "the lower of the two");
         assert_eq!(rb.hash, [0x05; 32]);
     }
 
     #[test]
-    fn drain_rollback_empty_returns_none() {
+    fn drain_rollbacks_empty_returns_none() {
         let (_tx, mut rx) = broadcast::channel::<RollbackAnnouncement>(16);
-        let result = LocalChainSyncServer::drain_rollback(&mut rx);
+        let result = LocalChainSyncServer::drain_rollbacks_for((20, [0x20; 32]), &mut rx);
         assert!(result.is_none());
     }
 

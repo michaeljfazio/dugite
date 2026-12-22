@@ -8230,14 +8230,17 @@ impl Node {
     /// Roll the store's selected chain back to `parent`, then remove the block
     /// stored under `bad_hash` durably. The rollback comes first: removing a
     /// block does not move the store's tip, which would go on naming it (#1785).
+    /// Followers that were served the block are sent back to `parent`
+    /// ([`Self::notify_followers_of_cut`]).
     async fn unstore_block(
         &self,
         bad_hash: dugite_primitives::hash::Hash32,
         parent: &dugite_primitives::block::Point,
     ) {
-        {
+        let cut = {
             let mut db = self.chain_db.write().await;
-            if let Err(e) = db.rollback_to_point(parent) {
+            let cut = db.rollback_to_point(parent);
+            if let Err(e) = &cut {
                 error!(error = %e, "Discarding a stored block copy: volatile rollback to parent failed");
             }
             // Durable removal: the WAL is rewritten, so the bad bytes do not
@@ -8254,6 +8257,28 @@ impl Node {
                 );
                 db.remove_volatile_block(&bad_hash);
             }
+            cut
+        };
+        self.notify_followers_of_cut(cut, parent).await;
+    }
+
+    /// Tell the followers that the selected chain was cut back to `parent`.
+    ///
+    /// A block is on the selected chain, and so served, from its storage until
+    /// the ledger refuses it. A follower that was sent one must go back to the
+    /// intersection at once, as Haskell's does: `switchFork` (Follower.hs
+    /// L543-564, ouroboros-consensus 5.5.0.0) sets every follower on the old
+    /// suffix to `RollBackTo` the intersection point, in the transaction that
+    /// changes the chain (ChainSel.hs L957, and L1216-1223 for a tentative
+    /// header whose block is refused). The ledger rollback does not do it: it
+    /// returns early when the ledger never took the block.
+    async fn notify_followers_of_cut(
+        &self,
+        cut: Result<Vec<dugite_primitives::hash::Hash32>, dugite_storage::chain_db::ChainDBError>,
+        parent: &dugite_primitives::block::Point,
+    ) {
+        if cut.is_ok_and(|unselected| !unselected.is_empty()) {
+            self.notify_rollback(parent).await;
         }
     }
 
@@ -8300,12 +8325,11 @@ impl Node {
     /// `intersection`, a valid common ancestor, without recording anything as
     /// invalid.
     async fn truncate_selected_chain(&self, intersection: &dugite_primitives::block::Point) {
-        {
-            let mut db = self.chain_db.write().await;
-            if let Err(e) = db.rollback_to_point(intersection) {
-                error!(error = %e, "Rollback of the selected chain to the intersection failed");
-            }
+        let cut = self.chain_db.write().await.rollback_to_point(intersection);
+        if let Err(e) = &cut {
+            error!(error = %e, "Rollback of the selected chain to the intersection failed");
         }
+        self.notify_followers_of_cut(cut, intersection).await;
         // Roll the ledger back to the intersection to stay consistent with the
         // (now rolled-back) VolatileDB selected chain.
         self.rollback_ledger_logged(intersection, "caller").await;
@@ -8882,6 +8906,8 @@ impl Node {
             dugite_primitives::time::SlotNo,
             dugite_primitives::time::BlockNo,
         )> = None;
+        // The transactions of the replayed blocks before the last one.
+        let mut replayed_txs = Vec::new();
         for fork_hash in &apply {
             let cbor_opt = {
                 let db = self.chain_db.read().await;
@@ -9020,16 +9046,7 @@ impl Node {
                                         .header_validation_failures_total
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     // Roll back chain + ledger without touching invalid_cache.
-                                    {
-                                        let mut db = self.chain_db.write().await;
-                                        if let Err(e) = db.rollback_to_point(&rollback_point) {
-                                            error!(
-                                                error = %e,
-                                                "future-block fork rollback: volatile rollback failed"
-                                            );
-                                        }
-                                    }
-                                    self.rollback_ledger_logged(&rollback_point, "caller").await;
+                                    self.truncate_selected_chain(&rollback_point).await;
                                     break;
                                 }
                                 warn!(
@@ -9210,7 +9227,11 @@ impl Node {
                             // successful apply.  Subsequent
                             // iterations overwrite; only the
                             // final value is consumed below.
-                            last_applied = Some((fork_block, fork_slot, fork_block_no));
+                            if let Some((earlier, ..)) =
+                                last_applied.replace((fork_block, fork_slot, fork_block_no))
+                            {
+                                replayed_txs.extend(earlier.transactions);
+                            }
                         }
                         Err(e) => {
                             warn!(
@@ -9244,8 +9265,19 @@ impl Node {
         if let Some((last_block, last_slot, last_bn)) = last_applied.take() {
             self.post_block_apply_updates(&last_block, last_slot, last_bn)
                 .await;
-            // Every block of the replay was announced as it applied; the mempool follows.
-            self.sync_mempool_with_ledger(&last_block, last_slot).await;
+            // Every block of the replay was announced as it applied; the mempool follows,
+            // once for the whole switch, so the transactions of EVERY replayed block are
+            // confirmed. A pooled tx that only the last block's list would miss is refused as
+            // already spent, and its pooled children leave with it. If the replay was cut
+            // short, the ledger is back at the intersection and no block of it is confirmed.
+            let kept = self.ledger_state.read().await.tip.point.hash() == Some(last_block.hash());
+            if kept {
+                replayed_txs.extend(last_block.transactions);
+            } else {
+                replayed_txs.clear();
+            }
+            self.sync_mempool_with_ledger(&replayed_txs, last_slot)
+                .await;
         }
         (ForkSwitchOutcome::Replayed, abandoned)
     }
@@ -9781,16 +9813,7 @@ impl Node {
                     let ls = self.ledger_state.read().await;
                     ls.tip.point.clone()
                 };
-                {
-                    let mut db = self.chain_db.write().await;
-                    if let Err(e) = db.rollback_to_point(&parent_point) {
-                        error!(
-                            error = %e,
-                            "future-block rollback: volatile rollback to parent failed"
-                        );
-                    }
-                }
-                self.rollback_ledger_logged(&parent_point, "caller").await;
+                self.truncate_selected_chain(&parent_point).await;
                 return;
             }
 
@@ -10235,7 +10258,8 @@ impl Node {
 
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
         // mempool sync runs in its own thread off the chain's tip point.
-        self.sync_mempool_with_ledger(&block, block_slot).await;
+        self.sync_mempool_with_ledger(&block.transactions, block_slot)
+            .await;
 
         // ChainDB maintenance (copy-to-immutable, GC, fragment-anchor advance)
         // is driven by the main loop's `maintenance_ticker`, NOT inline here:
@@ -10811,9 +10835,14 @@ impl Node {
     /// second at tip, so it can already be up to a second behind: the refresh is not per block),
     /// so a client that learns the tip from ChainSync finds it in the snapshot as recent as
     /// that cadence allows.
+    ///
+    /// `confirmed_txs` are the transactions of every block the ledger adopted since the last
+    /// sync: one block's, or those of a whole fork switch. Haskell's sync takes no such list, it
+    /// revalidates the pool against the new ledger state and a tx whose inputs are spent drops
+    /// out; its children stay, because their inputs are in that state (`revalidateTxsFor`).
     async fn sync_mempool_with_ledger(
         &mut self,
-        block: &dugite_primitives::block::Block,
+        confirmed_txs: &[dugite_primitives::transaction::Transaction],
         block_slot: dugite_primitives::time::SlotNo,
     ) {
         let timing = post_apply_timing_enabled();
@@ -10838,7 +10867,7 @@ impl Node {
         // gave the state up to wait), only for one that is judging, and that one needs no
         // lock this task holds: the block's ledger write was released before this runs.
         let sync = self.mempool.begin_sync().await;
-        let confirmed: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
+        let confirmed: Vec<_> = confirmed_txs.iter().map(|tx| tx.hash).collect();
         if !confirmed.is_empty() {
             self.mempool
                 .remove_txs_with_reason(&confirmed, dugite_mempool::MempoolRemoveReason::Mined);
@@ -10922,7 +10951,7 @@ impl Node {
                 &self.mempool,
                 &ls,
                 tip_slot.0,
-                &block.transactions,
+                confirmed_txs,
                 &slot_config,
                 &ctx,
                 rerun_phase2,
@@ -12447,7 +12476,7 @@ pub(crate) fn observe_phase2_basis(
 /// `advance` is false (the rollback's own revalidation pass already advanced it for this switch).
 ///
 /// A rollback can cross an epoch boundary in either direction, and the blocks replayed after it
-/// reach `sync_mempool_with_ledger` once, for the LAST block only, so the basis it records can
+/// reach `sync_mempool_with_ledger` once, after the LAST block, so the basis it records can
 /// equal the one recorded before the rollback while transactions admitted at the rolled-back
 /// ledger's basis are still inside. With nothing recorded the next block re-runs Phase-2 once
 /// (`Phase2Basis::invalidates(None)` fails closed), whatever basis it stands on.
@@ -12732,9 +12761,13 @@ impl Node {
         if refused {
             // Haskell: TraceForgedInvalidBlock (Error), then the block's
             // transactions leave the mempool. The replay put the block in the
-            // invalid set; a wrong era tag never does (it is a property of the
-            // tag, not of the transactions: see
-            // `own_block_failure_blames_transactions`).
+            // invalid set. A wrong era tag never gets here: the replay discards
+            // such a stored copy without marking its hash, because a peer's copy
+            // can be the honest block re-tagged. (The forge's own apply, below in
+            // `try_forge_block_at`, does mark its block for a wrong era, as
+            // Haskell marks every block it refuses: we made the bytes, so no
+            // honest copy exists under that hash. It keeps the transactions, see
+            // `own_block_failure_blames_transactions`.)
             error!(
                 target: "forge",
                 slot = slot.0,
@@ -13772,7 +13805,8 @@ impl Node {
                 // for a block that was adopted: a forged block the ledger refused returned
                 // above), as Haskell's mempool sync is its own thread (see
                 // `sync_mempool_with_ledger`).
-                self.sync_mempool_with_ledger(&block, next_slot).await;
+                self.sync_mempool_with_ledger(&block.transactions, next_slot)
+                    .await;
             }
             Err(e) => {
                 self.metrics
@@ -14354,6 +14388,8 @@ mod mempool_timeout_tests;
 mod opcert_startup_tests;
 #[cfg(test)]
 mod pulser_wire_tests;
+#[cfg(test)]
+mod refused_block_follower_tests;
 #[cfg(test)]
 mod required_signer_form_tests;
 #[cfg(test)]

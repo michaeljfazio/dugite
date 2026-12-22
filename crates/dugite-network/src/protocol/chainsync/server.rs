@@ -222,15 +222,14 @@ impl ChainSyncServer {
             .await
     }
 
-    /// Drain any pending rollback announcements, returning the most recent one.
-    ///
-    /// Multiple rollbacks may have queued up between calls — only the latest
-    /// matters because each successive rollback supersedes the previous one.
+    /// Drain the pending rollback announcements: where they leave a follower at
+    /// `cursor` (slot, hash), if they concern it.
     #[doc(hidden)]
-    pub fn drain_rollback(
+    pub fn drain_rollbacks_for(
+        cursor: (u64, [u8; 32]),
         rollback_rx: &mut broadcast::Receiver<RollbackAnnouncement>,
     ) -> Option<RollbackAnnouncement> {
-        ServeCore::drain_rollback(rollback_rx)
+        ServeCore::drain_rollbacks_for(cursor, rollback_rx)
     }
 }
 
@@ -1320,41 +1319,39 @@ mod tests {
         handle.await.unwrap().unwrap();
     }
 
-    /// Verify that drain_rollback() returns None when channel is empty.
+    /// Verify that drain_rollbacks_for() returns None when channel is empty.
     #[test]
-    fn drain_rollback_empty_channel_returns_none() {
+    fn drain_rollbacks_empty_channel_returns_none() {
         let (_tx, mut rx) = broadcast::channel::<RollbackAnnouncement>(4);
-        let result = ChainSyncServer::drain_rollback(&mut rx);
+        let result = ChainSyncServer::drain_rollbacks_for((40, [0x40; 32]), &mut rx);
         assert!(result.is_none(), "empty channel should return None");
     }
 
-    /// Verify that drain_rollback() returns the latest of multiple queued rollbacks.
+    /// Rollbacks to 10, 20 and 30 queued: a follower at 40 on the first dropped
+    /// chain shares only slot 10 with the server's chain (20 and 30 were added
+    /// after the first rollback, and it was never sent them), so it goes to 10.
+    /// A follower that a rollback does not reach is not moved by it.
     #[test]
-    fn drain_rollback_returns_latest_of_multiple() {
-        let (tx, mut rx) = broadcast::channel::<RollbackAnnouncement>(8);
-
-        // Queue 3 rollbacks — only the last should be returned.
-        tx.send(RollbackAnnouncement {
-            slot: 10,
-            hash: [0x01; 32],
-        })
-        .unwrap();
-        tx.send(RollbackAnnouncement {
-            slot: 20,
-            hash: [0x02; 32],
-        })
-        .unwrap();
-        tx.send(RollbackAnnouncement {
-            slot: 30,
-            hash: [0x03; 32],
-        })
-        .unwrap();
-
-        let result = ChainSyncServer::drain_rollback(&mut rx);
-        assert!(result.is_some());
-        let rb = result.unwrap();
-        assert_eq!(rb.slot, 30, "should return the latest (slot 30) rollback");
-        assert_eq!(rb.hash, [0x03; 32]);
+    fn drain_rollbacks_applies_each_to_where_the_last_left_the_follower() {
+        let queue = || {
+            let (tx, rx) = broadcast::channel::<RollbackAnnouncement>(8);
+            for n in [1u8, 2, 3] {
+                tx.send(RollbackAnnouncement {
+                    slot: 10 * u64::from(n),
+                    hash: [n; 32],
+                })
+                .unwrap();
+            }
+            rx
+        };
+        let at = |slot, hash| {
+            ChainSyncServer::drain_rollbacks_for((slot, [hash; 32]), &mut queue())
+                .map(|rb| (rb.slot, rb.hash))
+        };
+        assert_eq!(at(40, 0x40), Some((10, [1; 32])));
+        assert_eq!(at(10, 0x40), Some((10, [1; 32])), "same slot, other block");
+        assert_eq!(at(10, 1), None, "already there");
+        assert_eq!(at(5, 5), None, "behind every rollback");
     }
 
     /// Verify that the server handles MsgFindIntersect with multiple points,
