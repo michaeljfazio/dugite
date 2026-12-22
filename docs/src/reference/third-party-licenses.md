@@ -3,7 +3,7 @@
 Dugite depends on a number of open-source Rust crates. This page documents
 all third-party dependencies and their license terms.
 
-**Total dependencies:** 580
+**Total dependencies:** 579
 
 _Generated from `Cargo.lock` on 2026-11-28 at commit `d21b289a3c`. Regenerate with `just licenses` after any dependency change — nothing in CI does it for you._
 
@@ -52,7 +52,6 @@ Dugite itself is licensed under **Apache-2.0**. Counts below are per unique crat
 | MIT OR MPL-2.0 | 1 |
 | WTFPL | 1 |
 | (MIT OR Apache-2.0) AND Unicode-3.0 | 1 |
-| Unknown | 1 |
 | MIT AND Unicode-DFS-2016 | 1 |
 
 ## Licenses Needing Review
@@ -65,7 +64,6 @@ Everything not covered by a plainly permissive license (MIT, Apache-2.0, BSD, IS
 | imbl | 7.0.0 | MPL-2.0+ |
 | imbl-sized-chunks | 0.1.3 | MPL-2.0+ |
 | terminfo | 0.9.0 | WTFPL |
-| vrf_dalek | 0.1.0 | Unknown |
 | wezterm-bidi | 0.2.3 | MIT AND Unicode-DFS-2016 |
 
 ## Key Dependencies
@@ -90,7 +88,7 @@ backe... |
 | [toml](https://github.com/toml-rs/toml) | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 | A native Rust encoder and decoder of TOML-formatted files and streams. Provid... |
 | [blake2](https://github.com/RustCrypto/hashes) | 0.9.2 | MIT OR Apache-2.0 | BLAKE2 hash functions |
 | [blake2b_simd](https://github.com/oconnor663/blake2_simd) | 1.0.4 | MIT | a pure Rust BLAKE2b implementation with dynamic SIMD |
-| [sha2](https://github.com/RustCrypto/hashes) | 0.9.9 | MIT OR Apache-2.0 | Pure Rust implementation of the SHA-2 hash function family
+| [sha2](https://github.com/RustCrypto/hashes) | 0.11.0 | MIT OR Apache-2.0 | Pure Rust implementation of the SHA-2 hash function family
 including SHA-224,... |
 | [sha3](https://github.com/RustCrypto/hashes) | 0.12.0 | MIT OR Apache-2.0 | Implementation of the SHA-3 family of cryptographic hash algorithms |
 | [ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek) | 2.2.0 | BSD-3-Clause | Fast and efficient ed25519 EdDSA key generations, signing, and verification i... |
@@ -99,7 +97,7 @@ including SHA-224,... |
 | [k256](https://github.com/RustCrypto/elliptic-curves/tree/master/k256) | 0.13.4 | Apache-2.0 OR MIT | secp256k1 elliptic curve library written in pure Rust with support for ECDSA
 ... |
 | [kes-summed-ed25519](https://github.com/input-output-hk/kes) | 0.2.1 | Apache-2.0 | Key Evolving Signature |
-| vrf_dalek | 0.1.0 | Unknown |  |
+| [fiat-crypto](https://github.com/mit-plv/fiat-crypto) | 0.2.9 | MIT OR Apache-2.0 OR BSD-1-Clause | Fiat-crypto generated Rust |
 | [num-bigint](https://github.com/rust-num/num-bigint) | 0.4.8 | MIT OR Apache-2.0 | Big integer implementation for Rust |
 | [num-rational](https://github.com/rust-num/num-rational) | 0.4.2 | MIT OR Apache-2.0 | Rational numbers implementation for Rust |
 | [dashu-int](https://github.com/cmpute/dashu) | 0.4.2 | MIT OR Apache-2.0 | A big integer library with good performance |
@@ -176,7 +174,7 @@ Complete list of all third-party crates used by Dugite, sorted alphabetically.
 | [bitmaps](https://github.com/bodil/bitmaps) | 3.2.1 | MPL-2.0+ |
 | [blake2](https://github.com/RustCrypto/hashes) | 0.9.2 | MIT OR Apache-2.0 |
 | [blake2b_simd](https://github.com/oconnor663/blake2_simd) | 1.0.4 | MIT |
-| [block-buffer](https://github.com/RustCrypto/utils) | 0.9.0 | MIT OR Apache-2.0 |
+| [block-buffer](https://github.com/RustCrypto/utils) | 0.12.0 | MIT OR Apache-2.0 |
 | [blst](https://github.com/supranational/blst) | 0.3.16 | Apache-2.0 |
 | [borrow-or-share](https://github.com/yescallop/borrow-or-share) | 0.2.4 | MIT-0 |
 | [bs58](https://github.com/Nullus157/bs58-rs) | 0.5.1 | MIT/Apache-2.0 |
@@ -532,7 +530,7 @@ Complete list of all third-party crates used by Dugite, sorted alphabetically.
 | [serde_urlencoded](https://github.com/nox/serde_urlencoded) | 0.7.1 | MIT/Apache-2.0 |
 | [serde_with](https://github.com/jonasbb/serde_with/) | 3.21.0 | MIT OR Apache-2.0 |
 | [serde_with_macros](https://github.com/jonasbb/serde_with/) | 3.21.0 | MIT OR Apache-2.0 |
-| [sha2](https://github.com/RustCrypto/hashes) | 0.9.9 | MIT OR Apache-2.0 |
+| [sha2](https://github.com/RustCrypto/hashes) | 0.11.0 | MIT OR Apache-2.0 |
 | [sha3](https://github.com/RustCrypto/hashes) | 0.12.0 | MIT OR Apache-2.0 |
 | [sharded-slab](https://github.com/hawkw/sharded-slab) | 0.1.7 | MIT |
 | [shlex](https://github.com/comex/rust-shlex) | 1.3.0 | MIT OR Apache-2.0 |
@@ -634,13 +632,12 @@ Complete list of all third-party crates used by Dugite, sorted alphabetically.
 | [valuable](https://github.com/tokio-rs/valuable) | 0.1.1 | MIT |
 | [version_check](https://github.com/SergioBenitez/version_check) | 0.9.5 | MIT/Apache-2.0 |
 | [virtue](https://github.com/bincode-org/virtue) | 0.0.18 | MIT |
-| vrf_dalek | 0.1.0 | Unknown |
 | [vsimd](https://github.com/Nugine/simd) | 0.8.0 | MIT |
 | [vtparse](https://github.com/wez/wezterm) | 0.6.2 | MIT |
 | [wait-timeout](https://github.com/alexcrichton/wait-timeout) | 0.2.1 | MIT/Apache-2.0 |
 | [walkdir](https://github.com/BurntSushi/walkdir) | 2.5.0 | Unlicense/MIT |
 | [want](https://github.com/seanmonstar/want) | 0.3.1 | MIT |
-| [wasi](https://github.com/bytecodealliance/wasi) | 0.9.0+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
+| [wasi](https://github.com/bytecodealliance/wasi) | 0.11.1+wasi-snapshot-preview1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | [wasip2](https://github.com/bytecodealliance/wasi-rs) | 1.0.2+wasi-0.2.9 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | [wasip3](https://github.com/bytecodealliance/wasi-rs) | 0.4.0+wasi-0.3.0-rc-2026-01-06 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT |
 | [wasm-bindgen](https://github.com/wasm-bindgen/wasm-bindgen) | 0.2.118 | MIT OR Apache-2.0 |
@@ -734,9 +731,7 @@ naming explicitly:
 | zstd (C) | `zstd` / `zstd-sys` | Mithril snapshot decompression |
 | ring / aws-lc (C, asm) | rustls stack under `reqwest`, `tonic`, `mithril-client` | TLS |
 | libsecp256k1 (C) | **not used** | `dugite-uplc` deliberately uses pure-Rust `k256` instead of `secp256k1-sys` |
-| libsodium | **not used** | VRF is pure Rust via a forked `curve25519-dalek` |
+| libsodium | **not used** | VRF is pure Rust on `curve25519-dalek` and `fiat-crypto` |
 
-Four dependencies are git-pinned rather than published to crates.io:
-`vrf_dalek` and `curve25519-dalek-fork` (the IETF-03 VRF-compatible fork,
-required for Praos leader election), plus `amaru-uplc` and `cddl`, which are
-both development/conformance-only.
+Two dependencies are git-pinned rather than published to crates.io:
+`amaru-uplc` and `cddl`, which are both development/conformance-only.

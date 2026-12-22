@@ -21,11 +21,6 @@ ignore = [
     #         https://github.com/michaeljfazio/dugite/issues/1874 (nightly fuzz build).
     "RUSTSEC-2026-0620",
 
-    # curve25519-dalek 3.2.0, timing in Scalar::sub on the VRF proving path
-    # (git fork used by vrf_dalek); needs the fork moved to >= 4.1.3.
-    # Owner: https://github.com/michaeljfazio/dugite/issues/1873
-    "RUSTSEC-2024-0344",
-
     # crypto-bigint 0.5.5, timing variability. Used only by Plutus secp256k1
     # verify builtins on public data.
     # Owner: https://github.com/michaeljfazio/dugite/issues/1878
