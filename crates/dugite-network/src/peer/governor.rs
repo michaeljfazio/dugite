@@ -1623,7 +1623,16 @@ mod tests {
             demote_cooldown: Duration::from_secs(3600),
         };
         let mut gov = Governor::new(config);
-        let actions = gov.compute_actions(&pm, &[]);
+        let actions = gov.compute_actions_with_blp_at(
+            // Not before 300 s after the promotion.
+            Instant::now() + Duration::from_secs(300),
+            &pm,
+            &[],
+            &HashSet::new(),
+            &HashSet::new(),
+            None,
+            &HashSet::new(),
+        );
 
         assert!(
             actions

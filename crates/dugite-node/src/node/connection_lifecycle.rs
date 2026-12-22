@@ -5373,6 +5373,11 @@ impl ConnectionLifecycleManager {
         self.peer_manager_for_servers.clone()
     }
 
+    /// How many more PeerSharing requests may be made now.
+    pub(super) fn peersharing_slots_free(&self) -> usize {
+        self.peersharing_slots.available_permits()
+    }
+
     /// Create a minimal `ConnectionLifecycleManager` for use in unit tests.
     ///
     /// All channels and shared state are stubbed out with fresh, disconnected
@@ -7062,7 +7067,16 @@ pub(crate) mod tests {
             demote_cooldown: Duration::from_secs(3600),
         };
         let mut gov = dugite_network::peer::governor::Governor::new(config);
-        let actions = gov.compute_actions(&pm, &[]);
+        let actions = gov.compute_actions_with_blp_at(
+            // Not before 300 s after the promotion.
+            std::time::Instant::now() + Duration::from_secs(300),
+            &pm,
+            &[],
+            &Default::default(),
+            &Default::default(),
+            None,
+            &Default::default(),
+        );
 
         assert!(
             actions

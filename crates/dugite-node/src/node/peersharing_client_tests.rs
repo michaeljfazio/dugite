@@ -5,17 +5,23 @@
 //! `jobPeerShare` in `Governor/KnownPeers.hs` lowers the count in every
 //! completion and in its exception handler. These tests run the node's own
 //! client against remotes over real TCP connections.
+//!
+//! The same peer is not asked again at once either: 300 s after it became warm
+//! (`policyPeerShareActivationDelay`), 900 s after a request
+//! (`policyPeerShareRetryTime`) and 3600 s after one that failed
+//! (`policyPeerShareFailureRetryTime`), L165-169. The governor is asked for its
+//! decision at a time of the test's choice.
 
 use std::net::SocketAddr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use dugite_network::peer::governor::GovernorAction;
+use dugite_network::peer::governor::{Governor, GovernorAction, GovernorConfig, PeerTargets};
+use dugite_network::peer::manager::PeerSource;
 use dugite_network::protocol::peersharing::{encode_message, PeerSharingMessage};
 use dugite_network::MuxChannel;
 
 use super::connection_lifecycle::ConnectionLifecycleManager;
 use super::idle_inbound_tests::{connection, pass, recv};
-use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
 
 /// `MsgShareRequest` for the 8 peers we always ask for.
@@ -40,20 +46,21 @@ struct Remote {
 
 struct Net {
     lc: ConnectionLifecycleManager,
-    pm: NodePeerManager,
     remotes: Vec<Remote>,
 }
 
 /// A node with `count` warm peers.
 async fn net(count: usize) -> Net {
     let mut lc = ConnectionLifecycleManager::new_for_test();
-    let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+    let shared = lc.peer_manager_for_servers();
+    let mut pm = shared.write().await;
     let mut remotes = Vec::new();
     for _ in 0..count {
         let (mut conn, addr, ours) = connection(false).await;
         lc.register_inbound_connection(addr, ours, 1.0, &mut pm)
             .await
             .unwrap();
+        pm.inner.get_peer_mut(&addr).unwrap().peer_sharing = true;
         let requests = conn.peersharing_server_channel.take().unwrap();
         remotes.push(Remote {
             addr,
@@ -61,14 +68,74 @@ async fn net(count: usize) -> Net {
             requests,
         });
     }
-    Net { lc, pm, remotes }
+    drop(pm);
+    Net { lc, remotes }
 }
 
 impl Net {
     /// The governor picks this peer.
     async fn ask(&mut self, peer: usize) {
-        let action = GovernorAction::PeerShareRequest(self.remotes[peer].addr);
-        self.lc.handle_governor_action(action, &mut self.pm).await;
+        self.ask_at(self.remotes[peer].addr).await;
+    }
+
+    async fn ask_at(&mut self, addr: SocketAddr) {
+        let shared = self.lc.peer_manager_for_servers();
+        let mut pm = shared.write().await;
+        let action = GovernorAction::PeerShareRequest(addr);
+        self.lc.handle_governor_action(action, &mut pm).await;
+    }
+
+    /// Would the governor pick this peer at `now`?
+    async fn is_due(&self, peer: usize, now: Instant) -> bool {
+        let shared = self.lc.peer_manager_for_servers();
+        let pm = shared.read().await;
+        let mut governor = Governor::new(GovernorConfig {
+            targets: PeerTargets {
+                target_warm: self.remotes.len(),
+                target_hot: 0,
+                max_cold: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        // It picks one of those that are due at random.
+        let none = Default::default();
+        (0..50).any(|_| {
+            governor
+                .compute_actions_with_blp_at(now, &pm.inner, &[], &none, &none, None, &none)
+                .contains(&GovernorAction::PeerShareRequest(self.remotes[peer].addr))
+        })
+    }
+
+    /// The peer is not due `secs` seconds after `before`, and it is due as long
+    /// after `after`: what starts the wait came between the two.
+    #[track_caller]
+    fn waits(
+        &self,
+        peer: usize,
+        secs: u64,
+        before: Instant,
+        after: Instant,
+    ) -> impl std::future::Future<Output = ()> + '_ {
+        let at = std::panic::Location::caller();
+        let wait = Duration::from_secs(secs);
+        async move {
+            let early = before + wait - Duration::from_millis(1);
+            assert!(!self.is_due(peer, early).await, "{at}: before {secs} s");
+            assert!(self.is_due(peer, after + wait).await, "{at}: at {secs} s");
+        }
+    }
+
+    /// Wait until both slots are free: every request is over.
+    async fn requests_are_over(&self) {
+        let start = Instant::now();
+        while self.lc.peersharing_slots_free() != 2 {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "a request goes on"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     async fn request_arrives(&mut self, peer: usize) {
@@ -128,7 +195,9 @@ async fn a_failed_request_gives_its_slot_back() {
                 "the peer closes the connection" => net.remotes[peer].conn.shutdown().await,
                 _ => {
                     let addr = net.remotes[peer].addr;
-                    net.lc.demote_to_cold(addr, &mut net.pm).await.unwrap();
+                    let shared = net.lc.peer_manager_for_servers();
+                    let mut pm = shared.write().await;
+                    net.lc.demote_to_cold(addr, &mut pm).await.unwrap();
                 }
             }
         }
@@ -195,8 +264,77 @@ async fn a_peer_that_does_not_answer_holds_its_slot_for_10_seconds() {
 async fn a_peer_without_a_client_takes_no_slot() {
     let mut net = net(1).await;
     for n in 1..=2 {
-        let action = GovernorAction::PeerShareRequest(shared(n));
-        net.lc.handle_governor_action(action, &mut net.pm).await;
+        net.ask_at(shared(n)).await;
     }
     assert!(net.is_asked_in_time(0).await);
+}
+
+#[tokio::test]
+async fn a_new_peer_is_asked_after_300_seconds() {
+    let before = Instant::now();
+    let net = net(1).await;
+    net.waits(0, 300, before, Instant::now()).await;
+}
+
+/// The wait counts from the request, not from the answer.
+#[tokio::test]
+async fn a_peer_is_asked_again_after_900_seconds() {
+    let mut net = net(1).await;
+    let before = Instant::now();
+    net.ask(0).await;
+    let after = Instant::now();
+    net.request_arrives(0).await;
+    net.waits(0, 900, before, after).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    net.answers(0, answer(8)).await;
+    net.requests_are_over().await;
+    net.waits(0, 900, before, after).await;
+}
+
+/// A peer that was not asked, because two requests were in progress, does not
+/// wait for longer.
+#[tokio::test]
+async fn a_request_that_is_not_made_starts_no_wait() {
+    let before = Instant::now();
+    let mut net = net(3).await;
+    let after = Instant::now();
+    for peer in [0, 1, 2] {
+        net.ask(peer).await;
+    }
+    net.waits(2, 300, before, after).await;
+}
+
+/// The wait counts from the failure, and lasts while the peer is connected. A
+/// peer that comes back, forgotten in between or not, waits as a new one does.
+#[tokio::test]
+async fn a_peer_that_failed_is_asked_again_after_3600_seconds() {
+    for silent in [false, true] {
+        let mut net = net(1).await;
+        net.ask(0).await;
+        net.request_arrives(0).await;
+        let before = Instant::now();
+        if silent {
+            pass(Duration::from_secs(10)).await;
+        } else {
+            net.answers(0, vec![0x81, 0x18, 0x63]).await;
+        }
+        net.requests_are_over().await;
+        net.waits(0, 3600, before, Instant::now()).await;
+
+        let addr = net.remotes[0].addr;
+        for forgotten in [false, true] {
+            let before = Instant::now();
+            let known = net.lc.peer_manager_for_servers();
+            let mut known = known.write().await;
+            known.inner.demote_to_cold(&addr);
+            if forgotten {
+                known.inner.remove_peer(&addr);
+                known.inner.add_peer(addr, PeerSource::PeerSharing);
+                known.inner.get_peer_mut(&addr).unwrap().peer_sharing = true;
+            }
+            assert!(known.inner.promote_to_warm(&addr));
+            drop(known);
+            net.waits(0, 300, before, Instant::now()).await;
+        }
+    }
 }
