@@ -303,7 +303,8 @@ async fn the_first_reason_to_halt_is_kept_and_names_the_cause() {
         os_error: None,
     };
     type Halt = tokio::sync::watch::Sender<Option<String>>;
-    let halts: [(&str, Box<dyn Fn(&Halt)>); 3] = [
+    type HaltFor<'a> = Box<dyn Fn(&Halt) + 'a>;
+    let halts: [(&str, HaltFor); 3] = [
         (
             "ledger halted: something else. Wait.",
             Box::new(|h| super::halt_for_ledger(h, "something else.", "Wait.")),
