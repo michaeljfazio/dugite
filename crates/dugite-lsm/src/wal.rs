@@ -11,10 +11,14 @@
 //! [op_tag:    u8]         — 1 = insert, 2 = delete
 //! [key_len:   u16 LE]
 //! [key_bytes: key_len]
-//! [value_len: u16 LE]     — only if op_tag == 1
-//! [value:     value_len]  — only if op_tag == 1
+//! [value_len: u16 LE]     — only if op_tag == 1; the length modulo 65536
+//! [value]                 — only if op_tag == 1; the rest of the entry
 //! [crc32:     u32 LE]     — CRC of bytes from op_tag to end of value
 //! ```
+//!
+//! `value_len` cannot hold the length of a value of 64 KiB or more. The value
+//! is therefore what `total_len` leaves for it, and `value_len` only a check.
+//! Logs that older versions wrote are read whole the same way.
 //!
 //! ## Segment rotation
 //!
@@ -277,13 +281,24 @@ impl WalWriter {
     }
 }
 
+/// The length of a key is a `u16`, here and in the runs.
+fn check_key_len(key: &Key) -> Result<()> {
+    let (size, max) = (key.len(), u16::MAX as usize);
+    if size > max {
+        return Err(Error::KeyTooLarge { size, max });
+    }
+    Ok(())
+}
+
 /// Append the framed WAL entry of an insert to `buf`.
 fn encode_insert(buf: &mut Vec<u8>, key: &Key, value: &Value) -> Result<()> {
+    check_key_len(key)?;
     // op_tag(1) + key_len(2) + key + value_len(2) + value
     let mut payload = Vec::with_capacity(1 + 2 + key.len() + 2 + value.len());
     payload.push(OP_INSERT);
     payload.write_u16::<LittleEndian>(key.len() as u16)?;
     payload.extend_from_slice(key.as_ref());
+    // Modulo 65536 for a larger value: see "Entry format".
     payload.write_u16::<LittleEndian>(value.len() as u16)?;
     payload.extend_from_slice(value.as_ref());
     frame(buf, &payload)
@@ -291,6 +306,7 @@ fn encode_insert(buf: &mut Vec<u8>, key: &Key, value: &Value) -> Result<()> {
 
 /// Append the framed WAL entry of a delete to `buf`.
 fn encode_delete(buf: &mut Vec<u8>, key: &Key) -> Result<()> {
+    check_key_len(key)?;
     // op_tag(1) + key_len(2) + key
     let mut payload = Vec::with_capacity(1 + 2 + key.len());
     payload.push(OP_DELETE);
@@ -401,7 +417,7 @@ fn read_wal_entry<R: Read>(reader: &mut R, offset: u64) -> Result<(WalOp, usize)
     }
 
     // Parse the payload
-    let mut cursor = io::Cursor::new(&payload);
+    let mut cursor = io::Cursor::new(payload.as_slice());
     let op_tag = cursor.read_u8().map_err(|e| Error::WalCorruption {
         offset,
         detail: format!("failed to read op tag: {e}"),
@@ -424,19 +440,24 @@ fn read_wal_entry<R: Read>(reader: &mut R, offset: u64) -> Result<(WalOp, usize)
 
     let op = match op_tag {
         OP_INSERT => {
-            let value_len = cursor
-                .read_u16::<LittleEndian>()
-                .map_err(|e| Error::WalCorruption {
+            let value_len =
+                cursor
+                    .read_u16::<LittleEndian>()
+                    .map_err(|e| Error::WalCorruption {
+                        offset,
+                        detail: format!("failed to read value length: {e}"),
+                    })?;
+            let value_at = cursor.position() as usize;
+            let value_buf = payload.split_off(value_at);
+            if value_buf.len() as u16 != value_len {
+                return Err(Error::WalCorruption {
                     offset,
-                    detail: format!("failed to read value length: {e}"),
-                })? as usize;
-            let mut value_buf = vec![0u8; value_len];
-            cursor
-                .read_exact(&mut value_buf)
-                .map_err(|e| Error::WalCorruption {
-                    offset,
-                    detail: format!("truncated value: {e}"),
-                })?;
+                    detail: format!(
+                        "a value of {} bytes with a stored length of {value_len}",
+                        value_buf.len()
+                    ),
+                });
+            }
             WalOp::Insert(Key::new(key_buf), Value::new(value_buf))
         }
         OP_DELETE => WalOp::Delete(Key::new(key_buf)),
@@ -477,6 +498,81 @@ fn open_segment(wal_dir: &Path, segment_num: u64) -> Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The insert of `value` under the key `[7, 8]`, byte by byte as every
+    /// version has written it: `value_len` wraps around at 65,536.
+    fn old_insert(value: &[u8], value_len: u16) -> Vec<u8> {
+        let mut payload = vec![1, 2, 0, 7, 8];
+        payload.extend(value_len.to_le_bytes());
+        payload.extend(value);
+        let mut entry = (payload.len() as u32).to_le_bytes().to_vec();
+        entry.extend(&payload);
+        entry.extend(crc32fast::hash(&payload).to_le_bytes());
+        entry
+    }
+
+    fn replayed(log: &[u8]) -> Vec<WalOp> {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("wal-000001.log"), log).unwrap();
+        replay_wal(dir.path()).unwrap()
+    }
+
+    /// A value comes back whole at any length, and so does the entry after it,
+    /// also from a log an older version wrote.
+    #[test]
+    fn test_wal_keeps_values_of_64_kib_and_more() {
+        for (len, stored) in [(65_535, 65_535), (65_536, 0), (70_000, 4_464)] {
+            let value: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let (key, whole) = (Key::from([7, 8]), Value::from(value.clone()));
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut wal = WalWriter::new(dir.path(), 1 << 20, true).unwrap();
+            wal.log_insert(&key, &whole).unwrap();
+            wal.log_batch(&[(key.clone(), whole)], &[key]).unwrap();
+            let written = fs::read(dir.path().join("wal-000001.log")).unwrap();
+            let old = old_insert(&value, stored);
+            assert_eq!(
+                written[..old.len()],
+                old,
+                "{len}: the format is the old one"
+            );
+
+            let ops = replayed(&written);
+            assert_eq!(ops.len(), 3, "{len}");
+            for op in &ops[..2] {
+                let WalOp::Insert(k, v) = op else {
+                    panic!("{len}: {op:?}")
+                };
+                assert_eq!(k.as_ref(), [7, 8]);
+                assert!(v.as_ref() == value, "{len}: {} bytes came back", v.len());
+            }
+            assert!(matches!(&ops[2], WalOp::Delete(k) if k.as_ref() == [7, 8]));
+        }
+    }
+
+    /// The stored length is still a check: an entry it does not fit is damage.
+    #[test]
+    fn test_wal_refuses_a_value_that_does_not_fit_its_stored_length() {
+        assert_eq!(replayed(&old_insert(&[5; 300], 300)).len(), 1, "control");
+        for stored in [0, 299, 301] {
+            assert!(replayed(&old_insert(&[5; 300], stored)).is_empty());
+        }
+    }
+
+    /// A key whose length does not fit is not written.
+    #[test]
+    fn test_wal_refuses_a_key_it_cannot_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut wal = WalWriter::new(dir.path(), 1 << 20, true).unwrap();
+        let (longest, too_long) = (Key::from(vec![1; 65_535]), Key::from(vec![1; 65_536]));
+        let value = Value::from([9]);
+        wal.log_insert(&longest, &value).unwrap();
+        for result in [wal.log_insert(&too_long, &value), wal.log_delete(&too_long)] {
+            assert!(matches!(result, Err(Error::KeyTooLarge { .. })));
+        }
+        let ops = replay_wal(dir.path()).unwrap();
+        assert!(matches!(&ops[..], [WalOp::Insert(k, _)] if k.len() == 65_535));
+    }
 
     /// A WAL directory that cannot be listed fails `clear`; the segments in
     /// it are not known to be gone.

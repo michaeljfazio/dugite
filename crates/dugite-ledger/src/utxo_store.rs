@@ -1124,6 +1124,50 @@ mod tests {
         }
     }
 
+    /// An output can be far larger here than in its transaction: an empty list in
+    /// a datum takes 1 byte there and 13 here. So 5 KB on the wire pass 64 KiB in
+    /// the store, and such an output survives a kill, from the log and from a run.
+    #[test]
+    fn an_output_of_5_kb_can_take_more_than_64_kib_and_is_kept_whole() {
+        use dugite_primitives::transaction::PlutusData;
+        let output = |lists: usize| {
+            let data = PlutusData::List(vec![PlutusData::List(vec![]); lists]);
+            let raw_cbor = dugite_serialization::encode_plutus_data(&data);
+            let wire = raw_cbor.len();
+            let mut output = make_output(1);
+            output.datum = OutputDatum::InlineDatum {
+                data,
+                raw_cbor: Some(raw_cbor),
+            };
+            (wire, output)
+        };
+        let size = |lists| (output(lists).0, encode_value(&output(lists).1).len());
+        let (small, large) = (size(1_000), size(2_000));
+        assert_eq!((large.0 - small.0, large.1 - small.1), (1_000, 13_000));
+        let smallest = (1_000..).find(|n| size(*n).1 >= 65_536).unwrap();
+        println!(
+            "{smallest} lists: (wire, store) = {:?} bytes",
+            size(smallest)
+        );
+        println!("5500 lists: (wire, store) = {:?} bytes", size(5_500));
+        assert!(size(smallest).0 < 5_100);
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = make_input(1, 0);
+        for flushed in [false, true] {
+            // The same value in both rounds: once from the log, once from a run.
+            let mut store = UtxoStore::open(dir.path()).unwrap();
+            store.insert(input.clone(), output(smallest).1);
+            if flushed {
+                store.flush().unwrap();
+            }
+            drop(store);
+            let store = UtxoStore::open(dir.path()).unwrap();
+            let kept = store.lookup(&input);
+            assert_eq!(kept, Some(output(smallest).1), "flushed {flushed}");
+        }
+    }
+
     fn make_output_with_addr(lovelace: u64, addr: &Address) -> TransactionOutput {
         TransactionOutput {
             address: addr.clone(),
