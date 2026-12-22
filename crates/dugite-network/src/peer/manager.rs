@@ -143,6 +143,10 @@ pub struct PeerInfo {
     pub last_failure_decay: Instant,
     /// When this peer was first discovered.
     pub discovered_at: Instant,
+    /// Whether this address ever took a connection that serves us
+    /// (`knownSuccessfulConnection`): we dialled it and it accepted, or it is a
+    /// local root that dialled us from it, duplex.
+    pub reached: bool,
     /// Whether this peer supports peer sharing.
     pub peer_sharing: bool,
     /// Source of peer discovery.
@@ -189,6 +193,7 @@ impl PeerInfo {
             failure_count: 0,
             last_failure_decay: now,
             discovered_at: now,
+            reached: false,
             peer_sharing: false,
             source,
             next_connect_after: None,
@@ -466,6 +471,19 @@ impl PeerManager {
     /// Count peers in a given state.
     pub fn count_by_state(&self, state: PeerState) -> usize {
         self.peers.values().filter(|p| p.state == state).count()
+    }
+
+    /// Every peer we know, connected or not.
+    pub fn known_peers(&self) -> impl Iterator<Item = (&SocketAddr, &PeerInfo)> {
+        self.peers.iter()
+    }
+
+    /// This peer can be had at `addr`: we dialled it there and it accepted, or
+    /// it is a local root that dialled us from there, duplex.
+    pub fn peer_reached(&mut self, addr: &SocketAddr) {
+        if let Some(peer) = self.peers.get_mut(addr) {
+            peer.reached = true;
+        }
     }
 
     /// Get all peers in a given state.

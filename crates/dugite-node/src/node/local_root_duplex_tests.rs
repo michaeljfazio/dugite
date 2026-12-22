@@ -56,7 +56,6 @@ impl TestNode {
             warm_valency: 1,
             diffusion_mode: None,
             behind_firewall: false,
-            advertise: false,
             trustable: true,
         });
     }

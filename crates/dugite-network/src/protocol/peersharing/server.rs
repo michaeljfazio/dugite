@@ -2,7 +2,7 @@
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
-use rand::seq::SliceRandom as _;
+use std::future::Future;
 use std::net::SocketAddr;
 
 use super::{decode_message, encode_message, is_routable, PeerSharingMessage};
@@ -13,12 +13,17 @@ pub struct PeerSharingServer;
 impl PeerSharingServer {
     /// Run the PeerSharing server loop.
     ///
-    /// `known_peers` is the set of routable peer addresses we can share.
-    /// The server filters non-routable addresses before responding.
-    pub async fn run(
+    /// `share` is asked for the addresses to answer each request with. The
+    /// server filters non-routable addresses before responding, and never
+    /// sends more than were asked for.
+    pub async fn run<Share, Peers>(
         channel: &mut MuxChannel,
-        known_peers: &[SocketAddr],
-    ) -> Result<(), ProtocolError> {
+        share: Share,
+    ) -> Result<(), ProtocolError>
+    where
+        Share: Fn(u8) -> Peers,
+        Peers: Future<Output = Vec<SocketAddr>>,
+    {
         loop {
             let msg_bytes = channel.recv().await.map_err(ProtocolError::from)?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
@@ -28,21 +33,12 @@ impl PeerSharingServer {
 
             match msg {
                 PeerSharingMessage::MsgShareRequest(amount) => {
-                    // Filter to only routable addresses, then shuffle before
-                    // limiting to the requested amount.
-                    //
-                    // B17: Returning peers in deterministic order (e.g. always the
-                    // first N from `known_peers`) allows a peer to enumerate our full
-                    // peer list incrementally by making repeated requests.  Shuffling
-                    // prevents full enumeration and mirrors cardano-node's behaviour.
-                    let mut routable: Vec<SocketAddr> = known_peers
-                        .iter()
+                    let peers: Vec<SocketAddr> = share(amount)
+                        .await
+                        .into_iter()
                         .filter(|addr| is_routable(&addr.ip()))
-                        .copied()
+                        .take(amount as usize)
                         .collect();
-                    routable.shuffle(&mut rand::rng());
-                    let peers: Vec<SocketAddr> =
-                        routable.into_iter().take(amount as usize).collect();
 
                     let reply = encode_message(&PeerSharingMessage::MsgSharePeers(peers));
                     channel.send(reply).await.map_err(ProtocolError::from)?;
@@ -102,14 +98,16 @@ mod tests {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 3001), // RFC1918
         ];
 
-        let handle =
-            tokio::spawn(async move { PeerSharingServer::run(&mut channel, &peers).await });
+        let handle = tokio::spawn(async move {
+            let share = |_| std::future::ready(peers.clone());
+            PeerSharingServer::run(&mut channel, share).await
+        });
 
         // Request 10 peers
         let req = encode_message(&PeerSharingMessage::MsgShareRequest(10));
         ingress_tx.send(Bytes::from(req)).await.unwrap();
 
-        // Should only get the 2 routable addresses (order may vary due to shuffle).
+        // Should only get the 2 routable addresses.
         let (_, _, resp) = egress_rx.recv().await.unwrap();
         if let PeerSharingMessage::MsgSharePeers(addrs) = decode_message(&resp).unwrap() {
             assert_eq!(
@@ -117,7 +115,6 @@ mod tests {
                 2,
                 "only 2 routable addresses should be returned"
             );
-            // B17: Addresses are now shuffled, so we check presence rather than order.
             let ips: Vec<_> = addrs.iter().map(|a| a.ip()).collect();
             assert!(
                 ips.contains(&IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))),
@@ -147,8 +144,10 @@ mod tests {
             .map(|i| SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 2, 3, i)), 3001))
             .collect();
 
-        let handle =
-            tokio::spawn(async move { PeerSharingServer::run(&mut channel, &peers).await });
+        let handle = tokio::spawn(async move {
+            let share = |_| std::future::ready(peers.clone());
+            PeerSharingServer::run(&mut channel, share).await
+        });
 
         // Request only 3
         let req = encode_message(&PeerSharingMessage::MsgShareRequest(3));

@@ -102,7 +102,7 @@ Peers the node should always maintain connections with. Typically used for:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `accessPoints` | array | required | List of `{address, port}` entries |
-| `advertise` | boolean | `false` | Whether to share these peers via peer sharing protocol |
+| `advertise` | boolean | `false` | Whether to share these peers via peer sharing protocol. If `false`, no peer at the same IP address is shared, whatever its port, except one that another group advertises at exactly its address |
 | `valency` | integer | 1 | *Deprecated.* Target number of active connections. Use `hotValency` instead |
 | `hotValency` | integer | `valency` | Target number of hot (actively syncing) peers. Takes precedence over `valency` when both are set |
 | `warmValency` | integer | `hotValency + 1` | Target number of warm (connected, not syncing) peers |

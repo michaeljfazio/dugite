@@ -5315,28 +5315,28 @@ impl Node {
                 }
             }
 
-            // Resolve local root group members for per-group valency registration.
-            // Each entry carries resolved addresses plus all topology metadata so
-            // `add_local_root_group` can be called with fully-populated info.
-            let mut resolved_groups: Vec<networking::LocalRootGroupInfo> = Vec::new();
-            for (orig_index, group) in self.topology.local_roots.iter().enumerate() {
-                let mut group_addrs = Vec::new();
-                for ap in &group.access_points {
-                    let addrs = resolve_with_srv(dns_resolver.as_ref(), &ap.address, ap.port).await;
-                    if addrs.is_empty() {
-                        warn!(
-                            address = %ap.address,
-                            port = ap.port,
-                            "Failed to resolve local root group member address (SRV + A/AAAA both failed)"
-                        );
-                    } else {
-                        group_addrs.extend(addrs);
-                    }
-                }
-                if !group_addrs.is_empty() {
-                    resolved_groups.push(local_root_group_info(orig_index, group, group_addrs));
-                }
+            let mut pm = peer_manager.write().await;
+            for socket_addr in resolved_peers {
+                pm.add_config_peer(socket_addr);
             }
+            // Register bootstrap peers for the UseBootstrapPeers HAA path (must
+            // be AFTER add_config_peer so the peer table has them).
+            for socket_addr in resolved_bootstrap {
+                pm.add_bootstrap_peer(socket_addr);
+            }
+            // The local roots, with their flags and per-group valency targets.
+            // The flags go first: a peer that may not be shared must not be
+            // while the names resolve.
+            pm.set_local_root_flags(&self.topology.local_roots);
+            drop(pm);
+            let mut local_root_addrs = std::collections::HashMap::new();
+            resolve_local_roots(
+                &peer_manager,
+                dns_resolver.as_ref(),
+                &self.topology.local_roots,
+                &mut local_root_addrs,
+            )
+            .await;
 
             // #871: periodic DNS re-resolution of topology / local-root names.
             //
@@ -5348,9 +5348,9 @@ impl Node {
             // both sets periodically, re-registering resolved addresses
             // (idempotent by SocketAddr — inner add_peer never overwrites) and
             // upserting each local-root group by its stable `local-root-{index}`
-            // name. On an EMPTY resolution it keeps the previous addresses (never
-            // forgets a group / bootstrap set on a transient failure — this fixes
-            // the startup-drop). A fixed 5-minute interval approximates
+            // name. A name that does not resolve keeps its previous addresses
+            // (never forgets a root / bootstrap set on a transient failure —
+            // this fixes the startup-drop). A fixed 5-minute interval approximates
             // cardano-node's TTL-driven DNSActions; resolve_with_srv does not yet
             // surface record TTLs. (Stale rotated-out IPs linger as Topology cold
             // peers rather than being pruned; connectivity is restored via the
@@ -5387,42 +5387,21 @@ impl Node {
                                 }
                             }
                         }
-                        // Re-resolve local-root groups, upserting by stable name.
-                        for (gi, group) in re_groups.iter().enumerate() {
-                            let mut group_addrs = Vec::new();
-                            for ap in &group.access_points {
-                                let addrs =
-                                    resolve_with_srv(resolver.as_ref(), &ap.address, ap.port).await;
-                                group_addrs.extend(addrs);
-                            }
-                            if group_addrs.is_empty() {
-                                continue; // keep previous group on transient failure
-                            }
-                            let mut w = re_pm.write().await;
-                            w.add_local_root_group(local_root_group_info(gi, group, group_addrs));
-                        }
+                        // Re-resolve the local roots, also those of a topology
+                        // reloaded since.
+                        resolve_local_roots(
+                            &re_pm,
+                            resolver.as_ref(),
+                            &re_groups,
+                            &mut local_root_addrs,
+                        )
+                        .await;
                     }
                     tracing::debug!("DNS re-resolution loop exiting (shutdown)");
                 });
             }
 
-            let mut pm = peer_manager.write().await;
-            for socket_addr in resolved_peers {
-                pm.add_config_peer(socket_addr);
-            }
-            // Register bootstrap peers for the UseBootstrapPeers HAA path (must
-            // be AFTER add_config_peer so the peer table has them).
-            for socket_addr in resolved_bootstrap {
-                pm.add_bootstrap_peer(socket_addr);
-            }
-            // Register per-group valency targets.  This must happen AFTER
-            // add_config_peer() calls so the peer table contains the members.
-            // #871: give each group a stable name (its topology index) so the
-            // periodic DNS re-resolution loop can upsert it in place.
-            for group in resolved_groups {
-                pm.add_local_root_group(group);
-            }
-
+            let pm = peer_manager.read().await;
             let stats = pm.stats();
             info!(
                 known = stats.cold + stats.warm + stats.hot,
@@ -14011,12 +13990,16 @@ fn ledger_peers_resolver() -> Arc<dyn dugite_network::peer::discovery::DnsResolv
 /// follows `readUseBootstrapPeers` through `monitorBootstrapPeersFlag`,
 /// `Governor/Monitor.hs` L392-430). PeerSharing comes from the node config,
 /// which a topology reload does not change.
+///
+/// The advertise flags of its local roots take effect first, before any name is
+/// resolved. The groups themselves stay as they were at startup.
 pub(crate) async fn add_reloaded_topology_peers(
     pm: &Arc<RwLock<NodePeerManager>>,
     public_roots: &std::sync::RwLock<Vec<(String, u16)>>,
     topology: &crate::topology::Topology,
 ) -> usize {
     *public_roots.write().unwrap_or_else(|e| e.into_inner()) = public_root_access_points(topology);
+    pm.write().await.set_local_root_flags(&topology.local_roots);
     let new_peers = topology.detailed_peers();
     let mut resolved: Vec<std::net::SocketAddr> = Vec::new();
     for peer in &new_peers {
@@ -14301,6 +14284,53 @@ pub(crate) fn registers_as_bootstrap_peer(peer: &crate::topology::TopologyPeer) 
     peer.source == crate::topology::TopologyPeerSource::Bootstrap
 }
 
+/// Resolve the names of the local roots and give the peer manager the result:
+/// `groups` as local-root groups, and the addresses of the roots whose
+/// advertise flags it has, which a reload can have changed. A name that does not
+/// resolve keeps the addresses in `last`. Used at startup and by the DNS
+/// re-resolution loop.
+pub(crate) async fn resolve_local_roots(
+    pm: &RwLock<NodePeerManager>,
+    resolver: &dyn dugite_network::peer::discovery::DnsResolver,
+    groups: &[crate::topology::LocalRootGroup],
+    last: &mut std::collections::HashMap<(String, u16), Vec<SocketAddr>>,
+) {
+    let mut names: std::collections::BTreeSet<_> = pm.read().await.local_root_names().collect();
+    let members = groups.iter().flat_map(|g| &g.access_points);
+    names.extend(members.map(|ap| (ap.address.clone(), ap.port)));
+    for name in names {
+        let (address, port) = &name;
+        let addrs =
+            dugite_network::peer::discovery::resolve_with_srv(resolver, address, *port).await;
+        if !addrs.is_empty() {
+            let mut pm = pm.write().await;
+            pm.local_root_resolved(address, *port, &addrs);
+            last.insert(name, addrs);
+        } else if let std::collections::hash_map::Entry::Vacant(unresolved) = last.entry(name) {
+            // Once only: the loop tries again every five minutes.
+            let (address, port) = unresolved.key();
+            warn!(
+                %address,
+                port,
+                "Failed to resolve local root address (SRV + A/AAAA both failed)"
+            );
+            unresolved.insert(Vec::new());
+        }
+    }
+    for (index, group) in groups.iter().enumerate() {
+        let names = group.access_points.iter();
+        let addrs: Vec<_> = names
+            .filter_map(|ap| last.get(&(ap.address.clone(), ap.port)))
+            .flatten()
+            .copied()
+            .collect();
+        if !addrs.is_empty() {
+            let mut pm = pm.write().await;
+            pm.add_local_root_group(local_root_group_info(index, group, addrs));
+        }
+    }
+}
+
 /// The local-root group `Node::run` registers for topology group `index`
 /// resolved to `addrs`, under the stable name the DNS re-resolution loop
 /// upserts it by. `trustable` is the group's flag (Haskell `PeerTrustable`),
@@ -14321,7 +14351,6 @@ pub(crate) fn local_root_group_info(
             _ => networking::DiffusionMode::InitiatorAndResponder,
         }),
         behind_firewall: group.is_behind_firewall(),
-        advertise: group.advertise,
         trustable: group.trustable,
     }
 }
@@ -14469,6 +14498,8 @@ mod mempool_chain_tests;
 mod mempool_timeout_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
+#[cfg(test)]
+mod peersharing_server_tests;
 #[cfg(test)]
 mod pool_metadata_hash_tests;
 #[cfg(test)]
