@@ -2863,8 +2863,8 @@ mod tests {
     ///    (`required_signers`) — the semantic upgrade is Dijkstra-only.
     /// 4. Decoder is backward-compatible: a Dijkstra body whose key-14
     ///    elements are bare 28-byte bstrs still decodes (each becomes
-    ///    `Credential::VerificationKey`), matching upstream's
-    ///    `decodeGuards` per-element peek.
+    ///    `Credential::VerificationKey`), as upstream's `decodeGuards`
+    ///    takes a set whose first element is a key hash.
     /// 5. `required_signers` stays populated with the VK subset of
     ///    `guards`, so legacy Conway-era consumers keep working when fed a
     ///    Dijkstra body.
@@ -2977,8 +2977,8 @@ mod tests {
 
     /// Decoder backward compatibility: a Dijkstra body whose key-14
     /// elements are bare bstr(28) (legacy Conway-shaped) still decodes —
-    /// each entry materialises as `Credential::VerificationKey`. Mirrors
-    /// upstream `decodeGuards`'s per-element token-type peek.
+    /// each entry materialises as `Credential::VerificationKey`, as in
+    /// upstream `decodeGuards` when the first element is a key hash.
     #[test]
     fn guards_decoder_accepts_bare_keyhash_form() {
         use dugite_primitives::credentials::Credential;

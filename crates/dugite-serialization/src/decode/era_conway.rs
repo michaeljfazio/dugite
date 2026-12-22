@@ -542,9 +542,8 @@ pub(crate) fn decode_conway_tx_body(
     // Conway:  key 14 = required_signers : set<addr_keyhash>
     // Dijkstra: key 14 = guards          : OSet (Credential Guard)
     //
-    // The decoder accepts both wire shapes per upstream's `decodeGuards`:
-    // - bare bstr(28)               -> Credential::VerificationKey (legacy)
-    // - array(2) [type, hash28]     -> full Credential (Dijkstra)
+    // Conway takes bare key hashes only. Dijkstra takes a set of key hashes or a set of
+    // credentials, see `read_guards`.
     //
     // `required_signers` is still populated with the key-hash subset so all
     // Conway-era consumers (CLI tx builder, mempool, witness validator)
@@ -660,39 +659,31 @@ pub(crate) fn decode_conway_tx_body(
                 )?;
             }
             14 => {
-                // Conway:  required_signers : set<addr_keyhash>
-                // Dijkstra: guards          : OSet (Credential Guard)
+                // Conway: `ctbrReqSignerHashes :: Set (KeyHash Guard)` (`Conway/TxBody.hs`
+                // L136, L229-234), non-empty when supplied. A credential is refused.
+                // Dijkstra: `decodeGuards`, a plain field (`Dijkstra/TxBody.hs` L401).
                 //
-                // Per upstream `decodeGuards` (Cardano.Ledger.Dijkstra.TxBody),
-                // each element may be either:
-                //   - bare bstr(28)        => Credential::VerificationKey
-                //   - array(2)[type, h28]  => full Credential
-                // Both shapes coexist in the same set (the type peek is per
-                // element, not per set). Required_signers stays populated with
-                // the key-hash subset for Conway-shaped callers; the full
-                // credential list is surfaced through `guards` for Dijkstra+
-                // witness validation. Issue #475 Phase 3.5.
-                let parsed: Vec<Credential> = r.read_set_strict(|r| {
-                    let ty = r.peek_major()?;
-                    match ty {
-                        Type::Array | Type::ArrayIndef => read_stake_credential(r),
-                        Type::Bytes | Type::BytesIndef => {
-                            let h28 = read_hash28(r)?;
-                            Ok(Credential::VerificationKey(h28))
-                        }
-                        other => Err(SerializationError::CborDecode(format!(
-                            "guards (TxBody key 14): expected bstr or array, got {other:?}"
-                        ))),
-                    }
-                })?;
-                // Conway's key 14 is `fieldGuarded` non-empty; Dijkstra's `decodeGuards` is a
-                // plain field (`Dijkstra/TxBody.hs:392-394`).
-                if era != Era::Dijkstra {
+                // `required_signers` holds the key hashes in both eras; the credentials
+                // of a Dijkstra body are in `guards`.
+                let parsed = if era == Era::Dijkstra {
+                    read_guards(r)?
+                } else {
+                    let hashes = r.read_set_strict(|r| {
+                        read_hash28(r).map_err(|e| {
+                            SerializationError::CborDecode(format!(
+                                "Required Signer Hashes: expected a key hash: {e}"
+                            ))
+                        })
+                    })?;
                     crate::decode::helpers::require_non_empty(
-                        parsed.is_empty(),
+                        hashes.is_empty(),
                         "Required Signer Hashes",
                     )?;
-                }
+                    hashes
+                        .into_iter()
+                        .map(Credential::VerificationKey)
+                        .collect()
+                };
                 for cred in &parsed {
                     if let Credential::VerificationKey(h28) = cred {
                         required_signers.push(h28.to_hash32_padded());
@@ -848,6 +839,29 @@ pub(crate) fn decode_conway_tx_body(
                                    // contains the key-hash-only subset (every entry
                                    // is a Credential::VerificationKey) so callers
                                    // can iterate uniformly.
+    })
+}
+
+/// Dijkstra `guards` (body key 14), Haskell `decodeGuards` (`Dijkstra/TxBody.hs` L1663-1679).
+///
+/// The form of the FIRST element holds for the whole set: an array means every element is a
+/// credential, anything else means every element is a bare key hash. A mix is refused.
+fn read_guards(r: &mut Reader<'_>) -> Result<Vec<Credential>, SerializationError> {
+    let mut credentials = None;
+    r.read_set_strict(|r| {
+        let as_credential = match credentials {
+            Some(known) => known,
+            None => {
+                let first = matches!(r.peek_major()?, Type::Array | Type::ArrayIndef);
+                *credentials.insert(first)
+            }
+        };
+        if as_credential {
+            read_stake_credential(r)
+        } else {
+            read_hash28(r).map(Credential::VerificationKey)
+        }
+        .map_err(|e| SerializationError::CborDecode(format!("guards: {e}")))
     })
 }
 
@@ -1042,26 +1056,10 @@ pub(crate) fn decode_sub_tx_body(
                 sub.script_data_hash = Some(read_hash32(r)?);
             }
             14 => {
-                // guards: OSet (Credential Guard) — identical wire shape
-                // to the top-level body's own key 14 (bare bstr(28) =>
-                // VerificationKey, or array(2)[type,h28] => full
-                // Credential). Dijkstra removed the classic
-                // required-signers field entirely, so — unlike the
-                // top-level decoder — there is no required_signers subset
-                // to also populate here.
-                sub.guards = r.read_set_strict(|r| {
-                    let ty = r.peek_major()?;
-                    match ty {
-                        Type::Array | Type::ArrayIndef => read_stake_credential(r),
-                        Type::Bytes | Type::BytesIndef => {
-                            let h28 = read_hash28(r)?;
-                            Ok(Credential::VerificationKey(h28))
-                        }
-                        other => Err(SerializationError::CborDecode(format!(
-                            "sub-tx guards (key 14): expected bstr or array, got {other:?}"
-                        ))),
-                    }
-                })?;
+                // guards: `decodeGuards`, as for a top-level body: `decoderByKey` has one
+                // key 14 for both levels (`Dijkstra/TxBody.hs` L401). There is no
+                // `required_signers` subset to fill here.
+                sub.guards = read_guards(r)?;
             }
             15 => {
                 // network_id
