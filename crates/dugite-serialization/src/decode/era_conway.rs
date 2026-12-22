@@ -2922,10 +2922,9 @@ pub(crate) fn decode_conway_witness_set(
                 // the wire-order `Vec` stays aligned with
                 // `witness_native_script_original_bytes`. At decoder version 12 a
                 // duplicate script is a decode failure
-                // (`noDuplicateNativeScriptsDecoder`); `read_set_strict` compares
-                // the original bytes, which is the same equality.
+                // (`noDuplicateNativeScriptsDecoder`), again by original bytes.
                 native_scripts = if decoder_version_for_era(era) >= 12 {
-                    r.read_set_strict(|r| read_native_script(r, era))?
+                    r.read_set_strict_by_original_bytes(|r| read_native_script(r, era))?
                 } else {
                     r.read_set(|r| read_native_script(r, era))?
                 };
@@ -2980,10 +2979,10 @@ pub(crate) fn decode_conway_witness_set(
                 // bytes) and every consumer already works on the hash-keyed set,
                 // so below Dijkstra the `Vec` stays in wire order, aligned with
                 // `plutus_data_element_spans`. At decoder version 12 a duplicate
-                // is a decode failure; `read_set_strict` compares original bytes.
+                // is a decode failure, again by original bytes.
                 let pd_start = r.position();
                 plutus_data = if decoder_version_for_era(era) >= 12 {
-                    r.read_set_strict(|r| read_plutus_data(r))?
+                    r.read_set_strict_by_original_bytes(|r| read_plutus_data(r))?
                 } else {
                     r.read_set(|r| read_plutus_data(r))?
                 };
