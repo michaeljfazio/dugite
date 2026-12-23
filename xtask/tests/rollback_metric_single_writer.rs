@@ -168,3 +168,93 @@ fn old_conflated_metric_name_is_no_longer_exported() {
         );
     }
 }
+
+/// Scripts, configuration and docs must not read the retired name either: a
+/// reader of a metric that is not served sees nothing, or 0. Comment lines may
+/// name it, to explain the rename.
+#[test]
+fn old_conflated_metric_name_is_not_read_outside_comments() {
+    let root = repo_root();
+    let listed = std::process::Command::new("git")
+        .args([
+            "ls-files", "-z", "--", "config", "docs", "scripts", "testnet",
+        ])
+        .current_dir(&root)
+        .output()
+        .expect("git ls-files");
+    assert!(listed.status.success(), "git ls-files failed");
+    let mut scanned = 0;
+    let mut readers = Vec::new();
+    for name in listed.stdout.split(|b| *b == 0).filter(|n| !n.is_empty()) {
+        let name = std::str::from_utf8(name).expect("UTF-8 path");
+        let Ok(text) = std::fs::read_to_string(root.join(name)) else {
+            continue; // binary fixtures
+        };
+        scanned += 1;
+        // In Markdown `#` is a heading, so it has no comment lines.
+        let comments = !name.ends_with(".md");
+        for (index, line) in text.lines().enumerate() {
+            let code = line.trim_start();
+            if code.contains("dugite_rollback_count_total") && !(comments && code.starts_with('#'))
+            {
+                readers.push(format!("{name}:{}", index + 1));
+            }
+        }
+    }
+    assert!(scanned > 50, "only {scanned} files scanned");
+    assert!(
+        readers.is_empty(),
+        "these read the retired dugite_rollback_count_total: {readers:?}"
+    );
+}
+
+/// The committed dashboard is what the generator writes, so that generating it
+/// again brings back no retired metric.
+#[test]
+fn committed_dashboard_is_the_generated_one() {
+    let root = repo_root();
+    let generated = std::process::Command::new("python3")
+        .args(["-I", "scripts/monitoring/gen_dashboard.py"])
+        .current_dir(&root)
+        .output()
+        .expect("run gen_dashboard.py");
+    assert!(generated.status.success(), "gen_dashboard.py failed");
+    let generated: serde_json::Value =
+        serde_json::from_slice(&generated.stdout).expect("generator writes JSON");
+    let committed: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("config/monitoring/grafana-dashboard.json"))
+            .expect("read the committed dashboard"),
+    )
+    .expect("committed dashboard is JSON");
+    assert!(
+        generated == committed,
+        "config/monitoring/grafana-dashboard.json differs from the output of \
+         scripts/monitoring/gen_dashboard.py"
+    );
+}
+
+/// The devnet's counter reader fails, and prints no number, when the metric is
+/// not served or the endpoint does not answer.
+#[test]
+fn devnet_counter_reader_refuses_a_missing_metric() {
+    let root = repo_root();
+    // `curl` is replaced by a shell function, so no node and no port is needed.
+    let script = r#"
+set -u
+. testnet/local-devnet/lib/metrics.sh
+curl() { printf '# TYPE a_total counter\na_total 7\n'; }
+[ "$(metric_counter 1 a_total)" = 7 ] || exit 11
+out=$(metric_counter 1 b_total) && exit 12
+[ -z "$out" ] || exit 13
+curl() { return 7; }
+out=$(metric_counter 1 a_total) && exit 14
+[ -z "$out" ] || exit 15
+exit 0
+"#;
+    let status = std::process::Command::new("bash")
+        .args(["-c", script])
+        .current_dir(&root)
+        .status()
+        .expect("run bash");
+    assert_eq!(status.code(), Some(0), "exit code names the failed check");
+}

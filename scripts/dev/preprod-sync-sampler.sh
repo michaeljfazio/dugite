@@ -34,7 +34,7 @@ while kill -0 "$PID" 2>/dev/null; do
   EP=$(date +%s)
   BLK=$(m dugite_block_number); SLT=$(m dugite_slot_number)
   APP=$(m dugite_blocks_applied_total); RCV=$(m dugite_blocks_received_total)
-  RBK=$(m dugite_rollback_count_total); NCN=$(m dugite_fetched_blocks_not_connecting_total)
+  RBK=$(m dugite_ledger_reorg_total); NCN=$(m dugite_fetched_blocks_not_connecting_total)
   HOT=$(m dugite_peers_hot); WRM=$(m dugite_peers_warm); CLD=$(m dugite_peers_cold); CON=$(m dugite_peers_connected)
   FMC=$(m dugite_peer_block_fetch_ms_count); FMS=$(m dugite_peer_block_fetch_ms_sum)
   CPT=$(cputime_secs "$PID")
