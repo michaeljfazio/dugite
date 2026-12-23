@@ -599,6 +599,16 @@ impl UtxoStore {
         UtxoReadView(self.or_stop("read view", self.tree().read_view()))
     }
 
+    /// The inputs the address index has for `address`, copied; no output is read. Empty
+    /// when indexing is off. For a reader that takes these and a [`Self::read_view`]
+    /// under one lock and reads the outputs from the view after releasing it.
+    pub fn inputs_at_address(&self, address: &Address) -> Vec<TransactionInput> {
+        self.address_index
+            .get(address)
+            .map(|inputs| inputs.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// List every `(input, output)` pair whose output address matches `addr`.
     ///
     /// Backed by the secondary `address_index` HashMap when indexing is
