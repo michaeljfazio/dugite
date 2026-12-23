@@ -303,8 +303,9 @@ impl Node {
     /// ledger: the open era ends at the safe-zone horizon from the ledger tip,
     /// so a node whose tip is far behind has no current slot at all. The "at tip"
     /// judgement treats the two reasons differently: past the horizon the tip is
-    /// too old (Haskell `realDurationUntilTooOld` returns `Already` on
-    /// `PastHorizon`), while with no system start there is nothing to judge by.
+    /// not current, while with no system start there is nothing to judge by.
+    /// The block-apply path asks before it applies the block, so the first block
+    /// of a node that comes back into range is applied in catch-up mode.
     pub(crate) async fn wall_clock_slot_for_tip_judgement(&self) -> super::WallClockSlot {
         #[cfg(test)]
         if let Some(slot) = self.wall_clock_slot_for_test {

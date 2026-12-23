@@ -14,7 +14,17 @@ use dugite_consensus::era_history::{EraHistory, EraParams};
 use dugite_primitives::time::{SlotNo, SystemStart};
 use tokio::sync::RwLock;
 
-use super::forge_clock::{slot_and_next_start, spawn_slot_clock, ForgeClock, SlotSignal};
+use super::forge_clock::{
+    slot_and_next_start, spawn_slot_clock, ForgeClock, SlotSignal, SystemClockMovedBack,
+};
+
+/// `next_wake`, bounded: a clock that stays in "unknown" fails the test at once
+/// (tokio time is paused) instead of hanging it until the runner's limit.
+async fn bounded_wake(sc: &mut ForgeClock) -> Result<Option<SlotNo>, SystemClockMovedBack> {
+    tokio::time::timeout(Duration::from_secs(600), sc.next_wake())
+        .await
+        .expect("next_wake is bounded")
+}
 
 fn system_start() -> SystemStart {
     SystemStart {
@@ -101,7 +111,7 @@ async fn new_clock_checks(
     let clock = mock_clock(origin);
     let mut out = Vec::new();
     for k in 0..checks {
-        let slot = sc.next_wake().await.unwrap().expect("a slot");
+        let slot = bounded_wake(&mut sc).await.unwrap().expect("a slot");
         out.push((slot.0, clock()));
         tokio::time::sleep(Duration::from_millis(jitter_ms[k % jitter_ms.len()])).await;
     }
@@ -219,14 +229,14 @@ async fn a_late_wake_checks_the_current_slot_once_and_never_backfills() {
     let origin = at(&system_start(), 10.5);
     let (mut sc, eh) = clock_for(shelley_only(), origin);
     let clock = mock_clock(origin);
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(10))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(10))));
 
     tokio::time::advance(Duration::from_secs(188)).await; // the stall
-    let slot = sc.next_wake().await.unwrap().expect("a slot");
+    let slot = bounded_wake(&mut sc).await.unwrap().expect("a slot");
     assert_eq!(slot, SlotNo(198), "the slot the stall landed in");
     assert_in_slot(&eh, slot.0, clock());
     // The slots in between are gone; the next wake is the next slot.
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(199))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(199))));
     assert_in_slot(&eh, 199, clock());
 }
 
@@ -362,13 +372,13 @@ async fn a_small_rewind_holds_the_slot_and_checks_none_twice() {
     let _serial = one_log_test_at_a_time().await;
     let (logs, _guard) = capture_logs();
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(50))));
 
     step_clock(&step, -10); // the clock is set back ten seconds
     let before = tokio::time::Instant::now();
     let mut got = Vec::new();
     for _ in 0..3 {
-        got.push(sc.next_wake().await.unwrap().unwrap().0);
+        got.push(bounded_wake(&mut sc).await.unwrap().unwrap().0);
     }
     assert_eq!(got, vec![51, 52, 53], "no slot repeated, none out of order");
     assert!(
@@ -386,9 +396,11 @@ async fn a_small_rewind_holds_the_slot_and_checks_none_twice() {
 #[tokio::test(start_paused = true)]
 async fn a_rewind_beyond_the_tolerance_is_fatal() {
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(50))));
     step_clock(&step, -30);
-    let fatal = sc.next_wake().await.expect_err("a 30 s rewind is fatal");
+    let fatal = bounded_wake(&mut sc)
+        .await
+        .expect_err("a 30 s rewind is fatal");
     assert_eq!(fatal.previous, 50);
     assert!(fatal.now < 50);
     assert!(fatal.to_string().starts_with("SystemClockMovedBack 50 "));
@@ -414,18 +426,18 @@ async fn the_tolerance_is_twenty_seconds() {
 async fn a_rewind_of_exactly_the_tolerance_is_held_and_a_millisecond_more_is_fatal() {
     let _serial = one_log_test_at_a_time().await;
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(50))));
     step.fetch_add(-20_500, std::sync::atomic::Ordering::SeqCst);
-    let held = sc.next_wake().await;
+    let held = bounded_wake(&mut sc).await;
     assert!(
         matches!(held, Ok(Some(SlotNo(n))) if n > 50),
         "exactly 20.000 s is held: {held:?}"
     );
 
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(50))));
     step.fetch_add(-20_501, std::sync::atomic::Ordering::SeqCst);
-    let fatal = sc.next_wake().await;
+    let fatal = bounded_wake(&mut sc).await;
     assert!(fatal.is_err(), "20.001 s is fatal: {fatal:?}");
 }
 
@@ -440,7 +452,7 @@ async fn the_wait_for_the_system_start_is_traced_once_across_cancellations() {
         let r = tokio::time::timeout(Duration::from_secs(1), sc.next_wake()).await;
         assert!(r.is_err(), "still waiting for the start");
     }
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(0))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(0))));
     assert_eq!(logs.lines_with("until genesis start time").len(), 1);
 }
 
@@ -451,23 +463,23 @@ async fn the_wait_for_the_system_start_is_traced_once_across_cancellations() {
 async fn a_forward_excursion_jumps_and_its_correction_is_a_rewind() {
     let _serial = one_log_test_at_a_time().await;
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(50))));
     step_clock(&step, 10);
     assert_eq!(
-        sc.next_wake().await,
+        bounded_wake(&mut sc).await,
         Ok(Some(SlotNo(61))),
         "the slot jumped forward; the ones in between are not handed out"
     );
     step_clock(&step, -10); // corrected: a rewind of ten seconds, held
-    let next = sc.next_wake().await.unwrap().unwrap().0;
+    let next = bounded_wake(&mut sc).await.unwrap().unwrap().0;
     assert!(next >= 62, "held through the correction, then on: {next}");
 
     let (mut sc, step) = steppable_forge_clock(at(&system_start(), 50.5));
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(50))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(50))));
     step_clock(&step, 40);
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(91))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(91))));
     step_clock(&step, -40); // corrected beyond the tolerance: fatal
-    assert!(sc.next_wake().await.is_err());
+    assert!(bounded_wake(&mut sc).await.is_err());
 }
 
 /// Before the system start the clock waits for it, then reports its first slot.
@@ -476,7 +488,7 @@ async fn the_clock_waits_for_the_system_start() {
     let _serial = one_log_test_at_a_time().await;
     let (mut sc, _step) = steppable_forge_clock(at(&system_start(), -5.0));
     let before = tokio::time::Instant::now();
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(0))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(0))));
     assert!(before.elapsed() >= Duration::from_secs(5));
 }
 
@@ -685,14 +697,14 @@ async fn a_tip_beyond_the_safe_zone_gives_unknown_a_sixty_second_backoff_and_the
     );
     assert!(warned.iter().all(|l| l.contains("WARN")), "{warned:?}");
     assert!(
-        warned[0].contains("2026") || warned[0].contains("20"),
+        warned[0].contains("for the time 2022-10-25 00:16:40.848 UTC"),
         "the trace carries the time: {}",
         warned[0]
     );
 
     // The tip catches up; the next reading (180 s) finds the slot.
     tip.store(1000, std::sync::atomic::Ordering::SeqCst);
-    let slot = sc.next_wake().await.unwrap().expect("a slot");
+    let slot = bounded_wake(&mut sc).await.unwrap().expect("a slot");
     assert_eq!(slot, SlotNo(1180), "1000.5 s + 180 s");
     assert_eq!(
         started.elapsed(),
@@ -709,9 +721,9 @@ async fn within_the_safe_zone_the_slot_is_computed_without_a_trace() {
     let started = tokio::time::Instant::now();
     // Tip 1000: the horizon is 1300 s; now is 1200.5 s.
     let (mut sc, _tip) = clock_with_tip(at(&system_start(), 1200.5), 1000);
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1200))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(1200))));
     assert_eq!(started.elapsed(), Duration::ZERO);
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1201))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(1201))));
     assert_eq!(started.elapsed(), Duration::from_millis(500));
     assert!(logs.lines_with(TOO_FAR).is_empty());
 }
@@ -727,7 +739,7 @@ async fn the_last_slot_before_the_horizon_is_known_and_the_horizon_is_not() {
     let started = tokio::time::Instant::now();
     // Tip 1000: the horizon is exactly 1300 s.
     let (mut sc, _tip) = clock_with_tip(at(&system_start(), 1299.5), 1000);
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1299))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(1299))));
     assert!(logs.lines_with(TOO_FAR).is_empty());
 
     let past = tokio::time::timeout(Duration::from_secs(30), sc.next_wake()).await;
@@ -750,7 +762,7 @@ async fn the_cached_summary_answers_until_it_fails_and_then_follows_the_tip() {
     let (logs, _guard) = capture_logs();
     // Tip 1000: horizon 1300 s.
     let (mut sc, tip) = clock_with_tip(at(&system_start(), 1297.5), 1000);
-    assert_eq!(sc.next_wake().await, Ok(Some(SlotNo(1297))));
+    assert_eq!(bounded_wake(&mut sc).await, Ok(Some(SlotNo(1297))));
 
     // A rollback to slot 500 (horizon 800 s) does not touch the cached summary.
     // (Bounded waits: a clock that lost the cache would park in "unknown" forever.)
@@ -769,8 +781,7 @@ async fn the_cached_summary_answers_until_it_fails_and_then_follows_the_tip() {
 }
 
 /// The "at tip" judgement reads the same bounded summary: within the safe zone of
-/// the ledger tip the wall clock has a slot; at or past the horizon it has none
-/// (Haskell `realDurationUntilTooOld` answers `Already` on `PastHorizon`).
+/// the ledger tip the wall clock has a slot; at or past the horizon it has none.
 #[test]
 fn the_at_tip_judgement_uses_the_bounded_summary() {
     use super::{wall_clock_slot_at, WallClockSlot};
