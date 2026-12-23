@@ -1472,11 +1472,25 @@ impl NodeMetrics {
 
     /// A ChainSync session with an upstream peer ended with `result`.
     pub(crate) fn record_chainsync_session_ended(&self, result: ChainSyncClientResult) {
-        self.chainsync_sessions_ended[result as usize].fetch_add(1, Ordering::Relaxed);
+        self.count_of(result).fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn chainsync_sessions_ended(&self, result: ChainSyncClientResult) -> u64 {
-        self.chainsync_sessions_ended[result as usize].load(Ordering::Relaxed)
+        self.count_of(result).load(Ordering::Relaxed)
+    }
+
+    /// The count of one way a session ends. A new one does not compile before it has
+    /// an arm here and an entry in [`ChainSyncClientResult::ALL`].
+    fn count_of(&self, result: ChainSyncClientResult) -> &AtomicU64 {
+        use ChainSyncClientResult::*;
+        let [asked, too_deep, none_left, rolled_back, stalled] = &self.chainsync_sessions_ended;
+        match result {
+            AskedToTerminate => asked,
+            ForkTooDeep => too_deep,
+            NoMoreIntersection => none_left,
+            RolledBackPastIntersection => rolled_back,
+            OwnChainStalled => stalled,
+        }
     }
 
     /// Render metrics in cardano-node's EKG (System.Remote.Monitoring) JSON
