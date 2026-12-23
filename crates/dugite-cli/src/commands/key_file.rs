@@ -149,6 +149,10 @@ pub(crate) const GENESIS: KeyKind = KeyKind {
     types: &[GENESIS_VKEY],
     prefixes: &[],
 };
+pub(crate) const GENESIS_DELEGATE: KeyKind = KeyKind {
+    types: &[GENESIS_DELEGATE_VKEY],
+    prefixes: &[],
+};
 pub(crate) const GENESIS_UTXO: KeyKind = KeyKind {
     types: &[GENESIS_UTXO_VKEY],
     prefixes: &[],

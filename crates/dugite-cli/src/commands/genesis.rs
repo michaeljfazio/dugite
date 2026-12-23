@@ -23,16 +23,21 @@ enum GenesisSubcommand {
         #[arg(long)]
         verification_key_file: PathBuf,
     },
-    /// Create a genesis delegation certificate
+    /// Create a genesis key delegation certificate, for the eras before Conway
+    ///
+    /// In cardano-cli this is `compatible shelley governance
+    /// create-genesis-key-delegation-certificate`.
     GenesisDelegation {
         #[arg(long)]
         genesis_verification_key_file: PathBuf,
         #[arg(long)]
-        drep_verification_key_file: PathBuf,
+        genesis_delegate_verification_key_file: PathBuf,
+        #[arg(long)]
+        vrf_verification_key_file: PathBuf,
         #[arg(long)]
         out_file: PathBuf,
     },
-    /// Create an initial UTxO transaction
+    /// Print the transaction input of an initial UTxO, from its verification key
     ///
     /// clap-derive renders a multi-word variant name with a hyphen before
     /// every word boundary by default (`initial-tx-in`), but cardano-cli's
@@ -557,27 +562,29 @@ impl GenesisCmd {
             }
             GenesisSubcommand::GenesisDelegation {
                 genesis_verification_key_file,
-                drep_verification_key_file,
+                genesis_delegate_verification_key_file,
+                vrf_verification_key_file,
                 out_file,
             } => {
-                let genesis_hash = key_file::GENESIS.read_hash(&genesis_verification_key_file)?;
-                let drep_key_bytes = key_file::DREP.read(&drep_verification_key_file)?;
+                let genesis = key_file::GENESIS.read_hash(&genesis_verification_key_file)?;
+                let delegate = key_file::GENESIS_DELEGATE
+                    .read_hash(&genesis_delegate_verification_key_file)?;
+                let vrf = dugite_primitives::hash::blake2b_256(
+                    &key_file::VRF.read(&vrf_verification_key_file)?,
+                );
 
+                // genesis_delegation_cert = (5, genesis_hash, genesis_delegate_hash, vrf_keyhash)
                 let mut cert_cbor = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut cert_cbor);
-                enc.array(4)?;
-                enc.u32(3)?; // GenesisDelegation certificate type
-                enc.bytes(genesis_hash.as_bytes())?;
-                enc.bytes(&drep_key_bytes)?;
-                enc.u64(0)?; // epoch (placeholder)
+                minicbor::Encoder::new(&mut cert_cbor)
+                    .array(4)?
+                    .u32(5)?
+                    .bytes(genesis.as_bytes())?
+                    .bytes(delegate.as_bytes())?
+                    .bytes(vrf.as_bytes())?;
 
-                let cert_env = serde_json::json!({
-                    "type": "CertificateShelley",
-                    "description": "Genesis Delegation Certificate",
-                    "cborHex": hex::encode(&cert_cbor)
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                let description = "Genesis Key Delegation Certificate";
+                let text = super::governance::certificate_text(description, &cert_cbor);
+                std::fs::write(&out_file, text)?;
                 println!(
                     "Genesis delegation certificate written to: {}",
                     out_file.display()
