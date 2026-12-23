@@ -1266,12 +1266,14 @@ mod tests {
                     stake: 1_000_000_000,
                     vrf_keyhash: vec![0x11; 32],
                     total_circulation: 54_000_000_000_000_000,
+                    delegator_count: 1,
                 },
                 StakePoolSnapshot {
                     pool_id: vec![0xbb; 28],
                     stake: 2_000_000_000,
                     vrf_keyhash: vec![0x22; 32],
                     total_circulation: 54_000_000_000_000_000,
+                    delegator_count: 1,
                 },
             ],
             ..Default::default()
