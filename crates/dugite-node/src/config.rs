@@ -6,6 +6,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 use std::path::Path;
 
+pub use crate::genesis::byron_genesis_hash;
+
 /// Consensus protocol mode.
 ///
 /// Matches cardano-node's `ConsensusMode`:
@@ -1465,69 +1467,6 @@ impl NodeConfig {
 
         Ok(())
     }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// Canonical-JSON genesis hashing (Byron)
-// ──────────────────────────────────────────────────────────────────────────
-
-/// Append `value` to `out` as CANONICAL JSON: object keys sorted, no whitespace.
-///
-/// Keys are sorted EXPLICITLY rather than leaning on `serde_json::Map` being a
-/// `BTreeMap`. That is only true while the `preserve_order` feature is off, and
-/// cargo unifies features across the whole graph — one dependency enabling it
-/// would silently reorder every object and change every hash produced here,
-/// with no compile error and no test failure outside the vectors below.
-fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::Value::String((*k).clone()).to_string());
-                out.push(':');
-                write_canonical_json(&map[*k], out);
-            }
-            out.push('}');
-        }
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (i, v) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(v, out);
-            }
-            out.push(']');
-        }
-        // Scalars: serde_json's own compact rendering is already canonical.
-        other => out.push_str(&other.to_string()),
-    }
-}
-
-/// Hash a Byron genesis file the way cardano-node does.
-///
-/// Byron does NOT hash the file bytes. It hashes a canonical-JSON
-/// re-serialisation, which is why `cardano-cli` exposes
-/// `byron genesis print-genesis-hash` separately from `latest genesis hash`.
-/// Hashing the raw bytes of the very same file yields a different value, and
-/// dugite's shipped configs recorded that wrong value for years because nothing
-/// ever verified them (#1080).
-///
-/// Confirmed against two independent real files, not one: mainnet's published
-/// `5f20df93…` and preprod's `d4b8de7a…`, the latter being the value
-/// cardano-node itself computed when handed dugite's own copy. Both are pinned
-/// in `byron_genesis_hash_matches_cardano_node`.
-pub fn byron_genesis_hash(bytes: &[u8]) -> Result<dugite_primitives::hash::Hash32> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).context("Byron genesis is not valid JSON")?;
-    let mut canonical = String::new();
-    write_canonical_json(&value, &mut canonical);
-    Ok(dugite_primitives::hash::blake2b_256(canonical.as_bytes()))
 }
 
 impl Default for NodeConfig {

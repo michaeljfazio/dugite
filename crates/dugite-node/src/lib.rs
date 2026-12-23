@@ -10,6 +10,7 @@ pub mod config_envelope;
 pub mod config_reload;
 pub mod csj;
 pub mod forge;
+pub mod genesis;
 pub mod genesis_governor;
 pub mod genesis_params;
 pub mod genesis_peer_state;
