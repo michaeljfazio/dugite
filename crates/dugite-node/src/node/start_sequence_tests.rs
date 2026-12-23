@@ -412,10 +412,10 @@ fn stored_blocks_past_the_clock_halt_no_start() {
 }
 
 /// Three more stored chains with a refused block, one of them longer than the valid
-/// fork. A start selects one chain, and if the ledger refuses it the node runs on what is
-/// left of it: a start selects no second one by itself. So the bound is one start for
-/// every refused chain and one more: each start that is not on the best valid chain has
-/// removed a refused block for good.
+/// fork. A start goes on to the next chain when the ledger refuses one, and halts only if
+/// that one branches off below the window. So the bound is one start for every refused
+/// chain and one more: each start that is not on the best valid chain has removed a
+/// refused block for good.
 #[test]
 fn several_refused_chains_cost_a_bounded_number_of_starts() {
     let storage = lsm_storage();
@@ -424,19 +424,19 @@ fn several_refused_chains_cost_a_bounded_number_of_starts() {
     assert_eq!(chains, 4, "control");
     let mut left = chains;
     let mut starts = Vec::new();
-    loop {
+    let left_at_the_end = loop {
         let run = start(&scene, &storage, Until::Runs);
         let done = run.halted.is_none() && run.ledger == point(scene.fork[2].0);
         let left_now = run.refused_left;
         starts.push(run);
         if done {
-            break;
+            break left_now;
         }
         assert!(left_now < left, "a start for nothing: {starts:#?}");
         left = left_now;
-    }
-    // Two of the refused chains are the longest ones.
-    assert!(starts.len() >= 3, "control: {starts:#?}");
+    };
+    // Two of the refused chains are longer than the valid one: both were met.
+    assert!(left_at_the_end <= chains - 2, "control: {starts:#?}");
     assert!(starts.len() <= chains + 1, "{starts:#?}");
     let last = start(&scene, &storage, Until::Runs);
     assert_eq!(last.halted, None, "an ordinary start");

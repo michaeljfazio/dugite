@@ -266,7 +266,7 @@ async fn a_deferred_forged_block_is_adopted_when_the_loe_moves_past_it() {
     };
     assert_eq!(apply, vec![deferred]);
     h.node
-        .apply_fork_switch_plan(intersection_hash, intersection_slot, rollback, apply)
+        .apply_fork_switch_plan(None, intersection_hash, intersection_slot, rollback, apply)
         .await;
     match h.ledger_tip_point().await {
         Point::Specific(_, hash) => assert_eq!(hash, deferred, "applied"),
@@ -410,13 +410,13 @@ async fn presyncing_a_fetched_block_past_k_is_stored_and_not_adopted() {
 
 // ── The forge's fork switches go through the fetched-block handler ──────────
 //
-// Haskell's `chainSelectionForBlock` builds only candidates that contain the
-// new block, so adding a forged block selects a chain through it or changes
-// nothing. dugite's selection pass looks at every stored fork tip, so the pass
-// a forged block starts can switch to a stored fork that leaves the block out,
-// for instance one a moved LoE now allows. That switch is committed in the
-// ChainDB, and the ledger must follow it: the forge replays it with
-// `apply_fork_switch_plan`, the handler a fetched block's switch uses.
+// Haskell's `chainSelectionForBlock` builds only candidates that contain the new
+// block, so adding a forged block selects a chain through it or changes nothing.
+// A chain through it may be more than the block itself: when the ChainDB
+// selection is not at the block's parent, or stored blocks follow it. That
+// switch is committed in the ChainDB, and the ledger must follow it: the forge
+// replays it with `apply_fork_switch_plan`, the handler a fetched block's switch
+// uses.
 
 fn loe_point(slot: u64, hash: Hash32) -> LoePoint {
     LoePoint {
@@ -487,14 +487,15 @@ async fn forge_until_chain_db_moves(h: &mut Harness, tip: &Point, from: u64, to:
 
 /// Our selection is A1 A2; a fetched fork F2 F3 F4 off A1 is stored and not
 /// selected, because the peers agree on A2. The peers then move to the fork,
-/// and before anything reprocesses, the producer forges B3 on A2. B3's
-/// selection pass switches the ChainDB to F4, a chain without B3. The ledger
-/// must move to F4 with it; B3 is stored and not adopted.
+/// and before anything reprocesses, the producer forges B3 on A2. The only
+/// candidate is the chain that ends in B3, which the LoE cuts back to A1
+/// (`constructPreferableCandidates`, `ChainSel.hs` L707-871), so B3 is stored,
+/// not adopted, and nothing else changes. The fork, which does not contain B3,
+/// is selected by the reprocess (`ChainSelReprocessLoEBlocks`, L377-418).
 ///
-/// Before: the forge logged "race lost" and returned, leaving the ChainDB on F4
-/// and the ledger on A2.
+/// Before: B3's selection pass looked at every stored fork and switched to F4.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_forge_whose_pass_switches_to_a_chain_without_its_block_moves_the_ledger_too() {
+async fn a_forged_block_does_not_select_a_stored_chain_without_it() {
     let (mut h, tip) = producer().await;
     let stake = seeded_stake(&h).await;
     let a1 = tip_hash(&h.ledger_tip_point().await);
@@ -543,28 +544,17 @@ async fn a_forge_whose_pass_switches_to_a_chain_without_its_block_moves_the_ledg
     let forged_before = counter(&h.node.metrics.blocks_forged);
     let lost_before = counter(&h.node.metrics.forge_race_lost);
     let after_fork = fork[2].0 + 1;
-    let b3_slot =
-        forge_until_chain_db_moves(&mut h, &a2_point, after_fork, after_fork + 6 * K).await;
-
-    let f4 = Point::Specific(SlotNo(fork[2].0), fork[2].1);
-    assert_eq!(h.chain_db_tip_point().await, f4, "the pass switched to F4");
+    let Some(Forged::StoredNotAdopted { slot: b3_slot, .. }) =
+        forge_next(&mut h, after_fork, after_fork + 6 * K).await
+    else {
+        panic!("B3 is forged, stored and not adopted");
+    };
     assert_eq!(
-        h.ledger_tip_point().await,
         h.chain_db_tip_point().await,
-        "the ledger tip is the ChainDB tip"
+        a2_point,
+        "B3 selects no chain that B3 is not on"
     );
-    let db = h.node.chain_db.read().await;
-    let (_, a2_no) = db.get_volatile_block_meta(&a2).expect("A2 stored");
-    let b3: Vec<Hash32> = db
-        .get_all_fork_tips()
-        .into_iter()
-        .filter(|(hash, bn, slot)| {
-            bn.0 == a2_no.0 + 1 && slot.0 == b3_slot && !fork.iter().any(|f| f.1 == *hash)
-        })
-        .map(|(hash, _, _)| hash)
-        .collect();
-    assert_eq!(b3.len(), 1, "B3 is stored, on A2");
-    drop(db);
+    assert_eq!(h.ledger_tip_point().await, a2_point);
     assert_eq!(
         counter(&h.node.metrics.blocks_forged),
         forged_before,
@@ -575,6 +565,15 @@ async fn a_forge_whose_pass_switches_to_a_chain_without_its_block_moves_the_ledg
         lost_before + 1,
         "TraceDidntAdoptBlock for B3"
     );
+
+    h.node.reprocess_stored_blocks().await;
+    let f4 = Point::Specific(SlotNo(fork[2].0), fork[2].1);
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        f4,
+        "the reprocess selects the fork"
+    );
+    assert_eq!(h.ledger_tip_point().await, f4, "and the ledger follows");
 
     // Forging goes on, on the fork: F4 is two past the LoE tip F2, so the next
     // block is within k and is adopted.
@@ -1283,7 +1282,7 @@ async fn a_forged_block_that_fails_full_validation_is_refused_by_the_switch_repl
     };
     assert_eq!(apply, vec![a2, *b3.hash()]);
     h.node
-        .apply_fork_switch_plan(intersection_hash, intersection_slot, rollback, apply)
+        .apply_fork_switch_plan(None, intersection_hash, intersection_slot, rollback, apply)
         .await;
     h.node.settle_forge_fork_switch(&b3, SlotNo(b3_slot)).await;
 

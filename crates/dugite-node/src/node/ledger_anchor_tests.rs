@@ -117,34 +117,39 @@ async fn run_leaves_a_selection_at_the_ledger_tip_untouched() {
     assert_eq!(gate_tip(&h), tip.0);
 }
 
+/// The second block of the chain, on `tip`, at a slot the pool does not lead: its slot,
+/// number, bytes and hash. Its number in the header is 1. Only a strict
+/// engine refuses that, so the harness is made one, and the refusal is a verdict on the
+/// block, not the end of the forecast.
+async fn block_of_no_leader(
+    h: &mut Harness,
+    tip: (u64, Hash32),
+) -> (SlotNo, BlockNo, Vec<u8>, Hash32) {
+    h.node.consensus.set_strict_verification(true);
+    for slot in tip.0 + 1..tip.0 + 100 {
+        let cbor = h.forge_at(Era::Conway, PV, slot, 2, tip.1).await;
+        let block = h.decode(&cbor).expect("decodes");
+        if let Err(e) = h.node.validate_peer_header_full(&block).await {
+            assert!(super::refused::by_the_header_rules(&e), "{e}");
+            return (block.slot(), block.block_number(), cbor, *block.hash());
+        }
+    }
+    panic!("the pool leads every slot");
+}
+
 /// A VolatileDB block the settle step finds ahead of the ledger is not adopted,
-/// even when the ledger would accept it: the normal validated path fetches it
-/// again. This one carries a header that fails Praos validation. (The startup
+/// even when the ledger would accept it: it stays stored, and the reselection
+/// validates it. This one carries a header that fails Praos validation. (The startup
 /// replay itself validates the ledger rules only, not headers: #1329.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_volatile_block_with_a_bad_header_is_not_adopted_by_the_settle_step() {
     let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let tip = h.bootstrap(Era::Conway, PV).await;
-    let mut bad = None;
-    for slot in tip.0 + 1..tip.0 + 400 {
-        let cbor = h.forge_at(Era::Conway, PV, slot, 2, tip.1).await;
-        let block = h.decode(&cbor).expect("decodes");
-        if h.node.validate_peer_header_full(&block).await.is_err() {
-            bad = Some((slot, cbor, block));
-            break;
-        }
-    }
-    let (slot, cbor, block) = bad.expect("a slot the pool does not lead");
+    let (slot, number, cbor, hash) = block_of_no_leader(&mut h, tip).await;
     {
         let mut db = h.node.chain_db.write().await;
-        db.add_block(
-            *block.hash(),
-            SlotNo(slot),
-            block.block_number(),
-            tip.1,
-            cbor,
-        )
-        .expect("store");
+        db.add_block(hash, slot, number, tip.1, cbor)
+            .expect("store");
     }
 
     h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
@@ -160,7 +165,77 @@ async fn a_volatile_block_with_a_bad_header_is_not_adopted_by_the_settle_step() 
         ledger,
         "and not kept as the tip"
     );
-    assert!(!h.node.chain_db.read().await.has_block(block.hash()));
+    assert!(
+        h.node.chain_db.read().await.has_block(&hash),
+        "nothing has judged it yet"
+    );
+    h.node.reprocess_stored_blocks().await;
+    assert_eq!(h.ledger_tip_point().await, ledger, "refused");
+    assert_eq!(h.chain_db_tip_point().await, ledger);
+    assert!(
+        !h.node.chain_db.read().await.has_block(&hash),
+        "the next start does not meet it"
+    );
+}
+
+/// While the node runs, a refused block is kept out of chain selection in memory only:
+/// how often that happens is up to the peers, and a removal rewrites the whole log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_refused_while_the_node_runs_is_not_removed_from_the_log_at_once() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
+    h.node.reprocess_stored_blocks().await;
+    let (slot, number, cbor, hash) = block_of_no_leader(&mut h, tip).await;
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(hash, slot, number, tip.1, cbor)
+            .expect("store");
+        db.rollback_to_point(&point(tip)).expect("not selected");
+    }
+    h.node.reprocess_stored_blocks().await;
+    assert_eq!(h.ledger_tip_point().await, point(tip), "refused");
+    assert_eq!(h.chain_db_tip_point().await, point(tip));
+    assert!(
+        h.node.refused_blocks.lock().contains(&hash),
+        "control: it was tried"
+    );
+    assert!(h.node.chain_db.read().await.has_block(&hash));
+}
+
+/// A replay that stopped short of a valid stored block for a reason of its own (a
+/// read error) costs no block: no peer may have one we forged. It is on disk after the
+/// settle step, and the reselection takes it without a peer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_valid_block_the_replay_did_not_reach_is_kept_and_selected_again() {
+    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    let (slot, cbor) = h
+        .honest_leader_block(Era::Conway, PV, tip.0 + 1, tip.0 + 200, 2, tip.1)
+        .await;
+    let block = h.decode(&cbor).expect("decodes");
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.add_block(*block.hash(), SlotNo(slot), BlockNo(2), tip.1, cbor)
+            .expect("store");
+        db.persist().expect("persist");
+    }
+
+    h.node.settle_chain_db_with_ledger(&no_shutdown()).await;
+
+    assert_eq!(h.chain_db_tip_point().await, point(tip), "cut");
+    let image = tempfile::tempdir().expect("tempdir");
+    super::startup_replay_tests::copy_crash_image(h.dir.path(), image.path());
+    let node =
+        super::era_tag_tests::build_node(image.path(), dugite_storage::StorageConfig::default());
+    assert!(
+        node.chain_db.read().await.has_block(block.hash()),
+        "a crash now does not lose it"
+    );
+    h.node.reprocess_stored_blocks().await;
+    let best = point((slot, *block.hash()));
+    assert_eq!(h.ledger_tip_point().await, best);
+    assert_eq!(h.chain_db_tip_point().await, best);
 }
 
 /// The ledger's own block must be on the CANONICAL chain before the selection is

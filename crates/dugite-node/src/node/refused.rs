@@ -107,6 +107,50 @@ fn too_old(error: &ConsensusError) -> Option<String> {
     ))
 }
 
+/// Past this many, [`Refused`] forgets those that no start can meet.
+const REFUSED_KEPT: usize = 1000;
+
+/// The blocks refused since they were last removed, in that order.
+pub(super) struct Refused {
+    order: Vec<Hash32>,
+    known: std::collections::HashSet<Hash32>,
+    /// The length at which to look for some to forget.
+    prune_at: usize,
+}
+
+impl Default for Refused {
+    fn default() -> Self {
+        Self {
+            order: Vec::new(),
+            known: std::collections::HashSet::new(),
+            prune_at: REFUSED_KEPT,
+        }
+    }
+}
+
+impl Refused {
+    /// Returns true when it is time to [`Self::prune`].
+    fn insert(&mut self, hash: Hash32) -> bool {
+        if self.known.insert(hash) {
+            self.order.push(hash);
+        }
+        self.order.len() > self.prune_at
+    }
+
+    /// Forget those for which `matters` is false. When most still matter, the next
+    /// look comes at twice their number, so that not every insertion looks at all.
+    fn prune(&mut self, matters: impl Fn(&Hash32) -> bool) {
+        self.order.retain(|hash| matters(hash));
+        self.known = self.order.iter().copied().collect();
+        self.prune_at = REFUSED_KEPT.max(2 * self.order.len());
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains(&self, hash: &Hash32) -> bool {
+        self.known.contains(hash)
+    }
+}
+
 /// The refused blocks removed from the VolatileDB, for the message of a halt.
 #[derive(Default)]
 pub(super) struct Removed {
@@ -141,7 +185,8 @@ impl Removed {
 impl Node {
     /// Remember a stored block that the rules refuse, for [`Self::drop_refused_blocks`].
     /// The first one also gets the operator a word on what it can mean.
-    pub(super) fn record_refused(&self, hash: Hash32) {
+    /// Not to be called with the ChainDB locked.
+    pub(super) async fn record_refused(&self, hash: Hash32) {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             warn!(
@@ -150,9 +195,12 @@ impl Node {
                  version, and report it with the log lines about the block"
             );
         });
-        let mut refused = self.refused_blocks.lock();
-        if !refused.contains(&hash) {
-            refused.push(hash);
+        if self.refused_blocks.lock().insert(hash) {
+            let db = self.chain_db.read().await;
+            // Itself stored, or a block after it: either can bring it back.
+            self.refused_blocks
+                .lock()
+                .prune(|hash| !db.volatile_with_descendants(&[*hash]).is_empty());
         }
     }
 
@@ -171,7 +219,7 @@ impl Node {
     /// the store smaller. Returns false, with the ledger halted, when they could not
     /// be removed: the next start would meet them again.
     pub(super) async fn drop_refused_blocks(&self) -> bool {
-        let mut refused = std::mem::take(&mut *self.refused_blocks.lock());
+        let mut refused = std::mem::take(&mut *self.refused_blocks.lock()).order;
         if refused.is_empty() {
             return true;
         }
@@ -328,6 +376,66 @@ mod tests {
         }
     }
 
+    /// The list of refused blocks does not grow with every block a peer sends, and
+    /// forgets none that is stored, or that a stored block follows.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_refused_blocks_are_bounded_and_none_that_is_stored_is_forgotten() {
+        let mut h = Harness::new(10).await;
+        let one = h.bootstrap(Era::Conway, 10).await;
+        let mut prev = one;
+        let mut hashes = Vec::new();
+        for block_no in 2..=4 {
+            let (slot, cbor) = h
+                .honest_leader_block(Era::Conway, 10, prev.0 + 1, prev.0 + 200, block_no, prev.1)
+                .await;
+            prev = (slot, *h.deliver(&cbor).await.hash());
+            hashes.push(prev.1);
+        }
+        {
+            // The first is gone, with the two after it stored.
+            let mut db = h.node.chain_db.write().await;
+            db.rollback_to_point(&Point::Specific(SlotNo(one.0), one.1))
+                .expect("rollback");
+            db.remove_volatile_block(&hashes[0]);
+            assert!(
+                !db.has_block(&hashes[0]) && db.has_block(&hashes[2]),
+                "control"
+            );
+        }
+        let kept = [hashes[0], hashes[2]];
+        h.node.record_refused(kept[0]).await;
+        h.node.record_refused(kept[1]).await;
+        for i in 0..3 * super::REFUSED_KEPT as u64 {
+            let mut unknown = [0xEE; 32];
+            unknown[..8].copy_from_slice(&i.to_be_bytes());
+            h.node.record_refused(Hash32::from_bytes(unknown)).await;
+            let refused = h.node.refused_blocks.lock();
+            assert!(refused.order.len() <= super::REFUSED_KEPT, "at {i}");
+            assert_eq!(refused.order.len(), refused.known.len());
+            assert!(kept.iter().all(|hash| refused.contains(hash)), "at {i}");
+        }
+    }
+
+    /// When all of them still matter, none is forgotten, and the next look is far off.
+    #[test]
+    fn refused_blocks_that_all_matter_are_all_kept() {
+        let mut refused = super::Refused::default();
+        let mut looks = 0;
+        let count = 10 * super::REFUSED_KEPT;
+        for i in 0..count as u64 {
+            let mut hash = [0; 32];
+            hash[..8].copy_from_slice(&i.to_be_bytes());
+            let hash = Hash32::from_bytes(hash);
+            refused.insert(hash);
+            if refused.insert(hash) {
+                looks += 1;
+                refused.prune(|_| true);
+            }
+        }
+        assert_eq!(refused.order.len(), count, "each once");
+        assert!((1..=5).contains(&looks), "{looks}");
+    }
+
     /// The refused block is gone already, the one after it is not: that is removed, and
     /// a halt still names the refused one.
     #[tokio::test(flavor = "multi_thread")]
@@ -343,7 +451,7 @@ mod tests {
             prev = (slot, *h.deliver(&cbor).await.hash());
             hashes.push(prev.1);
         }
-        h.node.record_refused(hashes[0]);
+        h.node.record_refused(hashes[0]).await;
         {
             let mut db = h.node.chain_db.write().await;
             db.rollback_to_point(&Point::Specific(SlotNo(one.0), one.1))

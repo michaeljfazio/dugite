@@ -215,7 +215,9 @@ async fn candidates_are_ranked_by_vrf_whatever_version_they_state() {
                 .await
                 .rollback_to_point(&Point::Specific(SlotNo(r.slot), r.hash))
                 .unwrap();
-            net.handle.reselect_after_failed_fork(None).await;
+            net.handle
+                .reselect_after_failed_fork(crate::FailedSwitch::default())
+                .await;
             let best = if first_vrf < second_vrf { &a } else { &b };
             if net.tip().await != best.hash {
                 wrong.push((major, first_vrf, second_vrf));

@@ -157,7 +157,7 @@ async fn a_fork_that_contradicts_a_checkpoint_is_abandoned() {
     checkpoint(&mut h, 1, other());
 
     h.node
-        .apply_fork_switch_plan(a.1, SlotNo(a.0), Vec::new(), vec![*block.hash()])
+        .apply_fork_switch_plan(None, a.1, SlotNo(a.0), Vec::new(), vec![*block.hash()])
         .await;
 
     assert_eq!(h.ledger_tip_point().await, point(a));

@@ -113,6 +113,12 @@ When multiple valid chains exist, Ouroboros Praos selects the chain with the mos
 2. **Rollback support** — Roll back up to k=2160 blocks to switch to a longer chain
 3. **Immutability** — Blocks deeper than k are considered final
 
+Which stored chains are compared follows cardano-node:
+
+- **A block is added.** Only chains that contain the block are candidates: the block must connect to the selected chain, and it is followed through the blocks already stored on top of it. A block that arrives after its successors therefore brings them all in at once. Another stored chain is not selected because of it, even if that chain is better.
+- **The stored blocks are looked at again.** Every stored chain is a candidate. This happens when the Limit on Eagerness changes, when the node becomes caught up, and in the cases where dugite takes a selection back after the fact (a block refused by the deferred script check, a selection the ledger did not follow).
+- **A candidate is refused by the ledger.** It is cut before the refused block, and the selection goes on over the remaining candidates of the same pass. If none is better, the chain selected before stays.
+
 ## Epoch Transitions
 
 At each epoch boundary, Dugite performs:

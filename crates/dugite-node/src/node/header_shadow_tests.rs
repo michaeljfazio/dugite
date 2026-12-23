@@ -511,7 +511,7 @@ async fn a_refusal_by_the_ledger_is_compared_on_every_path() {
             }
             ForkReplay | ForkReplayWrongEra => {
                 h.node
-                    .apply_fork_switch_plan(tip.1, SlotNo(tip.0), Vec::new(), vec![hash])
+                    .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), vec![hash])
                     .await;
             }
             GapBridge => {
@@ -935,7 +935,7 @@ async fn a_stored_block_that_cannot_be_read_is_not_missing() {
     }
 
     h.node
-        .apply_fork_switch_plan(tip.1, SlotNo(tip.0), Vec::new(), vec![hash])
+        .apply_fork_switch_plan(None, tip.1, SlotNo(tip.0), Vec::new(), vec![hash])
         .await;
     assert_eq!(h.ledger_tip_point().await, at(tip), "not applied");
     assert!(
