@@ -139,6 +139,15 @@ fn genesis_ledger() -> LedgerState {
 /// A ledger at genesis for `genesis` under `magic`, through the production
 /// `init_fresh_ledger` path. The magic selects the Shelley transition epoch.
 fn ledger_for(genesis: &ShelleyGenesis, magic: u64) -> LedgerState {
+    ledger_with_triggers(genesis, magic, &[])
+}
+
+/// [`ledger_for`] with configured hard-fork epochs, which go before the magic's.
+fn ledger_with_triggers(
+    genesis: &ShelleyGenesis,
+    magic: u64,
+    triggers: &[(Era, u64)],
+) -> LedgerState {
     let mut params = ProtocolParameters::mainnet_defaults();
     genesis.apply_to_protocol_params(&mut params);
     let config = super::Node::build_genesis_config(
@@ -148,7 +157,7 @@ fn ledger_for(genesis: &ShelleyGenesis, magic: u64) -> LedgerState {
         21_600,
         20_000,
         None,
-        std::collections::BTreeMap::new(),
+        triggers.iter().copied().collect(),
     );
     super::Node::init_fresh_ledger(
         &params,
@@ -348,6 +357,29 @@ fn a_chain_that_starts_in_byron_gets_no_shelley_funds_or_staking() {
     let shelley_based = ledger_for(&genesis, DEVNET_MAGIC);
     assert_eq!(counts(&shelley_based), (1, 1, 1, 1, [true; 3]));
     assert!(shelley_based.epochs.reserves.0 < genesis.max_lovelace_supply);
+}
+
+/// The configured Shelley epoch, not the network magic, decides whether the genesis stake is in
+/// the snapshots: the magic of a network that starts in Byron with Shelley configured at epoch
+/// 0, and a devnet magic with Shelley configured later.
+#[test]
+fn the_configured_shelley_epoch_decides_the_genesis_snapshots() {
+    for (magic, shelley_at, seeded) in [(PREPROD_MAGIC, 0, true), (DEVNET_MAGIC, 4, false)] {
+        let genesis = genesis_json(magic, true);
+        let ledger = ledger_with_triggers(&genesis, magic, &[(Era::Shelley, shelley_at)]);
+        let snaps = &ledger.epochs.snapshots;
+        let stake = [&snaps.mark, &snaps.set, &snaps.go].map(|snapshot| {
+            snapshot
+                .as_ref()
+                .and_then(|s| s.pool_stake.get(&pool_id()))
+                .map(|stake| stake.0)
+        });
+        let expected = seeded.then_some(10_000_000_000_000);
+        assert_eq!(
+            stake, [expected; 3],
+            "mark, set, go for magic {magic}, Shelley at epoch {shelley_at}"
+        );
+    }
 }
 
 /// Negative gate: a preview-shaped genesis — Shelley triggered at epoch 0 but

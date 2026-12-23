@@ -3446,6 +3446,13 @@ impl Node {
             args.config.checkpoints_file_hash.as_deref(),
         )
         .map_err(|e| anyhow::anyhow!("CheckpointsFile: {e}"))?;
+        if let Some(file) = &args.config.checkpoints_file {
+            info!(
+                file,
+                count = checkpoints.len(),
+                "Loaded lightweight checkpoints"
+            );
+        }
         consensus.set_checkpoints(checkpoints);
 
         // Build the HFC era history state machine from genesis parameters.
@@ -5706,40 +5713,52 @@ impl Node {
                             // ── Step 0: block forging ─────────────────────────────
                             // Not for a signal that arrived during startup, when
                             // it is `NotEffective`.
-                            if held.is_none() {
+                            let during_startup = held.is_some();
+                            if !during_startup {
                                 forging_reloader.reload().await;
                             }
 
-                            // Not again for a signal whose topology the node
-                            // has started with.
-                            if held != Some(startup_sighup::Held::Config) {
-                                info!(
-                                    path = %topology_path.display(),
-                                    "SIGHUP received — reloading topology"
-                                );
-
-                                // ── Step 1: topology reload ───────────────────────────
-                                match crate::topology::Topology::load(&topology_path) {
-                                    Ok(mut new_topology) => {
-                                        if new_topology
-                                            .discard_bootstrap_peers_in_genesis(genesis_for_sighup)
-                                        {
-                                            warn!(
-                                                "{}",
-                                                crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS
-                                            );
-                                        }
-                                        add_reloaded_topology_peers(
-                                            &pm_for_sighup,
-                                            &public_roots_for_sighup,
-                                            &new_topology,
-                                        )
-                                        .await;
-                                        live_topology = new_topology;
+                            // ── Step 1: topology reload ───────────────────────────
+                            // Not again for a signal whose topology the node has
+                            // started with. For one that came later in startup,
+                            // the topology read when it arrived.
+                            let reread = match held {
+                                Some(startup_sighup::Held::Config) => None,
+                                Some(startup_sighup::Held::All(topology)) => {
+                                    info!("Using the topology read at the SIGHUP during startup");
+                                    Some(topology)
+                                }
+                                None => {
+                                    info!(
+                                        path = %topology_path.display(),
+                                        "SIGHUP received — reloading topology"
+                                    );
+                                    Some(
+                                        crate::topology::Topology::load(&topology_path)
+                                            .inspect_err(|e| {
+                                                error!("Failed to reload topology: {e}")
+                                            })
+                                            .ok(),
+                                    )
+                                }
+                            };
+                            if let Some(new_topology) = reread {
+                                if let Some(mut new_topology) = new_topology {
+                                    if new_topology
+                                        .discard_bootstrap_peers_in_genesis(genesis_for_sighup)
+                                    {
+                                        warn!(
+                                            "{}",
+                                            crate::topology::GENESIS_INCOMPATIBLE_BOOTSTRAP_PEERS
+                                        );
                                     }
-                                    Err(e) => {
-                                        error!("Failed to reload topology: {e}");
-                                    }
+                                    add_reloaded_topology_peers(
+                                        &pm_for_sighup,
+                                        &public_roots_for_sighup,
+                                        &new_topology,
+                                    )
+                                    .await;
+                                    live_topology = new_topology;
                                 }
                                 // The peer snapshot is reread after the topology,
                                 // from the topology in force.
@@ -5753,7 +5772,7 @@ impl Node {
                             }
 
                             // ── Step 2: full NodeConfig reload ────────────────────
-                            if held.is_some() {
+                            if during_startup {
                                 info!(
                                     path = %config_path.display(),
                                     "Reloading node config for the SIGHUP received during startup"
@@ -9709,6 +9728,10 @@ impl Node {
         // stored nor blacklisted, or the honest copy is refused afterwards. A
         // block that does not connect yet is checked when it is applied
         // (`validate_peer_header_full`), where the stored copy is removed.
+        //
+        // For a block that extends the tip, this check is the only thing that
+        // keeps a wrongly tagged copy from ChainSync followers: once stored it is
+        // on the selected chain, and served, until the later check removes it.
         {
             let ls = self.ledger_state.read().await;
             let connects = match ls.tip.point.hash() {
@@ -12408,7 +12431,6 @@ impl Node {
         if starts_in_conway {
             ledger.epochs.ptr_stake_excluded = true;
         }
-        let shelley_transition_epoch = genesis_config.shelley_transition_epoch;
         // Every genesis-derived term goes in through the one function (the same one a
         // snapshot restore and a Haskell import use), BEFORE the genesis funds are seeded.
         ledger.apply_genesis_config(genesis_config);
@@ -12561,12 +12583,11 @@ impl Node {
 
         // === Genesis stake snapshots on an epoch-0 Shelley trigger ===
         //
-        // cardano-node 11.2.x (ouroboros-consensus-cardano 5.4.0.1,
-        // `Ouroboros/Consensus/Cardano/Node.hs:398-408` `seedInitialStakeSnapshots`,
-        // applied in `shelleyInjection` at `:936-946`) sets go = set = mark
-        // from the genesis stake when the era current at slot 0 is
-        // Shelley-based, which is exactly when the Shelley hard fork is
-        // triggered at epoch 0. The first rewards are then paid at the 1→2
+        // cardano-node 11.2.x (ouroboros-consensus 5.5.0.0,
+        // `Ouroboros/Consensus/Cardano/Node.hs` L398-411 `seedInitialStakeSnapshots`,
+        // applied in `shelleyInjection`, L946) sets go = set = mark from the genesis
+        // stake when the era current at slot 0 is Shelley-based. The configured
+        // triggers decide that, before the network magic does. The first rewards are then paid at the 1→2
         // boundary for epoch-0 blocks. Real networks with a Byron era
         // (mainnet, preprod) start in Byron and are never seeded; preview
         // starts in a Shelley-based era but its genesis has no staking, so
@@ -12574,7 +12595,7 @@ impl Node {
         //
         // (cardano-node 11.0.1's consensus has no such seeding: only mark was
         // seeded and the first rewards came at 2→3. The owner's bar is 11.2.x.)
-        if shelley_transition_epoch == 0 {
+        if start_era.is_shelley_based() {
             ledger.seed_initial_stake_snapshots();
         }
 

@@ -783,6 +783,88 @@ fn a_topology_loaded_after_an_early_sighup_is_not_replaced_by_it() {
         sighup();
         until("the last signal is handled", || startup.has_topology()).await;
         let (_, held) = startup.finish().await.expect("the listener");
-        assert_eq!(held, Some(Held::All), "arrived after the node took it");
+        let Some(Held::All(Some(kept))) = held else {
+            panic!("arrived after the node took it: {held:?}");
+        };
+        assert!(names(&kept, "198.18.7.3"));
+    });
+}
+
+/// A SIGHUP between the node taking the topology of an earlier one and its own
+/// handler: the node uses the topology read at that signal, though the file is
+/// unreadable by the time the handler runs. Block forging is not reconfigured.
+#[test]
+fn a_topology_read_late_in_startup_is_used_though_the_file_breaks_after() {
+    use super::startup_sighup::StartupSighup;
+    let _one = only_sighup_test();
+    with_hang_guard("late_startup_sighup", || async {
+        let sighup = || {
+            // SAFETY: kill(2) on this process with a signal the node handles.
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGHUP);
+            }
+        };
+        let (mut h, tip, _paths) = node_with_files(true).await;
+        let path = h.dir.path().join("topology.json");
+        let write = |root: &str| {
+            let text = format!(
+                r#"{{ "bootstrapPeers": null, "publicRoots": [], "useLedgerAfterSlot": -1,
+                     "localRoots": [ {{ "accessPoints": [ {{ "address": "{root}", "port": 3001 }} ],
+                                        "valency": 1 }} ] }}"#
+            );
+            std::fs::write(&path, text).unwrap();
+        };
+        write("198.18.7.1");
+        h.node.topology = crate::topology::Topology::load(&path).expect("a valid topology");
+        h.node.topology_path = path.clone();
+        let startup = StartupSighup::install(path.clone()).expect("a SIGHUP listener");
+        let waiting = startup.topology_watch();
+        write("198.18.7.2");
+        sighup();
+        until("the first signal is handled", &waiting).await;
+        h.node.startup_sighup = Some(startup);
+
+        let (now, slot_now) = stepped_clock(&h, tip + 1).await;
+        h.node.slot_clock_now_for_test = Some(now);
+        let forging = h.node.forging.clone();
+        let metrics = h.node.metrics.clone();
+        let config_reloads = move || {
+            metrics.config_reload_applied.load(Ordering::Relaxed)
+                + metrics.config_reload_ignored.load(Ordering::Relaxed)
+                + metrics.config_reload_rejected.load(Ordering::Relaxed)
+        };
+        let pm = h.node.peer_manager.clone();
+        // The node writes its peer manager right after it takes the topology:
+        // this holds it there.
+        let hold = pm.clone().read_owned().await;
+        let peer = |ip: &str| std::net::SocketAddr::new(ip.parse().unwrap(), 3001);
+        let drive = async {
+            until("the node takes the first topology", || !waiting()).await;
+            write("198.18.7.3");
+            sighup();
+            until("the late signal is handled", &waiting).await;
+            std::fs::write(&path, "{ half writ").unwrap();
+            drop(hold);
+            slot_now.step().await;
+            until("the held signal is handled", || config_reloads() == 1).await;
+            {
+                let pm = pm.read().await;
+                assert!(
+                    pm.inner.get_peer(&peer("198.18.7.2")).is_some(),
+                    "started with the first signal's topology"
+                );
+                assert!(
+                    pm.inner.get_peer(&peer("198.18.7.3")).is_some(),
+                    "the topology read at the late signal is used"
+                );
+            }
+            assert!(!forging.is_enabled(), "not effective during startup");
+            assert_eq!(forging.replacements_started(), 0);
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = drive => {}
+        }
     });
 }

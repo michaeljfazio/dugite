@@ -182,18 +182,22 @@ disables ledger peers - ignoring file" warning, and a block producer, in
 either mode, logs that both are disabled in line with recommended BP
 operation.
 
-### Legacy Producers Format
+### What the node refuses
 
-The pre-P2P `producers` list is still parsed, for older topology files:
+As in cardano-node 11.2.4, the node does not start if:
 
-```json
-"producers": [
-  { "addr": "relay.example.com", "port": 3001, "valency": 1 }
-]
-```
+- the topology file does not exist or cannot be read;
+- `localRoots` or `publicRoots` is missing. Either may be an empty list;
+- `bootstrapPeers` is an empty list and no `trustable` local root group has an
+  access point.
 
-Legacy producers are registered as untrusted, non-advertised peers. Prefer
-`localRoots` / `publicRoots` for anything new.
+On SIGHUP the same errors are logged and the topology in force stays.
+
+The pre-P2P format (a list named `Producers` or `producers`) is no longer read. A
+file with only that list is refused. Next to `localRoots` and `publicRoots` it is
+ignored: the node does not connect to those peers, and logs a warning at startup
+and on SIGHUP. Move them to `localRoots`, as shown in
+[Upgrading](../reference/upgrading.md).
 
 ## Example Topologies
 

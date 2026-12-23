@@ -302,6 +302,9 @@ mod tests {
         serde_json::from_str(json).unwrap()
     }
 
+    /// The smallest topology that loads: both root lists are required.
+    const NO_PEERS: &str = r#"{"localRoots": [], "publicRoots": []}"#;
+
     fn topology(json: &str) -> Topology {
         serde_json::from_str(json).unwrap()
     }
@@ -309,7 +312,7 @@ mod tests {
     #[test]
     fn the_need_follows_the_configured_limits() {
         let lookups = 2 * PER_LOOKUP;
-        let none = topology("{}");
+        let none = topology(NO_PEERS);
         let default = Need::of(&config("{}"), &none, true);
         let expected = Need {
             inbound: 512 * (2 + lookups),
@@ -340,7 +343,8 @@ mod tests {
         let roots = topology(
             r#"{"localRoots": [
                 {"accessPoints": [], "advertise": false, "hotValency": 1, "warmValency": 90},
-                {"accessPoints": [], "advertise": false, "hotValency": 9}]}"#,
+                {"accessPoints": [], "advertise": false, "hotValency": 9}],
+                "publicRoots": []}"#,
         );
         let need = Need::of(&set, &roots, false);
         assert_eq!(need.outbound, (100 + 45) * (1 + lookups));
@@ -407,7 +411,7 @@ mod tests {
         }
         child_test::set_limit(200, hard);
         let mut config = config("{}");
-        check(&mut config, &topology("{}"), true);
+        check(&mut config, &topology(NO_PEERS), true);
         assert_eq!(child_test::limit(), (hard, hard));
         assert_eq!(config.accepted_connections_limit.map(limits), expected);
     }
@@ -454,7 +458,7 @@ mod tests {
             ));
         }
         let few = r#"{"AcceptedConnectionsLimit": {"hardLimit": 40}}"#;
-        let need = Need::of(&config(few), &topology("{}"), true);
+        let need = Need::of(&config(few), &topology(NO_PEERS), true);
         let hard = child_test::limit().1;
         assert!(
             hard > need.total(),
@@ -468,7 +472,7 @@ mod tests {
                 .collect()
         };
         assert!(open(need.total() - OTHER).is_err());
-        check(&mut config(few), &topology("{}"), true);
+        check(&mut config(few), &topology(NO_PEERS), true);
         let held = open(need.total() - OTHER).expect("a descriptor for each");
         assert!(std::fs::File::open("/dev/null").is_ok());
         drop(held);

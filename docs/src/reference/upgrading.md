@@ -82,6 +82,51 @@ node that starts from genesis with only such peers gets no further than genesis.
 Upgrade the peers, or add a cardano-node to the topology. Nodes that are past
 Byron, or restored with `mithril-import`, are not affected.
 
+**Check your topology file before you upgrade.** It is now read as cardano-node
+11.2.4 reads it. The node does not start if
+
+- the file does not exist (before, the node ran on mainnet's bootstrap peers);
+- `localRoots` or `publicRoots` is missing or `null`; an empty list is fine;
+- it has only the old list named `producers` or `Producers`;
+- **`bootstrapPeers` is `[]` and no local root group with an address is
+  `trustable`.** This can stop a block producer, also one installed with the Helm
+  chart, where `trustable` is `false` unless you set it. Set `trustable: true` on the
+  group with your relays. Without the chart, `"bootstrapPeers": null` works too.
+
+If the old list stands beside `localRoots` and `publicRoots`, the node starts but
+**no longer connects to the peers in it**, and logs a warning. On SIGHUP the same
+errors are logged and the topology in use stays. This check prints `true` for a file
+that needs no change:
+
+```bash
+jq '(.localRoots | type) == "array" and (.publicRoots | type) == "array" and ((.producers // []) + (.Producers // []) == []) and (.bootstrapPeers != [] or any(.localRoots[]?; .trustable == true and .accessPoints != []))' topology.json
+```
+
+For the Helm chart, run it on the `topology.json` in the ConfigMap that
+`helm template` prints. If it prints `false`, add a missing list as `[]`, and move
+each old entry to `localRoots`. The address field has another name there:
+
+```json
+"producers": [{ "addr": "relay.example.com", "port": 3001, "valency": 1 }]
+```
+
+becomes
+
+```json
+"localRoots": [
+  {
+    "accessPoints": [{ "address": "relay.example.com", "port": 3001 }],
+    "advertise": false,
+    "trustable": true,
+    "hotValency": 1
+  }
+],
+"publicRoots": []
+```
+
+Set `trustable` only for nodes you run or trust. The topology files we ship pass the
+check, and the Helm chart always writes both root lists.
+
 **Networks with their own genesis files (devnets): start with an empty database.**
 Genesis files are now read as cardano-node reads them, and a file it refuses stops
 the node at startup. Some values that were ignored are now used: `extraEntropy`,
