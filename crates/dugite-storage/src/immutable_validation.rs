@@ -1131,6 +1131,17 @@ mod tests {
             .collect()
     }
 
+    /// The files cardano-node knows: data and indexes of the chunks.
+    fn chunk_files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut files = files(dir);
+        files.retain(|name, _| {
+            [".chunk", ".secondary", ".primary"]
+                .iter()
+                .any(|extension| name.ends_with(extension))
+        });
+        files
+    }
+
     /// Change a byte in the body of block `n`.
     fn damage(dir: &Path, chain: &[Stored], n: usize) {
         let path = chunk_file(dir, chain[n].slot / CHUNK, "chunk");
@@ -1557,6 +1568,7 @@ mod tests {
             let (_, number, _) = dugite_serialization::extract_block_identity(&b.cbor).unwrap();
             number.0
         };
+        let of_the_whole_chain = chunk_files(stored(true).0.path());
         let store = |db: &mut ImmutableDB, blocks: &[Stored]| {
             for b in blocks {
                 db.append_block(b.slot, number(b), &b.hash, &b.cbor, false)
@@ -1605,6 +1617,7 @@ mod tests {
                 db.flush().unwrap();
                 drop(db);
                 assert_eq!(std::fs::read(&marker).unwrap(), of_this_version, "{what}");
+                assert_eq!(chunk_files(dir.path()), of_the_whole_chain, "{what}");
                 let mut opened = None;
                 let log = logged(|| opened = Some(open(dir.path()).unwrap()));
                 assert_holds(&opened.unwrap(), &chain, LEN);
@@ -1614,6 +1627,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Every start removes the empty chunks after the last block, or the next block, which
+    /// belongs below them, could not be stored. A chunk that cannot be read is not empty.
+    #[test]
+    fn empty_chunks_after_the_last_block_are_removed() {
+        // The last block is in chunk 2, and so is the next one.
+        for (kept, empty) in [(0, 0..=4), (8, 3..=4)] {
+            let (dir, chain) = stored_until(kept);
+            for chunk in empty {
+                for extension in ["primary", "secondary", "chunk"] {
+                    std::fs::write(chunk_file(dir.path(), chunk, extension), b"").unwrap();
+                }
+            }
+            let _ = std::fs::remove_file(dir.path().join(CLEAN_MARKER));
+            let before = files(dir.path());
+            for extension in ["chunk", "secondary"] {
+                let path = chunk_file(dir.path(), 3, extension);
+                FAIL_READ.with(|f| *f.borrow_mut() = Some((path, libc::EIO)));
+                let error = open(dir.path()).err();
+                FAIL_READ.with(|f| *f.borrow_mut() = None);
+                assert!(
+                    matches!(error, Some(ImmutableDBError::CannotCheck { chunk: 3, .. })),
+                    "{extension}: {error:?}"
+                );
+                assert_eq!(files(dir.path()), before, "{extension}");
+            }
+
+            let mut db = open(dir.path()).unwrap();
+            assert_holds(&db, &chain, kept);
+            assert!(!chunk_file(dir.path(), 3, "chunk").exists(), "{kept}");
+            append(&mut db, &chain[kept..]);
+            assert_holds(&db, &chain, LEN);
+        }
+    }
+
+    /// The start that sets the last chunk aside and removes the empty ones before it,
+    /// interrupted at each change to the files: the next start keeps the blocks before
+    /// the gap, and with the missing blocks stored again the files are those of a
+    /// database that never had one.
+    #[test]
+    fn an_interrupted_set_aside_is_finished_by_the_next_start() {
+        let (whole, chain) = stored(true);
+        for vouched_for in [true, false] {
+            let mut step = 0;
+            loop {
+                let dir = tempfile::tempdir().unwrap();
+                let mut db = open(dir.path()).unwrap();
+                append(&mut db, &chain[..8]);
+                // Block 8 is in chunk 2; chunk 3 is empty; 13 and 14 are in chunk 4.
+                append(&mut db, &chain[13..]);
+                db.flush().unwrap();
+                drop(db);
+                if !vouched_for {
+                    std::fs::remove_file(dir.path().join(CLEAN_MARKER)).unwrap();
+                }
+                FAIL_CHANGE.with(|f| *f.borrow_mut() = Some((step, libc::EIO)));
+                let interrupted = open(dir.path()).is_err();
+                FAIL_CHANGE.with(|f| *f.borrow_mut() = None);
+
+                let mut db = open(dir.path()).unwrap();
+                assert_holds(&db, &chain, 8);
+                append(&mut db, &chain[8..]);
+                assert_holds(&db, &chain, LEN);
+                db.flush().unwrap();
+                drop(db);
+                assert_eq!(chunk_files(dir.path()), chunk_files(whole.path()), "{step}");
+                if !interrupted {
+                    break;
+                }
+                step += 1;
+            }
+            assert!(step >= 6, "each file is a change: {step}");
+        }
+    }
+
+    /// Between the last block and the chunk set aside, only empty chunks are removed.
+    #[test]
+    fn a_chunk_before_the_tail_that_cannot_be_read_stays() {
+        let (dir, chain) = stored_until(8);
+        let mut db = open(dir.path()).unwrap();
+        append(&mut db, &chain[13..]);
+        db.flush().unwrap();
+        drop(db);
+        let path = chunk_file(dir.path(), 3, "chunk");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let before = files(dir.path());
+        assert!(open(dir.path()).is_err());
+        assert_eq!(files(dir.path()), before);
+        assert!(path.is_dir());
     }
 
     /// A marker that cannot be read is an error, not a missing one, and changes nothing.

@@ -31,7 +31,7 @@ use crate::block_index::{BlockIndex, BlockLocation, InMemoryBlockIndex};
 use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::{
-    read_file, remove_if_there, shelley_body_check, validate, BodyCheck,
+    change, read_file, remove_if_there, shelley_body_check, validate, BodyCheck,
 };
 use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet};
@@ -1308,6 +1308,7 @@ impl ImmutableDB {
                         "ImmutableDB: tail chunk does not chain onto the previous \
                          chunk — quarantining the orphan island above the hole"
                     );
+                    Self::remove_empty_chunks(dir, prev + 1..next)?;
                     Self::quarantine_tail_chunk(
                         dir,
                         next,
@@ -1562,12 +1563,47 @@ impl ImmutableDB {
         // The data goes last: while it is there, the next start finishes this.
         remove_if_there(&dir.join(format!("{num:05}.secondary")))?;
         remove_if_there(&dir.join(format!("{num:05}.primary")))?;
+        change()?;
         fs::rename(&chunk_path, &orphan_path)?;
         Ok(())
     }
 
-    /// Remove the last chunk, whose data file is empty. That file goes last: while it
-    /// is there, the next start finishes this.
+    /// Remove the chunks `range` between the last block and a tail that is about to be set
+    /// aside: until the next start, a block that belongs below them could not be stored.
+    /// The last one goes first and the tail after them. If this is interrupted, there is no clean marker
+    /// any more, the tail still shows the gap, and the full check cuts there.
+    ///
+    /// Nothing is removed unless all of them have been read and hold neither data nor
+    /// an index entry. That refusal is only a safeguard: the checks before this one
+    /// already stop at such a chunk, so no test reaches it.
+    fn remove_empty_chunks(
+        dir: &Path,
+        range: std::ops::Range<u64>,
+    ) -> Result<(), ImmutableDBError> {
+        let mut empty = Vec::new();
+        for chunk in range {
+            let Some(data) = read_file(&dir.join(format!("{chunk:05}.chunk")))? else {
+                continue;
+            };
+            let index = read_file(&dir.join(format!("{chunk:05}.secondary")))?;
+            if !data.is_empty() || index.is_some_and(|i| i.len() >= SECONDARY_ENTRY_SIZE) {
+                return Err(ImmutableDBError::InconsistentChunk {
+                    chunk,
+                    reason: "it holds data or index entries, but no block before the last \
+                             chunk, which does not follow the chain"
+                        .into(),
+                });
+            }
+            empty.push(chunk);
+        }
+        for &chunk in empty.iter().rev() {
+            Self::remove_tail_chunk(dir, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Remove a chunk at the end of the chain, whose data file is empty. That file goes
+    /// last: while it is there, the next start finishes this.
     fn remove_tail_chunk(dir: &Path, num: u64) -> Result<(), ImmutableDBError> {
         remove_clean_marker(dir)?;
         for extension in ["secondary", "primary", "chunk"] {
