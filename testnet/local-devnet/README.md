@@ -70,3 +70,20 @@ See the published documentation page for setup, usage, and verification:
 (or `docs/src/running/local-testnet.md` in this repo).
 
 Design spec: `docs/superpowers/specs/2026-05-16-local-testnet-design.md`
+
+## Genesis round (`run-genesis.sh`)
+
+This round runs one oracle only, the cardano-node 11.2.4 release copy in
+`LD_GENESIS_ORACLE_DIR` (default `$HOME/.cache/dugite-oracle/cardano-node-11.2.4`,
+with `SHA256-ALL.txt` and `bin/`). The script pins the manifest's SHA-256. Set
+the devnet up with the same binaries:
+
+```bash
+D=$HOME/.cache/dugite-oracle/cardano-node-11.2.4
+CARDANO_NODE_BIN=$D/bin/cardano-node CARDANO_CLI_BIN=$D/bin/cardano-cli ./setup.sh
+./run-genesis.sh
+```
+
+It passes when every relay reaches GSM CaughtUp and then all three nodes agree on
+one block, by hash, at block 5 or later. Run `setup.sh` before each run: the
+script refuses relay databases of an earlier run.
