@@ -173,3 +173,74 @@ pub(super) fn unwrap_byron_n2n_header(wrapped: &[u8]) -> Option<(u8, &[u8])> {
 /// Mainnet Byron epoch length in slots used when `byron_epoch_length == 0`.
 /// Matches the mainnet formula `(epoch * 432_000) / 20 = epoch * 21_600`.
 const MAINNET_BYRON_SLOTS_PER_EPOCH: u64 = 21_600;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap(era: u64, header: &[u8]) -> Vec<u8> {
+        let mut e = minicbor::Encoder::new(Vec::new());
+        e.array(2).unwrap().u64(era).unwrap();
+        e.tag(minicbor::data::Tag::new(24)).unwrap();
+        e.bytes(header).unwrap();
+        e.into_writer()
+    }
+
+    /// The header of a real block. There is no real Allegra block here, and Mary's header
+    /// has the same form.
+    fn header_of(era: &str) -> Vec<u8> {
+        let path = format!(
+            "{}/../dugite-serialization/tests/test_vectors/{era}.hex",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let block = hex::decode(std::fs::read_to_string(path).unwrap().trim()).unwrap();
+        let mut d = minicbor::Decoder::new(&block);
+        d.array().unwrap();
+        d.u64().unwrap();
+        d.array().unwrap();
+        let start = d.position();
+        d.skip().unwrap();
+        block[start..d.position()].to_vec()
+    }
+
+    /// `unwrapCBORinCBOR` fails with "trailing bytes in CBOR-in-CBOR", so junk in or after
+    /// the tag-24 bytes is refused in every era. Otherwise a header would be known by a
+    /// hash that covers the junk.
+    #[test]
+    fn a_header_with_trailing_bytes_is_refused() {
+        for (name, era) in [
+            ("shelley", 1),
+            ("mary", 2),
+            ("mary", 3),
+            ("alonzo", 4),
+            ("babbage", 5),
+            ("conway", 6),
+        ] {
+            let header = header_of(name);
+            let exact = wrap(era, &header);
+            assert!(WireHeader::read(&exact, 0).is_ok(), "control: {name}");
+            for junk in [&[0x00u8][..], &[0xf6], &[0x82, 0x00, 0x00]] {
+                let inside = wrap(era, &[&header, junk].concat());
+                let after = [&exact, junk].concat();
+                for (bytes, at) in [(inside, "inside"), (after, "after")] {
+                    let read = WireHeader::read(&bytes, 0);
+                    assert!(
+                        matches!(&read, Err(e) if e.to_string().contains("DecoderErrorLeftover")),
+                        "{name}, {junk:02x?} {at}: {read:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// `decodeShelleyHeader` refuses the bytes, or `dispatchDecoder` the envelope.
+    #[test]
+    fn what_is_no_header_is_refused() {
+        for era in 1..=7 {
+            for junk in [&b"x"[..], b"garbage"] {
+                assert!(WireHeader::read(&wrap(era, junk), 0).is_err(), "era {era}");
+            }
+        }
+        assert!(WireHeader::read(&[0xff, 0x00], 0).is_err());
+    }
+}
