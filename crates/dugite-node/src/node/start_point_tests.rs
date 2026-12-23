@@ -224,6 +224,50 @@ async fn a_snapshot_that_is_not_k_deep_is_passed_over_with_its_reason() {
     assert_eq!(not_a_start_point(Depth::Immutable, false), None);
 }
 
+/// A ledger snapshot that is newer than the end of the store is no start point, and the
+/// startup logs why. So no start gives a ledger ahead of its ChainDB, whose missing blocks
+/// could only be asked for by headers that nothing can judge. cardano-node passes such a
+/// snapshot over too (`InitFailureTooRecent`, ouroboros-consensus 5.5.0.0
+/// `LedgerDB/API.hs` L579-612).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_ahead_of_the_store_is_passed_over_with_its_reason() {
+    use super::start_point::{candidates_and_passed_over, StorePairing};
+    let storage = in_memory();
+    let mut c = Chain::new(&storage, 2, 2).await;
+    c.grow(1, true).await;
+    let within = c.snapshot().await;
+    c.grow(6, true).await;
+    let ahead = c.snapshot().await;
+    let crash = c.crash().await;
+    std::fs::remove_dir_all(db(crash.path()).join("volatile")).unwrap();
+    assert!(
+        !ledger_files_at(crash.path(), ahead.0).is_empty(),
+        "control"
+    );
+
+    let node = build_node(crash.path(), storage.clone());
+    let chain_db = node.chain_db.read().await;
+    let end = chain_db.get_immutable_tip_point().expect("blocks");
+    assert!(
+        end.slot().unwrap().0 >= within.0 && end.slot().unwrap().0 < ahead.0,
+        "control: the store ends between the two"
+    );
+    let mut passed = Vec::new();
+    let candidates = candidates_and_passed_over(
+        &node.database_path,
+        &chain_db,
+        2,
+        &StorePairing::NotNeeded,
+        &mut |_| None,
+        &mut passed,
+    );
+    let slots: Vec<_> = candidates.iter().map(|c| c.slot).collect();
+    assert_eq!(slots, [within.0]);
+    let reasons: Vec<_> = passed.iter().map(|p| (p.slot, p.reason)).collect();
+    assert_eq!(reasons, [(ahead.0, "its tip is not on the selected chain")]);
+    assert_eq!(node.ledger_state.read().await.tip.point, point(within));
+}
+
 /// Which snapshots the pruner keeps for the ImmutableDB tip is read from the database:
 /// the one at the tip itself, or the newest before it, and the next one.
 #[tokio::test(flavor = "multi_thread")]

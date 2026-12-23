@@ -133,7 +133,16 @@ async fn restart(h: Harness, storage: &dugite_storage::StorageConfig) -> Harness
 }
 
 async fn reopen(image: tempfile::TempDir, storage: &dugite_storage::StorageConfig) -> Harness {
-    let config = node_config_with(image.path(), Some(K));
+    reopen_with(image, storage, K).await
+}
+
+/// As [`reopen`], on a network with `k`.
+pub(super) async fn reopen_with(
+    image: tempfile::TempDir,
+    storage: &dugite_storage::StorageConfig,
+    k: u64,
+) -> Harness {
+    let config = node_config_with(image.path(), Some(k));
     let node = try_build_node_with_config(image.path(), storage.clone(), config)
         .expect("Node::new on the stopped node's database");
     let (tx, rx) = mpsc::channel(16);

@@ -15757,6 +15757,8 @@ mod header_check_tests;
 #[cfg(test)]
 mod header_envelope_tests;
 #[cfg(test)]
+mod header_history_tests;
+#[cfg(test)]
 mod header_shadow_tests;
 #[cfg(test)]
 mod header_wait_tests;
