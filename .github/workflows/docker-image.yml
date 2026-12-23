@@ -33,5 +33,6 @@ jobs:
         uses: docker/build-push-action@v7
         with:
           context: .
+          build-args: DUGITE_GIT_REV=${{ github.sha }}
           platforms: linux/amd64
           push: false

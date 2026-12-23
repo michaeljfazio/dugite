@@ -3,9 +3,16 @@ mod commands;
 use anyhow::Result;
 use clap::Parser;
 
+/// What `--version` prints: the release, then the commit (see `build.rs`).
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\ngit rev ",
+    env!("DUGITE_GIT_REV")
+);
+
 /// Dugite CLI - Cardano-CLI compatible command-line interface
 #[derive(Parser, Debug)]
-#[command(name = "dugite-cli", version, about)]
+#[command(name = "dugite-cli", version = VERSION, about)]
 struct Cli {
     #[command(subcommand)]
     command: TopCommand,
@@ -187,7 +194,7 @@ impl Commands {
                 // its `--version`/`-V` flag, though both print the same
                 // string upstream) — dugite reports its OWN identity rather
                 // than impersonating cardano-cli's version string. #1008.
-                println!("dugite-cli {}", env!("CARGO_PKG_VERSION"));
+                println!("dugite-cli {VERSION}");
                 Ok(())
             }
         }

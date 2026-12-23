@@ -34,9 +34,16 @@ use clap::Parser;
 use std::path::PathBuf;
 use tracing::info;
 
+/// What `--version` prints: the release, then the commit (see `build.rs`).
+const VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    "\ngit rev ",
+    env!("DUGITE_GIT_REV")
+);
+
 /// Dugite - A Rust implementation of the Cardano node
 #[derive(Parser, Debug)]
-#[command(name = "dugite-node", version, about)]
+#[command(name = "dugite-node", version = VERSION, about)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

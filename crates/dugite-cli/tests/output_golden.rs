@@ -62,12 +62,16 @@ fn assert_contains_all(haystack: &str, needles: &[&str], ctx: &str) {
 
 // ─── --version ────────────────────────────────────────────────────────────────
 
-/// Locks the `--version` output shape: `dugite-cli <semver>\n`.
+/// Locks the `--version` output shape: `dugite-cli <semver>\ngit rev <commit>\n`.
 /// Downstream scripts grep this; if we change the format we break them.
 #[test]
 fn version_output_is_stable() {
     let s = stdout_of(&["--version"]);
-    let line = s.trim();
+    let line = s.lines().next().expect("empty version output");
+    assert!(
+        s.lines().nth(1).is_some_and(|l| l.starts_with("git rev ")),
+        "no git rev line in {s:?}"
+    );
     let mut parts = line.splitn(2, ' ');
     let name = parts.next().expect("missing name");
     let ver = parts.next().expect("missing version");
