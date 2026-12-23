@@ -9,7 +9,8 @@ dugite-cli transaction build \
   --tx-in <tx_hash>#<index> \
   --tx-out <address>+<lovelace> \
   --change-address <address> \
-  --fee <lovelace> \
+  --socket-path <node.sock> \
+  --testnet-magic <magic> \
   --out-file tx.body
 ```
 
@@ -24,8 +25,8 @@ transaction build-raw` work unchanged. It also writes a body without a
 |----------|-------------|
 | `--tx-in` | Transaction input in `tx_hash#index` format. Can be specified multiple times |
 | `--tx-out` | Transaction output in `address+lovelace` format, with a payment or Byron address. Tokens follow as `+3 policy_id.asset_name`. The other forms of cardano-cli, such as `"address 5000000 lovelace"`, are accepted too. Can be specified multiple times |
-| `--change-address` | Payment or Byron address to receive change (required for auto-balance mode) |
-| `--fee` | Fee in lovelace. If omitted and `--socket-path` is set, the fee is computed automatically (auto-balance mode, see below); if omitted without `--socket-path`, defaults to 200000 |
+| `--change-address` | Payment or Byron address to receive change. Required for auto-balance mode, refused with `--fee` |
+| `--fee` | Fee in lovelace. If omitted and `--socket-path` is set, the fee is computed automatically (auto-balance mode, see below); required without `--socket-path`. With a fee the outputs are written as given: they, the fee and the deposits must add up to the inputs |
 | `--ttl`, `--invalid-hereafter` | Time-to-live slot number (optional) |
 | `--certificate-file` | Path to a certificate file to include (can be repeated) |
 | `--withdrawal` | Withdrawal in `stake_address+lovelace` format (can be repeated) |
@@ -106,6 +107,18 @@ dugite-cli transaction build \
 | `--mainnet` | Use mainnet (network magic 764824073) |
 | `--testnet-magic` | Testnet network magic (e.g. 2 for preview, 1 for preprod) |
 
+The fee and the change are those of `cardano-cli transaction build`. Withdrawals, refunds and the
+inputs pay for the outputs, the deposits of certificates and proposals, and the fee; what is left goes
+to the change address. The fee allows for more key witnesses than the transaction needs, as in
+cardano-cli. These are errors, and no file is written:
+
+- an input or reference input that the node does not know
+- too little ada or too few tokens in the inputs
+- an output or a change below the minimum lovelace. If exactly nothing is left, there is no change output
+- a transaction that needs a script (a Plutus input, `--mint`, a script credential, a guardrails script)
+  or spends from a Byron address. This is not supported yet: use `--fee`
+- a node that is not in the Conway era
+
 A command that asks the node needs one of the two, or the environment variable `CARDANO_NODE_NETWORK_ID` (`mainnet` or a magic number); so does `transaction submit`.
 
 ### Example: Simple ADA Transfer
@@ -115,7 +128,8 @@ dugite-cli transaction build \
   --tx-in "abc123...#0" \
   --tx-out "addr_test1qz...+5000000" \
   --change-address "addr_test1qp..." \
-  --fee 200000 \
+  --socket-path ./node.sock \
+  --testnet-magic 2 \
   --ttl 50000000 \
   --out-file tx.body
 ```
@@ -135,7 +149,8 @@ dugite-cli transaction build \
   --tx-in "abc123...#0" \
   --tx-out "addr_test1qz...+2000000+100 a1b2c3...d4e5f6.4d79546f6b656e" \
   --change-address "addr_test1qp..." \
-  --fee 200000 \
+  --socket-path ./node.sock \
+  --testnet-magic 2 \
   --out-file tx.body
 ```
 
@@ -154,7 +169,8 @@ dugite-cli transaction build \
   --tx-in "abc123...#0" \
   --tx-out "addr_test1qz...+5000000" \
   --change-address "addr_test1qp..." \
-  --fee 200000 \
+  --socket-path ./node.sock \
+  --testnet-magic 2 \
   --certificate-file stake-reg.cert \
   --certificate-file stake-deleg.cert \
   --out-file tx.body
@@ -177,7 +193,8 @@ dugite-cli transaction build \
   --tx-in "abc123...#0" \
   --tx-out "addr_test1qz...+5000000" \
   --change-address "addr_test1qp..." \
-  --fee 200000 \
+  --socket-path ./node.sock \
+  --testnet-magic 2 \
   --metadata-json-file metadata.json \
   --out-file tx.body
 ```
@@ -372,11 +389,11 @@ dugite-cli query protocol-parameters \
   --testnet-magic 2 \
   --out-file pp.json
 
-# 3. Build the transaction
+# 3. Build the transaction. The second output is the change: the input less 5000000 and the fee
 dugite-cli transaction build \
   --tx-in "abc123...#0" \
   --tx-out "addr_test1qr...+5000000" \
-  --change-address "addr_test1qz..." \
+  --tx-out "addr_test1qz...+4800000" \
   --fee 200000 \
   --out-file tx.body
 
@@ -386,7 +403,7 @@ dugite-cli transaction calculate-min-fee \
   --witness-count 1 \
   --protocol-params-file pp.json
 
-# 5. Rebuild with the correct fee (repeat step 3 with updated --fee)
+# 5. Repeat step 3 with that --fee, and with the change that is left then
 
 # 6. Sign
 dugite-cli transaction sign \

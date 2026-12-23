@@ -87,7 +87,11 @@ fn an_output_takes_the_addresses_of_cardano_cli() {
 fn a_change_address_is_checked_before_anything_else() {
     compare("change", 34, |dir, text, _| {
         let args = ["--tx-out", TX_OUT, "--fee", "5", "--change-address", text];
-        build_raw(dir, &args).is_ok()
+        // A right address is refused as well: with --fee there is no change to calculate.
+        let error = build_raw(dir, &args).unwrap_err();
+        let is_wrong = error.contains("invalid address");
+        assert!(is_wrong || error.contains("--change-address"), "{error}");
+        !is_wrong
     });
     let input = format!("{}#0", "00".repeat(32));
     let args = [
