@@ -63,9 +63,12 @@ pub(crate) fn pooled_tx_verdict(
 /// misses the other two. FIFO order puts a parent before its children (a re-admitted tx takes
 /// a fresh place at the end, so it follows the parents it now reads), so a parent's verdict
 /// is always in before they are judged.
-struct LivePoolView<'a> {
-    on_chain: &'a dugite_ledger::utxo::UtxoSet,
-    pool: &'a dugite_mempool::Mempool,
+///
+/// Admission reads through it too: a lookup costs one map read, where a snapshot copies every
+/// pending output for each submitted tx.
+pub(super) struct LivePoolView<'a> {
+    pub(super) on_chain: &'a dugite_ledger::utxo::UtxoSet,
+    pub(super) pool: &'a dugite_mempool::Mempool,
 }
 
 impl UtxoLookup for LivePoolView<'_> {

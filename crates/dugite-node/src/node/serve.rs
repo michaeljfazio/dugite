@@ -561,10 +561,9 @@ impl UtxoQueryProvider for LedgerUtxoProvider {
 
 /// Validates transactions against the live ledger state (Phase-1 + Phase-2 Plutus).
 ///
-/// When `mempool` is provided, validation uses a `CompositeUtxoView` that
-/// overlays mempool virtual UTxOs on top of the on-chain set.  This enables
-/// chained/dependent transaction submission (spending outputs of unconfirmed
-/// mempool txs).
+/// When `mempool` is provided, an input the on-chain set does not hold is looked up among
+/// the outputs of the pooled txs.  This enables chained/dependent transaction submission
+/// (spending outputs of unconfirmed mempool txs).
 pub(crate) struct LedgerTxValidator {
     pub ledger: Arc<RwLock<LedgerState>>,
     pub slot_config: dugite_ledger::plutus::SlotConfig,
@@ -1035,10 +1034,10 @@ impl TxValidator for LedgerTxValidator {
     /// The judgement, timed as `doAddTx` times it (ouroboros-consensus release-5.4.0.1
     /// `Mempool/Update.hs` L238-266): `before <- getMonotonicTime` is read once everything that
     /// precedes `pureTryAddTx` is done (the waits for the queue, the pool's state and the
-    /// ledger, the mempool snapshot, the validation context, the era history, the phase-1
-    /// measure and the reads of the tx's UTxO values), `after` once the verdict is in. A tx that
-    /// does not decode never reaches `doAddTx` (the codec rejects it first), and one refused
-    /// before the timed span (phase-1 measure, the capacity for it) is not timed either.
+    /// ledger, the validation context, the era history, the phase-1 measure and the reads of the
+    /// tx's UTxO values), `after` once the verdict is in. A tx that does not decode never reaches
+    /// `doAddTx` (the codec rejects it first), and one refused before the timed span (phase-1
+    /// measure, the capacity for it) is not timed either.
     fn judge_for_admission(&self, era_id: u16, tx_bytes: &[u8]) -> dugite_network::TimedJudgement {
         let mut started = ValidationStart::default();
         let verdict = self.validate_inner(era_id, tx_bytes, true, &mut started);
@@ -1249,19 +1248,26 @@ impl LedgerTxValidator {
         let tx_size = tx_bytes.len() as u64;
         let current_slot = ledger.tip.point.slot().map(|s| s.0).unwrap_or(0);
 
-        // Build the UTxO view: on-chain set + optional mempool virtual overlay.
-        // This enables chained tx submission (spending unconfirmed mempool outputs).
-        let virtual_utxos = self
-            .mempool
-            .as_ref()
-            .map(|mp| mp.virtual_utxo_snapshot())
-            .unwrap_or_default();
-        let base_view =
-            dugite_ledger::utxo::CompositeUtxoView::new(&ledger.utxo.utxo_set, virtual_utxos);
+        // The UTxO view: the on-chain set, then the outputs of the pooled txs, so a tx can
+        // spend an unconfirmed one. Read through, never copied: a copy per submission made
+        // filling the pool quadratic. Admission holds the pool's state while it judges, so
+        // neither a block sync nor another submission changes the pool under it. For every
+        // caller, each input is read once, below, and judged on that value.
+        let pooled;
+        let base_view: &dyn dugite_ledger::utxo::UtxoLookup = match self.mempool.as_deref() {
+            Some(pool) => {
+                pooled = super::forge_snapshot::LivePoolView {
+                    on_chain: &ledger.utxo.utxo_set,
+                    pool,
+                };
+                &pooled
+            }
+            None => &ledger.utxo.utxo_set,
+        };
         // `roforkerReadTables frkr (getTransactionKeySets tx)` (`Mempool/Update.hs` L238-239):
         // the values of the tx's inputs are read BEFORE `before <- getMonotonicTime`, so the
         // store reads are not part of the timed span.
-        let utxo_view = PrefetchedUtxoView::read(&base_view, &tx);
+        let utxo_view = PrefetchedUtxoView::read(base_view, &tx);
         #[cfg(test)]
         trace::note("utxo_read");
 
@@ -1358,8 +1364,8 @@ impl LedgerTxValidator {
             // `before <- getMonotonicTime` (`Mempool/Update.hs` L240): everything above is what
             // Haskell does BEFORE it, outside `dur` (`doAddTx` L209-236 `txMeasurePhase1` and the
             // capacity for it, then L238-239 `roforkerReadTables`); here that is the ledger lock
-            // wait, the mempool snapshot, `mempool_validation_context`, the era history reads, the
-            // phase-1 measure and the UTxO reads. The timed span is `pureTryAddTx` (L246): from
+            // wait, `mempool_validation_context`, the era history reads, the phase-1 measure and
+            // the UTxO reads. The timed span is `pureTryAddTx` (L246): from
             // `txMeasurePhase2` (L348) through the capacity checks (L383-428) and
             // `validateNewTransaction` (L431), which is what follows.
             started.start = Some(mempool.now());
