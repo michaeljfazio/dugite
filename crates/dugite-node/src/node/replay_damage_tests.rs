@@ -171,6 +171,7 @@ async fn image_of(
         }
         h.node.run_background_maintenance().await;
     }
+    super::utxo_pairing_tests::flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist");

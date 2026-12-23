@@ -20,14 +20,6 @@ pub(crate) enum Step {
     ManifestRename,
     /// fsync of the store directory after the rename.
     ManifestDirSync,
-    /// Appending to the WAL: half of the bytes are written, then it fails.
-    WalAppend,
-    /// Cutting a half-written WAL entry off again.
-    WalTruncate,
-    /// Deleting a WAL segment.
-    WalDelete,
-    /// Creating a WAL segment.
-    WalOpen,
     /// Linking a run's file into a snapshot, or into `active/` for a restore.
     SnapshotLink,
     /// Writing a snapshot's metadata.

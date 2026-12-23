@@ -1208,9 +1208,9 @@ impl LedgerState {
     /// ledger's tip.
     ///
     /// The live store is never at the loaded ledger snapshot after a crash
-    /// (SIGKILL, OOM, power loss, a fatal-exit path). Its WAL is replayed on
-    /// open, and memtable flushes land between snapshots, so it holds every
-    /// block applied up to the crash. A validating replay does not
+    /// (SIGKILL, OOM, power loss, a fatal-exit path). Memtable flushes land
+    /// between snapshots, so it holds some of the blocks applied up to the
+    /// crash, and nothing says which. A validating replay does not
     /// tolerate that: the inputs a replayed block spends are
     /// already gone, so an honest block fails `BadInputsUTxO`. Haskell's
     /// LedgerDB never reads live tables at startup; it restores them from the

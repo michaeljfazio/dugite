@@ -82,6 +82,7 @@ impl Chain {
 
     /// The database as a crash leaves it, in a directory of its own.
     async fn crash(self) -> tempfile::TempDir {
+        super::utxo_pairing_tests::flush_store(&self.h.node).await;
         {
             let mut db = self.h.node.chain_db.write().await;
             db.persist().expect("persist");
@@ -1488,6 +1489,7 @@ async fn killed_over_five_epochs(storage: &dugite_storage::StorageConfig) -> tem
             .expect("store");
         parent = *b.hash();
     }
+    super::utxo_pairing_tests::flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
         assert!(db.flush_to_immutable_batch_retain(2, u64::MAX).unwrap() >= 12);

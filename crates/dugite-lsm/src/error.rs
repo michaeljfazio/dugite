@@ -13,10 +13,6 @@ pub enum Error {
     #[error("checksum mismatch: expected {expected:#010x}, got {actual:#010x}")]
     ChecksumMismatch { expected: u32, actual: u32 },
 
-    /// WAL entry is corrupted or truncated.
-    #[error("WAL corruption at offset {offset}: {detail}")]
-    WalCorruption { offset: u64, detail: String },
-
     /// Page data exceeds the configured page size.
     #[error("page overflow: entry requires {needed} bytes, page has {available} bytes free")]
     PageOverflow { needed: usize, available: usize },
@@ -73,14 +69,7 @@ pub enum Error {
     )]
     RestoreInProgress,
 
-    /// A failed append left part of an entry at the end of the write-ahead
-    /// log and it could not be cut off again. A later entry would be lost
-    /// behind it at the next open, so no write is taken until the log has
-    /// been cleared.
-    #[error("the write-ahead log ends in a broken entry; no write is possible")]
-    WalBroken,
-
-    /// Key is too large to fit in a single page.
+    /// The length of the key does not fit the field that stores it.
     #[error("key too large: {size} bytes (max {max})")]
     KeyTooLarge { size: usize, max: usize },
 

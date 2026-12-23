@@ -452,6 +452,7 @@ pub(super) async fn restarted_with_stored_copy(
         assert_eq!(honest.len(), other.len(), "same body size");
     }
     let bad = make_bad(&honest, &other);
+    super::utxo_pairing_tests::flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist ImmutableDB");

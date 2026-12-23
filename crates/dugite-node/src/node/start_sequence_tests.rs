@@ -209,6 +209,7 @@ fn scene_with(
         db.persist().expect("persist");
         db.sync_volatile_wal().expect("sync");
         drop(db);
+        super::utxo_pairing_tests::flush_store(&h.node).await;
         let dir = std::mem::replace(&mut h.dir, tempfile::tempdir().unwrap());
         Scene {
             dir,

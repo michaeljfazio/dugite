@@ -391,8 +391,6 @@ fn percentile_us(sorted: &[u64], pct: f64) -> u64 {
 fn attach_store(ledger: &mut LedgerState, path: &std::path::Path) -> Result<(), String> {
     let mut store = dugite_ledger::utxo_store::UtxoStore::open(path)
         .map_err(|e| format!("opening the LSM UTxO store: {e}"))?;
-    // Only the in-memory apply cost counts here, not the store's durability.
-    store.set_wal_enabled(false);
     let brings_its_own = !ledger.utxo.utxo_set.is_empty();
     let restored = ledger
         .restore_utxo_store_before_attach(&mut store)

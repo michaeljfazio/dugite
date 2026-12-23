@@ -980,11 +980,11 @@ pub(crate) fn stored_body_bound_to_header(
 /// snapshot's tip, and record whether it provably sits there
 /// (`UtxoSet::store_is_paired`).
 ///
-/// After a crash the store is ahead of the ledger snapshot: its WAL replays
-/// on open and memtable flushes land between snapshots, so it already holds
-/// every block applied up to the crash. `ApplyOnly` tolerates that; a
-/// validating replay rejects the first honest block that spends an input, and
-/// the stake distribution rebuilt from the store is wrong. Haskell's LedgerDB
+/// After a crash the store is ahead of the ledger snapshot: memtable flushes
+/// land between snapshots, so it already holds some of the blocks applied up to
+/// the crash, and nothing says which. `ApplyOnly` tolerates that; a validating
+/// replay rejects the first honest block that spends an input, and the stake
+/// distribution rebuilt from the store is wrong. Haskell's LedgerDB
 /// never reads live tables at startup either: it restores them from the
 /// snapshot that pairs with the ledger state.
 ///
@@ -3527,45 +3527,6 @@ impl Node {
                         cache_mb = utxo_cfg.block_cache_size_mb,
                         "UTxO store attached (LSM)"
                     );
-                    // Catch-up sync optimization (#698): when the env var
-                    // `DUGITE_LSM_WAL_DURING_SYNC=0` is set, disable LSM WAL
-                    // writes during from-genesis / deep catch-up replay.
-                    //
-                    // The LSM WAL fires three `write()` syscalls per UTxO
-                    // insert/delete (length prefix, payload, CRC).  On
-                    // Babbage/Conway preview blocks (~5 LSM ops per tx ×
-                    // 4-10 txs/block) that's 60-150 syscalls per block —
-                    // and the macOS profile shows `write()` as the #1
-                    // non-idle samples during catch-up replay.
-                    //
-                    // Without WAL the memtable still flushes to disk as
-                    // SST files at the configured cadence (1 GB by
-                    // default).  Crash recovery during sync: re-sync the
-                    // ~minutes of un-flushed work, no consensus risk.
-                    // The `set_wal_enabled(false)` is the same pattern
-                    // used by `cargo bench -p dugite-lsm` for bulk-load
-                    // benchmarks, and the LSM API docstring explicitly
-                    // calls out catch-up sync as the intended use.
-                    //
-                    // **Operators MUST re-enable WAL before at-tip
-                    // operation** by unsetting this env var and restarting
-                    // (or once the auto-detect-at-tip path is wired,
-                    // which the live-tip apply loop already does via the
-                    // `at_tip` predicate from the publish_ledger_view
-                    // gate — extending that gate to flip WAL state is the
-                    // next step).
-                    if std::env::var("DUGITE_LSM_WAL_DURING_SYNC")
-                        .map(|v| v == "0" || v.eq_ignore_ascii_case("false"))
-                        .unwrap_or(false)
-                    {
-                        store.set_wal_enabled(false);
-                        warn!(
-                            "DUGITE_LSM_WAL_DURING_SYNC=0 — LSM WAL DISABLED for catch-up. \
-                             Crash during sync will lose UTxO inserts since the last memtable \
-                             flush (~minutes). Unset this env var and restart before going \
-                             at-tip / producing blocks."
-                        );
-                    }
                     // The incomplete-store decision is NOT made here (#989). It
                     // has to happen BEFORE the ledger is chosen, because a
                     // rebuild at this point would skip the Conway genesis

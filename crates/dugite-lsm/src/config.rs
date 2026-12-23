@@ -24,14 +24,6 @@ pub struct LsmConfig {
     /// Default: 4.
     pub size_ratio: usize,
 
-    /// Whether the write-ahead log is enabled for crash recovery.
-    /// Default: true.
-    pub wal_enabled: bool,
-
-    /// Maximum WAL segment size in bytes before rotation.
-    /// Default: 64 MB.
-    pub wal_segment_size: usize,
-
     /// SSTable page size in bytes. Should be a power of 2.
     /// Default: 65536 (64KB). Large enough for Cardano UTxO values with
     /// inline datums (max ~16KB). Oversized entries that exceed the page
@@ -53,8 +45,6 @@ impl Default for LsmConfig {
             block_cache_size: 256 * 1024 * 1024, // 256 MB
             bloom_filter_bits_per_key: 10,
             size_ratio: 4,
-            wal_enabled: true,
-            wal_segment_size: 64 * 1024 * 1024, // 64 MB
             page_size: 65536,
             fsync: true,
         }
@@ -87,7 +77,6 @@ mod tests {
         assert_eq!(config.block_cache_size, 256 * 1024 * 1024);
         assert_eq!(config.bloom_filter_bits_per_key, 10);
         assert_eq!(config.size_ratio, 4);
-        assert!(config.wal_enabled);
         assert_eq!(config.page_size, 65536);
     }
 

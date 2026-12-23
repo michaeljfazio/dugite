@@ -122,6 +122,7 @@ async fn every_fork_is_judged_after_a_restart(storage: dugite_storage::StorageCo
     if stop {
         graceful_stop(&h).await;
     } else {
+        super::utxo_pairing_tests::flush_store(&h.node).await;
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist");
         db.sync_volatile_wal().expect("sync");
@@ -314,6 +315,7 @@ async fn two_blocks_after_a_start(
     storage: &dugite_storage::StorageConfig,
 ) -> (Harness, Vec<(u64, Hash32)>) {
     let (h, mut blocks) = chain(storage).await;
+    super::utxo_pairing_tests::flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist");

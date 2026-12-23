@@ -605,14 +605,6 @@ impl UtxoStore {
         self.indexing_enabled = enabled;
     }
 
-    /// Enable or disable the WAL on the underlying LSM tree.
-    ///
-    /// Disabling during bulk replay avoids per-write disk flushes, providing
-    /// a significant speedup. Must be re-enabled before at-tip operation.
-    pub fn set_wal_enabled(&mut self, enabled: bool) {
-        self.tree.set_wal_enabled(enabled);
-    }
-
     /// Look up a UTxO by input reference.
     ///
     /// # Panics
@@ -831,9 +823,8 @@ impl UtxoStore {
     ///
     /// Collects all output inserts and input deletes across every transaction
     /// in the block, then issues them to the LSM tree in one `apply_batch`
-    /// call.  This reduces WAL writes from O(inputs + outputs) to O(inputs +
-    /// outputs) individual entries but — crucially — checks the flush
-    /// threshold only once per block rather than once per operation.
+    /// call, which checks the flush threshold once per block rather than once
+    /// per operation.
     ///
     /// Existence validation is performed before any writes: if any input is
     /// missing the entire batch is aborted and an error is returned, leaving
@@ -1253,7 +1244,6 @@ impl UtxoStoreError {
                         | dugite_lsm::Error::RestoreInProgress
                         | dugite_lsm::Error::Manifest(_)
                         | dugite_lsm::Error::ChecksumMismatch { .. }
-                        | dugite_lsm::Error::WalCorruption { .. }
                 )
             )
     }
@@ -1348,9 +1338,8 @@ mod tests {
     /// A process is killed after its store took a snapshot at the ledger's tip
     /// and went on. The next start, in the steps a node takes, holds exactly the
     /// snapshot: values around 64 KiB are whole, and nothing written later is
-    /// left. `log`: the store wrote its log. `flushed`: some of the later writes
-    /// are in a run.
-    fn a_start_after_a_kill_is_at_the_snapshot(log: bool, flushed: bool) {
+    /// left. `flushed`: some of the later writes are in a run.
+    fn a_start_after_a_kill_is_at_the_snapshot(flushed: bool) {
         use crate::state::LedgerState;
         use dugite_primitives::block::Point;
         let ledger = || {
@@ -1370,9 +1359,7 @@ mod tests {
         let path = |name: &str| dir.path().join(name);
 
         let mut killed = ledger();
-        let mut store = open(&path("live"));
-        store.set_wal_enabled(log);
-        killed.attach_utxo_store(store).unwrap();
+        killed.attach_utxo_store(open(&path("live"))).unwrap();
         let sizes = [200, 65_534, 65_535, 65_536, 65_537, 200_000];
         for (i, bytes) in sizes.into_iter().enumerate() {
             let set = &mut killed.utxo.utxo_set;
@@ -1397,10 +1384,9 @@ mod tests {
 
         let mut left = ledger();
         left.attach_utxo_store(open(&path("left"))).unwrap();
-        let nothing_left = !log && !flushed;
         assert_eq!(
             entries(&left) == at_the_snapshot,
-            nothing_left,
+            !flushed,
             "control: later writes are in the way of the start"
         );
 
@@ -1414,23 +1400,13 @@ mod tests {
     }
 
     #[test]
-    fn a_kill_with_later_writes_in_the_log() {
-        a_start_after_a_kill_is_at_the_snapshot(true, false);
+    fn a_kill_with_later_writes_in_a_run() {
+        a_start_after_a_kill_is_at_the_snapshot(true);
     }
 
     #[test]
-    fn a_kill_with_later_writes_in_a_run_and_in_the_log() {
-        a_start_after_a_kill_is_at_the_snapshot(true, true);
-    }
-
-    #[test]
-    fn a_kill_without_a_log_with_later_writes_in_a_run() {
-        a_start_after_a_kill_is_at_the_snapshot(false, true);
-    }
-
-    #[test]
-    fn a_kill_without_a_log_before_a_later_flush() {
-        a_start_after_a_kill_is_at_the_snapshot(false, false);
+    fn a_kill_before_a_later_flush() {
+        a_start_after_a_kill_is_at_the_snapshot(false);
     }
 
     fn make_output_with_addr(lovelace: u64, addr: &Address) -> TransactionOutput {
