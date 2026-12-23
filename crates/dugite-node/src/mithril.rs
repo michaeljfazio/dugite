@@ -1930,7 +1930,7 @@ mod tests {
             .unwrap();
 
         let snapshots: Vec<serde_json::Value> = http
-            .get(format!("{aggregator}/artifact/snapshots"))
+            .get(format!("{aggregator}/artifact/cardano-database"))
             .send()
             .await
             .unwrap()
