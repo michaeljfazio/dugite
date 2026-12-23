@@ -103,6 +103,22 @@ It runs `setup.sh` itself, with the pinned binaries of the Genesis round, and us
 its own ports (3111, 3112, 13111 to 13113). Exit 0 pass, 1 fail, 3 not measured. Logs
 go to `evidence-archive/simultaneous-open/`.
 
+## Producer without peers (`gsm-alone-round.sh`)
+
+dugite and cardano-node 11.2.4 each forge in Genesis mode without a reachable peer,
+and must do the same: once from an empty database, and once after a restart with the
+caught-up marker present and a tip older than 20 minutes.
+
+```sh
+./gsm-alone-round.sh   # about 35 minutes
+```
+
+It compares the states of the Genesis State Machine, the block at which the tip stops,
+whether the marker is removed and whether blocks are forged. It runs `setup.sh` itself,
+with the pinned binaries of the Genesis round, and uses its own ports (3121 to 3123,
+13121 to 13123). Exit 0 pass, 1 fail, 3 not measured. Logs go to
+`evidence-archive/gsm-alone/`.
+
 ## Genesis round (`run-genesis.sh`)
 
 This round runs one oracle only, the cardano-node 11.2.4 release copy in
