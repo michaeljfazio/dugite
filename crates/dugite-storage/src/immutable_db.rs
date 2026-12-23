@@ -2171,6 +2171,11 @@ impl ImmutableDB {
         self.tip_block_no_known
     }
 
+    /// The slots of one chunk; `None` when opened for reading without them.
+    pub fn chunk_slots(&self) -> Option<u64> {
+        self.chunk_size
+    }
+
     /// Returns `true` if any present chunk's observed slot range contains
     /// `slot` (i.e., `first_slot <= slot <= last_slot` for some chunk).
     ///

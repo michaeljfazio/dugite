@@ -1231,7 +1231,7 @@ async fn the_pruner_deletes_nothing_when_it_cannot_list_the_folder() {
     // It keeps none but the newest ledger snapshot and its store snapshot.
     let keep = super::start_point::Keep {
         floor: slot + 1,
-        at_the_immutable_tip: vec![],
+        older: vec![],
     };
     let before = store_and_snapshots(&db);
     super::start_point::tests_failed_read::arm(&db, libc::EIO, 0);

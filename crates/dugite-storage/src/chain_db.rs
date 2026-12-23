@@ -2179,6 +2179,13 @@ impl ChainDB {
         SlotNo(vol_slot.max(imm_slot))
     }
 
+    /// The slots of one chunk of the ImmutableDB.
+    pub fn immutable_chunk_slots(&self) -> u64 {
+        self.immutable
+            .chunk_slots()
+            .unwrap_or_else(|| immutable_chunk_size(self.security_param_k))
+    }
+
     /// Whether this ChainDB has immutable chunk files.
     pub fn has_immutable(&self) -> bool {
         self.immutable.total_blocks() > 0
