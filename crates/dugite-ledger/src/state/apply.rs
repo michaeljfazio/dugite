@@ -1640,6 +1640,8 @@ impl LedgerState {
         };
         let mut t_registry_build = std::time::Duration::ZERO;
         let mut t_validate = std::time::Duration::ZERO;
+        // Phase-2 is timed only where it runs after the per-tx loop.
+        #[cfg_attr(not(feature = "parallel-verification"), allow(unused_mut))]
         let mut t_phase2 = std::time::Duration::ZERO;
         let mut t_apply = std::time::Duration::ZERO;
         let mut t_diff_merge = std::time::Duration::ZERO;

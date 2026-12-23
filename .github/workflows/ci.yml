@@ -96,6 +96,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      # The workspace builds above always have the default features on, so code
+      # that is missing a `cfg` for `parallel-verification` compiles there. With
+      # RUSTFLAGS from above, code that only that feature uses is an error here too.
+      - name: Guard — dugite-ledger compiles without its default features
+        run: cargo check -p dugite-ledger --no-default-features
+
       # The fuzz crate declares `[workspace] members = ["."]`, so it is NOT
       # part of the main workspace and `cargo build --workspace` above never
       # compiles it. Without this guard a crate API change silently breaks a

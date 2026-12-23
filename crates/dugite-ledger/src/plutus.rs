@@ -476,9 +476,9 @@ pub fn run_phase2_parallel(items: Vec<Phase2WorkItem>) -> Vec<Phase2Outcome> {
 /// Evaluate one pooled Phase-2 work item into its `(block_idx, outcome)`.
 ///
 /// Pure and self-contained (reads only the borrowed item), so it is safe to run
-/// on any rayon worker or sequentially. Shared by the parallel and sequential
-/// pooled paths so the per-item logic — including the divergence dump — lives in
-/// exactly one place.
+/// on any rayon worker or sequentially: [`run_phase2_pooled_inner`] does both, the
+/// latter when it has no thread pool.
+#[cfg(feature = "parallel-verification")]
 fn eval_phase2_item(block_idx: usize, item: &Phase2WorkItem) -> (usize, Phase2Outcome) {
     let dugite_slot_config = dugite_uplc::phase_two::SlotConfig {
         network_start_unix_seconds: item.slot_config.zero_time / 1_000,
@@ -520,14 +520,17 @@ fn eval_phase2_item(block_idx: usize, item: &Phase2WorkItem) -> (usize, Phase2Ou
 /// apply (the deferral-soak wedge). Capping concurrency bounds peak RSS while
 /// still filling several cores. Tunable via `DUGITE_PHASE2_POOL_THREADS`;
 /// default = min(cores − 2, this).
+#[cfg(feature = "parallel-verification")]
 const PHASE2_POOL_DEFAULT_MAX_THREADS: usize = 6;
 
 /// Per-chunk work-item multiple (× pool width). Chunking gives the pooled flush
 /// a cancellation checkpoint between chunks and bounds the live outcome buffer,
 /// without starving the pool's work-stealing depth.
+#[cfg(feature = "parallel-verification")]
 const PHASE2_POOL_CHUNK_FACTOR: usize = 4;
 
 /// Resolve the pooled-flush concurrency cap (see [`PHASE2_POOL_DEFAULT_MAX_THREADS`]).
+#[cfg(feature = "parallel-verification")]
 fn phase2_pool_max_threads() -> usize {
     if let Ok(v) = std::env::var("DUGITE_PHASE2_POOL_THREADS") {
         if let Ok(n) = v.parse::<usize>() {
