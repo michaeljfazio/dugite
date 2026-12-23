@@ -77,14 +77,7 @@ fn a_transaction_with_lists_in_datum_and_redeemer_is_that_of_cardano_cli() {
         build_raw(dir.path(), &args).unwrap();
         let ours: Value =
             serde_json::from_slice(&std::fs::read(dir.path().join("tx")).unwrap()).unwrap();
-        let part = |field: &str| ours[field].as_str().unwrap();
-        // cardano-cli writes [body, witness set, valid, no auxiliary data]
-        let ours = format!(
-            "84{}{}f5f6",
-            part("cborHex"),
-            part("plutusWitnessesCborHex")
-        );
-        assert_eq!(ours, case["tx"].as_str().unwrap(), "{case}");
+        assert_eq!(ours["cborHex"], case["tx"], "{case}");
     }
 }
 

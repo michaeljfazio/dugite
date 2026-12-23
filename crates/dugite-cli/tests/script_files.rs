@@ -108,8 +108,6 @@ fn a_script_witness_is_that_of_cardano_cli() {
         args.extend(["--tx-in-collateral", &collateral]);
         build_raw(dir, &args).ok()?;
         let tx: Value = serde_json::from_slice(&std::fs::read(dir.join("tx")).unwrap()).unwrap();
-        let part = |field: &str| tx[field].as_str().unwrap();
-        let (body, witnesses) = (part("cborHex"), part("plutusWitnessesCborHex"));
-        Some(format!("84{body}{witnesses}f5f6"))
+        Some(tx["cborHex"].as_str().unwrap().to_string())
     });
 }

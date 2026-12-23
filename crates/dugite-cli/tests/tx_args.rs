@@ -35,8 +35,7 @@ fn the_same_command_line_gives_the_same_transaction() {
             assert!(!outputs(&body).is_empty());
             let tx = std::fs::read(dir.path().join("tx")).unwrap();
             let tx: Value = serde_json::from_slice(&tx).unwrap();
-            let witnesses = tx["plutusWitnessesCborHex"].as_str().unwrap_or("a0");
-            format!("84{}{witnesses}f5f6", hex::encode(body))
+            tx["cborHex"].as_str().unwrap().to_string()
         });
         refused += usize::from(ours.is_err());
         if ours.as_deref().ok() != case["tx"].as_str() {

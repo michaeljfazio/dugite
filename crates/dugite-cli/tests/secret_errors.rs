@@ -98,7 +98,9 @@ fn no_error_repeats_a_key_file() {
     for (kind, cbor_hex) in recorded["keys"].as_object().unwrap() {
         write(kind, kind, cbor_hex.as_str().unwrap());
     }
-    write("TX", "TxUnsignedConway", "a0");
+    // cardano-cli signed it, see `key_types.rs`.
+    let tx = "84a300d901028182582033333333333333333333333333333333333333333333333333333333333333330001800201a0f5f6";
+    write("TX", "Tx ConwayEra", tx);
     let cold = &recorded["keys"]["StakePoolVerificationKey_ed25519"];
     let counter = format!("8207{}", cold.as_str().unwrap());
     write("CTR", "NodeOperationalCertificateIssueCounter", &counter);

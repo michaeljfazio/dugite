@@ -119,15 +119,15 @@ pub(super) struct Measured {
     steps: u64,
 }
 
-/// Whether a file with this `type` has a Conway transaction or its body, for which the fee is
-/// computed here. A Dijkstra transaction has other parts and needs Dijkstra's parameters.
+/// Whether a file with this `type` has a Conway transaction or its body. A Dijkstra transaction has
+/// other parts, and its fee needs Dijkstra's parameters.
 pub(super) fn check_type(file_type: Option<&str>) -> Result<()> {
     match file_type {
         Some(
             "TxBodyConway" | "Tx ConwayEra" | "Unwitnessed Tx ConwayEra" | "Witnessed Tx ConwayEra",
         ) => Ok(()),
         Some(other) => {
-            bail!("the fee of a file of type \"{other}\" is not supported, only Conway's")
+            bail!("a file of type \"{other}\" is not supported, only a Conway transaction")
         }
         None => bail!("the file has no \"type\""),
     }
@@ -353,7 +353,7 @@ pub(super) fn pairs(map: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
 }
 
 /// The entries of a map with small numbers as keys.
-fn entries(map: &[u8]) -> Result<Vec<(u64, &[u8])>> {
+pub(super) fn entries(map: &[u8]) -> Result<Vec<(u64, &[u8])>> {
     pairs(map)?
         .into_iter()
         .map(|(key, value)| Ok((Decoder::new(key).u64()?, value)))

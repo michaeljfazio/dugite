@@ -19,7 +19,8 @@
 //! the JSON dump is a direct `serde_json::to_value`, not a second hand-built
 //! schema.
 //!
-//! `--tx-body-file` input is a body-only envelope (no witnesses): rather than
+//! `--tx-body-file` input may be a body-only envelope (no witnesses), as earlier versions of
+//! `transaction build` wrote: rather than
 //! adding a second body-only decode entry point to `dugite-serialization`,
 //! the raw body CBOR bytes are wrapped in a SYNTHETIC standalone-tx array —
 //! `[body, {} (empty witness map), true, null]` (or `[body, {}, null]` for
@@ -323,7 +324,12 @@ fn cmd_view(
         hex::decode(cbor_hex.trim()).map_err(|e| anyhow::anyhow!("invalid cborHex: {e}"))?;
 
     let era_id = era_id_from_envelope_type(type_str);
-    let standalone_cbor = if is_body_only {
+    // `build` and `build-raw` write a whole transaction, also without signatures.
+    let is_map = matches!(
+        minicbor::Decoder::new(&cbor_bytes).datatype(),
+        Ok(minicbor::data::Type::Map | minicbor::data::Type::MapIndef)
+    );
+    let standalone_cbor = if is_body_only && is_map {
         wrap_body_as_standalone_tx(&cbor_bytes, era_id)
     } else {
         cbor_bytes
@@ -520,8 +526,8 @@ mod tests {
         assert!(err.to_string().contains("--output-yaml"));
     }
 
-    /// End-to-end: decode a real Conway tx-body envelope (the exact shape
-    /// `transaction build-raw --out-file` writes) through the synthetic-
+    /// End-to-end: decode a real Conway tx-body envelope (the shape that
+    /// `transaction build-raw --out-file` wrote in earlier versions) through the synthetic-
     /// wrapper path and confirm the real fields (inputs/outputs/fee) come
     /// back, not a hand-rolled placeholder.
     #[test]

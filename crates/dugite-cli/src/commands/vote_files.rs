@@ -18,6 +18,11 @@ pub(crate) fn read(path: &Path) -> Result<Vec<u8>> {
         .with_context(|| format!("Failed to read vote file '{name}'"))?;
     let envelope: serde_json::Value = serde_json::from_str(&content)
         .with_context(|| format!("Invalid JSON in vote file '{name}'"))?;
+    // cardano-cli's reader of text envelopes needs it.
+    ensure!(
+        envelope["description"].is_string(),
+        "'{name}' has no \"description\", which has to be a text, also an empty one"
+    );
     let kind = envelope["type"].as_str().unwrap_or("");
     if kind != TYPE {
         bail!("Expected a vote file, type '{TYPE}', but got type '{kind}' in '{name}'");
@@ -87,7 +92,8 @@ fn map<K: Ord, V>(
     }
 }
 
-/// The start of a pair.
+/// The start of a pair that has a length. cardano-cli 11.7 refuses an action id, a vote and an anchor
+/// without one, and takes such a voter, see [`voter`].
 fn pair(decoder: &mut Decoder, what: &str) -> Result<()> {
     ensure!(decoder.array()? == Some(2), "{what} is not a pair");
     Ok(())
@@ -101,9 +107,14 @@ fn hash<const N: usize>(decoder: &mut Decoder) -> Result<[u8; N]> {
 }
 
 fn voter(decoder: &mut Decoder) -> Result<Voter> {
-    pair(decoder, "a voter")?;
+    let length = decoder.array()?;
+    ensure!(matches!(length, Some(2) | None), "a voter is not a pair");
     let tag = decoder.u8()?;
     let hash = Hash28::from_bytes(hash(decoder)?);
+    if length.is_none() {
+        ensure!(decoder.datatype()? == Type::Break, "a voter is not a pair");
+        decoder.skip()?;
+    }
     Ok(match tag {
         0 => Voter::ConstitutionalCommittee(Credential::VerificationKey(hash)),
         1 => Voter::ConstitutionalCommittee(Credential::Script(hash)),

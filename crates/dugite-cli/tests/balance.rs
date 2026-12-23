@@ -210,7 +210,12 @@ impl Setup {
             return Err(String::from_utf8(stderr).unwrap());
         }
         let file: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
-        let body = file["cborHex"].as_str().unwrap().to_string();
+        // `[body, no witnesses, valid, ..]`
+        let tx = hex::decode(file["cborHex"].as_str().unwrap()).unwrap();
+        let mut decoder = minicbor::Decoder::new(&tx);
+        assert_eq!(decoder.array().unwrap(), Some(4));
+        decoder.skip().unwrap();
+        let body = hex::encode(&tx[1..decoder.position()]);
         Ok((body, String::from_utf8(stdout).unwrap()))
     }
 }

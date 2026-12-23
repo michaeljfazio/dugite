@@ -60,9 +60,7 @@ fn args(case: &Value) -> Vec<String> {
 fn build(dir: &Path, args: &[&str]) -> Result<String, String> {
     build_raw(dir, args)?;
     let tx: Value = serde_json::from_slice(&std::fs::read(dir.join("tx")).unwrap()).unwrap();
-    let body = tx["cborHex"].as_str().unwrap();
-    let witnesses = tx["plutusWitnessesCborHex"].as_str().unwrap_or("a0");
-    Ok(format!("84{body}{witnesses}f5f6"))
+    Ok(tx["cborHex"].as_str().unwrap().to_string())
 }
 
 #[test]
