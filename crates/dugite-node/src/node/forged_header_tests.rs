@@ -18,6 +18,7 @@
 //! achieves.
 
 use super::super::era_tag_tests::{wire_block_no, Harness};
+use super::super::header_shadow::Finding;
 use super::super::vrf_output_tests::{conway_wire_header, signed_block};
 use super::*;
 use crate::gsm::{GddAction, GenesisSyncState, GsmConfig, GsmEvent, GsmSnapshot};
@@ -551,6 +552,20 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     }
     eprintln!("The forger still achieves:\n{}", effects.join("\n"));
     assert!(!failed.contains(&honest_addr), "the honest session failed");
+
+    let followed: Vec<_> = Finding::ALL
+        .into_iter()
+        .map(|(finding, check)| (check, m.chainsync_headers_followed(finding)))
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    assert_eq!(
+        followed,
+        [
+            ("passed", honest.len() as u64),
+            ("refused", forged_accepted as u64),
+        ],
+        "the counters tell how many forged headers went on"
+    );
 
     assert_eq!(
         (

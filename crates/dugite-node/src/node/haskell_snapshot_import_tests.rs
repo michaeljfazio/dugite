@@ -666,3 +666,29 @@ fn a_changed_byte_in_the_state_or_the_tables_is_refused() {
         assert!(error.contains("checksum mismatch"), "{file}: {error}");
     }
 }
+
+/// Every ledger that a node can start from has the count of the blocks after the voting
+/// deadline: from genesis, from its own snapshot, and from cardano-node's. A ledger without
+/// it, after the deadline, makes the headers past the next hard fork wait for a count in
+/// the store, and a store that cannot give it would hold them up for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_ledger_a_node_starts_from_has_the_count_after_the_voting_deadline() {
+    let known = |what: &str, ledger: &dugite_ledger::LedgerState| {
+        assert!(ledger.blocks_after_voting.is_some(), "{what}");
+        let history = ledger.header_history();
+        let votes = history.current().mark().after_voting;
+        assert_eq!(votes.uncounted, None, "{what}");
+    };
+    let genesis = super::era_tag_tests::Harness::new(9).await;
+    known("genesis", &*genesis.node.ledger_state.read().await);
+    for snapshot in REAL {
+        let what = format!("slot {}", snapshot.0);
+        let dir = real_snapshot(snapshot);
+        let imported = import(dir.path()).unwrap();
+        known(&format!("the import, {what}"), &imported);
+        let path = dir.path().join("own");
+        imported.save_snapshot(&path).unwrap();
+        let own = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+        known(&format!("our snapshot, {what}"), &own);
+    }
+}

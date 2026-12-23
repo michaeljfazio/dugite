@@ -260,10 +260,25 @@ impl HeaderState {
                     blocks: blocks.into(),
                     uncounted: None,
                 },
-                None => AfterVoting {
-                    blocks: 0,
-                    uncounted: tip.filter(|t| clock.is_after_voting(t.slot)),
-                },
+                None => {
+                    // Genesis, an import and our own snapshot all have the count.
+                    static REPORTED: std::sync::Once = std::sync::Once::new();
+                    if let Some(tip) = tip {
+                        REPORTED.call_once(|| {
+                            tracing::warn!(
+                                slot = tip.slot.0,
+                                hash = %tip.hash.to_hex(),
+                                "The ledger state came without the number of blocks after \
+                                 the voting deadline: headers of the next epoch wait until \
+                                 it is counted from the store"
+                            );
+                        });
+                    }
+                    AfterVoting {
+                        blocks: 0,
+                        uncounted: tip.filter(|t| clock.is_after_voting(t.slot)),
+                    }
+                }
             },
             opcert_counters: c.opcert_counters.iter().map(|(k, v)| (*k, *v)).collect(),
         }
