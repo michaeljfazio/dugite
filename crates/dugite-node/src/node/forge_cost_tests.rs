@@ -2,14 +2,14 @@
 //!
 //! A pool filled with cheap txs that change certificate or governance state must not make the
 //! forger miss its slot. Run by hand, in release:
-//! `cargo nextest run --release -p dugite-node --run-ignored only -E 'test(selection_cost)' --no-capture`
+//! `cargo nextest run --release -p dugite-node --run-ignored only -E 'test(_cost_on_a_mainnet)' --no-capture`
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use dugite_ledger::state::{DRepRegistration, PoolRegistration, ProposalState};
 use dugite_ledger::LedgerState;
-use dugite_primitives::address::{Address, EnterpriseAddress};
+use dugite_primitives::address::{Address, BaseAddress, EnterpriseAddress};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{Hash28, Hash32};
@@ -400,7 +400,7 @@ fn selection_cost_on_a_mainnet_sized_ledger() {
                 let start = Instant::now();
                 forged = forge_snapshot(
                     &pool,
-                    &ls,
+                    &dugite_ledger::state::ledger_view::LedgerView::tip(&ls),
                     &config,
                     SlotNo(slot),
                     Some(&basis),
@@ -433,5 +433,90 @@ fn selection_cost_on_a_mainnet_sized_ledger() {
                 median(times)
             );
         }
+    }
+}
+
+/// Per block of the window: this many outputs created and spent, a full mainnet block's order.
+const BLOCK_OUTPUTS: u32 = 600;
+
+/// What a slot battle pays for the state before the newest block: with a new checkpoint, an
+/// interval after the last one, and at the bound of `LedgerSeq::state_before_newest`. Then what
+/// that bound keeps out of the forge: a whole window without a checkpoint. A rollback right after
+/// catching up, and the first checkpoint after it, still pay that.
+#[test]
+#[ignore = "a measurement on 1.4M accounts, meaningful in release only"]
+fn parent_state_cost_on_a_mainnet_sized_ledger() {
+    use dugite_ledger::ledger_seq::{LedgerDelta, LedgerSeq};
+    use dugite_ledger::state::ledger_view::ParentState;
+    use dugite_primitives::time::BlockNo;
+    let mut ls = mainnet_sized_ledger();
+    let slot = with_tip_in_epoch_4(&mut ls);
+    // The per-account maps that are not persistent, so that every rebuild copies them.
+    let accounts: Vec<_> = ls.certs.reward_accounts.keys().copied().collect();
+    assert_eq!(accounts.len(), ACCOUNTS as usize);
+    let stake = &mut ls.certs.stake_distribution.stake_map;
+    stake.extend(accounts.iter().map(|a| (*a, Lovelace(REWARD))));
+    let scripts = accounts.iter().take(accounts.len() / 10).copied();
+    ls.certs.script_stake_credentials.extend(scripts);
+    let staked = |block: u32, i: u32| {
+        // Staked, so that it moves the stake of an account.
+        let address = Address::Base(BaseAddress {
+            network: NetworkId::Testnet,
+            payment: cred(i),
+            stake: Credential::VerificationKey(hash28(KEYS + block * BLOCK_OUTPUTS + i, 0xAC)),
+        });
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&block.to_be_bytes());
+        id[4..8].copy_from_slice(&i.to_be_bytes());
+        let input = dugite_primitives::transaction::TransactionInput {
+            transaction_id: Hash32::from_bytes(id),
+            index: 0,
+        };
+        (input, output(address, Value::lovelace(FUND)))
+    };
+    for (name, blocks, catch_up) in [
+        ("1 delta", 2u32, false),
+        ("99 deltas", 100, true),
+        ("300 deltas", 301, true),
+        ("2159 deltas, refused by the forge", 2160, true),
+    ] {
+        let mut seq = LedgerSeq::with_defaults(ls.clone_without_utxos(), 2160);
+        seq.set_catchup_mode(catch_up);
+        for block in 0..blocks {
+            let mut hash = [0xB0; 32];
+            hash[..4].copy_from_slice(&block.to_be_bytes());
+            let mut delta = LedgerDelta::new(
+                SlotNo(slot + u64::from(block)),
+                Hash32::from_bytes(hash),
+                BlockNo(u64::from(block)),
+            );
+            let created = (0..BLOCK_OUTPUTS).map(|i| staked(block, i));
+            delta.utxo_diff.inserts = created.collect();
+            if let Some(previous) = block.checked_sub(1) {
+                let spent = (0..BLOCK_OUTPUTS).map(|i| staked(previous, i));
+                delta.utxo_diff.deletes = spent.collect();
+            }
+            seq.push(delta);
+        }
+        let times = (0..5).map(|_| {
+            let start = Instant::now();
+            let (elapsed, tip) = if blocks == 2160 {
+                assert!(ParentState::rebuild(&seq).is_none(), "refused");
+                let start = Instant::now();
+                let state = std::hint::black_box(seq.state_at_index(blocks as usize - 2));
+                (start.elapsed(), state.tip.point.slot())
+            } else {
+                let parent = std::hint::black_box(ParentState::rebuild(&seq));
+                let elapsed = start.elapsed();
+                let parent = parent.expect("a block to undo");
+                (elapsed, parent.state().tip.point.slot())
+            };
+            assert_eq!(tip, Some(SlotNo(slot + u64::from(blocks) - 2)));
+            elapsed
+        });
+        println!(
+            "COST parent state, {name}: {:.1} ms",
+            median(times.collect())
+        );
     }
 }

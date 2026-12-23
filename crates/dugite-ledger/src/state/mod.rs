@@ -11,6 +11,7 @@ mod haskell_gov_import;
 pub mod header_state;
 #[cfg(test)]
 mod header_state_tests;
+pub mod ledger_view;
 pub mod non_myopic;
 mod protocol_params;
 #[cfg(feature = "reward-debug-dump")]

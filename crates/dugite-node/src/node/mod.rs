@@ -74,6 +74,7 @@ use crate::node::peer_connection::{ConnectionNumber, PeerConnection, PeerConnect
 use dugite_consensus::chain_fragment::ChainFragment;
 use dugite_consensus::praos::BlockIssuerInfo;
 use dugite_consensus::OuroborosPraos;
+use dugite_ledger::state::ledger_view::{LedgerView, ParentState};
 use dugite_ledger::{BlockValidationMode, LedgerState};
 use dugite_mempool::{Mempool, MempoolConfig};
 use dugite_network::{Governor, GovernorConfig, PeerTargets, RollbackAnnouncement};
@@ -13763,6 +13764,55 @@ impl Node {
         }
     }
 
+    /// The state before the ledger's newest block, for a block that competes with it: Haskell's
+    /// forker at `bcPrevPoint` (NodeKernel/Forge.hs L81-115). `None`, with
+    /// `TraceNoLedgerState`, when the LedgerSeq cannot give the state of `prev_hash`.
+    async fn slot_battle_parent(
+        &self,
+        slot: dugite_primitives::time::SlotNo,
+        prev_hash: &dugite_primitives::hash::Hash32,
+    ) -> Option<ParentState> {
+        let started = std::time::Instant::now();
+        let (parent, incoherent) = {
+            let seq = self.ledger_seq.read().await;
+            let parent = tokio::task::block_in_place(|| ParentState::rebuild(&seq));
+            (parent, seq.is_incoherent())
+        };
+        if parent.is_none() && !incoherent {
+            // Expected for a while after a restart, a re-anchor or catching up.
+            warn!(
+                target: "forge",
+                current_slot = slot.0,
+                parent_hash = %prev_hash.to_hex(),
+                "TraceNoLedgerState: the state before the newest block is not at hand yet — \
+                 skipping this slot battle",
+            );
+            return None;
+        }
+        let parent = parent.filter(|parent| {
+            let at = &parent.state().tip.point;
+            // The first block of a chain names no block, or the genesis hash.
+            at.denotes_origin() || at.hash() == Some(prev_hash)
+        });
+        if parent.is_none() {
+            error!(
+                target: "forge",
+                current_slot = slot.0,
+                parent_hash = %prev_hash.to_hex(),
+                "TraceNoLedgerState: no ledger state for the parent of the competing block — \
+                 skipping forge",
+            );
+            return None;
+        }
+        debug!(
+            target: "forge",
+            slot = slot.0,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Rebuilt the ledger state of the competing block's parent",
+        );
+        parent
+    }
+
     /// Try to forge a block at the given wall-clock slot.
     ///
     /// The slot is passed from the caller (sync loop forge ticker) to avoid
@@ -13927,6 +13977,17 @@ impl Node {
                     }
                 };
                 drop(fragment);
+                if ls.tip.point.hash() != Some(&tip_header.header_hash) {
+                    error!(
+                        target: "forge",
+                        current_slot,
+                        chain_tip = %tip_header.header_hash.to_hex(),
+                        ledger_tip = %ls.tip.point,
+                        "TraceNoLedgerState: the ledger is not at the block to compete with — \
+                         skipping forge",
+                    );
+                    return;
+                }
                 // The competing block uses the SAME block_no as the existing
                 // tip and points at the SAME parent (tip.prev_hash).
                 //
@@ -14102,11 +14163,6 @@ impl Node {
         }
 
         // ── Extract ledger values needed for the forge attempt ────────────────
-        // Use epoch_nonce_for_slot to handle first slot of new epoch correctly.
-        // At epoch boundaries, the TICKN transition hasn't been applied yet, so
-        // ls.consensus.epoch_nonce still holds the previous epoch's nonce.
-        // epoch_nonce_for_slot pre-computes the correct nonce, matching the sync path.
-        let epoch_nonce = ls.epoch_nonce_for_slot(next_slot.0);
         let (block_number, prev_hash) = match forge_mode {
             ForgeMode::ExtendTip => {
                 let bn = next_forged_block_number(&ls.tip.point, ls.current_block_number());
@@ -14125,6 +14181,14 @@ impl Node {
         };
         let slots_per_kes_period = self.consensus.slots_per_kes_period;
 
+        // What the leader check reads: the epoch nonce and the pool distribution, both
+        // forecast to the forge slot.
+        //
+        // Use epoch_nonce_for_slot to handle first slot of new epoch correctly.
+        // At epoch boundaries, the TICKN transition hasn't been applied yet, so
+        // ls.consensus.epoch_nonce still holds the previous epoch's nonce.
+        // epoch_nonce_for_slot pre-computes the correct nonce, matching the sync path.
+        //
         // Pool distribution for the leader VRF check, forecast to the forge
         // slot. `pool_distribution_for_slot` mirrors Haskell's
         // `protocolLedgerView` over a TICKF-forecast ledger:
@@ -14138,18 +14202,50 @@ impl Node {
         // the very first block of a new epoch (the case where no peer's
         // epoch-N block has applied yet), producing a leader-check result
         // computed over the wrong stake distribution.
-        let (pool_stake, total_active_stake) =
-            ls.pool_distribution_for_slot(next_slot.0, &creds.pool_id);
-        if pool_stake == 0 && total_active_stake == 0 {
-            debug!(
-                target: "forge",
-                pool_id = %creds.pool_id,
-                forge_epoch = ls.epoch_of_slot(next_slot.0),
-                ledger_epoch = ls.epoch.0,
-                "Forge: skipping — no usable stake snapshot available for forge slot"
-            );
-        }
-        drop(ls);
+        let leadership = |ls: &LedgerState| {
+            let (pool_stake, total_active_stake) =
+                ls.pool_distribution_for_slot(next_slot.0, &creds.pool_id);
+            if pool_stake == 0 && total_active_stake == 0 {
+                debug!(
+                    target: "forge",
+                    pool_id = %creds.pool_id,
+                    forge_epoch = ls.epoch_of_slot(next_slot.0),
+                    ledger_epoch = ls.epoch.0,
+                    "Forge: skipping — no usable stake snapshot available for forge slot"
+                );
+            }
+            (
+                ls.epoch_nonce_for_slot(next_slot.0),
+                pool_stake,
+                total_active_stake,
+            )
+        };
+        // In a slot battle all of this belongs to the state of the PARENT, as Haskell reads it
+        // from a forker at `bcPrevPoint` (NodeKernel/Forge.hs L81-115). Rebuilding that state
+        // takes longer than the check itself, and most checks end in "not leader", so it waits
+        // until the pool leads wherever the tip gives the same answer.
+        let tip_decides = match forge_mode {
+            ForgeMode::ExtendTip => true,
+            ForgeMode::SlotBattle { .. } => self
+                .ledger_seq
+                .read()
+                .await
+                .newest_block_keeps_leadership(&ls),
+        };
+        let mut battle_parent = None;
+        let (epoch_nonce, pool_stake, total_active_stake) = if tip_decides {
+            let from_tip = leadership(&ls);
+            drop(ls);
+            from_tip
+        } else {
+            drop(ls);
+            let Some(parent) = self.slot_battle_parent(next_slot, &prev_hash).await else {
+                return;
+            };
+            let from_parent = leadership(parent.state());
+            battle_parent = Some(parent);
+            from_parent
+        };
 
         if pool_stake == 0 || total_active_stake == 0 {
             // Log periodically so the operator knows stake hasn't activated yet.
@@ -14233,6 +14329,14 @@ impl Node {
             "TraceForgeTickedLedgerState",
         );
 
+        if battle_parent.is_none() && matches!(forge_mode, ForgeMode::SlotBattle { .. }) {
+            // Before the ledger lock is taken: only the LedgerSeq's is held for the rebuild.
+            battle_parent = self.slot_battle_parent(next_slot, &prev_hash).await;
+            if battle_parent.is_none() {
+                return;
+            }
+        }
+
         // Collect transactions from mempool using protocol params limits.
         // Enforce byte-size AND execution-unit budgets so the forged block
         // stays within maxBlockBodySize and maxBlockExecutionUnits.
@@ -14244,7 +14348,23 @@ impl Node {
         // in `getTickedLedgerState`) and forges in the ticked era; the
         // untouched `ls.era` is the PREVIOUS era on the first block after a
         // due fork, and the node's own `check_block_era` rejects that tag.
-        let ls = self.ledger_state.read().await;
+        let live = self.ledger_state.read().await;
+        let base = match &battle_parent {
+            None => LedgerView::tip(&live),
+            Some(parent) => match LedgerView::parent(&live, parent) {
+                Some(view) => view,
+                None => {
+                    error!(
+                        target: "forge",
+                        slot = next_slot.0,
+                        ledger_tip = %live.tip.point,
+                        "TraceNoLedgerState: the ledger moved during the forge — skipping forge",
+                    );
+                    return;
+                }
+            },
+        };
+        let ls = base.state();
         let (max_block_body_size, max_block_ex_mem, max_block_ex_steps) =
             ls.block_capacity_after_tick(next_slot.0);
         let current_era = ls.era_at_slot_after_tick(next_slot.0);
@@ -14257,7 +14377,8 @@ impl Node {
         let slot_config = {
             let mut sc = ls.slot_config;
             let eh = self.era_history.read().await;
-            // Keyed on the LEDGER TIP, as the post-block sweep keys it on the block it applied.
+            // Keyed on the tip of the state built on, as the post-block sweep keys it on the
+            // block it applied.
             let tip =
                 dugite_primitives::time::SlotNo(ls.tip.point.slot().map(|s| s.0).unwrap_or(0));
             if let Some(h) = eh.safe_zone_horizon_slot(tip) {
@@ -14272,7 +14393,7 @@ impl Node {
             .clone();
         let transactions = forge_snapshot::forge_snapshot(
             &self.mempool,
-            &ls,
+            &base,
             &slot_config,
             next_slot,
             recorded_basis.as_ref(),
@@ -14281,7 +14402,7 @@ impl Node {
             max_block_ex_mem,
             max_block_ex_steps,
         );
-        drop(ls);
+        drop(live);
         debug!(
             target: "forge",
             slot = next_slot.0,
@@ -15314,6 +15435,8 @@ mod forge_loe_tests;
 mod forge_once_per_slot_tests;
 #[cfg(test)]
 mod forge_sequence_tests;
+#[cfg(test)]
+mod forge_slot_battle_tests;
 #[cfg(test)]
 mod forging_reload_tests;
 #[cfg(test)]

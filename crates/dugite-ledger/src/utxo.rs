@@ -61,19 +61,19 @@ impl UtxoLookup for UtxoSet {
 /// `CompositeUtxoView` holds a shared reference to the on-chain `UtxoSet` and
 /// an owned snapshot of the mempool's virtual UTxO entries.  Lookups are
 /// read-only and therefore safe for concurrent use.
-pub struct CompositeUtxoView<'a> {
-    /// Primary: the authoritative on-chain UTxO set (behind a read-lock borrow).
-    on_chain: &'a UtxoSet,
+pub struct CompositeUtxoView<'a, U = UtxoSet> {
+    /// Primary: the authoritative on-chain UTxO set (behind a read-lock borrow), or a view of it.
+    on_chain: &'a U,
     /// Fallback: a snapshot of virtual UTxO entries from pending mempool txs.
     /// Keyed by `TransactionInput { transaction_id = mempool_tx_hash, index }`.
     virtual_utxo: HashMap<TransactionInput, TransactionOutput>,
 }
 
-impl<'a> CompositeUtxoView<'a> {
+impl<'a, U: UtxoLookup> CompositeUtxoView<'a, U> {
     /// Create a composite view from an on-chain `UtxoSet` reference and a
     /// virtual UTxO snapshot taken from the mempool.
     pub fn new(
-        on_chain: &'a UtxoSet,
+        on_chain: &'a U,
         virtual_utxo: HashMap<TransactionInput, TransactionOutput>,
     ) -> Self {
         CompositeUtxoView {
@@ -83,7 +83,7 @@ impl<'a> CompositeUtxoView<'a> {
     }
 }
 
-impl<'a> UtxoLookup for CompositeUtxoView<'a> {
+impl<U: UtxoLookup> UtxoLookup for CompositeUtxoView<'_, U> {
     /// Look up an input: check on-chain first, then the virtual overlay.
     fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
         self.on_chain

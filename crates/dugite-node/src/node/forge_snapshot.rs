@@ -13,6 +13,7 @@
 //! or cost models. The forger would apply its own block, find it invalid and miss the slot
 //! (`TraceForgedInvalidBlock`); it never announced it.
 
+use dugite_ledger::state::ledger_view::LedgerView;
 use dugite_ledger::state::LedgerState;
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::validation::{ValidationContext, ValidationError};
@@ -352,6 +353,10 @@ impl BlockUtxoDelta {
 /// committee and proposals the txs selected before it leave
 /// ([`dugite_ledger::state::block_sequence::BlockSequence`]).
 ///
+/// `base` is the ledger of the block built on: the live one, or in a slot battle the one before
+/// the competing block. There the pool's Phase-2 results are not used, and every candidate's
+/// scripts run again: they were obtained on the state after the competing block.
+///
 /// The first block of an epoch takes NO pooled tx. Block application makes the epoch change
 /// first: it pays rewards, retires pools, enacts and expires proposals. Here only the parameters
 /// are ticked, so a tx that the epoch change invalidates (a withdrawal of the balance of an
@@ -366,7 +371,7 @@ impl BlockUtxoDelta {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn forge_snapshot(
     mempool: &dugite_mempool::Mempool,
-    ls: &LedgerState,
+    base: &LedgerView<'_>,
     slot_config: &dugite_ledger::plutus::SlotConfig,
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
@@ -378,6 +383,7 @@ pub(crate) fn forge_snapshot(
     if mempool.is_empty() {
         return Vec::new();
     }
+    let ls = base.state();
     if ls.epoch_of_slot(forge_slot.0) > ls.epoch.0 {
         tracing::info!(
             target: "forge",
@@ -390,7 +396,7 @@ pub(crate) fn forge_snapshot(
     }
     snapshot_at(
         mempool,
-        ls,
+        base,
         slot_config,
         forge_slot,
         recorded_basis,
@@ -405,7 +411,7 @@ pub(crate) fn forge_snapshot(
 #[allow(clippy::too_many_arguments)]
 fn snapshot_at(
     mempool: &dugite_mempool::Mempool,
-    ls: &LedgerState,
+    base: &LedgerView<'_>,
     slot_config: &dugite_ledger::plutus::SlotConfig,
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
@@ -414,17 +420,15 @@ fn snapshot_at(
     max_block_ex_mem: u64,
     max_block_ex_steps: u64,
 ) -> Vec<Transaction> {
+    let ls = base.state();
     let ticked = ls.protocol_params_after_tick(forge_slot.0);
     let mut sequence =
         dugite_ledger::state::block_sequence::BlockSequence::new(ls, &ticked, forge_slot.0);
-    let view = dugite_ledger::utxo::CompositeUtxoView::new(
-        &ls.utxo.utxo_set,
-        mempool.virtual_utxo_snapshot(),
-    );
+    let view = dugite_ledger::utxo::CompositeUtxoView::new(base, mempool.virtual_utxo_snapshot());
     let era = ls.era_at_slot_after_tick(forge_slot.0);
     forge_snapshot_by(
         mempool,
-        ls,
+        base,
         forge_slot,
         recorded_basis,
         (
@@ -468,7 +472,7 @@ fn ticked_params_and_rerun(
 /// ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Mempool.hs` L739-753); an era before Conway has none.
 fn forge_snapshot_by(
     mempool: &dugite_mempool::Mempool,
-    ls: &LedgerState,
+    base: &LedgerView<'_>,
     forge_slot: SlotNo,
     recorded_basis: Option<&dugite_ledger::validation::Phase2Basis>,
     limits: (usize, usize, u64, u64),
@@ -479,8 +483,10 @@ fn forge_snapshot_by(
     ) -> Result<u64, PooledTxRefusal>,
 ) -> Vec<Transaction> {
     let started = std::time::Instant::now();
+    let ls = base.state();
+    let recorded_basis = recorded_basis.filter(|_| !base.is_parent());
     let (ticked, rerun_phase2) = ticked_params_and_rerun(ls, forge_slot, recorded_basis);
-    let on_chain = |i: &TransactionInput| ls.utxo.utxo_set.contains(i);
+    let on_chain = |i: &TransactionInput| base.contains(i);
     let max_ref_scripts =
         dugite_mempool::capacity::block_capacity(&ticked, ls.era_at_slot_after_tick(forge_slot.0))
             .ref_scripts_bytes;
@@ -718,7 +724,7 @@ pub(super) mod tests {
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
         snapshot_at(
             pool,
-            ls,
+            &LedgerView::tip(ls),
             &slot_config(),
             SlotNo(slot),
             Some(&basis),
@@ -926,7 +932,7 @@ pub(super) mod tests {
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
         let forged = forge_snapshot(
             pool,
-            ls,
+            &LedgerView::tip(ls),
             &slot_config(),
             SlotNo(slot),
             Some(&basis),
@@ -1639,7 +1645,7 @@ pub(super) mod tests {
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
         let forged = forge_snapshot(
             &pool,
-            &ls,
+            &LedgerView::tip(&ls),
             &slot_config(),
             SlotNo(slot),
             Some(&basis),
@@ -1771,6 +1777,47 @@ pub(super) mod tests {
         );
     }
 
+    /// On the state before the newest block the pool's Phase-2 results are never used, whatever
+    /// basis is recorded: they were obtained on the state after it.
+    #[test]
+    fn phase2_runs_again_on_the_state_before_the_newest_block() {
+        use dugite_ledger::ledger_seq::LedgerSeq;
+        use dugite_ledger::state::ledger_view::ParentState;
+        let mut ls = ledger();
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        ls.tip.point = dugite_primitives::block::Point::Specific(
+            SlotNo(slot - 5),
+            Hash32::from_bytes([0xAA; 32]),
+        );
+        let mut seq = LedgerSeq::with_defaults(ls.clone_without_utxos(), 40);
+        let block = block_on(&ls, slot, vec![]);
+        let delta = ls
+            .apply_block_with_delta(&block, dugite_ledger::state::BlockValidationMode::ApplyOnly)
+            .expect("an empty block applies");
+        seq.push(delta);
+        let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
+        let pool = pool(vec![tx(0x01, outpoint(0xA1, 0), 10_000_000, 600_000)]);
+        let reruns = |base: &LedgerView<'_>| {
+            let mut seen = Vec::new();
+            forge_snapshot_by(
+                &pool,
+                base,
+                SlotNo(slot),
+                Some(&basis),
+                (500, 90_000, u64::MAX, u64::MAX),
+                |_, _, rerun| {
+                    seen.push(rerun);
+                    Ok(0)
+                },
+            );
+            seen
+        };
+        assert_eq!(reruns(&LedgerView::tip(&ls)), [false]);
+        let parent = ParentState::rebuild(&seq).expect("a block to undo");
+        let view = LedgerView::parent(&ls, &parent).expect("the newest block");
+        assert_eq!(reruns(&view), [true]);
+    }
+
     /// The Phase-2 re-run flag reaches the verdict, with the TICKED parameters: set when the
     /// ticked protocol version differs from the recorded basis, set when none is recorded,
     /// clear when they match. (Forcing the flag false in the selection fails this.)
@@ -1790,7 +1837,7 @@ pub(super) mod tests {
             let mut calls = Vec::new();
             let txs = forge_snapshot_by(
                 &pool,
-                &ls,
+                &LedgerView::tip(&ls),
                 SlotNo(slot),
                 recorded,
                 (500, 90_000, u64::MAX, u64::MAX),
@@ -1909,7 +1956,7 @@ pub(super) mod tests {
         let basis = dugite_ledger::validation::Phase2Basis::of(&ls.epochs.protocol_params);
         let got: Vec<_> = forge_snapshot_by(
             &pool,
-            &ls,
+            &LedgerView::tip(&ls),
             SlotNo(ls.first_slot_of_epoch(4) + 10),
             Some(&basis),
             (500, 90_000, u64::MAX, u64::MAX),
@@ -2044,7 +2091,7 @@ pub(super) mod tests {
         let at = |slot: u64, recorded: Option<&dugite_ledger::validation::Phase2Basis>| {
             snapshot_at(
                 &pool,
-                &ls,
+                &LedgerView::tip(&ls),
                 &slot_config(),
                 SlotNo(slot),
                 recorded,
