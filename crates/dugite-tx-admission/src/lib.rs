@@ -290,17 +290,19 @@ pub fn enrich_validation_errors(
 
     // ── NotAllowedSupplementalDatumsUTXOW (UTXOW tag 12) ──
     //
-    // Haskell's second field is `getSupplementalDataHashes` — every datum
-    // hash referenced by the tx's OWN outputs. Unlike the missing-datum
-    // case this needs no raw-span reconstruction: `OutputDatum::DatumHash`
-    // already carries the hash directly, so this is always derivable.
+    // The second field is the supplemental datums the tx DOES supply and may:
+    // see `supplied_supplemental_datums`, which hashes the witness datums as
+    // the validator did when it raised these.
     let extra_idx: Vec<usize> = errors
         .iter()
         .enumerate()
         .filter_map(|(i, e)| matches!(e, VE::ExtraDatumWitness(_)).then_some(i))
         .collect();
     if !extra_idx.is_empty() {
-        let allowed = allowed_output_datum_hashes(tx);
+        let allowed = dugite_ledger::validation::supplied_supplemental_datums(tx, utxo_view)
+            .iter()
+            .map(|hash| hash.to_hex())
+            .collect();
         let extra = extra_idx
             .iter()
             .map(|&i| match &errors[i] {
@@ -968,23 +970,6 @@ fn supplied_datum_hashes(tx: &dugite_primitives::transaction::Transaction) -> Op
             .map(|raw| dugite_primitives::hash::blake2b_256(raw).to_hex())
             .collect(),
     )
-}
-
-/// Every datum hash referenced by the tx's OWN outputs —
-/// `getSupplementalDataHashes`, needed by
-/// `NotAllowedSupplementalDatumsUTXOW`'s second field. Unlike
-/// [`supplied_datum_hashes`] this never needs re-hashing: an output's
-/// `OutputDatum::DatumHash` already carries the hash verbatim.
-fn allowed_output_datum_hashes(tx: &dugite_primitives::transaction::Transaction) -> Vec<String> {
-    use dugite_primitives::transaction::OutputDatum;
-    tx.body
-        .outputs
-        .iter()
-        .filter_map(|o| match &o.datum {
-            OutputDatum::DatumHash(h) => Some(h.to_hex()),
-            _ => None,
-        })
-        .collect()
 }
 
 /// Hex-encoded CBOR of a `TransactionOutput` as a predicate failure carries
@@ -2990,47 +2975,115 @@ mod tests {
         assert!(provided.is_empty());
     }
 
-    /// `NotAllowedSupplementalDatumsUTXOW`'s second field never needs a raw
-    /// span — `OutputDatum::DatumHash` already carries the hash directly —
-    /// so this must ALWAYS build the typed arm when the error fires.
-    #[test]
-    fn enrich_extra_datum_witness_derives_allowed_set_from_output_datums() {
+    /// The second field of `NotAllowedSupplementalDatums` for a transaction of `era` that names
+    /// datums everywhere it can, as the small integers whose datums it holds.
+    ///
+    /// Supplied in the witness set: 1 (named nowhere), 2 (an output), 4 (required by a spent
+    /// Plutus input, and on an output too), 5 (a reference input), 6 (the collateral return).
+    /// Not supplied: 3 (an output), 7 (a reference input). Alonzo has no reference inputs and
+    /// no collateral return, so 5 and 6 are left out there.
+    fn supplied_supplemental(era: dugite_primitives::era::Era) -> Vec<u8> {
         use dugite_primitives::address::{Address, EnterpriseAddress};
         use dugite_primitives::credentials::Credential;
-        use dugite_primitives::hash::DatumHash;
-        use dugite_primitives::hash::Hash28;
-        use dugite_primitives::transaction::{OutputDatum, TransactionOutput};
+        use dugite_primitives::hash::{blake2b_224_tagged, blake2b_256, Hash28};
+        use dugite_primitives::transaction::{
+            OutputDatum, PlutusData, TransactionInput, TransactionOutput,
+        };
         use dugite_primitives::value::Value;
 
-        let dh = DatumHash::from_bytes([0x77u8; 32]);
-        let output = TransactionOutput {
+        // The CBOR of an integer below 24 is one byte.
+        let datum_hash = |n: u8| blake2b_256(&[n]);
+        let out = |payment: Credential, n: u8| TransactionOutput {
             address: Address::Enterprise(EnterpriseAddress {
                 network: dugite_primitives::network::NetworkId::Mainnet,
-                payment: Credential::VerificationKey(Hash28::from_bytes([0x11; 28])),
+                payment,
             }),
-            value: Value {
-                coin: Lovelace(1_000_000),
-                multi_asset: Default::default(),
-            },
-            datum: OutputDatum::DatumHash(dh),
+            value: Value::lovelace(1_000_000),
+            datum: OutputDatum::DatumHash(datum_hash(n)),
             script_ref: None,
             is_legacy: false,
-            raw_cbor: Some(vec![0x82, 0x01, 0x02]),
+            raw_cbor: None,
         };
-        let mut body = dugite_primitives::transaction::TransactionBody::default();
-        body.outputs.push(output);
-        let tx = minimal_tx(body);
+        let key = Credential::VerificationKey(Hash28::from_bytes([0x11; 28]));
+        let txin = |b: u8| TransactionInput {
+            transaction_id: Hash32::from_bytes([b; 32]),
+            index: 0,
+        };
+        let script = vec![0x01];
 
-        let errors = vec![VE::ExtraDatumWitness(dh.to_hex())];
-        let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
-        assert_eq!(mapped.len(), 1);
-        match &mapped[0] {
-            TxValidationError::NotAllowedSupplementalDatumsUTXOW { extra, allowed } => {
-                assert_eq!(extra, &vec![dh.to_hex()]);
-                assert_eq!(allowed, &vec![dh.to_hex()]);
-            }
-            other => panic!("expected NotAllowedSupplementalDatumsUTXOW, got {other:?}"),
+        let mut utxo = dugite_ledger::utxo::UtxoSet::new();
+        utxo.insert(
+            txin(0xA4),
+            out(Credential::Script(blake2b_224_tagged(1, &script)), 4),
+        );
+        utxo.insert(txin(0xA5), out(key.clone(), 5));
+        utxo.insert(txin(0xA7), out(key.clone(), 7));
+
+        let mut tx = minimal_tx(dugite_primitives::transaction::TransactionBody {
+            inputs: vec![txin(0xA4)],
+            outputs: [2, 3, 4].map(|n| out(key.clone(), n)).to_vec(),
+            ..Default::default()
+        });
+        tx.era = era;
+        tx.witness_set.plutus_v1_scripts = vec![script];
+        let mut supplied = vec![1u8, 2, 4];
+        if era > dugite_primitives::era::Era::Alonzo {
+            tx.body.reference_inputs = vec![txin(0xA5), txin(0xA7)];
+            tx.body.collateral_return = Some(out(key, 6));
+            supplied.extend([5, 6]);
         }
+        tx.witness_set.plutus_data = supplied
+            .iter()
+            .map(|n| PlutusData::Integer((*n).into()))
+            .collect();
+
+        let errors = vec![VE::ExtraDatumWitness(datum_hash(1).to_hex())];
+        let mapped = enrich_validation_errors(errors, &tx, &utxo, 10);
+        let [TxValidationError::NotAllowedSupplementalDatumsUTXOW { extra, allowed }] = &mapped[..]
+        else {
+            panic!("expected one NotAllowedSupplementalDatumsUTXOW, got {mapped:?}");
+        };
+        assert_eq!(extra, &vec![datum_hash(1).to_hex()]);
+        assert!(allowed.is_sorted(), "a Set is sent in order: {allowed:?}");
+        let mut named: Vec<u8> = allowed
+            .iter()
+            .map(|hash| {
+                (0..24)
+                    .find(|n| datum_hash(*n).to_hex() == *hash)
+                    .expect("a datum of this test")
+            })
+            .collect();
+        named.sort_unstable();
+        named
+    }
+
+    /// `okSupplimentalDHs` (`Alonzo/Rules/Utxow.hs:237-245`) is what the witness set holds of the
+    /// allowed datums, less those a spent input requires; not every datum hash on an output.
+    #[test]
+    fn supplemental_datums_of_an_alonzo_tx_are_those_supplied_for_its_outputs() {
+        assert_eq!(
+            supplied_supplemental(dugite_primitives::era::Era::Alonzo),
+            [2]
+        );
+    }
+
+    /// From Babbage on, reference inputs and the collateral return allow a datum too
+    /// (`Babbage/UTxO.hs:74-84`).
+    #[test]
+    fn supplemental_datums_of_a_babbage_tx_include_reference_inputs_and_collateral_return() {
+        assert_eq!(
+            supplied_supplemental(dugite_primitives::era::Era::Babbage),
+            [2, 5, 6]
+        );
+    }
+
+    /// Conway uses Babbage's function (`Conway/UTxO.hs:137`).
+    #[test]
+    fn supplemental_datums_of_a_conway_tx_are_as_in_babbage() {
+        assert_eq!(
+            supplied_supplemental(dugite_primitives::era::Era::Conway),
+            [2, 5, 6]
+        );
     }
 
     /// `ScriptsNotPaidUTxOUTXO` must resolve each offending TxIn against

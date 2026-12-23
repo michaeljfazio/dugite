@@ -28,6 +28,8 @@ pub mod withdrawals;
 #[cfg(test)]
 mod tests;
 
+// For the wire form of `NotAllowedSupplementalDatums` (`dugite-tx-admission`).
+pub use datum::supplied_supplemental_datums;
 pub use scripts::evaluate_native_script;
 // Dijkstra-aware native script evaluator + script-hash helper used by the
 // Phase 3.5 guard-witness check in `eras::dijkstra`. Issue #475.

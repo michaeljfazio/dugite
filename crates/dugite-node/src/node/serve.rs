@@ -2005,7 +2005,9 @@ impl LedgerTxValidator {
         });
         let judged = match (mempool_refusal, verdict) {
             (None, verdict) => verdict.map(|()| charge),
-            // `trans LEDGER` still runs after this MEMPOOL failure, so its failures follow.
+            // `trans LEDGER` still runs after this MEMPOOL failure, so its failures are raised
+            // too. This list is in the order raised; cardano-node sends the MEMPOOL failure LAST,
+            // and `encode_apply_tx_err` puts it there.
             (Some(refusal), Ok(())) => Err(refusal.into()),
             (Some(refusal), Err(rest)) => {
                 Err(TxValidationError::Multiple(vec![refusal.into(), rest]))
@@ -4065,7 +4067,8 @@ mod tests {
 
     /// `Conway/Rules/Mempool.hs:122-134`: below PV 11 the MEMPOOL rule refuses a vote by a
     /// committee member that holds an authorised hot key but is not in the enacted committee,
-    /// as the FIRST failure and with Haskell's text; the LEDGER failures follow.
+    /// with Haskell's text. It is the first failure raised; the LEDGER failures follow. (On the
+    /// wire it is the last one, see `encode_apply_tx_err`.)
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn validate_tx_refuses_a_vote_by_an_unelected_committee_member_below_pv11() {
         let (validator, input) = unelected_vote_validator(10, false);
@@ -4085,7 +4088,7 @@ mod tests {
         };
         assert!(
             matches!(all[0], TxValidationError::ConwayMempoolFailure { .. }),
-            "the MEMPOOL failure comes first: {all:?}"
+            "the MEMPOOL failure is raised first: {all:?}"
         );
     }
 

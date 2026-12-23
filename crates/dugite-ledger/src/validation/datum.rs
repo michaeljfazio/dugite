@@ -92,6 +92,147 @@ fn hash_plutus_datum(datum: &dugite_primitives::transaction::PlutusData) -> Hash
     dugite_primitives::hash::blake2b_256(&cbor)
 }
 
+/// Haskell's `inputHashes` (`getInputDataHashesTxBody`): the datum hashes on the UTxOs the
+/// transaction spends from a Plutus script. An input that is not in the UTxO has none.
+fn required_datum_hashes(
+    tx: &Transaction,
+    utxo_set: &dyn UtxoLookup,
+    script_versions: &HashMap<Hash28, u8>,
+) -> HashSet<DatumHash> {
+    let mut required = HashSet::new();
+    for input in &tx.body.inputs {
+        let Some(utxo) = utxo_set.lookup(input) else {
+            continue;
+        };
+        // Only Plutus-script-locked inputs require a datum witness when the
+        // UTxO carries a DatumHash.  Native-script-locked inputs are explicitly
+        // exempt — Haskell's `getInputDataHashesTxBody` only adds to the
+        // required set when `isSpendingPlutusScript addr` is true
+        // (`lookupPlutusScript` returns `Nothing` for native scripts).
+        //
+        // Reference: IntersectMBO/cardano-ledger,
+        // eras/alonzo/impl/src/Cardano/Ledger/Alonzo/UTxO.hs,
+        // `getInputDataHashesTxBody`, DatumHash branch:
+        //   DatumHash dataHash
+        //     | isSpendingPlutusScript addr -> (Set.insert dataHash hashSet, …)
+        //   -- "Though it is somewhat odd to allow native scripts to include a
+        //   --  datum, the Alonzo era already set the precedent with datum
+        //   --  hashes, and several dapp developers see this as a helpful
+        //   --  feature."
+        //   _ -> ans
+        //
+        // InlineDatum outputs embed the datum in the UTxO itself — no witness
+        // needed regardless of script type.
+        if let OutputDatum::DatumHash(hash) = &utxo.datum {
+            if let Some(Credential::Script(script_hash)) = utxo.address.payment_credential() {
+                // Not in the map: native script or unknown → NOT required (exempt)
+                if script_versions.contains_key(script_hash) {
+                    required.insert(*hash);
+                }
+            }
+        }
+    }
+    required
+}
+
+/// Haskell's `getSupplementalDataHashes`: the datum hashes a witness datum may answer to without
+/// being required (cardano-ledger 8af7a3a915).
+///
+/// Alonzo takes them from the outputs (`Alonzo/UTxO.hs:216-225`). Babbage, Conway and Dijkstra add
+/// the collateral return and the reference inputs (`Babbage/UTxO.hs:74-84`); an Alonzo transaction
+/// has neither field, so one function serves all eras.
+fn allowed_supplemental_hashes(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> HashSet<DatumHash> {
+    // Datum hashes from transaction outputs AND
+    // reference inputs.  Cardano allows a transaction to supply datum
+    // pre-images for:
+    //   - outputs it creates (so future spenders have the datum bytes)
+    //   - reference inputs it reads (the datum may be needed by scripts)
+    //
+    // These are optional and do not trigger MissingDatumWitness, but they
+    // DO count toward the allowed set for the ExtraDatumWitness check.
+    let mut allowed_supplemental_hashes: HashSet<DatumHash> = HashSet::new();
+
+    for output in &tx.body.outputs {
+        if let OutputDatum::DatumHash(hash) = &output.datum {
+            allowed_supplemental_hashes.insert(*hash);
+        }
+    }
+
+    // Collateral return counts as an output too: Haskell's Babbage
+    // `getBabbageSupplementalDataHashes` iterates `allSizedOutputsTxBodyF`
+    // = regular outputs ++ collateral return
+    // (eras/babbage/impl/src/Cardano/Ledger/Babbage/UTxO.hs).
+    if let Some(collateral_return) = &tx.body.collateral_return {
+        if let OutputDatum::DatumHash(hash) = &collateral_return.datum {
+            allowed_supplemental_hashes.insert(*hash);
+        }
+    }
+
+    // Reference inputs: their UTxO datum hashes are also supplemental.
+    for ref_input in &tx.body.reference_inputs {
+        if let Some(utxo) = utxo_set.lookup(ref_input) {
+            if let OutputDatum::DatumHash(hash) = &utxo.datum {
+                allowed_supplemental_hashes.insert(*hash);
+            }
+        }
+    }
+
+    allowed_supplemental_hashes
+}
+
+/// The hashes of the datums in the transaction's own witness set.
+fn supplied_datum_hashes(tx: &Transaction) -> HashSet<DatumHash> {
+    // Datum hashes MUST be computed over each witness datum's **original** CBOR
+    // bytes — Haskell memoises the raw bytes (`MemoBytes`/`Data`) and hashes
+    // those, never a re-encoding. On-chain datums are frequently encoded
+    // non-canonically (general `Constr` tag-102 form for small indices,
+    // definite-length field arrays, non-minimal integers, …) that re-encoding
+    // cannot reproduce, so a structural re-hash diverges from the on-chain
+    // datum hash. Prefer the preserved per-element raw spans; fall back to a
+    // canonical re-encode only for datums with no original bytes (e.g. ones the
+    // node constructs itself).
+    match tx
+        .witness_set
+        .raw_plutus_data_cbor
+        .as_deref()
+        .and_then(dugite_serialization::plutus_data_element_spans)
+        .filter(|spans| spans.len() == tx.witness_set.plutus_data.len())
+    {
+        Some(spans) => spans
+            .iter()
+            .map(|raw| dugite_primitives::hash::blake2b_256(raw))
+            .collect(),
+        None => tx
+            .witness_set
+            .plutus_data
+            .iter()
+            .map(hash_plutus_datum)
+            .collect(),
+    }
+}
+
+/// The second field of `NotAllowedSupplementalDatums`, ascending: the witness datums that no
+/// spent input requires and that are allowed all the same.
+///
+/// ```haskell
+/// -- Alonzo/Rules/Utxow.hs:237-245, cardano-ledger 8af7a3a915; every era runs this
+/// supplimentalDatumHashes = Set.difference txHashes inputHashes
+/// (okSupplimentalDHs, notOkSupplimentalDHs) =
+///   Set.partition (`Set.member` allowedSupplementalDataHashes) supplimentalDatumHashes
+/// ... NotAllowedSupplementalDatums notOk okSupplimentalDHs
+/// ```
+pub fn supplied_supplemental_datums(tx: &Transaction, utxo_set: &dyn UtxoLookup) -> Vec<DatumHash> {
+    let script_versions = super::collateral::plutus_script_version_map(tx, utxo_set);
+    let required = required_datum_hashes(tx, utxo_set, &script_versions);
+    let allowed = allowed_supplemental_hashes(tx, utxo_set);
+    let mut supplied: Vec<DatumHash> = supplied_datum_hashes(tx)
+        .into_iter()
+        .filter(|hash| !required.contains(hash) && allowed.contains(hash))
+        .collect();
+    supplied.sort_unstable();
+    supplied
+}
+
 /// Check datum witness completeness: Rule 9c.
 ///
 /// Populates `errors` with:
@@ -133,7 +274,7 @@ pub(super) fn check_datum_witnesses(
     // ------------------------------------------------------------------
 
     // (a) Required: datum hashes from script-locked spending input UTxOs.
-    let mut required_datum_hashes: HashSet<DatumHash> = HashSet::new();
+    let required_datum_hashes = required_datum_hashes(tx, utxo_set, script_versions);
 
     for input in &tx.body.inputs {
         // If the UTxO is not found, Rule 2 (InputNotFound) will have already
@@ -177,80 +318,13 @@ pub(super) fn check_datum_witnesses(
                         },
                     });
                 }
-                // V3 or native script: NoDatum is fine — do not add to required_datum_hashes
-            }
-            continue; // NoDatum inputs never contribute to required_datum_hashes
-        }
-
-        // Only Plutus-script-locked inputs require a datum witness when the
-        // UTxO carries a DatumHash.  Native-script-locked inputs are explicitly
-        // exempt — Haskell's `getInputDataHashesTxBody` only adds to the
-        // required set when `isSpendingPlutusScript addr` is true
-        // (`lookupPlutusScript` returns `Nothing` for native scripts).
-        //
-        // Reference: IntersectMBO/cardano-ledger,
-        // eras/alonzo/impl/src/Cardano/Ledger/Alonzo/UTxO.hs,
-        // `getInputDataHashesTxBody`, DatumHash branch:
-        //   DatumHash dataHash
-        //     | isSpendingPlutusScript addr -> (Set.insert dataHash hashSet, …)
-        //   -- "Though it is somewhat odd to allow native scripts to include a
-        //   --  datum, the Alonzo era already set the precedent with datum
-        //   --  hashes, and several dapp developers see this as a helpful
-        //   --  feature."
-        //   _ -> ans
-        //
-        // InlineDatum outputs embed the datum in the UTxO itself — no witness
-        // needed regardless of script type.
-        if let OutputDatum::DatumHash(hash) = &utxo.datum {
-            if let Some(Credential::Script(script_hash)) = utxo.address.payment_credential() {
-                let version = script_versions.get(script_hash).copied().unwrap_or(0);
-                // version == 0: native script or unknown → NOT required (exempt)
-                // version >= 1: PlutusV1/V2/V3/V4 → REQUIRED
-                if version > 0 {
-                    required_datum_hashes.insert(*hash);
-                }
+                // V3 or native script: NoDatum is fine
             }
         }
     }
 
-    // (b) Allowed supplemental: datum hashes from transaction outputs AND
-    // reference inputs.  Cardano allows a transaction to supply datum
-    // pre-images for:
-    //   - outputs it creates (so future spenders have the datum bytes)
-    //   - reference inputs it reads (the datum may be needed by scripts)
-    //
-    // These are optional and do not trigger MissingDatumWitness, but they
-    // DO count toward the allowed set for the ExtraDatumWitness check.
-    //
-    // Haskell reference: `notAllowedSupplementalDatums` includes both
-    // output datum hashes and reference input datum hashes in the
-    // "allowed" set.
-    let mut allowed_supplemental_hashes: HashSet<DatumHash> = HashSet::new();
-
-    for output in &tx.body.outputs {
-        if let OutputDatum::DatumHash(hash) = &output.datum {
-            allowed_supplemental_hashes.insert(*hash);
-        }
-    }
-
-    // Collateral return counts as an output too: Haskell's Babbage
-    // `getBabbageSupplementalDataHashes` iterates `allSizedOutputsTxBodyF`
-    // = regular outputs ++ collateral return
-    // (eras/babbage/impl/src/Cardano/Ledger/Babbage/UTxO.hs).
-    if let Some(collateral_return) = &tx.body.collateral_return {
-        if let OutputDatum::DatumHash(hash) = &collateral_return.datum {
-            allowed_supplemental_hashes.insert(*hash);
-        }
-    }
-
-    // Reference inputs: their UTxO datum hashes are also supplemental.
-    for ref_input in &tx.body.reference_inputs {
-        if let Some(utxo) = utxo_set.lookup(ref_input) {
-            if let OutputDatum::DatumHash(hash) = &utxo.datum {
-                allowed_supplemental_hashes.insert(*hash);
-            }
-        }
-    }
+    // (b) Allowed supplemental: optional, but not extraneous.
+    let allowed_supplemental_hashes = allowed_supplemental_hashes(tx, utxo_set);
 
     // Union: all datum hashes that are acceptable in the witness set.
     let needed: HashSet<DatumHash> = required_datum_hashes
@@ -266,33 +340,7 @@ pub(super) fn check_datum_witnesses(
     //   (a) check that required hashes are covered (missing datum check), and
     //   (b) check that no supplied hash is outside `needed` (extra datum check).
     // ------------------------------------------------------------------
-    // Datum hashes MUST be computed over each witness datum's **original** CBOR
-    // bytes — Haskell memoises the raw bytes (`MemoBytes`/`Data`) and hashes
-    // those, never a re-encoding. On-chain datums are frequently encoded
-    // non-canonically (general `Constr` tag-102 form for small indices,
-    // definite-length field arrays, non-minimal integers, …) that re-encoding
-    // cannot reproduce, so a structural re-hash diverges from the on-chain
-    // datum hash. Prefer the preserved per-element raw spans; fall back to a
-    // canonical re-encode only for datums with no original bytes (e.g. ones the
-    // node constructs itself).
-    let supplied_hashes: HashSet<DatumHash> = match tx
-        .witness_set
-        .raw_plutus_data_cbor
-        .as_deref()
-        .and_then(dugite_serialization::plutus_data_element_spans)
-        .filter(|spans| spans.len() == tx.witness_set.plutus_data.len())
-    {
-        Some(spans) => spans
-            .iter()
-            .map(|raw| dugite_primitives::hash::blake2b_256(raw))
-            .collect(),
-        None => tx
-            .witness_set
-            .plutus_data
-            .iter()
-            .map(hash_plutus_datum)
-            .collect(),
-    };
+    let supplied_hashes = supplied_datum_hashes(tx);
 
     // ------------------------------------------------------------------
     // Step 3 — Missing datum check.
