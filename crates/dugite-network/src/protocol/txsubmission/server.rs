@@ -1,18 +1,21 @@
 //! TxSubmission2 server — requests and validates transactions from remote peers.
 //!
 //! In TxSubmission2, the "server" drives the protocol by requesting tx IDs and
-//! tx bodies from the remote peer (client). The server:
+//! tx bodies from the remote peer (client). This is Haskell's V1 inbound side, the default of
+//! cardano-node 11.2 (`txSubmissionInbound`, ouroboros-network 2.1.1.0
+//! `TxSubmission/Inbound/V1.hs`), with its pipelining:
 //!
 //! 1. Receives `MsgInit` from the client
-//! 2. Sends `MsgRequestTxIds(blocking=true, ack=0, req=N)` as the **first request**
-//!    (the outbound side raises `ProtocolErrorRequestNonBlocking` for a non-blocking request
-//!    while it has no unacknowledged ids, `Outbound.hs` of ouroboros-network 2.1.1.0 L185-186)
-//! 3. Receives tx IDs, tracks them in a FIFO queue
-//! 4. Requests full tx bodies for IDs not already known
-//! 5. Passes received txs to a callback for validation/mempool admission
-//! 6. Uses `blocking=true` only when all unacknowledged IDs have been processed
+//! 2. With nothing to fetch and nothing in flight, sends a blocking `MsgRequestTxIds`. So the
+//!    first request blocks (the outbound side raises `ProtocolErrorRequestNonBlocking` for a
+//!    non-blocking one while it has no unacknowledged ids, `Outbound.hs` L185-186)
+//! 3. With txs to fetch, sends a `MsgRequestTxs` and right behind it, without waiting for the
+//!    txs, a non-blocking `MsgRequestTxIds`; then the next pair, as long as there are txs to
+//!    fetch and no reply has come
+//! 4. Hands received txs to a callback for validation/mempool admission, in the order in which
+//!    the peer announced them, and acknowledges them in the next `MsgRequestTxIds`
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
@@ -23,22 +26,131 @@ use super::{
     TxSubmissionMessage, TxSubmissionState,
 };
 
-/// Maximum number of tx IDs to request in a single MsgRequestTxIds.
-const MAX_TX_IDS_PER_REQUEST: u16 = 10;
+/// Maximum number of tx IDs to request in a single MsgRequestTxIds: `maxTxIdsToRequest`
+/// (`Inbound/V1.hs`).
+const MAX_TX_IDS_PER_REQUEST: u16 = 3;
 
-/// Maximum unacknowledged tx IDs (the window). Haskell's `maxUnacknowledgedTxIds` is 10
-/// (`Inbound/V2/Policy.hs` L94, "must be the same as txSubmissionMaxUnacked"), and the outbound
-/// side raises `ProtocolErrorRequestedTooManyTxids` when `unacked - ack + req` exceeds it
-/// (`Outbound.hs` of ouroboros-network 2.1.1.0 L116-122). This server acknowledges everything
-/// it holds in each request, so `unacked` is empty when it asks and a request of
-/// [`MAX_TX_IDS_PER_REQUEST`] sits exactly on the limit.
-const MAX_UNACKED: usize = 10;
+/// Maximum number of txs to request in a single MsgRequestTxs: `maxTxToRequest`
+/// (`Inbound/V1.hs`).
+const MAX_TXS_PER_REQUEST: usize = 2;
+
+/// Maximum unacknowledged tx IDs (the window), those requested and not yet announced included.
+/// Haskell's `maxUnacknowledgedTxIds` is 10 (`Inbound/V2/Policy.hs` L94, "must be the same as
+/// txSubmissionMaxUnacked"), and the outbound side raises `ProtocolErrorRequestedTooManyTxids`
+/// when `unacked - ack + req` exceeds it (`Outbound.hs` L116-122).
+const MAX_UNACKED: u16 = 10;
 
 /// How long the peer has to answer a non-blocking `MsgRequestTxIds`, and a
 /// `MsgRequestTxs`: `shortWait` in `timeLimitsTxSubmission2` (ouroboros-network
 /// 2.1.1.0 `TxSubmission2/Codec.hs` L78-88). `StInit` and a blocking `StTxIds`
 /// have no limit.
 const REPLY_TIME_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+type TxId = [u8; 32];
+
+/// A request the peer has not answered yet. The replies come in the order of the requests.
+enum Awaited {
+    TxIds { blocking: bool, req_count: u16 },
+    Txs(Vec<TxId>),
+}
+
+/// What the server knows of the peer's txs: `ServerState` (`Inbound/V1.hs`).
+#[derive(Default)]
+struct Window {
+    /// Ids requested and not yet replied to (`requestedTxIdsInFlight`).
+    ids_in_flight: u16,
+    /// Announced and not yet acknowledged, in announcement order (`unacknowledgedTxIds`).
+    unacked: VecDeque<TxId>,
+    /// Announced and still to be requested, by ascending id as `Map.splitAt` takes them, with
+    /// the era of the announcement (`availableTxids`). Haskell orders a `GenTxId` of any era by
+    /// its hash bytes too (`Ord (OneEraGenTxId xs)`).
+    available: BTreeMap<TxId, u8>,
+    /// Settled and still to be acknowledged, because an id announced before is not settled:
+    /// the tx, or `None` for one the peer left out or the mempool has (`bufferedTxs`).
+    buffered: HashMap<TxId, Option<(u8, Vec<u8>)>>,
+    /// Gone from `unacked`, to be acknowledged in the next request (`numTxsToAcknowledge`).
+    to_ack: u16,
+}
+
+impl Window {
+    /// The settled ids at the front of `unacked` (`Seq.spanl`), taken out of it.
+    fn take_settled(&mut self) -> Vec<TxId> {
+        let settled = self
+            .unacked
+            .iter()
+            .take_while(|id| self.buffered.contains_key(*id))
+            .count();
+        self.unacked.drain(..settled).collect()
+    }
+
+    /// `acknowledgeTxIds`: an id the mempool has is settled without its tx, one that is not yet
+    /// unacknowledged is to be requested. Nothing is admitted here, also when the settled ids
+    /// at the front include a delivered tx.
+    ///
+    /// Deliberately not V1's: an id the mempool has is no longer to be requested either. A peer
+    /// may announce an id twice (the tx left its mempool and came back), and the mempool may
+    /// have got the tx from elsewhere in between. V1 acknowledges both and leaves the id in
+    /// `availableTxids` (`acknowledgeTxIds`, `availableTxids st <> ..`), so it requests a tx the
+    /// peer has forgotten, and the peer ends the connection (`ProtocolErrorRequestedUnavailableTx`,
+    /// `Outbound.hs`). All a peer can see of the difference is that this does not happen.
+    fn announced(&mut self, ids: &[TxIdAndSize], known: impl Fn(&TxId) -> bool) {
+        let by_id: BTreeMap<TxId, u8> = ids.iter().map(|id| (id.tx_id, id.era_id)).collect();
+        for (id, era) in by_id {
+            if known(&id) {
+                self.buffered.entry(id).or_insert(None);
+                self.available.remove(&id);
+            } else if !self.unacked.contains(&id) {
+                self.available.entry(id).or_insert(era);
+            }
+        }
+        self.unacked.extend(ids.iter().map(|id| id.tx_id));
+        let settled = self.take_settled();
+        self.to_ack += settled.len() as u16;
+        // One announced again behind them stays settled.
+        for id in settled {
+            if !self.unacked.contains(&id) {
+                self.buffered.remove(&id);
+            }
+        }
+    }
+
+    /// `handleReply` of `CollectTxs`, after its checks: the txs that can go to the mempool now,
+    /// in announcement order. A requested id without a tx is settled too. The caller adds the
+    /// second value to `to_ack` once the txs have been handled.
+    fn delivered(
+        &mut self,
+        requested: &[TxId],
+        mut received: HashMap<TxId, (u8, Vec<u8>)>,
+    ) -> (Vec<(TxId, u8, Vec<u8>)>, u16) {
+        for id in requested {
+            // Announced once more while it was in flight: this settles that one too.
+            self.available.remove(id);
+            let tx = received.remove(id);
+            self.buffered.entry(*id).or_insert(tx);
+        }
+        let settled = self.take_settled();
+        let ready = settled
+            .iter()
+            .filter_map(|id| {
+                let (era, tx) = self.buffered.get(id)?.clone()?;
+                Some((*id, era, tx))
+            })
+            .collect();
+        for id in &settled {
+            // "live": announced again behind, so it is acknowledged once more later.
+            if self.unacked.contains(id) {
+                self.buffered.insert(*id, None);
+            } else {
+                self.buffered.remove(id);
+            }
+        }
+        // An id that was announced again and known by then has been acknowledged before its tx
+        // came. V1 keeps such a tx for the life of the connection; nothing waits for it.
+        let unacked = &self.unacked;
+        self.buffered.retain(|id, _| unacked.contains(id));
+        (ready, settled.len() as u16)
+    }
+}
 
 /// TxSubmission2 server that requests transactions from remote peers.
 pub struct TxSubmissionServer;
@@ -85,11 +197,10 @@ impl TxSubmissionServer {
     ///
     /// `on_tx` may wait (a mempool with no room makes the submitter wait for it). The server
     /// does nothing else for that peer meanwhile, exactly as the Haskell inbound does while
-    /// `mempoolAddTxs` blocks (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs` L314,
-    /// V2 `Inbound/V2.hs` L233): it sends no further request, and the txs and tx ids of the
-    /// batch stay unacknowledged until every tx of the reply has been handled, so the peer
-    /// stays in the idle state, which has no time limit (`timeLimitsTxSubmission2`,
-    /// `TxSubmission2/Codec.hs` L83-87), and offers nothing again.
+    /// `mempoolAddTxs` blocks (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/V1.hs` L314):
+    /// it sends no further request and acknowledges nothing of the reply until every tx of it
+    /// has been handled. The peer can still answer the requests already sent; what it offers is
+    /// bounded by the window.
     pub async fn run<K, I, F, Fut>(
         channel: &mut MuxChannel,
         known: K,
@@ -119,85 +230,85 @@ impl TxSubmissionServer {
             });
         }
 
-        // FIFO queue of unacknowledged tx IDs
-        let mut unacked: VecDeque<TxIdAndSize> = VecDeque::new();
-        // Set of tx IDs currently in-flight (requested but not yet received)
-        let mut inflight: HashSet<[u8; 32]> = HashSet::new();
+        let mut window = Window::default();
+        let mut awaited: VecDeque<Awaited> = VecDeque::new();
         loop {
-            // Acknowledge all tx IDs that have been fully processed.
-            // On the first iteration unacked is empty, so ack_count is 0.
-            let ack_count = unacked.len().min(u16::MAX as usize) as u16;
-            for _ in 0..ack_count {
-                unacked.pop_front();
-            }
-
-            // Blocking mode rules (enforced by Haskell txSubmissionOutbound):
-            //
-            // - blocking=true when unacked is empty (including the FIRST request).
-            //   The client uses STM retry to wait for mempool txs.
-            // - blocking=false when unacked has items (pipelining more requests
-            //   while waiting for tx bodies of previously announced IDs).
-            //
-            // Violating these invariants causes the Haskell peer to throw:
-            // - ProtocolErrorRequestNonBlocking: non-blocking when unacked is empty
-            // - ProtocolErrorRequestBlocking: blocking when unacked is non-empty
-            let blocking = unacked.is_empty();
-
-            // Dynamic request count: never request more IDs than the unacked
-            // capacity allows, capping at MAX_TX_IDS_PER_REQUEST per round.
-            let remaining_capacity = MAX_UNACKED.saturating_sub(unacked.len());
-            let req_count = (remaining_capacity as u16).min(MAX_TX_IDS_PER_REQUEST);
-
-            // Request more tx IDs
-            tracing::debug!(
-                blocking,
-                ack_count,
-                req_count,
-                unacked = unacked.len(),
-                inflight = inflight.len(),
-                "txsubmission2 server: sending MsgRequestTxIds"
-            );
-            let req = encode_message(&TxSubmissionMessage::MsgRequestTxIds {
-                blocking,
-                ack_count,
-                req_count,
-            });
-            channel.send(req).await.map_err(ProtocolError::from)?;
-
-            // Receive reply
-            let reply_bytes = if blocking {
-                channel.recv().await.map_err(ProtocolError::from)?
+            // `serverIdle`. With txs to request, a reply is only taken if it is there already.
+            let reply = if window.available.is_empty() {
+                None
+            } else if awaited.is_empty() {
+                Self::request_txs_and_ids(channel, &mut window, &mut awaited).await?;
+                continue;
             } else {
-                recv_within(channel, "TxSubmission2", "StTxIds", REPLY_TIME_LIMIT).await?
+                match channel.try_recv().map_err(ProtocolError::from)? {
+                    Some(reply) => Some(reply),
+                    None => {
+                        Self::request_txs_and_ids(channel, &mut window, &mut awaited).await?;
+                        continue;
+                    }
+                }
             };
-            check_message_size(TxSubmissionState::StTxIds { blocking }, reply_bytes.len())?;
-            let reply = decode_message(&reply_bytes).map_err(|e| ProtocolError::CborDecode {
+            if awaited.is_empty() {
+                // Nothing in flight and nothing to fetch, so everything announced is settled
+                // and gone from the window: only the wait for new ids is left.
+                Self::request_tx_ids(channel, &mut window, &mut awaited, true).await?;
+            }
+            let Some(request) = awaited.pop_front() else {
+                // Unreachable: with nothing in flight and nothing to fetch the window is empty.
+                return Err(ProtocolError::BoundsExceeded {
+                    protocol: "TxSubmission2",
+                    reason: "no room to ask for tx ids".to_string(),
+                });
+            };
+            let state = match &request {
+                Awaited::TxIds { blocking, .. } => TxSubmissionState::StTxIds {
+                    blocking: *blocking,
+                },
+                Awaited::Txs(_) => TxSubmissionState::StTxs,
+            };
+            // The time runs from here, not from the request: a reply that came while a tx
+            // waited for the mempool is not late.
+            let reply = match (reply, &request) {
+                (Some(reply), _) => reply,
+                (None, Awaited::TxIds { blocking: true, .. }) => {
+                    channel.recv().await.map_err(ProtocolError::from)?
+                }
+                (None, Awaited::TxIds { .. }) => {
+                    recv_within(channel, "TxSubmission2", "StTxIds", REPLY_TIME_LIMIT).await?
+                }
+                (None, Awaited::Txs(_)) => {
+                    recv_within(channel, "TxSubmission2", "StTxs", REPLY_TIME_LIMIT).await?
+                }
+            };
+            check_message_size(state, reply.len())?;
+            let reply = decode_message(&reply).map_err(|e| ProtocolError::CborDecode {
                 protocol: "TxSubmission2",
                 reason: e,
             })?;
 
-            match reply {
-                TxSubmissionMessage::MsgReplyTxIds(ids) => {
-                    if ids.is_empty() {
-                        if blocking {
-                            // `codecTxSubmission2` refuses a blocking `MsgReplyTxIds` with no
-                            // ids ("MsgReplyTxIds: empty list not permitted", ouroboros-network-
-                            // 2.0.0.0 `TxSubmission2/Codec.hs` L416-425): a codec failure, which
-                            // ends the connection.
-                            return Err(ProtocolError::CborDecode {
-                                protocol: "TxSubmission2",
-                                reason: "MsgReplyTxIds: empty list not permitted in a blocking \
-                                         request"
-                                    .to_string(),
-                            });
-                        }
-                        // Non-blocking with empty reply — peer has no txs right now
-                        continue;
+            match (request, reply) {
+                (
+                    Awaited::TxIds {
+                        blocking,
+                        req_count,
+                    },
+                    TxSubmissionMessage::MsgReplyTxIds(ids),
+                ) => {
+                    if ids.is_empty() && blocking {
+                        // `codecTxSubmission2` refuses a blocking `MsgReplyTxIds` with no
+                        // ids ("MsgReplyTxIds: empty list not permitted", ouroboros-network-
+                        // 2.0.0.0 `TxSubmission2/Codec.hs` L416-425): a codec failure, which
+                        // ends the connection.
+                        return Err(ProtocolError::CborDecode {
+                            protocol: "TxSubmission2",
+                            reason: "MsgReplyTxIds: empty list not permitted in a blocking \
+                                     request"
+                                .to_string(),
+                        });
                     }
-
-                    // ── Bounds check 1: reply must not exceed the requested count ──
-                    // A well-behaved peer never sends more IDs than were requested.
-                    if ids.len() > req_count as usize {
+                    // A well-behaved peer never sends more IDs than were requested. With the
+                    // ids in flight counted in every request, this also bounds the window.
+                    if ids.len() > usize::from(req_count) {
                         return Err(ProtocolError::BoundsExceeded {
                             protocol: "TxSubmission2",
                             reason: format!(
@@ -207,178 +318,149 @@ impl TxSubmissionServer {
                             ),
                         });
                     }
-
-                    // ── Bounds check 2: unacked queue must not overflow ──
-                    // Defense-in-depth (unreachable while every request acknowledges the whole
-                    // window and `req_count <= MAX_UNACKED`): the total unacked count must stay
-                    // within MAX_UNACKED.
-                    if unacked.len() + ids.len() > MAX_UNACKED {
-                        return Err(ProtocolError::BoundsExceeded {
-                            protocol: "TxSubmission2",
-                            reason: format!(
-                                "unacked count would reach {} (max {})",
-                                unacked.len() + ids.len(),
-                                MAX_UNACKED
-                            ),
-                        });
-                    }
-
-                    // Read the mempool once the ids have ARRIVED and passed the count check,
-                    // as the Haskell inbound side does: `handleReply` (`CollectTxIds`) checks
-                    // `length txidsSeq <= reqNo`, then `mpSnapshot <- atomically
-                    // mempoolGetSnapshot` (ouroboros-network-2.0.0.0 `TxSubmission/Inbound/
-                    // V1.hs` L238-252) and calls `acknowledgeTxIds`, which partitions the ids
-                    // by `mempoolHasTx` (L365-368): the known ones are "pre-emptively
-                    // acknowledged" (`bufferedTxs' = bufferedTxs st <> Map.map (const Nothing)
-                    // ignoredTxids`, L383) and never join `availableTxids`, so their txs are
-                    // never requested. Every id joins `unacknowledgedTxIds` either way
-                    // (L385). Here every announced id is acknowledged in the next
-                    // `MsgRequestTxIds` once its tx, if any, has been handled, and a known id
-                    // simply has no tx to handle. (Each id is looked up in turn; Haskell's
-                    // snapshot is one atomic view. A tx that enters the pool in between is
-                    // then fetched or not by a race that is harmless: the mempool refuses a
-                    // duplicate.)
-                    let known_ids: Vec<bool> = ids.iter().map(|id| known(&id.tx_id)).collect();
-
-                    // Track new tx IDs, dedup against inflight.
-                    // to_fetch carries the (era_id, tx_hash) pairs of MsgRequestTxs, in
-                    // announcement order. An id already in flight is not requested again
-                    // (this also collapses a repeat inside one reply).
-                    let mut to_fetch: Vec<(u8, [u8; 32])> = Vec::new();
-                    for (id, is_known) in ids.iter().zip(known_ids) {
-                        if !is_known && !inflight.contains(&id.tx_id) {
-                            inflight.insert(id.tx_id);
-                            to_fetch.push((id.era_id, id.tx_id));
-                        }
-                        unacked.push_back(id.clone());
-                    }
+                    window.ids_in_flight -= req_count;
                     stats.tx_ids_received += ids.len() as u64;
-
-                    if to_fetch.is_empty() {
-                        continue;
-                    }
-
-                    // Request full tx bodies — MsgRequestTxs carries (era_id, tx_hash) pairs.
-                    let req_txs =
-                        encode_message(&TxSubmissionMessage::MsgRequestTxs(to_fetch.clone()));
-                    channel.send(req_txs).await.map_err(ProtocolError::from)?;
-
-                    let txs_bytes =
-                        recv_within(channel, "TxSubmission2", "StTxs", REPLY_TIME_LIMIT).await?;
-                    check_message_size(TxSubmissionState::StTxs, txs_bytes.len())?;
-                    let txs_reply =
-                        decode_message(&txs_bytes).map_err(|e| ProtocolError::CborDecode {
-                            protocol: "TxSubmission2",
-                            reason: e,
-                        })?;
-
-                    // B8: Use exhaustive match instead of `if let`.
-                    // An `if let` silently falls through when the peer sends any
-                    // message other than MsgReplyTxs (e.g. MsgReplyTxIds or garbage
-                    // that decodes to a wrong variant).  The inflight entries for the
-                    // requested tx IDs are never removed, eventually hitting the
-                    // MAX_INFLIGHT_TX_IDS cap and permanently stalling the pipeline.
-                    match txs_reply {
-                        TxSubmissionMessage::MsgReplyTxs(txs) => {
-                            // Every requested id leaves flight with the reply, delivered or
-                            // not: an omitted id is acknowledged with the rest in the next
-                            // `MsgRequestTxIds` and is not requested again (the txs left in
-                            // `unacked` are all acknowledged there, and `inflight` only guards
-                            // an id against a second request while its reply is outstanding).
-                            for (_, id) in &to_fetch {
-                                inflight.remove(id);
-                            }
-
-                            // Match the bodies to the requested ids by the id COMPUTED from
-                            // each body, and check them ALL before anything is admitted.
-                            let mut received: HashMap<[u8; 32], (u8, Vec<u8>)> =
-                                HashMap::with_capacity(txs.len());
-                            // The ids in reply order, so the offending id reported is the
-                            // first unrequested one of the reply, not a hash-order accident.
-                            let mut reply_order: Vec<[u8; 32]> = Vec::with_capacity(txs.len());
-                            for (era_id, body) in txs {
-                                let id = txid_of(era_id, &body).map_err(|reason| {
-                                    ProtocolError::CborDecode {
-                                        protocol: "TxSubmission2",
-                                        reason: format!(
-                                            "MsgReplyTxs: GenTx of era {era_id} does not decode: \
-                                             {reason}"
-                                        ),
-                                    }
-                                })?;
-                                reply_order.push(id);
-                                received.insert(id, (era_id, body));
-                            }
-                            let requested: HashSet<[u8; 32]> =
-                                to_fetch.iter().map(|(_, id)| *id).collect();
-                            if let Some(id) = reply_order.iter().find(|id| !requested.contains(*id))
-                            {
-                                return Err(ProtocolError::TxNotRequested {
-                                    protocol: "TxSubmission2",
-                                    tx_id: *id,
-                                });
-                            }
-                            stats.txs_received += received.len() as u64;
-
-                            // Admit in announcement order. The era is the one the peer tagged
-                            // the `GenTx` with.
-                            for (_, id) in &to_fetch {
-                                let Some((era_id, tx_bytes)) = received.remove(id) else {
-                                    continue; // omitted: legal, acknowledged, never re-requested
-                                };
-                                match on_tx(era_id, *id, tx_bytes).await {
-                                    TxAdmission::Accepted => stats.txs_accepted += 1,
-                                    TxAdmission::Rejected => stats.txs_rejected += 1,
-                                    TxAdmission::ConvictUndecodable => {
-                                        return Err(ProtocolError::CborDecode {
-                                            protocol: "TxSubmission2",
-                                            reason: format!(
-                                                "GenTx of era {era_id} (txid {}) does not decode \
-                                                 in its tagged era",
-                                                hex::encode(id)
-                                            ),
-                                        });
-                                    }
-                                    TxAdmission::TimedOut { elapsed } => {
-                                        return Err(ProtocolError::MempoolTimeout {
-                                            protocol: "TxSubmission2",
-                                            elapsed,
-                                        });
-                                    }
-                                    TxAdmission::Convict => {
-                                        return Err(ProtocolError::IntegrityViolation {
-                                            protocol: "TxSubmission2",
-                                            reason: format!(
-                                                "delivered tx {} was convicted at admission",
-                                                hex::encode(id)
-                                            ),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        other => {
-                            return Err(ProtocolError::StateViolation {
-                                protocol: "TxSubmission2",
-                                expected: "MsgReplyTxs".to_string(),
-                                actual: format!("{other:?}"),
-                            });
-                        }
-                    }
+                    // The mempool is read once the ids have ARRIVED and passed the count check
+                    // (`handleReply`, `CollectTxIds`: `mpSnapshot <- atomically
+                    // mempoolGetSnapshot`). Each id is looked up in turn; Haskell's snapshot is
+                    // one atomic view. A tx that enters the pool in between is then fetched or
+                    // not by a race that is harmless: the mempool refuses a duplicate.
+                    window.announced(&ids, &known);
                 }
-                TxSubmissionMessage::MsgDone => {
+                // Legal only in the blocking state (`StTxIds StBlocking`).
+                (Awaited::TxIds { blocking: true, .. }, TxSubmissionMessage::MsgDone) => {
                     tracing::debug!(?stats, "txsubmission: client sent MsgDone");
                     return Ok(stats);
                 }
-                other => {
+                (Awaited::Txs(requested), TxSubmissionMessage::MsgReplyTxs(txs)) => {
+                    // Match the bodies to the requested ids by the id COMPUTED from
+                    // each body, and check them ALL before anything is admitted.
+                    let mut received: HashMap<TxId, (u8, Vec<u8>)> =
+                        HashMap::with_capacity(txs.len());
+                    // The ids in reply order, so the offending id reported is the
+                    // first unrequested one of the reply, not a hash-order accident.
+                    let mut reply_order: Vec<TxId> = Vec::with_capacity(txs.len());
+                    for (era_id, body) in txs {
+                        let id =
+                            txid_of(era_id, &body).map_err(|reason| ProtocolError::CborDecode {
+                                protocol: "TxSubmission2",
+                                reason: format!(
+                                    "MsgReplyTxs: GenTx of era {era_id} does not decode: {reason}"
+                                ),
+                            })?;
+                        reply_order.push(id);
+                        received.insert(id, (era_id, body));
+                    }
+                    if let Some(id) = reply_order.iter().find(|id| !requested.contains(id)) {
+                        return Err(ProtocolError::TxNotRequested {
+                            protocol: "TxSubmission2",
+                            tx_id: *id,
+                        });
+                    }
+                    stats.txs_received += received.len() as u64;
+
+                    let (ready, settled) = window.delivered(&requested, received);
+                    // The era is the one the peer tagged the `GenTx` with.
+                    for (id, era_id, tx_bytes) in ready {
+                        match on_tx(era_id, id, tx_bytes).await {
+                            TxAdmission::Accepted => stats.txs_accepted += 1,
+                            TxAdmission::Rejected => stats.txs_rejected += 1,
+                            TxAdmission::ConvictUndecodable => {
+                                return Err(ProtocolError::CborDecode {
+                                    protocol: "TxSubmission2",
+                                    reason: format!(
+                                        "GenTx of era {era_id} (txid {}) does not decode \
+                                         in its tagged era",
+                                        hex::encode(id)
+                                    ),
+                                });
+                            }
+                            TxAdmission::TimedOut { elapsed } => {
+                                return Err(ProtocolError::MempoolTimeout {
+                                    protocol: "TxSubmission2",
+                                    elapsed,
+                                });
+                            }
+                            TxAdmission::Convict => {
+                                return Err(ProtocolError::IntegrityViolation {
+                                    protocol: "TxSubmission2",
+                                    reason: format!(
+                                        "delivered tx {} was convicted at admission",
+                                        hex::encode(id)
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    window.to_ack += settled;
+                }
+                (request, other) => {
                     return Err(ProtocolError::StateViolation {
                         protocol: "TxSubmission2",
-                        expected: "MsgReplyTxIds or MsgDone".to_string(),
+                        expected: match request {
+                            Awaited::TxIds { blocking: true, .. } => "MsgReplyTxIds or MsgDone",
+                            Awaited::TxIds { .. } => "MsgReplyTxIds",
+                            Awaited::Txs(_) => "MsgReplyTxs",
+                        }
+                        .to_string(),
                         actual: format!("{other:?}"),
                     });
                 }
             }
         }
+    }
+
+    /// `serverReqTxs`, then `serverReqTxIds`: the next txs, and more ids if the window has room.
+    async fn request_txs_and_ids(
+        channel: &mut MuxChannel,
+        window: &mut Window,
+        awaited: &mut VecDeque<Awaited>,
+    ) -> Result<(), ProtocolError> {
+        let txs: Vec<(u8, TxId)> =
+            std::iter::from_fn(|| window.available.pop_first().map(|(id, era)| (era, id)))
+                .take(MAX_TXS_PER_REQUEST)
+                .collect();
+        awaited.push_back(Awaited::Txs(txs.iter().map(|(_, id)| *id).collect()));
+        let request = encode_message(&TxSubmissionMessage::MsgRequestTxs(txs));
+        channel.send(request).await.map_err(ProtocolError::from)?;
+        Self::request_tx_ids(channel, window, awaited, false).await
+    }
+
+    /// Ask for as many ids as the window has room for, and acknowledge what is settled. With no
+    /// room nothing is sent, and the acknowledgement waits for the next request.
+    async fn request_tx_ids(
+        channel: &mut MuxChannel,
+        window: &mut Window,
+        awaited: &mut VecDeque<Awaited>,
+        blocking: bool,
+    ) -> Result<(), ProtocolError> {
+        let req_count = MAX_UNACKED
+            .saturating_sub(window.unacked.len() as u16)
+            .saturating_sub(window.ids_in_flight)
+            .min(MAX_TX_IDS_PER_REQUEST);
+        if req_count == 0 {
+            return Ok(());
+        }
+        let ack_count = std::mem::take(&mut window.to_ack);
+        tracing::debug!(
+            blocking,
+            ack_count,
+            req_count,
+            unacked = window.unacked.len(),
+            in_flight = awaited.len(),
+            "txsubmission2 server: sending MsgRequestTxIds"
+        );
+        window.ids_in_flight += req_count;
+        awaited.push_back(Awaited::TxIds {
+            blocking,
+            req_count,
+        });
+        let request = encode_message(&TxSubmissionMessage::MsgRequestTxIds {
+            blocking,
+            ack_count,
+            req_count,
+        });
+        channel.send(request).await.map_err(ProtocolError::from)
     }
 }
 
@@ -412,6 +494,35 @@ mod tests {
 
     fn padded(body: &[u8]) -> [u8; 32] {
         id_of(0, body).unwrap()
+    }
+
+    type Egress = mpsc::Receiver<(u16, crate::mux::Direction, Bytes)>;
+
+    async fn next(egress: &mut Egress) -> TxSubmissionMessage {
+        let (_, _, bytes) = egress.recv().await.expect("the server sends a message");
+        decode_message(&bytes).unwrap()
+    }
+
+    async fn send(ingress: &mpsc::Sender<Bytes>, message: TxSubmissionMessage) {
+        let bytes = Bytes::from(encode_message(&message));
+        ingress.send(bytes).await.expect("the server listens");
+    }
+
+    fn ids_request(blocking: bool, ack_count: u16, req_count: u16) -> TxSubmissionMessage {
+        TxSubmissionMessage::MsgRequestTxIds {
+            blocking,
+            ack_count,
+            req_count,
+        }
+    }
+
+    fn announce(ids: &[TxId]) -> TxSubmissionMessage {
+        let announced = ids.iter().map(|id| TxIdAndSize {
+            era_id: 6,
+            tx_id: *id,
+            size_in_bytes: 100,
+        });
+        TxSubmissionMessage::MsgReplyTxIds(announced.collect())
     }
 
     fn make_test_channel() -> (
@@ -463,9 +574,8 @@ mod tests {
     }
 
     /// `timeLimitsTxSubmission2` (ouroboros-network 2.1.1.0
-    /// `TxSubmission2/Codec.hs` L83-87): `StTxs` has 10 s, a blocking
-    /// `StTxIds` no limit. (A non-blocking request is never sent while
-    /// everything held is acknowledged at once.)
+    /// `TxSubmission2/Codec.hs` L83-87): `StTxs` and a non-blocking `StTxIds`
+    /// have 10 s, a blocking `StTxIds` no limit.
     #[tokio::test(start_paused = true)]
     async fn a_peer_that_withholds_requested_txs_is_given_10_seconds() {
         let ids = TxSubmissionMessage::MsgReplyTxIds(vec![TxIdAndSize {
@@ -474,8 +584,14 @@ mod tests {
             size_in_bytes: 2,
         }]);
         assert_eq!(
-            silence_after(vec![TxSubmissionMessage::MsgInit, ids]).await,
+            silence_after(vec![TxSubmissionMessage::MsgInit, ids.clone()]).await,
             Some(10)
+        );
+        let txs = TxSubmissionMessage::MsgReplyTxs(vec![(6, b"tx".to_vec())]);
+        assert_eq!(
+            silence_after(vec![TxSubmissionMessage::MsgInit, ids, txs]).await,
+            Some(10),
+            "the request for ids behind the one for txs"
         );
         assert_eq!(
             silence_after(vec![TxSubmissionMessage::MsgInit]).await,
@@ -581,13 +697,14 @@ mod tests {
         )]));
         ingress_tx.send(Bytes::from(reply_txs)).await.unwrap();
 
-        // Read next request (should have ack_count > 0)
-        let (_, _, req2) = egress_rx.recv().await.unwrap();
-        if let TxSubmissionMessage::MsgRequestTxIds { ack_count, .. } =
-            decode_message(&req2).unwrap()
-        {
-            assert!(ack_count > 0, "should acknowledge received tx IDs");
-        }
+        // The request for more ids was sent right behind the one for the tx.
+        assert_eq!(next(&mut egress_rx).await, ids_request(false, 0, 3));
+        send(&ingress_tx, announce(&[])).await;
+        assert_eq!(
+            next(&mut egress_rx).await,
+            ids_request(true, 1, 3),
+            "should acknowledge received tx IDs"
+        );
 
         // Send MsgDone
         ingress_tx
@@ -628,7 +745,7 @@ mod tests {
 
     #[tokio::test]
     async fn server_rejects_reply_exceeding_request() {
-        // Peer sends 11 tx IDs when only MAX_TX_IDS_PER_REQUEST (10) were requested.
+        // Peer sends 4 tx IDs when only MAX_TX_IDS_PER_REQUEST (3) were requested.
         let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
 
         let handle = tokio::spawn(async move {
@@ -650,8 +767,8 @@ mod tests {
         // Read first request
         let _ = egress_rx.recv().await.unwrap();
 
-        // Reply with 11 tx IDs (exceeds the 10 requested)
-        let too_many = make_tx_ids(11, 0xBB);
+        // Reply with 4 tx IDs (exceeds the 3 requested)
+        let too_many = make_tx_ids(4, 0xBB);
         let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(too_many));
         ingress_tx.send(Bytes::from(reply)).await.unwrap();
 
@@ -873,37 +990,22 @@ mod tests {
         // Read first request
         let _ = egress_rx.recv().await.unwrap();
 
-        // Reply with exactly 10 tx IDs (within bounds)
+        // Reply with exactly 3 tx IDs (within bounds)
         let ids = make_tx_ids(MAX_TX_IDS_PER_REQUEST as usize, 0xCC);
-        let reply = encode_message(&TxSubmissionMessage::MsgReplyTxIds(ids.clone()));
-        ingress_tx.send(Bytes::from(reply)).await.unwrap();
+        send(&ingress_tx, TxSubmissionMessage::MsgReplyTxIds(ids)).await;
 
-        // Read MsgRequestTxs
-        let (_, _, req_txs) = egress_rx.recv().await.unwrap();
-        let req = decode_message(&req_txs).unwrap();
-        let fetch_ids = match req {
-            TxSubmissionMessage::MsgRequestTxs(ref f) => f.clone(),
-            _ => panic!("expected MsgRequestTxs"),
-        };
-        assert_eq!(fetch_ids.len(), MAX_TX_IDS_PER_REQUEST as usize);
-
-        // Reply with tx bodies
-        let txs: Vec<(u8, Vec<u8>)> = fetch_ids
-            .iter()
-            .map(|(era, id)| (*era, id[..3].to_vec()))
-            .collect();
-        let reply_txs = encode_message(&TxSubmissionMessage::MsgReplyTxs(txs));
-        ingress_tx.send(Bytes::from(reply_txs)).await.unwrap();
-
-        // Read next request (should ack the 10 IDs)
-        let (_, _, req2) = egress_rx.recv().await.unwrap();
-        if let TxSubmissionMessage::MsgRequestTxIds { ack_count, .. } =
-            decode_message(&req2).unwrap()
-        {
-            assert_eq!(ack_count, MAX_TX_IDS_PER_REQUEST);
-        } else {
-            panic!("expected MsgRequestTxIds");
+        // Two requests for txs, each with one for ids behind it.
+        for count in [MAX_TXS_PER_REQUEST, 1] {
+            let TxSubmissionMessage::MsgRequestTxs(fetch_ids) = next(&mut egress_rx).await else {
+                panic!("expected MsgRequestTxs");
+            };
+            assert_eq!(fetch_ids.len(), count);
+            assert_eq!(next(&mut egress_rx).await, ids_request(false, 0, 3));
+            let txs = fetch_ids.iter().map(|(era, id)| (*era, id[..3].to_vec()));
+            send(&ingress_tx, TxSubmissionMessage::MsgReplyTxs(txs.collect())).await;
+            send(&ingress_tx, announce(&[])).await;
         }
+        assert_eq!(next(&mut egress_rx).await, ids_request(true, 3, 3));
 
         // Send MsgDone
         ingress_tx
@@ -965,6 +1067,7 @@ mod tests {
             decode_message(&req_txs).unwrap(),
             TxSubmissionMessage::MsgRequestTxs(_)
         ));
+        assert_eq!(next(&mut egress_rx).await, ids_request(false, 0, 3));
 
         let encode = |n: usize| {
             encode_message(&TxSubmissionMessage::MsgReplyTxs(vec![(
@@ -981,16 +1084,14 @@ mod tests {
         );
         ingress_tx.send(Bytes::from(reply_txs)).await.unwrap();
 
-        // An honest session goes on to ask for more ids; end it with MsgDone.
+        // An honest session goes on to ask for more ids; end it with MsgDone. The other one may
+        // have ended before this reply.
+        let _ = ingress_tx
+            .send(Bytes::from(encode_message(&announce(&[]))))
+            .await;
         if let Some((_, _, next)) = egress_rx.recv().await {
-            assert!(matches!(
-                decode_message(&next).unwrap(),
-                TxSubmissionMessage::MsgRequestTxIds { .. }
-            ));
-            ingress_tx
-                .send(Bytes::from(encode_message(&TxSubmissionMessage::MsgDone)))
-                .await
-                .unwrap();
+            assert_eq!(decode_message(&next).unwrap(), ids_request(true, 1, 3));
+            send(&ingress_tx, TxSubmissionMessage::MsgDone).await;
         }
         let result = handle.await.unwrap();
         (result, admitted.load(std::sync::atomic::Ordering::SeqCst))
@@ -1115,17 +1216,15 @@ mod tests {
             }
             other => panic!("expected MsgRequestTxs for the unknown id only, got {other:?}"),
         }
-        ingress_tx
-            .send(Bytes::from(encode_message(
-                &TxSubmissionMessage::MsgReplyTxs(vec![(6u8, vec![0x01])]),
-            )))
-            .await
-            .unwrap();
-        let (_, _, next) = egress_rx.recv().await.unwrap();
-        match decode_message(&next).unwrap() {
-            TxSubmissionMessage::MsgRequestTxIds { ack_count, .. } => assert_eq!(ack_count, 2),
-            other => panic!("expected MsgRequestTxIds acknowledging 2, got {other:?}"),
-        }
+        // The known id is acknowledged at once, the other one when its tx has been handled.
+        assert_eq!(next(&mut egress_rx).await, ids_request(false, 1, 3));
+        send(
+            &ingress_tx,
+            TxSubmissionMessage::MsgReplyTxs(vec![(6u8, vec![0x01])]),
+        )
+        .await;
+        send(&ingress_tx, announce(&[])).await;
+        assert_eq!(next(&mut egress_rx).await, ids_request(true, 1, 3));
         drop(ingress_tx);
         let _ = handle.await;
     }
@@ -1172,9 +1271,11 @@ mod tests {
         let _ = handle.await;
     }
 
-    /// Drive one session: announce `bodies` (ids computed from them), let the server request,
-    /// reply with `reply`, and return the admitted `(id, body)` list in admission order, the
-    /// ack count of the next `MsgRequestTxIds`, and the session result once ended.
+    /// Drive one session: announce `bodies` (ids computed from them) and answer every request
+    /// until the server blocks for new ids. A `MsgRequestTxs` is answered with the bodies of
+    /// `reply` that it asks for, in `reply`'s order, and with those that were never announced.
+    /// Returns the admitted `(id, body)` list in admission order, how many ids were
+    /// acknowledged, and the session result once ended.
     async fn session(
         bodies: &[&[u8]],
         reply: Vec<Vec<u8>>,
@@ -1199,66 +1300,75 @@ mod tests {
             )
             .await
         });
-        let send = |m: TxSubmissionMessage| {
-            let ingress_tx = ingress_tx.clone();
-            async move {
-                ingress_tx
-                    .send(Bytes::from(encode_message(&m)))
-                    .await
-                    .unwrap()
-            }
-        };
-        send(TxSubmissionMessage::MsgInit).await;
-        let _ = egress_rx.recv().await.unwrap();
-        send(TxSubmissionMessage::MsgReplyTxIds(
-            bodies
-                .iter()
-                .map(|b| TxIdAndSize {
-                    era_id: 6,
-                    tx_id: padded(b),
-                    size_in_bytes: 100,
-                })
-                .collect(),
-        ))
-        .await;
-        let (_, _, req) = egress_rx.recv().await.unwrap();
-        assert!(matches!(
-            decode_message(&req).unwrap(),
-            TxSubmissionMessage::MsgRequestTxs(_)
-        ));
-        send(TxSubmissionMessage::MsgReplyTxs(
-            reply.into_iter().map(|b| (6u8, b)).collect(),
-        ))
-        .await;
+        send(&ingress_tx, TxSubmissionMessage::MsgInit).await;
+        assert_eq!(next(&mut egress_rx).await, ids_request(true, 0, 3));
+        let ids: Vec<TxId> = bodies.iter().map(|b| padded(b)).collect();
+        send(&ingress_tx, announce(&ids)).await;
+        let mut acked = 0;
         let mut ack = None;
-        if let Some((_, _, next)) = egress_rx.recv().await {
-            if let TxSubmissionMessage::MsgRequestTxIds { ack_count, .. } =
-                decode_message(&next).unwrap()
+        while let Some((_, _, request)) = egress_rx.recv().await {
+            let answer = match decode_message(&request).unwrap() {
+                TxSubmissionMessage::MsgRequestTxs(requested) => {
+                    let asked = |body: &Vec<u8>| {
+                        let id = padded(body);
+                        requested.iter().any(|(_, r)| *r == id) || !ids.contains(&id)
+                    };
+                    TxSubmissionMessage::MsgReplyTxs(
+                        reply
+                            .iter()
+                            .filter(|body| asked(body))
+                            .map(|body| (6u8, body.clone()))
+                            .collect(),
+                    )
+                }
+                TxSubmissionMessage::MsgRequestTxIds {
+                    blocking,
+                    ack_count,
+                    ..
+                } => {
+                    acked += ack_count;
+                    if blocking {
+                        ack = Some(acked);
+                        TxSubmissionMessage::MsgDone
+                    } else {
+                        announce(&[])
+                    }
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            // Requests that were sent ahead can still be read after the server has ended.
+            if ingress_tx
+                .send(Bytes::from(encode_message(&answer)))
+                .await
+                .is_err()
             {
-                ack = Some(ack_count);
+                break;
             }
-            send(TxSubmissionMessage::MsgDone).await;
         }
         let result = handle.await.unwrap();
         let admitted = admitted.lock().unwrap().clone();
         (admitted, ack, result)
     }
 
-    /// A reply is matched to the requested ids by the id computed from each body: the first of
-    /// three omitted and the rest out of order, the two delivered are admitted under their own
-    /// ids, in announcement order, and all three are acknowledged.
+    /// A reply is matched to the requested ids by the id computed from each body: one of three
+    /// omitted, the two delivered are admitted under their own ids, in announcement order (not
+    /// in the ascending order they are requested in), and all three are acknowledged.
     #[tokio::test]
     async fn a_subset_reply_in_any_order_is_matched_by_computed_id() {
         let (a, b, c) = (vec![0x0A], vec![0x0B], vec![0x0C]);
         let (admitted, ack, result) =
-            session(&[&a, &b, &c], vec![c.clone(), b.clone()], id_of).await;
+            session(&[&c, &a, &b], vec![a.clone(), c.clone()], id_of).await;
         result.expect("no conviction");
         assert_eq!(ack, Some(3));
         assert_eq!(
             admitted,
-            vec![(padded(&b), b.clone()), (padded(&c), c.clone())],
+            vec![(padded(&c), c.clone()), (padded(&a), a.clone())],
             "announcement order, own ids"
         );
+        // Within one request the peer may answer in any order too.
+        let (admitted, _, result) = session(&[&a, &b], vec![b.clone(), a.clone()], id_of).await;
+        result.expect("no conviction");
+        assert_eq!(admitted, vec![(padded(&a), a), (padded(&b), b)]);
     }
 
     /// A reply with no body at all is legal (every requested tx left the peer's mempool).
@@ -1342,5 +1452,311 @@ mod tests {
             matches!(result, Err(ProtocolError::CborDecode { .. })),
             "{result:?}"
         );
+    }
+
+    /// The requests of V1 on the wire (`serverReqTxs`, `serverReqTxIds`): two txs at a time by
+    /// ascending id, and right behind them, with no reply yet, a non-blocking request for three
+    /// more ids. A tx whose predecessor has not come is neither admitted nor acknowledged.
+    #[tokio::test]
+    async fn txs_and_ids_are_requested_ahead_of_the_replies() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let admitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let admitted_cb = admitted.clone();
+        let server = tokio::spawn(async move {
+            let on_tx = move |_, id: TxId, _| {
+                admitted_cb.lock().unwrap().push(id[0]);
+                async { TxAdmission::Accepted }
+            };
+            TxSubmissionServer::run(&mut channel, |_| false, id_of, on_tx).await
+        });
+        let txs = |ids: &[u8]| {
+            TxSubmissionMessage::MsgReplyTxs(ids.iter().map(|id| (6, vec![*id])).collect())
+        };
+        let request = |ids: &[u8]| {
+            TxSubmissionMessage::MsgRequestTxs(ids.iter().map(|id| (6, padded(&[*id]))).collect())
+        };
+        send(&ingress_tx, TxSubmissionMessage::MsgInit).await;
+        assert_eq!(next(&mut egress_rx).await, ids_request(true, 0, 3));
+
+        let ids = [[3], [2], [1]].map(|id| padded(&id));
+        send(&ingress_tx, announce(&ids)).await;
+        assert_eq!(next(&mut egress_rx).await, request(&[1, 2]));
+        assert_eq!(next(&mut egress_rx).await, ids_request(false, 0, 3));
+        assert_eq!(next(&mut egress_rx).await, request(&[3]));
+        assert_eq!(next(&mut egress_rx).await, ids_request(false, 0, 3));
+
+        send(&ingress_tx, txs(&[1, 2])).await;
+        send(&ingress_tx, announce(&[padded(&[4])])).await;
+        assert_eq!(next(&mut egress_rx).await, request(&[4]));
+        assert!(admitted.lock().unwrap().is_empty(), "3 was announced first");
+        // Four ids unacknowledged and three in flight: room for three more.
+        assert_eq!(next(&mut egress_rx).await, ids_request(false, 0, 3));
+
+        send(&ingress_tx, txs(&[3])).await;
+        send(&ingress_tx, announce(&[padded(&[5])])).await;
+        assert_eq!(next(&mut egress_rx).await, request(&[5]));
+        assert_eq!(*admitted.lock().unwrap(), [3, 2, 1]);
+        assert_eq!(next(&mut egress_rx).await, ids_request(false, 3, 3));
+
+        for reply in [txs(&[4]), announce(&[]), txs(&[5]), announce(&[])] {
+            send(&ingress_tx, reply).await;
+        }
+        assert_eq!(next(&mut egress_rx).await, ids_request(true, 2, 3));
+        send(&ingress_tx, TxSubmissionMessage::MsgDone).await;
+        assert_eq!(server.await.unwrap().unwrap().txs_accepted, 5);
+        assert_eq!(*admitted.lock().unwrap(), [3, 2, 1, 4, 5]);
+    }
+
+    /// `MsgDone` is legal only in the blocking state.
+    #[tokio::test]
+    async fn done_in_reply_to_a_non_blocking_request_is_a_violation() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let server = tokio::spawn(async move {
+            let on_tx = |_, _, _| async { TxAdmission::Accepted };
+            TxSubmissionServer::run(&mut channel, |_| false, id_of, on_tx).await
+        });
+        send(&ingress_tx, TxSubmissionMessage::MsgInit).await;
+        next(&mut egress_rx).await;
+        send(&ingress_tx, announce(&[padded(&[1])])).await;
+        send(&ingress_tx, TxSubmissionMessage::MsgReplyTxs(vec![])).await;
+        send(&ingress_tx, TxSubmissionMessage::MsgDone).await;
+        assert!(matches!(
+            server.await.unwrap(),
+            Err(ProtocolError::StateViolation { .. })
+        ));
+    }
+
+    /// A peer with more txs than the window, checked as `txSubmissionOutbound` checks it
+    /// (`Outbound.hs` L113-122, L159-162, L185-186, L214-249): every tx is requested once and
+    /// admitted in announcement order, and the window stays used.
+    #[tokio::test]
+    async fn a_long_backlog_is_fetched_within_the_outbound_sides_rules() {
+        const TXS: u8 = 200;
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let admitted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let admitted_cb = admitted.clone();
+        let server = tokio::spawn(async move {
+            let on_tx = move |_, id: TxId, _| {
+                admitted_cb.lock().unwrap().push(id[1]);
+                async { TxAdmission::Accepted }
+            };
+            TxSubmissionServer::run(&mut channel, |_| false, id_of, on_tx).await
+        });
+        send(&ingress_tx, TxSubmissionMessage::MsgInit).await;
+        // Ids in no particular order: the first byte is a permutation of the place.
+        let mut backlog = (0..TXS).map(|n| vec![n.wrapping_mul(77), n]);
+        let mut unacked: VecDeque<TxId> = VecDeque::new();
+        let mut requested = std::collections::HashSet::new();
+        let mut most_ahead = 0;
+        let mut unanswered = VecDeque::new();
+        loop {
+            // Take everything the server has sent before answering the oldest request.
+            if unanswered.is_empty() {
+                unanswered.push_back(next(&mut egress_rx).await);
+            }
+            tokio::task::yield_now().await;
+            while let Ok((_, _, bytes)) = egress_rx.try_recv() {
+                unanswered.push_back(decode_message(&bytes).unwrap());
+            }
+            most_ahead = most_ahead.max(unanswered.len());
+            let answer = match unanswered.pop_front().unwrap() {
+                TxSubmissionMessage::MsgRequestTxIds {
+                    blocking,
+                    ack_count,
+                    req_count,
+                } => {
+                    assert!(usize::from(ack_count) <= unacked.len());
+                    unacked.drain(..usize::from(ack_count));
+                    assert!(unacked.len() + usize::from(req_count) <= 10);
+                    assert!(req_count > 0);
+                    assert_eq!(blocking, unacked.is_empty());
+                    let ids: Vec<TxId> = backlog
+                        .by_ref()
+                        .take(usize::from(req_count))
+                        .map(|body| padded(&body))
+                        .collect();
+                    if blocking && ids.is_empty() {
+                        break;
+                    }
+                    unacked.extend(&ids);
+                    announce(&ids)
+                }
+                TxSubmissionMessage::MsgRequestTxs(txs) => {
+                    assert!((1..=2).contains(&txs.len()));
+                    for (_, id) in &txs {
+                        assert!(unacked.contains(id), "unavailable");
+                        assert!(requested.insert(*id), "requested twice");
+                    }
+                    TxSubmissionMessage::MsgReplyTxs(
+                        txs.iter().map(|(_, id)| (6, id[..2].to_vec())).collect(),
+                    )
+                }
+                other => panic!("unexpected {other:?}"),
+            };
+            send(&ingress_tx, answer).await;
+        }
+        send(&ingress_tx, TxSubmissionMessage::MsgDone).await;
+        assert_eq!(server.await.unwrap().unwrap().txs_accepted, u64::from(TXS));
+        assert!(admitted.lock().unwrap().iter().copied().eq(0..TXS));
+        assert!(most_ahead >= 4, "at most {most_ahead} requests in flight");
+    }
+
+    fn window_after(announcements: &[(&[u8], &[u8])]) -> Window {
+        let mut window = Window::default();
+        for (ids, known) in announcements {
+            let ids = ids.iter().map(|id| TxIdAndSize {
+                era_id: 6,
+                tx_id: padded(&[*id]),
+                size_in_bytes: 1,
+            });
+            window.announced(&ids.collect::<Vec<_>>(), |id| known.contains(&id[0]));
+        }
+        window
+    }
+
+    fn delivery(ids: &[u8]) -> HashMap<TxId, (u8, Vec<u8>)> {
+        let txs = ids.iter().map(|id| (padded(&[*id]), (6, vec![*id])));
+        txs.collect()
+    }
+
+    /// An id announced again while it is unacknowledged is requested once, admitted at its
+    /// first place and acknowledged at both (`live`, `V1.hs` `handleReply`).
+    #[test]
+    fn a_repeated_announcement_is_settled_again_without_a_second_tx() {
+        let mut window = window_after(&[(&[1, 2], &[]), (&[1], &[])]);
+        assert_eq!(window.available.len(), 2);
+        let (ready, settled) = window.delivered(&[padded(&[1])], delivery(&[1]));
+        assert_eq!((ready.len(), settled), (1, 1));
+        assert_eq!(window.buffered.get(&padded(&[1])), Some(&None));
+        let (ready, settled) = window.delivered(&[padded(&[2])], delivery(&[2]));
+        let ids: Vec<u8> = ready.iter().map(|(id, ..)| id[0]).collect();
+        assert_eq!((ids, settled), (vec![2], 2), "the repeat has no tx");
+        assert!(window.unacked.is_empty() && window.buffered.is_empty());
+    }
+
+    /// Known ids are settled in order only: one behind an unsettled id waits with it.
+    #[test]
+    fn a_known_id_is_acknowledged_once_the_ids_before_it_are_settled() {
+        let mut window = window_after(&[(&[9, 1, 8], &[8, 9])]);
+        assert_eq!(window.to_ack, 1);
+        assert_eq!(window.unacked.len(), 2);
+        let (ready, settled) = window.delivered(&[padded(&[1])], HashMap::new());
+        assert_eq!((ready.len(), settled), (0, 2), "left out by the peer");
+        assert!(window.buffered.is_empty());
+    }
+
+    /// An id that is announced again when the mempool has the tx is acknowledged at both
+    /// places and not requested any more: the peer has forgotten it by then.
+    #[test]
+    fn a_repeated_id_the_mempool_has_got_meanwhile_is_not_requested() {
+        let window = window_after(&[(&[1, 2], &[]), (&[1], &[1])]);
+        assert_eq!((window.to_ack, window.unacked.len()), (1, 2));
+        let available: Vec<u8> = window.available.keys().map(|id| id[0]).collect();
+        assert_eq!(available, [2]);
+    }
+
+    /// Repeated ids and ids the mempool has or gets meanwhile, against the rules of the outbound
+    /// side (`Outbound.hs`): never more acknowledged than announced, at most 10 unacknowledged,
+    /// and a tx only requested for an id that is unacknowledged and not requested yet. Every
+    /// session comes to an end with everything acknowledged.
+    #[test]
+    fn repeated_and_known_ids_stay_within_the_outbound_sides_rules() {
+        // A small generator (xorshift), the same sessions in every run.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        let mut forgotten_meanwhile = 0;
+        for session in 0..8_000 {
+            let mut window = Window::default();
+            let mut mempool = std::collections::HashSet::new();
+            // The outbound side's own record.
+            let mut unacked: VecDeque<TxId> = VecDeque::new();
+            // The places in it that were requested.
+            let mut asked: Vec<usize> = Vec::new();
+            // Txs requested and not yet answered, oldest first.
+            let mut requests: VecDeque<Vec<TxId>> = VecDeque::new();
+            for step in 0..400 {
+                let ending = step >= 100;
+                if below(4) == 0 {
+                    // From another peer. Six ids only, so that they repeat.
+                    let id = padded(&[below(6) as u8]);
+                    if window.available.contains_key(&id) {
+                        forgotten_meanwhile += 1;
+                    }
+                    mempool.insert(id);
+                }
+                if below(6) == 0 {
+                    mempool.clear();
+                }
+                match below(3) {
+                    0 => {
+                        // `MsgRequestTxIds` and its reply.
+                        assert!(usize::from(window.to_ack) <= unacked.len(), "{session}");
+                        let acked = usize::from(std::mem::take(&mut window.to_ack));
+                        unacked.drain(..acked);
+                        asked.retain(|place| *place >= acked);
+                        asked.iter_mut().for_each(|place| *place -= acked);
+                        let room = 10 - unacked.len() as u64;
+                        let count = if ending { 0 } else { below(room.min(3) + 1) };
+                        let ids: Vec<TxIdAndSize> = (0..count)
+                            .map(|_| TxIdAndSize {
+                                era_id: 6,
+                                tx_id: padded(&[below(6) as u8]),
+                                size_in_bytes: 1,
+                            })
+                            .collect();
+                        unacked.extend(ids.iter().map(|id| id.tx_id));
+                        window.announced(&ids, |id| mempool.contains(id));
+                    }
+                    1 => {
+                        // `MsgRequestTxs`, of at most two.
+                        let txs: Vec<TxId> = window.available.keys().take(2).copied().collect();
+                        for id in &txs {
+                            // `lookupTxIds`: each place can be requested once.
+                            let place = (0..unacked.len())
+                                .find(|place| unacked[*place] == *id && !asked.contains(place));
+                            asked.push(place.unwrap_or_else(|| {
+                                panic!("{session}: requested, and unavailable or a duplicate")
+                            }));
+                            window.available.remove(id);
+                        }
+                        if !txs.is_empty() {
+                            requests.push_back(txs);
+                        }
+                    }
+                    _ => {
+                        // `MsgReplyTxs`, some of them left out.
+                        if let Some(txs) = requests.pop_front() {
+                            let sent: Vec<u8> = txs.iter().map(|id| id[0]).collect();
+                            let sent: Vec<u8> = sent.into_iter().filter(|_| below(4) > 0).collect();
+                            let (ready, settled) = window.delivered(&txs, delivery(&sent));
+                            mempool.extend(ready.iter().map(|(id, ..)| *id));
+                            window.to_ack += settled;
+                        }
+                    }
+                }
+            }
+            assert_eq!(usize::from(window.to_ack), unacked.len(), "{session}");
+            assert!(window.unacked.is_empty() && window.buffered.is_empty());
+            assert!(window.available.is_empty() && requests.is_empty());
+        }
+        assert!(
+            forgotten_meanwhile > 100,
+            "the case came up {forgotten_meanwhile} times"
+        );
+    }
+
+    /// A tx whose id was acknowledged before it came is not kept.
+    #[test]
+    fn a_tx_that_nothing_waits_for_is_not_kept() {
+        let mut window = window_after(&[(&[1], &[]), (&[1], &[1])]);
+        assert_eq!((window.to_ack, window.unacked.len()), (2, 0));
+        let (ready, settled) = window.delivered(&[padded(&[1])], delivery(&[1]));
+        assert_eq!((ready.len(), settled), (0, 0));
+        assert!(window.buffered.is_empty());
     }
 }

@@ -230,14 +230,33 @@ async fn a_batch_stops_at_the_tx_that_exceeds_the_hard_timeout() {
             .collect(),
     ))
     .await;
-    assert!(matches!(
-        next_message(&mut egress).await,
-        Some(TxSubmissionMessage::MsgRequestTxs(_))
-    ));
-    send(TxSubmissionMessage::MsgReplyTxs(
-        txs.iter().map(|t| (CONWAY as u8, t.clone())).collect(),
-    ))
-    .await;
+    // The three txs are asked for in two requests, each with one for more ids behind it.
+    let mut replies = Vec::new();
+    for _ in 0..2 {
+        let Some(TxSubmissionMessage::MsgRequestTxs(asked)) = next_message(&mut egress).await
+        else {
+            panic!("expected MsgRequestTxs");
+        };
+        assert!(matches!(
+            next_message(&mut egress).await,
+            Some(TxSubmissionMessage::MsgRequestTxIds {
+                blocking: false,
+                ..
+            })
+        ));
+        let named = |id: &dugite_primitives::hash::Hash32| {
+            asked.iter().any(|(_, asked)| asked == id.as_bytes())
+        };
+        let bodies = txs.iter().zip(&ids).filter(|(_, id)| named(id));
+        replies.push(TxSubmissionMessage::MsgReplyTxs(
+            bodies.map(|(t, _)| (CONWAY as u8, t.clone())).collect(),
+        ));
+        replies.push(TxSubmissionMessage::MsgReplyTxIds(vec![]));
+    }
+    for reply in replies {
+        // The connection may end before the last one.
+        let _ = ingress.send(Bytes::from(encode_message(&reply))).await;
+    }
 
     let ended = tokio::time::timeout(Duration::from_secs(30), server)
         .await
