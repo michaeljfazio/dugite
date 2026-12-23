@@ -55,6 +55,8 @@ use std::sync::Arc;
 
 use imbl::HashMap as ImblHashMap;
 
+use dugite_consensus::forecast::OutsideForecastRange;
+use dugite_ledger::state::header_state::HeaderClock;
 use dugite_ledger::state::substates::{ConsensusSubState, EpochSubState};
 use dugite_ledger::LedgerState;
 use dugite_primitives::block::Tip;
@@ -160,6 +162,8 @@ pub struct LedgerView {
     pub byron_epoch_length: u64,
     /// Shelley+ epoch length in slots.
     pub epoch_length: u64,
+    /// The slot arithmetic of a header check, with the forecast range.
+    pub clock: HeaderClock,
     /// Slot configuration (POSIX time of slot 0, slot length).
     /// Used by metrics + N2C tip-age conversion.
     pub slot_config: dugite_ledger::plutus::SlotConfig,
@@ -205,6 +209,7 @@ impl LedgerView {
             shelley_transition_epoch: ls.shelley_transition_epoch,
             byron_epoch_length: ls.byron_epoch_length,
             epoch_length: ls.epoch_length,
+            clock: HeaderClock::of(ls),
             slot_config: ls.slot_config,
         }
     }
@@ -213,6 +218,23 @@ impl LedgerView {
     #[allow(dead_code)] // wired by call-site migration follow-ups
     pub fn tip_slot(&self) -> u64 {
         self.last_applied_slot.map(|s| s.0).unwrap_or(0)
+    }
+
+    /// Whether a ledger whose tip is in slot `at` can forecast to `slot`.
+    pub fn forecast_for(
+        &self,
+        at: Option<SlotNo>,
+        slot: SlotNo,
+    ) -> Result<(), OutsideForecastRange> {
+        let max_for = SlotNo(self.clock.forecast_end(at, slot));
+        if slot < max_for {
+            return Ok(());
+        }
+        Err(OutsideForecastRange {
+            at,
+            max_for,
+            requested: slot,
+        })
     }
 
     /// Epoch containing `slot`. Mirrors `LedgerState::epoch_of_slot` exactly —

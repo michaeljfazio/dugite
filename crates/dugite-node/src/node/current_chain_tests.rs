@@ -47,6 +47,16 @@ impl Us {
         assert_eq!(self.tip().await, hash(0, len));
     }
 
+    /// Our own chain takes over the peer's blocks after `from` up to `to`. `chain` has
+    /// the hashes from block 100 on.
+    async fn follow_with(&mut self, chain: &[Hash32], from: u64, to: u64) {
+        let at = |n: u64| chain[(n - 100) as usize];
+        for n in from + 1..=to {
+            self.store(n, at(n), at(n - 1)).await;
+        }
+        assert_eq!(self.tip().await, at(to));
+    }
+
     /// Switch to a chain that leaves ours after block `fork`: its blocks up to `len`.
     async fn switch(&mut self, fork: u64, len: u64) {
         let on = |n| hash(if n > fork { 7 } else { 0 }, n);
@@ -724,8 +734,12 @@ async fn a_header_that_waits_has_the_jumpers_follow() {
     jumper.found(ours(100), ours(100)).await;
     assert_eq!(jumper.offer().await, [ours(100)]);
     jumper.found(ours(100), ours(100)).await;
-    let last = dynamo.headers(100, LAST, hash(0, 100)).await;
-    let last = *last.as_bytes();
+    let mut chain = vec![hash(0, 100)];
+    for n in 101..=LAST {
+        let parent = *chain.last().unwrap();
+        chain.push(dynamo.headers(n - 1, n, parent).await);
+    }
+    let last = *chain.last().unwrap().as_bytes();
     assert!(jumper.is_silent().await, "no jump is due");
     let waits = dynamo
         .header_in_slot(LAST + 1, LAST + RANGE, Some(last))
@@ -746,8 +760,10 @@ async fn a_header_that_waits_has_the_jumpers_follow() {
     assert_eq!(shared.prefix.last().map(|p| p.hash), Some(last));
 
     // As far as our ledger could go without the jump, and as far as it can now.
+    us.follow_with(&chain, 100, 100 + K).await;
     ledger_moved_to(&us.lc, 100 + K);
     assert!(dynamo.is_silent().await, "the header still waits");
+    us.follow_with(&chain, 100 + K, LAST).await;
     ledger_moved_to(&us.lc, LAST);
     dynamo.requested().await;
     let its_head = us.candidate().head();
@@ -850,14 +866,23 @@ async fn the_header_list_of_a_peer_on_a_fork_starts_before_our_last_k_blocks() {
 }
 
 /// The most that a peer can have us hold: a header in every slot, from the block
-/// before our last k to the end of the forecast range of our tip.
+/// before our last k to the end of the forecast range of our tip, which is on its chain.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_longest_list_has_a_header_in_every_slot_up_to_the_forecast_range() {
     const RANGE: u64 = 150;
     assert_eq!(std::mem::size_of::<FragEntry>(), 48);
-    let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), RANGE);
-    let mut peer = us.follow_from(100 - K).await;
-    let last = peer.headers(100 - K, 100 + RANGE, hash(0, 100 - K)).await;
+    const START: u64 = 100 - K;
+    let mut us = Us::with_forecast_range(START, 0, (START, hash(0, START)), RANGE);
+    let mut peer = us.follow_from(START).await;
+    let mut last = hash(0, START);
+    for n in START + 1..=100 {
+        let parent = last;
+        last = peer.headers(n - 1, n, parent).await;
+        us.store(n, last, parent).await;
+    }
+    assert_eq!(us.tip().await, last);
+    ledger_moved_to(&us.lc, 100);
+    let last = peer.headers(100, 100 + RANGE, last).await;
     peer.header(101 + RANGE, Some(*last.as_bytes())).await;
     assert!(us.goes_on().await);
     assert!(peer.is_silent().await);

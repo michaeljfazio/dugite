@@ -97,7 +97,8 @@ impl Us {
         Self::with_forecast_range(len, immutable, ledger_tip, 129_600)
     }
 
-    /// As [`Self::new`], with a stability window (3k/f) of `range` slots.
+    /// As [`Self::new`], with a stability window (3k/f) of `range` slots, on a chain
+    /// without a Byron era: from a tip in Byron the forecast range is 2k.
     pub(super) fn with_forecast_range(
         len: u64,
         immutable: u64,
@@ -120,6 +121,7 @@ impl Us {
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
+        ledger.shelley_transition_epoch = 0;
         ledger.stability_window_3kf = range;
         if ledger_tip.0 > 0 {
             ledger.tip = Tip {
