@@ -205,10 +205,10 @@ per-protocol sections below give the upstream number.
 | PeerSharing | requests **8** peers per round, max **2** requests in flight globally; decode cap 255 addresses; non-routable addresses (RFC1918, CGNAT 100.64/10, loopback, link-local, IPv6 ULA) filtered on both sides | `protocol/peersharing/`, `node/connection_lifecycle.rs` |
 | Mux SDU payload read timeout | 30 s after a header arrives (header wait is deliberately unbounded) | `mux/ingress.rs` |
 | Inbound connection idle timeout | 300 s | `connection/manager.rs` |
-| Ingress byte limits | as Haskell for N2N, except the BlockFetch client's 48 MiB; N2C channels 1 MiB; see [Ingress Queue Limits](#ingress-queue-limits) | `node/peer_connection.rs`, `node/mod.rs` |
+| Ingress byte limits | as Haskell for N2N, except the BlockFetch client's 48 MiB; N2C as Haskell for the client, 1 MiB for the server; see [Ingress Queue Limits](#ingress-queue-limits) | `node/peer_connection.rs`, `node/mod.rs` |
 | Message byte limits | as Haskell's per-state limits for N2N, checked while a message arrives; N2C has none in Haskell, dugite's 1 MiB ingress limit bounds the message | `protocol/mod.rs` |
 | Mux boundary walk CBOR nesting depth cap | 64 (the mux sees tag-24 byte envelopes, not the nesting of the transactions and blocks inside them; the typed decoders have no depth limit, as in Haskell) | `codec.rs` |
-| LocalStateQuery query blob cap | 4 KB | `protocol/local_state_query/server.rs` |
+| LocalStateQuery query blob cap | 256 KiB; none in Haskell | `protocol/local_state_query/server.rs` |
 
 ### Ingress Queue Limits
 
