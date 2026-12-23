@@ -2746,6 +2746,26 @@ impl VolatileDB {
     /// ImmutableDB has passed it. "Before" and not "at", because a Byron EBB
     /// shares its slot with the block that follows it.
     ///
+    /// # How many fork blocks can there be
+    ///
+    /// There is no limit by number or by size, here or in Haskell: a block stays
+    /// until the ImmutableDB tip has passed its slot, however many there are. All of
+    /// them are in memory, whole. What limits them is outside this type:
+    ///
+    /// * BlockFetch asks only for a chain that chain selection would prefer over ours
+    ///   and that leaves it at most k blocks from its tip, so a fork block was on a
+    ///   better chain than ours when it was asked for. A second block of the same
+    ///   issuer for the same slot is no better than the first, unless its operational
+    ///   certificate has a higher number.
+    /// * A block at or below the block number of the ImmutableDB tip is not stored.
+    /// * The tip moves with the copies to the ImmutableDB, which keep the newest
+    ///   `DUGITE_VOLATILE_RETAIN` blocks of the selected chain back (10,000, or k if
+    ///   that is more). A fork block is deleted 60 to 70 seconds after the copy that
+    ///   passes it. While our chain does not grow, nothing is copied or deleted.
+    ///
+    /// Haskell deletes whole files of up to 1,000 blocks, and never the one it writes
+    /// to (`garbageCollectImpl`, `VolatileDB/Impl.hs`). Here each block goes alone.
+    ///
     /// The WAL keeps the entries until they take up the slack above the blocks
     /// that are left. If they are replayed first,
     /// [`Self::prune_unreachable_from`] drops them at open.
