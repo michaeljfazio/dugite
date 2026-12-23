@@ -2450,6 +2450,11 @@ impl LedgerState {
                 &state.gov,
             )?;
         }
+        // And the parameters it leads to must be the ones the snapshot forecasts.
+        governance::check_imported_forecast(
+            &state.gov.governance.future_pparams,
+            state.gov.governance.ratify_plan(),
+        )?;
         Ok(state)
     }
 

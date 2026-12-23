@@ -1445,14 +1445,7 @@ pub(crate) fn check_imported_plan_outcome(
     expected.active_slots_coeff = epochs.protocol_params.active_slots_coeff.clone();
     if epochs.protocol_params != expected {
         // Name the fields that differ, so a failure is actionable.
-        let live = format!("{:?}", epochs.protocol_params);
-        let want = format!("{expected:?}");
-        let differing: Vec<String> = live
-            .split(", ")
-            .zip(want.split(", "))
-            .filter(|(a, b)| a != b)
-            .map(|(a, b)| format!("{a} vs {b}"))
-            .collect();
+        let differing = differing_params(&epochs.protocol_params, &expected);
         problems.push(format!("protocol parameters ({})", differing.join("; ")));
     }
     if problems.is_empty() {
@@ -1464,6 +1457,66 @@ pub(crate) fn check_imported_plan_outcome(
             problems.join(", ")
         ))
     }
+}
+
+/// The parameters in which `a` and `b` differ, each as `name: value vs name: value`.
+fn differing_params(a: &ProtocolParameters, b: &ProtocolParameters) -> Vec<String> {
+    // The fields alone, without the type's name and braces around them.
+    let fields = |pp: &ProtocolParameters| {
+        let text = format!("{pp:?}");
+        let text = text.strip_prefix("ProtocolParameters { ").unwrap_or(&text);
+        text.strip_suffix(" }").unwrap_or(text).to_owned()
+    };
+    let (a, b) = (fields(a), fields(b));
+    a.split(", ")
+        .zip(b.split(", "))
+        .filter(|(a, b)| a != b)
+        .map(|(a, b)| format!("{a} vs {b}"))
+        .collect()
+}
+
+/// Refuse an import whose two statements about the next epoch disagree: the forecast
+/// (`cgsFuturePParams`), which the forger, the header check and the era check read, and
+/// the plan of the DRep pulser, which the next boundary applies.
+///
+/// cardano-node only ever copies the forecast from the plan (cardano-ledger 95b369053fd3,
+/// `Conway/Governance.hs` L303-327 `predictFuturePParams`): the plan's `ensCurPParams` if
+/// it enacts a parameter change or a hard fork, else `Nothing`.
+///
+/// - `Potential Nothing` goes with any plan. EPOCH writes it (`Conway/Rules/Epoch.hs`
+///   L329), and it stays until the epoch's second block (`Conway/Rules/NewEpoch.hs` L166).
+/// - `NoPParamsUpdate` beside a plan with a change takes an epoch whose second block comes
+///   after the voting deadline, as TICK settles the forecast before NEWEPOCH predicts it.
+///   cardano-node then keeps the old parameters (`nextEpochPParams`), where this node
+///   applies the plan, so that state is refused too.
+pub(crate) fn check_imported_forecast(
+    forecast: &FuturePParams,
+    plan: Option<&PulsedRatifyState>,
+) -> Result<(), String> {
+    let planned = plan
+        .filter(|p| p.has_pparams_changes)
+        .map(|p| &p.cur_pparams);
+    let (kind, forecast) = match forecast {
+        FuturePParams::PotentialPParamsUpdate(None) => return Ok(()),
+        FuturePParams::NoPParamsUpdate => ("no change of the protocol parameters", None),
+        FuturePParams::PotentialPParamsUpdate(Some(pp)) => ("a potential change", Some(&**pp)),
+        FuturePParams::DefinitePParamsUpdate(pp) => ("a definite change", Some(&**pp)),
+    };
+    let plan_says = match (forecast, planned) {
+        (None, None) => return Ok(()),
+        (Some(f), Some(p)) if f == p => return Ok(()),
+        (Some(f), Some(p)) => format!(
+            "enacts other parameters (first difference, forecast vs plan: {})",
+            differing_params(f, p).first().map_or("unnamed", |d| d)
+        ),
+        (Some(_), None) => "enacts no parameter change and no hard fork".into(),
+        (None, Some(_)) => "enacts a parameter change or a hard fork".into(),
+    };
+    Err(format!(
+        "the snapshot contradicts itself about the next epoch: its forecast (futurePParams) is \
+         {kind}, but the plan of its DRep pulser {plan_says}. The snapshot is damaged or was \
+         read wrongly; import another one"
+    ))
 }
 
 /// Apply a completed pulser's `RatifyState`, as Haskell's EPOCH rule does.

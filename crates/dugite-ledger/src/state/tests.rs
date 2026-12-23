@@ -23538,6 +23538,8 @@ mod gov_import {
             dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(pv10(), pv10());
         hs.epoch = EpochNo(E);
         hs.new_epoch_state.epoch = EpochNo(E);
+        // `Potential Nothing`, as a boundary leaves it: it goes with any plan.
+        hs.new_epoch_state.gov_state.future_pparams_tag = 2;
         hs
     }
 
@@ -23612,6 +23614,30 @@ mod gov_import {
             rs_expired: vec![],
             rs_delayed: false,
         }
+    }
+
+    /// A pulser whose plan enacts one hard fork, to protocol version 11.0.
+    fn pulser_enacting_hard_fork() -> HaskellDRepPulsingState {
+        let mut pulser = pulser_enacting_param_change(44);
+        let mut fork = param_change_gas(0xA2, 44);
+        fork.procedure.gov_action = GovAction::HardForkInitiation {
+            prev_action_id: None,
+            protocol_version: (11, 0),
+        };
+        let mut post = pv10();
+        post.protocol_version_major = 11;
+        post.protocol_version_minor = 0;
+        pulser.rs_enact_state = enact_state(
+            post,
+            None,
+            HaskellGovRoots {
+                hard_fork: Some(gid(0xA2)),
+                ..Default::default()
+            },
+        );
+        pulser.ps_proposals = vec![fork.clone()];
+        pulser.rs_enacted = vec![fork];
+        pulser
     }
 
     /// Import `hs`, then cross the epoch boundary through `apply_block`.
@@ -23808,12 +23834,13 @@ mod gov_import {
     /// term) sees a pending change that is already known.
     #[test]
     fn the_three_future_pparams_arms_survive_the_import() {
-        let mut next = pv10();
-        next.protocol_version_major = 11;
-        next.max_block_body_size = 99_999;
+        // The plan next to a change has the same parameters: a hard fork to 11.0.
+        let next = pulser_enacting_hard_fork().rs_enact_state.cur_pparams;
 
         let import = |tag: u8, pp: Option<ProtocolParameters>| {
             let mut hs = base_hs();
+            hs.new_epoch_state.gov_state.drep_pulsing =
+                pp.is_some().then(pulser_enacting_hard_fork);
             hs.new_epoch_state.gov_state.future_pparams_tag = tag;
             hs.new_epoch_state.gov_state.future_pparams = pp;
             LedgerState::from_haskell_snapshot(&hs)
@@ -23858,9 +23885,11 @@ mod gov_import {
     #[test]
     fn the_active_slot_coefficient_reaches_the_future_and_pulser_parameters() {
         let mut hs = base_hs();
+        let pulser = pulser_enacting_param_change(5);
         hs.new_epoch_state.gov_state.future_pparams_tag = 1;
-        hs.new_epoch_state.gov_state.future_pparams = Some(pv10());
-        hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser_enacting_param_change(5));
+        hs.new_epoch_state.gov_state.future_pparams =
+            Some(pulser.rs_enact_state.cur_pparams.clone());
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser);
         let mut state = LedgerState::from_haskell_snapshot(&hs);
         let quarter = dugite_primitives::transaction::Rational {
             numerator: 1,
@@ -24174,6 +24203,97 @@ mod gov_import {
         hs.new_epoch_state.gov_state.drep_pulsing = Some(p);
         let e = LedgerState::try_from_haskell_snapshot(&hs).unwrap_err();
         assert!(e.contains("committee threshold"), "{e}");
+    }
+
+    /// The forecast (`cgsFuturePParams`) and the pulser's plan speak of the same next
+    /// epoch. An import in which they disagree is refused; one in which cardano-node can
+    /// leave them is not.
+    #[test]
+    fn an_import_whose_forecast_disagrees_with_its_plan_is_refused() {
+        let import = |tag: u8, forecast: Option<ProtocolParameters>, plan| {
+            let mut hs = base_hs();
+            hs.new_epoch_state.gov_state.future_pparams_tag = tag;
+            hs.new_epoch_state.gov_state.future_pparams = forecast;
+            hs.new_epoch_state.gov_state.drep_pulsing = plan;
+            LedgerState::try_from_haskell_snapshot(&hs).map(|_| ())
+        };
+        let change = || Some(pulser_enacting_param_change(4321));
+        let planned = |fee: u64| {
+            let mut pp = pv10();
+            pp.min_fee_a = fee;
+            Some(pp)
+        };
+        // A plan that enacts nothing.
+        let quiet = || {
+            hs_with_committee(None)
+                .new_epoch_state
+                .gov_state
+                .drep_pulsing
+        };
+
+        assert_eq!(import(0, None, quiet()), Ok(()));
+        assert_eq!(import(0, None, None), Ok(()));
+        assert_eq!(import(1, planned(4321), change()), Ok(()));
+        assert_eq!(import(2, planned(4321), change()), Ok(()));
+        // Between a boundary and the epoch's second block.
+        assert_eq!(import(2, None, change()), Ok(()));
+        assert_eq!(import(2, None, quiet()), Ok(()));
+
+        for (tag, forecast, plan, says) in [
+            (
+                1,
+                planned(4321),
+                quiet(),
+                ["a definite change", "enacts no"],
+            ),
+            (
+                2,
+                planned(4321),
+                quiet(),
+                ["a potential change", "enacts no"],
+            ),
+            (1, planned(4321), None, ["a definite change", "enacts no"]),
+            (
+                1,
+                planned(4322),
+                change(),
+                ["a definite change", "min_fee_a: 4322 vs min_fee_a: 4321"],
+            ),
+            (
+                2,
+                planned(4322),
+                change(),
+                ["a potential change", "min_fee_a: 4322 vs min_fee_a: 4321"],
+            ),
+            (
+                0,
+                None,
+                change(),
+                ["no change", "enacts a parameter change or a hard fork"],
+            ),
+        ] {
+            let e = import(tag, forecast, plan).unwrap_err();
+            assert!(says.iter().all(|s| e.contains(s)), "{says:?}: {e}");
+            assert!(e.contains("import another one"), "{e}");
+        }
+    }
+
+    /// The governance state that cardano-node 11 wrote on preview in epoch 1259.
+    #[test]
+    fn the_forecast_and_the_plan_of_a_real_snapshot_agree() {
+        let data = include_bytes!(
+            "../../../dugite-serialization/test_fixtures/preview_govstate_e1259_node_bytes.cbor"
+        );
+        let (gov, _) = dugite_serialization::haskell_snapshot::decode_govstate(data).unwrap();
+        let mut hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+            gov.cur_pparams.clone(),
+            gov.prev_pparams.clone(),
+        );
+        hs.epoch = EpochNo(1259);
+        hs.new_epoch_state.epoch = EpochNo(1259);
+        hs.new_epoch_state.gov_state = gov;
+        assert!(hs.new_epoch_state.gov_state.drep_pulsing.is_some());
+        LedgerState::try_from_haskell_snapshot(&hs).expect("a real snapshot imports");
     }
 
     /// An enacted id that is in neither the pulser's proposal set nor the live
