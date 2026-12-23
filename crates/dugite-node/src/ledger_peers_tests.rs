@@ -1057,6 +1057,14 @@ fn stakes_are_read_as_aesons_rational() {
         ok("1e1024"),
         BigRational::from_integer(num_traits::pow(BigInt::from(10), 1024))
     );
+    // No bound but the exponent: 1200 digits, and the same with a fraction part.
+    let long = "1".repeat(1200);
+    assert_eq!(
+        ok(&format!(
+            r#"{{ "numerator": {long}, "denominator": {long}.0 }}"#
+        )),
+        ratio(1, 1)
+    );
     // `10e1024` is 10 × 10^1024: exponent 1024, accepted.
     assert!(stake("10e1024").is_ok());
     assert!(stake("1e-1024").is_ok());

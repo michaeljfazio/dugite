@@ -392,7 +392,8 @@ fn json_integer(raw: &serde_json::value::RawValue) -> Option<BigInt> {
     if e > 1024 {
         return None;
     }
-    scientific_integer((c, e), 1100)
+    // The exponent is the only bound: a number written out in full may be longer.
+    scientific_integer((c, e), u64::MAX)
 }
 
 /// A stake: aeson's `FromJSON Rational`, read from the number's TEXT (going
