@@ -202,7 +202,28 @@ fn query_ref_script_size_counts_the_native_scripts_original_bytes() {
         ],
     );
     // The real script a5dd2449… is 5126 bytes as written on chain.
-    assert_eq!(stdout.trim(), "5126");
+    // cardano-cli 11.7.0.0 prints this sentence, without a line end.
+    assert_eq!(stdout, "Reference inputs scripts size is 5126 bytes.");
+}
+
+/// The tokens of an output are printed as cardano-cli 11.7.0.0 prints them for this reply: in the
+/// text form, `5000000 lovelace + 9 4444.. + 7 4444...aa`. They used to be left out.
+#[test]
+fn query_utxo_prints_the_tokens_of_an_output() {
+    let policy = "44".repeat(28);
+    // `{[0202.., 2]: {0: address, 1: [5000000, {policy: {"": 9, aa: 7}}]}}`
+    let reply = format!(
+        "820481a1825820{}02a200581d60{}01821a004c4b40a1581c{policy}a2400941aa07",
+        "02".repeat(32),
+        "33".repeat(28)
+    );
+    let tx_in = format!("{}#2", "02".repeat(32));
+    let stdout = run_cli(hex::decode(reply).unwrap(), &["utxo", "--tx-in", &tx_in]);
+    let row = stdout.lines().nth(2).unwrap();
+    assert!(
+        row.contains(&format!("5000000 lovelace + 9 {policy} + 7 {policy}.aa + ")),
+        "{row}"
+    );
 }
 
 /// A UTxO reply `[4, [{txin: output}]]` with one output carrying a PlutusV4 reference script

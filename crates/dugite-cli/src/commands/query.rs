@@ -1525,20 +1525,65 @@ fn parse_drep_state(raw: &[u8]) -> Result<Vec<DRepEntry>> {
 fn parse_drep_stake_distr(raw: &[u8]) -> Result<std::collections::BTreeMap<(u8, Vec<u8>), u64>> {
     let mut decoder = enter_msg_result(raw)?;
     let mut out = std::collections::BTreeMap::new();
-    read_map_items(&mut decoder, |decoder| {
-        let arr_len = decoder.array().unwrap_or(Some(0)).unwrap_or(0);
-        let drep_type = decoder.u8().unwrap_or(0);
-        if arr_len == 2 {
-            let hash = decoder.bytes().unwrap_or(&[]).to_vec();
-            let stake = decoder.u64().unwrap_or(0);
-            out.insert((drep_type, hash), stake);
-        } else {
-            // alwaysAbstain (2) / alwaysNoConfidence (3): no hash
-            let stake = decoder.u64().unwrap_or(0);
-            out.insert((drep_type, Vec::new()), stake);
-        }
-    });
+    decode_map_entries(&mut decoder, |decoder| {
+        let drep = match (decoder.array()?, decoder.u8()?) {
+            (Some(2), kind @ (0 | 1)) => (kind, decoder.bytes()?.to_vec()),
+            (Some(1), kind @ (2 | 3)) => (kind, Vec::new()),
+            other => anyhow::bail!("not a DRep: {other:?}"),
+        };
+        out.insert(drep, decoder.u64()?);
+        Ok(())
+    })?;
     Ok(out)
+}
+
+/// `GetAccountState`: `[treasury, reserves]`.
+fn parse_account_state(raw: &[u8]) -> Result<(u64, u64)> {
+    let mut decoder = enter_msg_result(raw)?;
+    if decoder.array()? != Some(2) {
+        anyhow::bail!("the reply is not [treasury, reserves]");
+    }
+    Ok((decoder.u64()?, decoder.u64()?))
+}
+
+/// `GetStakeSnapshots`: `[{pool: [mark, set, go]}, mark, set, go]`, in lovelace, as cardano-cli
+/// 11.7 prints it.
+fn stake_snapshot_json(raw: &[u8]) -> Result<serde_json::Value> {
+    let stakes = |decoder: &mut minicbor::Decoder<'_>| -> Result<serde_json::Value> {
+        let (mark, set, go) = (decoder.u64()?, decoder.u64()?, decoder.u64()?);
+        Ok(serde_json::json!({"stakeMark": mark, "stakeSet": set, "stakeGo": go}))
+    };
+    let mut decoder = enter_msg_result(raw)?;
+    if decoder.array()? != Some(4) {
+        anyhow::bail!("the reply is not a stake snapshot");
+    }
+    let mut pools = serde_json::Map::new();
+    decode_map_entries(&mut decoder, |decoder| {
+        let pool = hex::encode(decoder.bytes()?);
+        if decoder.array()? != Some(3) {
+            anyhow::bail!("the snapshot of pool {pool} is not [mark, set, go]");
+        }
+        pools.insert(pool, stakes(decoder)?);
+        Ok(())
+    })?;
+    Ok(serde_json::json!({"pools": pools, "total": stakes(&mut decoder)?}))
+}
+
+/// `GetConstitution`: `[[url, hash], script hash or null]`, as cardano-cli 11.7 prints it: without
+/// `script` if there is none.
+fn constitution_json(raw: &[u8]) -> Result<serde_json::Value> {
+    let mut decoder = enter_msg_result(raw)?;
+    if (decoder.array()?, decoder.array()?) != (Some(2), Some(2)) {
+        anyhow::bail!("the reply is not a constitution");
+    }
+    let (url, hash) = (decoder.str()?, hex::encode(decoder.bytes()?));
+    let mut json = serde_json::json!({"anchor": {"url": url, "dataHash": hash}});
+    if decoder.datatype()? == minicbor::data::Type::Null {
+        decoder.null()?;
+    } else {
+        json["script"] = hex::encode(decoder.bytes()?).into();
+    }
+    Ok(json)
 }
 
 /// Parse the `GetStakePools` (tag 16) response into a vec of 28-byte pool hashes.
@@ -2074,26 +2119,11 @@ where
             }
         }
         None => {
-            // Indefinite-length map: iterate until CBOR break (datatype Undefined
-            // signals the end in minicbor's streaming API).
-            //
-            // minicbor does not expose a "peek" API, so we detect the break by
-            // attempting to decode each key as a `u32` and stopping when a
-            // datatype error is returned (which happens on the break code 0xff).
-            loop {
-                let key_pos = decoder.position();
-                match decoder.datatype() {
-                    Ok(minicbor::data::Type::Break) => {
-                        decoder.skip().ok(); // consume the break byte
-                        break;
-                    }
-                    Ok(_) => {
-                        decoder.set_position(key_pos);
-                        f(decoder)?;
-                    }
-                    Err(_) => break,
-                }
+            // Indefinite-length map: up to the break. A reply that ends before it is an error.
+            while decoder.datatype()? != minicbor::data::Type::Break {
+                f(decoder)?;
             }
+            decoder.skip()?;
         }
     }
     Ok(())
@@ -2319,9 +2349,20 @@ fn format_utxo_result(raw: &[u8], output_era: u16) -> Result<String> {
             OutputDatum::DatumHash(_) => "+ TxOutDatumHash",
             OutputDatum::InlineDatum { .. } => "+ TxOutDatumInline",
         };
+        // As cardano-cli 11.7: ` + 9 <policy>` for the empty name, ` + 7 <policy>.<name in hex>`.
+        let mut tokens = String::new();
+        for (policy, assets) in &entry.output.value.multi_asset {
+            for (name, quantity) in assets {
+                write!(tokens, "+ {quantity} {}", policy.to_hex())?;
+                if !name.0.is_empty() {
+                    write!(tokens, ".{}", hex::encode(&name.0))?;
+                }
+                tokens.push(' ');
+            }
+        }
         writeln!(
             out,
-            "{tx_hash:<64} {output_index:<4} {lovelace} lovelace {datum_suffix}"
+            "{tx_hash:<64} {output_index:<4} {lovelace} lovelace {tokens}{datum_suffix}"
         )?;
     }
     Ok(out)
@@ -3283,67 +3324,10 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [array(4) [pool_map, mark_total, set_total, go_total]]]
-                let mut decoder = minicbor::Decoder::new(&result);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-                // Strip HFC wrapper
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64(); // consume HFC success tag (1)
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                    // consumed wrapper
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                // array(4) [pool_map, mark_total, set_total, go_total]
-                let _ = decoder.array(); // array(4)
-
-                // pool_map: Map<pool_hash(28), array(3) [mark, set, go]>
-                let mut pools: Vec<(String, u64, u64, u64)> = Vec::new();
-                // `encodeMap`: indefinite above 23 pools.
-                read_map_items(&mut decoder, |decoder| {
-                    let pool_id = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    let _ = decoder.array(); // array(3)
-                    let mark = decoder.u64().unwrap_or(0);
-                    let set = decoder.u64().unwrap_or(0);
-                    let go = decoder.u64().unwrap_or(0);
-                    pools.push((pool_id, mark, set, go));
-                });
-
-                let total_mark = decoder.u64().unwrap_or(0);
-                let total_set = decoder.u64().unwrap_or(0);
-                let total_go = decoder.u64().unwrap_or(0);
-
-                println!("Stake Snapshot");
-                println!("==============");
-                println!("Total Mark Stake: {} ADA", total_mark / 1_000_000);
-                println!("Total Set Stake:  {} ADA", total_set / 1_000_000);
-                println!("Total Go Stake:   {} ADA", total_go / 1_000_000);
-                println!("Pools: {}", pools.len());
-
-                if !pools.is_empty() {
-                    println!(
-                        "\n{:<58} {:>16} {:>16} {:>16}",
-                        "Pool ID", "Mark (ADA)", "Set (ADA)", "Go (ADA)"
-                    );
-                    println!("{}", "-".repeat(108));
-                    for (id, mark, set, go) in &pools {
-                        println!(
-                            "{id:<58} {:>16} {:>16} {:>16}",
-                            mark / 1_000_000,
-                            set / 1_000_000,
-                            go / 1_000_000
-                        );
-                    }
-                }
+                print!(
+                    "{}",
+                    super::friendly::encode_json(&stake_snapshot_json(&result)?)
+                );
                 Ok(())
             }
             QuerySubcommand::PoolParams {
@@ -3535,30 +3519,7 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [treasury, reserves]]
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // Strip HFC wrapper
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64(); // consume HFC success tag (1)
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                    // consumed wrapper
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                let _ = decoder.array();
-                let treasury = decoder.u64().unwrap_or(0);
-                let reserves = decoder.u64().unwrap_or(0);
+                let (treasury, reserves) = parse_account_state(&raw)?;
 
                 // Output format resolution: explicit `--output-text`
                 // wins; otherwise JSON is the cardano-cli default for
@@ -3595,50 +3556,10 @@ impl QueryCmd {
 
                 release_and_done(&mut client).await;
 
-                // Parse MsgResult [4, [array(2) [Anchor, MaybeScriptHash]]]
-                let mut decoder = minicbor::Decoder::new(&raw);
-                let _ = decoder.array();
-                let tag = decoder.u32().unwrap_or(999);
-                if tag != 4 {
-                    anyhow::bail!("Expected MsgResult tag 4, got {tag}");
-                }
-
-                // Strip HFC wrapper
-                let pos = decoder.position();
-                if let Ok(Some(2)) = decoder.array() {
-                    let _ = decoder.u64(); // consume HFC success tag (1)
-                } else if let Ok(Some(1)) = {
-                    decoder.set_position(pos);
-                    decoder.array()
-                } {
-                    // HFC wrapper stripped
-                } else {
-                    decoder.set_position(pos);
-                }
-
-                // Constitution = array(2) [Anchor, MaybeScriptHash]
-                let mut url = String::new();
-                let mut data_hash = String::new();
-                let mut script_hash = String::from("none");
-
-                if let Ok(Some(2)) = decoder.array() {
-                    // Anchor = array(2) [url, hash]
-                    if let Ok(Some(2)) = decoder.array() {
-                        url = decoder.str().unwrap_or("").to_string();
-                        data_hash = hex::encode(decoder.bytes().unwrap_or(&[]));
-                    }
-                    // StrictMaybe ScriptHash
-                    if let Ok(bytes) = decoder.bytes() {
-                        script_hash = hex::encode(bytes);
-                    }
-                }
-
-                println!("Constitution");
-                println!("============");
-                println!("URL:         {url}");
-                println!("Data Hash:   {data_hash}");
-                println!("Script Hash: {script_hash}");
-
+                print!(
+                    "{}",
+                    super::friendly::encode_json(&constitution_json(&raw)?)
+                );
                 Ok(())
             }
             QuerySubcommand::RatifyState {
@@ -4161,28 +4082,22 @@ impl QueryCmd {
                     .map_err(|e| anyhow::anyhow!("Failed to query DRep stake distribution: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let stake_map = parse_drep_stake_distr(&raw)?;
-                let entries: Vec<serde_json::Value> = stake_map
+                let stakes: serde_json::Map<_, _> = parse_drep_stake_distr(&raw)?
                     .into_iter()
-                    .map(|((cred_type, hash), stake)| {
-                        let cred_json = if hash.is_empty() {
-                            match cred_type {
-                                2 => serde_json::json!({"alwaysAbstain": null}),
-                                _ => serde_json::json!({"alwaysNoConfidence": null}),
-                            }
-                        } else if cred_type == 1 {
-                            serde_json::json!({"scriptHash": hex::encode(&hash)})
-                        } else {
-                            serde_json::json!({"keyHash": hex::encode(&hash)})
+                    .map(|((kind, hash), stake)| {
+                        let name = match kind {
+                            0 => format!("drep-keyHash-{}", hex::encode(hash)),
+                            1 => format!("drep-scriptHash-{}", hex::encode(hash)),
+                            2 => "drep-alwaysAbstain".to_string(),
+                            _ => "drep-alwaysNoConfidence".to_string(),
                         };
-                        serde_json::json!([cred_json, stake])
+                        (name, stake.into())
                     })
                     .collect();
-
-                let rendered = serde_json::to_string_pretty(&serde_json::Value::Array(entries))?;
+                let rendered = super::friendly::encode_json(&stakes.into());
                 match out_file {
                     Some(path) => std::fs::write(&path, &rendered)?,
-                    None => println!("{rendered}"),
+                    None => print!("{rendered}"),
                 }
                 Ok(())
             }
@@ -4351,20 +4266,16 @@ impl QueryCmd {
 
                 let total_size = ref_scripts_size(&raw, output_era)?;
 
-                if output_text {
-                    let rendered = total_size.to_string();
-                    match out_file {
-                        Some(path) => std::fs::write(&path, &rendered)?,
-                        None => println!("{rendered}"),
-                    }
+                let rendered = if output_text {
+                    format!("Reference inputs scripts size is {total_size} bytes.")
                 } else {
-                    let rendered = serde_json::to_string_pretty(&serde_json::json!({
-                        "scriptsSize": total_size,
-                    }))?;
-                    match out_file {
-                        Some(path) => std::fs::write(&path, &rendered)?,
-                        None => println!("{rendered}"),
-                    }
+                    super::friendly::encode_json(
+                        &serde_json::json!({ "refInputScriptSize": total_size }),
+                    )
+                };
+                match out_file {
+                    Some(path) => std::fs::write(&path, &rendered)?,
+                    None => print!("{rendered}"),
                 }
                 Ok(())
             }
@@ -4402,8 +4313,8 @@ impl QueryCmd {
                 let mut decoder = enter_msg_result(&raw)?;
                 let mut entries = serde_json::Map::new();
                 decode_map_entries(&mut decoder, |dec| {
-                    let pool_id = hex::encode(dec.bytes().unwrap_or(&[]));
-                    let stake = dec.u64().unwrap_or(0);
+                    let pool_id = hex::encode(dec.bytes()?);
+                    let stake = dec.u64()?;
                     entries.insert(pool_id, serde_json::json!(stake));
                     Ok(())
                 })?;
@@ -4441,20 +4352,15 @@ impl QueryCmd {
                     .map_err(|e| anyhow::anyhow!("Failed to query stake pool default vote: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let mut decoder = enter_msg_result(&raw)?;
-                let vote = decoder.u8().unwrap_or(0);
-                let vote_str = match vote {
-                    1 => "DefaultAbstain",
-                    2 => "DefaultNoConfidence",
-                    _ => "DefaultNo",
+                let rendered = match enter_msg_result(&raw)?.u8()? {
+                    0 => "\"DefaultNo\"",
+                    1 => "\"DefaultAbstain\"",
+                    2 => "\"DefaultNoConfidence\"",
+                    other => anyhow::bail!("{other} is not a default vote"),
                 };
-
-                let rendered = serde_json::to_string_pretty(&serde_json::json!({
-                    "defaultVote": vote_str,
-                }))?;
                 match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => println!("{rendered}"),
+                    Some(path) => std::fs::write(&path, rendered)?,
+                    None => print!("{rendered}"),
                 }
                 Ok(())
             }
