@@ -1001,6 +1001,48 @@ fn the_redeemer_value_tuple_is_indefinite_only_from_decoder_version_12() {
     );
 }
 
+/// The Conway redeemers forms with an indefinite array or map in them, against cardano-node
+/// 11.2.4's cardano-cli (11.7.0.0, git rev 206291115d).
+///
+/// Measured with `cardano-cli conway transaction txid --tx-file`, offline, on the transaction
+/// `84 <MEASURED_BODY> a1 05 <redeemers> f5 f6`. Those accepted all have the id
+/// `db32ba3d229ec0f7af5e381379eaaefdd05585ed760fec9627c9603ca3da3f5e`. The refusals, all
+/// `DecoderErrorDeserialiseFailure "Shelley Tx" (DeserialiseFailure <offset> <message>)`:
+///
+/// - `a18200009f00820102ff`, at 57: `expected list len`
+/// - `a182000082009f0102ff`, at 60, and `81840000009f0102ff`, at 59: `An error occured while
+///   decoding RecD.\nError: Excess terms in array`
+///
+/// The blocks are not measured. The ledger has one decoder for both.
+#[test]
+fn conway_redeemers_forms_are_accepted_and_refused_as_by_cardano_cli() {
+    const MEASURED_BODY: &str = "a300d901028182582011111111111111111111111111111111\
+                                 11111111111111111111111111111111000180021a000f4240";
+    let measured_body = hex::decode(MEASURED_BODY).unwrap();
+    for (what, redeemers, accepted) in [
+        ("map", "a18200008200820102", true),
+        ("map, indefinite", "bf8200008200820102ff", true),
+        ("map, key indefinite", "a19f0000ff8200820102", true),
+        ("map, value indefinite", "a18200009f00820102ff", false),
+        ("map, ex_units 9f .. ff", "a182000082009f0102ff", false),
+        ("map, ex_units 9f ff ..", "a182000082009fff0102", true),
+        ("list", "8184000000820102", true),
+        ("list, indefinite", "9f84000000820102ff", true),
+        ("list, element indefinite", "819f000000820102ff", true),
+        ("list, ex_units 9f .. ff", "81840000009f0102ff", false),
+        ("list, ex_units 9f ff ..", "81840000009fff0102", true),
+    ] {
+        let wits = cat(&[&[0xa1, 0x05], &hex::decode(redeemers).unwrap()]);
+        for (through, result) in [
+            ("tx", ok_tx(CONWAY, &measured_body, &wits)),
+            ("block", ok_block(7, false, &measured_body, &wits)),
+            ("minimal block", ok_block(7, true, &measured_body, &wits)),
+        ] {
+            assert_eq!(result.is_ok(), accepted, "{what}, {through}: {result:?}");
+        }
+    }
+}
+
 /// The header with its VRF certificate (`CertifiedVRF`, body field 5) in the indefinite form
 /// `9f <output> <proof> ff`. Returns `(era, header)`.
 fn header_with_indefinite_vrf_cert() -> (u8, Vec<u8>) {
