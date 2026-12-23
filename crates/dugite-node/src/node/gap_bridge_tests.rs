@@ -545,15 +545,11 @@ fn both_admission_paths_build_their_validator_through_the_node_constructor() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_bridge_shows_the_header_check_every_epoch_it_goes_over() {
     // The pool has no stake after two epochs. The views are what this is about, so
-    // the bridge applies the blocks without judging them.
-    if !super::stored_header_tests::run_in_trusted_catchup_child(
-        "gap_bridge_tests::the_bridge_shows_the_header_check_every_epoch_it_goes_over",
-    ) {
-        return;
-    }
+    // the blocks are in the ImmutableDB: the bridge applies those without judging them.
     let (mut h, tip) = harness().await;
     let at_tip = h.node.ledger_state.read().await.clone();
     let mut last = tip;
+    let mut stored = Vec::new();
     for (number, slot) in [(2, 110), (3, 210), (4, 310)] {
         let cbor = h.forge_at(Era::Conway, PV, slot, number, last.1).await;
         let block = h.decode(&cbor).expect("decodes");
@@ -563,16 +559,21 @@ async fn the_bridge_shows_the_header_check_every_epoch_it_goes_over() {
             .await
             .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
             .expect("applies");
-        let mut db = h.node.chain_db.write().await;
-        db.add_block(
-            *block.hash(),
-            SlotNo(slot),
-            block.block_number(),
-            last.1,
-            cbor,
-        )
-        .expect("store");
         last = (slot, *block.hash());
+        stored.push((SlotNo(slot), last.1, block.block_number(), cbor));
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        let (slot, number) = db.get_volatile_block_meta(&tip.1).expect("volatile");
+        let cbor = db.get_block(&tip.1).unwrap().expect("stored");
+        stored.insert(0, (slot, tip.1, number, cbor));
+        let blocks: Vec<_> = stored
+            .iter()
+            .map(|(slot, hash, number, cbor)| (*slot, hash, *number, cbor.as_slice(), false))
+            .collect();
+        db.put_blocks_batch(&blocks).expect("copied");
+        db.remove_volatile_blocks_durable(&[tip.1]).expect("copied");
+        assert_eq!(db.get_immutable_tip_point(), Some(point(last)), "control");
     }
     *h.node.ledger_state.write().await = at_tip;
     let shadow = h.node.header_shadow.clone();
@@ -584,4 +585,186 @@ async fn the_bridge_shows_the_header_check_every_epoch_it_goes_over() {
     );
     assert!(h.node.handle_ledger_rollback(&point(last)).await);
     assert_eq!(shown(), [true, true, true, true, true, false]);
+}
+
+/// A ledger on a chain `b1 -> x2 -> x3` with an empty in-memory window and a snapshot
+/// at `b1`: a rollback has to go through the snapshot. Returns `b1`, `x2`, `x3`.
+async fn on_a_chain_after_a_snapshot() -> (Harness, [(u64, Hash32); 3]) {
+    let (mut h, b1) = harness().await;
+    h.node.save_ledger_snapshot().await;
+    let x2 = super::startup_replay_tests::extend(&mut h, b1.0 + 1, 2, b1.1).await;
+    let x3 = super::startup_replay_tests::extend(&mut h, x2.0 + 1, 3, x2.1).await;
+    h.node.reanchor_ledger_seq("test").await;
+    (h, [b1, x2, x3])
+}
+
+/// Cut the selection back to `to`, as a switch does before the new blocks.
+async fn select_back_to(h: &Harness, to: (u64, Hash32)) {
+    let mut db = h.node.chain_db.write().await;
+    db.rollback_to_point(&point(to)).expect("cut");
+}
+
+/// A rollback through a snapshot goes over stored blocks to its target. One that no
+/// one judged before and that the ledger refuses is refused there: it was applied
+/// without validation before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_through_a_snapshot_judges_the_stored_blocks() {
+    let (mut h, [b1, _, x3]) = on_a_chain_after_a_snapshot().await;
+    select_back_to(&h, b1).await;
+    let bad = store_unapplied(&mut h, b1, 2, vec![missing_input_spend()]).await;
+    assert!(bad.0 < x3.0, "control: below the ledger tip");
+    assert_eq!(h.chain_db_tip_point().await, point(bad), "control");
+
+    assert!(!h.node.handle_ledger_rollback(&point(bad)).await);
+
+    assert_eq!(h.ledger_tip_point().await, point(b1));
+    assert_eq!(h.chain_db_tip_point().await, point(b1), "one chain again");
+    assert!(h.is_marked_invalid(&bad.1).await);
+    assert_eq!(h.node.ledger_seq.read().await.tip_point(), point(b1));
+    assert_eq!(h.node.ledger_halted(), None);
+}
+
+/// Control: honest stored blocks are applied and the target is reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_through_a_snapshot_reaches_its_target() {
+    let (h, [_, x2, _]) = on_a_chain_after_a_snapshot().await;
+    assert!(h.node.handle_ledger_rollback(&point(x2)).await);
+    assert_eq!(h.ledger_tip_point().await, point(x2));
+    assert_eq!(h.node.ledger_seq.read().await.tip_point(), point(x2));
+    assert!(!h.is_marked_invalid(&x2.1).await);
+}
+
+/// A target in the slot of the ledger tip that is another block: the ledger is not
+/// there. It was taken for reached before, by its slot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_in_the_slot_of_the_ledger_tip_is_not_reached_yet() {
+    let (mut h, b1) = harness().await;
+    h.node.save_ledger_snapshot().await;
+    let x2 = super::startup_replay_tests::extend(&mut h, b1.0 + 1, 2, b1.1).await;
+    h.node.reanchor_ledger_seq("test").await;
+    select_back_to(&h, b1).await;
+    let bad = store_unapplied(&mut h, b1, 2, vec![missing_input_spend()]).await;
+    assert_eq!(bad.0, x2.0, "control: the same slot");
+    assert_ne!(bad.1, x2.1, "control: another block");
+
+    assert!(!h.node.handle_ledger_rollback(&point(bad)).await);
+
+    assert_eq!(h.ledger_tip_point().await, point(b1));
+    assert!(h.is_marked_invalid(&bad.1).await);
+}
+
+/// A switch whose rollback does not reach the intersection: the selection is not left
+/// on the new chain with the ledger elsewhere. The blocks that are left are selected
+/// again, and here the chain before the switch wins.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_whose_rollback_fails_leaves_ledger_and_selection_on_one_chain() {
+    let (mut h, [b1, x2, x3]) = on_a_chain_after_a_snapshot().await;
+    select_back_to(&h, b1).await;
+    let bad = store_unapplied(&mut h, b1, 2, vec![missing_input_spend()]).await;
+    let y3 = store_unapplied(&mut h, bad, 3, vec![]).await;
+    assert_eq!(h.chain_db_tip_point().await, point(y3), "control");
+
+    h.node
+        .apply_fork_switch_plan(None, bad.1, SlotNo(bad.0), vec![x3.1, x2.1], vec![y3.1])
+        .await;
+
+    assert_eq!(h.node.ledger_halted(), None);
+    assert_eq!(h.ledger_tip_point().await, h.chain_db_tip_point().await);
+    assert_eq!(h.ledger_tip_point().await, point(x3), "the good chain");
+    assert!(h.is_marked_invalid(&bad.1).await);
+}
+
+/// The rollback fails without a verdict (a stored block that cannot be decoded): the
+/// ledger stops on the way, and the selection is cut back to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_switch_whose_rollback_stops_short_cuts_the_selection_to_the_ledger() {
+    let (mut h, [b1, x2, x3]) = on_a_chain_after_a_snapshot().await;
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.remove_volatile_blocks_durable(&[x2.1, x3.1]).unwrap();
+        for (n, parent) in [(2, b1.1), (3, Hash32::from_bytes([2; 32]))] {
+            let hash = Hash32::from_bytes([n as u8; 32]);
+            let number = dugite_primitives::time::BlockNo(n - 1);
+            db.add_block(hash, SlotNo(b1.0 + n), number, parent, vec![0xff, 0x00])
+                .expect("store");
+        }
+    }
+    let [mid, top] = [2, 3].map(|n: u8| Hash32::from_bytes([n; 32]));
+    assert_eq!(h.chain_db_tip_point().await.hash(), Some(&top), "control");
+
+    h.node
+        .apply_fork_switch_plan(None, mid, SlotNo(b1.0 + 2), vec![x3.1, x2.1], vec![top])
+        .await;
+
+    assert_eq!(h.node.ledger_halted(), None);
+    assert_eq!(h.ledger_tip_point().await, point(b1));
+    assert_eq!(h.chain_db_tip_point().await, point(b1));
+}
+
+/// The same where the caller of the rollback cannot act on its result: a selection cut
+/// back to a block the ledger then does not reach. Both end at the ledger's tip, and
+/// the stored blocks are looked at again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_whose_rollback_stops_short_goes_on_to_the_ledger() {
+    let (h, [b1, x2, x3]) = on_a_chain_after_a_snapshot().await;
+    // Selected again as a child of b1 below; x3 stays stored, not selected.
+    select_back_to(&h, b1).await;
+    {
+        // The stored bytes of x2 are damaged.
+        let mut db = h.node.chain_db.write().await;
+        let (slot, number) = db
+            .get_volatile_block_meta(&x2.1)
+            .expect("control: volatile");
+        let garbage = vec![0xff, 0x00];
+        db.remove_volatile_blocks_durable(&[x2.1]).unwrap();
+        db.add_block(x2.1, slot, number, b1.1, garbage).unwrap();
+    }
+    assert_eq!(h.chain_db_tip_point().await, point(x2), "control");
+    assert_eq!(h.ledger_tip_point().await, point(x3), "control");
+    h.node.reselect.take();
+
+    h.node.truncate_selected_chain(&point(x2)).await;
+
+    assert_eq!(h.node.ledger_halted(), None);
+    assert_eq!(h.ledger_tip_point().await, point(b1), "x2 is not applied");
+    assert_eq!(h.chain_db_tip_point().await, point(b1), "one chain again");
+    assert!(h.node.reselect.take(), "a reselection is asked for");
+}
+
+/// Chain selection writes genesis as slot 0 with an all-zero hash. A ledger at genesis
+/// is there: an empty selection over a stored chain from genesis selects and applies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_at_genesis_follows_a_switch_from_genesis() {
+    let mut h = Harness::new(PV).await;
+    let mut blocks = Vec::new();
+    let mut parent = (0, Hash32::ZERO);
+    for position in 1..=3 {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, parent.0 + 1, 99, position, parent.1)
+            .await;
+        let block = h.decode(&cbor).unwrap();
+        parent = (slot, *block.hash());
+        blocks.push((block, cbor));
+    }
+    {
+        let mut db = h.node.chain_db.write().await;
+        for (b, cbor) in blocks {
+            let (hash, prev) = (*b.hash(), *b.prev_hash());
+            db.add_block(hash, b.slot(), b.block_number(), prev, cbor)
+                .unwrap();
+        }
+        assert_eq!(db.get_tip().point, point(parent), "control: stored");
+        db.rollback_to_point(&Point::Origin).expect("cut");
+        assert_eq!(db.get_tip().point, Point::Origin, "control: none selected");
+    }
+    assert_eq!(h.ledger_tip_point().await, Point::Origin, "control");
+    h.node.publish_ledger_can_reach_origin().await;
+    let genesis = Point::Specific(SlotNo(0), Hash32::ZERO);
+    assert!(h.node.handle_ledger_rollback(&genesis).await, "it is there");
+
+    h.node.reprocess_stored_blocks().await;
+
+    assert_eq!(h.chain_db_tip_point().await, point(parent));
+    assert_eq!(h.ledger_tip_point().await, point(parent));
+    assert_eq!(h.node.ledger_halted(), None);
 }

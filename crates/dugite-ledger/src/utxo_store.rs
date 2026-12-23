@@ -17,7 +17,7 @@
 //! without its original bytes) has none.
 //! [`UtxoStore::check_schema`] rejects a store whose marker is absent or
 //! different, so old values are never read as the new layout: the node wipes
-//! such a store and replays (see `utxo_store_is_usable` in dugite-node).
+//! such a store and replays (see `Node::utxo_store_schema_is_current` in dugite-node).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};

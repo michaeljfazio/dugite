@@ -1122,8 +1122,7 @@ impl LedgerState {
                 // the snapshot just loaded: the UTxO set at its tip, with
                 // nothing stale to tell apart from it. There is no store
                 // snapshot to restore, and none is needed. Marking it unpaired
-                // here would make the startup replay apply the VolatileDB
-                // without validation over a store that is provably at the tip.
+                // here would refuse a store that is provably at the tip.
                 return Ok(UtxoStoreRestore::DrainedAtTip);
             }
             let label = store

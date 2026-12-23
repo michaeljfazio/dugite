@@ -115,8 +115,8 @@ impl Candidate {
 /// Whether a ledger snapshot needs the UTxO store snapshot saved at its tip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum StorePairing {
-    /// In-memory backend, or an LSM store that has no labelled snapshot at
-    /// all (written before labels existed; see `attach_utxo_store_at_open`).
+    /// In-memory backend, or a store that is being rebuilt: only snapshots that
+    /// carry their UTxOs are left then.
     NotNeeded,
     /// LSM backend: an LSM-mode ledger snapshot is usable only with the
     /// store snapshot saved at its tip, labelled with that exact tip.
@@ -124,9 +124,14 @@ pub(crate) enum StorePairing {
 }
 
 impl StorePairing {
-    /// The pairing rule for a database whose store is at `store_dir`.
+    /// The pairing rule for a database whose store is at `store_dir`. A store
+    /// without any labelled snapshot (a first sync killed before the first one,
+    /// or a store written before labels existed) pairs with nothing: what it
+    /// holds cannot be placed on the chain, so the ledger is replayed, as
+    /// cardano-node does when no snapshot can be used (`LedgerDB/API.hs`
+    /// `initialize`, `tryNewestFirst`).
     pub(crate) fn for_backend(lsm: bool, store_dir: &Path) -> Self {
-        if lsm && dugite_ledger::state::utxo_store_has_labelled_snapshot(store_dir) {
+        if lsm {
             StorePairing::Required {
                 store_dir: store_dir.to_path_buf(),
             }
@@ -147,6 +152,13 @@ fn sidecar_tip_hash(path: &Path) -> Option<Hash32> {
 fn holds_its_utxos(path: &Path) -> bool {
     dugite_ledger::SnapshotMeta::load(path)
         .is_some_and(|m| m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag())
+}
+
+/// Whether a ledger snapshot in `database_path` keeps its UTxOs in the store.
+pub(crate) fn a_snapshot_needs_the_store(database_path: &Path) -> bool {
+    ledger_snapshot_files(database_path)
+        .iter()
+        .any(|file| !holds_its_utxos(&file.path))
 }
 
 /// Every ledger snapshot whose tip is on the ChainDB's selected chain,

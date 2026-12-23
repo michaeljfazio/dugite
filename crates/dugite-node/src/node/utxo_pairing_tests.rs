@@ -486,32 +486,56 @@ async fn a_second_crash_recovers(kill: Kill) {
     }
 }
 
-/// Start-up states with no store snapshot at the ledger tip: the replay must
-/// not validate against the ahead store, and must still converge with
-/// nothing cached invalid. Validating here is what the pairing gate stops.
+/// A store without a snapshot saved with a ledger snapshot (a kill before the first
+/// one was complete, or a store from before snapshots carried their tip) cannot be
+/// placed on the chain. The ledger starts from genesis over the stored blocks, on an
+/// empty store, so that every block of the VolatileDB is judged. One warning says so
+/// and does not ask for the database to be deleted.
+///
+/// Before, the newest ledger snapshot was used with the store as it was, and the
+/// VolatileDB was applied on top without validation.
 #[tokio::test(flavor = "multi_thread")]
-async fn unlabelled_store_snapshot_replays_without_validation() {
-    let c = crash_n_ahead(lsm(), 3, Variant::LegacyLabel).await;
-    let o = restart_and_replay(&c).await;
-    assert_recovered(&c, &o);
-    assert!(
-        o.paired,
-        "once the replay reaches the ChainDB tip the store is at the ledger tip again"
-    );
-}
-
-/// A store written before labels keeps the released start rule: the newest
-/// snapshot on the selected chain, of any depth. Here it is one block deep,
-/// short of k, which under the paired rule would start from genesis (and a
-/// genesis replay cannot rebuild this harness's injected UTxO).
-#[tokio::test(flavor = "multi_thread")]
-async fn unlabelled_store_starts_from_a_shallow_snapshot() {
-    let c = crash_n_ahead(lsm(), 1, Variant::LegacyLabel).await;
-    {
+async fn a_store_without_a_labelled_snapshot_starts_from_genesis() {
+    let _serial = super::forge_clock_tests::one_log_test_at_a_time().await;
+    for variant in [Variant::LegacyLabel, Variant::NoLsmSnapshot] {
+        let c = crash_n_ahead(lsm(), 3, variant).await;
+        assert!(
+            !lsm_form_snapshots(&c.image.path().join("db")).is_empty(),
+            "control: a ledger snapshot"
+        );
+        let (logs, guard) = super::forge_clock_tests::capture_logs();
         let node = build_node(c.image.path(), c.storage.clone());
-        let start = node.ledger_state.read().await.tip.point.clone();
-        assert_ne!(start, Point::Origin, "the shallow snapshot, not genesis");
-        drop(node);
+        drop(guard);
+        {
+            let ls = node.ledger_state.read().await;
+            assert_eq!(ls.tip.point, Point::Origin, "{variant:?}");
+            let store = ls.utxo.utxo_set.store().expect("lsm store");
+            assert!(!store.holds_entries(), "{variant:?}: the store is wiped");
+            assert!(ls.utxo.utxo_set.store_is_paired(), "{variant:?}");
+        }
+        assert_eq!(
+            node.chain_db.read().await.get_tip().point,
+            c.final_tip,
+            "{variant:?}: the stored blocks stay"
+        );
+        let warned = logs.lines_with("from genesis over the stored blocks");
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        for part in [
+            "WARN",
+            "no snapshot that was saved with a ledger snapshot",
+            "nothing is downloaded again",
+            "takes a while",
+            "dugite-node mithril-import",
+            "older release",
+        ] {
+            assert!(warned[0].contains(part), "{part}: {warned:?}");
+        }
+        for line in logs.lines_with("WARN") {
+            assert!(
+                !line.to_lowercase().contains("delete the database"),
+                "{line}"
+            );
+        }
     }
 }
 
@@ -522,43 +546,6 @@ pub(super) async fn store_paired(node: &crate::node::Node) -> bool {
         .utxo
         .utxo_set
         .store_is_paired()
-}
-
-/// The store is taken as holding the UTxO set at the ledger tip only once
-/// the ledger has reached the ChainDB tip: below it, an unpaired store may
-/// still be ahead of the ledger.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_store_is_paired_only_at_the_chain_tip() {
-    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
-    let node = build_node(c.image.path(), c.storage.clone());
-    node.ledger_state
-        .write()
-        .await
-        .utxo
-        .utxo_set
-        .set_store_paired(false);
-    let ledger_tip = node.ledger_state.read().await.tip.point.clone();
-    assert_ne!(
-        ledger_tip, c.final_tip,
-        "control: the ledger is behind the chain"
-    );
-    node.pair_utxo_store_at_chain_tip(&c.final_tip).await;
-    assert!(
-        !store_paired(&node).await,
-        "a ledger below the chain tip leaves the store unpaired"
-    );
-    node.pair_utxo_store_at_chain_tip(&ledger_tip).await;
-    assert!(
-        store_paired(&node).await,
-        "a ledger at the chain tip pairs it"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn missing_store_snapshot_replays_without_validation() {
-    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
-    let o = restart_and_replay(&c).await;
-    assert_recovered(&c, &o);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -573,65 +560,6 @@ async fn ledger_snapshot_newer_than_the_store_snapshot_recovers() {
     let c = crash_n_ahead(lsm(), 3, Variant::LedgerNewer).await;
     let o = restart_and_replay(&c).await;
     assert_recovered(&c, &o);
-}
-
-/// An unpaired start (the store ahead of the ledger snapshot) whose replay
-/// saves before it has caught up: this runs the two calls the replay's
-/// post-loop save makes, on a node whose ledger is at the snapshot and whose
-/// store is at the crash tip. Saving the store snapshot under the ledger tip
-/// here would make the next start trust a store that is not there, validate
-/// against it and reject the honest spends.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_unpaired_store_is_never_labelled_with_the_ledger_tip() {
-    let c = crash_n_ahead(lsm(), 3, Variant::LegacyLabel).await;
-    {
-        let node = build_node(c.image.path(), c.storage.clone());
-        let mut ls = node.ledger_state.write().await;
-        ls.save_utxo_snapshot().expect("post-loop utxo save");
-        ls.save_snapshot(&c.image.path().join("db").join("ledger-snapshot.bin"))
-            .expect("post-loop ledger save");
-        drop(ls);
-        let second = tempfile::tempdir().expect("tempdir");
-        copy_image(c.image.path(), second.path());
-        drop(node);
-        let c2 = Crash {
-            image: second,
-            hashes: c.hashes.clone(),
-            final_tip: c.final_tip.clone(),
-            live_utxo: c.live_utxo.clone(),
-            storage: c.storage.clone(),
-        };
-        let o = restart_and_replay(&c2).await;
-        assert_recovered(&c2, &o);
-    }
-}
-
-/// The same through the real code: an unpaired start runs the replay, which
-/// saves snapshots, and stops before it reaches the ChainDB tip
-/// (`DUGITE_REPLAY_LIMIT=0`; a SIGTERM or a kill stops it the same way). The
-/// next start must still find the store unpaired and recover.
-#[tokio::test(flavor = "multi_thread")]
-async fn an_interrupted_unpaired_replay_leaves_the_next_start_unpaired() {
-    let c = crash_n_ahead(lsm(), 3, Variant::LegacyLabel).await;
-    let mut node = build_node(c.image.path(), c.storage.clone());
-    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
-    // A limit of 0 for this task only: a process-wide `set_var` stopped the
-    // replays of other tests running at the same time.
-    super::sync::REPLAY_LIMIT_FOR_TEST
-        .scope(0, node.replay_ledger_from_storage(shutdown_rx))
-        .await;
-    let second = tempfile::tempdir().expect("tempdir");
-    copy_image(c.image.path(), second.path());
-    drop(node);
-    let c2 = Crash {
-        image: second,
-        hashes: c.hashes.clone(),
-        final_tip: c.final_tip.clone(),
-        live_utxo: c.live_utxo.clone(),
-        storage: c.storage.clone(),
-    };
-    let o = restart_and_replay(&c2).await;
-    assert_recovered(&c2, &o);
 }
 
 /// Restoring the store at open empties its address index. The index must be
@@ -1467,10 +1395,12 @@ async fn an_opened_but_empty_store_under_an_lsm_snapshot_is_still_refused() {
         !dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store).unwrap(),
         "control: not a new directory"
     );
-    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
-        .err()
-        .expect("Node::new must refuse");
-    assert!(err.to_string().contains("UTxO store is empty"), "{err}");
+    let node = build_node(c.image.path(), c.storage.clone());
+    assert_eq!(
+        node.ledger_state.read().await.tip.point,
+        Point::Origin,
+        "it pairs with nothing: genesis, not the ledger snapshot over an empty store"
+    );
 }
 
 /// A crash between moving the store aside and creating the new one, with its
@@ -1493,17 +1423,14 @@ async fn a_crashed_wipe_under_an_lsm_snapshot_starts_from_genesis() {
     assert!(!tomb_left, "the tombstone is deleted");
 }
 
-/// A store that exists but fails the size probe disqualifies the LSM-form
-/// snapshots, not the in-memory one beside them: the search goes on.
-///
-/// The probe only runs above slot 10M; the seam lowers that for this test.
+/// A store without a labelled snapshot disqualifies the LSM-form snapshots, not the
+/// in-memory one beside them: the search goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unusable_store_does_not_end_the_search_before_a_mem_snapshot() {
+async fn an_unlabelled_store_does_not_end_the_search_before_a_mem_snapshot() {
     let s = switch_image_with(6, 0, StoreAt::Unlabelled, Some(3)).await;
-    let _probe = super::tests_store_probe::LoweredProbe::to(0);
     let (tip, lsm_left, _) = start_over(s.image.path(), &s.storage).await;
     assert_eq!(tip, s.snapshot_tip, "the older mem snapshot, not genesis");
-    assert!(lsm_left.is_empty(), "the LSM-form snapshot is set aside");
+    assert!(!lsm_left.is_empty(), "control: a newer LSM-form snapshot");
     assert_restart_converges(&s).await;
 }
 
@@ -1805,19 +1732,27 @@ async fn a_store_with_a_deleted_manifest_is_restored_from_its_paired_snapshot() 
     );
 }
 
-/// With no store snapshot to restore, a store that lost its manifest is not
-/// opened as empty: the node refuses to start, and the runs are still there.
+/// With no store snapshot to restore, a store that lost its manifest or a run is not
+/// read as it is: the ledger replays from genesis over a wiped store, and the part of
+/// the set that survived is never served.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_with_a_deleted_manifest_and_no_paired_snapshot_refuses_to_start() {
-    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
-    damage_live_manifest(c.image.path());
-    let runs = live_run_files(c.image.path());
-    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
-        .err()
-        .expect("Node::new must refuse a store it cannot read");
-    let msg = err.to_string();
-    assert!(msg.contains("no paired store snapshot"), "{msg}");
-    assert_eq!(live_run_files(c.image.path()), runs, "no run was deleted");
+async fn a_damaged_store_with_no_paired_snapshot_starts_from_genesis() {
+    for lost_manifest in [true, false] {
+        let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+        if lost_manifest {
+            damage_live_manifest(c.image.path());
+        } else {
+            damage_live_run(c.image.path(), false);
+        }
+        let node = build_node(c.image.path(), c.storage.clone());
+        assert_eq!(
+            node.ledger_state.read().await.tip.point,
+            Point::Origin,
+            "genesis, not a snapshot over a store that cannot be read"
+        );
+        let live = sorted_utxo(&node).await;
+        assert!(live.is_empty(), "no output of the damaged store: {live:?}");
+    }
 }
 
 /// A restore that began and never finished leaves a marker and a store in
@@ -1843,51 +1778,6 @@ async fn an_interrupted_store_restore_is_completed_from_the_paired_snapshot() {
     assert!(
         !store.join("RESTORE-IN-PROGRESS").exists(),
         "marker cleared"
-    );
-}
-
-/// With no store snapshot to restore, a damaged store under an LSM-form
-/// ledger snapshot is not read as it is. Here the probe is not reached (the
-/// store is under the size-check slot), so the node refuses to start and says
-/// why.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_damaged_store_with_no_paired_snapshot_refuses_to_start() {
-    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
-    damage_live_run(c.image.path(), false);
-    let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
-        .err()
-        .expect("Node::new must refuse a store it cannot read");
-    let msg = err.to_string();
-    assert!(msg.contains("no paired store snapshot"), "{msg}");
-    assert!(msg.contains("utxo-store"), "{msg}");
-}
-
-/// The same damage where the size probe does run: the ledger replays from
-/// genesis over a wiped store, and the set that survived is never served.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_damaged_store_with_no_paired_snapshot_replays_from_genesis_when_probed() {
-    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
-    damage_live_run(c.image.path(), false);
-    let _probe = super::tests_store_probe::LoweredProbe::to(0);
-    let dir = tempfile::tempdir().expect("tempdir");
-    copy_image(c.image.path(), dir.path());
-    let node = build_node(dir.path(), c.storage.clone());
-    assert_eq!(
-        node.ledger_state.read().await.tip.point,
-        Point::Origin,
-        "genesis, not a snapshot over a store that cannot be read"
-    );
-    let live = sorted_utxo(&node).await;
-    assert!(
-        c.live_utxo
-            .iter()
-            .filter(|(i, _)| *i != key_input())
-            .all(|(i, _)| !live.iter().any(|(j, _)| i == j)),
-        "no output of the damaged store is served"
-    );
-    assert!(
-        lsm_form_snapshots(&dir.path().join("db")).is_empty(),
-        "the snapshots that read it are set aside"
     );
 }
 
@@ -2042,7 +1932,6 @@ async fn a_store_held_by_a_live_session_is_refused_at_start_and_not_wiped() {
     let db = c.image.path().join("db");
     let before = store_and_snapshots(&db);
     let holder = dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store")).expect("hold");
-    let _probe = super::tests_store_probe::LoweredProbe::to(0);
     let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
         .err()
         .expect("Node::new must refuse a held store");
@@ -2176,7 +2065,7 @@ async fn a_store_taken_after_the_start_up_check_is_not_wiped_for_a_genesis_repla
     let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot = holder.clone();
     let store = db.join("utxo-store");
-    super::tests_store_probe::AFTER_PREFLIGHT.with(|c| {
+    super::tests_store_preflight::AFTER_PREFLIGHT.with(|c| {
         *c.borrow_mut() = Some(Box::new(move || {
             *slot.borrow_mut() =
                 Some(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("hold"));
@@ -2212,13 +2101,12 @@ async fn a_store_taken_after_the_start_up_check_is_refused_by_the_probe() {
     let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
     let slot = holder.clone();
     let store = db.join("utxo-store");
-    super::tests_store_probe::AFTER_PREFLIGHT.with(|c| {
+    super::tests_store_preflight::AFTER_PREFLIGHT.with(|c| {
         *c.borrow_mut() = Some(Box::new(move || {
             *slot.borrow_mut() =
                 Some(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("hold"));
         }));
     });
-    let _probe = super::tests_store_probe::LoweredProbe::to(0);
     let err = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
         .err()
         .expect("Node::new must refuse");

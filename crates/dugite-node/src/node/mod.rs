@@ -1046,14 +1046,10 @@ pub(crate) fn stored_body_bound_to_header(
 /// snapshot that pairs with the ledger state.
 ///
 /// A ledger at Origin needs nothing: the store was wiped above and is seeded
-/// from genesis. When the pair cannot be proven (a "ledger" LSM snapshot from
-/// before snapshots carried their tip, or one whose ledger snapshot was never
-/// written), the store is left alone and marked unpaired; the startup
-/// replay then re-applies the VolatileDB with `ApplyOnly`, which converges an
-/// ahead store, as it did before startup validation existed. That is only
-/// done for a store with no labelled snapshot at all (written before labels
-/// existed); a labelled store that pairs with no ledger snapshot, or a failed
-/// restore, is an error: the store's contents cannot be placed on the chain.
+/// from genesis. Any other start comes from a ledger snapshot that has its pair
+/// ([`start_point::StorePairing`]). A pair that is gone by now, or a failed
+/// restore, is an error: the store's contents cannot be placed on the chain, and
+/// no block may be judged against them.
 ///
 /// The pair is restored BEFORE the store is attached, which reads every entry:
 /// what a crash left in the live state must not keep the node from starting
@@ -1100,53 +1096,14 @@ fn attach_utxo_store_at_open(
             );
         }
         Ok(dugite_ledger::state::UtxoStoreRestore::NoStore) => {}
-        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label })
-            if ledger
-                .utxo
-                .utxo_set
-                .store()
-                .is_some_and(|store| store.has_labelled_snapshot()) =>
-        {
-            // The store has snapshots saved with ledger snapshots, and none of
-            // them is at this ledger's tip or at any other ledger snapshot's.
-            // Its contents cannot be placed on the chain: replaying over them
-            // could rest on a fork's UTxO set.
-            return Err(anyhow::anyhow!(
-                "the UTxO store's snapshots ({}) do not pair with any ledger snapshot \
-                 (loaded tip {}). Delete the database and re-import via \
-                 `dugite-node mithril-import`, or delete every `ledger-snapshot*` file \
-                 and then `utxo-store` to replay from genesis.",
-                label.as_deref().unwrap_or("none"),
-                dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point)
-            ));
-        }
-        Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { .. })
-            if ledger
-                .utxo
-                .utxo_set
-                .store()
-                .is_some_and(|store| !store.holds_entries()) =>
-        {
-            // An LSM-mode ledger snapshot holds no UTxOs: they are in the
-            // store. An empty store under one is a store that was deleted or
-            // never written, not one written before labels: replaying the
-            // VolatileDB over it would leave every older output missing, and
-            // the first honest spend of one would be judged invalid.
-            return Err(anyhow::anyhow!(
-                "the UTxO store is empty, but the ledger snapshot (tip {}) keeps its \
-                 UTxOs in the store. Delete every `ledger-snapshot*` file and then \
-                 `utxo-store` to replay from genesis, or delete the database and re-import \
-                 via `dugite-node mithril-import`.",
-                dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point)
-            ));
-        }
         Ok(dugite_ledger::state::UtxoStoreRestore::Unpaired { label }) => {
-            warn!(
-                utxo_snapshot = label.as_deref().unwrap_or("none"),
-                ledger_tip = %dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point),
-                "UTxO store snapshot does not pair with the ledger snapshot; the startup \
-                 replay will re-apply VolatileDB blocks without validation"
-            );
+            return Err(anyhow::anyhow!(
+                "the UTxO store has no snapshot saved with the ledger snapshot at {} (it has {}). \
+                 Restart the node: it starts from a ledger snapshot that has one, or replays \
+                 from genesis over the stored blocks.",
+                dugite_ledger::state::utxo_snapshot_label(&ledger.tip.point),
+                label.as_deref().unwrap_or("none")
+            ));
         }
         Err(dugite_ledger::state::LedgerError::UtxoStoreRestore(e))
             if e.is_out_of_file_handles() =>
@@ -2806,9 +2763,9 @@ impl Node {
         // #1057 is the case of an empty ImmutableDB: then only a k-deep
         // snapshot qualifies, and a chain under k blocks replays from genesis.
         //
-        // #989: the UTxO store's completeness is decided HERE, before the
+        // #989: whether the UTxO store can be used is decided HERE, before the
         // genesis setup below runs, because a rebuild after that point skips
-        // it (see `utxo_store_is_usable`). `wipe_utxo_store_before_replay` is
+        // it. `wipe_utxo_store_before_replay` is
         // honoured in the LSM block further down.
         let mut wipe_utxo_store_before_replay = false;
         // Read (and, when set, announce) the Phase-1 survey switch at start-up
@@ -2860,7 +2817,7 @@ impl Node {
                 return Err(Self::utxo_store_locked_error(&store_dir, &e, true));
             }
             #[cfg(test)]
-            tests_store_probe::run_after_preflight();
+            tests_store_preflight::run_after_preflight();
         }
         if lsm && store_dir.exists() {
             match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
@@ -2898,7 +2855,21 @@ impl Node {
         // file (`rm -rf utxo-store/*`, a fresh volume mounted over it, a
         // crash in `prepare_dir` after `create_dir_all`).
         let store_missing = lsm
-            && dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store_dir).unwrap_or(false);
+            && match dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store_dir) {
+                Ok(missing) => missing,
+                // Whether it holds the UTxOs of these snapshots is not known. No pair
+                // would be found, and the start from genesis would wipe the store.
+                Err(e) if start_point::a_snapshot_needs_the_store(&args.database_path) => {
+                    return Err(anyhow::anyhow!(
+                        "Failed to open the UTxO store at {}: {e}. The ledger snapshots hold \
+                         no UTxOs (they are in the store), so the UTxO set is unknown. The \
+                         store was not changed. Check the disk and permissions and restart, or delete \
+                         the database and re-import via `dugite-node mithril-import`.",
+                        store_dir.display()
+                    ));
+                }
+                Err(_) => false,
+            };
         if store_missing {
             let (kept, quarantined) =
                 Self::quarantine_snapshots_that_read_the_store(&args.database_path);
@@ -2918,16 +2889,6 @@ impl Node {
         } else {
             start_point::StorePairing::NotNeeded
         };
-        // An LSM store with no labelled snapshot was written before labels
-        // existed: no ledger snapshot can be proven to pair with it, so the
-        // newest one on the selected chain is used with the store as it is,
-        // and the replay re-applies the VolatileDB without validation (see
-        // `attach_utxo_store_at_open`). Once it reaches the ChainDB tip the
-        // next snapshot is labelled, and from then on starts are paired.
-        let unlabelled_store = lsm
-            && store_schema_current
-            && !store_missing
-            && pairing == start_point::StorePairing::NotNeeded;
         // A start point is k deep below the ChainDB tip: the ChainDB's k.
         let start_k = chain_db_k;
         // Snapshots that are not start points, logged once the start point is
@@ -2957,31 +2918,31 @@ impl Node {
                 &mut load_hash,
                 &mut passed_over,
             );
-            // An unlabelled store uses every candidate, newest first.
-            if !unlabelled_store || immutable_db_is_empty {
-                for c in &all {
-                    if let Some(reason) =
-                        start_point::not_a_start_point(c.depth, immutable_db_is_empty)
-                    {
-                        passed_over.push(start_point::PassedOver {
-                            path: c.path.clone(),
-                            slot: c.slot,
-                            reason,
-                        });
-                    }
+            for c in &all {
+                if let Some(reason) = start_point::not_a_start_point(c.depth, immutable_db_is_empty)
+                {
+                    passed_over.push(start_point::PassedOver {
+                        path: c.path.clone(),
+                        slot: c.slot,
+                        reason,
+                    });
                 }
             }
             if immutable_db_is_empty {
                 all.into_iter()
                     .filter(|c| c.depth == start_point::Depth::KDeep)
                     .collect()
-            } else if unlabelled_store {
-                all
             } else {
                 start_point::start_points(&all)
             }
         };
         let any_snapshot_file = !start_point::ledger_snapshot_files(&args.database_path).is_empty();
+        let chain_is_empty = chain_db
+            .try_read()
+            .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?
+            .get_tip()
+            .point
+            == Point::Origin;
         let configured_backend = epoch::snapshot_backend_of(args.storage_config.utxo.backend);
         let fixup = |state: &mut LedgerState| {
             Self::apply_genesis_config_to_loaded_snapshot(
@@ -2990,90 +2951,9 @@ impl Node {
                 &genesis_config,
             );
         };
-        // The probe below is the first to read the store.
         let ledger_halt = watch::channel(None).0;
         let mut started: Option<LedgerState> = None;
-        // Set once the store fails the size probe: every snapshot that reads
-        // the store shares that one store, so none after it can use it either
-        // (the probe's threshold depends on the slot, and an older snapshot's
-        // may be zero). A snapshot that carries its own UTxOs never reads the
-        // store, which is rebuilt from it, so those stay candidates: ending
-        // the search here would replay from genesis with one on disk (#1376).
-        let mut store_unusable = false;
         for candidate in &ordered {
-            if unlabelled_store && !Self::snapshot_carries_inline_utxos(&candidate.path) {
-                if !store_unusable {
-                    let mut probe = Self::utxo_store_is_usable(
-                        &store_dir,
-                        &args.storage_config.utxo,
-                        candidate.slot,
-                        &ledger_halt,
-                    );
-                    if let StoreProbe::Damaged(e) = &probe {
-                        // A damaged tree is repaired from the store snapshot
-                        // paired with this ledger snapshot before it is given
-                        // up. (A store with no labelled snapshot, the only
-                        // kind this loop probes, has none to offer, so today
-                        // this falls through to the replay below.)
-                        let tip = dugite_primitives::block::Point::Specific(
-                            dugite_primitives::time::SlotNo(candidate.slot),
-                            candidate.hash,
-                        );
-                        match Self::restore_store_from_paired_snapshot(&store_dir, &tip) {
-                            Ok(name) => {
-                                warn!(
-                                    path = %store_dir.display(),
-                                    snapshot = %name,
-                                    "The UTxO store could not be opened ({e}); it was restored \
-                                     from the store snapshot paired with the ledger snapshot."
-                                );
-                                probe = Self::utxo_store_is_usable(
-                                    &store_dir,
-                                    &args.storage_config.utxo,
-                                    candidate.slot,
-                                    &ledger_halt,
-                                );
-                            }
-                            Err(PairedRestoreFailure::Locked(e)) => {
-                                return Err(Self::utxo_store_locked_error(&store_dir, &e, false))
-                            }
-                            Err(PairedRestoreFailure::NoPair(why)) => warn!(
-                                path = %store_dir.display(),
-                                slot = candidate.slot,
-                                "The UTxO store could not be opened ({e}) and no paired store \
-                                 snapshot can repair it ({why}) — replaying from genesis."
-                            ),
-                        }
-                    }
-                    match probe {
-                        StoreProbe::Usable => {}
-                        StoreProbe::Locked(e) => {
-                            return Err(Self::utxo_store_locked_error(&store_dir, &e, false))
-                        }
-                        StoreProbe::Unusable | StoreProbe::Damaged(_) => {
-                            store_unusable = true;
-                            // The same reason as for a missing store: left in place,
-                            // an LSM snapshot is paired with whatever store the next
-                            // rebuild grows.
-                            let (kept, quarantined) =
-                                Self::quarantine_snapshots_that_read_the_store(&args.database_path);
-                            warn!(
-                                path = %store_dir.display(),
-                                slot = candidate.slot,
-                                quarantined,
-                                kept,
-                                "The UTxO store failed the size probe for a ledger snapshot that keeps \
-                                 its UTxOs in it: the snapshots that read it are quarantined; one that \
-                                 carries its own UTxOs is kept and the store is rebuilt from it, else \
-                                 the ledger replays from genesis."
-                            );
-                        }
-                    }
-                }
-                if store_unusable {
-                    continue;
-                }
-            }
             match Self::load_snapshot_with_backend_guard(
                 &candidate.path,
                 &args.database_path,
@@ -3126,10 +3006,25 @@ impl Node {
         let mut ledger = match started {
             Some(state) => state,
             None => {
-                if any_snapshot_file {
+                if any_snapshot_file || !chain_is_empty {
+                    let reason = if !any_snapshot_file {
+                        "there is no ledger snapshot"
+                    } else if lsm
+                        && !dugite_ledger::state::utxo_store_has_labelled_snapshot(&store_dir)
+                    {
+                        "the UTxO store has no snapshot that was saved with a ledger snapshot"
+                    } else {
+                        "no ledger snapshot that can be used is on the selected chain and final \
+                         enough (k blocks deep, or on the immutable chain)"
+                    };
                     warn!(
-                        "No ledger snapshot is on the selected chain and final enough to start \
-                         from (k blocks deep, or on the immutable chain) — replaying from genesis"
+                        reason,
+                        "The ledger is replayed from genesis over the stored blocks: {reason}. The \
+                         stored blocks stay and nothing is downloaded again. This takes a while; \
+                         it saves ledger snapshots on the way, from which an interrupted replay \
+                         goes on. Where Mithril snapshots exist, `dugite-node mithril-import` is \
+                         faster. An older release that wrote this database cannot open it \
+                         afterwards."
                     );
                 }
                 wipe_utxo_store_before_replay = true;
@@ -3246,7 +3141,8 @@ impl Node {
                 } else {
                     "the store's value layout is not this binary's"
                 };
-                warn!(
+                // Not a warning: the reason was given where the ledger was chosen.
+                info!(
                     path = %utxo_path.display(),
                     reason,
                     "A UTxO store exists on disk but {reason} — wiping it so the UTxO set is \
@@ -3386,8 +3282,8 @@ impl Node {
                     // committee seeding that runs between the two — which is
                     // exactly the bug the first attempt at #989 introduced, and
                     // which a preview replay caught as `InvalidPrevGovActionId`.
-                    // See `utxo_store_is_usable` and its use at the ledger-choice
-                    // site above.
+                    // See `start_point::StorePairing` and its use at the
+                    // ledger-choice site above.
                     //
                     // The ledger is chosen by now: this puts the store at its
                     // tip, before anything is derived from the store (the
@@ -8744,7 +8640,7 @@ impl Node {
         culprit: WrongEraCulprit<'_>,
     ) {
         self.unstore_block(bad_hash, parent).await;
-        self.rollback_ledger_logged(parent, "caller").await;
+        self.rollback_ledger_and_settle(parent).await;
         let peer = match culprit {
             WrongEraCulprit::Peer(peer) => Some(peer),
             // Blame the peer that served THESE bytes, not whoever served the
@@ -8928,23 +8824,27 @@ impl Node {
         &self,
         intersection: &Point,
     ) -> Vec<dugite_primitives::hash::Hash32> {
-        let dropped = {
-            let mut db = self.chain_db.write().await;
-            match db.rollback_to_point(intersection) {
-                Ok(dropped) => {
-                    self.announce_cut(&dropped, intersection);
-                    dropped
-                }
-                Err(e) => {
-                    error!(error = %e, "Rollback of the selected chain to the intersection failed");
-                    Vec::new()
-                }
-            }
-        };
+        let dropped = self.cut_selected_chain(intersection).await;
         // Roll the ledger back to the intersection to stay consistent with the
         // (now rolled-back) VolatileDB selected chain.
-        self.rollback_ledger_logged(intersection, "caller").await;
+        self.rollback_ledger_and_settle(intersection).await;
         dropped
+    }
+
+    /// Cut the VolatileDB's selected chain back to `to`, without touching the ledger.
+    /// Returns the blocks it took off.
+    async fn cut_selected_chain(&self, to: &Point) -> Vec<dugite_primitives::hash::Hash32> {
+        let mut db = self.chain_db.write().await;
+        match db.rollback_to_point(to) {
+            Ok(dropped) => {
+                self.announce_cut(&dropped, to);
+                dropped
+            }
+            Err(e) => {
+                error!(error = %e, "Cutting the selected chain back to {to} failed");
+                Vec::new()
+            }
+        }
     }
 
     /// Apply a block fetched by a per-peer BlockFetch worker to the ledger.
@@ -9447,6 +9347,56 @@ impl Node {
         outcome
     }
 
+    /// Put the selected chain and the ledger on one chain again after a rollback to
+    /// `target` that did not get there. Haskell never has the two apart: the chain
+    /// is switched after the ledger's verdict (`ChainSel.hs`, `switchTo`).
+    ///
+    /// A ledger that is on the selected chain, at or above the ImmutableDB's tip,
+    /// keeps its place and the selection is cut back to it; the caller then selects
+    /// among the stored candidates again. Any other ledger is no state the selection
+    /// can be cut to: the node halts. Returns whether the two agree.
+    async fn settle_after_a_failed_rollback(&self, target: &Point) -> bool {
+        if self.ledger_halted().is_some() {
+            return false;
+        }
+        let ledger_tip = self.ledger_state.read().await.tip.point.clone();
+        let (agrees, chain_tip) = {
+            let db = self.chain_db.read().await;
+            let immutable_tip = db.get_immutable_tip_point();
+            let agrees = match ledger_tip.hash() {
+                None => immutable_tip.is_none(),
+                Some(hash) => {
+                    immutable_tip.as_ref() == Some(&ledger_tip)
+                        || (db.is_on_chain(hash)
+                            && ledger_tip.slot() > immutable_tip.and_then(|tip| tip.slot()))
+                }
+            };
+            (agrees, db.get_tip().point)
+        };
+        if !agrees {
+            self.halt_for_a_restart(
+                &format!(
+                    "The ledger could not be rolled back to {target}, and its tip {ledger_tip} \
+                     is not on the selected chain above the ImmutableDB."
+                ),
+                "Restart the node: it goes on from the newest ledger snapshot on the selected \
+                 chain.",
+            );
+            return false;
+        }
+        warn!(
+            %target,
+            %ledger_tip,
+            %chain_tip,
+            "A rollback of the ledger did not reach its target: the selected chain is cut back to \
+             the ledger, and selected again from the stored blocks"
+        );
+        if chain_tip != ledger_tip {
+            self.cut_selected_chain(&ledger_tip).await;
+        }
+        true
+    }
+
     /// Ask for a reselection after a wait, which doubles from 1 s to about a minute
     /// while selections end at the cap: every round has refused a block, so they
     /// come to an end, but a peer that keeps sending such forks must not keep the
@@ -9560,23 +9510,12 @@ impl Node {
         // back to the intersection (which would leave the volatile
         // tip stuck and cause an O(N) per-block cascade).
         //
-        // Fix C (Bug B): guard fork replay on rollback success.
-        // If the rollback cannot complete (LedgerSeq empty AND no
-        // snapshot), skipping replay prevents the
-        // "Block does not connect to tip" WARN + clear_volatile()
-        // that causes the permanent StoreButDontChange cascade.
-        // Fix A (below) ensures the seq is always populated so this
-        // guard is a safety net rather than the primary defence.
+        // Without the ledger at the intersection the fork's blocks do not apply.
         if !self.handle_ledger_rollback(&rollback_point).await {
-            warn!(
-                rollback_slot = intersection_slot.0,
-                "Fork rollback failed; skipping fork replay. \
-                             Node will resync on the next connection attempt."
-            );
-            // Do NOT clear_volatile here — VolatileDB already holds
-            // the fork, and clearing it causes the permanent
-            // StoreButDontChange cascade (Bug B design doc 2026-05-16).
-            return (ForkSwitchOutcome::Aborted, false);
+            // The ledger may have moved: its followers catch up with it.
+            replay.get_or_insert_with(ForkReplay::default);
+            let settled = self.settle_after_a_failed_rollback(&rollback_point).await;
+            return (ForkSwitchOutcome::Aborted, settled);
         }
 
         // Replay the new fork's blocks from VolatileDB onto the ledger,
@@ -11133,7 +11072,7 @@ impl Node {
                      ledger back to the last confirmed block and disabling deferral."
                 );
                 if let Some(rb) = anchor {
-                    self.rollback_ledger_logged(&rb, "caller").await;
+                    self.rollback_ledger_and_settle(&rb).await;
                 }
                 self.defer_phase2_window = 0;
                 return Phase2FlushOutcome::Cancelled;
@@ -12552,108 +12491,6 @@ impl Node {
     }
 
     // ─── init_fresh_ledger() ─────────────────────────────────────────────────
-
-    /// The slot above which the probe requires a populated store.
-    fn store_size_check_from_slot() -> u64 {
-        #[cfg(test)]
-        {
-            tests_store_probe::FROM_SLOT.with(|c| c.get())
-        }
-        #[cfg(not(test))]
-        {
-            10_000_000
-        }
-    }
-
-    /// Is the on-disk UTxO store complete enough to trust a ledger snapshot
-    /// taken at `snapshot_slot`? (#989)
-    ///
-    /// A snapshot restores the ledger tip, pots and governance state, but the
-    /// UTxO set itself lives in the LSM store. If the store was lost or
-    /// truncated — crash, killed process, partial copy, disk-full during
-    /// compaction — the pair is unusable and the node must replay from
-    /// genesis instead.
-    ///
-    /// This probe exists so that decision can be made BEFORE the snapshot is
-    /// loaded. The previous code discovered it afterwards and called a
-    /// `reset_to_origin` that reset only `tip` and `epoch`, leaving the
-    /// treasury, certificates, governance state and protocol parameters at
-    /// their snapshot values while the replay restarted at slot 0 — #985's
-    /// chimera shape, ending with a snapshot of the chimera written back to
-    /// disk (observed on preview as a ~4.9e15 lovelace treasury delta).
-    ///
-    /// Deciding late is not fixable by resetting harder: the ledger-choice
-    /// site is followed by genesis setup (Conway committee threshold and
-    /// members), so a rebuild after that point silently skips it. The first
-    /// attempt at this fix did exactly that and a preview replay caught it as
-    /// `InvalidPrevGovActionId` — governance state diverged mid-replay.
-    ///
-    /// Opens the store read-only, counts, and drops it. Cheap relative to the
-    /// replay it prevents.
-    fn utxo_store_is_usable(
-        utxo_path: &std::path::Path,
-        utxo_cfg: &dugite_storage::UtxoConfig,
-        snapshot_slot: u64,
-        ledger_halt: &watch::Sender<Option<String>>,
-    ) -> StoreProbe {
-        // A synced preview testnet has ~3M UTxOs, mainnet ~15M. Below slot 10M
-        // a small store is legitimate, so nothing is required of it.
-        let min_expected = if snapshot_slot > Self::store_size_check_from_slot() {
-            100_000
-        } else {
-            0
-        };
-        if snapshot_slot == 0 || min_expected == 0 {
-            return StoreProbe::Usable;
-        }
-        if !utxo_path.exists() {
-            warn!(
-                path = %utxo_path.display(),
-                snapshot_slot,
-                "Ledger snapshot is for a synced chain but no UTxO store exists — \
-                 ignoring the snapshot and replaying from genesis."
-            );
-            return StoreProbe::Unusable;
-        }
-        match dugite_ledger::utxo_store::UtxoStore::open_with_config(
-            utxo_path,
-            utxo_cfg.memtable_size_mb,
-            utxo_cfg.block_cache_size_mb,
-            utxo_cfg.bloom_filter_bits_per_key,
-        ) {
-            Ok(mut store) => {
-                Self::halt_on_store_failure(&mut store, ledger_halt);
-                let count = store.count_entries();
-                if count < min_expected {
-                    warn!(
-                        utxo_count = count,
-                        snapshot_slot,
-                        min_expected,
-                        "UTxO store appears incomplete ({count} entries for a snapshot at \
-                         slot {snapshot_slot}) — ignoring the snapshot and replaying from \
-                         genesis. The store will be wiped so the replay rebuilds it."
-                    );
-                    StoreProbe::Unusable
-                } else {
-                    StoreProbe::Usable
-                }
-            }
-            // A store another process holds is not ours to judge, move or
-            // wipe: say so and let the caller refuse to start.
-            Err(e) => match classify_store_open_failure(&e) {
-                StoreOpenFailure::Locked => StoreProbe::Locked(e),
-                StoreOpenFailure::Damaged => StoreProbe::Damaged(e),
-                StoreOpenFailure::Other => {
-                    warn!(
-                        path = %utxo_path.display(),
-                        "Cannot open the UTxO store to validate it against the ledger snapshot: \
-                         {e} — ignoring the snapshot and replaying from genesis."
-                    );
-                    StoreProbe::Unusable
-                }
-            },
-        }
-    }
 
     /// Put the UTxO store at `store_dir` back to the store snapshot paired
     /// with the ledger snapshot whose tip is `tip` (the snapshot named for
@@ -19540,25 +19377,6 @@ mod tests {
     }
 }
 
-/// What [`Node::utxo_store_is_usable`] found.
-#[derive(Debug)]
-pub(crate) enum StoreProbe {
-    /// Complete enough for the ledger snapshot.
-    Usable,
-    /// Absent or too small (or its open failed for a reason that says nothing
-    /// about the tree): the snapshots that read it are set aside and the
-    /// ledger replays, as for any store that cannot be trusted.
-    Unusable,
-    /// Another process holds the store, or no file handle is left to open it.
-    /// The node must refuse to start: the store is neither quarantined nor
-    /// wiped.
-    Locked(dugite_ledger::utxo_store::UtxoStoreError),
-    /// The tree is damaged: a run its manifest names cannot be opened, or a
-    /// snapshot restore was interrupted. A paired store snapshot can repair
-    /// it ([`Node::restore_store_from_paired_snapshot`]).
-    Damaged(dugite_ledger::utxo_store::UtxoStoreError),
-}
-
 /// How a UTxO store open failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StoreOpenFailure {
@@ -19592,17 +19410,10 @@ pub(crate) enum PairedRestoreFailure {
     NoPair(String),
 }
 
-/// Test seam for [`Node::utxo_store_is_usable`]: the real threshold is a slot
-/// no test chain reaches. Thread-local, so a test that lowers it cannot affect
-/// another test, however the tests are scheduled; `Node::new` runs on the
+/// Test seam for the start-up lock check. Thread-local; `Node::new` runs on the
 /// calling thread.
 #[cfg(test)]
-pub(crate) mod tests_store_probe {
-    thread_local! {
-        pub(crate) static FROM_SLOT: std::cell::Cell<u64> =
-            const { std::cell::Cell::new(10_000_000) };
-    }
-
+pub(crate) mod tests_store_preflight {
     thread_local! {
         /// Runs once, right after the start-up lock check: a holder taken here
         /// is acquired after the preflight and before any wipe.
@@ -19613,22 +19424,6 @@ pub(crate) mod tests_store_probe {
     pub(crate) fn run_after_preflight() {
         if let Some(f) = AFTER_PREFLIGHT.with(|c| c.borrow_mut().take()) {
             f();
-        }
-    }
-
-    /// Lowers the threshold until dropped.
-    pub(crate) struct LoweredProbe;
-
-    impl LoweredProbe {
-        pub(crate) fn to(slot: u64) -> Self {
-            FROM_SLOT.with(|c| c.set(slot));
-            LoweredProbe
-        }
-    }
-
-    impl Drop for LoweredProbe {
-        fn drop(&mut self) {
-            FROM_SLOT.with(|c| c.set(10_000_000));
         }
     }
 }

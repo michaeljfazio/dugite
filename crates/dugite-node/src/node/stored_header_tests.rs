@@ -391,21 +391,21 @@ async fn startup_replay_takes_the_opcert_counter_from_the_ledger_state() {
     let _ = tip;
 }
 
-/// Unpaired UTxO store (after an unclean crash the store may be ahead of the
-/// snapshot): the LEDGER rules cannot be used, the header check still runs.
+/// The UTxO store is not known to be at the ledger tip: no stored block can be judged,
+/// so none is applied. The node halts.
 #[tokio::test(flavor = "multi_thread")]
-async fn startup_replay_checks_headers_when_the_store_is_unpaired() {
-    let probe = Harness::new(PV).await;
-    let (h, tip, honest, bad) =
-        restarted_with_stored_copy(false, |honest, _| bad_kes(honest, &probe)).await;
-    h.node
-        .ledger_state
-        .write()
-        .await
-        .utxo
-        .utxo_set
-        .set_store_paired(false);
-    assert_replay_rejected(h, tip, honest, bad).await;
+async fn startup_replay_halts_on_an_unpaired_store() {
+    let (mut h, tip, _honest, stored) =
+        restarted_with_stored_copy(false, |honest, _| honest.to_vec()).await;
+    let _ = tip;
+    let before = h.ledger_tip_point().await;
+    unpair(&h).await;
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    h.node.replay_ledger_from_storage(shutdown_rx).await;
+    let halted = h.node.ledger_halted().expect("halted");
+    assert!(halted.contains("not known to hold"), "{halted}");
+    assert_eq!(h.ledger_tip_point().await, before, "nothing applied");
+    assert!(!h.is_marked_invalid(stored.hash()).await, "nothing judged");
 }
 
 // ---------------------------------------------------------------------------
@@ -609,39 +609,23 @@ async fn bridge_validates_headers_across_an_epoch_boundary() {
     assert!(!h.is_marked_invalid(&b3.1).await);
 }
 
-async fn unpaired_harness() -> (Harness, (u64, Hash32)) {
-    let mut h = Harness::new_with(PV, 40, super::startup_replay_tests::lsm_storage()).await;
-    let tip = h.bootstrap(Era::Conway, PV).await;
-    h.node
-        .ledger_state
-        .write()
-        .await
-        .utxo
-        .utxo_set
-        .set_store_paired(false);
-    (h, tip)
+async fn unpair(h: &Harness) {
+    let mut ls = h.node.ledger_state.write().await;
+    ls.utxo.utxo_set.set_store_paired(false);
 }
 
-/// An unpaired store rules out the ledger rules, not the header check.
+/// The same in the bridge.
 #[tokio::test(flavor = "multi_thread")]
-async fn bridge_checks_headers_when_the_store_is_unpaired() {
-    let (mut h, tip) = unpaired_harness().await;
-    let honest = honest_on(&mut h, tip, 2).await;
-    let bad = bad_kes(&honest, &h);
-    assert_refused_because(&h, &bad, "KES").await;
-    let bad = store_unapplied_bytes(&mut h, bad).await;
-    assert_bridge_rejected(&mut h, tip, bad).await;
-}
-
-/// Control: with the store unpaired an honest stored block is still bridged.
-#[tokio::test(flavor = "multi_thread")]
-async fn bridge_applies_an_honest_block_when_the_store_is_unpaired() {
-    let (mut h, tip) = unpaired_harness().await;
+async fn bridge_halts_on_an_unpaired_store() {
+    let (mut h, tip) = harness().await;
+    unpair(&h).await;
     let honest = honest_on(&mut h, tip, 2).await;
     let b2 = store_unapplied_bytes(&mut h, honest).await;
-    assert!(h.node.handle_ledger_rollback(&point(b2)).await);
-    assert_eq!(h.ledger_tip_point().await, point(b2));
-    assert!(!h.is_marked_invalid(&b2.1).await);
+    assert!(!h.node.handle_ledger_rollback(&point(b2)).await);
+    let halted = h.node.ledger_halted().expect("halted");
+    assert!(halted.contains("not known to hold"), "{halted}");
+    assert_eq!(h.ledger_tip_point().await, point(tip), "nothing applied");
+    assert!(!h.is_marked_invalid(&b2.1).await, "nothing judged");
 }
 
 // ---------------------------------------------------------------------------
@@ -733,8 +717,54 @@ pub(super) fn run_in_trusted_catchup_child(test: &str) -> bool {
     false
 }
 
-/// Under `DUGITE_TRUSTED_CATCHUP` the header crypto is skipped but a stored
-/// block with an inflated number is still refused (the envelope's continuity).
+/// `DUGITE_TRUSTED_CATCHUP` is about the blocks peers send. A stored block is judged
+/// in full whatever it says: here its header's crypto and its body, in the startup
+/// replay and in the gap bridge.
+#[tokio::test(flavor = "multi_thread")]
+async fn trusted_catchup_does_not_excuse_a_stored_block() {
+    if !run_in_trusted_catchup_child(
+        "stored_header_tests::trusted_catchup_does_not_excuse_a_stored_block",
+    ) {
+        return;
+    }
+    let probe = Harness::new(PV).await;
+    let (h, tip, honest, bad) =
+        restarted_with_stored_copy(false, |honest, _| bad_kes(honest, &probe)).await;
+    assert_replay_rejected(h, tip, honest, bad).await;
+
+    let spend = super::body_binding_tests::missing_input_spend;
+    let (mut h, tip, honest, stored) =
+        restarted_with_stored_copy(false, |honest, _| honest.to_vec()).await;
+    let position = stored.block_number().0 + 1;
+    let slot = stored.slot().0;
+    let bad =
+        super::body_binding_tests::forge_with(&mut h, slot, position, tip.1, vec![spend()]).await;
+    let block = h.decode(&bad).expect("decodes");
+    {
+        let mut db = h.node.chain_db.write().await;
+        db.remove_volatile_blocks_durable(&[*stored.hash()])
+            .unwrap();
+        let (hash, prev) = (*block.hash(), *block.prev_hash());
+        db.add_block(hash, block.slot(), block.block_number(), prev, bad)
+            .expect("store");
+    }
+    assert_replay_rejected(h, tip, honest, block).await;
+
+    let (mut h, tip) = harness().await;
+    let honest = honest_on(&mut h, tip, 2).await;
+    let kes = bad_kes(&honest, &h);
+    let bad = store_unapplied_bytes(&mut h, kes).await;
+    assert_bridge_rejected(&mut h, tip, bad).await;
+
+    let (mut h, tip) = harness().await;
+    let honest = honest_on(&mut h, tip, 2).await;
+    let slot = h.decode(&honest).unwrap().slot().0;
+    let bad = super::body_binding_tests::forge_with(&mut h, slot, 2, tip.1, vec![spend()]).await;
+    let bad = store_unapplied_bytes(&mut h, bad).await;
+    assert_bridge_rejected(&mut h, tip, bad).await;
+}
+
+/// Nor is a stored block with an inflated number excused.
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
     if !run_in_trusted_catchup_child(
@@ -768,8 +798,6 @@ async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
         )
         .expect("store the inflated block");
     }
-    let failures = h.header_failures();
-
     let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     h.node.replay_ledger_from_storage(shutdown_rx).await;
 
@@ -778,11 +806,6 @@ async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
         h.ledger_tip_point().await,
         point((bad.slot().0, *bad.hash())),
         "not applied"
-    );
-    assert_eq!(
-        h.header_failures(),
-        failures,
-        "by the number check, not the header"
     );
     let _ = tip;
 }
@@ -819,29 +842,13 @@ async fn trusted_catchup_still_holds_stored_blocks_to_the_checkpoints() {
     assert_bridge_rejected(&mut h, tip, bad).await;
 }
 
-/// An earlier block's ApplyOnly failure only warns, so the ledger can trail the
-/// walk. The next block does not extend the ledger tip and must stop the walk
-/// WITHOUT being refused: judged against the wrong parent state its honest hash
-/// would be blacklisted. (Trusted catchup, so the era-retagged block passes the
-/// envelope and fails the ApplyOnly apply; its honest child then follows it.)
+/// The replay stops at a stored copy it discards. The block after that copy does not
+/// extend the ledger tip then and must not be refused: judged against the wrong parent
+/// state its honest hash would be blacklisted.
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip() {
-    if !run_in_trusted_catchup_child(
-        "stored_header_tests::replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip",
-    ) {
-        return;
-    }
     let (mut h, _tip, _honest, retagged) =
         restarted_with_stored_copy(false, |honest, _| super::era_tag_tests::retag(honest, 6)).await;
-    // An unpaired store: the volatile blocks go through ApplyOnly, whose failure
-    // only warns.
-    h.node
-        .ledger_state
-        .write()
-        .await
-        .utxo
-        .utxo_set
-        .set_store_paired(false);
     // An honest child of the retagged copy, stored after it.
     let child_cbor = h
         .forge_at(
