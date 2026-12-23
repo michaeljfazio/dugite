@@ -32,6 +32,7 @@ use std::sync::Arc;
 use dugite_primitives::block::{BlockHeader, Point, Tip};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
+use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 
 use super::substates::ConsensusSubState;
@@ -276,7 +277,7 @@ impl HeaderState {
         &self,
         clock: &HeaderClock,
         era: Era,
-        extra_entropy: Hash32,
+        extra_entropy: Nonce,
         slot: SlotNo,
     ) -> Hash32 {
         self.ticked(clock, era, extra_entropy, slot).epoch
@@ -288,7 +289,7 @@ impl HeaderState {
     ///
     /// Byron has no nonces. The ledger holds the neutral ones through it, from
     /// which a step changes nothing.
-    fn ticked(&self, clock: &HeaderClock, era: Era, extra_entropy: Hash32, slot: SlotNo) -> Nonces {
+    fn ticked(&self, clock: &HeaderClock, era: Era, extra_entropy: Nonce, slot: SlotNo) -> Nonces {
         let mut n = self.nonces;
         if clock.epoch_of_slot(slot) != self.epoch(clock) {
             n.epoch = compute_epoch_boundary_nonce(
@@ -308,7 +309,7 @@ impl HeaderState {
         &mut self,
         clock: &HeaderClock,
         era: Era,
-        extra_entropy: Hash32,
+        extra_entropy: Nonce,
         header: &BlockHeader,
     ) -> Undo {
         if era == Era::Byron {
@@ -338,7 +339,7 @@ impl HeaderState {
 
     /// The same for a Byron header, which has no nonce and no counter.
     fn follow_byron(&mut self, clock: &HeaderClock, tip: HeaderTip) -> Undo {
-        let mut nonces = self.ticked(clock, Era::Byron, Hash32::ZERO, tip.slot);
+        let mut nonces = self.ticked(clock, Era::Byron, Nonce::Neutral, tip.slot);
         nonces.lab = Hash32::ZERO;
         self.advance(clock, tip, nonces, None)
     }
@@ -428,7 +429,7 @@ impl HeaderHistory {
         &mut self,
         clock: &HeaderClock,
         era: Era,
-        extra_entropy: Hash32,
+        extra_entropy: Nonce,
         header: &BlockHeader,
     ) {
         let undo = self.current.follow(clock, era, extra_entropy, header);
@@ -763,7 +764,7 @@ pub struct EpochHeaderView {
     /// the old era.
     pub era_by_version: bool,
     /// `ppExtraEntropy`, a term of the epoch nonce before Babbage.
-    pub extra_entropy: Hash32,
+    pub extra_entropy: Nonce,
     /// `plvProtocolVersion`'s major.
     pub protocol_major: u64,
     /// `plvMaxBodySize`.

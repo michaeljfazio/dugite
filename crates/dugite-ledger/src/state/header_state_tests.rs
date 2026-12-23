@@ -14,6 +14,7 @@ use dugite_primitives::block::{Block, Point};
 use dugite_primitives::credentials::Credential;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::{blake2b_256, Hash28, Hash32};
+use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{EpochNo, SlotNo};
 use dugite_primitives::transaction::{
     Anchor, GovAction, GovActionId, ProposalProcedure, ProtocolParamUpdate, Vote, Voter,
@@ -613,7 +614,7 @@ fn the_intersection_is_the_last_shared_point() {
                 h.slot.0 += 1 + i;
                 h.block_number.0 += 1 + i;
                 h.header_hash = blake2b_256(&[leaves as u8, i as u8, 0xf0]);
-                theirs.follow(&clock, Era::Babbage, Hash32::ZERO, &h);
+                theirs.follow(&clock, Era::Babbage, Nonce::Neutral, &h);
             }
             for our_tip in 0..n {
                 let mut ours = whole.clone();
@@ -692,13 +693,13 @@ fn following_headers_equals_applying_blocks() {
                 assert_eq!(state.epoch.0, parent);
                 assert_eq!(
                     h.current()
-                        .epoch_nonce_at(&clock, a.block.era, Hash32::ZERO, slot),
+                        .epoch_nonce_at(&clock, a.block.era, Nonce::Neutral, slot),
                     state.epoch_nonce_for_slot(slot.0),
                     "the epoch nonce for slot {}",
                     slot.0
                 );
             }
-            h.follow(&clock, a.block.era, Hash32::ZERO, &a.block.header);
+            h.follow(&clock, a.block.era, Nonce::Neutral, &a.block.header);
             assert_same_state(h.current(), &a.live);
         }
         if start == 0 {
@@ -725,10 +726,10 @@ fn following_headers_equals_applying_blocks() {
         let next_epoch = SlotNo((slot / EPOCH + 1) * EPOCH);
         c.applied[i - 1]
             .live
-            .epoch_nonce_at(&clock, Era::Conway, Hash32::ZERO, next_epoch)
+            .epoch_nonce_at(&clock, Era::Conway, Nonce::Neutral, next_epoch)
             != c.applied[i]
                 .live
-                .epoch_nonce_at(&clock, Era::Conway, Hash32::ZERO, next_epoch)
+                .epoch_nonce_at(&clock, Era::Conway, Nonce::Neutral, next_epoch)
     };
     assert!(moved(EPOCH + 74), "control: Babbage, before its freeze");
     assert!(!moved(EPOCH + 80), "control: Babbage, frozen");
@@ -744,7 +745,7 @@ fn a_rewind_equals_the_state_of_its_target() {
     let clock = c.clock();
     let mut whole = HeaderHistory::new(c.applied[0].live.clone());
     for a in &c.applied[1..] {
-        whole.follow(&clock, a.block.era, Hash32::ZERO, &a.block.header);
+        whole.follow(&clock, a.block.era, Nonce::Neutral, &a.block.header);
     }
     assert_eq!(whole.len(), c.applied.len() - 1);
     for (i, a) in c.applied.iter().enumerate() {
@@ -781,7 +782,7 @@ fn a_rewind_equals_the_state_of_its_target() {
     ] {
         c.apply(slot);
         let a = c.applied.last().unwrap();
-        whole.follow(&clock, a.block.era, Hash32::ZERO, &a.block.header);
+        whole.follow(&clock, a.block.era, Nonce::Neutral, &a.block.header);
         assert_same_state(whole.current(), &a.live);
     }
 }
@@ -793,7 +794,7 @@ fn trimming_keeps_every_state_from_the_immutable_tip_on() {
     let clock = c.clock();
     let mut h = HeaderHistory::new(c.applied[0].live.clone());
     for a in &c.applied[1..] {
-        h.follow(&clock, a.block.era, Hash32::ZERO, &a.block.header);
+        h.follow(&clock, a.block.era, Nonce::Neutral, &a.block.header);
     }
     let immutable = 50;
     h.trim_before(c.applied[immutable].block.slot());
@@ -814,13 +815,13 @@ fn an_empty_epoch_is_one_tick() {
     c.apply(EPOCH + 2);
     let clock = c.clock();
     let live = &c.applied.last().unwrap().live;
-    let next = live.epoch_nonce_at(&clock, Era::Babbage, Hash32::ZERO, SlotNo(2 * EPOCH));
+    let next = live.epoch_nonce_at(&clock, Era::Babbage, Nonce::Neutral, SlotNo(2 * EPOCH));
     assert_ne!(
         next,
-        live.epoch_nonce_at(&clock, Era::Babbage, Hash32::ZERO, SlotNo(EPOCH + 3))
+        live.epoch_nonce_at(&clock, Era::Babbage, Nonce::Neutral, SlotNo(EPOCH + 3))
     );
     assert_eq!(
-        live.epoch_nonce_at(&clock, Era::Babbage, Hash32::ZERO, SlotNo(3 * EPOCH)),
+        live.epoch_nonce_at(&clock, Era::Babbage, Nonce::Neutral, SlotNo(3 * EPOCH)),
         next
     );
 }

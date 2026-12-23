@@ -59,7 +59,8 @@ async fn node_in(era: Era) -> Harness {
         pp.coins_per_utxo_word = Lovelace(4_321);
         pp.ada_per_utxo_byte = Lovelace(4_310);
         pp.cost_models.plutus_v1 = Some(vec![7, -8, 9]);
-        ls.consensus.extra_entropy = Hash32::from_bytes(EXTRA_ENTROPY);
+        ls.consensus.extra_entropy =
+            dugite_primitives::nonce::Nonce::Hash(Hash32::from_bytes(EXTRA_ENTROPY));
     }
     h.node.update_query_state().await;
     h

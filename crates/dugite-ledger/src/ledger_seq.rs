@@ -600,7 +600,7 @@ pub struct EpochTransitionDelta {
     /// post-transition capture here is exact — #782 (previously omitted from
     /// the delta entirely, so a fork rollback across an extra-entropy change
     /// silently regressed it, corrupting the next epoch's nonce derivation).
-    pub extra_entropy: Hash32,
+    pub extra_entropy: dugite_primitives::nonce::Nonce,
     /// Reward credits applied to individual accounts.
     pub reward_credits: HashMap<Hash32, Lovelace>,
     /// Pool retirements processed: pools removed.

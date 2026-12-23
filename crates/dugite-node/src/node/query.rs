@@ -53,8 +53,7 @@ pub(crate) fn genesis_config_snapshot(
             tau_den,
             d_num: gp.decentralisation_param.numerator(),
             d_den: gp.decentralisation_param.denominator(),
-            extra_entropy: (gp.extra_entropy.0 != dugite_primitives::hash::Hash32::ZERO)
-                .then(|| gp.extra_entropy.0.as_ref().to_vec()),
+            extra_entropy: gp.extra_entropy.0.hash().map(|h| h.as_ref().to_vec()),
             protocol_version_major: gp.protocol_version.major,
             protocol_version_minor: gp.protocol_version.minor,
             min_utxo_value: gp.min_u_tx_o_value,
@@ -1579,10 +1578,12 @@ impl Node {
         // Build protocol params snapshot for CBOR encoding
         let mut protocol_params = protocol_params_snapshot(&ls.epochs.protocol_params);
         // The current `ppExtraEntropy` (Shelley through Alonzo) lives with the nonces:
-        // `ConsensusSubState::extra_entropy`, where `Hash32::ZERO` is `NeutralNonce`.
-        protocol_params.extra_entropy = (ls.consensus.extra_entropy
-            != dugite_primitives::hash::Hash32::ZERO)
-            .then(|| ls.consensus.extra_entropy.as_ref().to_vec());
+        // `ConsensusSubState::extra_entropy`.
+        protocol_params.extra_entropy = ls
+            .consensus
+            .extra_entropy
+            .hash()
+            .map(|h| h.as_ref().to_vec());
         // `previousPParams`: the params in force before the last enactment.
         let prev_protocol_params = protocol_params_snapshot(&ls.epochs.prev_protocol_params);
         // #994: `nextRatifyState.nextEnactState.ensCurPParams` is the params
