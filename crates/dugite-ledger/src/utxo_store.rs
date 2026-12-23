@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 #[cfg(test)]
 use tempfile::TempDir;
 
@@ -29,14 +30,46 @@ use dugite_primitives::address::Address;
 use dugite_primitives::hash::TransactionHash;
 use dugite_primitives::transaction::{TransactionInput, TransactionOutput};
 use dugite_primitives::value::Lovelace;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info};
 
 use crate::utxo::UtxoError;
+
+/// The first file system or data error a [`UtxoStore`] met. The store is not
+/// used again after it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("UTxO store {operation} failed: {error}")]
+pub struct UtxoStoreFailure {
+    /// What the store was asked for.
+    pub operation: &'static str,
+    /// The error, as text.
+    pub error: String,
+    /// No space, or no quota, is left on the disk.
+    pub disk_full: bool,
+    /// The process, or the system, has no file handle left.
+    pub out_of_file_handles: bool,
+}
+
+type FailureHook = Box<dyn Fn(&UtxoStoreFailure) + Send + Sync>;
 
 /// LSM-tree backed UTxO set.
 ///
 /// Stores UTxO entries on disk via `dugite-lsm`, with an in-memory address
 /// index for efficient address-based queries (N2C LocalStateQuery).
+///
+/// # Failures
+///
+/// A read or write that fails must not be answered as "no such UTxO", nor
+/// leave a set that lacks a change. Reads and block changes have no error in
+/// their result, so they panic, as the exception of cardano-node's LSM tables
+/// unwinds through its ledger; `flush` and `save_snapshot` return the error.
+/// A panic ends only the task it happens in. So the first failure is also kept
+/// ([`Self::failure`]) and given to the hook set with [`Self::on_failure`],
+/// with which the node stops itself, and from then on every operation fails:
+/// nothing that is still running can read, change or save the store.
+///
+/// An entry whose key or value does not decode is such a failure too: it is in
+/// the set, and nothing can say what it is. A store in an older value layout
+/// does not get that far, as opening it is refused (see [`Self::check_schema`]).
 pub struct UtxoStore {
     tree: LsmTree,
     path: PathBuf,
@@ -49,6 +82,10 @@ pub struct UtxoStore {
     address_index: HashMap<Address, HashSet<TransactionInput>>,
     /// When false, address index operations are skipped (for fast replay).
     indexing_enabled: bool,
+    /// The first failure.
+    failure: OnceLock<UtxoStoreFailure>,
+    /// Told about the first failure.
+    failure_hook: Option<FailureHook>,
     /// Owned temporary directory for test-only stores created via `new_temp()`.
     /// Holding this here ensures the directory is cleaned up when the store is
     /// dropped, rather than being leaked via `std::mem::forget`.
@@ -69,11 +106,8 @@ fn encode_key(input: &TransactionInput) -> Key {
 
 /// Decode a raw LSM key back into a [`TransactionInput`].
 ///
-/// Returns `None` if `key` is shorter than [`KEY_SIZE`] — a well-formed
-/// store never produces such a key, but a crash-corrupted on-disk page
-/// could (#806 DEFECT B). Guarding here instead of slice-indexing directly
-/// turns a would-be panic on corrupt data into a value the caller can log
-/// and skip.
+/// Returns `None` if `key` is shorter than [`KEY_SIZE`]: a well-formed store
+/// never holds such a key, and the caller treats it as a failure of the store.
 #[inline]
 fn decode_key(key: &Key) -> Option<TransactionInput> {
     let bytes = key.as_ref();
@@ -113,8 +147,8 @@ fn encode_value(output: &TransactionOutput) -> Value {
 }
 
 #[inline]
-fn decode_value(value: &Value) -> Option<TransactionOutput> {
-    bincode::deserialize(value.as_ref()).ok()
+fn decode_value(value: &Value) -> Result<TransactionOutput, bincode::Error> {
+    bincode::deserialize(value.as_ref())
 }
 
 /// LSM configuration for the UTxO store.
@@ -140,6 +174,8 @@ impl UtxoStore {
             count: 0,
             address_index: HashMap::new(),
             indexing_enabled: true,
+            failure: OnceLock::new(),
+            failure_hook: None,
             #[cfg(test)]
             _temp_dir: None,
         }
@@ -328,7 +364,100 @@ impl UtxoStore {
             count: 0,
             address_index: HashMap::new(),
             indexing_enabled: true,
+            failure: OnceLock::new(),
+            failure_hook: None,
             _temp_dir: Some(dir),
+        })
+    }
+
+    /// Call `hook` at the first failure, on the thread that meets it, or now
+    /// when there has been one.
+    pub fn on_failure(&mut self, hook: impl Fn(&UtxoStoreFailure) + Send + Sync + 'static) {
+        if let Some(failure) = self.failure.get() {
+            hook(failure);
+        }
+        self.failure_hook = Some(Box::new(hook));
+    }
+
+    /// The first failure, after which the store is not used again.
+    pub fn failure(&self) -> Option<&UtxoStoreFailure> {
+        self.failure.get()
+    }
+
+    /// Note that `operation` failed, and return the first failure.
+    fn failed(&self, operation: &'static str, e: &dugite_lsm::Error) -> UtxoStoreFailure {
+        self.note(UtxoStoreFailure {
+            operation,
+            error: e.to_string(),
+            disk_full: e.is_disk_full(),
+            out_of_file_handles: e.is_out_of_file_handles(),
+        })
+    }
+
+    /// Keep `failure` if it is the first one, tell the hook, and return the
+    /// first one.
+    fn note(&self, failure: UtxoStoreFailure) -> UtxoStoreFailure {
+        let mut first = false;
+        let failure = self.failure.get_or_init(|| {
+            first = true;
+            failure
+        });
+        if let (true, Some(hook)) = (first, &self.failure_hook) {
+            hook(failure);
+        }
+        failure.clone()
+    }
+
+    /// The tree, for an operation that has no error in its result.
+    fn tree(&self) -> &LsmTree {
+        self.assert_usable();
+        &self.tree
+    }
+
+    /// See [`Self::tree`].
+    fn tree_mut(&mut self) -> &mut LsmTree {
+        self.assert_usable();
+        &mut self.tree
+    }
+
+    fn assert_usable(&self) {
+        if let Some(failure) = self.failure.get() {
+            panic!("FATAL: the UTxO store is not used after a failure: {failure}");
+        }
+    }
+
+    /// The value of a tree operation, or a panic. See "Failures" above.
+    fn or_stop<T>(&self, operation: &'static str, result: Result<T, dugite_lsm::Error>) -> T {
+        result.unwrap_or_else(|e| {
+            self.failed(operation, &e);
+            panic!("FATAL: UtxoStore {operation} failed: {e}");
+        })
+    }
+
+    /// The entry of the store is unreadable: a panic, as for a failed read.
+    fn stop_undecodable(&self, operation: &'static str, error: String) -> ! {
+        self.note(UtxoStoreFailure {
+            operation,
+            error: error.clone(),
+            disk_full: false,
+            out_of_file_handles: false,
+        });
+        panic!("FATAL: UtxoStore {operation} failed: {error}");
+    }
+
+    /// The output stored for `input`, or a panic.
+    fn decode_or_stop(
+        &self,
+        operation: &'static str,
+        input: &TransactionInput,
+        value: &Value,
+    ) -> TransactionOutput {
+        decode_value(value).unwrap_or_else(|e| {
+            let (tx, index) = (&input.transaction_id, input.index);
+            self.stop_undecodable(
+                operation,
+                format!("the stored output {tx}#{index} does not decode: {e}"),
+            )
         })
     }
 
@@ -351,12 +480,11 @@ impl UtxoStore {
     pub fn holds_entries(&self) -> bool {
         let from = Key::from(&[0x00u8; KEY_SIZE][..]);
         let to = Key::from(&[0xFFu8; KEY_SIZE][..]);
-        match self.tree.range(&from, &to) {
-            Ok(mut it) => it.next().is_some(),
-            // A run that cannot be read must not answer "empty" (the same
-            // rule as a failed `get`): the node would replay over it.
-            Err(e) => panic!("FATAL: UtxoStore range scan failed: {e}"),
-        }
+        // A run that cannot be read must not answer "empty" (the same rule as
+        // a failed `get`): the node would replay over it.
+        self.or_stop("range scan", self.tree().range(&from, &to))
+            .next()
+            .is_some()
     }
 
     /// Number of addresses in the secondary index.
@@ -381,19 +509,14 @@ impl UtxoStore {
     ///
     /// # Panics
     ///
-    /// Panics on an LSM read error. Silently mapping a read error to `None`
-    /// here would make an existing UTxO look absent to callers (e.g. a
+    /// Panics on an LSM read error, and on a value that does not decode.
+    /// Silently mapping either to `None` here would make an existing UTxO look absent to callers (e.g. a
     /// false `InputNotFound` during validation) — crash-don't-diverge, same
     /// policy as `insert`/`delete`.
     pub fn lookup(&self, input: &TransactionInput) -> Option<TransactionOutput> {
         let key = encode_key(input);
-        match self.tree.get(&key) {
-            Ok(Some(value)) => decode_value(&value),
-            Ok(None) => None,
-            Err(e) => {
-                panic!("FATAL: UtxoStore lookup get failed: {e}")
-            }
-        }
+        self.or_stop("lookup get", self.tree().get(&key))
+            .map(|value| self.decode_or_stop("lookup", input, &value))
     }
 
     /// List every `(input, output)` pair whose output address matches `addr`.
@@ -429,13 +552,8 @@ impl UtxoStore {
     pub fn insert(&mut self, input: TransactionInput, output: TransactionOutput) {
         let key = encode_key(&input);
         let value = encode_value(&output);
-        if let Err(e) = self.tree.insert(&key, &value) {
-            panic!(
-                "FATAL: UtxoStore insert failed for {}#{}: {e}. \
-                 Cannot continue — UTxO loss causes unrecoverable ledger divergence.",
-                input.transaction_id, input.index
-            );
-        }
+        let written = self.tree_mut().insert(&key, &value);
+        self.or_stop("insert", written);
         if self.indexing_enabled {
             self.address_index
                 .entry(output.address.clone())
@@ -464,39 +582,25 @@ impl UtxoStore {
         let key = encode_key(input);
 
         // Single LSM get — the only lookup required.
-        let output = match self.tree.get(&key) {
-            Ok(Some(value)) => decode_value(&value),
-            Ok(None) => return None,
-            Err(e) => panic!(
-                "FATAL: UtxoStore remove get failed for {}#{}: {e}. \
-                 A swallowed read error would skip the tombstone and resurrect a spent UTxO.",
-                input.transaction_id, input.index
-            ),
-        };
+        let value = self.or_stop("remove get", self.tree().get(&key))?;
+        let output = self.decode_or_stop("remove", input, &value);
 
         // Key exists; write tombstone.
-        if let Err(e) = self.tree.delete(&key) {
-            panic!(
-                "FATAL: UtxoStore delete failed for {}#{}: {e}. \
-                 Cannot continue — failed UTxO delete causes unrecoverable ledger divergence.",
-                input.transaction_id, input.index
-            );
-        }
+        let deleted = self.tree_mut().delete(&key);
+        self.or_stop("delete", deleted);
         self.count = self.count.saturating_sub(1);
 
         // Update address index (only when enabled).
         if self.indexing_enabled {
-            if let Some(ref out) = output {
-                if let Some(inputs) = self.address_index.get_mut(&out.address) {
-                    inputs.remove(input); // O(1) HashSet remove
-                    if inputs.is_empty() {
-                        self.address_index.remove(&out.address);
-                    }
+            if let Some(inputs) = self.address_index.get_mut(&output.address) {
+                inputs.remove(input); // O(1) HashSet remove
+                if inputs.is_empty() {
+                    self.address_index.remove(&output.address);
                 }
             }
         }
 
-        output
+        Some(output)
     }
 
     /// Remove a UTxO without reading its value first.
@@ -519,13 +623,8 @@ impl UtxoStore {
             "remove_fast must only be called when indexing is disabled"
         );
         let key = encode_key(input);
-        if let Err(e) = self.tree.delete(&key) {
-            panic!(
-                "FATAL: UtxoStore delete failed for {}#{}: {e}. \
-                 Cannot continue — failed UTxO delete causes unrecoverable ledger divergence.",
-                input.transaction_id, input.index
-            );
-        }
+        let deleted = self.tree_mut().delete(&key);
+        self.or_stop("delete", deleted);
         self.count = self.count.saturating_sub(1);
     }
 
@@ -538,10 +637,8 @@ impl UtxoStore {
     /// `InputNotFound` during validation — crash-don't-diverge.
     pub fn contains(&self, input: &TransactionInput) -> bool {
         let key = encode_key(input);
-        match self.tree.get(&key) {
-            Ok(v) => v.is_some(),
-            Err(e) => panic!("FATAL: UtxoStore contains get failed: {e}"),
-        }
+        self.or_stop("contains get", self.tree().get(&key))
+            .is_some()
     }
 
     /// Apply a transaction: consume inputs, produce outputs.
@@ -583,22 +680,11 @@ impl UtxoStore {
                 // the two cases in replay mode we still call `get` once via
                 // `remove()`, but we skip the second `get` from `contains()`.
                 // Net effect: 1 lookup per input instead of 2.
-                let key = encode_key(input);
-                match self.tree.get(&key) {
-                    Ok(Some(_)) => {
-                        // Key exists — remove without reading the value.
-                        self.remove_fast(input);
-                    }
-                    Ok(None) => {
-                        return Err(UtxoError::InputNotFound(input.clone()));
-                    }
-                    Err(e) => panic!(
-                        "FATAL: UtxoStore apply_transaction existence check failed for {}#{}: {e}. \
-                         A swallowed read error would mislabel this as a missing input instead of \
-                         an I/O fault.",
-                        input.transaction_id, input.index
-                    ),
+                if !self.contains(input) {
+                    return Err(UtxoError::InputNotFound(input.clone()));
                 }
+                // Key exists — remove without reading the value.
+                self.remove_fast(input);
             }
         }
 
@@ -650,16 +736,8 @@ impl UtxoStore {
         // Validate all inputs across all transactions before modifying anything.
         for inputs in tx_inputs {
             for input in *inputs {
-                let key = encode_key(input);
-                match self.tree.get(&key) {
-                    Ok(Some(_)) => {} // exists
-                    Ok(None) => return Err(UtxoError::InputNotFound(input.clone())),
-                    Err(e) => panic!(
-                        "FATAL: UtxoStore apply_block_batch existence check failed for {}#{}: {e}. \
-                         A swallowed read error would mislabel this as a missing input instead of \
-                         an I/O fault.",
-                        input.transaction_id, input.index
-                    ),
+                if !self.contains(input) {
+                    return Err(UtxoError::InputNotFound(input.clone()));
                 }
             }
         }
@@ -704,12 +782,8 @@ impl UtxoStore {
         self.count = self.count.saturating_sub(total_inputs);
 
         // --- Pass 3: single LSM batch write ---
-        if let Err(e) = self.tree.apply_batch(&lsm_inserts, &lsm_deletes) {
-            panic!(
-                "FATAL: UtxoStore batch write failed: {e}. \
-                 Cannot continue — UTxO loss causes unrecoverable ledger divergence."
-            );
-        }
+        let written = self.tree_mut().apply_batch(&lsm_inserts, &lsm_deletes);
+        self.or_stop("batch write", written);
 
         Ok(())
     }
@@ -791,22 +865,15 @@ impl UtxoStore {
     /// ~1/256 of the set, drops the per-chunk Vec, and moves on, so peak
     /// memory scales with chunk size rather than total set size.
     ///
-    /// # Returns
+    /// # Panics
     ///
-    /// The number of entries that could not be decoded — either a key
-    /// shorter than [`KEY_SIZE`] or a value that failed `decode_value`
-    /// (#806 DEFECT B). A non-zero count means the underlying LSM tree has
-    /// corrupt/unreadable entries; every entry that failed to decode is
-    /// dropped from the callback stream (not delivered to `f`) rather than
-    /// panicking mid-scan, but callers that derive an authoritative count
-    /// from a `scan_all` pass (`count_entries`, `rebuild_address_index`)
-    /// MUST treat a non-zero return as "this scan is incomplete" and must
-    /// not silently trust the partial tally.
-    pub fn scan_all<F>(&self, mut f: F) -> usize
+    /// Panics on an LSM read error and on an entry that does not decode. A scan
+    /// that left either out would hand its caller a short UTxO set, from which
+    /// stake, reserves and query answers are derived.
+    pub fn scan_all<F>(&self, mut f: F)
     where
         F: FnMut(TransactionInput, TransactionOutput),
     {
-        let mut failures = 0usize;
         // Split on the first byte of the 36-byte key so that chunks are
         // non-overlapping.  Each chunk is [[prefix, 0..0], [prefix, FF..FF]]
         // (inclusive both ends — matches LsmTree::range semantics).
@@ -823,37 +890,19 @@ impl UtxoStore {
             }
             let from = Key::from(&from_bytes[..]);
             let to = Key::from(&to_bytes[..]);
-            let entries = match self.tree.range(&from, &to) {
-                Ok(it) => it,
-                // Skipping a chunk would hand callers a short UTxO set.
-                Err(e) => panic!("FATAL: UtxoStore scan_all range failed: {e}"),
-            };
+            // Skipping a chunk would hand callers a short UTxO set.
+            let entries = self.or_stop("scan_all range", self.tree().range(&from, &to));
             for (key, value) in entries {
                 let Some(input) = decode_key(&key) else {
-                    warn!(
-                        key_len = key.as_ref().len(),
-                        expected = KEY_SIZE,
-                        "UtxoStore scan_all: dropping entry with malformed (too-short) key \
-                         — on-disk corruption suspected"
-                    );
-                    failures += 1;
-                    continue;
+                    self.stop_undecodable(
+                        "scan",
+                        format!("a stored key has {} bytes", key.as_ref().len()),
+                    )
                 };
-                match decode_value(&value) {
-                    Some(output) => f(input, output),
-                    None => {
-                        warn!(
-                            tx = %input.transaction_id,
-                            index = input.index,
-                            "UtxoStore scan_all: dropping entry with undecodable value \
-                             — on-disk corruption suspected"
-                        );
-                        failures += 1;
-                    }
-                }
+                let output = self.decode_or_stop("scan", &input, &value);
+                f(input, output);
             }
         }
-        failures
     }
 
     /// Rebuild the address index by scanning all UTxO entries.
@@ -863,17 +912,6 @@ impl UtxoStore {
     /// multi-GB intermediate `Vec` that `iter()` + rebuild produced prior
     /// to #403.
     ///
-    /// # Corruption handling (#806 DEFECT B)
-    ///
-    /// If `scan_all` reports any decode failures, the scan is incomplete —
-    /// `self.count` is left at its previously-maintained value instead of
-    /// being overwritten with the (necessarily short) scanned total, and an
-    /// `error!` is logged. Silently reporting a shrunken count here would
-    /// mask on-disk corruption behind what looks like a normal UTxO set.
-    /// The address index itself is still replaced with whatever was
-    /// successfully scanned — a partial index is more useful than an empty
-    /// one, and is what's available either way.
-    ///
     /// [`scan_all`]: Self::scan_all
     pub fn rebuild_address_index(&mut self) {
         self.address_index.clear();
@@ -881,7 +919,7 @@ impl UtxoStore {
         // Rebuild into a local map so we don't need `&mut self` inside the
         // closure — `scan_all` takes `&self`.
         let mut address_index: HashMap<Address, HashSet<TransactionInput>> = HashMap::new();
-        let failures = self.scan_all(|input, output| {
+        self.scan_all(|input, output| {
             count += 1;
             address_index
                 .entry(output.address)
@@ -889,28 +927,11 @@ impl UtxoStore {
                 .insert(input);
         });
         self.address_index = address_index;
-        if failures > 0 {
-            error!(
-                failures,
-                scanned = count,
-                maintained_count = self.count,
-                "UtxoStore rebuild_address_index: {failures} entries failed to decode during \
-                 scan — keeping the previously-maintained count ({}) instead of the incomplete \
-                 scanned total ({count}); this indicates on-disk corruption",
-                self.count
-            );
-        } else {
-            self.count = count;
-        }
+        self.count = count;
         info!(
-            "Address index rebuilt: {} addresses, {} UTxOs{}",
+            "Address index rebuilt: {} addresses, {} UTxOs",
             self.address_index.len(),
             self.count,
-            if failures > 0 {
-                " (WARNING: decode failures detected during scan, see error log)"
-            } else {
-                ""
-            },
         );
     }
 
@@ -919,33 +940,12 @@ impl UtxoStore {
     /// Uses [`scan_all`] so that peak memory stays bounded even when the
     /// store holds millions of entries (#403).
     ///
-    /// # Corruption handling (#806 DEFECT B)
-    ///
-    /// If any entries failed to decode during the scan, `self.count` is
-    /// left unchanged (rather than being overwritten with the shorter
-    /// scanned total) and the previously-maintained count is returned. An
-    /// `error!` is logged so the corruption surfaces loudly instead of
-    /// silently shrinking the reported UTxO total.
-    ///
     /// [`scan_all`]: Self::scan_all
     pub fn count_entries(&mut self) -> usize {
         let mut count = 0usize;
-        let failures = self.scan_all(|_, _| count += 1);
-        if failures > 0 {
-            error!(
-                failures,
-                scanned = count,
-                maintained_count = self.count,
-                "UtxoStore count_entries: {failures} entries failed to decode during scan — \
-                 keeping the previously-maintained count ({}) instead of the incomplete scanned \
-                 total ({count}); this indicates on-disk corruption",
-                self.count
-            );
-            self.count
-        } else {
-            self.count = count;
-            count
-        }
+        self.scan_all(|_, _| count += 1);
+        self.count = count;
+        count
     }
 
     /// Save a persistent snapshot of the UTxO store.
@@ -954,9 +954,13 @@ impl UtxoStore {
     }
 
     /// Save a persistent snapshot of the UTxO store under `label`, which
-    /// [`Self::snapshot_label`] reads back.
+    /// [`Self::snapshot_label`] reads back. A store that has failed is never
+    /// saved, and an error here is such a failure.
     pub fn save_snapshot_labeled(&mut self, name: &str, label: &str) -> Result<(), UtxoStoreError> {
-        self.tree.save_snapshot(name, label)?;
+        self.check_usable()?;
+        self.tree
+            .save_snapshot(name, label)
+            .map_err(|e| self.failed("snapshot", &e))?;
         debug!("UTxO store snapshot saved: {name} ({label})");
         Ok(())
     }
@@ -973,18 +977,29 @@ impl UtxoStore {
 
     /// Delete a persistent snapshot.
     pub fn delete_snapshot(&self, name: &str) -> Result<(), UtxoStoreError> {
+        self.check_usable()?;
         self.tree.delete_snapshot(name)?;
         Ok(())
     }
 
-    /// Write the memtable to disk without taking a snapshot.
+    /// Write the memtable to disk without taking a snapshot. An error is a
+    /// failure of the store, as for [`Self::save_snapshot_labeled`].
     pub fn flush(&mut self) -> Result<(), UtxoStoreError> {
-        self.tree.flush()?;
+        self.check_usable()?;
+        self.tree.flush().map_err(|e| self.failed("flush", &e))?;
         Ok(())
+    }
+
+    fn check_usable(&self) -> Result<(), UtxoStoreError> {
+        match self.failure.get() {
+            Some(failure) => Err(failure.clone().into()),
+            None => Ok(()),
+        }
     }
 
     /// Rename a persistent snapshot, replacing any snapshot named `to`.
     pub fn rename_snapshot(&self, from: &str, to: &str) -> Result<(), UtxoStoreError> {
+        self.check_usable()?;
         self.tree.rename_snapshot(from, to)?;
         Ok(())
     }
@@ -998,8 +1013,18 @@ impl UtxoStore {
     ///
     /// After restoration, `count_entries()` and `rebuild_address_index()` must
     /// be called by the caller to refresh the in-memory metadata.
+    ///
+    /// An error in the snapshot itself leaves the store as it was. After any
+    /// other one it holds neither state, which is a failure of the store.
     pub fn restore_from_snapshot(&mut self, name: &str) -> Result<(), UtxoStoreError> {
-        self.tree.restore_from_snapshot(name)?;
+        self.check_usable()?;
+        if let Err(e) = self.tree.restore_from_snapshot(name) {
+            return Err(if self.tree.is_restoring() {
+                self.failed("restore", &e).into()
+            } else {
+                e.into()
+            });
+        }
         self.count = 0;
         self.address_index.clear();
         Ok(())
@@ -1027,6 +1052,9 @@ pub enum UtxoStoreError {
     Io(#[from] std::io::Error),
     #[error("LSM error: {0}")]
     Lsm(#[from] dugite_lsm::Error),
+    /// The store has failed, now or before, and is not used again.
+    #[error(transparent)]
+    Failed(#[from] UtxoStoreFailure),
     /// The store's values are in a different layout than this binary writes.
     #[error(
         "UTxO store at {path} has schema {found}, this node needs schema {expected}; \
@@ -1093,6 +1121,50 @@ mod tests {
             script_ref: None,
             is_legacy: false,
             raw_cbor: None,
+        }
+    }
+
+    /// An output can be far larger here than in its transaction: an empty list in
+    /// a datum takes 1 byte there and 13 here. So 5 KB on the wire pass 64 KiB in
+    /// the store, and such an output survives a kill, from the log and from a run.
+    #[test]
+    fn an_output_of_5_kb_can_take_more_than_64_kib_and_is_kept_whole() {
+        use dugite_primitives::transaction::PlutusData;
+        let output = |lists: usize| {
+            let data = PlutusData::List(vec![PlutusData::List(vec![]); lists]);
+            let raw_cbor = dugite_serialization::encode_plutus_data(&data);
+            let wire = raw_cbor.len();
+            let mut output = make_output(1);
+            output.datum = OutputDatum::InlineDatum {
+                data,
+                raw_cbor: Some(raw_cbor),
+            };
+            (wire, output)
+        };
+        let size = |lists| (output(lists).0, encode_value(&output(lists).1).len());
+        let (small, large) = (size(1_000), size(2_000));
+        assert_eq!((large.0 - small.0, large.1 - small.1), (1_000, 13_000));
+        let smallest = (1_000..).find(|n| size(*n).1 >= 65_536).unwrap();
+        println!(
+            "{smallest} lists: (wire, store) = {:?} bytes",
+            size(smallest)
+        );
+        println!("5500 lists: (wire, store) = {:?} bytes", size(5_500));
+        assert!(size(smallest).0 < 5_100);
+
+        let dir = tempfile::tempdir().unwrap();
+        let input = make_input(1, 0);
+        for flushed in [false, true] {
+            // The same value in both rounds: once from the log, once from a run.
+            let mut store = UtxoStore::open(dir.path()).unwrap();
+            store.insert(input.clone(), output(smallest).1);
+            if flushed {
+                store.flush().unwrap();
+            }
+            drop(store);
+            let store = UtxoStore::open(dir.path()).unwrap();
+            let kept = store.lookup(&input);
+            assert_eq!(kept, Some(output(smallest).1), "flushed {flushed}");
         }
     }
 
@@ -1682,9 +1754,8 @@ mod tests {
     //  Issue #805: LSM read errors must panic, not be swallowed as `None`.
     // ===================================================================
     //
-    // These tests force a real `Err` out of `LsmTree::get` by writing a
-    // single key with an immediate flush (memtable_size_mb = 0 forces a
-    // flush-to-disk after every insert), then flipping a byte inside the
+    // These tests force a real `Err` out of `LsmTree::get` by writing and
+    // flushing a single key, then flipping a byte inside the
     // resulting SSTable page's data region so its CRC32 no longer matches.
     // The corruption is applied to the *already-open* store/session so that
     // the read hits `SsTableReader::read_page` (which re-reads from disk on
@@ -1703,12 +1774,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let utxo_path = dir.path().join("utxo");
 
-        // memtable_size_mb = 0 forces `LsmTree::insert` to flush to disk
-        // immediately (approx_bytes() >= 0 is true as soon as the memtable
-        // is non-empty), so the entry lands in a real SSTable page.
         let mut store = UtxoStore::open_with_config(&utxo_path, 0, 1, 1).unwrap();
         let input = make_input(1, 0);
         store.insert(input.clone(), make_output(5_000_000));
+        store.flush().unwrap();
 
         let active_dir = utxo_path.join("active");
         let data_file = std::fs::read_dir(&active_dir)
@@ -1890,72 +1959,100 @@ mod tests {
         assert_eq!((found.as_str(), expected), ("1", UTXO_STORE_SCHEMA_VERSION));
     }
 
-    // ===================================================================
-    //  Issue #806 DEFECT B: scan_all must report decode failures, and
-    //  count_entries/rebuild_address_index must not silently overwrite the
-    //  maintained count with an incomplete scanned total.
-    // ===================================================================
-    //
-    // A byte-flip that breaks an LSM page's CRC32 makes `LsmTree::range()`
-    // silently drop the *entire run* (see `range()`'s `if let Ok(entries) =
-    // run.scan_range(...)`), so `scan_all` never even sees a `(key, value)`
-    // pair for it — there is nothing for `decode_key`/`decode_value` to
-    // reject in that case. The realistic case `scan_all` CAN and must
-    // detect is a value whose bytes are structurally valid (correct CRC)
-    // but are not valid `TransactionOutput` bincode — e.g. after a schema
-    // change. We simulate that by writing directly through the private
-    // `tree` field (visible to this submodule), bypassing `encode_value`.
+    // ── an entry that does not decode ────────────────────────────────────
 
-    #[test]
-    fn test_scan_all_reports_undecodable_value_and_preserves_maintained_count() {
+    /// A store with one good entry and one whose key and value are written as
+    /// they are: intact pages, but not what `encode_key`/`encode_value` write.
+    fn store_with_raw_entry(key: &Key, value: &[u8]) -> (UtxoStore, TransactionInput) {
         let mut store = UtxoStore::new_temp().unwrap();
         let healthy = make_input(0x11, 0);
         store.insert(healthy.clone(), make_output(1_000_000));
+        store.tree.insert(key, &Value::from(value)).unwrap();
+        (store, healthy)
+    }
 
-        // Second entry: valid LSM key/value (real CRC, real bloom/fence
-        // entry) but the value bytes are not valid `TransactionOutput`
-        // bincode. `self.count` is bumped manually to model "this UTxO was
-        // counted as live before its bytes became undecodable" — exactly
-        // the scenario the maintained-count guard exists to protect.
-        let bad_input = make_input(0x22, 0);
-        let bad_key = encode_key(&bad_input);
+    /// Such an entry is in the set, so no read may answer that it is not, and
+    /// no scan may leave it out: each stops, as a failed read does.
+    #[test]
+    fn test_an_undecodable_entry_is_a_failure_not_an_absent_utxo() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let bad = make_input(0x22, 0);
+        let garbage: &[u8] = &[0xDE, 0xAD, 0xBE];
+        type Use = fn(&mut UtxoStore, &TransactionInput);
+        let uses: [(&str, Use); 6] = [
+            ("lookup", |s, bad| drop(s.lookup(bad))),
+            ("remove", |s, bad| drop(s.remove(bad))),
+            ("scan", |s, _| s.scan_all(|_, _| ())),
+            ("scan", |s, _| drop(s.iter())),
+            ("scan", |s, _| _ = s.count_entries()),
+            ("scan", |s, _| s.rebuild_address_index()),
+        ];
+        for (operation, use_it) in uses {
+            let (mut store, healthy) = store_with_raw_entry(&encode_key(&bad), garbage);
+            assert!(store.lookup(&healthy).is_some(), "control");
+            let used = catch_unwind(AssertUnwindSafe(|| use_it(&mut store, &bad)));
+            assert!(used.is_err(), "{operation}");
+            let failure = store.failure().expect("kept").clone();
+            assert_eq!(failure.operation, operation);
+            let which = format!("{}#0 does not decode", bad.transaction_id);
+            assert!(failure.error.contains(&which), "{failure}");
+            assert!(store.save_snapshot("s").is_err(), "{operation}");
+        }
+
+        let (store, _) = store_with_raw_entry(&Key::from([0x22, 1, 2]), garbage);
+        let scan = catch_unwind(AssertUnwindSafe(|| store.scan_all(|_, _| ())));
+        assert!(scan.is_err());
+        let failure = store.failure().expect("kept");
+        assert_eq!(failure.error, "a stored key has 3 bytes");
+    }
+
+    /// A store in an older layout is refused before anything is read from it,
+    /// so the node rebuilds it instead of stopping at the first value.
+    #[test]
+    fn test_a_store_in_an_older_layout_is_refused_before_a_value_is_read() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("utxo");
+        let mut store = UtxoStore::open(&path).unwrap();
+        let bad = encode_key(&make_input(0x22, 0));
         store
             .tree
-            .insert(&bad_key, &Value::from(&[0xDEu8, 0xAD, 0xBE][..]))
+            .insert(&bad, &Value::from(&[1u8, 2][..]))
             .unwrap();
-        store.count += 1;
+        store.save_snapshot("s").unwrap();
+        drop(store);
+        std::fs::write(path.join(SCHEMA_FILE), "2\n").unwrap();
+        for opened in [
+            UtxoStore::open(&path),
+            UtxoStore::open_from_snapshot(&path, "s"),
+        ] {
+            let e = opened.expect_err("refused");
+            assert!(matches!(e, UtxoStoreError::SchemaMismatch { .. }), "{e}");
+        }
+    }
 
-        assert_eq!(store.len(), 2, "maintained count reflects both entries");
+    /// A restore that stops half-way is a failure of the store. One whose
+    /// snapshot is missing or bad has changed nothing and is none.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_restore_that_stops_half_way_is_a_failure() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("utxo");
+        let mut store = UtxoStore::open(&path).unwrap();
+        let input = make_input(1, 0);
+        store.insert(input.clone(), make_output(5));
+        store.save_snapshot("s").unwrap();
+        assert!(store.restore_from_snapshot("none").is_err());
+        assert_eq!(store.failure(), None);
+        assert!(store.lookup(&input).is_some());
 
-        let mut seen = 0usize;
-        let failures = store.scan_all(|_, _| seen += 1);
-        assert_eq!(
-            seen, 1,
-            "only the healthy entry is delivered to the scan_all callback"
-        );
-        assert_eq!(
-            failures, 1,
-            "the undecodable value must be reported, not silently dropped"
-        );
-
-        // count_entries must NOT overwrite the maintained count (2) with
-        // the incomplete scanned total (1).
-        let reported = store.count_entries();
-        assert_eq!(
-            reported, 2,
-            "count_entries must keep the previously-maintained count on decode failure"
-        );
-        assert_eq!(store.len(), 2);
-
-        // rebuild_address_index: same guarantee, plus the healthy entry
-        // must still be present in the rebuilt index.
-        store.rebuild_address_index();
-        assert_eq!(
-            store.len(),
-            2,
-            "rebuild_address_index must keep the previously-maintained count on decode failure"
-        );
-        assert!(store.lookup(&healthy).is_some());
+        // A directory where the restore writes its manifest.
+        std::fs::create_dir(path.join("MANIFEST.tmp")).unwrap();
+        let e = store.restore_from_snapshot("s").unwrap_err();
+        assert!(matches!(e, UtxoStoreError::Failed(_)), "{e:?}");
+        assert_eq!(store.failure().unwrap().operation, "restore");
+        assert!(store.delete_snapshot("s").is_err());
+        assert!(store.rename_snapshot("s", "t").is_err());
+        assert_eq!(store.list_snapshots(), ["s"]);
     }
 
     fn store_image(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
@@ -2057,5 +2154,82 @@ mod tests {
         drop(store);
         assert!(!path.join("lock").exists(), "no lock file was created");
         assert_eq!(before, store_image(&path), "nothing was written");
+    }
+
+    /// The first failure is kept, told once, and ends every use of the store,
+    /// also when its cause has passed.
+    #[test]
+    fn test_a_store_is_not_used_after_a_failure() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = UtxoStore::open(dir.path()).unwrap();
+        let told = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let t = told.clone();
+        store.on_failure(move |f| t.lock().push(f.clone()));
+        let input = make_input(1, 0);
+        store.insert(input.clone(), make_output(5));
+        store.save_snapshot("before").unwrap();
+        store.insert(make_input(2, 0), make_output(6));
+
+        // A directory where the manifest is written: the flush cannot finish.
+        let obstacle = dir.path().join("MANIFEST.tmp");
+        std::fs::create_dir(&obstacle).unwrap();
+        let first = match store.save_snapshot("after") {
+            Err(UtxoStoreError::Failed(f)) => f,
+            other => panic!("expected the failure, got {other:?}"),
+        };
+        assert_eq!(first.operation, "snapshot");
+        assert!(!first.disk_full && !first.out_of_file_handles);
+        std::fs::remove_dir(&obstacle).unwrap();
+
+        assert_eq!(store.failure(), Some(&first));
+        let same = |r: Result<(), UtxoStoreError>| match r {
+            Err(UtxoStoreError::Failed(f)) => assert_eq!(f, first),
+            other => panic!("expected the first failure, got {other:?}"),
+        };
+        same(store.save_snapshot("after"));
+        same(store.flush());
+        same(store.restore_from_snapshot("before"));
+        let mut panics = |f: &mut dyn FnMut(&mut UtxoStore)| {
+            assert!(catch_unwind(AssertUnwindSafe(|| f(&mut store))).is_err());
+        };
+        panics(&mut |s| drop(s.lookup(&input)));
+        panics(&mut |s| _ = s.contains(&input));
+        panics(&mut |s| _ = s.holds_entries());
+        panics(&mut |s| drop(s.iter()));
+        panics(&mut |s| s.insert(make_input(3, 0), make_output(7)));
+        panics(&mut |s| drop(s.remove(&input)));
+        panics(&mut |s| {
+            drop(s.apply_block_batch(&[&[]], &[(&TransactionHash::from_bytes([9; 32]), &[])]))
+        });
+        assert_eq!(*told.lock(), std::slice::from_ref(&first), "told once");
+        assert_eq!(store.list_snapshots(), ["before"]);
+
+        // A hook set after the failure is told at once.
+        let t = told.clone();
+        store.on_failure(move |f| t.lock().push(f.clone()));
+        assert_eq!(told.lock().len(), 2);
+    }
+
+    /// A read that fails is such a failure too, and the cause is recognised.
+    #[test]
+    fn test_a_read_error_is_kept_with_its_cause() {
+        let (store, input, _dir) = make_store_with_corrupt_entry();
+        let read = std::panic::AssertUnwindSafe(|| store.lookup(&input));
+        assert!(std::panic::catch_unwind(read).is_err());
+        assert_eq!(store.failure().unwrap().operation, "lookup get");
+
+        let cause = |code: i32| {
+            let store = UtxoStore::new_temp().unwrap();
+            let f = store.failed("flush", &std::io::Error::from_raw_os_error(code).into());
+            (f.disk_full, f.out_of_file_handles)
+        };
+        #[cfg(unix)]
+        {
+            assert_eq!(cause(28), (true, false), "ENOSPC");
+            assert_eq!(cause(24), (false, true), "EMFILE");
+            assert_eq!(cause(23), (false, true), "ENFILE");
+            assert_eq!(cause(5), (false, false), "EIO");
+        }
     }
 }

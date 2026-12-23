@@ -499,26 +499,24 @@ fn build_logging_opts(log: &LogArgs) -> Result<logging::LoggingOpts> {
 #[tokio::main]
 async fn main() -> Result<()> {
     // Install a panic hook that writes a structured message to stderr *and*
-    // emits a tracing ERROR event before the process aborts.
+    // emits a tracing ERROR event.
     //
-    // The release profile uses `panic = "abort"` which normally kills the
-    // process immediately — bypassing any buffered log output — making silent
-    // crashes extremely difficult to diagnose. This hook ensures that at
-    // minimum the panic location and message are written to stderr, and gives
-    // the tracing subscriber a brief window to flush its internal buffer.
+    // Every profile unwinds (`panic = "unwind"` in the workspace manifest), so
+    // a panic ends only the task it happens in, and the process when that is
+    // the main one. What must stop the node says so itself (`Node::run`).
     std::panic::set_hook(Box::new(|info| {
         // Always write to stderr directly (bypasses any log buffering).
         eprintln!("PANIC: {info}");
 
         // Also emit through tracing so the message appears in structured log
         // files / journald / file appenders if they are still live.
-        tracing::error!(panic_info = %info, "Node panicked — aborting");
+        tracing::error!(panic_info = %info, "Panic");
 
         // Give the subscriber a brief window to flush its internal buffer.
         // We cannot call `shutdown_tracer()` here because the subscriber is not
         // guaranteed to be a TracingSubscriber, and `tracing` itself does not
-        // expose a flush primitive. A short sleep is a best-effort approach;
-        // the subsequent `panic=abort` will terminate the process regardless.
+        // expose a flush primitive. A short sleep is a best-effort approach,
+        // for a panic that ends the process.
         std::thread::sleep(std::time::Duration::from_millis(50));
     }));
 
@@ -2985,9 +2983,16 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     // snapshot).  Do NOT race it with an outer select! — that drops the
     // run future mid-shutdown and leaves spawned tasks (metrics, N2C/N2N
     // connections) alive, causing the process to hang.
-    node.run().await?;
-
-    Ok(())
+    let stopped = node.run().await;
+    if stopped.is_err() {
+        // Returning drops the runtime, which waits for its blocking tasks. The
+        // node must be gone after an error whether or not they end.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::process::exit(1);
+        });
+    }
+    stopped
 }
 
 #[cfg(test)]

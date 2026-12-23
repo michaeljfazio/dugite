@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::bloom::BloomFilter;
 use crate::cache::{BlockCache, CacheKey};
 use crate::error::Result;
+use crate::fault::{point, Step};
 use crate::fence::FenceIndex;
 use crate::key::Key;
 use crate::sstable::reader::SsTableReader;
@@ -36,9 +37,7 @@ pub struct Run {
 
 #[allow(dead_code)]
 impl Run {
-    /// Write a new sorted run from the given entries.
-    ///
-    /// Creates three files: `run-{id:06}.data`, `.bloom`, `.index`.
+    /// Write a new sorted run from a slice of entries. See [`Run::write_from`].
     pub fn write(
         dir: &Path,
         id: u64,
@@ -46,16 +45,35 @@ impl Run {
         page_size: usize,
         bloom_bits_per_key: usize,
     ) -> Result<Self> {
+        let entries = entries.iter().map(|(k, v)| (k, v));
+        Self::write_from(dir, id, entries, page_size, bloom_bits_per_key)
+    }
+
+    /// Write a new sorted run from the given entries.
+    ///
+    /// Creates three files: `run-{id:06}.data`, `.bloom`, `.index`. On an
+    /// error some of them may exist: the caller removes them with
+    /// [`Run::delete_files`].
+    pub fn write_from<'a>(
+        dir: &Path,
+        id: u64,
+        entries: impl ExactSizeIterator<Item = (&'a Key, &'a Option<Value>)>,
+        page_size: usize,
+        bloom_bits_per_key: usize,
+    ) -> Result<Self> {
         let data_path = run_data_path(dir, id);
         let bloom_path = run_bloom_path(dir, id);
         let index_path = run_index_path(dir, id);
 
+        point(Step::RunData)?;
         let result = write_sstable(&data_path, entries, page_size, bloom_bits_per_key)?;
 
         // Write bloom filter
+        point(Step::RunBloom)?;
         fs::write(&bloom_path, result.bloom.to_bytes())?;
 
         // Write fence index
+        point(Step::RunIndex)?;
         fs::write(&index_path, result.fence.to_bytes()?)?;
 
         let reader = SsTableReader::open(&data_path, page_size);
@@ -73,6 +91,8 @@ impl Run {
 
     /// Open an existing run from disk.
     pub fn open(dir: &Path, id: u64, page_size: usize) -> Result<Self> {
+        #[cfg(test)]
+        OPENED.with(|n| n.set(n.get() + 1));
         let data_path = run_data_path(dir, id);
         let bloom_path = run_bloom_path(dir, id);
         let index_path = run_index_path(dir, id);
@@ -234,30 +254,50 @@ impl Run {
     }
 
     /// fsync the run's files and their directory, so the run is durable
-    /// before a manifest that names it is saved. Files that do not exist
-    /// (a compaction that merged to nothing writes no run) are skipped.
+    /// before a manifest that names it is saved.
     pub fn sync_files(dir: &Path, id: u64) -> Result<()> {
+        point(Step::RunSync)?;
         for path in [
             run_data_path(dir, id),
             run_bloom_path(dir, id),
             run_index_path(dir, id),
         ] {
-            match fs::File::open(&path) {
-                Ok(f) => f.sync_all()?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e.into()),
-            }
+            fs::File::open(&path)?.sync_all()?;
         }
         sync_dir(dir)
     }
 
-    /// Delete the run files from disk.
-    pub fn delete_files(dir: &Path, id: u64) -> Result<()> {
-        let _ = fs::remove_file(run_data_path(dir, id));
-        let _ = fs::remove_file(run_bloom_path(dir, id));
-        let _ = fs::remove_file(run_index_path(dir, id));
-        Ok(())
+    /// The run read from `dir` instead, where its files are the same files.
+    pub fn moved_to(mut self, dir: &Path) -> Self {
+        self.reader = SsTableReader::open(&run_data_path(dir, self.id), self.page_size);
+        self
     }
+
+    /// Delete the run files from disk. All of them are tried, and the first
+    /// error is returned; a file that is not there is none. A file that stays
+    /// is one no manifest names, and the next open removes it.
+    pub fn delete_files(dir: &Path, id: u64) -> Result<()> {
+        let mut result = Ok(());
+        for path in [
+            run_data_path(dir, id),
+            run_bloom_path(dir, id),
+            run_index_path(dir, id),
+        ] {
+            match fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    result = result.and(Err(e.into()));
+                }
+                _ => {}
+            }
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many runs this thread opened. Opening one reads all of it.
+    pub(crate) static OPENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// fsync a directory, making the entries created or renamed in it durable.

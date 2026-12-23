@@ -1725,6 +1725,7 @@ dependencies = [
  "dugite-consensus",
  "dugite-crypto",
  "dugite-ledger",
+ "dugite-lsm",
  "dugite-mempool",
  "dugite-network",
  "dugite-primitives",
