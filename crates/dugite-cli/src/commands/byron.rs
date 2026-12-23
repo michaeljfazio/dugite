@@ -2,24 +2,27 @@
 //!
 //! Matches the `cardano-cli byron key <subcommand>` surface:
 //!
-//! | subcommand                  | action                                                         |
-//! |-----------------------------|----------------------------------------------------------------|
-//! | `signing-key-address`       | Derive a Byron base58 address from a signing key               |
-//! | `signing-key-public`        | Extract the public verification key from a signing key         |
-//! | `migrate-delegate-key-from` | Re-wrap a Byron-legacy delegate key into the current envelope  |
-//! | `convert-byron-key`         | Convert a Byron signing key to `Ed25519BIP32` Shelley envelope |
-//! | `convert-byron-genesis-vkey`| Convert a Byron genesis vkey to `GenesisUTxOVerificationKey`   |
+//! | subcommand                  | action                                                          |
+//! |-----------------------------|-----------------------------------------------------------------|
+//! | `signing-key-address`       | Derive a Byron base58 address from a signing key                |
+//! | `signing-key-public`        | Extract the public verification key from a signing key          |
+//! | `migrate-delegate-key-from` | Write a legacy key as `cardano-cli byron key keygen` does       |
+//! | `convert-byron-key`         | Put a Byron signing key into a text envelope                    |
+//! | `convert-byron-genesis-vkey`| Make a `GenesisVerificationKey_ed25519` of a Byron genesis key  |
 //!
-//! ## Byron Ed25519-BIP32 key format
+//! cardano-cli has the last two under `key`, with other options.
 //!
-//! All Byron signing keys are 96-byte blobs:
-//! - bytes  0-63: Ed25519 extended private key (clamped scalar || nonce)
-//! - bytes 64-95: 32-byte chain code
+//! ## The files of a Byron signing key
 //!
-//! The old "legacy" format (cardano-sl ≤ 1.17) stores a 128-byte blob where
-//! the first 64 bytes are the same extended key and bytes 64-127 are another
-//! 64-byte value (public key || chain code). We extract 64 || chain_code as
-//! the canonical 96 bytes.
+//! The key has 128 bytes: the extended secret key (64), the public key (32) and the chain code
+//! (32). `cardano-cli byron key` keeps it in a binary file, not in a text envelope, in one of two
+//! forms (cardano-cli 11.7.0.0, Byron/Key.hs L93-105):
+//!
+//! - Byron era: the key as one CBOR byte string. `keygen` writes it.
+//! - Legacy, of cardano-sl: `[[vss key], [key], [_ ], []]` (Byron/Legacy.hs L59-75).
+//!
+//! `key convert-byron-key` puts the key into a text envelope, which the `byron key` commands of
+//! cardano-cli do not read. Ours do, and also the envelopes of earlier dugite-cli versions.
 //!
 //! ## Byron public key format
 //!
@@ -56,11 +59,15 @@ pub struct ByronKeyCmd {
 enum ByronKeySubcommand {
     /// Derive the Byron base58 address corresponding to a signing key.
     SigningKeyAddress {
-        /// Path to the signing key file (text envelope)
+        /// Path to the signing key file
         #[arg(long)]
         secret: PathBuf,
 
-        /// Use Byron address format (base58)
+        /// The signing key is in the legacy format of cardano-sl
+        #[arg(long, conflicts_with = "byron_formats")]
+        byron_legacy_formats: bool,
+
+        /// The signing key is in the format of the Byron era, and so is the address (default)
         #[arg(long, conflicts_with = "shelley_formats")]
         byron_formats: bool,
 
@@ -74,37 +81,45 @@ enum ByronKeySubcommand {
 
     /// Print the public verification key corresponding to a signing key.
     SigningKeyPublic {
-        /// Path to the signing key file (text envelope)
+        /// The signing key is in the legacy format of cardano-sl
+        #[arg(long, conflicts_with = "byron_formats")]
+        byron_legacy_formats: bool,
+
+        /// The signing key is in the format of the Byron era (default)
+        #[arg(long)]
+        byron_formats: bool,
+
+        /// Path to the signing key file
         #[arg(long)]
         secret: PathBuf,
     },
 
-    /// Convert a Byron-legacy delegate key envelope to the current format.
+    /// Write a legacy signing key in the format of `cardano-cli byron key keygen`.
     MigrateDelegateKeyFrom {
-        /// Accept the old Byron-legacy envelope format
+        /// The source is in the legacy format of cardano-sl (default)
         #[arg(long, conflicts_with = "byron_formats")]
         byron_legacy_formats: bool,
 
-        /// Accept the current Byron envelope format
-        #[arg(long, conflicts_with = "byron_legacy_formats")]
+        /// The source is in the format of the Byron era already
+        #[arg(long)]
         byron_formats: bool,
 
-        /// Source signing key file (text envelope)
+        /// Source signing key file
         #[arg(long)]
         from: PathBuf,
 
-        /// Destination signing key file (written as the current `ByronSigningKey` type)
+        /// Destination signing key file, which must not exist
         #[arg(long)]
         to: PathBuf,
     },
 
-    /// Convert a Byron signing key envelope to the Shelley Ed25519BIP32 format.
+    /// Put a Byron signing key into a text envelope, as `key convert-byron-key` does.
     ConvertByronKey {
         /// Path to the Byron signing key file
         #[arg(long)]
         byron_signing_key_file: PathBuf,
 
-        /// Output path for the converted Shelley signing key file
+        /// Output path for the text envelope
         #[arg(long)]
         out_file: PathBuf,
     },
@@ -126,19 +141,24 @@ impl ByronKeyCmd {
         match self.command {
             ByronKeySubcommand::SigningKeyAddress {
                 secret,
+                byron_legacy_formats,
                 byron_formats: _,
                 shelley_formats,
                 network,
-            } => cmd_signing_key_address(&secret, shelley_formats, &network),
+            } => cmd_signing_key_address(&secret, byron_legacy_formats, shelley_formats, &network),
 
-            ByronKeySubcommand::SigningKeyPublic { secret } => cmd_signing_key_public(&secret),
-
-            ByronKeySubcommand::MigrateDelegateKeyFrom {
+            ByronKeySubcommand::SigningKeyPublic {
                 byron_legacy_formats,
                 byron_formats: _,
+                secret,
+            } => cmd_signing_key_public(&secret, byron_legacy_formats),
+
+            ByronKeySubcommand::MigrateDelegateKeyFrom {
+                byron_legacy_formats: _,
+                byron_formats,
                 from,
                 to,
-            } => cmd_migrate_delegate_key_from(&from, &to, byron_legacy_formats),
+            } => cmd_migrate_delegate_key_from(&from, &to, !byron_formats),
 
             ByronKeySubcommand::ConvertByronKey {
                 byron_signing_key_file,
@@ -160,16 +180,14 @@ impl ByronKeyCmd {
 /// `signing-key-address` — derive the Byron address for a signing key.
 fn cmd_signing_key_address(
     secret_path: &Path,
+    is_legacy: bool,
     shelley_formats: bool,
     network: &NodeNetwork,
 ) -> Result<()> {
     let testnet_magic = network.testnet_magic()?;
-    let (sk_bytes, _chain_code) = load_byron_signing_key(secret_path)
-        .with_context(|| format!("{}", secret_path.display()))?;
-
-    // Derive the Ed25519 compressed public key from the 64-byte extended scalar.
-    let pubkey = extended_scalar_to_pubkey(&sk_bytes)?;
-    let chain_code: [u8; 32] = _chain_code;
+    let key = read_byron_signing_key(secret_path, is_legacy)?;
+    let pubkey: [u8; 32] = key[64..96].try_into()?;
+    let chain_code: [u8; 32] = key[96..].try_into()?;
 
     if shelley_formats {
         // Shelley-format output: enterprise address bech32
@@ -215,60 +233,37 @@ fn cmd_signing_key_address(
 }
 
 /// `signing-key-public` — print the hex public key from a signing key.
-fn cmd_signing_key_public(secret_path: &Path) -> Result<()> {
-    let (sk_bytes, chain_code) = load_byron_signing_key(secret_path)
-        .with_context(|| format!("{}", secret_path.display()))?;
-    let pubkey = extended_scalar_to_pubkey(&sk_bytes)?;
-
-    // cardano-cli outputs the 64-byte vkey (pubkey || chain_code) in hex
-    let mut vkey64 = Vec::with_capacity(64);
-    vkey64.extend_from_slice(&pubkey);
-    vkey64.extend_from_slice(&chain_code);
-    println!("{}", hex::encode(&vkey64));
+fn cmd_signing_key_public(secret_path: &Path, is_legacy: bool) -> Result<()> {
+    let key = read_byron_signing_key(secret_path, is_legacy)?;
+    // The public key and the chain code
+    println!("{}", hex::encode(&key[64..]));
 
     Ok(())
 }
 
-/// `migrate-delegate-key-from` — re-wrap a Byron (or legacy) delegate key.
+/// `migrate-delegate-key-from` — write a signing key as `cardano-cli byron key keygen` does.
 fn cmd_migrate_delegate_key_from(from_path: &Path, to_path: &Path, is_legacy: bool) -> Result<()> {
-    let (kind, raw) = key_file::read_key(from_path, key_file::BYRON_SIGNING_TYPES)?;
-    if is_legacy && raw.len() != 128 {
+    let key = read_byron_signing_key(from_path, is_legacy)?;
+    if to_path.symlink_metadata().is_ok() {
         bail!(
-            "{}: a legacy key has 128 bytes, a {kind} has not",
-            from_path.display()
+            "the output file must not exist already: {}",
+            to_path.display()
         );
     }
-    let (sk, chain_code) = split_byron_signing_key(&raw)?;
-    let canonical_96 = [&sk[..], &chain_code].concat();
-
-    // Write out as `ByronSigningKey` with a CBOR-wrapped 96-byte payload.
-    let out_envelope = serde_json::json!({
-        "type": "ByronSigningKey",
-        "description": "Byron Signing Key",
-        "cborHex": hex::encode(cbor_wrap(&canonical_96))
-    });
-    super::secret_file::write_key(to_path, serde_json::to_string_pretty(&out_envelope)?)
-        .with_context(|| format!("writing {}", to_path.display()))?;
+    super::secret_file::write_key(to_path, cbor_wrap(&key))?;
 
     println!("Byron delegate key migrated to: {}", to_path.display());
     Ok(())
 }
 
-/// `convert-byron-key` — convert a Byron signing key to a Shelley Ed25519BIP32 envelope.
+/// `convert-byron-key` — put a Byron signing key into the text envelope that
+/// `cardano-cli key convert-byron-key --byron-payment-key-type` writes.
 fn cmd_convert_byron_key(from_path: &Path, out_path: &Path) -> Result<()> {
-    let (sk_extended, chain_code) =
-        load_byron_signing_key(from_path).with_context(|| format!("{}", from_path.display()))?;
+    let key = read_byron_signing_key(from_path, false)?;
 
-    // cardano-cli's file has the public key between the extended secret key and the chain code.
-    let pubkey = extended_scalar_to_pubkey(&sk_extended)?;
-    let key = [&sk_extended[..], &pubkey, &chain_code].concat();
-
-    let out_envelope = serde_json::json!({
-        "type": "PaymentExtendedSigningKeyShelley_ed25519_bip32",
-        "description": "Payment Signing Key",
-        "cborHex": hex::encode(cbor_wrap(&key))
-    });
-    super::secret_file::write_key(out_path, serde_json::to_string_pretty(&out_envelope)?)
+    let kind = "PaymentSigningKeyByron_ed25519_bip32";
+    let envelope = key_file::envelope_text(kind, "", &cbor_wrap(&key));
+    super::secret_file::write_key(out_path, envelope)
         .with_context(|| format!("writing {}", out_path.display()))?;
 
     println!(
@@ -282,16 +277,12 @@ fn cmd_convert_byron_key(from_path: &Path, out_path: &Path) -> Result<()> {
 fn cmd_convert_byron_genesis_vkey(from_path: &Path, out_path: &Path) -> Result<()> {
     let (_, raw) = key_file::read_key(from_path, key_file::BYRON_GENESIS_TYPES)?;
 
-    // Shelley `GenesisUTxOVerificationKey_ed25519` uses only the 32-byte pubkey
-    // (not the chain code).
+    // Without the chain code, as `cardano-cli key convert-byron-genesis-vkey` writes it.
     let pubkey_bytes = &raw[..32];
 
-    let out_envelope = serde_json::json!({
-        "type": "GenesisUTxOVerificationKey_ed25519",
-        "description": "Genesis UTxO Verification Key",
-        "cborHex": hex::encode(cbor_wrap(pubkey_bytes))
-    });
-    std::fs::write(out_path, serde_json::to_string_pretty(&out_envelope)?)
+    let kind = "GenesisVerificationKey_ed25519";
+    let envelope = key_file::envelope_text(kind, "", &cbor_wrap(pubkey_bytes));
+    std::fs::write(out_path, envelope)
         .with_context(|| format!("writing {}", out_path.display()))?;
 
     println!(
@@ -305,22 +296,69 @@ fn cmd_convert_byron_genesis_vkey(from_path: &Path, out_path: &Path) -> Result<(
 // Byron key loading helpers
 // ---------------------------------------------------------------------------
 
-/// Load a Byron signing key from a text envelope file.
+/// A Byron signing key: extended secret key, public key, chain code.
 ///
-/// Returns `(sk_extended_64, chain_code_32)`.
+/// `is_legacy` is the form of a binary file; a text envelope says itself what it is. The public
+/// key is the one in the file, as in cardano-cli. Bytes after the key are ignored there too.
 ///
-/// Accepted envelope types (in order of preference):
-/// - `ByronSigningKey`         — 96-byte payload (current format)
-/// - `ByronLegacySigningKey`   — 128-byte payload (cardano-sl legacy)
-fn load_byron_signing_key(path: &Path) -> Result<([u8; 64], [u8; 32])> {
-    let (_, raw) = key_file::read_key(path, key_file::BYRON_SIGNING_TYPES)?;
-    split_byron_signing_key(&raw)
+/// No error repeats anything of the file but the type of an envelope.
+pub(super) fn read_byron_signing_key(path: &Path, is_legacy: bool) -> Result<[u8; 128]> {
+    let file = std::fs::read(path)
+        .with_context(|| format!("cannot read the key file {}", path.display()))?;
+    let parse = || -> Result<[u8; 128]> {
+        if file.trim_ascii_start().starts_with(b"{") {
+            let text = std::str::from_utf8(&file).context("a text envelope is not UTF-8")?;
+            let (_, key) = key_file::parse_key(text, key_file::BYRON_SIGNING_TYPES)?;
+            if key.len() == 128 {
+                return Ok(key[..].try_into()?);
+            }
+            // dugite-cli 2.8 and earlier left the public key out.
+            let secret: [u8; 64] = key[..64].try_into()?;
+            let public = extended_scalar_to_pubkey(&secret)?;
+            return Ok([&secret[..], &public, &key[64..]].concat()[..].try_into()?);
+        }
+        let mut decoder = minicbor::Decoder::new(&file);
+        let key = if is_legacy {
+            legacy_key(&mut decoder)
+        } else {
+            decoder.bytes().ok()
+        };
+        key.and_then(|key| key.try_into().ok()).with_context(|| {
+            if is_legacy {
+                "no Byron signing key in the legacy format of cardano-sl (for a file of \
+                 `cardano-cli byron key keygen` give --byron-formats, or to \
+                 `key convert-byron-key` a type without `legacy`)"
+            } else {
+                "no Byron signing key: neither the binary file of `cardano-cli byron key keygen` \
+                 nor a text envelope (for a key of cardano-sl, choose the legacy format)"
+            }
+        })
+    };
+    parse().with_context(|| path.display().to_string())
 }
 
-/// The extended secret key comes first and the chain code last; a key of 128 bytes has its public
-/// key between the two.
-fn split_byron_signing_key(raw: &[u8]) -> Result<([u8; 64], [u8; 32])> {
-    Ok((raw[..64].try_into()?, raw[raw.len() - 32..].try_into()?))
+/// The key in cardano-sl's `UserSecret`: `[[vss key], [key], [_ ], []]`. cardano-cli 11.7.0.0,
+/// `decodeLegacyDelegateKey` (Byron/Legacy.hs L59-75).
+fn legacy_key<'b>(decoder: &mut minicbor::Decoder<'b>) -> Option<&'b [u8]> {
+    use minicbor::data::Type;
+    let list = |decoder: &mut minicbor::Decoder<'b>, length: Option<u64>| {
+        (decoder.array().ok()? == length).then_some(())
+    };
+    list(decoder, Some(4))?;
+    list(decoder, Some(1))?;
+    decoder.bytes().ok()?;
+    list(decoder, Some(1))?;
+    let key = decoder.bytes().ok()?;
+    list(decoder, None)?;
+    while decoder.datatype().ok()? == Type::Null {
+        decoder.null().ok()?;
+    }
+    if decoder.datatype().ok()? != Type::Break {
+        return None;
+    }
+    decoder.set_position(decoder.position() + 1);
+    list(decoder, Some(0))?;
+    Some(key)
 }
 
 // ---------------------------------------------------------------------------
@@ -541,11 +579,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // load_byron_signing_key: round-trip ByronSigningKey envelope
+    // read_byron_signing_key: round-trip ByronSigningKey envelope
     // -----------------------------------------------------------------------
 
     #[test]
-    fn test_load_byron_signing_key_96_bytes() {
+    fn test_read_byron_signing_key_96_bytes() {
         // Construct a synthetic 96-byte key where each region has a distinct byte value.
         let mut key96 = [0u8; 96];
         // Clamp the scalar correctly (BIP32-Ed25519 clamping):
@@ -560,14 +598,16 @@ mod tests {
         }
 
         let f = write_byron_sk_envelope(&key96);
-        let (sk, cc) = load_byron_signing_key(f.path()).unwrap();
+        let key = read_byron_signing_key(f.path(), false).unwrap();
 
-        assert_eq!(sk, key96[..64]);
-        assert_eq!(cc, key96[64..96]);
+        assert_eq!(key[..64], key96[..64]);
+        let secret = key96[..64].try_into().unwrap();
+        assert_eq!(key[64..96], extended_scalar_to_pubkey(&secret).unwrap());
+        assert_eq!(key[96..], key96[64..]);
     }
 
     #[test]
-    fn test_load_byron_legacy_signing_key_128_bytes() {
+    fn test_read_byron_legacy_signing_key_128_bytes() {
         let mut key128 = [0u8; 128];
         // Fill with distinct patterns
         key128[0] = 0xF8;
@@ -585,12 +625,7 @@ mod tests {
         }
 
         let f = write_byron_legacy_sk_envelope(&key128);
-        let (sk, cc) = load_byron_signing_key(f.path()).unwrap();
-
-        // Extended scalar = bytes 0..64
-        assert_eq!(&sk[..], &key128[..64]);
-        // Chain code = bytes 96..128
-        assert_eq!(&cc[..], &key128[96..128]);
+        assert_eq!(read_byron_signing_key(f.path(), false).unwrap(), key128);
     }
 
     // -----------------------------------------------------------------------
@@ -617,7 +652,7 @@ mod tests {
 
         assert_eq!(
             env["type"].as_str().unwrap(),
-            "PaymentExtendedSigningKeyShelley_ed25519_bip32"
+            "PaymentSigningKeyByron_ed25519_bip32"
         );
 
         let cbor_hex = env["cborHex"].as_str().unwrap();
@@ -648,7 +683,7 @@ mod tests {
 
         assert_eq!(
             env["type"].as_str().unwrap(),
-            "GenesisUTxOVerificationKey_ed25519"
+            "GenesisVerificationKey_ed25519"
         );
 
         let cbor_hex = env["cborHex"].as_str().unwrap();
@@ -679,30 +714,15 @@ mod tests {
         }
 
         let src = write_byron_legacy_sk_envelope(&key128);
-        let dst = NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("k");
 
-        cmd_migrate_delegate_key_from(
-            src.path(),
-            dst.path(),
-            true, // is_legacy
-        )
-        .unwrap();
-
-        let content = std::fs::read_to_string(dst.path()).unwrap();
-        let env: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(env["type"].as_str().unwrap(), "ByronSigningKey");
-
-        let raw = unwrap_cbor_bytestring(&hex::decode(env["cborHex"].as_str().unwrap()).unwrap())
-            .to_vec();
-        assert_eq!(raw.len(), 96);
-        // Extended scalar = bytes 0..64 of original
-        assert_eq!(&raw[..64], &key128[..64]);
-        // Chain code = bytes 96..128 of original
-        assert_eq!(&raw[64..], &key128[96..128]);
+        cmd_migrate_delegate_key_from(src.path(), &dst, true).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), cbor_wrap(&key128));
     }
 
     // -----------------------------------------------------------------------
-    // migrate-delegate-key-from: current format (96 bytes) pass-through
+    // migrate-delegate-key-from: a file that an earlier version migrated
     // -----------------------------------------------------------------------
 
     #[test]
@@ -715,23 +735,12 @@ mod tests {
         }
 
         let src = write_byron_sk_envelope(&key96);
-        let dst = NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let dst = dir.path().join("k");
 
-        cmd_migrate_delegate_key_from(
-            src.path(),
-            dst.path(),
-            false, // not legacy — parse from actual type
-        )
-        .unwrap();
-
-        let content = std::fs::read_to_string(dst.path()).unwrap();
-        let env: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(env["type"].as_str().unwrap(), "ByronSigningKey");
-
-        let raw = unwrap_cbor_bytestring(&hex::decode(env["cborHex"].as_str().unwrap()).unwrap())
-            .to_vec();
-        assert_eq!(raw.len(), 96);
-        assert_eq!(&raw[..], &key96[..]);
+        cmd_migrate_delegate_key_from(src.path(), &dst, false).unwrap();
+        let key = read_byron_signing_key(src.path(), false).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), cbor_wrap(&key));
     }
 
     // -----------------------------------------------------------------------
@@ -804,11 +813,10 @@ mod tests {
         let fa = write_byron_sk_envelope(&key96_a);
         let fb = write_byron_sk_envelope(&key96_b);
 
-        let (sk_a, cc_a) = load_byron_signing_key(fa.path()).unwrap();
-        let (sk_b, cc_b) = load_byron_signing_key(fb.path()).unwrap();
-
-        let pk_a = extended_scalar_to_pubkey(&sk_a).unwrap();
-        let pk_b = extended_scalar_to_pubkey(&sk_b).unwrap();
+        let key_a = read_byron_signing_key(fa.path(), false).unwrap();
+        let key_b = read_byron_signing_key(fb.path(), false).unwrap();
+        let (pk_a, cc_a) = key_a[64..].split_at(32);
+        let (pk_b, cc_b) = key_b[64..].split_at(32);
 
         // Keys must produce non-trivial pubkeys (not all-zero).
         assert_ne!(pk_a, [0u8; 32], "pk_a must be non-zero");

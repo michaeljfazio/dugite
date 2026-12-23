@@ -421,6 +421,21 @@ refuses the unsigned `TxBodyConway` files of earlier versions: sign them first.
 `CertificateShelley`, as cardano-cli does. The type was not looked at. Earlier versions wrote a witness as
 `TxWitness ShelleyEra`: make it again with `transaction witness`.
 
+**The Byron key commands of dugite-cli read and write the files of cardano-cli.** `byron key` and
+`key convert-byron-key` read the binary file of `cardano-cli byron key keygen`, and with
+`--byron-legacy-formats` or a `--legacy-byron-*` key type the older one of cardano-sl.
+
+- `byron key convert-byron-key` writes the type `PaymentSigningKeyByron_ed25519_bip32`, with the
+  public key. It wrote `PaymentExtendedSigningKeyShelley_ed25519_bip32` without it, which cardano-cli
+  does not read. Convert the Byron key again. If you have only the converted file, change its type to
+  `ByronSigningKey`, and dugite-cli reads it.
+- `byron key migrate-delegate-key-from` writes that binary file, and refuses to write over a file. It
+  expects a legacy key: for a binary key of the Byron era give `--byron-formats`. The files of type
+  `ByronSigningKey` that it wrote before are still read.
+- `byron key convert-byron-genesis-vkey` writes the type `GenesisVerificationKey_ed25519`. It wrote
+  `GenesisUTxOVerificationKey_ed25519`, which `genesis genesis-delegation` refuses: convert the key
+  again.
+
 **`dugite-cli transaction submit` and the queries have no default socket `node.sock` any more.** Give `--socket-path` or set
 `CARDANO_NODE_SOCKET_PATH`, as for cardano-cli. `transaction build` reads the variable too: with it and
 without `--fee` it asks the node and calculates the fee.

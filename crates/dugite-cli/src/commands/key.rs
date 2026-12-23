@@ -100,16 +100,9 @@ enum KeySubcommand {
     /// Convert a Base64-encoded Byron genesis verification key to a Shelley
     /// genesis verification key
     ///
-    /// #1091. Verified against a real cardano-cli 11.0.0.0: the input is a
-    /// 64-byte Byron extended verification key (32-byte pubkey || 32-byte
-    /// chain code), Base64-encoded inline (NOT a file); only the leading
-    /// 32-byte pubkey survives into the output, wrapped as a plain (non-
-    /// extended) `GenesisVerificationKey_ed25519` — a DIFFERENT envelope
-    /// type from `byron key convert-byron-genesis-vkey`'s
-    /// `GenesisUTxOVerificationKey_ed25519` (that command handles a
-    /// different real-world case: AVVM/redemption genesis UTxO keys, not
-    /// genesis DELEGATE keys). The two commands are not aliases of each
-    /// other despite the similar names.
+    /// The input is a 64-byte Byron verification key (public key and chain
+    /// code) in Base64, not a file; the output has only the public key.
+    /// `byron key convert-byron-genesis-vkey` writes the same from a file.
     ConvertByronGenesisVkey {
         #[arg(long = "byron-genesis-verification-key", value_name = "BASE64")]
         byron_genesis_verification_key: String,
@@ -173,40 +166,32 @@ fn convert_byron_key_output_type(
     }
 }
 
-/// Load the raw byte payload of a Byron signing- or verification-key file
-/// for `key convert-byron-key`. Two forms are accepted, matching what a
-/// real cardano-cli 11.0.1 `--byron-verification-key-file` actually
-/// produces/consumes (verified: `byron key to-verification --to FILE`
-/// writes a bare Base64 string, no JSON) alongside dugite-cli's own
-/// text-envelope convention (`type`/`cborHex`, the shape
-/// `key_file::read_key` reads for every other command in this crate):
-///   1. JSON text envelope of one of the types in `accepted` — `cborHex`'s
-///      CBOR byte-string payload, AS-IS (no length normalization:
-///      cardano-cli passes 96- and 128-byte payloads through unchanged,
-///      confirmed empirically).
-///   2. A bare Base64 string as the file's entire trimmed content.
-///
-/// Real cardano-cli's Byron `--secret`/native on-disk format (raw CBOR
-/// binary, no JSON, no Base64 — what `cardano-cli byron key keygen`
-/// itself writes) is NOT accepted; `byron key keygen` is a WONTFIX ceremony
-/// command dugite-cli does not implement, so no dugite tooling ever
-/// produces that shape either.
-fn load_byron_key_bytes(path: &Path, accepted: &[&str]) -> Result<Vec<u8>> {
+/// The public key and chain code in a Byron verification key file: Base64, as
+/// `cardano-cli byron key to-verification` writes it, or a text envelope of dugite-cli's own.
+fn read_byron_verification_key(path: &Path) -> Result<Vec<u8>> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", path.display()))?;
     let trimmed = content.trim();
     if serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
-        return Ok(key_file::read_key(path, accepted)?.1);
+        return Ok(key_file::read_key(path, key_file::BYRON_VERIFICATION_TYPES)?.1);
     }
     use base64::Engine;
-    base64::engine::general_purpose::STANDARD
+    let key = base64::engine::general_purpose::STANDARD
         .decode(trimmed)
         .map_err(|_| {
             anyhow::anyhow!(
                 "'{}' is neither a JSON text envelope nor a valid Base64 Byron key",
                 path.display()
             )
-        })
+        })?;
+    if key.len() != 64 {
+        bail!(
+            "'{}': a Byron verification key has 64 bytes, this one has {}",
+            path.display(),
+            key.len()
+        );
+    }
+    Ok(key)
 }
 
 impl KeyCmd {
@@ -307,30 +292,24 @@ impl KeyCmd {
                          password-based key decryption implemented)"
                     );
                 }
-                if legacy_byron_payment_key_type
+                let is_legacy = legacy_byron_payment_key_type
                     || legacy_byron_genesis_key_type
-                    || legacy_byron_genesis_delegate_key_type
-                {
-                    bail!(
-                        "--legacy-byron-*-key-type: the legacy cardano-sl on-disk key format is \
-                         not supported (verified against real cardano-cli: it is a different, \
-                         older binary encoding than the current Byron key format, and this repo \
-                         has no parser for it)"
-                    );
-                }
-                let is_genesis = byron_genesis_key_type;
-                let is_genesis_delegate = byron_genesis_delegate_key_type;
+                    || legacy_byron_genesis_delegate_key_type;
+                let is_genesis = byron_genesis_key_type || legacy_byron_genesis_key_type;
+                let is_genesis_delegate =
+                    byron_genesis_delegate_key_type || legacy_byron_genesis_delegate_key_type;
 
                 let (bytes, is_verification) = if let Some(path) = byron_signing_key_file {
-                    (
-                        load_byron_key_bytes(&path, key_file::BYRON_SIGNING_TYPES)?,
-                        false,
-                    )
+                    let key = super::byron::read_byron_signing_key(&path, is_legacy)?;
+                    (key.to_vec(), false)
                 } else if let Some(path) = byron_verification_key_file {
-                    (
-                        load_byron_key_bytes(&path, key_file::BYRON_VERIFICATION_TYPES)?,
-                        true,
-                    )
+                    if is_legacy {
+                        bail!(
+                            "there is no legacy format for verification keys: convert the \
+                             signing key and then get its verification key"
+                        );
+                    }
+                    (read_byron_verification_key(&path)?, true)
                 } else {
                     bail!(
                         "missing selector: pass one of --byron-signing-key-file or \
@@ -340,12 +319,7 @@ impl KeyCmd {
 
                 let type_str =
                     convert_byron_key_output_type(is_genesis, is_genesis_delegate, is_verification);
-                let envelope = serde_json::json!({
-                    "type": type_str,
-                    "description": "",
-                    "cborHex": hex::encode(cbor_wrap_bytes(&bytes)),
-                });
-                let text = serde_json::to_string_pretty(&envelope)?;
+                let text = key_file::envelope_text(type_str, "", &cbor_wrap_bytes(&bytes));
                 if is_verification {
                     std::fs::write(&out_file, text).map_err(|e| {
                         anyhow::anyhow!("failed to write '{}': {e}", out_file.display())
@@ -370,14 +344,11 @@ impl KeyCmd {
                     );
                 }
                 let pubkey = &raw[..32];
-                let envelope = serde_json::json!({
-                    "type": "GenesisVerificationKey_ed25519",
-                    "description": "",
-                    "cborHex": hex::encode(cbor_wrap_bytes(pubkey)),
-                });
-                std::fs::write(&out_file, serde_json::to_string_pretty(&envelope)?).map_err(
-                    |e| anyhow::anyhow!("failed to write '{}': {e}", out_file.display()),
-                )?;
+                let kind = "GenesisVerificationKey_ed25519";
+                let text = key_file::envelope_text(kind, "", &cbor_wrap_bytes(pubkey));
+                std::fs::write(&out_file, text).map_err(|e| {
+                    anyhow::anyhow!("failed to write '{}': {e}", out_file.display())
+                })?;
                 Ok(())
             }
             KeySubcommand::VerificationKey {
@@ -799,10 +770,8 @@ mod tests {
     }
 
     /// The synthetic 128-byte Byron signing-key envelope used across these
-    /// tests — the SAME bytes captured from a real
-    /// `cardano-cli byron key keygen` output, re-wrapped as dugite-cli's own
-    /// JSON text-envelope convention (see `load_byron_key_bytes`'s doc for
-    /// why the raw cardano-sl on-disk format itself is out of scope).
+    /// tests — the bytes of a real `cardano-cli byron key keygen` file in a
+    /// text envelope. `tests/byron_keys.rs` has the binary files.
     fn write_synthetic_byron_skey(dir: &std::path::Path) -> PathBuf {
         let path = dir.join("byron.skey");
         let env = serde_json::json!({
@@ -946,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn convert_byron_key_rejects_legacy_type() {
+    fn convert_byron_key_rejects_a_legacy_verification_key() {
         let dir = tempfile::tempdir().unwrap();
         let skey = write_synthetic_byron_skey(dir.path());
         let out_path = dir.path().join("out.skey");
@@ -957,14 +926,14 @@ mod tests {
             legacy_byron_genesis_key_type: false,
             byron_genesis_delegate_key_type: false,
             legacy_byron_genesis_delegate_key_type: false,
-            byron_signing_key_file: Some(skey),
-            byron_verification_key_file: None,
+            byron_signing_key_file: None,
+            byron_verification_key_file: Some(skey),
             password: None,
             out_file: out_path,
         };
         let err = KeyCmd { command: cmd }
             .run()
-            .expect_err("legacy type must be rejected");
+            .expect_err("cardano-cli has no legacy verification key");
         assert!(err.to_string().contains("legacy"));
     }
 

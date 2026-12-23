@@ -1894,11 +1894,7 @@ fn encode_prev_action_id(
 
 /// A certificate file, byte for byte as cardano-cli 11.7 writes it.
 pub(super) fn certificate_text(description: &str, cbor: &[u8]) -> String {
-    let cbor_hex = hex::encode(cbor);
-    format!(
-        "{{\n    \"type\": \"Certificate\",\n    \"description\": \"{description}\",\n    \
-         \"cborHex\": \"{cbor_hex}\"\n}}\n"
-    )
+    key_file::envelope_text("Certificate", description, cbor)
 }
 
 /// An anchor that may be left out. `options` are the names of its two options.
