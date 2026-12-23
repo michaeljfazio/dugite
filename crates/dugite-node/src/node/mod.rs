@@ -14103,6 +14103,8 @@ impl Node {
         // dugite forges is exactly one dugite (and Haskell) would accept.
         let kes_evolutions = current_slot_kes_period.saturating_sub(creds.opcert_kes_period);
         if kes_evolutions >= self.consensus.max_kes_evolutions {
+            // Never usable again under this certificate (`poisonState`).
+            creds.kes_skey.erase();
             warn!(
                 target: "forge",
                 current_slot,
@@ -14113,6 +14115,22 @@ impl Node {
                 pool_id = %creds.pool_id,
                 "TraceNodeCannotForge: KES key expired — cannot forge until the KES key is \
                  rotated and a new operational certificate is issued",
+            );
+            return;
+        }
+
+        // At every leadership check, not only when a block is signed, so that the key of
+        // a period that is over does not stay in memory until the next elected slot
+        // (`updateForgeState`, which calls `HotKey.evolve` on every slot).
+        if let Err(e) = u32::try_from(kes_evolutions)
+            .map_err(anyhow::Error::from)
+            .and_then(|period| Ok(creds.kes_skey.evolve(period)?))
+        {
+            error!(
+                target: "forge",
+                current_slot,
+                pool_id = %creds.pool_id,
+                "TraceForgeStateUpdateError: the KES key cannot move to the current period: {e}",
             );
             return;
         }
@@ -15440,6 +15458,8 @@ mod header_wait_tests;
 mod idle_inbound_tests;
 #[cfg(test)]
 mod intersection_tests;
+#[cfg(test)]
+mod kes_hot_key_tests;
 #[cfg(test)]
 mod ledger_anchor_tests;
 #[cfg(test)]

@@ -88,7 +88,7 @@ pub(super) fn pool_credentials_with_counter(opcert_seq: u64) -> (BlockProducerCr
             vrf_skey: *vrf_kp.secret_key(),
             vrf_vkey: vrf_kp.public_key,
             cold_vkey,
-            kes_skey: kes_sk,
+            kes_skey: dugite_crypto::kes::KesHotKey::new(kes_sk),
             kes_vkey: kes_pk.to_vec(),
             opcert_sequence: opcert_seq,
             opcert_kes_period,

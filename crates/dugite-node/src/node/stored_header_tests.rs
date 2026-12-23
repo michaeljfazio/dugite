@@ -54,7 +54,7 @@ fn bad_vrf(honest: &[u8], h: &Harness) -> Vec<u8> {
     let header = h.decode(&bad).unwrap().header;
     assert_eq!(header.operational_cert.hot_vkey, h.creds.kes_vkey);
     let body = dugite_serialization::encode_header_body_for_kes(&header);
-    let (signature, _) = dugite_crypto::kes::kes_sign_bytes(&h.creds.kes_skey, &body).expect("kes");
+    let signature = h.creds.kes_skey.sign(0, &body).expect("kes");
     let at = bad
         .windows(header.kes_signature.len())
         .position(|w| w == header.kes_signature)

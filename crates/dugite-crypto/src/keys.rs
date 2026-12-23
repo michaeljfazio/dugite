@@ -215,6 +215,8 @@ impl TextEnvelope {
             path: path.display().to_string(),
             source: e,
         })?;
+        // It may hold a signing key.
+        let content = zeroize::Zeroizing::new(content);
         Self::from_json(&content).map_err(|problem| TextEnvelopeError::Json {
             path: path.display().to_string(),
             problem,
@@ -241,6 +243,16 @@ impl TextEnvelope {
     pub fn raw_cbor_bytes(&self) -> Result<Vec<u8>, TextEnvelopeError> {
         let cbor = hex::decode(&self.cbor_hex).map_err(|_| TextEnvelopeError::Hex)?;
         Ok(unwrap_cbor_bytestring(&cbor).to_vec())
+    }
+
+    /// [`Self::raw_cbor_bytes`] of an envelope that holds a secret: every copy of it made on
+    /// the way is overwritten, the text of the envelope included.
+    pub fn into_secret_bytes(self) -> Result<zeroize::Zeroizing<Vec<u8>>, TextEnvelopeError> {
+        use zeroize::Zeroizing;
+        let text = Zeroizing::new(self.cbor_hex);
+        let mut cbor = Zeroizing::new(vec![0; text.len() / 2]);
+        hex::decode_to_slice(text.as_str(), &mut cbor[..]).map_err(|_| TextEnvelopeError::Hex)?;
+        Ok(Zeroizing::new(unwrap_cbor_bytestring(&cbor).to_vec()))
     }
 
     /// Check that the envelope `type` field matches an expected value.
