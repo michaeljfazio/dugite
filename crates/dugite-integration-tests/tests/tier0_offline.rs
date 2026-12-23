@@ -495,9 +495,11 @@ fn tier0_calculate_min_fee() {
 
     // Create minimal protocol params file
     let pp = serde_json::json!({
-        "minFeeA": 44,
-        "minFeeB": 155381,
-        "maxTxSize": 16384
+        "txFeePerByte": 44,
+        "txFeeFixed": 155381,
+        "utxoCostPerByte": 4310,
+        "executionUnitPrices": {"priceMemory": 0.0577, "priceSteps": 0.0000721},
+        "minFeeRefScriptCostPerByte": 15
     });
     fs::write(&pp_file, serde_json::to_string_pretty(&pp).unwrap()).unwrap();
 

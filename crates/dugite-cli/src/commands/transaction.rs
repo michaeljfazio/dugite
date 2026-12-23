@@ -1,4 +1,5 @@
 use super::address_text::{payment_address, shelley_payment_address};
+use super::min_fee::{Measured, Parameters};
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
 use super::tx_outs::{Datum, TxOut, TxOuts};
@@ -187,23 +188,45 @@ enum TxSubcommand {
     },
     /// Calculate the minimum fee for a transaction
     CalculateMinFee {
-        /// Transaction body file
+        /// Transaction body or transaction file
         #[arg(long)]
         tx_body_file: PathBuf,
-        /// Number of signing keys (witnesses)
-        #[arg(long, default_value = "1")]
+        /// Number of verification key witnesses that the transaction still gets
+        #[arg(long)]
         witness_count: u64,
+        /// Number of Byron witnesses that the transaction still gets
+        #[arg(long, default_value_t = 0)]
+        byron_witness_count: u64,
+        /// Size in bytes of the reference scripts that the transaction uses, all together
+        #[arg(long, default_value_t = 0)]
+        reference_script_size: u32,
         /// Protocol parameters file (JSON output of `query protocol-parameters`)
         #[arg(long)]
         protocol_params_file: PathBuf,
-        /// Number of transaction inputs (cardano-cli compatibility flag; ignored when
-        /// the tx body file is present since we measure the actual body size)
+        /// Print JSON (the default)
+        #[arg(long, group = "format")]
+        output_json: bool,
+        /// Print text
+        #[arg(long, group = "format")]
+        output_text: bool,
+        /// Print YAML
+        #[arg(long, group = "format")]
+        output_yaml: bool,
+        /// Write the fee to a file and not to stdout
+        #[arg(long)]
+        out_file: Option<PathBuf>,
+        /// Has no effect, as in cardano-cli
         #[arg(long)]
         tx_in_count: Option<u64>,
-        /// Number of transaction outputs (cardano-cli compatibility flag; ignored
-        /// when the tx body file is present)
+        /// Has no effect, as in cardano-cli
         #[arg(long)]
         tx_out_count: Option<u64>,
+        /// Has no effect, as in cardano-cli
+        #[arg(long)]
+        mainnet: bool,
+        /// Has no effect, as in cardano-cli
+        #[arg(long, conflicts_with = "mainnet")]
+        testnet_magic: Option<u64>,
     },
     /// Calculate the minimum lovelace required for a UTxO output
     ///
@@ -1440,7 +1463,7 @@ fn parse_withdrawal(s: &str) -> Result<(Vec<u8>, u64)> {
 /// - Plus the signed-tx envelope framing (array(4) header + bool + null ≈ 11 bytes)
 /// - Plus the witness set map header (~3 bytes)
 ///
-/// This matches the estimate used by `calculate-min-fee`.
+/// This is an estimate from above, for `build`; `calculate-min-fee` is exact, see [`Measured`].
 pub(crate) fn estimate_fee(
     tx_body_cbor: &[u8],
     witness_count: u64,
@@ -2302,43 +2325,48 @@ impl TransactionCmd {
             TxSubcommand::CalculateMinFee {
                 tx_body_file,
                 witness_count,
+                byron_witness_count,
+                reference_script_size,
                 protocol_params_file,
-                // --tx-in-count and --tx-out-count are accepted for cardano-cli
-                // compatibility but are not used: we measure the actual serialised
-                // tx body size rather than estimating it from counts.
+                output_json: _,
+                output_text,
+                output_yaml,
+                out_file,
                 tx_in_count: _,
                 tx_out_count: _,
+                mainnet: _,
+                testnet_magic: _,
             } => {
-                // Read protocol parameters from the JSON file produced by
-                // `query protocol-parameters`.  We accept both the cardano-cli
-                // 10.x names (txFeePerByte / txFeeFixed) and the older names
-                // (minFeeA / minFeeB) so that params files from either version
-                // of the tool work without modification.
-                let pp_content = std::fs::read_to_string(&protocol_params_file)?;
-                let pp: serde_json::Value = serde_json::from_str(&pp_content)?;
-
-                let min_fee_a = pp["txFeePerByte"]
-                    .as_u64()
-                    .or_else(|| pp["minFeeA"].as_u64())
-                    .unwrap_or(44);
-                let min_fee_b = pp["txFeeFixed"]
-                    .as_u64()
-                    .or_else(|| pp["minFeeB"].as_u64())
-                    .unwrap_or(155_381);
-
-                // Read the tx body text envelope and decode the CBOR payload.
+                let rules = Parameters::read(&protocol_params_file)?.fee_rules()?;
                 let content = std::fs::read_to_string(&tx_body_file)?;
                 let envelope: serde_json::Value = serde_json::from_str(&content)?;
-                let cbor_hex = envelope["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in tx body file"))?;
-                let tx_body_cbor = hex::decode(cbor_hex)?;
-
-                // Delegate to the shared fee estimator so the formula is
-                // consistent with auto-balance mode.
-                let fee = estimate_fee(&tx_body_cbor, witness_count, min_fee_a, min_fee_b);
-                // cardano-cli output format: "<fee> Lovelace"
-                println!("{fee} Lovelace");
+                super::min_fee::check_type(envelope["type"].as_str())
+                    .with_context(|| tx_body_file.display().to_string())?;
+                let part = |name: &str| envelope[name].as_str().map(hex::decode).transpose();
+                let body = part("cborHex")?.context("Missing cborHex in tx body file")?;
+                let fee = Measured::new(
+                    &body,
+                    part("plutusWitnessesCborHex")?.as_deref(),
+                    part("auxiliaryDataCborHex")?.as_deref(),
+                )
+                .with_context(|| format!("no transaction in {}", tx_body_file.display()))?
+                .min_fee(
+                    &rules,
+                    witness_count,
+                    byron_witness_count,
+                    reference_script_size,
+                )?;
+                let text = if output_text {
+                    format!("{fee} Lovelace")
+                } else if output_yaml {
+                    format!("fee: {fee}\n")
+                } else {
+                    format!("{{\n    \"fee\": {fee}\n}}")
+                };
+                match out_file {
+                    Some(path) => std::fs::write(path, text)?,
+                    None => println!("{text}"),
+                }
                 Ok(())
             }
             TxSubcommand::CalculateMinRequiredUtxo {
@@ -2348,11 +2376,8 @@ impl TransactionCmd {
                 let [out] = &tx_out.0[..] else {
                     bail!("give one --tx-out");
                 };
-                let parameters: serde_json::Value =
-                    serde_json::from_str(&std::fs::read_to_string(&protocol_params_file)?)?;
-                let coins_per_utxo_byte = parameters["utxoCostPerByte"]
-                    .as_u64()
-                    .context("the protocol parameters have no number \"utxoCostPerByte\"")?;
+                let coins_per_utxo_byte =
+                    Parameters::read(&protocol_params_file)?.coins_per_utxo_byte()?;
                 let output = read_output(out)?;
                 // cardano-cli takes no Byron address here.
                 shelley_payment_address("--tx-out", &output.address)?;
@@ -4236,13 +4261,8 @@ mod tests {
         assert!(found_key_11, "Field 11 (script_data_hash) must be present");
     }
 
-    // ── calculate-min-fee: --tx-in-count / --tx-out-count compat flags ────────
-
     #[test]
     fn test_estimate_fee_uses_body_size_not_counts() {
-        // Both a small body and a large body should produce different fees even
-        // if the caller passes the same tx-in-count and tx-out-count.  The flags
-        // are cosmetic compat stubs; the fee is derived from the actual CBOR body.
         let small_body = build_tx_body_cbor(
             &[(Hash32::from_bytes([0x01; 32]), 0)],
             &[],
