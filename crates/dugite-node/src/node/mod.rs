@@ -11779,7 +11779,7 @@ impl Node {
                         mempool_slot.0,
                         tx_size,
                         Some(&slot_config),
-                        ctx.clone(),
+                        ctx.clone().of_a_pooled_tx(),
                     )
                     .is_ok()
                 });
