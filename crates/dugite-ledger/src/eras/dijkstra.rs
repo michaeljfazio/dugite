@@ -181,23 +181,6 @@ impl EraRules for DijkstraRules {
         gov: &mut GovSubState,
         epochs: &mut EpochSubState,
     ) -> Result<UtxoDiff, LedgerError> {
-        // 0) ENTITIES, body key 27 — `starting_account_balance_intervals`.
-        //
-        //    The starting intervals are held against the accounts as they were before this
-        //    transaction and its sub-transactions: `originalAccounts`, taken from the ledger
-        //    state before SUBLEDGERS runs (`Rules/Ledger.hs` L401) and handed to
-        //    `validateStartingAccountBalanceIntervals` (`Rules/Entities.hs` L288, L502-517).
-        //    Nothing has been applied yet at this point, so `certs` is that state. The test
-        //    is run here and its outcome is kept: ENTITIES reports it after the one for
-        //    body key 26, which needs the sub-transactions applied first (step 1a).
-        let starting_intervals = check_account_balance_intervals(
-            &tx.body.starting_account_balance_intervals,
-            certs,
-            ctx.node_network,
-            "",
-            "Starting",
-        );
-
         // 0a) Dijkstra witness predicate `MissingGuardWitness`
         //     (issue #475 Phase 3.5).
         //
@@ -293,47 +276,16 @@ impl EraRules for DijkstraRules {
         //    this does and does not yet reproduce (blocked on a
         //    dugite-primitives `SubTransaction` field gap, out of scope
         //    here).
+        //
+        //    ENTITIES' first two tests, the balance intervals of body keys 26 and 27, need
+        //    the accounts the sub-transactions leave and must refuse the transaction before
+        //    those are committed, so `apply_sub_transactions` runs them in between.
         let sub_diff = if !tx.body.sub_transactions.is_empty() {
             Some(apply_sub_transactions(tx, ctx, utxo, certs, gov, epochs)?)
         } else {
+            check_top_level_intervals(tx, certs, certs, ctx)?;
             None
         };
-
-        // 1a) ENTITIES, body key 26 — `account_balance_intervals`.
-        //
-        //     Each declared account's balance must lie in its interval (`lower` inclusive,
-        //     `upper` exclusive, or exactly a coin). The balances are those of the accounts
-        //     AFTER the sub-transactions: LEDGER runs SUBLEDGERS first and hands ENTITIES
-        //     `certStateAfterSubLedgers` (cardano-ledger `8af7a3a915`, `Rules/Ledger.hs`
-        //     L404-417, L431-442), and ENTITIES reads `accounts = certState ^. certDStateL .
-        //     accountsL` for `validateAccountBalanceIntervals` (`Rules/Entities.hs` L279,
-        //     L287) before it applies the transaction's own withdrawals. A withdrawal or a
-        //     direct deposit of a sub-transaction is therefore seen here, and one of the
-        //     transaction itself is not.
-        //
-        //     An account on another network or one that is not registered is a failure of
-        //     its own (see `check_account_balance_intervals`). Both tests are `runTest`s of
-        //     one rule, so both are reported when both fail, key 26 first.
-        let current_intervals = check_account_balance_intervals(
-            &tx.body.account_balance_intervals,
-            certs,
-            ctx.node_network,
-            "",
-            "",
-        );
-        match (current_intervals, starting_intervals) {
-            (Ok(()), Ok(())) => {}
-            (Err(e), Ok(())) | (Ok(()), Err(e)) => return Err(e),
-            (
-                Err(LedgerError::InvalidTransaction(current)),
-                Err(LedgerError::InvalidTransaction(starting)),
-            ) => {
-                return Err(LedgerError::InvalidTransaction(format!(
-                    "{current}; {starting}"
-                )))
-            }
-            (Err(e), Err(_)) => return Err(e),
-        }
 
         // 2) Run the parent (top-level) Conway pipeline. Only reached once
         //    every sub-tx has validated AND committed for real (step 1's
@@ -1372,6 +1324,11 @@ fn apply_sub_transactions(
         planned.push((sub, spent));
     }
 
+    // ENTITIES of the parent follows SUBLEDGERS and comes before its UTXOW
+    // (`Rules/Ledger.hs` L404-486). `certs` is still the state before the
+    // sub-transactions, and nothing is committed yet: a refusal leaves no trace.
+    check_top_level_intervals(tx, certs, &working_certs, ctx)?;
+
     // The parent's own UTXO runs after SUBLEDGERS, against the accumulator
     // (#1497). cardano-ledger a88b60bdcf32, `Rules/Utxo.hs:395-396`:
     //
@@ -2247,6 +2204,52 @@ fn check_guard_witnesses(
 // ---------------------------------------------------------------------------
 // Account balance intervals: the ENTITIES / SUBENTITIES test
 // ---------------------------------------------------------------------------
+
+/// The balance intervals of a top-level body: key 26 (`account_balance_intervals`) against the
+/// accounts its sub-transactions leave, key 27 (`starting_account_balance_intervals`) against
+/// the accounts before them.
+///
+/// cardano-ledger `8af7a3a915`, `Rules/Ledger.hs`: L402 takes `originalAccounts` before
+/// SUBLEDGERS (L404-418) and hands ENTITIES both those and `certStateAfterSubLedgers`.
+/// ENTITIES tests key 26 on the second and key 27 on the first (`Rules/Entities.hs` L280-288),
+/// before the transaction's own withdrawals (L305). So a withdrawal or a direct deposit of a
+/// sub-transaction counts for key 26, and one of the transaction itself does not. Both are
+/// `runTest`s of one rule: when both fail both are reported, key 26 first.
+///
+/// ENTITIES only runs for a phase-2-valid transaction (`Rules/Ledger.hs` L423). So does this:
+/// block application sends the others to [`EraRules::apply_invalid_tx`].
+fn check_top_level_intervals(
+    tx: &Transaction,
+    original: &CertSubState,
+    after_subs: &CertSubState,
+    ctx: &RuleContext,
+) -> Result<(), LedgerError> {
+    let body = &tx.body;
+    let network = ctx.node_network;
+    let current = check_account_balance_intervals(
+        &body.account_balance_intervals,
+        after_subs,
+        network,
+        "",
+        "",
+    );
+    let starting = check_account_balance_intervals(
+        &body.starting_account_balance_intervals,
+        original,
+        network,
+        "",
+        "Starting",
+    );
+    match (current, starting) {
+        (
+            Err(LedgerError::InvalidTransaction(current)),
+            Err(LedgerError::InvalidTransaction(starting)),
+        ) => Err(LedgerError::InvalidTransaction(format!(
+            "{current}; {starting}"
+        ))),
+        (current, starting) => current.and(starting),
+    }
+}
 
 /// The account balance intervals of a transaction body (key 26), against the accounts as they
 /// are when the rule runs.
@@ -4449,6 +4452,7 @@ mod tests {
                 let mut gov = super::make_gov_sub();
                 let mut epochs = super::make_epoch_sub();
                 seed(&mut certs, &mut gov);
+                let accounts_before = certs.reward_accounts.clone();
                 let mut parent = Transaction {
                     era: Era::Dijkstra,
                     hash: Hash32::from_bytes([0xDE; 32]),
@@ -4498,6 +4502,19 @@ mod tests {
                     &mut gov,
                     &mut epochs,
                 );
+                // No sub-tx effect is left behind by a refusal: `apply_sub_transactions`
+                // commits only when nothing up to the parent's intervals can refuse.
+                if result.is_err() {
+                    let spent = &parent.body.sub_transactions[0].inputs[0];
+                    assert!(
+                        utxo.utxo_set.contains(spent) && utxo.utxo_set.len() == 1,
+                        "a refused tx changed the UTxO: {result:?}"
+                    );
+                    assert!(
+                        certs.reward_accounts == accounts_before,
+                        "a refused tx changed the accounts: {result:?}"
+                    );
+                }
                 (result, certs, gov)
             };
             let run = |sub: SubTransaction, seed: &dyn Fn(&mut CertSubState, &mut GovSubState)| {
