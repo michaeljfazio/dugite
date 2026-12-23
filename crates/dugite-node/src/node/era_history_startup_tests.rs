@@ -1088,8 +1088,10 @@ fn chain_params() -> (
 fn start_up_and_reconcile_fill_an_unknown_era_alike() {
     for (magic, ledger_epoch) in [(764_824_073u64, 600u64), (1, 300), (999, 7)] {
         let (byron, shelley) = chain_params();
+        let shelley_start = super::epoch::shelley_transition_epoch_for_magic(magic).unwrap_or(0);
         let startup = super::epoch::initial_era_history(
             magic,
+            shelley_start,
             byron.clone(),
             shelley.clone(),
             Era::Dijkstra,
@@ -1107,11 +1109,8 @@ fn start_up_and_reconcile_fill_an_unknown_era_alike() {
             dugite_primitives::time::SlotNo(1),
             dugite_primitives::hash::Hash32::from_bytes([1; 32]),
         );
-        let mut reconciled = dugite_consensus::EraHistory::from_genesis(
-            byron,
-            shelley,
-            super::epoch::shelley_transition_epoch_for_magic(magic),
-        );
+        let mut reconciled =
+            dugite_consensus::EraHistory::from_genesis(byron, shelley, shelley_start);
         super::epoch::reconcile_era_history(&mut reconciled, magic, &mut ls);
 
         assert_eq!(
@@ -1147,6 +1146,7 @@ fn a_persisted_era_start_beats_the_table() {
     let (byron, shelley) = chain_params();
     let eh = super::epoch::initial_era_history(
         2,
+        0,
         byron,
         shelley,
         Era::Dijkstra,

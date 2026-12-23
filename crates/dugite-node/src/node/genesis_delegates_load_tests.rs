@@ -31,6 +31,7 @@ fn config_of(g: &ShelleyGenesis) -> dugite_ledger::GenesisConfig {
         None,
         std::collections::BTreeMap::new(),
     )
+    .unwrap()
 }
 
 /// The first genesis key of the preview genesis, and a delegate the chain rotated it to.

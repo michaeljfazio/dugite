@@ -35,6 +35,10 @@ pub(crate) static PUBLIC_NETWORKS: [(&str, &str, Era); 3] = [
     ),
 ];
 
+/// For the checks below: an epoch of the Shelley hard fork that is not known, and not 0.
+/// Such a chain starts in Byron.
+pub(crate) const STARTS_IN_BYRON: u64 = u64::MAX;
+
 /// The era that the wrapper tag of a stored block names.
 pub(crate) fn era_of_tag(tag: u64) -> Option<Era> {
     Era::from_era_index(u16::try_from(tag.saturating_sub(1)).ok()?)

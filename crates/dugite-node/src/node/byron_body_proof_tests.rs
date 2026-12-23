@@ -64,7 +64,8 @@ pub(super) fn genesis_ledger(network: &str, magic: u64) -> LedgerState {
         genesis.slot_duration_ms(),
         None,
         std::collections::BTreeMap::new(),
-    );
+    )
+    .unwrap();
     super::Node::init_fresh_ledger(
         &params,
         &params,

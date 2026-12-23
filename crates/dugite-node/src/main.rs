@@ -750,12 +750,14 @@ fn dump_snapshot_ledger(
         .map(|sg| sg.network_magic)
         .or(node_config.network_magic)
         .unwrap_or_else(|| node_config.network.magic());
-    // As `Node::new`: no dump of a ledger that no node builds.
+    // As `Node::new`, here and below: no dump of a ledger that no node builds.
+    let shelley_transition_epoch =
+        node::epoch::first_shelley_epoch(network_magic, &node_config.hard_fork_triggers())?;
     if let Some(sg) = shelley_genesis_opt.as_ref() {
         node::refuse_injection_on_mainnet(
             sg,
             &node_config.hard_fork_triggers(),
-            node::epoch::shelley_transition_epoch_for_magic(network_magic),
+            shelley_transition_epoch,
         )?;
     }
     let mut conway_injection = genesis::ConwayInjection::default();
@@ -775,7 +777,7 @@ fn dump_snapshot_ledger(
             conway_constitution = Some(genesis.to_ledger_constitution());
             if node::chain_starts_in_conway(
                 &node_config.hard_fork_triggers(),
-                node::epoch::shelley_transition_epoch_for_magic(network_magic),
+                shelley_transition_epoch,
             ) {
                 conway_injection =
                     genesis.injection(genesis_path.parent(), shelley_genesis_opt.as_ref())?;
@@ -814,7 +816,7 @@ fn dump_snapshot_ledger(
         byron_slot_duration_ms,
         conway_genesis_init,
         node_config.hard_fork_triggers(),
-    );
+    )?;
     info!(
         network_magic,
         shelley_transition_epoch = genesis_config.shelley_transition_epoch,
@@ -856,7 +858,7 @@ fn dump_snapshot_ledger(
             node_config,
             byron_genesis_hash,
             chunk_size,
-            network_magic,
+            shelley_transition_epoch,
         ),
         chunk_size,
     })

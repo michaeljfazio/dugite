@@ -210,8 +210,10 @@ fn import(dir: &Path) -> anyhow::Result<LedgerState> {
         21_600,
         20_000,
         None,
-        Default::default(),
-    );
+        // As the devnets' configuration; their magic is of no known network.
+        super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway),
+    )
+    .unwrap();
     let native = dir.join("ledger-snapshot.bin");
     Node::import_haskell_ledger_snapshot(dir, &native, &params, &config)?;
     let mut ledger = LedgerState::load_snapshot(&native)?;

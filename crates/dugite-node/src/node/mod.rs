@@ -1686,6 +1686,8 @@ pub struct Node {
     /// SlotConfig can be anchored at the Shelley hard-fork boundary in
     /// `slot_config()` calls that happen after `new()` (e.g. in `run()`).
     pub(crate) byron_slot_duration_ms: u64,
+    /// The epoch the Shelley era starts in ([`epoch::first_shelley_epoch`]).
+    pub(crate) shelley_transition_epoch: u64,
     pub(crate) shelley_genesis: Option<ShelleyGenesis>,
     /// HFC era history state machine — tracks era boundaries with slot/epoch/time
     /// arithmetic. Initialized from genesis configs and extended during sync as
@@ -2196,8 +2198,11 @@ impl Node {
             .shelley_genesis
             .as_ref()
             .map(|g| {
-                let ste = epoch::shelley_transition_epoch_for_magic(self.network_magic);
-                g.slot_config(ste, self.byron_epoch_length, self.byron_slot_duration_ms)
+                g.slot_config(
+                    self.shelley_transition_epoch,
+                    self.byron_epoch_length,
+                    self.byron_slot_duration_ms,
+                )
             })
             .unwrap_or(dugite_ledger::plutus::SlotConfig {
                 zero_time: 0,
@@ -2469,8 +2474,9 @@ impl Node {
             .and_then(|h| dugite_primitives::hash::Hash32::from_hex(h).ok())
             .or(byron_genesis_file_hash);
         let chunk_size = dugite_storage::chain_db::immutable_chunk_size(byron_k);
-        // The network magic, which gives the Shelley transition epoch, and so the
-        // era the chain starts in: the Conway genesis below depends on it.
+        // The network magic, which gives the Shelley transition epoch where the
+        // configuration does not, and so the era the chain starts in: the Conway
+        // genesis below depends on it.
         let network_magic = args.config.network_magic.unwrap_or_else(|| {
             if let Some(ref sg) = shelley_genesis {
                 sg.network_magic
@@ -2478,11 +2484,27 @@ impl Node {
                 args.config.network.magic()
             }
         });
+        let shelley_transition_epoch =
+            match epoch::first_shelley_epoch(network_magic, &args.config.hard_fork_triggers()) {
+                Ok(epoch) => epoch,
+                Err(unknown) => {
+                    // Without the setting the chain starts in Byron. If the stored one does
+                    // not, the refusal that names the lines to add says more.
+                    start_era::check_stored_chain(
+                        &args.database_path,
+                        chunk_size,
+                        &args.config,
+                        shelley_genesis_hash,
+                        start_era::STARTS_IN_BYRON,
+                    )?;
+                    return Err(unknown);
+                }
+            };
         if let Some(ref sg) = shelley_genesis {
             refuse_injection_on_mainnet(
                 sg,
                 &args.config.hard_fork_triggers(),
-                epoch::shelley_transition_epoch_for_magic(network_magic),
+                shelley_transition_epoch,
             )?;
         }
         // Before the open, which may cut a chain it takes for damaged, and before a
@@ -2492,7 +2514,7 @@ impl Node {
             &args.config,
             byron_genesis_file_hash,
             chunk_size,
-            network_magic,
+            shelley_transition_epoch,
         );
         let is_our_network = dugite_storage::chain_db::check_network(
             &args.database_path,
@@ -2502,7 +2524,6 @@ impl Node {
         )?;
         // Before the open for this too, and long before a snapshot is set aside or the UTxO
         // store is wiped for a replay whose first block the ledger would refuse.
-        let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
         start_era::check_stored_chain(
             &args.database_path,
             chunk_size,
@@ -2649,7 +2670,7 @@ impl Node {
                     conway_constitution = Some(genesis.to_ledger_constitution());
                     if chain_starts_in_conway(
                         &args.config.hard_fork_triggers(),
-                        epoch::shelley_transition_epoch_for_magic(network_magic),
+                        shelley_transition_epoch,
                     ) {
                         conway_injection = genesis
                             .injection(genesis_path.parent(), shelley_genesis.as_ref())
@@ -2798,7 +2819,7 @@ impl Node {
             byron_slot_duration_ms,
             conway_genesis_init,
             args.config.hard_fork_triggers(),
-        );
+        )?;
 
         // ── Haskell ledger snapshot import (from Mithril ancillary) ─��──────
         //
@@ -3741,6 +3762,7 @@ impl Node {
 
             let eh = epoch::initial_era_history(
                 network_magic,
+                shelley_transition_epoch,
                 byron_params,
                 shelley_params,
                 snapshot_era,
@@ -4255,6 +4277,7 @@ impl Node {
             network_magic,
             byron_epoch_length,
             byron_slot_duration_ms,
+            shelley_transition_epoch,
             snapshot_policy: epoch::SnapshotPolicy::with_params(
                 shelley_genesis
                     .as_ref()
@@ -12275,7 +12298,8 @@ impl Node {
 
     /// The genesis configuration every path that builds a running ledger applies, from the
     /// parsed genesis files and node config. The Conway genesis is `None` when it carries no
-    /// data.
+    /// data. An error if the epoch of the Shelley hard fork is not known
+    /// ([`epoch::first_shelley_epoch`]).
     pub(crate) fn build_genesis_config(
         shelley_genesis: Option<&ShelleyGenesis>,
         shelley_genesis_hash: Option<dugite_primitives::Hash32>,
@@ -12284,9 +12308,10 @@ impl Node {
         byron_slot_duration_ms: u64,
         conway_genesis_init: Option<dugite_ledger::eras::ConwayGenesisInit>,
         hard_fork_triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
-    ) -> dugite_ledger::GenesisConfig {
-        let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
-        dugite_ledger::GenesisConfig {
+    ) -> Result<dugite_ledger::GenesisConfig> {
+        let shelley_transition_epoch =
+            epoch::first_shelley_epoch(network_magic, &hard_fork_triggers)?;
+        Ok(dugite_ledger::GenesisConfig {
             shelley: shelley_genesis.map(|g| dugite_ledger::ShelleyGenesisTerms {
                 max_lovelace_supply: g.max_lovelace_supply,
                 epoch_length: g.epoch_length,
@@ -12306,7 +12331,7 @@ impl Node {
             node_network: crate::genesis::ledger_network_id(shelley_genesis, network_magic),
             conway_genesis_init,
             hard_fork_triggers,
-        }
+        })
     }
 
     /// The genesis fixup every snapshot load applies: the genesis may have changed since the
@@ -13320,19 +13345,13 @@ impl Node {
 /// Byron chain's epoch-0 EBB, so with an empty ImmutableDB it is where restart selection
 /// roots (Haskell's anchor is genesis). A Shelley-only chain's null prev hash needs no entry.
 ///
-/// Whether there is a Byron era comes from the configured triggers first, and only then
-/// from the network magic, as for [`dugite_ledger::start_era`].
+/// `shelley_epoch` is the epoch the Shelley era starts in ([`epoch::first_shelley_epoch`]).
 pub(crate) fn genesis_start(
     config: &crate::config::NodeConfig,
     byron_genesis_file_hash: Option<dugite_primitives::hash::Hash32>,
     byron_epoch_length: u64,
-    network_magic: u64,
+    shelley_epoch: u64,
 ) -> dugite_storage::immutable_validation::GenesisStart {
-    let shelley_epoch = config
-        .hard_fork_triggers()
-        .get(&dugite_primitives::era::Era::Shelley)
-        .copied()
-        .unwrap_or_else(|| epoch::shelley_transition_epoch_for_magic(network_magic));
     dugite_storage::immutable_validation::GenesisStart {
         parents: config
             .byron_genesis_hash
@@ -13370,14 +13389,6 @@ pub(crate) fn genesis_start(
 /// (`Node.hs` L518-520). So a chain that starts in Byron, as mainnet does, is never
 /// asked, and is not refused here.
 ///
-/// LIMIT: the start era is the configured one, not the chain's. A custom network with
-/// `networkId` Mainnet that began in Byron, has a magic this node does not know and no
-/// `TestShelleyHardForkAtEpoch` in its configuration is taken to start in Shelley and is
-/// refused here, where cardano-node (which leaves Byron by protocol version) starts it;
-/// a database of such a chain does not change that, since this runs before it is opened.
-/// The error names the setting that helps. The assumed start era of an unknown magic is
-/// a defect of its own, with its own issue.
-///
 /// (`ShelleyGenesis::load_with_hash` still refuses, on any chain, a Mainnet genesis
 /// that names an `extraConfig` source: stricter than cardano-node, which never reads
 /// the sources of a chain that starts in Byron.)
@@ -13388,21 +13399,11 @@ pub(crate) fn refuse_injection_on_mainnet(
 ) -> Result<()> {
     let start = dugite_ledger::start_era(triggers, shelley_transition_epoch);
     if shelley.network_id == "Mainnet" && start.is_shelley_based() {
-        // Without the setting the Shelley epoch is the one of the network's magic, and 0
-        // for a magic the node does not know (`epoch::shelley_transition_epoch_for_magic`).
-        let assumed = if triggers.contains_key(&dugite_primitives::era::Era::Shelley) {
-            ""
-        } else {
-            " The configuration has no TestShelleyHardForkAtEpoch, and dugite takes Shelley \
-             to begin at epoch 0 on a network whose magic it does not know. If this network \
-             began in Byron, set TestShelleyHardForkAtEpoch to the epoch in which Shelley \
-             began on it."
-        };
         anyhow::bail!(
             "Injection of initial data is not allowed on Mainnet: the Shelley genesis has \
              networkId Mainnet and the chain starts in {start}, where the node injects the \
              genesis funds and staking, empty or not. cardano-node refuses such a chain \
-             too. A chain with networkId Mainnet has to start in Byron.{assumed}"
+             too. A chain with networkId Mainnet has to start in Byron."
         );
     }
     Ok(())
@@ -19354,7 +19355,8 @@ mod tests {
             20_000,
             None,
             super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway),
-        );
+        )
+        .unwrap();
         let ledger = Node::init_fresh_ledger(
             &params,
             &params,

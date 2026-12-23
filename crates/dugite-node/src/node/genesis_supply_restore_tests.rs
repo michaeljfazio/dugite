@@ -47,6 +47,7 @@ fn config_for(g: &ShelleyGenesis) -> dugite_ledger::GenesisConfig {
         None,
         super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway),
     )
+    .unwrap()
 }
 
 /// The ledger at genesis, through the production genesis start.

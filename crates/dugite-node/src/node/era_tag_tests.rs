@@ -281,9 +281,9 @@ pub(super) fn triggers_up_to(era: Era) -> std::collections::BTreeMap<Era, u64> {
         .collect()
 }
 
-/// Make the chain of `config` start in the era of its genesis protocol version, as our
-/// devnet does. A configuration that has a trigger of its own is left alone, and so is
-/// one of a network with a Byron era.
+/// Make the chain of `config` start in the era of its genesis protocol version, in Shelley
+/// at the least, as our devnet does. A configuration that has a trigger of its own is left
+/// alone, and so is one of a network with a Byron era.
 fn start_in_the_genesis_era(dir: &std::path::Path, config: &mut NodeConfig) {
     if !config.hard_fork_triggers().is_empty() {
         return;
@@ -304,12 +304,12 @@ fn start_in_the_genesis_era(dir: &std::path::Path, config: &mut NodeConfig) {
         .network_magic
         .or(genesis["networkMagic"].as_u64())
         .unwrap_or(42);
-    if crate::node::epoch::shelley_transition_epoch_for_magic(magic) != 0 {
+    if crate::node::epoch::shelley_transition_epoch_for_magic(magic).unwrap_or(0) != 0 {
         return;
     }
     let triggers = triggers_up_to(Era::from_protocol_major(major));
     let at = |era| triggers.get(&era).copied();
-    config.test_shelley_hard_fork_at_epoch = at(Era::Shelley);
+    config.test_shelley_hard_fork_at_epoch = at(Era::Shelley).or(Some(0));
     config.test_allegra_hard_fork_at_epoch = at(Era::Allegra);
     config.test_mary_hard_fork_at_epoch = at(Era::Mary);
     config.test_alonzo_hard_fork_at_epoch = at(Era::Alonzo);
