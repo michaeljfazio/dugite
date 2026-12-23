@@ -564,6 +564,43 @@ async fn a_flush_that_fails_part_way_is_followed_by_the_usual_upkeep() {
     assert_eq!(db.volatile_block_count(), 2, "the rest moved");
 }
 
+/// A hole in the selected chain stops the node: the running copy as well as the
+/// one at shutdown copy nothing over it, and the reason says what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hole_in_the_chain_to_copy_halts_the_node() {
+    for at_shutdown in [false, true] {
+        let (mut h, chain) = node_with_a_chain(2, 5).await;
+        h.node.volatile_retain_override = Some(1_000);
+        let (mut slot, mut hash, _) = chain[chain.len() - 1].clone();
+        for n in LEN + 1..=LEN + 3 {
+            (slot, hash) = super::startup_replay_tests::extend(&mut h, slot + 5, n, hash).await;
+        }
+        let before = {
+            let mut db = h.node.chain_db.write().await;
+            assert_eq!(db.volatile_block_count(), 5, "control");
+            db.remove_volatile_block(&chain[chain.len() - 1].1);
+            db.get_immutable_tip()
+        };
+        assert!(h.node.ledger_halted().is_none(), "control");
+        if at_shutdown {
+            h.node.flush_chain_db_for_shutdown().await;
+        } else {
+            h.node.volatile_retain_override = Some(2);
+            h.node.run_background_maintenance().await;
+        }
+        let reason = h.node.ledger_halted().expect("the node halts");
+        assert!(reason.starts_with("storage failure: "), "{reason}");
+        assert!(
+            reason.contains("does not follow the ImmutableDB"),
+            "{reason}"
+        );
+        assert!(reason.contains("Restart the node"), "{reason}");
+        let db = h.node.chain_db.read().await;
+        assert_eq!(db.get_immutable_tip(), before, "nothing was copied");
+        assert_eq!(db.volatile_block_count(), 4);
+    }
+}
+
 /// Out of file descriptors is the one cause for which the operator must do
 /// something else than restart: the message names the limit, and no import.
 #[tokio::test(flavor = "multi_thread")]

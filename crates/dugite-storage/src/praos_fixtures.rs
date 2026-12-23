@@ -189,3 +189,40 @@ pub(crate) fn restated(era: dugite_primitives::era::Era, spec: Spec) -> Fixture 
         vrf,
     }
 }
+
+/// The real Conway block with another block number and at slot 113 (both written
+/// in the same width, so every CBOR length stays). Its own slot is above 100
+/// million, and an ImmutableDB refuses to begin with that many empty chunks.
+pub(crate) fn numbered(block_no: u32) -> Fixture {
+    let base = dugite_serialization::decode_block_minimal(&base_cbor()).expect("base decodes");
+    numbered_after(block_no, base.header.prev_hash)
+}
+
+/// As [`numbered`], with `parent` as the previous hash. An ImmutableDB sets its
+/// last chunk aside at open if the first block in it does not name the last block
+/// of the chunk before, so a stored block has to name the one it follows.
+pub(crate) fn numbered_after(block_no: u32, parent: Hash32) -> Fixture {
+    let mut cbor = base_cbor();
+    let b = dugite_serialization::decode_block_minimal(&cbor).expect("base decodes");
+    replace_first(&mut cbor, b.header.prev_hash.as_bytes(), parent.as_bytes());
+    let field = |n: u32| {
+        let mut bytes = vec![0x1a];
+        bytes.extend_from_slice(&n.to_be_bytes());
+        bytes
+    };
+    let old = u32::try_from(b.header.block_number.0).expect("a 4-byte number");
+    replace_first(&mut cbor, &field(old), &field(block_no));
+    let old = u32::try_from(b.header.slot.0).expect("a 4-byte slot");
+    replace_first(&mut cbor, &field(old), &field(113));
+    let d = dugite_serialization::decode_block_minimal(&cbor).expect("decodes");
+    let fields = (d.header.block_number.0, d.header.slot.0);
+    assert_eq!(fields, (u64::from(block_no), 113));
+    assert_eq!(d.header.prev_hash, parent);
+    Fixture {
+        hash: d.header.header_hash,
+        slot: d.header.slot.0,
+        block_no: u64::from(block_no),
+        vrf: d.header.vrf_result.output,
+        cbor,
+    }
+}

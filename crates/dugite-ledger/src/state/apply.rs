@@ -772,9 +772,8 @@ impl LedgerState {
         // byte-exact — `decode_byron_main_block` hashes the captured raw
         // header bytes, matching Haskell `headerHashAnnotated`.)
         //
-        // The flush no longer drops EBBs (`ChainDB::flush_to_immutable*` +
-        // `VolatileDB::selected_chain_entries_bounded` admit same-block_no
-        // EBBs), so a fresh sync/re-import stores the full Byron chain and
+        // The flush no longer drops EBBs (`ChainDB::flush_to_immutable*` go
+        // by the previous hash and not by the number), so a fresh sync/re-import stores the full Byron chain and
         // this fallback never fires. It is RETAINED as the safety net for
         // ImmutableDBs built before the fix, which still lack those EBBs
         // until re-imported. `ValidateAll` mode (used for every live block

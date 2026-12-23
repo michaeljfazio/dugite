@@ -1,13 +1,9 @@
 //! Background storage maintenance operations matching Haskell's Background.hs.
 //!
-//! This module implements the three periodic operations that keep the storage
+//! This module implements two periodic operations that keep the storage
 //! subsystem healthy between block applications:
 //!
-//! 1. **[`CopyToImmutable`]** — When the chain fragment grows beyond k headers,
-//!    copies the oldest block from VolatileDB to ImmutableDB and schedules the
-//!    entry for GC.  Matches Haskell's `copyToImmutableDB` in `Background.hs`.
-//!
-//! 2. **[`GcScheduler`]** — Tracks blocks that have been copied to ImmutableDB
+//! 1. **[`GcScheduler`]** — Tracks blocks that have been copied to ImmutableDB
 //!    but not yet removed from VolatileDB.  After a 60-second delay (matching
 //!    the Haskell GC delay) the scheduler calls back into `ChainDB` to drop the
 //!    entry.  Uses `slot <` (strict less-than) to preserve the EBB invariant:
@@ -15,7 +11,7 @@
 //!    and must never be GC'd prematurely.  Matches Haskell's `garbageCollectBlocks`
 //!    and the `GcSchedule` type in `Background.hs`.
 //!
-//! 3. **[`SnapshotScheduler`]** — Decides when to persist the LedgerSeq anchor
+//! 2. **[`SnapshotScheduler`]** — Decides when to persist the LedgerSeq anchor
 //!    state to disk.  Triggers on epoch boundary, slot-delta thresholds, or
 //!    graceful shutdown — mirroring Haskell's `defaultSnapshotPolicy` in
 //!    `LedgerDB/Snapshots.hs` (slot interval `k * 2`, rate limit 10 min,
@@ -26,12 +22,12 @@
 //! # Haskell references
 //!
 //! * `ouroboros-consensus/src/ouroboros-consensus/Ouroboros/Consensus/Storage/ChainDB/Impl/Background.hs`
-//!   — `copyToImmutableDB`, `garbageCollectBlocks`, `GcSchedule`
+//!   — `garbageCollectBlocks`, `GcSchedule`
 //! * TR §chaindb:gc:delay — "1 minute delay, slot < (not <=) for EBB invariant"
 //!
 //! # Design notes
 //!
-//! * All three structs are **synchronous value types** — they hold no threads or
+//! * Both structs are **synchronous value types** — they hold no threads or
 //!   tasks themselves.  They are designed to be called from the `addBlockRunner`
 //!   after each block is processed (or from a dedicated ticker task).
 //! * Because `dugite-storage` does not depend on `dugite-ledger` or
@@ -102,125 +98,6 @@ pub const DEFAULT_SNAPSHOT_JITTER_MAX: Duration = Duration::from_secs(10 * 60);
 /// per-epoch I/O at that rate would dominate the apply loop.  Configurable
 /// via `LowLevelGenesisOptions.SnapshotMinIntervalBulkSync`.
 pub const DEFAULT_SNAPSHOT_BULK_SYNC_RATE_LIMIT: Duration = Duration::from_secs(30 * 60);
-
-// ─────────────────────────────────────────────────────────────────────────────
-// CopyToImmutable
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Copies the oldest block from VolatileDB to ImmutableDB when the chain
-/// fragment grows beyond the security parameter k.
-///
-/// Matches Haskell's `copyToImmutableDB` in `Background.hs`.
-///
-/// # Protocol
-///
-/// After each block is appended to the selected chain the caller invokes
-/// [`CopyToImmutable::run_once`].  If the fragment length exceeds `k` the
-/// method:
-///
-/// 1. Retrieves the oldest block from the VolatileDB using the block hash at
-///    the front of the chain fragment.
-/// 2. Appends it to the ImmutableDB via [`ChainDB::put_blocks_batch`].
-/// 3. Calls the caller-supplied `advance_ledger_anchor` closure so that the
-///    LedgerSeq anchor is advanced to match the new immutable tip.
-/// 4. Returns the slot and hash of the copied block so the caller can schedule
-///    it for GC.
-///
-/// The copy step and the GC step are intentionally **separate**: copying is
-/// immediate (preserving the immutability invariant) while GC is deferred by
-/// [`GC_DELAY`] (allowing in-flight readers to finish).
-pub struct CopyToImmutable {
-    /// Security parameter k (number of volatile headers to retain).
-    k: usize,
-}
-
-impl CopyToImmutable {
-    /// Create a new `CopyToImmutable` with the given security parameter.
-    pub fn new(k: usize) -> Self {
-        Self { k }
-    }
-
-    /// Run one copy-to-immutable pass after a block has been added.
-    ///
-    /// # Parameters
-    ///
-    /// * `chain_db` — The ChainDB, used to read the volatile block and write
-    ///   it to ImmutableDB.
-    /// * `fragment_len` — Current length of the chain fragment (number of
-    ///   volatile headers on the selected chain).
-    /// * `oldest_hash` — Hash of the oldest block on the selected chain (the
-    ///   one that will be copied if the fragment is too long).
-    /// * `oldest_slot` — Slot of the oldest block (needed for ImmutableDB
-    ///   append ordering).
-    /// * `oldest_block_no` — Block number of the oldest block.
-    /// * `advance_ledger_anchor` — Called with `(slot, hash, block_no)` after
-    ///   the block is successfully copied to ImmutableDB.  The caller should
-    ///   advance the LedgerSeq anchor here.
-    ///
-    /// # Returns
-    ///
-    /// `Some((slot, hash))` of the copied block, or `None` if the fragment is
-    /// not yet long enough to trigger a copy.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error string if the block CBOR cannot be retrieved from
-    /// VolatileDB or if the ImmutableDB append fails.  The ChainDB state is
-    /// unchanged on error.
-    pub fn run_once(
-        &self,
-        chain_db: &mut ChainDB,
-        fragment_len: usize,
-        oldest_hash: Hash32,
-        oldest_slot: SlotNo,
-        oldest_block_no: BlockNo,
-        advance_ledger_anchor: &mut dyn FnMut(SlotNo, Hash32, BlockNo),
-    ) -> Result<Option<(SlotNo, Hash32)>, String> {
-        // Only copy when the fragment is strictly longer than k.
-        // When fragment_len == k we have exactly k volatile headers — correct.
-        // When fragment_len == k+1 the oldest header is now k-deep and safe to
-        // commit to the ImmutableDB.
-        if fragment_len <= self.k {
-            return Ok(None);
-        }
-
-        // Retrieve the block CBOR from the volatile store.
-        let cbor = chain_db
-            .get_block(&oldest_hash)
-            .map_err(|e| format!("CopyToImmutable: failed to read block {oldest_hash}: {e}"))?
-            .ok_or_else(|| {
-                format!(
-                    "CopyToImmutable: block {oldest_hash} not found in ChainDB (slot {})",
-                    oldest_slot.0
-                )
-            })?;
-
-        // Append the block to ImmutableDB.
-        // `put_blocks_batch` writes directly to ImmutableDB (the Mithril bypass
-        // path) — which is exactly what we want here: a single already-verified
-        // block being moved from volatile to immutable storage.  The slot stays
-        // ABSOLUTE for Byron EBBs (dugite-format chunks keep monotonic slots);
-        // only the is_ebb metadata flag is derived from the stored envelope.
-        let is_ebb = crate::chain_db::is_byron_ebb_envelope(&cbor);
-        chain_db
-            .put_blocks_batch(&[(oldest_slot, &oldest_hash, oldest_block_no, &cbor, is_ebb)])
-            .map_err(|e| {
-                format!("CopyToImmutable: ImmutableDB append failed for block {oldest_hash}: {e}")
-            })?;
-
-        debug!(
-            slot = oldest_slot.0,
-            block_no = oldest_block_no.0,
-            hash = %oldest_hash,
-            "background: copied block to ImmutableDB"
-        );
-
-        // Advance the LedgerSeq anchor in the caller.
-        advance_ledger_anchor(oldest_slot, oldest_hash, oldest_block_no);
-
-        Ok(Some((oldest_slot, oldest_hash)))
-    }
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // GcScheduler
@@ -813,8 +690,6 @@ mod tests {
         ChainDB::open(dir.path()).expect("open ChainDB")
     }
 
-    // ── CopyToImmutable ──────────────────────────────────────────────────────
-
     /// Populate `db` with `count` sequential blocks starting at block_no 1,
     /// slot 1.  Returns the list of (slot, hash, block_no) in order.
     fn populate_volatile(db: &mut ChainDB, count: usize) -> Vec<(SlotNo, Hash32, BlockNo)> {
@@ -830,99 +705,6 @@ mod tests {
             prev = hash;
         }
         entries
-    }
-
-    /// Test that `CopyToImmutable::run_once` does nothing when fragment_len == k.
-    #[test]
-    fn copy_to_immutable_no_op_when_at_k() {
-        let dir = TempDir::new().unwrap();
-        let mut db = open_chain_db(&dir);
-        let blocks = populate_volatile(&mut db, 3);
-
-        let copier = CopyToImmutable::new(3);
-        let (oldest_slot, oldest_hash, oldest_block_no) = blocks[0];
-
-        let mut anchor_calls = 0usize;
-        let result = copier.run_once(
-            &mut db,
-            3, // fragment_len == k → no copy
-            oldest_hash,
-            oldest_slot,
-            oldest_block_no,
-            &mut |_, _, _| {
-                anchor_calls += 1;
-            },
-        );
-
-        assert!(
-            result.unwrap().is_none(),
-            "should not copy at fragment_len == k"
-        );
-        assert_eq!(anchor_calls, 0);
-    }
-
-    /// Test that `CopyToImmutable::run_once` copies the oldest block when
-    /// fragment_len > k.
-    #[test]
-    fn copy_to_immutable_copies_oldest_when_fragment_exceeds_k() {
-        let dir = TempDir::new().unwrap();
-        let mut db = open_chain_db(&dir);
-
-        // Add k+1 blocks so the oldest one is now k-deep.
-        let k = 3usize;
-        let blocks = populate_volatile(&mut db, k + 1);
-
-        let copier = CopyToImmutable::new(k);
-        let (oldest_slot, oldest_hash, oldest_block_no) = blocks[0];
-
-        let mut anchor_advanced = false;
-        let result = copier.run_once(
-            &mut db,
-            k + 1, // fragment_len > k → copy triggered
-            oldest_hash,
-            oldest_slot,
-            oldest_block_no,
-            &mut |s, h, _b| {
-                assert_eq!(s, oldest_slot);
-                assert_eq!(h, oldest_hash);
-                anchor_advanced = true;
-            },
-        );
-
-        let copied = result
-            .expect("run_once should succeed")
-            .expect("should copy");
-        assert_eq!(copied.0, oldest_slot);
-        assert_eq!(copied.1, oldest_hash);
-        assert!(anchor_advanced, "ledger anchor callback must be called");
-
-        // Verify the block is now present in the immutable store.
-        assert!(
-            db.has_block(&oldest_hash),
-            "block must still be findable (now in ImmutableDB)"
-        );
-    }
-
-    /// Test that `run_once` propagates an error when the block is not in
-    /// the VolatileDB (e.g., already removed or never added).
-    #[test]
-    fn copy_to_immutable_error_on_missing_block() {
-        let dir = TempDir::new().unwrap();
-        let mut db = open_chain_db(&dir);
-
-        let copier = CopyToImmutable::new(1);
-        let missing_hash = make_hash(99);
-
-        let result = copier.run_once(
-            &mut db,
-            2, // fragment_len > k
-            missing_hash,
-            SlotNo(42),
-            BlockNo(42),
-            &mut |_, _, _| {},
-        );
-
-        assert!(result.is_err(), "should return Err when block is not found");
     }
 
     // ── GcScheduler ──────────────────────────────────────────────────────────
@@ -1280,40 +1062,11 @@ mod tests {
         assert_eq!(sched.pending_count(), 2);
     }
 
-    /// Verify that security parameter `k` is correctly respected: no copy
-    /// should happen when fragment_len is exactly k (not k+1).
-    #[test]
-    fn copy_to_immutable_boundary_conditions() {
-        let dir = TempDir::new().unwrap();
-        let mut db = open_chain_db(&dir);
-
-        let _ = populate_volatile(&mut db, 5);
-        let hash = make_hash(1);
-        let slot = SlotNo(1);
-        let block_no = BlockNo(1);
-
-        let copier_k5 = CopyToImmutable::new(5);
-
-        // fragment_len == k → no copy.
-        let res = copier_k5.run_once(&mut db, 5, hash, slot, block_no, &mut |_, _, _| {});
-        assert!(res.unwrap().is_none());
-
-        // fragment_len == k-1 → definitely no copy.
-        let res = copier_k5.run_once(&mut db, 4, hash, slot, block_no, &mut |_, _, _| {});
-        assert!(res.unwrap().is_none());
-
-        // fragment_len == k+1 → copy triggered.
-        let res = copier_k5.run_once(&mut db, 6, hash, slot, block_no, &mut |_, _, _| {});
-        assert!(res.unwrap().is_some());
-    }
-
     /// Confirm the full production security parameter is accessible.
     #[test]
     fn security_param_k_is_correct() {
         // mainnet k = 2160
         assert_eq!(DEFAULT_SECURITY_PARAM_K, 2160);
-        let copier = CopyToImmutable::new(DEFAULT_SECURITY_PARAM_K);
-        assert_eq!(copier.k, 2160);
     }
 
     // ─── Fix 4 (#747): bulk-sync snapshot rate-limit tests ───────────────────

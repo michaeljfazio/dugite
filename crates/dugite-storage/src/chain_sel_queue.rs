@@ -993,6 +993,125 @@ mod tests {
         hash.as_bytes().to_vec()
     }
 
+    /// Blocks are submitted by number `n`; the parent is given.
+    async fn submit(handle: &ChainSelHandle, n: u8, parent: Hash32) -> AddBlockResult {
+        let (hash, number) = (Hash32::from_bytes([n; 32]), u64::from(n));
+        handle
+            .submit_block(
+                hash,
+                SlotNo(10 * number),
+                BlockNo(number),
+                parent,
+                fake_cbor(&hash),
+            )
+            .await
+            .unwrap()
+    }
+
+    /// The state after every import: an ImmutableDB, here with blocks 1 to 3,
+    /// and no volatile block. Or, `imported` off, a new database whose genesis
+    /// parent is `[0xBB; 32]`. `k` is 2.
+    fn without_volatile_blocks(dir: &Path, imported: bool) -> Arc<RwLock<ChainDB>> {
+        let mut db = ChainDB::open_with_genesis_parents(
+            dir,
+            &crate::config::ImmutableConfig::default(),
+            2,
+            crate::chain_db::immutable_chunk_size(2),
+            &[Hash32::from_bytes([0xBB; 32])],
+        )
+        .unwrap();
+        for n in 1..=if imported { 3u8 } else { 0 } {
+            let (hash, number) = (Hash32::from_bytes([n; 32]), u64::from(n));
+            let cbor = fake_cbor(&hash);
+            db.put_blocks_batch(&[(SlotNo(10 * number), &hash, BlockNo(number), &cbor, false)])
+                .unwrap();
+        }
+        Arc::new(RwLock::new(db))
+    }
+
+    /// With no volatile block, a chain that does not follow the ImmutableDB's tip
+    /// (or genesis) is stored and never selected, however long it is, and the
+    /// honest chain is selected whether it arrives before or after it. A ledger
+    /// that could be rolled back to Origin changes nothing.
+    #[tokio::test]
+    async fn with_no_volatile_block_only_the_successor_of_the_immutable_tip_is_selected() {
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        for (imported, parent, stranger, ledger_can_reach_origin) in [
+            (true, h(3), h(2), false),  // forks off below the immutable tip
+            (true, h(3), h(99), false), // an unknown parent
+            // Genesis, but the ImmutableDB is not empty.
+            (true, h(3), Hash32::ZERO, false),
+            (true, h(3), Hash32::ZERO, true),
+            (true, h(3), h(0xBB), true),
+            (false, h(0xBB), h(99), true),
+            (false, Hash32::ZERO, h(99), true),
+        ] {
+            for stranger_first in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let chain_db = without_volatile_blocks(dir.path(), imported);
+                let before = chain_db.read().await.get_tip_info();
+                let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+                tokio::spawn(runner);
+                handle.set_ledger_can_reach_origin(ledger_can_reach_origin);
+                if !stranger_first {
+                    let r = submit(&handle, 4, parent).await;
+                    assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
+                }
+                let mut prev = stranger;
+                for n in 20..=30u8 {
+                    let r = submit(&handle, n, prev).await;
+                    assert_eq!(r, AddBlockResult::StoredAsFork, "stranger {n}");
+                    prev = h(n);
+                }
+                if stranger_first {
+                    let mut db = chain_db.write().await;
+                    assert_eq!(db.get_tip_info(), before);
+                    assert_eq!(db.volatile_selected_chain_count(), 0);
+                    // Nothing to copy is not an error that halts the node.
+                    assert_eq!(db.flush_to_immutable().unwrap(), 0);
+                    drop(db);
+                    let r = submit(&handle, 4, parent).await;
+                    assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
+                }
+                let r = submit(&handle, 5, h(4)).await;
+                assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
+                let db = chain_db.read().await;
+                assert_eq!(db.get_tip_info(), Some((SlotNo(50), h(5), BlockNo(5))));
+                assert!(db.has_block(&h(30)), "stored all the same");
+            }
+        }
+    }
+
+    /// The first block after the tip was refused and its children were not (one
+    /// range of a peer that altered one body). Once the first block arrives, the
+    /// whole chain is selected, and it can be copied.
+    #[tokio::test]
+    async fn the_children_of_a_refused_first_block_are_selected_once_it_arrives() {
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        for (imported, parent) in [(true, h(3)), (false, h(0xBB))] {
+            let dir = tempfile::tempdir().unwrap();
+            let chain_db = without_volatile_blocks(dir.path(), imported);
+            let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+            tokio::spawn(runner);
+            for n in 5..=9u8 {
+                let r = submit(&handle, n, h(n - 1)).await;
+                assert_eq!(r, AddBlockResult::StoredAsFork, "child {n}");
+            }
+            let r = submit(&handle, 4, parent).await;
+            let expected = AddBlockResult::TriggeredFork {
+                intersection_hash: h(4),
+                intersection_slot: SlotNo(40),
+                rollback: vec![],
+                apply: (5..=9).map(h).collect(),
+            };
+            assert_eq!(r, expected);
+            let mut db = chain_db.write().await;
+            assert_eq!(db.volatile_selected_chain_count(), 6);
+            assert_eq!(db.flush_to_immutable().unwrap(), 4);
+            assert_eq!(db.get_immutable_tip().block_number, BlockNo(7));
+        }
+    }
+
     // -----------------------------------------------------------------------
     // 1. AlreadyKnown: duplicate block
     // -----------------------------------------------------------------------

@@ -2090,6 +2090,20 @@ fn halt_for_store_failure(
     }
 }
 
+/// Stop the node when the selected chain does not follow the ImmutableDB: the
+/// copy refuses to leave blocks out, and would refuse again on every run. The
+/// next start drops what does not follow the ImmutableDB's tip and selects anew.
+fn halt_if_not_the_next_block(halt: &watch::Sender<Option<String>>, error: &ChainDBError) {
+    if !matches!(error, ChainDBError::NotTheNextBlock(_)) {
+        return;
+    }
+    let remedy = "Nothing was copied. Restart the node: it drops the blocks that do not follow \
+                  the ImmutableDB and fetches them again.";
+    if halt_node(halt, format!("storage failure: {error}. {remedy}")) {
+        error!("STORAGE HALT: {error}. Shutting down. {remedy}");
+    }
+}
+
 // ─── Node impl: new() ────────────────────────────────────────────────────────
 
 impl Node {
@@ -8308,7 +8322,10 @@ impl Node {
         match flushed {
             Ok(n) if n > 0 => info!(blocks = n, "Flushed volatile blocks to ImmutableDB"),
             Ok(_) => {}
-            Err(e) => error!("Failed to flush volatile blocks on shutdown: {e}"),
+            Err(e) => {
+                error!("Failed to flush volatile blocks on shutdown: {e}");
+                halt_if_not_the_next_block(&self.ledger_halt, &e);
+            }
         }
         if let Err(e) = db.persist() {
             error!("Failed to persist ChainDB on shutdown: {e}");
@@ -10787,7 +10804,7 @@ impl Node {
     /// GC of old volatile entries, and snapshot scheduling. Matches
     /// Haskell's Background.hs pattern.
     ///
-    /// Note: The full integration with CopyToImmutable, GcScheduler, and
+    /// Note: The full integration with GcScheduler and
     /// SnapshotScheduler requires the same detailed parameters as the
     /// existing chain_sync_loop path (fragment length, oldest header,
     /// ledger anchor advancement callback). These operations are already
@@ -10900,6 +10917,7 @@ impl Node {
                     Ok(n) => n,
                     Err(e) => {
                         warn!(error = %e, "background-maintenance: flush to immutable failed");
+                        halt_if_not_the_next_block(&self.ledger_halt, &e);
                         // The blocks moved before the failure left the VolatileDB,
                         // so what follows a flush is due for them. The next run
                         // continues at the block that failed.

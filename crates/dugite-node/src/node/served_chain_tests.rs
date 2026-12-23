@@ -159,11 +159,12 @@ async fn a_peer_syncs_byron_from_us() {
     assert!(stored[0].1.is_byron_ebb());
     for (first_slot, flushed) in [(0, false), (0, true), (BYRON_EPOCH_SLOTS, true)] {
         let dir = tempfile::tempdir().unwrap();
-        let mut db = ChainDB::open_with_chunk_size(
+        let mut db = ChainDB::open_with_genesis_parents(
             dir.path(),
             &ImmutableConfig::default(),
             K,
             BYRON_EPOCH_SLOTS,
+            &[*stored[0].1.prev_hash()],
         )
         .unwrap();
         let mut points = Vec::new();
