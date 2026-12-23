@@ -209,7 +209,8 @@ fn validate_warns_of_what_only_a_block_producer_refuses() {
     assert!(ok && out.contains(warning), "{out}");
 }
 
-/// dugite-node accepts all of these.
+/// `validate` passes all of these with a warning; cardano-node and dugite-node refuse
+/// them at startup.
 #[test]
 fn validate_warns_of_limits_cardano_node_refuses() {
     let limits = |flat: bool, limits: &str| {
