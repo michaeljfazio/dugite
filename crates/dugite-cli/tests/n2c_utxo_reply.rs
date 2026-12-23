@@ -252,7 +252,7 @@ fn query_against_a_dijkstra_node_reads_a_plutus_v4_reference_script() {
         7,
         &["ref-script-size", "--tx-in", &a, "--output-text"],
     );
-    assert_eq!(stdout.trim(), "4");
+    assert_eq!(stdout.trim(), "Reference inputs scripts size is 4 bytes.");
     let stdout = run_cli_in_era(v4_reference_script_reply(), 7, &["utxo", "--tx-in", &a]);
     assert_eq!(stdout.lines().skip(2).count(), 1, "{stdout}");
 }
