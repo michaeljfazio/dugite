@@ -33,7 +33,9 @@ use tokio::sync::broadcast::{self, error::TryRecvError};
 
 use super::era_tag_tests::{retag, Harness, EPOCH_LENGTH};
 use super::forge_era_tests::signed_failing_mint;
-use super::startup_replay_tests::{lsm_storage, output_to, signed_spend, spender};
+use super::startup_replay_tests::{
+    lsm_storage, output_to, signed_spend, signed_spend_with_fee, spender,
+};
 
 const PV: u64 = 10;
 
@@ -177,6 +179,79 @@ async fn a_peer_block_is_announced_after_it_applies_and_before_the_mempool_sync(
     assert!(
         !pool.contains(&tx.hash),
         "the sync ran once the state was free"
+    );
+}
+
+/// A submitter's tx is judged on the ledger before a block that spends the tx's input, and
+/// inserted after the ledger has applied that block. The mempool's sync waits for the submitter,
+/// so it finds the tx in the pool and drops it. A sync that did not wait would run before the
+/// insert, and the spent tx would stay until the next block. Haskell judges and inserts under
+/// the lock that the sync commits under (ouroboros-consensus 5.5.0.0 `Mempool/Update.hs`,
+/// `doAddTx` and `implSyncWithLedger`, both `withTMVarAnd istate`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tx_judged_before_a_block_that_spends_its_input_does_not_outlive_the_sync() {
+    let mut h = Harness::new_with(PV, 40, lsm_storage()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    fund(&h, &[0x51]).await;
+    let sk = spender();
+    let submitted = signed_spend(&sk, input(0x51), 10_000_000);
+    let in_the_block = signed_spend_with_fee(&sk, input(0x51), 10_000_000, 500_000);
+    let (_, cbor) =
+        super::rollback_window_tests::block_on(&mut h, tip.0 + 1, 2, tip.1, vec![in_the_block])
+            .await;
+    let mut rx = subscribe(&mut h);
+    let pool = h.node.mempool.clone();
+    let validator = h.node.ledger_tx_validator();
+
+    let (judged_tx, mut judged) = tokio::sync::mpsc::channel(1);
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hash = submitted.hash;
+    let bytes = dugite_serialization::encode_transaction(&submitted);
+    let submitter = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let conway = Era::Conway.to_era_index() as u16;
+            let (validator, pool, bytes) = (&validator, &pool, &bytes);
+            dugite_network::admit_when_room(
+                "test",
+                validator,
+                false,
+                conway,
+                bytes,
+                move |charge, stamp| {
+                    judged_tx.try_send(()).expect("judged once");
+                    tokio::task::block_in_place(|| released.recv()).expect("released");
+                    super::serve::admit_n2c_tx_stamped(
+                        validator, pool, conway, bytes, charge, stamp,
+                    )
+                },
+            )
+            .await
+        })
+    };
+    judged
+        .recv()
+        .await
+        .expect("valid on the ledger before the block");
+
+    let mut deliver = Box::pin(h.deliver(&cbor));
+    // A sync that did not wait for the submitter would be over by the end of this.
+    let sync_waits = tokio::select! {
+        _ = &mut deliver => false,
+        a = tokio::time::timeout(Duration::from_secs(10), rx.recv()) => {
+            a.expect("the block is announced").expect("open");
+            stalls!(deliver, 1000)
+        }
+    };
+    release.send(()).expect("the submitter waits");
+    let inserted = submitter.await.unwrap().expect("judged valid");
+    assert_eq!(inserted.expect("inserted"), hash);
+    if sync_waits {
+        deliver.await;
+    }
+    assert!(
+        !pool.contains(&hash),
+        "a tx whose input the block spent stayed in the pool (the sync waited: {sync_waits})"
     );
 }
 
