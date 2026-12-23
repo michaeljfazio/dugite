@@ -8,6 +8,7 @@ pub mod checkpoints;
 pub mod config;
 pub mod config_envelope;
 pub mod config_reload;
+pub mod connection_number;
 pub mod csj;
 pub mod forge;
 pub mod genesis;

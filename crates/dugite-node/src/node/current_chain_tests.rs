@@ -691,7 +691,7 @@ async fn a_sparse_peer_whose_header_waits_is_disconnected_for_its_density() {
     };
     events.send(status).await.unwrap();
     let cut = tokio::time::timeout(Duration::from_secs(5), actions.recv()).await;
-    let crate::gsm::GddAction::DisconnectPeer(addr) = cut.expect("one is cut").unwrap();
+    let crate::gsm::GddAction::DisconnectPeer(addr, _) = cut.expect("one is cut").unwrap();
     assert_eq!(addr, peer_addr());
     let followed = tokio::time::timeout(Duration::from_secs(5), async {
         while loe.load().fragment_tip().map(|p| p.hash) != Some(*head.as_bytes()) {

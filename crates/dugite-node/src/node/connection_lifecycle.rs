@@ -728,10 +728,8 @@ pub(crate) fn should_rotate_unproductive_dynamo(
 /// `connection_died` counts the failure once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerFailureKind {
-    /// Block apply found that the peer served a bad block on this connection: a
-    /// failure, and the peer's connections are closed. Nothing is done if that
-    /// connection is gone: its end was accounted for, and the peer may have
-    /// connected again.
+    /// Block apply found that the peer served a bad block on this connection: see
+    /// [`Self::fail_connection`].
     ProtocolFault(ConnectionNumber),
     /// No failure: our ChainSync client ended cleanly. An expected outcome on
     /// public networks (stale or wrong-chain relays). The peer goes hot -> warm
@@ -2386,8 +2384,9 @@ impl ConnectionLifecycleManager {
 
         // Create task closures BEFORE taking the mutable borrow on connections,
         // since the factory methods borrow `self` immutably.
-        let chainsync_fn = self.make_chainsync_task(addr);
-        let blockfetch_fn = self.make_blockfetch_task(addr, self.connections[&cid].number());
+        let number = self.connections[&cid].number();
+        let chainsync_fn = self.make_chainsync_task(addr, number);
+        let blockfetch_fn = self.make_blockfetch_task(addr, number);
         let txsubmission_fn = self.make_txsubmission_task(addr);
 
         let conn = self.connections.get_mut(&cid).unwrap();
@@ -2740,17 +2739,32 @@ impl ConnectionLifecycleManager {
             self.settle_clean_ends(peer_manager).await;
             return;
         };
+        if self.fail_connection(addr, number, peer_manager).await {
+            warn!(%addr, "the peer served a bad block, its connections are closed");
+        }
+    }
+
+    /// What was found on this connection of a peer is a failure of the peer, and
+    /// closes its connections (Haskell throws to the thread of that connection).
+    /// Returns false if that connection is gone: then nothing is done, its end was
+    /// accounted for and the peer may have connected again.
+    pub(crate) async fn fail_connection(
+        &mut self,
+        addr: SocketAddr,
+        number: ConnectionNumber,
+        peer_manager: &mut NodePeerManager,
+    ) -> bool {
         let connected = self
             .connections
             .iter()
             .any(|(cid, conn)| cid.remote == addr && conn.number() == number);
         if !connected {
-            debug!(%addr, "a report of a bad block from a connection that is gone");
-            return;
+            debug!(%addr, "a report about a connection that is gone");
+            return false;
         }
-        warn!(%addr, ?kind, "peer reported for a bad block");
         let by_governor = self.clean_ends.get(&addr).is_some_and(|e| e.by_governor);
         self.end_peer(addr, by_governor, peer_manager).await;
+        true
     }
 
     /// Close the connections of a peer whose protocols failed: a failure of the
@@ -3441,7 +3455,11 @@ impl ConnectionLifecycleManager {
     ///
     /// Delegates to [`super::sync::chainsync_client_task()`] which implements
     /// the full pipelined ChainSync protocol loop.
-    fn make_chainsync_task(&mut self, addr: SocketAddr) -> ProtocolTaskFn {
+    fn make_chainsync_task(
+        &mut self,
+        addr: SocketAddr,
+        connection: ConnectionNumber,
+    ) -> ProtocolTaskFn {
         let clean_end = CleanEnd::default();
         self.clean_ends.insert(addr, clean_end.clone());
         let candidate_chains = self.candidate_chains.clone();
@@ -3507,6 +3525,7 @@ impl ConnectionLifecycleManager {
                         historicity_cutoff_secs,
                         csj,
                         trustable,
+                        connection,
                     )
                     .await;
                     // Before the drain, which can last until the peer's next
@@ -7035,7 +7054,7 @@ pub(crate) mod tests {
         let (mut lc, mut peer_failure_rx) =
             ConnectionLifecycleManager::new_for_test_with_failure_rx();
         let addr: SocketAddr = "127.0.0.1:39499".parse().unwrap();
-        let task = lc.make_chainsync_task(addr);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
         let task = task(closed_ingress_channel(), CancellationToken::new());
         let outcome = tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -7053,7 +7072,7 @@ pub(crate) mod tests {
         let (mut lc, mut peer_failure_rx) =
             ConnectionLifecycleManager::new_for_test_with_failure_rx();
         let addr: SocketAddr = "127.0.0.1:39500".parse().unwrap();
-        let task = lc.make_chainsync_task(addr);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
         let channel = closed_ingress_channel();
         let cancel = CancellationToken::new();
         cancel.cancel(); // pre-cancel before the task runs
@@ -7857,7 +7876,7 @@ pub(crate) mod tests {
         );
 
         let cancel = CancellationToken::new();
-        let task_fn = lc.make_chainsync_task(addr);
+        let task_fn = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
 
         // Spawn the task — it will:
         //   1. Select the points to offer (fast, no I/O)
@@ -8006,7 +8025,7 @@ pub(crate) mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        let task = lc.make_chainsync_task(addr);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
         let mut handle = tokio::spawn(task(channel, cancel.clone()));
 
         // MsgFindIntersect goes out; answer with an intersection at Origin.
@@ -8489,7 +8508,9 @@ pub(crate) mod tests {
         channel: dugite_network::MuxChannel,
         cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<ClientProtocolOutcome> {
-        tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel))
+        tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
+            channel, cancel,
+        ))
     }
 
     /// The connections of `node`: a lifecycle manager on its stores, ledger and
@@ -8589,7 +8610,7 @@ pub(crate) mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        let task = lc.make_chainsync_task(addr);
+        let task = lc.make_chainsync_task(addr, ConnectionNumber::NONE);
         let handle = tokio::spawn(task(channel, cancel.clone()));
 
         let (_, _, find) = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
@@ -10108,7 +10129,10 @@ mod forecast_horizon_intake_tests {
         );
         let served = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
+            channel,
+            cancel.clone(),
+        ));
         let state = registered(lc, addr).await;
         let server = tokio::spawn(serve_endless_headers(egress_rx, ingress_tx, served));
 
@@ -10349,7 +10373,10 @@ mod byron_intake_tests {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
+            channel,
+            cancel.clone(),
+        ));
         let _ = state.set(super::forecast_horizon_intake_tests::registered(lc, addr).await);
         let server = tokio::spawn(serve(egress_rx, ingress_tx, headers));
         let chains = lc.candidate_chains.clone();
@@ -10468,7 +10495,7 @@ mod byron_intake_tests {
             64 * 1024,
             Arc::new(AtomicUsize::new(0)),
         );
-        let task = tokio::spawn(lc.make_chainsync_task(addr)(
+        let task = tokio::spawn(lc.make_chainsync_task(addr, ConnectionNumber::NONE)(
             channel,
             CancellationToken::new(),
         ));

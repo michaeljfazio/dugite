@@ -8,6 +8,7 @@ mod accept_tests;
 mod checkpoints;
 #[cfg(all(test, unix))]
 mod child_test;
+mod connection_number;
 mod csj;
 mod disk_monitor;
 #[cfg(unix)]

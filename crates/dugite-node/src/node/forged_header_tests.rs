@@ -294,7 +294,11 @@ fn connect<F: std::future::Future<Output = ()> + Send + 'static>(
     );
     let server = tokio::spawn(server(egress_rx, ingress_tx));
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
+    let task = tokio::spawn(lc
+        .make_chainsync_task(addr, crate::connection_number::ConnectionNumber::NONE)(
+        channel,
+        cancel.clone(),
+    ));
     (server, task, cancel)
 }
 
@@ -463,7 +467,7 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
     let mut evicted = Vec::new();
-    while let Ok(GddAction::DisconnectPeer(addr)) = actions.try_recv() {
+    while let Ok(GddAction::DisconnectPeer(addr, _)) = actions.try_recv() {
         evicted.push(addr);
     }
     let loe_head = loe.load().fragment_tip().map(|p| p.slot);
@@ -777,7 +781,7 @@ async fn the_density_rule_ends_a_thin_peer_whose_next_header_waits() {
         .await
         .expect("the density rule disconnects the thin peer");
     assert!(
-        matches!(evicted, Some(GddAction::DisconnectPeer(addr)) if addr == thin_addr),
+        matches!(evicted, Some(GddAction::DisconnectPeer(addr, _)) if addr == thin_addr),
         "the thin one, not the dense one"
     );
     // During the wait: the header is known by its slot, and is not a candidate.

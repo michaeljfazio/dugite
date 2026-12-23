@@ -5026,6 +5026,8 @@ pub(crate) async fn chainsync_client_task(
     csj: Option<Arc<crate::csj::CsjRegistry>>,
     // Haskell's `PeerTrustable`, for the time limits.
     trustable: bool,
+    // The connection this client runs on.
+    connection: super::peer_connection::ConnectionNumber,
 ) -> Result<ChainSyncEnd> {
     // Register this peer's shared chain state for the lifetime of the task.
     // The anchor starts at Origin (no intersection yet): csLatestSlot=None
@@ -5033,7 +5035,8 @@ pub(crate) async fn chainsync_client_task(
     // idling=false blocks a spurious GSM CaughtUp — exactly Haskell's fresh
     // `ChainSyncState`. Re-anchored after MsgIntersectFound below.
     // Deregistered on EVERY exit path (incl. `?` errors) by dropping it.
-    let registration = crate::genesis_peer_state::Registration::new(&peer_registry, peer_addr);
+    let registration =
+        crate::genesis_peer_state::Registration::new(&peer_registry, peer_addr, connection);
     let peer_state = registration.state.clone();
     // CSJ registration MUST be removed on EVERY exit path — including
     // `?`-propagated protocol/IO errors (a dead dynamo's connection ends the
