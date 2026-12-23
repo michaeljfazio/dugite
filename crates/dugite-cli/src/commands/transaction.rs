@@ -1,4 +1,5 @@
 use super::address_text::{payment_address, shelley_payment_address};
+use super::balance::{self, Unbalanced};
 use super::envelope::NodeNetwork;
 use super::min_fee::{Measured, Parameters};
 use super::script_file::Script;
@@ -7,19 +8,13 @@ use super::tx_outs::{Datum, TxOut, TxOuts};
 use super::{key_file, script_data, tx_ins, vote_files};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
+use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::transaction::{ExUnits, PlutusData};
 use dugite_primitives::value::{AssetName, Value};
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use super::tx_metadata::{self, Json};
-
-/// Multi-asset token map: `(policy_id_bytes, asset_name_bytes) → quantity`.
-///
-/// Used throughout the auto-balance pipeline to accumulate and subtract token
-/// bundles from input and output UTxOs.
-type MultiAssetMap = HashMap<(Vec<u8>, Vec<u8>), u64>;
 
 #[derive(Args, Debug)]
 pub struct TransactionCmd {
@@ -38,7 +33,7 @@ pub struct TransactionCmd {
 /// explicitly set, the command connects to the node, queries UTxO values for
 /// the given inputs and the current protocol parameters, computes the fee
 /// automatically, derives a change output, and writes a balanced transaction.
-/// If `--fee` IS set the old manual-balance behaviour is preserved.
+/// If `--fee` IS set the outputs are written as given, and `--change-address` is refused.
 #[derive(Args, Debug)]
 struct BuildArgs {
     #[command(flatten)]
@@ -1441,39 +1436,9 @@ fn parse_withdrawal(s: &str) -> Result<(Vec<u8>, u64)> {
 
 // ─── Fee estimation ────────────────────────────────────────────────────────
 
-/// Estimate the fee for a transaction using the linear fee formula.
-///
-/// The Cardano fee formula is:
-/// ```text
-/// fee = min_fee_a * tx_size_bytes + min_fee_b
-/// ```
-/// where `tx_size_bytes` is the size of the *fully signed* transaction.
-///
-/// We estimate the signed tx size as:
-/// - The serialised tx body CBOR length
-/// - Plus per-witness overhead: each vkey witness is 2 + 32 (vkey) + 64 (sig)
-///   bytes, plus CBOR array framing (~10 bytes) = 108 bytes total per witness.
-/// - Plus the signed-tx envelope framing (array(4) header + bool + null ≈ 11 bytes)
-/// - Plus the witness set map header (~3 bytes)
-///
-/// This is an estimate from above, for `build`; `calculate-min-fee` is exact, see [`Measured`].
-pub(crate) fn estimate_fee(
-    tx_body_cbor: &[u8],
-    witness_count: u64,
-    min_fee_a: u64,
-    min_fee_b: u64,
-) -> u64 {
-    // Each vkey witness: array(2)[bytes(32), bytes(64)] ≈ 2+1+32+1+64 = 100 bytes + array2 header = 106
-    let witness_overhead = witness_count * 106;
-    // Signed tx envelope: array(4) = 1 byte; bool(true) = 1 byte; null = 1 byte; witness set map(1) = ~3 bytes
-    let envelope_overhead: u64 = 11;
-    let estimated_size = tx_body_cbor.len() as u64 + witness_overhead + envelope_overhead;
-    min_fee_a * estimated_size + min_fee_b
-}
-
 /// The least lovelace that `output` can have: the ledger's `setMinCoinTxOut`, `(160 + size of the
 /// output) * coins_per_utxo_byte`. The lovelace is part of the output, so of its size.
-fn min_lovelace(output: &ParsedTxOutput, coins_per_utxo_byte: u64) -> Result<u64> {
+pub(super) fn min_lovelace(output: &ParsedTxOutput, coins_per_utxo_byte: u64) -> Result<u64> {
     let mut output = output.clone();
     loop {
         let size = 160 + encode_output(&output)?.len() as u64;
@@ -1487,251 +1452,75 @@ fn min_lovelace(output: &ParsedTxOutput, coins_per_utxo_byte: u64) -> Result<u64
     }
 }
 
-/// Build the change output for auto-balance mode.
-///
-/// Computes:
-/// - lovelace change = `total_inputs - total_outputs - fee`
-/// - token change   = `input_tokens + positive_mints - burns - output_tokens`
-///
-/// The Cardano ledger requires exact token conservation for every
-/// (policy, asset) pair:
-/// ```text
-/// Σ(input_tokens[asset]) + mint[asset] == Σ(output_tokens[asset])
-/// ```
-/// where `mint[asset]` is signed (positive = new tokens, negative = burn).
-///
-/// In auto-balance mode the change output is the implicit final output, so:
-/// ```text
-/// change[asset] = Σ(input_tokens[asset]) + mint[asset] - Σ(explicit_output_tokens[asset])
-/// ```
-///
-/// A positive remainder must be placed in the change output.  A negative
-/// remainder means the user is trying to output more tokens than are available
-/// (from inputs plus mints), which is an error.
-///
-/// The minimum lovelace required to carry the token change bundle is checked
-/// with [`min_lovelace`].  If there is insufficient lovelace, an error
-/// is returned with a clear description of the shortfall.
-///
-/// Returns `Some(output)` when there is spendable change, or `None` when the
-/// lovelace change is zero and there are no tokens.
-///
-/// Returns an error when:
-/// - `total_inputs < total_outputs + fee` (insufficient funds),
-/// - a token overdraft is detected (`output > input + mint`), or
-/// - the token change requires more lovelace than is available as change.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn calculate_change(
-    total_inputs: u64,
-    total_outputs: u64,
-    fee: u64,
-    change_address: &str,
-    input_tokens: &MultiAssetMap,
-    output_tokens: &MultiAssetMap,
-    mint: &[MintEntry],
-    coins_per_utxo_byte: u64,
-) -> Result<Option<ParsedTxOutput>> {
-    let total_spent = total_outputs
-        .checked_add(fee)
-        .ok_or_else(|| anyhow::anyhow!("Arithmetic overflow computing total spent"))?;
-
-    if total_inputs < total_spent {
-        let shortfall = total_spent - total_inputs;
-        bail!(
-            "Insufficient funds: inputs provide {total_inputs} lovelace but \
-             outputs + fee require {total_spent} lovelace (shortfall: {shortfall} lovelace)"
-        );
-    }
-
-    let lovelace_change = total_inputs - total_spent;
-
-    // ── Build the signed token balance map ─────────────────────────────────
-    //
-    // For every (policy, asset) that appears in inputs OR in the mint field,
-    // compute:
-    //   balance[asset] = input_qty + mint_qty (signed)
-    //
-    // `mint_qty` is i64 — positive for new tokens minted, negative for burns.
-    // We use i128 internally to avoid overflow when combining u64 + i64.
-    let mut balance: HashMap<(Vec<u8>, Vec<u8>), i128> = HashMap::new();
-
-    // Start with input quantities (all non-negative).
-    for ((policy, asset), &qty) in input_tokens {
-        *balance.entry((policy.clone(), asset.clone())).or_insert(0) += qty as i128;
-    }
-
-    // Apply mint/burn quantities from the transaction mint field.
-    for (policy_bytes, assets) in mint {
-        for (asset_bytes, mint_qty) in assets {
-            *balance
-                .entry((policy_bytes.clone(), asset_bytes.clone()))
-                .or_insert(0) += *mint_qty as i128;
-        }
-    }
-
-    // ── Compute token change ────────────────────────────────────────────────
-    //
-    // For every (policy, asset) in either the balance map or the explicit
-    // outputs, compute:
-    //   change[asset] = balance[asset] - explicit_output_qty[asset]
-    //
-    // Positive remainder → include in change output.
-    // Negative → overdraft error (user sends more than available).
-    // Zero    → nothing needed.
-    //
-    // Collect the full key universe from both maps.
-    let all_keys: std::collections::HashSet<(Vec<u8>, Vec<u8>)> = balance
-        .keys()
-        .cloned()
-        .chain(output_tokens.keys().cloned())
-        .collect();
-
-    let mut token_change: Vec<(String, String, u64)> = Vec::new();
-    for key in &all_keys {
-        let available: i128 = balance.get(key).copied().unwrap_or(0);
-        let out_qty: i128 = output_tokens.get(key).copied().unwrap_or(0) as i128;
-        let remainder = available - out_qty;
-
-        if remainder < 0 {
-            // More tokens sent to outputs than available from inputs + mints.
-            bail!(
-                "Token overdraft: policy {} asset {} — outputs consume {} tokens but \
-                 inputs + mints only provide {}",
-                hex::encode(&key.0),
-                hex::encode(&key.1),
-                out_qty,
-                available,
-            );
-        } else if remainder > 0 {
-            token_change.push((hex::encode(&key.0), hex::encode(&key.1), remainder as u64));
-        }
-        // remainder == 0: this asset is exactly balanced, nothing to do.
-    }
-    // Sort for deterministic output ordering (policy asc, then asset name asc).
-    token_change.sort();
-
-    // ── Minimum-ADA check ──────────────────────────────────────────────────
-    let change = ParsedTxOutput {
-        address: change_address.to_string(),
-        lovelace: lovelace_change,
-        tokens: token_change,
-        inline_datum_cbor: None,
-        script_ref: None,
-    };
-    if !change.tokens.is_empty() {
-        let min_ada = min_lovelace(&change, coins_per_utxo_byte)?;
-        if lovelace_change < min_ada {
-            bail!(
-                "Insufficient ADA for token-carrying change output: need at least {min_ada} \
-                 lovelace to cover the token bundle, but only {lovelace_change} lovelace is \
-                 available as change. Add more ADA to your inputs or reduce the number of native \
-                 tokens."
-            );
-        }
-    }
-
-    // When there are no tokens, apply the plain 1 ADA dust floor.
-    if change.tokens.is_empty() {
-        const MIN_UTXO_LOVELACE: u64 = 1_000_000;
-        if lovelace_change < MIN_UTXO_LOVELACE {
-            // Change is dust — leave it as an implicit fee contribution.
-            return Ok(None);
-        }
-    }
-
-    // No change at all (zero lovelace, no tokens) — no output needed.
-    if lovelace_change == 0 && change.tokens.is_empty() {
-        return Ok(None);
-    }
-
-    Ok(Some(change))
-}
-
-/// Decode the raw UTxO MsgResult payload from a `GetUTxOByTxIn` response and
-/// return the total lovelace **and** all native tokens contained in the matched
-/// outputs.
-///
-/// The reply is decoded by the shared [`super::utxo_reply::decode_utxo_reply`], which reads
-/// every output form a node sends (the Shelley and Alonzo arrays and the Babbage map) and
-/// both map forms Haskell's `encodeMap` writes.
-///
-/// Returns `(total_lovelace, token_map)` where `token_map` is keyed by
-/// `(policy_id_bytes, asset_name_bytes)`.
-fn sum_utxo_value(raw: &[u8], output_era: u16) -> Result<(u64, MultiAssetMap)> {
-    let mut total_lovelace: u64 = 0;
-    let mut tokens: MultiAssetMap = HashMap::new();
-    for entry in super::utxo_reply::decode_utxo_reply(raw, output_era)? {
-        let value = &entry.output.value;
-        total_lovelace = total_lovelace
-            .checked_add(value.coin.0)
-            .ok_or_else(|| anyhow::anyhow!("Lovelace overflow summing UTxO values"))?;
-        for (policy_id, assets) in &value.multi_asset {
-            for (asset_name, qty) in assets {
-                let slot = tokens
-                    .entry((policy_id.as_ref().to_vec(), asset_name.0.clone()))
-                    .or_insert(0);
-                *slot = slot
-                    .checked_add(*qty)
-                    .ok_or_else(|| anyhow::anyhow!("Token quantity overflow"))?;
-            }
-        }
-    }
-    Ok((total_lovelace, tokens))
-}
-
-/// Extract fee coefficients and the UTxO cost-per-byte from a protocol
-/// parameters JSON string returned by `query_protocol_params`.
-///
-/// Returns `(min_fee_a, min_fee_b, coins_per_utxo_byte)`:
-/// - `min_fee_a` — `txFeePerByte` (aka `minFeeA`) in lovelace per byte
-/// - `min_fee_b` — `txFeeFixed`   (aka `minFeeB`) in lovelace (constant term)
-/// - `coins_per_utxo_byte` — `utxoCostPerByte` (aka `coinsPerUtxoByte`) used
-///   for minimum-ADA computation on token-carrying outputs.  Defaults to
-///   4_310 lovelace/byte (current mainnet value) when absent.
-///
-/// Supports both current cardano-cli field names and legacy aliases.
-fn extract_fee_params(params_json: &str) -> Result<(u64, u64, u64)> {
-    let pp: serde_json::Value = serde_json::from_str(params_json)
-        .map_err(|e| anyhow::anyhow!("Cannot parse protocol params JSON: {e}"))?;
-
-    let min_fee_a = pp["txFeePerByte"]
-        .as_u64()
-        .or_else(|| pp["minFeeA"].as_u64())
-        .ok_or_else(|| anyhow::anyhow!("Protocol params missing txFeePerByte / minFeeA"))?;
-
-    let min_fee_b = pp["txFeeFixed"]
-        .as_u64()
-        .or_else(|| pp["minFeeB"].as_u64())
-        .ok_or_else(|| anyhow::anyhow!("Protocol params missing txFeeFixed / minFeeB"))?;
-
-    // utxoCostPerByte is the Babbage/Conway name; coinsPerUtxoByte is a
-    // widely-used alias.  Fall back to 4_310 if neither field is present
-    // (offline / old-format protocol params).
-    let coins_per_utxo_byte = pp["utxoCostPerByte"]
-        .as_u64()
-        .or_else(|| pp["coinsPerUtxoByte"].as_u64())
-        .unwrap_or(4_310);
-
-    Ok((min_fee_a, min_fee_b, coins_per_utxo_byte))
-}
-
 // ─── Build command implementation ──────────────────────────────────────────
 
-/// Build a transaction body and write it as a text envelope to `args.out_file`.
+/// What the node knows about `inputs` and about what the transaction registers.
+async fn query_ledger(
+    socket: &std::path::Path,
+    magic: u64,
+    inputs: &[(Hash32, u32)],
+    unbalanced: &Unbalanced,
+) -> Result<balance::Ledger> {
+    let mut client = dugite_network::N2CClient::connect(socket, magic)
+        .await
+        .map_err(|e| {
+            anyhow::anyhow!("Cannot connect to node socket '{}': {e}", socket.display())
+        })?;
+    client
+        .acquire()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to acquire ledger state: {e}"))?;
+    let era = client
+        .query_era()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to query the current era: {e}"))?;
+    if era != 6 {
+        bail!("the transaction is for the Conway era (6), and the node is in era {era}");
+    }
+    let inputs: Vec<(Vec<u8>, u32)> = inputs
+        .iter()
+        .map(|(hash, index)| (hash.as_bytes().to_vec(), *index))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let utxo = client
+        .query_utxo_by_txin(&inputs)
+        .await
+        .map_err(|e| anyhow::anyhow!("UTxO query failed: {e}"))?;
+    let parameters = client
+        .query_protocol_params()
+        .await
+        .map_err(|e| anyhow::anyhow!("Protocol params query failed: {e}"))?;
+    let mut ledger = balance::Ledger {
+        utxo: super::utxo_reply::decode_utxo_reply(&utxo, 6)?,
+        parameters: Parameters::parse(&parameters).context("the node's protocol parameters")?,
+        pools: Default::default(),
+        deposits: Default::default(),
+    };
+    if unbalanced.registers_a_pool() {
+        let pools = client
+            .query_stake_pools()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to query the stake pools: {e}"))?;
+        ledger.pools = balance::read_pools(&pools)?;
+    }
+    for credential in unbalanced.deregistered() {
+        let is_script = matches!(credential, Credential::Script(_));
+        let deposits = client
+            .query_stake_deleg_deposits(is_script, credential.to_hash().as_bytes())
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to query the stake deposits: {e}"))?;
+        ledger.deposits.extend(balance::read_deposits(&deposits)?);
+    }
+    client.release().await.ok();
+    client.done().await.ok();
+    Ok(ledger)
+}
+
+/// `transaction build` and, with `raw`, `transaction build-raw`.
 ///
-/// Shared implementation for both `transaction build` and `transaction build-raw`.
-///
-/// When `args.socket_path` is `Some` and `args.fee` is `None` the function
-/// operates in **auto-balance mode**:
-///   1. Connects to the node via N2C.
-///   2. Queries UTxO values for every `--tx-in` input.
-///   3. Queries the current protocol parameters.
-///   4. Builds a preliminary tx body (no change output) and estimates the fee.
-///   5. Computes a change output from `(total_inputs - total_outputs - fee)`.
-///   6. Re-estimates the fee with the change output included and iterates once
-///      for stability — one extra iteration is sufficient because the change
-///      output size is constant (a plain ADA output).
-///   7. Writes the final balanced body.
+/// With a fee the outputs are written as they were given. `build` without `--fee` asks the node
+/// for the inputs and calculates the fee and the change (see [`balance`]).
 async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     let BuildArgs {
         tx_ins,
@@ -1924,197 +1713,75 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
 
     // ── Determine the effective fee ─────────────────────────────────────────
 
-    let fee = if let Some(f) = explicit_fee {
-        // Manual mode: use the caller-supplied fee verbatim.
-        f
-    } else if let Some(ref sock) = socket_path {
-        // Auto-balance mode: connect to the node and compute everything.
+    let body = |outputs: &[ParsedTxOutput], fee: u64| {
+        build_tx_body_cbor(
+            &inputs,
+            outputs,
+            fee,
+            ttl,
+            &certificates,
+            &withdrawals,
+            auxiliary_data.as_deref(),
+            &collateral_inputs,
+            &required_signers,
+            &parsed_mint,
+            script_data_hash.as_ref(),
+            &reference_inputs,
+            &votes,
+            &proposals,
+        )
+    };
 
-        let change_addr = change_address.as_deref().ok_or_else(|| {
-            anyhow::anyhow!(
-                "--change-address is required for auto-balance mode (when --fee is not set)"
-            )
-        })?;
-
-        // Connect to the node.
-        let mut client = dugite_network::N2CClient::connect(sock, network.magic()?)
-            .await
-            .map_err(|e| {
-                anyhow::anyhow!("Cannot connect to node socket '{}': {e}", sock.display())
-            })?;
-        client
-            .acquire()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to acquire ledger state: {e}"))?;
-
-        // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
-        let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
-        // Query UTxO values for all inputs.
-        let utxo_inputs: Vec<(Vec<u8>, u32)> = inputs
-            .iter()
-            .map(|(h, idx)| (h.as_bytes().to_vec(), *idx))
-            .collect();
-        let utxo_raw = client
-            .query_utxo_by_txin(&utxo_inputs)
-            .await
-            .map_err(|e| anyhow::anyhow!("UTxO query failed: {e}"))?;
-        // Decode both the total lovelace and the full native-token bundle from
-        // the UTxO query response.  Tokens present in the inputs but absent
-        // from the explicit outputs must appear in the change output.
-        let (total_inputs, input_tokens) = sum_utxo_value(&utxo_raw, output_era)
-            .map_err(|e| anyhow::anyhow!("Failed to decode UTxO response: {e}"))?;
-
-        if total_inputs == 0 {
+    let fee = if let Some(fee) = explicit_fee {
+        if change_address.is_some() {
             bail!(
-                "No UTxOs found for the specified inputs. \
-                 Ensure the inputs exist on-chain and the node is fully synced."
+                "--change-address is for the fee and the change that `build` calculates. With --fee \
+                 give the change as the last --tx-out"
             );
         }
-
-        // Query protocol parameters.
-        let params_json = client
-            .query_protocol_params()
-            .await
-            .map_err(|e| anyhow::anyhow!("Protocol params query failed: {e}"))?;
-
-        client.release().await.ok();
-        client.done().await.ok();
-
-        let (min_fee_a, min_fee_b, coins_per_utxo_byte) = extract_fee_params(&params_json)?;
-
-        // Sum the explicit outputs (lovelace only — for fee arithmetic).
-        let total_explicit_outputs = outputs
-            .iter()
-            .try_fold(0u64, |sum, output| sum.checked_add(output.lovelace))
-            .context("the amounts of the outputs are too large")?;
-
-        // Build the output token map: aggregate tokens across all explicit
-        // outputs so we can compute token change = input_tokens - output_tokens.
-        let mut output_tokens: MultiAssetMap = HashMap::new();
-        for output in &outputs {
-            for (policy_hex, asset_name_hex, qty) in &output.tokens {
-                let policy_bytes = hex::decode(policy_hex)?;
-                let asset_bytes = hex::decode(asset_name_hex)?;
-                let entry = output_tokens
-                    .entry((policy_bytes, asset_bytes))
-                    .or_insert(0);
-                *entry = entry
-                    .checked_add(*qty)
-                    .ok_or_else(|| anyhow::anyhow!("Token quantity overflow in outputs"))?;
-            }
+        fee
+    } else if let Some(socket) = &socket_path {
+        let change_address = change_address
+            .as_deref()
+            .context("--change-address is required when --fee is not given")?;
+        if !script_witnesses.is_empty() {
+            bail!(
+                "a Plutus script is not supported yet when `build` calculates the fee and the \
+                 change: give the fee with --fee"
+            );
         }
-
-        // ── Iteration 1: estimate fee without change output ─────────────────
-        let body_no_change = build_tx_body_cbor(
-            &inputs,
+        // As in cardano-cli: the ledger would ignore them, but they have to stay unspent.
+        if !collateral_inputs.is_empty() {
+            bail!("the transaction has collateral inputs, but no Plutus script");
+        }
+        let unbalanced = Unbalanced::new(&body(&outputs, 0)?, inputs.len())?;
+        let ledger = query_ledger(
+            socket,
+            network.magic()?,
+            &[&inputs[..], &reference_inputs].concat(),
+            &unbalanced,
+        )
+        .await?;
+        let (fee, change) = unbalanced.balance(
+            &ledger,
+            change_address,
             &outputs,
-            0, // placeholder fee — size only matters, not the value
-            ttl,
-            &certificates,
-            &withdrawals,
             auxiliary_data.as_deref(),
-            &collateral_inputs,
-            &required_signers,
-            &parsed_mint,
-            script_data_hash.as_ref(),
-            &reference_inputs,
-            &votes,
-            &proposals,
+            |change, fee| {
+                let with_change: Vec<_> = outputs.iter().chain(change).cloned().collect();
+                body(&with_change, fee)
+            },
         )?;
-        // Assume 1 witness (the payment key). SPO tools can override with --fee.
-        let fee_estimate_1 = estimate_fee(&body_no_change, 1, min_fee_a, min_fee_b);
-
-        // Compute tentative change — including any native tokens and minted/burned tokens.
-        let change_output_1 = calculate_change(
-            total_inputs,
-            total_explicit_outputs,
-            fee_estimate_1,
-            change_addr,
-            &input_tokens,
-            &output_tokens,
-            &parsed_mint,
-            coins_per_utxo_byte,
-        )?;
-
-        // ── Iteration 2: re-estimate with the change output included ────────
-        //
-        // Adding the change output changes the tx body size, which changes
-        // the fee, which changes the change amount. One more pass is
-        // sufficient for convergence.  Token-carrying change outputs are
-        // larger than plain ADA outputs, so including the tokens in this
-        // pass gives an accurate size estimate.
-        let mut outputs_with_change = outputs.clone();
-        if let Some(ref co) = change_output_1 {
-            outputs_with_change.push(co.clone());
-        }
-
-        let body_with_change = build_tx_body_cbor(
-            &inputs,
-            &outputs_with_change,
-            0,
-            ttl,
-            &certificates,
-            &withdrawals,
-            auxiliary_data.as_deref(),
-            &collateral_inputs,
-            &required_signers,
-            &parsed_mint,
-            script_data_hash.as_ref(),
-            &reference_inputs,
-            &votes,
-            &proposals,
-        )?;
-        let fee_final = estimate_fee(&body_with_change, 1, min_fee_a, min_fee_b);
-
-        // Recompute change with the final fee.
-        let change_output_final = calculate_change(
-            total_inputs,
-            total_explicit_outputs,
-            fee_final,
-            change_addr,
-            &input_tokens,
-            &output_tokens,
-            &parsed_mint,
-            coins_per_utxo_byte,
-        )?;
-
-        // Commit: replace `outputs` with the final set (explicit + change).
-        if let Some(co) = change_output_final {
-            outputs.push(co);
-        }
-
-        eprintln!(
-            "Auto-balance: total inputs = {total_inputs} lovelace, \
-             fee = {fee_final} lovelace, \
-             change = {} lovelace",
-            total_inputs
-                .saturating_sub(total_explicit_outputs)
-                .saturating_sub(fee_final)
-        );
-
-        fee_final
+        outputs.extend(change);
+        println!("Estimated transaction fee: {fee} Lovelace");
+        fee
     } else {
         bail!("--fee is required, but for `build` with --socket-path, which calculates the fee")
     };
 
     // ── Build the final tx body ─────────────────────────────────────────────
 
-    let tx_body_cbor = build_tx_body_cbor(
-        &inputs,
-        &outputs,
-        fee,
-        ttl,
-        &certificates,
-        &withdrawals,
-        auxiliary_data.as_deref(),
-        &collateral_inputs,
-        &required_signers,
-        &parsed_mint,
-        script_data_hash.as_ref(),
-        &reference_inputs,
-        &votes,
-        &proposals,
-    )?;
+    let tx_body_cbor = body(&outputs, fee)?;
 
     // Write as text envelope (cardano-cli compatible format)
     let mut envelope = serde_json::json!({
@@ -3158,749 +2825,6 @@ mod tests {
         );
     }
 
-    // ── Auto-balance: estimate_fee tests ─────────────────────────────────────
-
-    #[test]
-    fn test_estimate_fee_basic() {
-        // A realistic Conway-era mainnet parameter set (preview/mainnet 2024):
-        //   minFeeA (txFeePerByte) = 44
-        //   minFeeB (txFeeFixed)   = 155381
-        let min_fee_a = 44u64;
-        let min_fee_b = 155_381u64;
-
-        // Build a minimal tx body: just inputs+outputs+fee fields so we get
-        // a deterministic size to reason about.
-        let body = build_tx_body_cbor(
-            &[(Hash32::from_bytes([0xab; 32]), 0)],
-            &[],
-            0,
-            None,
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
-
-        let fee = estimate_fee(&body, 1, min_fee_a, min_fee_b);
-
-        // fee = 44 * (body_len + 106 + 11) + 155381
-        let expected_size = body.len() as u64 + 106 + 11;
-        let expected_fee = 44 * expected_size + 155_381;
-        assert_eq!(fee, expected_fee);
-    }
-
-    #[test]
-    fn test_estimate_fee_multiple_witnesses() {
-        // With 2 witnesses (e.g. payment + stake key), the fee increases by
-        // exactly one witness worth of overhead.
-        let body = build_tx_body_cbor(
-            &[(Hash32::from_bytes([0xcd; 32]), 1)],
-            &[],
-            0,
-            None,
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
-
-        let fee_1 = estimate_fee(&body, 1, 44, 155_381);
-        let fee_2 = estimate_fee(&body, 2, 44, 155_381);
-        // Each extra witness adds 106 bytes → 44 * 106 = 4664 lovelace
-        assert_eq!(fee_2 - fee_1, 44 * 106);
-    }
-
-    #[test]
-    fn test_estimate_fee_grows_with_body_size() {
-        // A larger tx body (e.g. two inputs) should yield a higher fee.
-        let small_body = build_tx_body_cbor(
-            &[(Hash32::from_bytes([0x01; 32]), 0)],
-            &[],
-            0,
-            None,
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
-
-        let large_body = build_tx_body_cbor(
-            &[
-                (Hash32::from_bytes([0x01; 32]), 0),
-                (Hash32::from_bytes([0x02; 32]), 1),
-            ],
-            &[],
-            0,
-            None,
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
-
-        let fee_small = estimate_fee(&small_body, 1, 44, 155_381);
-        let fee_large = estimate_fee(&large_body, 1, 44, 155_381);
-        assert!(
-            fee_large > fee_small,
-            "larger tx body must produce higher fee"
-        );
-    }
-
-    // ── Auto-balance: calculate_change tests ─────────────────────────────────
-
-    /// Convenience helper: empty token maps and mainnet coins_per_utxo_byte.
-    fn no_tokens() -> (MultiAssetMap, MultiAssetMap) {
-        (HashMap::new(), HashMap::new())
-    }
-
-    #[test]
-    fn test_calculate_change_exact_fit() {
-        // When inputs exactly cover outputs + fee, change is zero → None.
-        let (inp, out) = no_tokens();
-        let result = calculate_change(
-            10_000_000, // total inputs
-            9_800_000,  // total outputs
-            200_000,    // fee
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &inp,
-            &out,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap();
-        assert!(
-            result.is_none(),
-            "zero change should produce None (not an empty output)"
-        );
-    }
-
-    #[test]
-    fn test_calculate_change_dust() {
-        // Change below 1 ADA (min-UTxO) is considered dust → None.
-        let (inp, out) = no_tokens();
-        let result = calculate_change(
-            10_000_000, // total inputs
-            9_700_000,  // total outputs
-            299_999,    // fee  → change = 1 lovelace (dust)
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &inp,
-            &out,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap();
-        assert!(result.is_none(), "dust change must be dropped");
-    }
-
-    #[test]
-    fn test_calculate_change_spendable() {
-        // Change of exactly 1 ADA should produce a change output.
-        let (inp, out) = no_tokens();
-        let result = calculate_change(
-            11_000_000, // total inputs
-            9_800_000,  // total outputs
-            200_000,    // fee  → change = 1_000_000 = 1 ADA
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &inp,
-            &out,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap();
-        assert!(result.is_some());
-        let output = result.unwrap();
-        assert_eq!(output.lovelace, 1_000_000);
-        assert_eq!(
-            output.address,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe"
-        );
-        assert!(output.tokens.is_empty());
-    }
-
-    #[test]
-    fn test_calculate_change_large_change() {
-        // SPO scenario: large wallet, small payment, majority goes to change.
-        let (inp, out) = no_tokens();
-        let result = calculate_change(
-            100_000_000_000, // 100k ADA input
-            1_000_000,       // 1 ADA payment
-            170_000,         // fee
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &inp,
-            &out,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap();
-        assert!(result.is_some());
-        let output = result.unwrap();
-        assert_eq!(output.lovelace, 100_000_000_000 - 1_000_000 - 170_000);
-    }
-
-    #[test]
-    fn test_calculate_change_insufficient_funds() {
-        // Inputs do not cover outputs + fee → error with shortfall description.
-        let (inp, out) = no_tokens();
-        let err = calculate_change(
-            5_000_000, // 5 ADA input
-            5_000_000, // 5 ADA output (no room for fee)
-            200_000,   // fee
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &inp,
-            &out,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("Insufficient funds"),
-            "error message must mention 'Insufficient funds', got: {msg}"
-        );
-        assert!(
-            msg.contains("200000"),
-            "error message must include the shortfall amount"
-        );
-    }
-
-    #[test]
-    fn test_calculate_change_exactly_at_minimum() {
-        // Change of exactly MIN_UTXO_LOVELACE (1 ADA) should be included.
-        let (inp, out) = no_tokens();
-        let result = calculate_change(
-            11_200_000, // 11.2 ADA
-            10_000_000, // 10 ADA output
-            200_000,    // fee
-            "addr_test1x",
-            &inp,
-            &out,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap();
-        assert!(result.is_some());
-        assert_eq!(result.unwrap().lovelace, 1_000_000);
-    }
-
-    #[test]
-    fn test_calculate_change_just_below_minimum() {
-        // Change of MIN_UTXO_LOVELACE - 1 (999_999 lovelace) is dust → None.
-        let (inp, out) = no_tokens();
-        let result = calculate_change(
-            11_199_999, // 11.199999 ADA
-            10_000_000, // 10 ADA output
-            200_000,    // fee → change = 999_999
-            "addr_test1x",
-            &inp,
-            &out,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap();
-        assert!(result.is_none());
-    }
-
-    // ── Native-token change tests ─────────────────────────────────────────────
-
-    /// Build a policy-keyed token entry for `MultiAssetMap`.
-    ///
-    /// `policy_hex` must be 56 hex chars (28 bytes).
-    fn token_entry(policy_hex: &str, asset_name_hex: &str, qty: u64) -> ((Vec<u8>, Vec<u8>), u64) {
-        (
-            (
-                hex::decode(policy_hex).unwrap(),
-                hex::decode(asset_name_hex).unwrap(),
-            ),
-            qty,
-        )
-    }
-
-    #[test]
-    fn test_change_with_native_tokens() {
-        // Input UTxO: 10 ADA + 500 HOSKY tokens.
-        // Explicit output: 5 ADA (ADA-only, no tokens).
-        // Expected change: 5 ADA - fee, plus all 500 HOSKY tokens.
-
-        // 28-byte policy ID (56 hex chars), 5-byte asset name ("HOSKY")
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59"; // "HOSKY" in hex
-
-        let mut input_tokens: MultiAssetMap = HashMap::new();
-        let ((p, a), qty) = token_entry(policy_hex, asset_hex, 500);
-        input_tokens.insert((p, a), qty);
-
-        let output_tokens: MultiAssetMap = HashMap::new(); // no tokens in explicit outputs
-
-        // fee = 170_000 → change lovelace = 10_000_000 - 5_000_000 - 170_000 = 4_830_000
-        let result = calculate_change(
-            10_000_000,
-            5_000_000,
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap();
-
-        let change = result.expect("should produce a change output with tokens");
-        assert_eq!(change.lovelace, 4_830_000, "lovelace change is wrong");
-        assert_eq!(
-            change.tokens.len(),
-            1,
-            "should carry exactly one token type"
-        );
-        let (cpol, casset, cqty) = &change.tokens[0];
-        assert_eq!(cpol, policy_hex, "policy ID must round-trip correctly");
-        assert_eq!(casset, asset_hex, "asset name must round-trip correctly");
-        assert_eq!(*cqty, 500, "token quantity must be preserved in full");
-    }
-
-    #[test]
-    fn test_insufficient_ada_for_token_change() {
-        // Input UTxO: 2 ADA + tokens.
-        // Explicit output consumes 1.8 ADA → only 0.2 ADA available as change.
-        // But the token change output requires more → must error.
-
-        // 28-byte policy ID (56 hex chars), 5-byte asset name ("HOSKY")
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59";
-
-        let mut input_tokens: MultiAssetMap = HashMap::new();
-        let ((p, a), qty) = token_entry(policy_hex, asset_hex, 1_000);
-        input_tokens.insert((p, a), qty);
-
-        let output_tokens: MultiAssetMap = HashMap::new();
-
-        // 2_000_000 - 1_800_000 - 100_000 = 100_000 lovelace change
-        // the change output with its tokens needs more → error
-        let err = calculate_change(
-            2_000_000,
-            1_800_000,
-            100_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap_err();
-
-        let msg = err.to_string();
-        assert!(
-            msg.contains("Insufficient ADA for token-carrying change output"),
-            "expected token-change error, got: {msg}"
-        );
-        assert!(
-            msg.contains("100000"),
-            "error should state available lovelace (100000), got: {msg}"
-        );
-    }
-
-    // ── Minting / burning: calculate_change with mint field ──────────────────
-
-    /// Build a `MintEntry` from hex-encoded policy + asset name + signed qty.
-    fn mint_entry(policy_hex: &str, asset_name_hex: &str, qty: i64) -> MintEntry {
-        (
-            hex::decode(policy_hex).unwrap(),
-            vec![(hex::decode(asset_name_hex).unwrap(), qty)],
-        )
-    }
-
-    #[test]
-    fn test_change_minted_tokens_all_to_change() {
-        // Transaction mints 1000 HOSKY tokens and sends no tokens to explicit
-        // outputs.  All minted tokens should appear in the change output.
-        //
-        // Input UTxO: 10 ADA (no tokens).
-        // Explicit output: 5 ADA.
-        // Mint: +1000 HOSKY.
-        // Expected change: ~4.83 ADA + 1000 HOSKY.
-
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59"; // "HOSKY"
-
-        let input_tokens: MultiAssetMap = HashMap::new(); // no tokens in inputs
-        let output_tokens: MultiAssetMap = HashMap::new(); // no tokens in explicit outputs
-        let mint = vec![mint_entry(policy_hex, asset_hex, 1_000)];
-
-        let result = calculate_change(
-            10_000_000,
-            5_000_000,
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &mint,
-            4_310,
-        )
-        .unwrap();
-
-        let change = result.expect("minted tokens with no output must produce a change output");
-        assert_eq!(
-            change.lovelace, 4_830_000,
-            "lovelace change must be correct"
-        );
-        assert_eq!(
-            change.tokens.len(),
-            1,
-            "minted tokens must appear in change"
-        );
-        let (cpol, casset, cqty) = &change.tokens[0];
-        assert_eq!(cpol, policy_hex);
-        assert_eq!(casset, asset_hex);
-        assert_eq!(*cqty, 1_000, "all minted tokens must go to change");
-    }
-
-    #[test]
-    fn test_change_minted_tokens_partial_to_explicit_output() {
-        // Transaction mints 1000 HOSKY tokens; 400 are sent to an explicit
-        // output; the remaining 600 must appear in the change output.
-
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59";
-
-        let input_tokens: MultiAssetMap = HashMap::new();
-        let mut output_tokens: MultiAssetMap = HashMap::new();
-        let ((p, a), _) = token_entry(policy_hex, asset_hex, 400);
-        output_tokens.insert((p, a), 400);
-        let mint = vec![mint_entry(policy_hex, asset_hex, 1_000)];
-
-        let result = calculate_change(
-            10_000_000,
-            7_000_000, // explicit outputs include 2 ADA for token UTxO + 5 ADA payment
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &mint,
-            4_310,
-        )
-        .unwrap();
-
-        let change = result.expect("partial mint to explicit output must yield token change");
-        assert_eq!(change.tokens.len(), 1, "one token type in change");
-        let (_, _, cqty) = &change.tokens[0];
-        assert_eq!(*cqty, 600, "remaining 600 minted tokens must go to change");
-    }
-
-    #[test]
-    fn test_change_multiple_policies_minted() {
-        // Mint two different policies; neither sent to explicit outputs.
-        // Both should appear in the consolidated change output.
-
-        let policy_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let policy_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
-        let asset_hex = "4100"; // "A"
-
-        let input_tokens: MultiAssetMap = HashMap::new();
-        let output_tokens: MultiAssetMap = HashMap::new();
-        let mint = vec![
-            mint_entry(policy_a, asset_hex, 500),
-            mint_entry(policy_b, asset_hex, 300),
-        ];
-
-        let result = calculate_change(
-            10_000_000,
-            2_000_000,
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &mint,
-            4_310,
-        )
-        .unwrap();
-
-        let change = result.expect("minted tokens from multiple policies must produce change");
-        assert_eq!(
-            change.tokens.len(),
-            2,
-            "both minted token types must appear in change"
-        );
-        // Tokens are sorted: policy_a < policy_b lexicographically.
-        let qtys: Vec<u64> = change.tokens.iter().map(|(_, _, q)| *q).collect();
-        assert!(qtys.contains(&500), "500 of policy_a must be in change");
-        assert!(qtys.contains(&300), "300 of policy_b must be in change");
-    }
-
-    #[test]
-    fn test_change_burn_reduces_input_tokens() {
-        // Input UTxO: 10 ADA + 1000 HOSKY.
-        // Burn 400 HOSKY.
-        // No explicit token outputs.
-        // Change should contain 1000 - 400 = 600 HOSKY.
-
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59";
-
-        let mut input_tokens: MultiAssetMap = HashMap::new();
-        let ((p, a), qty) = token_entry(policy_hex, asset_hex, 1_000);
-        input_tokens.insert((p, a), qty);
-
-        let output_tokens: MultiAssetMap = HashMap::new();
-        // Burn 400 (negative mint quantity).
-        let mint = vec![mint_entry(policy_hex, asset_hex, -400)];
-
-        let result = calculate_change(
-            10_000_000,
-            5_000_000,
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &mint,
-            4_310,
-        )
-        .unwrap();
-
-        let change = result.expect("burn leaves remaining tokens in change");
-        assert_eq!(change.tokens.len(), 1);
-        let (_, _, cqty) = &change.tokens[0];
-        assert_eq!(*cqty, 600, "1000 input - 400 burned = 600 in change");
-    }
-
-    #[test]
-    fn test_change_full_burn_no_token_change() {
-        // Input UTxO: 10 ADA + 500 HOSKY.
-        // Burn all 500 HOSKY.
-        // Change should be ADA-only with no tokens.
-
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59";
-
-        let mut input_tokens: MultiAssetMap = HashMap::new();
-        let ((p, a), qty) = token_entry(policy_hex, asset_hex, 500);
-        input_tokens.insert((p, a), qty);
-
-        let output_tokens: MultiAssetMap = HashMap::new();
-        // Burn all 500 tokens.
-        let mint = vec![mint_entry(policy_hex, asset_hex, -500)];
-
-        let result = calculate_change(
-            10_000_000,
-            5_000_000,
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &mint,
-            4_310,
-        )
-        .unwrap();
-
-        let change = result.expect("ADA change still expected after full burn");
-        assert!(
-            change.tokens.is_empty(),
-            "after burning all tokens, change must be ADA-only"
-        );
-        assert_eq!(change.lovelace, 4_830_000);
-    }
-
-    #[test]
-    fn test_change_token_overdraft_error() {
-        // Explicit output tries to send 1200 HOSKY but inputs only have 1000
-        // and no mint is present → overdraft error.
-
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59";
-
-        let mut input_tokens: MultiAssetMap = HashMap::new();
-        let ((p, a), qty) = token_entry(policy_hex, asset_hex, 1_000);
-        input_tokens.insert((p.clone(), a.clone()), qty);
-
-        let mut output_tokens: MultiAssetMap = HashMap::new();
-        output_tokens.insert((p, a), 1_200); // 200 more than available
-
-        let err = calculate_change(
-            10_000_000,
-            5_000_000,
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &[], // no mint
-            4_310,
-        )
-        .unwrap_err();
-
-        let msg = err.to_string();
-        assert!(
-            msg.contains("overdraft") || msg.contains("Token overdraft"),
-            "expected overdraft error, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_change_input_and_minted_tokens_combined() {
-        // Input UTxO: 10 ADA + 300 HOSKY.
-        // Mint: +200 HOSKY.
-        // Explicit output: 100 HOSKY.
-        // Expected change: 300 + 200 - 100 = 400 HOSKY.
-
-        let policy_hex = "a0028f350aaabe0545fdcb56b039bfb08e4bb4d8c4d7c3c7d481ef70";
-        let asset_hex = "484f534b59";
-
-        let mut input_tokens: MultiAssetMap = HashMap::new();
-        let ((p, a), qty) = token_entry(policy_hex, asset_hex, 300);
-        input_tokens.insert((p.clone(), a.clone()), qty);
-
-        let mut output_tokens: MultiAssetMap = HashMap::new();
-        output_tokens.insert((p, a), 100);
-
-        let mint = vec![mint_entry(policy_hex, asset_hex, 200)];
-
-        let result = calculate_change(
-            10_000_000,
-            5_000_000,
-            170_000,
-            "addr_test1vrryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsxuklhe",
-            &input_tokens,
-            &output_tokens,
-            &mint,
-            4_310,
-        )
-        .unwrap();
-
-        let change = result.expect("combined input+mint should produce token change");
-        assert_eq!(change.tokens.len(), 1);
-        let (_, _, cqty) = &change.tokens[0];
-        assert_eq!(
-            *cqty, 400,
-            "300 input + 200 minted - 100 output = 400 change"
-        );
-    }
-
-    // ── Auto-balance: extract_fee_params tests ───────────────────────────────
-
-    #[test]
-    fn test_extract_fee_params_current_names() {
-        // Current cardano-cli JSON field names (post-Alonzo).
-        let json = r#"{"txFeePerByte": 44, "txFeeFixed": 155381, "utxoCostPerByte": 4310}"#;
-        let (a, b, c) = extract_fee_params(json).unwrap();
-        assert_eq!(a, 44);
-        assert_eq!(b, 155_381);
-        assert_eq!(c, 4_310);
-    }
-
-    #[test]
-    fn test_extract_fee_params_legacy_names() {
-        // Legacy aliases used by older cardano-cli versions.
-        let json = r#"{"minFeeA": 44, "minFeeB": 155381, "coinsPerUtxoByte": 4310}"#;
-        let (a, b, c) = extract_fee_params(json).unwrap();
-        assert_eq!(a, 44);
-        assert_eq!(b, 155_381);
-        assert_eq!(c, 4_310);
-    }
-
-    #[test]
-    fn test_extract_fee_params_default_coins_per_utxo_byte() {
-        // When utxoCostPerByte is absent, the default (4_310) is used.
-        let json = r#"{"txFeePerByte": 44, "txFeeFixed": 155381}"#;
-        let (a, b, c) = extract_fee_params(json).unwrap();
-        assert_eq!(a, 44);
-        assert_eq!(b, 155_381);
-        assert_eq!(c, 4_310, "default coins_per_utxo_byte must be 4310");
-    }
-
-    #[test]
-    fn test_extract_fee_params_missing_field() {
-        let json = r#"{"txFeePerByte": 44}"#;
-        assert!(extract_fee_params(json).is_err());
-    }
-
-    // ── Auto-balance: sum_utxo_value tests ───────────────────────────────────
-    //
-    // The replies are the node's own N2C encoder output, committed under
-    // `tests/fixtures/n2c_utxo_replies/` and pinned to the encoder by `dugite-node`'s
-    // `n2c_utxo_reply_fixtures_are_the_node_encoders_output`.
-
-    fn reply_fixture(name: &str) -> Vec<u8> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/n2c_utxo_replies")
-            .join(format!("{name}.hex"));
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        hex::decode(text.trim()).expect("fixture is hex")
-    }
-
-    #[test]
-    fn test_sum_utxo_value_every_output_form() {
-        // Shelley [addr, coin], Alonzo [addr, value, datum_hash] with 24 policies, and the
-        // real preprod Babbage map 8ec13824#0 (40 ADA and a native reference script).
-        let (total, tokens) = sum_utxo_value(&reply_fixture("output_forms"), 6).unwrap();
-        assert_eq!(total, 2_000_000 + 3_000_000 + 40_000_000);
-        // 24 assets under the first policy, one under each of the other 23.
-        assert_eq!(tokens.len(), 24 + 23);
-        let first = ([0x10u8; 28].to_vec(), b"asset00".to_vec());
-        assert_eq!(tokens.get(&first).copied(), Some(100));
-        let last = ([0x10u8; 28].to_vec(), b"asset23".to_vec());
-        assert_eq!(tokens.get(&last).copied(), Some(123));
-        let other = ([0x27u8; 28].to_vec(), b"asset00".to_vec());
-        assert_eq!(tokens.get(&other).copied(), Some(1));
-    }
-
-    #[test]
-    fn test_sum_utxo_value_indefinite_outer_map() {
-        // 26 UTxOs: the outer map is in the indefinite form.
-        let raw = reply_fixture("many_utxos");
-        let (total, tokens) = sum_utxo_value(&raw, 6).unwrap();
-        assert_eq!(total, (1..=26u64).map(|i| i * 1_000_000).sum::<u64>());
-        assert!(tokens.is_empty());
-    }
-
-    /// Two outputs holding the same asset: auto-balance's change must carry the sum of
-    /// both quantities, not the last one seen.
-    #[test]
-    fn test_sum_utxo_value_tokens_aggregated_across_utxos() {
-        let (total, tokens) = sum_utxo_value(&reply_fixture("same_txid"), 6).unwrap();
-        assert_eq!(total, 1_000_000 + 2_000_000);
-        let policy = [0x10u8; 28].to_vec();
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(
-            tokens.get(&(policy.clone(), b"asset00".to_vec())).copied(),
-            Some(250 + 100),
-            "the same asset in two outputs is summed"
-        );
-        assert_eq!(tokens.get(&(policy, b"asset01".to_vec())).copied(), Some(5));
-    }
-
-    #[test]
-    fn test_sum_utxo_value_empty_reply() {
-        let (total, tokens) = sum_utxo_value(&reply_fixture("empty"), 6).unwrap();
-        assert_eq!(total, 0);
-        assert!(tokens.is_empty());
-    }
-
     // ── Execution unit parsing tests ─────────────────────────────────────────
 
     #[test]
@@ -4245,54 +3169,6 @@ mod tests {
             }
         }
         assert!(found_key_11, "Field 11 (script_data_hash) must be present");
-    }
-
-    #[test]
-    fn test_estimate_fee_uses_body_size_not_counts() {
-        let small_body = build_tx_body_cbor(
-            &[(Hash32::from_bytes([0x01; 32]), 0)],
-            &[],
-            0,
-            None,
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
-        let large_body = build_tx_body_cbor(
-            &[
-                (Hash32::from_bytes([0x01; 32]), 0),
-                (Hash32::from_bytes([0x02; 32]), 1),
-                (Hash32::from_bytes([0x03; 32]), 2),
-            ],
-            &[],
-            0,
-            None,
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-            None,
-            &[],
-            &[],
-            &[],
-        )
-        .unwrap();
-        let fee_small = estimate_fee(&small_body, 1, 44, 155_381);
-        let fee_large = estimate_fee(&large_body, 1, 44, 155_381);
-        assert!(
-            fee_large > fee_small,
-            "more inputs → larger body → higher fee"
-        );
     }
 
     #[test]

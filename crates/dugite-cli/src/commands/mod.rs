@@ -1,5 +1,6 @@
 pub mod address;
 mod address_text;
+mod balance;
 pub mod bls_registration;
 pub mod byron;
 pub mod cert_view;

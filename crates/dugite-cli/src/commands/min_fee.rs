@@ -23,12 +23,20 @@ impl Parameters {
     pub fn read(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read the protocol parameters {}", path.display()))?;
-        let json = parse_json(&text).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
-        let parameters = Self(json);
+        Self::parse(&text).with_context(|| path.display().to_string())
+    }
+
+    pub fn parse(text: &str) -> Result<Self> {
+        let parameters = Self(parse_json(text).map_err(|e| anyhow::anyhow!("{e}"))?);
         // cardano-cli reads the file as a whole, whichever parameters the command needs.
         parameters.fee_rules()?;
         parameters.coins_per_utxo_byte()?;
         Ok(parameters)
+    }
+
+    /// The parameter `name`, a whole number.
+    pub fn whole(&self, name: &str) -> Result<u64> {
+        whole(&self.0, name)
     }
 
     pub fn coins_per_utxo_byte(&self) -> Result<u64> {
@@ -154,6 +162,9 @@ impl Measured {
                 fee = Some(Decoder::new(value).u64()?);
             }
         }
+        // The body counts with the bytes that it has. cardano-cli writes a body anew that has sets
+        // without the tag 258, and with the tag: its fee is then higher, by three bytes for each
+        // such set (132 lovelace at 44 for a byte).
         measured.fee = fee.context("the transaction body has no fee")?;
         measured.body -= size_of(measured.fee);
         for (key, value) in witnesses.map(entries).transpose()?.unwrap_or_default() {
@@ -319,7 +330,7 @@ fn values<'a>(mut d: Decoder<'a>, length: Option<u64>) -> Result<Vec<&'a [u8]>> 
 }
 
 /// The elements of a list or a set, with or without the set's tag.
-fn elements(list: &[u8]) -> Result<Vec<&[u8]>> {
+pub(super) fn elements(list: &[u8]) -> Result<Vec<&[u8]>> {
     let mut d = Decoder::new(list);
     if d.datatype()? == minicbor::data::Type::Tag {
         d.tag()?;
@@ -328,7 +339,7 @@ fn elements(list: &[u8]) -> Result<Vec<&[u8]>> {
     values(d, length)
 }
 
-fn pairs(map: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
+pub(super) fn pairs(map: &[u8]) -> Result<Vec<(&[u8], &[u8])>> {
     let mut d = Decoder::new(map);
     let length = match d.map()? {
         Some(length) => Some(length.checked_mul(2).context("a map is too long")?),

@@ -257,7 +257,17 @@ transaction view --tx-body-file` before you sign.
 `stake-address build`, `stake-pool registration-certificate` and `genesis initial-txin` need the
 network: give `--mainnet` or `--testnet-magic`, or set `CARDANO_NODE_NETWORK_ID` to `mainnet` or to the
 magic. Without it they stop with an error. `transaction build` with `--fee` and without scripts
-needs no network.
+needs no network. `byron key signing-key-address` still takes mainnet if you give no
+`--testnet-magic`.
+
+**`dugite-cli transaction build` without `--fee` balances the transaction as cardano-cli does**: with
+withdrawals, deposits and refunds, a fee for all signers and reference scripts, and the change. It
+used to leave these out, and the node refused the transaction. An input that the node does not know,
+and an output or change below the minimum, are errors now. A transaction that needs a script or spends
+from a Byron address is refused: give its fee with `--fee`.
+
+**`--change-address` together with `--fee` is refused.** It had no effect: the change was paid to
+nobody, and the node refused the transaction. Give the change as a `--tx-out`.
 
 **`dugite-cli transaction calculate-min-fee` prints JSON**, `{"fee": 168449}`, as in cardano-cli. For
 the old form, `168449 Lovelace`, give `--output-text`.
