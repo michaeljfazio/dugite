@@ -151,7 +151,7 @@ fn forward_to(p: (u64, Hash32)) -> Reply {
     }
 }
 
-type Store = tokio::sync::RwLock<dugite_storage::ChainDB>;
+type Store = dugite_storage::SharedChainDb;
 
 /// Run `work` until the store's tip is another block than `old`, whose verdict the ledger then
 /// still owes. `None` if `work` ends first.

@@ -748,7 +748,7 @@ pub(crate) fn loe_without_peers(
 struct Governor {
     k: u64,
     registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
-    chain_db: std::sync::Arc<tokio::sync::RwLock<dugite_storage::ChainDB>>,
+    chain_db: std::sync::Arc<dugite_storage::SharedChainDb>,
     era_history: std::sync::Arc<tokio::sync::RwLock<dugite_consensus::EraHistory>>,
     loe_out: std::sync::Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
     reselect: std::sync::Arc<ReselectSignal>,
@@ -979,7 +979,7 @@ pub async fn run_gsm_actor(
     config: GsmConfig,
     enabled: bool,
     registry: std::sync::Arc<crate::genesis_peer_state::PeerStateRegistry>,
-    chain_db: std::sync::Arc<tokio::sync::RwLock<dugite_storage::ChainDB>>,
+    chain_db: std::sync::Arc<dugite_storage::SharedChainDb>,
     era_history: std::sync::Arc<tokio::sync::RwLock<dugite_consensus::EraHistory>>,
     loe_out: std::sync::Arc<arc_swap::ArcSwap<dugite_consensus::loe::LoeState>>,
     reselect: std::sync::Arc<ReselectSignal>,
@@ -1710,7 +1710,7 @@ mod tests {
             loe_and_gdd_enabled,
         };
         let registry = PeerStateRegistry::new();
-        let chain_db = Arc::new(tokio::sync::RwLock::new(
+        let chain_db = Arc::new(dugite_storage::SharedChainDb::new(
             dugite_storage::ChainDB::open(tmp.path()).expect("chaindb"),
         ));
         let params = dugite_consensus::EraParams {
@@ -1801,7 +1801,7 @@ mod tests {
             .unwrap();
         }
         assert_eq!(db.flush_to_immutable_batch_retain(18, 100).unwrap(), 2);
-        let chain_db = Arc::new(tokio::sync::RwLock::new(db));
+        let chain_db = Arc::new(dugite_storage::SharedChainDb::new(db));
 
         let (mut gsm, registry) = make_gsm(true, &tmp.path().join("marker"));
         assert_eq!(gsm.evaluate(3, 0, 9_999), Some(GenesisSyncState::Syncing));
@@ -1893,7 +1893,7 @@ mod tests {
         let mut governor = Governor {
             k: 3,
             registry: registry.clone(),
-            chain_db: Arc::new(tokio::sync::RwLock::new(db)),
+            chain_db: Arc::new(dugite_storage::SharedChainDb::new(db)),
             era_history: era_history.clone(),
             loe_out: loe.clone(),
             reselect: Arc::new(ReselectSignal::default()),

@@ -168,7 +168,8 @@ removed just before the node first changes the stored blocks. A start that is
 stopped or killed before that, during the ledger replay for example, leaves it. Its
 absence at startup means that the node had written blocks and the stop was not
 graceful (a crash, a kill, a power cut), or that it stopped because of a storage
-failure. `mithril-import` writes the marker once it has verified every file, so not
+failure. A full disk or a missing permission does not remove it, unless the last
+flush fails as well. `mithril-import` writes the marker once it has verified every file, so not
 with `--skip-certificate-verification`, nor if it had to copy the files because the
 download directory is on another file system.
 
@@ -321,6 +322,37 @@ damaged"). Check the disk.
 `its blocks are not in slot order` means that the database was written by a very
 old dugite version. Re-create it.
 
+### A block cannot be stored
+
+**Log:**
+
+```
+STORAGE HALT: the VolatileDB log db-path/volatile/volatile-wal.bin cannot be appended to:
+No space left on device (os error 28). Shutting down. The disk that holds the database is
+full: free some space and restart the node. ...
+```
+
+A write of the VolatileDB or the ImmutableDB failed. The node writes nothing more to
+either and shuts down, as cardano-node does. The block is not treated as invalid.
+Remove the cause the message names (disk space, permissions, the limit on open files)
+and restart: the node goes on from the blocks that are stored and fetches the others
+again. If the message names neither, check the disk.
+
+`the next block, for chunk ..., has no place in the ImmutableDB` and `is not newer than
+the ImmutableDB tip` do not come from the disk, and every start ends there again.
+Re-create the database with `dugite-node mithril-import`, or sync into a new directory,
+and report the message.
+
+`this database was begun by dugite v2.7.1 or older` is a warning at every start. The node
+works with such a database, but cardano-node cannot read it: the chunk files are not
+numbered by slot. Re-create it the same way when it suits you. v2.8.0 could stop copying
+blocks to the ImmutableDB in such a database without an error that ends the node; the
+copy goes on after the upgrade.
+
+The start itself fails with `cannot open the VolatileDB in ...` if the log cannot be
+opened. Older versions went on without a log then, and lost the newest blocks at the
+next restart.
+
 ### The UTxO store cannot be read or written
 
 **Log:**
@@ -360,8 +392,8 @@ units in `deploy/`) starts it again. Going on would mean, for this task, that it
 never follows the chain again.
 
 The node writes no ledger snapshot after this, and it does not flush a ChainDB that
-the task was changing when it panicked (`a task panicked while it changed the
-ChainDB`). The next start applies the blocks since the last periodic snapshot again.
+the task was changing when it panicked (`a change to the ChainDB was cut off by a
+panic`). The next start applies the blocks since the last periodic snapshot again.
 
 This is a defect in dugite. Please report it with the `PANIC` line and the log
 before it. If the node stops the same way after every start, re-create the

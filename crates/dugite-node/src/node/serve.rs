@@ -12,13 +12,13 @@ use dugite_network::{
 };
 use dugite_primitives::hash::Hash32;
 use dugite_storage::chain_db::ChainDBError;
-use dugite_storage::ChainDB;
+use dugite_storage::SharedChainDb;
 
 // ─── ChainDBBlockProvider ────────────────────────────────────────────────────
 
 /// Provides block data from ChainDB for the N2N server.
 pub(crate) struct ChainDBBlockProvider {
-    pub chain_db: Arc<RwLock<ChainDB>>,
+    pub chain_db: Arc<SharedChainDb>,
 }
 
 /// The answer of a ChainDB lookup in the form the servers use.

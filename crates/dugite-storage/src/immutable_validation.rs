@@ -1816,6 +1816,48 @@ mod tests {
         }
     }
 
+    /// A session is killed in a chunk that begins with a boundary block, and the next
+    /// one begins with the chunk after it: that chunk gets the primary index it has when
+    /// one session writes all, with the boundary block in the slot before the first.
+    #[test]
+    fn a_killed_session_leaves_the_right_primary_index_of_a_chunk_with_an_ebb() {
+        let store = |db: &mut ImmutableDB, blocks: &[Stored]| {
+            for b in blocks {
+                let ebb = crate::chain_db::is_byron_ebb_envelope(&b.cbor);
+                db.append_block(b.slot, number_of(&b.cbor), &b.hash, &b.cbor, ebb)
+                    .unwrap();
+            }
+        };
+        let chain = chain_with_ebbs();
+        let whole = tempfile::tempdir().unwrap();
+        let mut db = open(whole.path()).unwrap();
+        store(&mut db, &chain);
+        db.flush().unwrap();
+        drop(db);
+
+        // Chunk 1 is blocks 2 to 4. The stop before the kill: none, or after its EBB.
+        for stopped_after in [None, Some(3)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = open(dir.path()).unwrap();
+            store(&mut db, &chain[..stopped_after.unwrap_or(0)]);
+            if stopped_after.is_some() {
+                db.flush().unwrap();
+            }
+            store(&mut db, &chain[stopped_after.unwrap_or(0)..5]);
+            drop(db);
+            let index = |dir: &Path| std::fs::read(chunk_file(dir, 1, "primary")).ok();
+            assert_eq!(index(dir.path()).is_some(), stopped_after.is_some());
+            assert_ne!(index(dir.path()), index(whole.path()), "control");
+
+            let mut db = open(dir.path()).unwrap();
+            store(&mut db, &chain[5..]);
+            db.flush().unwrap();
+            drop(db);
+            let (files, whole) = (chunk_files(dir.path()), chunk_files(whole.path()));
+            assert!(files == whole, "stopped after {stopped_after:?}");
+        }
+    }
+
     /// Every start removes the empty chunks after the last block, or the next block, which
     /// belongs below them, could not be stored. A chunk that cannot be read is not empty.
     #[test]

@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use dugite_ledger::state::header_state::HeaderTip;
 use dugite_primitives::era::Era;
 use dugite_primitives::time::SlotNo;
-use dugite_storage::ChainDB;
+use dugite_storage::SharedChainDb;
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -62,7 +62,7 @@ pub(crate) enum Gate {
 
 /// Where the headers of the two tips are, for chains of equal length.
 pub(crate) struct Tips {
-    pub chain_db: Arc<RwLock<ChainDB>>,
+    pub chain_db: Arc<SharedChainDb>,
     pub candidates: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
 }
 

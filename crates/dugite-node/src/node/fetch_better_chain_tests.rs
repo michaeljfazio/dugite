@@ -167,7 +167,7 @@ struct Net {
     _db: tempfile::TempDir,
     addr: SocketAddr,
     registry: Arc<PeerStateRegistry>,
-    chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
+    chain_db: Arc<dugite_storage::SharedChainDb>,
     selection: ChainSelHandle,
     fetched: mpsc::Receiver<FetchedBlock>,
     chainsync: MuxChannel,
@@ -201,7 +201,7 @@ impl Net {
             point: dugite_primitives::block::Point::Specific(tip.header.slot, tip.hash()),
             block_number: tip.header.block_number,
         };
-        let chain_db = Arc::new(RwLock::new(db));
+        let chain_db = Arc::new(dugite_storage::SharedChainDb::new(db));
         let registry = PeerStateRegistry::new();
         let (mut lc, failures) = lifecycle_on(
             chain_db.clone(),

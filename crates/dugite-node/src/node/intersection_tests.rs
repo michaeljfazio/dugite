@@ -34,7 +34,7 @@ use dugite_primitives::block::{Point, Tip};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
-use dugite_storage::ChainDB;
+use dugite_storage::{ChainDB, SharedChainDb};
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -73,7 +73,7 @@ pub(super) struct Us {
     /// What the tasks of the clients return.
     outcomes: mpsc::UnboundedReceiver<Result<ClientProtocolOutcome, JoinError>>,
     outcomes_tx: mpsc::UnboundedSender<Result<ClientProtocolOutcome, JoinError>>,
-    pub(super) db: Arc<RwLock<ChainDB>>,
+    pub(super) db: Arc<SharedChainDb>,
     pub(super) registry: Arc<PeerStateRegistry>,
     _dir: tempfile::TempDir,
 }
@@ -127,7 +127,7 @@ impl Us {
                 block_number: BlockNo(ledger_tip.0),
             };
         }
-        let db = Arc::new(RwLock::new(db));
+        let db = Arc::new(SharedChainDb::new(db));
         let registry = PeerStateRegistry::new();
         let (lc, failures) = lifecycle_on(
             db.clone(),

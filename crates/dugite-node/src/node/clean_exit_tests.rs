@@ -76,7 +76,7 @@ struct Us {
     lc: ConnectionLifecycleManager,
     failures: tokio::sync::mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     pm: NodePeerManager,
-    chain: Arc<RwLock<dugite_storage::ChainDB>>,
+    chain: Arc<dugite_storage::SharedChainDb>,
     /// The peers that the Genesis rules look at.
     registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
     _db: tempfile::TempDir,
@@ -118,7 +118,7 @@ impl Us {
             point: dugite_primitives::block::Point::Specific(SlotNo(slot(len)), hash(len)),
             block_number: BlockNo(len),
         };
-        let chain = Arc::new(RwLock::new(db));
+        let chain = Arc::new(dugite_storage::SharedChainDb::new(db));
         let registry = crate::genesis_peer_state::PeerStateRegistry::new();
         let (lc, failures) = lifecycle_on(
             chain.clone(),

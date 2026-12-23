@@ -17,7 +17,7 @@ use dugite_node::gsm::{
 };
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
-use dugite_storage::{AddBlockResult, ChainDB, ChainSelHandle};
+use dugite_storage::{AddBlockResult, ChainDB, ChainSelHandle, SharedChainDb};
 use tokio::sync::{mpsc, watch};
 
 /// How long a test waits for the actor to reach a state it must reach. These
@@ -39,7 +39,7 @@ fn addr(n: u8) -> SocketAddr {
 #[allow(clippy::type_complexity)]
 fn spawn_governor(
     enabled: bool,
-    chain_db: Arc<tokio::sync::RwLock<ChainDB>>,
+    chain_db: Arc<SharedChainDb>,
     loe: Arc<arc_swap::ArcSwap<LoeState>>,
 ) -> (
     mpsc::Sender<GsmEvent>,
@@ -120,7 +120,7 @@ async fn drive_to_syncing(event_tx: &mpsc::Sender<GsmEvent>, snap: &watch::Recei
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn governor_publishes_loe_that_chain_selection_enforces() {
     let tmp = tempfile::tempdir().unwrap();
-    let chain_db = Arc::new(tokio::sync::RwLock::new(
+    let chain_db = Arc::new(SharedChainDb::new(
         ChainDB::open(tmp.path()).expect("chaindb"),
     ));
     let loe = Arc::new(arc_swap::ArcSwap::from_pointee(LoeState::Disabled));
@@ -215,7 +215,7 @@ async fn governor_publishes_loe_that_chain_selection_enforces() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn praos_governor_does_not_constrain_selection() {
     let tmp = tempfile::tempdir().unwrap();
-    let chain_db = Arc::new(tokio::sync::RwLock::new(
+    let chain_db = Arc::new(SharedChainDb::new(
         ChainDB::open(tmp.path()).expect("chaindb"),
     ));
     let loe = Arc::new(arc_swap::ArcSwap::from_pointee(LoeState::Disabled));
@@ -256,7 +256,7 @@ async fn praos_governor_does_not_constrain_selection() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gdd_actor_disconnects_sparse_fork_peer() {
     let tmp = tempfile::tempdir().unwrap();
-    let chain_db = Arc::new(tokio::sync::RwLock::new(
+    let chain_db = Arc::new(SharedChainDb::new(
         ChainDB::open(tmp.path()).expect("chaindb"),
     ));
     let loe = Arc::new(arc_swap::ArcSwap::from_pointee(LoeState::Disabled));

@@ -18,7 +18,9 @@ use tracing::{debug, info, trace, warn};
 use crate::config::ImmutableConfig;
 use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
 use crate::immutable_validation::{shelley_body_check, BodyCheck};
+use crate::stop::{StopCause, StopState};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
+use crate::write_failure::WriteFailure;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -48,9 +50,6 @@ pub enum ChainDBError {
         hash: String,
         tip: String,
     },
-    /// See [`ChangingChainDb`].
-    #[error("a task panicked while it changed the ChainDB, so nothing more is flushed from it")]
-    HalfChanged,
     /// A flush moved `moved` blocks to the ImmutableDB and then failed.
     #[error("{source} (after {moved} blocks were moved to the ImmutableDB)")]
     PartlyFlushed {
@@ -61,13 +60,22 @@ pub enum ChainDBError {
     /// leave blocks out.
     #[error("the selected chain does not follow the ImmutableDB: {0}")]
     NotTheNextBlock(String),
+    /// Nothing is written any more, from the operation that failed on.
+    #[error("{0}")]
+    Stopped(#[from] StopCause),
+    #[error("cannot open the VolatileDB in {path}: {source}")]
+    VolatileOpen {
+        path: String,
+        source: std::io::Error,
+    },
 }
 
 impl ChainDBError {
     /// The stored blocks that could not be read, if that is what went wrong.
     pub fn storage_failure(&self) -> Option<&StorageFailure> {
         match self {
-            Self::Immutable(ImmutableDBError::UnreadableChunk(failure)) => Some(failure),
+            Self::Immutable(ImmutableDBError::UnreadableChunk(failure))
+            | Self::Stopped(StopCause::Unreadable(failure)) => Some(failure),
             _ => None,
         }
     }
@@ -261,28 +269,58 @@ pub struct ChainDB {
     loe_view: Option<crate::loe_trim::LoeView>,
     /// What the open-time crash-recovery prune removed from the VolatileDB.
     open_prune: UnreachablePrune,
-    /// A task panicked while it changed this ChainDB (see [`ChangingChainDb`]).
-    half_changed: bool,
+    /// Whether this ChainDB may still be changed; the same for both databases.
+    stop: StopState,
     /// Exclusive advisory lock on the database directory (issue #929).
     /// Held for the lifetime of this ChainDB; released on drop / process
     /// death. Prevents a second dugite process from interleaving writes.
     _dir_lock: Option<crate::db_lock::DbDirLock>,
 }
 
-/// The write lock for a task whose panic does not end the process at once.
+/// The ChainDB as the tasks of the node share it.
+///
+/// Its only write lock is the guard that marks the ChainDB when a panic drops it, so
+/// no writer can leave it half changed without a mark.
+pub struct SharedChainDb(tokio::sync::RwLock<ChainDB>);
+
+impl SharedChainDb {
+    pub fn new(chain_db: ChainDB) -> Self {
+        Self(tokio::sync::RwLock::new(chain_db))
+    }
+
+    pub async fn read(&self) -> tokio::sync::RwLockReadGuard<'_, ChainDB> {
+        self.0.read().await
+    }
+
+    /// See [`tokio::sync::RwLock::blocking_read`].
+    pub fn blocking_read(&self) -> tokio::sync::RwLockReadGuard<'_, ChainDB> {
+        self.0.blocking_read()
+    }
+
+    pub fn try_read(
+        &self,
+    ) -> Result<tokio::sync::RwLockReadGuard<'_, ChainDB>, tokio::sync::TryLockError> {
+        self.0.try_read()
+    }
+
+    pub fn try_write(&self) -> Result<ChangingChainDb<'_>, tokio::sync::TryLockError> {
+        self.0.try_write().map(ChangingChainDb)
+    }
+
+    pub async fn write(&self) -> ChangingChainDb<'_> {
+        ChangingChainDb(self.0.write().await)
+    }
+}
+
+/// The write lock of a [`SharedChainDb`].
 ///
 /// tokio's lock is not poisoned by a panic. This guard marks the ChainDB instead,
 /// before it releases the lock: whoever waits for it finds the mark, and no flush
 /// makes permanent what the panic left half changed.
+///
+/// No `.await` in the middle of a change: a task that is cancelled there drops the
+/// guard without a panic, and a half change would stay unmarked.
 pub struct ChangingChainDb<'a>(tokio::sync::RwLockWriteGuard<'a, ChainDB>);
-
-impl<'a> ChangingChainDb<'a> {
-    /// No `.await` while the guard is held: a task that is cancelled there drops it
-    /// without a panic, and a half change would stay unmarked.
-    pub async fn lock(chain_db: &'a tokio::sync::RwLock<ChainDB>) -> Self {
-        Self(chain_db.write().await)
-    }
-}
 
 impl std::ops::Deref for ChangingChainDb<'_> {
     type Target = ChainDB;
@@ -300,7 +338,7 @@ impl std::ops::DerefMut for ChangingChainDb<'_> {
 impl Drop for ChangingChainDb<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.half_changed = true;
+            self.0.stop.set(StopCause::Panicked);
         }
     }
 }
@@ -361,16 +399,19 @@ impl ChainDB {
             None
         };
 
+        let stop = immutable.stop_state();
+        let mut volatile = VolatileDB::new(Durability::NoImmutableStore);
+        volatile.share_stop(stop.clone());
         Ok(Self {
             _path: db_path.to_path_buf(),
             immutable,
-            volatile: VolatileDB::new(Durability::NoImmutableStore),
+            volatile,
             immutable_tip,
             security_param_k: DEFAULT_SECURITY_PARAM_K,
             loe_handle: None,
             loe_view: None,
             open_prune: UnreachablePrune::default(),
-            half_changed: false,
+            stop,
             _dir_lock: dir_lock,
         })
     }
@@ -453,12 +494,18 @@ impl ChainDB {
 
         // Open VolatileDB with WAL for crash recovery
         let volatile_dir = db_path.join("volatile");
-        // An error ends the start, as in cardano-node. Going on without the log
-        // would lose every block that is not immutable at the next stop.
+        // Without its log every block of this run would be lost at the next start.
+        // An `FsError` ends cardano-node's start as well.
         let mut volatile = VolatileDB::open(
             &volatile_dir,
             Durability::Store(immutable.durability_handle()),
-        )?;
+        )
+        .map_err(|source| ChainDBError::VolatileOpen {
+            path: volatile_dir.display().to_string(),
+            source,
+        })?;
+        let stop = immutable.stop_state();
+        volatile.share_stop(stop.clone());
 
         // Crash-recovery validation (Haskell: VolatileDB open-time
         // validation): drop any persisted volatile block not reachable from
@@ -496,6 +543,9 @@ impl ChainDB {
                     .then_some(anchor_block_no.0),
             );
             open_prune = volatile.prune_unreachable_from(&anchor_hash, anchor_slot.0);
+            if let Some(cause @ StopCause::WriteFailed(_)) = stop.cause() {
+                return Err(cause.into());
+            }
             if open_prune.at_or_below_anchor > 0 {
                 debug!(
                     removed = open_prune.at_or_below_anchor,
@@ -560,7 +610,7 @@ impl ChainDB {
             loe_handle: None,
             loe_view: None,
             open_prune,
-            half_changed: false,
+            stop,
             _dir_lock: Some(dir_lock),
         })
     }
@@ -611,6 +661,9 @@ impl ChainDB {
     /// became the new selected-chain tip). Returns `Ok(false)` when the block
     /// was stored as a fork block. Returns `Ok(false)` also when the block was
     /// already present (duplicate check short-circuits before VolatileDB write).
+    ///
+    /// An error is a [`StopCause`]: the block is not stored, nothing is
+    /// known about its validity, and the node must stop.
     pub fn add_block(
         &mut self,
         hash: BlockHeaderHash,
@@ -619,6 +672,7 @@ impl ChainDB {
         prev_hash: BlockHeaderHash,
         cbor: Vec<u8>,
     ) -> Result<bool, ChainDBError> {
+        self.stop.check()?;
         trace!(
             hash = %hash.to_hex(),
             slot = slot.0,
@@ -633,10 +687,15 @@ impl ChainDB {
 
         self.refresh_loe_view();
         let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
-        let extended_tip =
-            self.volatile
-                .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, allow_extend);
-        Ok(extended_tip)
+        Ok(self.volatile.store_block(
+            hash,
+            slot.0,
+            block_no.0,
+            prev_hash,
+            cbor,
+            None,
+            allow_extend,
+        )?)
     }
 
     /// Variant of [`add_block`] that also keeps the block's `SelectView` in the
@@ -650,26 +709,29 @@ impl ChainDB {
         cbor: Vec<u8>,
         view: dugite_consensus::SelectView,
     ) -> Result<bool, ChainDBError> {
+        self.stop.check()?;
         if self.has_block(&hash) {
             return Ok(false);
         }
         self.refresh_loe_view();
         let allow_extend = self.may_be_selected_after(&hash, &prev_hash);
-        let extended = self.volatile.add_block_with_view_gated(
+        Ok(self.volatile.store_block(
             hash,
             slot.0,
             block_no.0,
             prev_hash,
             cbor,
-            view,
+            Some(view),
             allow_extend,
-        );
-        Ok(extended)
+        )?)
     }
 
     /// Write a block to the VolatileDB and leave the selection alone (Haskell
     /// `VolatileDB.putBlock`): chain selection decides what to do with it. The
     /// caller has checked that the block is not stored yet.
+    ///
+    /// An error is a [`StopCause`]: the block is not stored, nothing is known about
+    /// its validity, and the node must stop.
     pub fn store_block(
         &mut self,
         hash: BlockHeaderHash,
@@ -678,15 +740,11 @@ impl ChainDB {
         prev_hash: BlockHeaderHash,
         cbor: Vec<u8>,
         view: Option<dugite_consensus::SelectView>,
-    ) {
-        match view {
-            Some(view) => self
-                .volatile
-                .add_block_with_view_gated(hash, slot.0, block_no.0, prev_hash, cbor, view, false),
-            None => self
-                .volatile
-                .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, false),
-        };
+    ) -> Result<(), ChainDBError> {
+        self.stop.check()?;
+        self.volatile
+            .store_block(hash, slot.0, block_no.0, prev_hash, cbor, view, false)?;
+        Ok(())
     }
 
     /// See [`VolatileDB::fits_on_selection`].
@@ -854,6 +912,7 @@ impl ChainDB {
         &mut self,
         blocks: Vec<(BlockHeaderHash, SlotNo, BlockNo, BlockHeaderHash, Vec<u8>)>,
     ) -> Result<(), ChainDBError> {
+        self.stop.check()?;
         if blocks.is_empty() {
             return Ok(());
         }
@@ -864,8 +923,15 @@ impl ChainDB {
                 continue;
             }
             let allow_extend = self.follows_the_selection(&hash, &prev_hash);
-            self.volatile
-                .add_block_gated(hash, slot.0, block_no.0, prev_hash, cbor, allow_extend);
+            self.volatile.store_block(
+                hash,
+                slot.0,
+                block_no.0,
+                prev_hash,
+                cbor,
+                None,
+                allow_extend,
+            )?;
         }
         Ok(())
     }
@@ -886,9 +952,11 @@ impl ChainDB {
             return Ok(());
         }
 
+        self.stop.check()?;
         for &(slot, hash, block_no, cbor, is_ebb) in blocks {
             self.immutable
-                .append_block(slot.0, block_no.0, hash, cbor, is_ebb)?;
+                .append_block(slot.0, block_no.0, hash, cbor, is_ebb)
+                .inspect_err(|e| self.keep_immutable_failure("appended to", e))?;
             self.immutable_tip = Some((slot, *hash, block_no));
             self.volatile.clear_genesis_anchor();
         }
@@ -941,6 +1009,9 @@ impl ChainDB {
     /// a fork that no longer connects to the ledger tip (e.g., after crash
     /// or restart with a different chain).
     pub fn clear_volatile(&mut self) {
+        if self.stop.check().is_err() {
+            return;
+        }
         self.volatile.clear();
     }
 
@@ -963,6 +1034,7 @@ impl ChainDB {
     /// [`VolatileDB::sync_wal`] — pair with `set_volatile_wal_sync_per_write(false)`
     /// from a periodic background task during catch-up.
     pub fn sync_volatile_wal(&mut self) -> std::io::Result<()> {
+        self.stop.check()?;
         self.volatile.sync_wal()
     }
 
@@ -1586,6 +1658,7 @@ impl ChainDB {
         &mut self,
         point: &Point,
     ) -> Result<Vec<BlockHeaderHash>, ChainDBError> {
+        self.stop.check()?;
         warn!(point = ?point, "ChainDB: rollback (non-destructive)");
 
         let target_slot = point.slot().map(|s| s.0).unwrap_or(0);
@@ -1636,11 +1709,14 @@ impl ChainDB {
     /// is reachable only when the ledger can actually execute the resulting plan,
     /// i.e. when a rollback to Origin is legal (LedgerSeq anchored at Origin, window
     /// coherent). Storage cannot see the ledger, so the caller supplies it.
+    ///
+    /// `None` as well when nothing may be changed any more (see [`StopCause`]).
     pub fn switch_to_fork(
         &mut self,
         new_tip_hash: &BlockHeaderHash,
         ledger_can_reach_origin: bool,
     ) -> Option<crate::volatile_db::SwitchPlan> {
+        self.stop.check().ok()?;
         let immutable_anchor = self
             .immutable_tip
             .map(|(slot, hash, _block_no)| (hash, slot.0));
@@ -1680,6 +1756,9 @@ impl ChainDB {
     /// Delete the volatile blocks of every fork that the ImmutableDB passed more
     /// than a minute ago (`VolatileDB::collect_garbage`). Returns their number.
     pub fn gc_volatile(&mut self) -> usize {
+        if self.stop.check().is_err() {
+            return 0;
+        }
         self.volatile.collect_garbage()
     }
 
@@ -1719,6 +1798,7 @@ impl ChainDB {
         &mut self,
         hashes: &[Hash32],
     ) -> Result<(), ChainDBError> {
+        self.stop.check()?;
         self.volatile.remove_blocks_by_hashes(hashes)?;
         Ok(())
     }
@@ -1798,7 +1878,7 @@ impl ChainDB {
     /// the chain had moved, a follower would step from it over the blocks in
     /// between.
     fn move_to_immutable(&mut self, blocks: &[BlockToMove]) -> Result<u64, ChainDBError> {
-        self.refuse_if_half_changed()?;
+        self.stop.check()?;
         let mut moved = Vec::with_capacity(blocks.len());
         let mut result = Ok(());
         for (slot, hash, block_no, cbor) in blocks {
@@ -1809,7 +1889,8 @@ impl ChainDB {
                 cbor,
                 is_byron_ebb_envelope(cbor),
             );
-            if result.is_err() {
+            if let Err(e) = &result {
+                self.keep_immutable_failure("appended to", e);
                 break;
             }
             moved.push(*hash);
@@ -1838,6 +1919,33 @@ impl ChainDB {
                 source: Box::new(e.into()),
             }),
         }
+    }
+
+    /// A block the ImmutableDB does not take stops the node, whatever the reason:
+    /// no later one can be copied either. cardano-node's `copyToImmutableDB` runs
+    /// in a linked thread (`ChainDB/Impl/Background.hs`), and `Node/RethrowPolicy.hs`
+    /// shuts down for `ImmutableDB.ApiMisuse` as for an `FsError`.
+    fn keep_immutable_failure(&self, operation: &'static str, error: &ImmutableDBError) {
+        let (kind, os_error) = match error {
+            ImmutableDBError::UnreadableChunk(failure) => {
+                self.stop.set(StopCause::Unreadable(failure.clone()));
+                return;
+            }
+            ImmutableDBError::NoPlace { .. } | ImmutableDBError::NotNewerThanTip { .. } => {
+                self.stop.set(StopCause::Refused(error.to_string()));
+                return;
+            }
+            ImmutableDBError::Io(e) => (e.kind(), e.raw_os_error()),
+            _ => (std::io::ErrorKind::Other, None),
+        };
+        self.stop.set(StopCause::WriteFailed(WriteFailure {
+            database: WriteFailure::IMMUTABLE_DB,
+            operation,
+            path: self.immutable.dir().to_path_buf(),
+            reason: error.to_string(),
+            kind,
+            os_error,
+        }));
     }
 
     /// Flush up to `max_blocks` finalized blocks from VolatileDB to ImmutableDB.
@@ -1905,6 +2013,9 @@ impl ChainDB {
     ///
     /// This is a no-op when the VolatileDB has no WAL configured.
     pub fn compact_volatile_wal(&mut self) {
+        if self.stop.check().is_err() {
+            return;
+        }
         self.volatile.compact_wal();
     }
 
@@ -1943,21 +2054,29 @@ impl ChainDB {
         self.immutable.get_historical_points(max_count)
     }
 
-    /// Every flush and the clean marker go through this. Without the marker the
-    /// next start checks what is on disk, as after a crash.
-    fn refuse_if_half_changed(&self) -> Result<(), ChainDBError> {
-        if self.half_changed {
-            return Err(ChainDBError::HalfChanged);
-        }
-        Ok(())
-    }
-
-    /// Persist ImmutableDB to disk (flush active chunk's secondary index).
-    /// Call this on shutdown.
+    /// Persist ImmutableDB to disk (flush active chunk's secondary index) and stamp
+    /// the clean marker. Call this on shutdown.
+    ///
+    /// After a [`StopCause`] that requires recovery nothing is written and there is
+    /// no marker, so the next start checks what is on disk, as after a crash. After
+    /// one that does not (a full disk, missing permissions) the blocks stored before
+    /// it are made durable and vouched for, as in cardano-node. The marker is the
+    /// last thing written, so it never vouches for a file whose own write failed.
     pub fn persist(&mut self) -> Result<(), ChainDBError> {
-        self.refuse_if_half_changed()?;
+        if self.stop.requires_recovery() {
+            // The marker is gone, unless the first try failed.
+            self.stop.require_recovery();
+            self.stop.check()?;
+        }
         debug!("ChainDB: persisting immutable state");
-        self.immutable.flush()?;
+        if let Err(e) = self.immutable.flush() {
+            self.keep_immutable_failure("flushed", &e);
+            // Nothing says how far it came, and trying again would not either.
+            // Stricter than cardano-node, which keeps its marker after every full disk
+            // (`Node/Recovery.hs`): the price is one full check at the next start.
+            self.stop.require_recovery();
+            return Err(e.into());
+        }
         debug!("ChainDB: persist complete");
         Ok(())
     }
@@ -1979,9 +2098,9 @@ impl ChainDB {
         self.immutable.total_blocks() > 0
     }
 
-    /// The first stored blocks that a lookup could not read. The node must stop:
-    /// see [`StorageFailure`].
-    pub fn storage_failure(&self) -> tokio::sync::watch::Receiver<Option<StorageFailure>> {
+    /// Why nothing is written to this ChainDB any more, once that is so. The node
+    /// must stop. Read without the ChainDB's lock.
+    pub fn storage_failure(&self) -> tokio::sync::watch::Receiver<Option<StopCause>> {
         self.immutable.storage_failure()
     }
 
@@ -3731,7 +3850,10 @@ mod tests {
         let err = db.flush_to_immutable().expect_err("block 4 is damaged");
         let failure = err.storage_failure().expect("a storage failure").clone();
         assert_eq!(failure.chunk, 1);
-        assert_eq!(*db.storage_failure().borrow(), Some(failure));
+        assert_eq!(
+            *db.storage_failure().borrow(),
+            Some(StopCause::Unreadable(failure))
+        );
         assert_eq!(db.volatile.len(), 9, "the volatile copies stay");
     }
 
@@ -4610,7 +4732,7 @@ mod tests {
     }
 
     /// A task that panics while it changes the ChainDB: whoever waits for the lock
-    /// gets it with the mark set, and nothing is flushed from it any more.
+    /// gets it with the mark set, and nothing is changed in it any more.
     #[tokio::test]
     async fn a_half_changed_chain_db_is_not_flushed() {
         for panics in [false, true] {
@@ -4624,13 +4746,13 @@ mod tests {
                     .unwrap();
             }
             let marker = db.immutable_dir().unwrap().join("clean");
-            let db = std::sync::Arc::new(tokio::sync::RwLock::new(db));
+            let db = std::sync::Arc::new(SharedChainDb::new(db));
 
             let (locked, is_locked) = tokio::sync::oneshot::channel();
             let (go, may_go) = tokio::sync::oneshot::channel::<()>();
             let changing = db.clone();
             let task = tokio::spawn(async move {
-                let _db = ChangingChainDb::lock(&changing).await;
+                let _db = changing.write().await;
                 locked.send(()).unwrap();
                 may_go.await.unwrap();
                 assert!(!panics, "test: while it changes the ChainDB");
@@ -4648,13 +4770,16 @@ mod tests {
             assert_eq!(task.await.is_err(), panics);
 
             if panics {
-                assert!(matches!(batch, Err(ChainDBError::HalfChanged)), "{batch:?}");
                 assert!(
-                    matches!(k_deep, Err(ChainDBError::HalfChanged)),
+                    matches!(batch, Err(ChainDBError::Stopped(StopCause::Panicked))),
+                    "{batch:?}"
+                );
+                assert!(
+                    matches!(k_deep, Err(ChainDBError::Stopped(StopCause::Panicked))),
                     "{k_deep:?}"
                 );
                 assert!(
-                    matches!(persisted, Err(ChainDBError::HalfChanged)),
+                    matches!(persisted, Err(ChainDBError::Stopped(StopCause::Panicked))),
                     "{persisted:?}"
                 );
             } else {
@@ -4693,8 +4818,8 @@ mod tests {
     }
 
     /// A real handle whose sync fails: every WAL rewrite refuses, through the
-    /// ChainDB API, and nothing is mutated; once the sync works again the same
-    /// calls go through.
+    /// ChainDB API, and nothing is mutated or stored after it. When the sync works
+    /// again, the next start makes the same calls.
     #[test]
     fn failing_immutable_sync_refuses_every_wal_rewrite() {
         let dir = tempfile::tempdir().unwrap();
@@ -4719,20 +4844,22 @@ mod tests {
             crash_hash(10),
             b"block-11".to_vec(),
         )
-        .unwrap();
+        .unwrap_err();
 
         let after = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();
-        assert_eq!(
-            &after[..before.len()],
-            &before[..],
-            "no rewrite while the sync fails"
-        );
-        assert_eq!(db.volatile_block_count(), blocks + 1, "memory untouched");
+        assert_eq!(after, before, "the log is not touched");
+        assert_eq!(db.volatile_block_count(), blocks, "memory untouched");
 
         db.immutable
             .durability_handle()
             .fail_sync
             .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(db
+            .remove_volatile_blocks_durable(&[crash_hash(10)])
+            .is_err());
+        drop(db);
+        let mut db = ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+        assert_eq!(db.get_tip_info().unwrap().1, crash_hash(10));
         db.remove_volatile_blocks_durable(&[crash_hash(10)])
             .unwrap();
         let healed = std::fs::read(dir.path().join("volatile").join("volatile-wal.bin")).unwrap();

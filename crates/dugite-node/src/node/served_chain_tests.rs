@@ -13,10 +13,10 @@ use dugite_primitives::block::Block;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use dugite_storage::config::ImmutableConfig;
-use dugite_storage::ChainDB;
+use dugite_storage::{ChainDB, SharedChainDb};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc, RwLock};
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::bytes::Bytes;
 
 const BYRON_EPOCH_SLOTS: u64 = 21_600;
@@ -56,7 +56,7 @@ struct ChainSyncPeer {
 }
 
 impl ChainSyncPeer {
-    fn new(chain_db: &Arc<RwLock<ChainDB>>) -> Self {
+    fn new(chain_db: &Arc<SharedChainDb>) -> Self {
         let (peer, mut ours) = Peer::new(2);
         let provider = ChainDBBlockProvider {
             chain_db: chain_db.clone(),
@@ -115,7 +115,7 @@ impl ChainSyncPeer {
 }
 
 /// The blocks BlockFetch serves for a range, `None` for `MsgNoBlocks`.
-async fn fetch(chain_db: &Arc<RwLock<ChainDB>>, from: Point, to: Point) -> Option<Vec<Vec<u8>>> {
+async fn fetch(chain_db: &Arc<SharedChainDb>, from: Point, to: Point) -> Option<Vec<Vec<u8>>> {
     let (mut peer, mut ours) = Peer::new(3);
     let provider = ChainDBBlockProvider {
         chain_db: chain_db.clone(),
@@ -186,7 +186,7 @@ async fn a_peer_syncs_byron_from_us() {
             assert_eq!(db.flush_to_immutable().unwrap(), 46 - K as u64);
             db.persist().unwrap();
         }
-        let db = Arc::new(RwLock::new(db));
+        let db = Arc::new(SharedChainDb::new(db));
         let case = format!("first slot {first_slot}, flushed {flushed}");
 
         let mut peer = ChainSyncPeer::new(&db);
@@ -260,7 +260,7 @@ async fn a_range_is_served_from_our_chain_only() {
     }
     assert_eq!(db.flush_to_immutable().unwrap(), 6);
     db.persist().unwrap();
-    let db = Arc::new(RwLock::new(db));
+    let db = Arc::new(SharedChainDb::new(db));
 
     let served = |from: Point, to: Point| {
         let db = db.clone();

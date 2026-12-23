@@ -756,7 +756,7 @@ use dugite_network::{BlockAnnouncement, TxValidator};
 use dugite_mempool::Mempool;
 use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
-use dugite_storage::ChainDB;
+use dugite_storage::SharedChainDb;
 
 use super::networking::{ConnectionDirection, NodePeerManager};
 use super::peer_connection::{
@@ -1575,7 +1575,7 @@ pub struct ConnectionLifecycleManager {
     block_announcement_tx: broadcast::Sender<BlockAnnouncement>,
 
     /// Shared ChainDB — protocol tasks read chain state for intersection finding.
-    chain_db: Arc<RwLock<ChainDB>>,
+    chain_db: Arc<SharedChainDb>,
 
     /// #1057: can the ledger be rolled back to Origin? THE SAME CELL chain
     /// selection reads, not a second predicate computed here — the two disagreed
@@ -1878,7 +1878,7 @@ impl ConnectionLifecycleManager {
         candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
         fetched_blocks_tx: mpsc::Sender<FetchedBlock>,
         block_announcement_tx: broadcast::Sender<BlockAnnouncement>,
-        chain_db: Arc<RwLock<ChainDB>>,
+        chain_db: Arc<SharedChainDb>,
         ledger_can_reach_origin: Arc<std::sync::atomic::AtomicBool>,
         ledger_view: Arc<arc_swap::ArcSwap<super::ledger_view::LedgerView>>,
         ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
@@ -5457,7 +5457,7 @@ impl ConnectionLifecycleManager {
         ));
 
         let block_provider = Arc::new(super::serve::ChainDBBlockProvider {
-            chain_db: Arc::new(RwLock::new(chain_db)),
+            chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
         let ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -5481,7 +5481,7 @@ impl ConnectionLifecycleManager {
             Arc::new(RwLock::new(std::collections::HashMap::new())),
             fetched_blocks_tx,
             block_announcement_tx,
-            Arc::new(RwLock::new(chain_db2)),
+            Arc::new(SharedChainDb::new(chain_db2)),
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -5541,7 +5541,7 @@ impl ConnectionLifecycleManager {
         ));
 
         let block_provider = Arc::new(super::serve::ChainDBBlockProvider {
-            chain_db: Arc::new(RwLock::new(chain_db)),
+            chain_db: Arc::new(SharedChainDb::new(chain_db)),
         });
 
         let ledger_view = Arc::new(arc_swap::ArcSwap::from_pointee(
@@ -5563,7 +5563,7 @@ impl ConnectionLifecycleManager {
             Arc::new(RwLock::new(std::collections::HashMap::new())),
             fetched_blocks_tx,
             block_announcement_tx,
-            Arc::new(RwLock::new(chain_db2)),
+            Arc::new(SharedChainDb::new(chain_db2)),
             // #1057: tests default the shared flag OFF — the conservative direction,
             // matching a node that has not published yet.
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -8210,7 +8210,7 @@ pub(crate) mod tests {
     /// A lifecycle manager whose ChainSync client runs on these stores and
     /// peer registry, with security parameter `k`.
     pub(crate) fn lifecycle_on(
-        chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
+        chain_db: Arc<dugite_storage::SharedChainDb>,
         ledger_state: Arc<RwLock<dugite_ledger::LedgerState>>,
         peer_registry: Arc<crate::genesis_peer_state::PeerStateRegistry>,
         k: u64,

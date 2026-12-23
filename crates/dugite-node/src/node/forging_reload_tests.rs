@@ -350,7 +350,7 @@ async fn a_demotion_waits_for_a_signed_block_to_be_processed() {
     let reloader = h.node.forging_reloader();
     let metrics = h.node.metrics.clone();
     let chain_db = h.node.chain_db.clone();
-    let db = chain_db.clone().read_owned().await;
+    let db = chain_db.read().await;
 
     let forge = h.node.try_forge_block_at(SlotNo(slot));
     let demote = async {
@@ -428,7 +428,8 @@ async fn new_credentials_check_the_slot_a_superseded_forge_gave_back() {
     let started = forging.replacements_started();
     let metrics = h.node.metrics.clone();
     let ledger = h.node.ledger_state.clone();
-    let db = h.node.chain_db.clone().write_owned().await;
+    let chain_db = h.node.chain_db.clone();
+    let db = chain_db.write().await;
     write_credentials(h.dir.path(), 1, 0x44);
 
     let forge = h.node.try_forge_block_at(SlotNo(slot));

@@ -46,6 +46,11 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+use crate::stop::{StopCause, StopState};
+#[cfg(test)]
+use crate::write_failure::fault;
+use crate::write_failure::WriteFailure;
+
 /// WAL entry magic bytes: "TWAL"
 const WAL_MAGIC: [u8; 4] = *b"TWAL";
 
@@ -89,8 +94,14 @@ const WAL_COMPACTION_SLACK_BYTES: u64 = 400 * 1024 * 1024; // 400 MiB
 
 /// Manages the write-ahead log file for crash recovery.
 struct WalWriter {
-    file: BufWriter<File>,
+    /// Written without a buffer: one that still holds a refused entry would write
+    /// it when it is dropped.
+    file: File,
     path: PathBuf,
+    /// The size of the file up to the end of its last whole entry.
+    len: u64,
+    /// A part of an entry is left after `len`, because it could not be cut off.
+    torn: bool,
     /// When `true` (default), every `append()` calls `sync_data()` so each
     /// block is durable before the call returns.  When `false`, the buffered
     /// bytes are still flushed to the OS but `sync_data()` is skipped — used
@@ -134,7 +145,9 @@ impl WalWriter {
     fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
         Ok(WalWriter {
-            file: BufWriter::new(file),
+            len: file.metadata()?.len(),
+            torn: false,
+            file,
             path: path.to_path_buf(),
             sync_per_write: true,
             durability_hold: false,
@@ -148,15 +161,20 @@ impl WalWriter {
     /// operation to make all buffered blocks durable before the WAL switches
     /// back to per-write fsync.
     fn force_sync(&mut self) -> io::Result<()> {
-        self.file.flush()?;
-        self.file.get_ref().sync_data()
+        #[cfg(test)]
+        fault::point(fault::Step::Sync)?;
+        self.file.sync_data()
     }
 
     /// Append a WAL entry and sync to disk.
     ///
     /// Writes the 88-byte header followed by the block CBOR and a 4-byte
-    /// CRC32 trailer, then flushes the BufWriter and issues a `sync_data()`
-    /// to guarantee the entry is durable before the caller proceeds.
+    /// CRC32 trailer, then issues a `sync_data()` to guarantee the entry is
+    /// durable before the caller proceeds.
+    ///
+    /// When it fails, what was written of the entry is cut off again: replay
+    /// stops at a broken entry. Cutting needs no space, so it works on a full
+    /// disk.
     ///
     /// The CRC32 covers the entire entry (header + CBOR) and is used during
     /// replay to detect partial or corrupted writes that passed the magic
@@ -169,38 +187,38 @@ impl WalWriter {
         prev_hash: &Hash32,
         cbor: &[u8],
     ) -> io::Result<()> {
-        // Cardano blocks are well under 4 GiB, but guard against accidental
-        // silent truncation if the invariant is ever violated.
-        let cbor_len = u32::try_from(cbor.len()).map_err(|_| {
-            io::Error::other(format!(
-                "WAL entry too large: {} bytes exceeds u32::MAX",
-                cbor.len()
-            ))
-        })?;
+        let mut entry = Vec::with_capacity(WAL_HEADER_SIZE + cbor.len() + WAL_CRC_SIZE);
+        write_entry(&mut entry, slot, block_no, hash, prev_hash, cbor)?;
+        if let Err(e) = self.write_durably(&entry) {
+            if let Err(cut) = self.cut_to_last_entry() {
+                warn!(error = %cut, "WAL: the unfinished entry cannot be cut off");
+                self.torn = true;
+            }
+            return Err(e);
+        }
+        self.len += entry.len() as u64;
+        Ok(())
+    }
 
-        // Build the header for CRC computation
-        let mut header = [0u8; WAL_HEADER_SIZE];
-        header[0..4].copy_from_slice(&WAL_MAGIC);
-        header[4..12].copy_from_slice(&slot.to_be_bytes());
-        header[12..20].copy_from_slice(&block_no.to_be_bytes());
-        header[20..52].copy_from_slice(hash.as_bytes());
-        header[52..84].copy_from_slice(prev_hash.as_bytes());
-        header[84..88].copy_from_slice(&cbor_len.to_be_bytes());
-
-        // Compute CRC32 over header + CBOR
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&header);
-        hasher.update(cbor);
-        let crc = hasher.finalize();
-
-        self.file.write_all(&header)?;
-        self.file.write_all(cbor)?;
-        self.file.write_all(&crc.to_be_bytes())?;
-        self.file.flush()?;
+    fn write_durably(&mut self, entry: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Err(e) = fault::point(fault::Step::Append) {
+            self.file.write_all(&entry[..entry.len() / 2])?;
+            return Err(e);
+        }
+        self.file.write_all(entry)?;
+        #[cfg(test)]
+        fault::point(fault::Step::AppendSync)?;
         if self.sync_per_write {
-            self.file.get_ref().sync_data()?;
+            self.file.sync_data()?;
         }
         Ok(())
+    }
+
+    fn cut_to_last_entry(&self) -> io::Result<()> {
+        #[cfg(test)]
+        fault::point(fault::Step::Cut)?;
+        self.file.set_len(self.len)
     }
 
     /// Truncate the WAL file to zero bytes.
@@ -208,6 +226,8 @@ impl WalWriter {
         if self.durability_hold {
             return Err(durability_hold_error());
         }
+        #[cfg(test)]
+        fault::point(fault::Step::Truncate)?;
         // Re-open the file in truncate mode
         let file = OpenOptions::new()
             .create(true)
@@ -220,7 +240,8 @@ impl WalWriter {
             .create(true)
             .append(true)
             .open(&self.path)?;
-        self.file = BufWriter::new(file);
+        self.file = file;
+        self.len = 0;
         Ok(())
     }
 
@@ -242,33 +263,10 @@ impl WalWriter {
         {
             let file = File::create(&tmp_path)?;
             let mut writer = BufWriter::new(file);
+            #[cfg(test)]
+            fault::point(fault::Step::Rewrite)?;
             for (slot, block_no, hash, prev_hash, cbor) in entries {
-                // Guard against silent truncation of a block that somehow
-                // exceeds 4 GiB (should be impossible, but treat as fatal).
-                let cbor_len = u32::try_from(cbor.len()).map_err(|_| {
-                    io::Error::other(format!(
-                        "WAL rewrite: entry too large: {} bytes exceeds u32::MAX",
-                        cbor.len()
-                    ))
-                })?;
-
-                // Build header for CRC computation
-                let mut header = [0u8; WAL_HEADER_SIZE];
-                header[0..4].copy_from_slice(&WAL_MAGIC);
-                header[4..12].copy_from_slice(&slot.to_be_bytes());
-                header[12..20].copy_from_slice(&block_no.to_be_bytes());
-                header[20..52].copy_from_slice(hash.as_bytes());
-                header[52..84].copy_from_slice(prev_hash.as_bytes());
-                header[84..88].copy_from_slice(&cbor_len.to_be_bytes());
-
-                let mut hasher = crc32fast::Hasher::new();
-                hasher.update(&header);
-                hasher.update(cbor);
-                let crc = hasher.finalize();
-
-                writer.write_all(&header)?;
-                writer.write_all(cbor)?;
-                writer.write_all(&crc.to_be_bytes())?;
+                write_entry(&mut writer, *slot, *block_no, hash, prev_hash, cbor)?;
             }
             writer.flush()?;
             writer.get_ref().sync_data()?;
@@ -280,7 +278,8 @@ impl WalWriter {
             .create(true)
             .append(true)
             .open(&self.path)?;
-        self.file = BufWriter::new(file);
+        self.len = file.metadata()?.len();
+        self.file = file;
         // Fsync the parent directory to ensure the rename is durable.
         // Without this, a crash could leave the directory entry pointing
         // at the old file.
@@ -289,6 +288,40 @@ impl WalWriter {
         }
         Ok(())
     }
+}
+
+/// Write one WAL entry: the header, the block and the CRC32 of both.
+fn write_entry(
+    out: &mut impl Write,
+    slot: u64,
+    block_no: u64,
+    hash: &Hash32,
+    prev_hash: &Hash32,
+    cbor: &[u8],
+) -> io::Result<()> {
+    // Cardano blocks are well under 4 GiB, but guard against accidental
+    // silent truncation if the invariant is ever violated.
+    let cbor_len = u32::try_from(cbor.len()).map_err(|_| {
+        io::Error::other(format!(
+            "WAL entry too large: {} bytes exceeds u32::MAX",
+            cbor.len()
+        ))
+    })?;
+    let mut header = [0u8; WAL_HEADER_SIZE];
+    header[0..4].copy_from_slice(&WAL_MAGIC);
+    header[4..12].copy_from_slice(&slot.to_be_bytes());
+    header[12..20].copy_from_slice(&block_no.to_be_bytes());
+    header[20..52].copy_from_slice(hash.as_bytes());
+    header[52..84].copy_from_slice(prev_hash.as_bytes());
+    header[84..88].copy_from_slice(&cbor_len.to_be_bytes());
+
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&header);
+    hasher.update(cbor);
+
+    out.write_all(&header)?;
+    out.write_all(cbor)?;
+    out.write_all(&hasher.finalize().to_be_bytes())
 }
 
 /// Parsed WAL entry for replay.
@@ -711,6 +744,8 @@ pub struct VolatileDB {
     /// `add_block_with_view`. In memory only: after a restart a view is decoded
     /// again from the stored bytes, whose envelope holds the era.
     views: HashMap<Hash32, SelectView>,
+    /// Whether anything may still be written; the ChainDB's own.
+    stop: StopState,
 }
 
 impl VolatileDB {
@@ -733,6 +768,7 @@ impl VolatileDB {
             selected_chain: Vec::new(),
             gc_schedule: VecDeque::new(),
             views: HashMap::new(),
+            stop: StopState::new(),
         }
     }
 
@@ -768,6 +804,7 @@ impl VolatileDB {
             selected_chain: Vec::new(),
             gc_schedule: VecDeque::new(),
             views: HashMap::new(),
+            stop: StopState::new(),
         };
 
         // Rebuild in-memory state from WAL, using the recovered prev_hash.
@@ -871,28 +908,70 @@ impl VolatileDB {
     ///
     /// No-op when the WAL is not open.
     pub fn sync_wal(&mut self) -> io::Result<()> {
-        if let Some(ref mut wal) = self.wal {
-            wal.force_sync()?;
-        }
+        self.write_log("synced", WalWriter::force_sync)?;
         Ok(())
     }
 
-    /// Add a block to the volatile store.
-    ///
-    /// If WAL is enabled, the block is appended to the WAL before being
-    /// inserted into the in-memory state. The `prev_hash` is persisted in
-    /// the WAL so that the successors map can be reconstructed accurately
-    /// after a crash.
-    ///
-    /// G4: If the WAL exceeds `wal_size_floor + WAL_COMPACTION_SLACK_BYTES`,
-    /// `compact_wal()` is called before appending to prevent adversarial WAL
-    /// growth (a peer serving a crafted chain just below the k-depth flush
-    /// threshold can cause the WAL
-    /// to accumulate until ENOSPC).
-    ///
-    /// Returns `true` iff the block extended `selected_chain` (i.e. it
-    /// became the new selected-chain tip). Returns `false` when the block
-    /// was stored as a fork block without advancing the selected chain.
+    /// Stop writing when `stop` says so, and tell it when a write fails.
+    pub(crate) fn share_stop(&mut self, stop: StopState) {
+        self.stop = stop;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_cause(&self) -> Option<StopCause> {
+        self.stop.cause()
+    }
+
+    /// Every write of the log goes through here. The first one that fails is the
+    /// last one that is tried.
+    fn write_log(
+        &mut self,
+        operation: &'static str,
+        write: impl FnOnce(&mut WalWriter) -> io::Result<()>,
+    ) -> Result<(), StopCause> {
+        self.stop.check()?;
+        match self.wal.as_mut().map(write) {
+            None | Some(Ok(())) => Ok(()),
+            Some(Err(e)) => {
+                if self.wal.as_ref().is_some_and(|wal| wal.torn) {
+                    self.stop.require_recovery();
+                }
+                Err(self.note_failure(operation, &e, e.to_string()))
+            }
+        }
+    }
+
+    fn note_failure(
+        &self,
+        operation: &'static str,
+        error: &io::Error,
+        reason: String,
+    ) -> StopCause {
+        self.stop.set(StopCause::WriteFailed(WriteFailure {
+            database: WriteFailure::VOLATILE_DB,
+            operation,
+            path: self
+                .wal
+                .as_ref()
+                .map(|w| w.path.clone())
+                .unwrap_or_default(),
+            reason,
+            kind: error.kind(),
+            os_error: error.raw_os_error(),
+        }))
+    }
+
+    /// Write the log again with the stored blocks only. The caller may ignore the
+    /// error: it is noted, and the node stops for it. The blocks that were to
+    /// leave the log are then read again at the next start, as after a kill.
+    fn rewrite_log(&mut self) -> Result<(), StopCause> {
+        if self.wal.is_none() {
+            return Ok(());
+        }
+        let remaining = self.wal_entries();
+        self.write_log("rewritten", |wal| wal.rewrite(&remaining))
+    }
+
     /// G4: proactively compact the WAL once it has accumulated more than
     /// WAL_COMPACTION_SLACK_BYTES of reclaimable garbage ABOVE the live-set
     /// floor (the WAL size recorded at the last compaction). This rewrites
@@ -907,17 +986,14 @@ impl VolatileDB {
             let threshold = self
                 .wal_size_floor
                 .saturating_add(self.wal_compaction_slack);
-            match std::fs::metadata(&wal.path) {
-                Ok(meta) if meta.len() > threshold => {
-                    debug!(
-                        wal_bytes = meta.len(),
-                        floor_bytes = self.wal_size_floor,
-                        slack_bytes = self.wal_compaction_slack,
-                        "WAL reclaimable-slack exceeded — compacting before next append"
-                    );
-                    self.compact_wal();
-                }
-                _ => {}
+            if wal.len > threshold {
+                debug!(
+                    wal_bytes = wal.len,
+                    floor_bytes = self.wal_size_floor,
+                    slack_bytes = self.wal_compaction_slack,
+                    "WAL reclaimable-slack exceeded — compacting before next append"
+                );
+                self.compact_wal();
             }
         }
     }
@@ -949,7 +1025,8 @@ impl VolatileDB {
     /// touches memory or the WAL: when blocks were flushed to the ImmutableDB
     /// since the last sync, make them durable there first (the WAL entry is
     /// their only durable copy until then). Returns `true` when the operation
-    /// must NOT run: the sync failed, or there is no ImmutableDB to sync.
+    /// must NOT run: the sync failed, or there is no ImmutableDB to sync. Also
+    /// after a [`StopCause`]; a sync that fails is one itself.
     /// Refusing before the operation mutates anything keeps memory and the WAL
     /// from diverging (a removed block would otherwise reappear after a
     /// restart).
@@ -960,6 +1037,9 @@ impl VolatileDB {
     /// last sync" from "not synced yet"; [`WalWriter`] also refuses on it, so an
     /// operation added without calling this is refused rather than lossy.
     fn refuse_while_flush_unsynced(&mut self, operation: &str) -> bool {
+        if self.stop.check().is_err() {
+            return true;
+        }
         if !self.flushed_pending_durability() {
             return false;
         }
@@ -982,11 +1062,54 @@ impl VolatileDB {
                     error = %e,
                     "WAL: refused, blocks flushed to the ImmutableDB are not durable there"
                 );
+                if matches!(self.durability, Durability::Store(_)) {
+                    let reason =
+                        format!("the blocks copied to the ImmutableDB cannot be synced: {e}");
+                    self.note_failure("rewritten", &e, reason);
+                }
                 true
             }
         }
     }
 
+    /// Store a block. It is appended to the log first, with its parent, so that
+    /// the successors can be rebuilt after a crash, and only then added to the
+    /// in-memory state: a block that is not in the log is not stored.
+    ///
+    /// `view` is what chain selection reads from the block (issue #497).
+    ///
+    /// `allow_extend = false` stores the block without advancing
+    /// `selected_chain`, even when it links to the tip: the Limit on Eagerness
+    /// defers adoption, and the block re-enters selection as a fork tip when the
+    /// LoE moves.
+    ///
+    /// Returns `true` iff the block extended `selected_chain`. An error says
+    /// nothing about the block; see [`StopCause`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_block(
+        &mut self,
+        hash: Hash32,
+        slot: u64,
+        block_no: u64,
+        prev_hash: Hash32,
+        cbor: Vec<u8>,
+        view: Option<SelectView>,
+        allow_extend: bool,
+    ) -> Result<bool, StopCause> {
+        // Bounds the log a peer can make grow with a chain that stays just below
+        // the k-depth flush threshold.
+        self.maybe_compact_wal();
+        self.write_log("appended to", |wal| {
+            wal.append(slot, block_no, &hash, &prev_hash, &cbor)
+        })?;
+        if let Some(view) = view {
+            self.views.insert(hash, view);
+        }
+        Ok(self.insert_block_internal(hash, slot, block_no, prev_hash, cbor, allow_extend))
+    }
+
+    /// [`Self::store_block`] for tests: panics when the log cannot be written.
+    #[doc(hidden)]
     pub fn add_block(
         &mut self,
         hash: Hash32,
@@ -995,26 +1118,13 @@ impl VolatileDB {
         prev_hash: Hash32,
         cbor: Vec<u8>,
     ) -> bool {
-        self.maybe_compact_wal();
-
-        // Write to WAL first (if enabled) so that prev_hash is durable
-        // before the in-memory state is updated.
-        if let Some(ref mut wal) = self.wal {
-            if let Err(e) = wal.append(slot, block_no, &hash, &prev_hash, &cbor) {
-                warn!(error = %e, "WAL: failed to append entry");
-            }
-        }
-
-        self.insert_block_internal(hash, slot, block_no, prev_hash, cbor, true)
+        self.store_block(hash, slot, block_no, prev_hash, cbor, None, true)
+            .expect("write the VolatileDB log")
     }
 
-    /// [`add_block`] with an explicit selected-chain extension gate.
-    ///
-    /// `allow_extend = false` stores the block (durably, WAL included) but
-    /// does NOT advance `selected_chain` even when the block links to the
-    /// tip — the Limit on Eagerness defers adoption; the block re-enters
-    /// selection as a fork tip when the LoE moves.
-    pub fn add_block_gated(
+    /// [`Self::add_block`] that extends the selected chain only if `allow_extend`.
+    #[cfg(test)]
+    pub(crate) fn add_block_gated(
         &mut self,
         hash: Hash32,
         slot: u64,
@@ -1023,21 +1133,12 @@ impl VolatileDB {
         cbor: Vec<u8>,
         allow_extend: bool,
     ) -> bool {
-        if allow_extend {
-            return self.add_block(hash, slot, block_no, prev_hash, cbor);
-        }
-        // Same WAL handling as add_block, extension suppressed.
-        self.maybe_compact_wal();
-        if let Some(ref mut wal) = self.wal {
-            if let Err(e) = wal.append(slot, block_no, &hash, &prev_hash, &cbor) {
-                warn!(error = %e, "WAL: failed to append entry");
-            }
-        }
-        self.insert_block_internal(hash, slot, block_no, prev_hash, cbor, false)
+        self.store_block(hash, slot, block_no, prev_hash, cbor, None, allow_extend)
+            .expect("write the VolatileDB log")
     }
 
-    /// Variant of [`add_block`] that also keeps the block's [`SelectView`] for
-    /// chain selection (issue #497). Stores exactly what `add_block` stores.
+    /// [`Self::add_block`] with a [`SelectView`].
+    #[doc(hidden)]
     pub fn add_block_with_view(
         &mut self,
         hash: Hash32,
@@ -1047,26 +1148,8 @@ impl VolatileDB {
         cbor: Vec<u8>,
         view: SelectView,
     ) -> bool {
-        self.views.insert(hash, view);
-        // Reuse the existing WAL + insert path so byte-for-byte storage
-        // behavior is identical to `add_block`.
-        self.add_block(hash, slot, block_no, prev_hash, cbor)
-    }
-
-    /// [`add_block_with_view`] with the LoE extension gate.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_block_with_view_gated(
-        &mut self,
-        hash: Hash32,
-        slot: u64,
-        block_no: u64,
-        prev_hash: Hash32,
-        cbor: Vec<u8>,
-        view: SelectView,
-        allow_extend: bool,
-    ) -> bool {
-        self.views.insert(hash, view);
-        self.add_block_gated(hash, slot, block_no, prev_hash, cbor, allow_extend)
+        self.store_block(hash, slot, block_no, prev_hash, cbor, Some(view), true)
+            .expect("write the VolatileDB log")
     }
 
     /// What the chain order reads from a stored block: the view kept when it was
@@ -1474,14 +1557,7 @@ impl VolatileDB {
         self.remove_blocks_in_memory(hashes);
 
         // Rewrite WAL with remaining entries (upgrades legacy format)
-        if let Some(ref mut wal) = self.wal {
-            let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                .blocks
-                .iter()
-                .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                .collect();
-            wal.rewrite(&remaining)?;
-        }
+        self.rewrite_log()?;
         Ok(())
     }
 
@@ -1612,16 +1688,7 @@ impl VolatileDB {
         self.selected_chain.retain(|h| !removed_set.contains(h));
 
         // Rewrite WAL with remaining entries
-        if let Some(ref mut wal) = self.wal {
-            let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                .blocks
-                .iter()
-                .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                .collect();
-            if let Err(e) = wal.rewrite(&remaining) {
-                warn!(error = %e, "WAL: failed to rewrite after flush");
-            }
-        }
+        let _ = self.rewrite_log();
 
         removed
     }
@@ -1752,16 +1819,7 @@ impl VolatileDB {
             removed.push(hash);
         }
         self.rebuild_selected_chain();
-        if let Some(ref mut wal) = self.wal {
-            let remaining: Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> = self
-                .blocks
-                .iter()
-                .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-                .collect();
-            if let Err(e) = wal.rewrite(&remaining) {
-                warn!(error = %e, "WAL: failed to rewrite after destructive rollback");
-            }
-        }
+        let _ = self.rewrite_log();
         removed
     }
 
@@ -1783,11 +1841,8 @@ impl VolatileDB {
         self.tip = None;
         self.wal_size_floor = 0;
 
-        if let Some(ref mut wal) = self.wal {
-            if let Err(e) = wal.truncate() {
-                warn!(error = %e, "WAL: failed to truncate on clear");
-            }
-        }
+        // Noted when it fails, like a rewrite.
+        let _ = self.write_log("emptied", WalWriter::truncate);
     }
 
     /// Get the current tip.
@@ -1887,35 +1942,13 @@ impl VolatileDB {
         if self.refuse_while_flush_unsynced("compact_wal") {
             return;
         }
-        // Collect the live set first so `self.blocks` is not borrowed while we
-        // mutably borrow `self.wal` (and then assign `self.wal_size_floor`).
-        let remaining = self.wal_entries();
-        let new_floor = match self.wal {
-            Some(ref mut wal) => match wal.rewrite(&remaining) {
-                Ok(()) => {
-                    debug!(
-                        blocks = remaining.len(),
-                        "WAL: compacted to {} volatile entries",
-                        remaining.len()
-                    );
-                    // The post-compaction WAL size is the irreducible live-set
-                    // floor; record it so the next compaction only fires after
-                    // another WAL_COMPACTION_SLACK_BYTES of appends.
-                    std::fs::metadata(&wal.path).map(|m| m.len()).ok()
-                }
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        blocks = remaining.len(),
-                        "WAL: compact_wal rewrite failed"
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
-        if let Some(sz) = new_floor {
-            self.wal_size_floor = sz;
+        if self.rewrite_log().is_ok() {
+            if let Some(ref wal) = self.wal {
+                debug!(blocks = self.blocks.len(), "WAL: compacted");
+                // The size after a compaction is the irreducible live-set floor:
+                // the next one only fires after another slack of appends.
+                self.wal_size_floor = wal.len;
+            }
         }
     }
 
@@ -5041,7 +5074,7 @@ mod tests {
         let wal_path = tmp.path().join("volatile-wal.bin");
         let (mut db, mk) = flushed_wal_fixture(
             tmp.path(),
-            Durability::Store(crate::immutable_db::DurabilityHandle::default()),
+            Durability::Store(crate::immutable_db::DurabilityHandle::new(StopState::new())),
         );
         let wal_before = std::fs::read(&wal_path).unwrap().len();
         db.remove_blocks_by_hashes(&[mk(4).0]).unwrap();
@@ -5099,7 +5132,8 @@ mod tests {
                 let wal = tmp.path().join(WAL_FILENAME);
                 std::fs::metadata(wal).unwrap().len()
             };
-            let durability = Durability::Store(crate::immutable_db::DurabilityHandle::default());
+            let durability =
+                Durability::Store(crate::immutable_db::DurabilityHandle::new(StopState::new()));
             let mut db = VolatileDB::open(tmp.path(), durability).unwrap();
             db.set_wal_compaction_slack(SLACK);
             for n in old.clone() {

@@ -355,7 +355,14 @@ async fn a_block_after_a_gap_halts_the_replay() {
     let noted = h.node.chain_db.read().await.storage_failure();
     // Block 10 was the last one of the first chunk: the gap shows at block 11.
     assert_eq!(decode(&raw[10]).slot(), SlotNo(BYRON_EPOCH_LENGTH));
-    assert_eq!(noted.borrow().as_ref().map(|f| f.chunk), Some(1));
+    assert_eq!(
+        noted
+            .borrow()
+            .as_ref()
+            .and_then(|cause| cause.unreadable())
+            .map(|f| f.chunk),
+        Some(1)
+    );
     assert_eq!(
         counts,
         ChunkReplayCounts {

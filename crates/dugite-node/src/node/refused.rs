@@ -236,6 +236,8 @@ impl Node {
             (meta.map(|(slot, ..)| slot.0), *h)
         });
         if let Err(e) = db.remove_volatile_blocks_durable(&gone) {
+            // A failed write is the reason of the stop; what follows only logs.
+            self.halt_if_storage_stopped(&db);
             drop(db);
             self.halt_ledger(
                 &format!(

@@ -2988,7 +2988,7 @@ impl PeerHeaderChain {
     /// from our chain. Nothing is known of one that cannot be read.
     async fn read_head(
         &mut self,
-        chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+        chain_db: &dugite_storage::SharedChainDb,
         byron_epoch_length: u64,
     ) {
         let Some(ChainPoint {
@@ -3102,7 +3102,7 @@ impl PeerHeaderChain {
 /// our own block there, unless that cannot be read (the apply-time check covers it).
 pub(crate) async fn seed_peer_headers(
     peer_headers: &mut PeerHeaderChain,
-    chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+    chain_db: &dugite_storage::SharedChainDb,
     ours: &[CodecPoint],
     byron_epoch_length: u64,
 ) {
@@ -3114,7 +3114,7 @@ pub(crate) async fn seed_peer_headers(
 /// nor one of our last k blocks up to the intersection.
 pub(crate) async fn roll_back_peer_headers(
     peer_headers: &mut PeerHeaderChain,
-    chain_db: &tokio::sync::RwLock<dugite_storage::ChainDB>,
+    chain_db: &dugite_storage::SharedChainDb,
     point: &CodecPoint,
     byron_epoch_length: u64,
 ) -> bool {
@@ -4762,7 +4762,7 @@ struct Intersection {
 async fn report_another_chain(
     peer_addr: SocketAddr,
     reason: &str,
-    chain_db: &RwLock<dugite_storage::ChainDB>,
+    chain_db: &dugite_storage::SharedChainDb,
     (peer_tip_slot, peer_tip_block): (u64, u64),
 ) {
     let (our_tip_block, our_immutable_tip) = {
@@ -4806,7 +4806,7 @@ async fn report_another_chain(
 async fn find_intersection(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
-    chain_db: &RwLock<dugite_storage::ChainDB>,
+    chain_db: &dugite_storage::SharedChainDb,
     security_param: u64,
     max_stale_discard: u32,
     metrics: &crate::metrics::NodeMetrics,
@@ -4872,7 +4872,7 @@ async fn find_intersection(
 async fn reintersect_promoted_peer(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
-    chain_db: &RwLock<dugite_storage::ChainDB>,
+    chain_db: &dugite_storage::SharedChainDb,
     peer_state: &crate::genesis_peer_state::PeerChainState,
     security_param: u64,
     metrics: &crate::metrics::NodeMetrics,
@@ -4919,7 +4919,7 @@ pub(crate) async fn chainsync_client_task(
     channel: &mut MuxChannel,
     peer_addr: SocketAddr,
     candidate_chains: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
-    chain_db: Arc<RwLock<dugite_storage::ChainDB>>,
+    chain_db: Arc<dugite_storage::SharedChainDb>,
     // Issue #654 — lock-free read view of stable ledger state and a watch
     // channel that fires on every tip advance. The receive loop uses the
     // view to look up the per-call stability window without parking on
@@ -7257,7 +7257,7 @@ mod chainsync_task_tests {
     }
 
     /// Blocks 1..=10 immutable, 11..=100 volatile, slot = block number.
-    fn window_test_chain() -> (tempfile::TempDir, Arc<RwLock<dugite_storage::ChainDB>>) {
+    fn window_test_chain() -> (tempfile::TempDir, Arc<dugite_storage::SharedChainDb>) {
         use dugite_primitives::hash::Hash32;
         use dugite_primitives::time::{BlockNo, SlotNo};
         let h = window_test_hash;
@@ -7277,7 +7277,7 @@ mod chainsync_task_tests {
             db.add_block(h(n), SlotNo(n), BlockNo(n), h(n - 1), vec![0])
                 .unwrap();
         }
-        (dir, Arc::new(RwLock::new(db)))
+        (dir, Arc::new(dugite_storage::SharedChainDb::new(db)))
     }
 
     /// The re-intersection of a promoted peer offers Haskell's `mkOffsets` points
