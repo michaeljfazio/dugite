@@ -271,7 +271,7 @@ pub fn reapply_tx_for_mempool_with_phase2(
         current_slot,
         tx_size,
         slot_config,
-        context,
+        context.of_a_pooled_tx(),
     )
 }
 
@@ -455,6 +455,9 @@ impl VrfKeyRegistry {
 /// Post-block mempool revalidation (#996) needs one context per transaction.
 #[derive(Default, Clone)]
 pub struct ValidationContext {
+    /// The tx is judged again as one of the mempool's. A refusal is then normal (a block spent
+    /// its input, or it expired) and logged at debug, not as a warning. No rule reads this.
+    pub pooled: bool,
     pub registered_pools: Option<Registered<Hash28>>,
     pub current_treasury: Option<u64>,
     /// Reward account balances for validation (pre-block snapshot).
@@ -745,6 +748,12 @@ impl ValidationContext {
 
     pub fn with_vrf_key_registry_arc(mut self, registry: Arc<VrfKeyRegistry>) -> Self {
         self.registered_vrf_keys = Some(registry);
+        self
+    }
+
+    /// See [`Self::pooled`].
+    pub fn of_a_pooled_tx(mut self) -> Self {
+        self.pooled = true;
         self
     }
 
@@ -3321,6 +3330,7 @@ pub fn validate_transaction_with_context(
         context.constitution_script_hash,
         registered::view(&context.vote_delegations),
         Some(&original),
+        context.pooled,
     );
 
     // An `is_valid = false` transaction skips the certificate, governance and
@@ -4391,6 +4401,7 @@ pub fn validate_transaction_with_pools(
         constitution_script_hash,
         vote_delegations.map(|s| s as &dyn Contains<_>),
         None,
+        false,
     )
 }
 
@@ -4422,6 +4433,7 @@ fn validate_transaction_with_pools_impl(
     constitution_script_hash: Option<Option<Hash28>>,
     vote_delegations: Option<&dyn Contains<Hash32>>,
     pre_batch: Option<&PreBatchState<'_>>,
+    pooled: bool,
 ) -> Result<(), Vec<ValidationError>> {
     trace!(
         tx_hash = %tx.hash.to_hex(),
@@ -5736,12 +5748,16 @@ fn validate_transaction_with_pools_impl(
         debug!(tx_hash = %tx.hash.to_hex(), "Validation: transaction valid");
         Ok(())
     } else {
-        warn!(
-            tx_hash = %tx.hash.to_hex(),
-            error_count = errors.len(),
-            errors = ?errors,
-            "Validation: transaction rejected"
-        );
+        if pooled {
+            debug!(tx_hash = %tx.hash.to_hex(), ?errors, "Validation: pooled transaction refused");
+        } else {
+            warn!(
+                tx_hash = %tx.hash.to_hex(),
+                error_count = errors.len(),
+                errors = ?errors,
+                "Validation: transaction rejected"
+            );
+        }
         Err(errors)
     }
 }

@@ -38,6 +38,25 @@ pub(crate) fn pooled_tx_verdict(
     {
         return Err(PooledTxRefusal::UnelectedCommitteeVoter);
     }
+    // The ledger refuses a tx with a missing input, whatever else holds for it: over the
+    // spending, collateral and reference inputs together, whatever its `isValid`, and not as a
+    // static check, so a reapply runs it too (`validateBadInputsUTxO`, cardano-ledger
+    // 8af7a3a915 `Babbage/Rules/Utxo.hs`). The rules below check the same against the same
+    // UTxO. It is asked first because most txs that leave the pool fail on it, and the other
+    // rules cost far more.
+    let missing: std::collections::BTreeSet<_> = tx
+        .body
+        .inputs
+        .iter()
+        .chain(&tx.body.collateral)
+        .chain(&tx.body.reference_inputs)
+        .filter(|input| !utxo_view.contains(input))
+        .collect();
+    if !missing.is_empty() {
+        return Err(PooledTxRefusal::Invalid(vec![
+            ValidationError::BadInputsUTxO(missing.into_iter().cloned().collect()),
+        ]));
+    }
     let tx_size = tx.raw_cbor.as_ref().map(|b| b.len() as u64).unwrap_or(0);
     dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
         tx,
@@ -188,15 +207,19 @@ pub(crate) fn with_horizon(
 ///
 /// The ledger decides alone, as in Haskell. `revalidateTxsFor'` (ouroboros-consensus 5.5.0.0
 /// `Mempool/Impl/Common.hs` L485-496) hands every pooled tx to `reapplyTxs` over the new
-/// ledger state; it is not told what the block contained. Do not put a check of the block or
-/// of a validity bound in front of the verdict: it would be a second model of the ledger's
-/// rules, and could refuse a tx that the ledger keeps.
+/// ledger state; it is not told what the block contained. Do not refuse a tx here for what the
+/// block contained or for a validity bound: it would be a second model of the ledger's rules,
+/// and could refuse a tx that the ledger keeps.
 ///
 /// The caller has removed the block's own txs from the pool, so an output that the block both
 /// made and spent is neither in `ls` nor in the pool. Returns the hashes the sweep refused;
 /// their in-pool descendants leave with them but are NOT listed (unlike
 /// [`revalidate_pool_after_rollback`], which lists every hash that left). `slot` is the
 /// mempool's, [`mempool_slot`].
+///
+/// Each refusal is logged at debug, and the pool logs one info line per sweep that removed
+/// something, as cardano-node does (`TraceMempoolRemoveTxs`, one trace per sync, `Info`):
+/// losing a tx to a block or to time is normal.
 pub(crate) fn sweep_pool_after_block(
     pool: &dugite_mempool::Mempool,
     ls: &LedgerState,
@@ -226,14 +249,14 @@ pub(crate) fn sweep_pool_after_block(
         ) {
             Ok(()) => true,
             Err(PooledTxRefusal::UnelectedCommitteeVoter) => {
-                tracing::info!(
+                tracing::debug!(
                     tx_hash = %tx.hash,
                     "Mempool: vote by an unelected committee member — evicting"
                 );
                 false
             }
             Err(PooledTxRefusal::Invalid(errors)) => {
-                tracing::info!(
+                tracing::debug!(
                     tx_hash = %tx.hash,
                     ?errors,
                     "Mempool: tx became invalid at the new tip — evicting \
@@ -242,7 +265,7 @@ pub(crate) fn sweep_pool_after_block(
                 false
             }
             Err(PooledTxRefusal::NotApplied(error)) => {
-                tracing::info!(
+                tracing::debug!(
                     tx_hash = %tx.hash,
                     ?error,
                     "Mempool: tx became invalid at the new tip — evicting \
@@ -1168,9 +1191,7 @@ pub(super) mod tests {
         let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
         let (a_h, c_h) = (a.hash, c.hash);
         let pool = pool(vec![a, c]);
-        let ctx = ls.mempool_validation_context();
-        let slot = ls.first_slot_of_epoch(4) + 10;
-        let removed = sweep_pool_after_block(&pool, &ls, slot, &slot_config(), &ctx, false);
+        let removed = sweep(&pool, &ls);
         // C depends on A through the input it reads (a reference or collateral input is a
         // dependency edge like a spent one), so it leaves WITH A as its descendant, and the
         // sweep lists only what it judged and refused: A.
@@ -1188,7 +1209,7 @@ pub(super) mod tests {
         let c = reader_of(0x02, outpoint(0xA2, 0), outpoint(0x01, 0), as_collateral);
         let (a_h, c_h) = (a.hash, c.hash);
         let kept = self::pool(vec![a, c]);
-        let removed = sweep_pool_after_block(&kept, &ls, slot, &slot_config(), &ctx, false);
+        let removed = sweep(&kept, &ls);
         assert!(
             removed.is_empty(),
             "a reader of a kept parent stays: {removed:?}"
@@ -1285,10 +1306,115 @@ pub(super) mod tests {
         ls
     }
 
+    /// The sweep, compared with one that asks the whole rules for every tx: the check of the
+    /// inputs that [`pooled_tx_verdict`] makes first must not change what leaves the pool.
     fn sweep(pool: &dugite_mempool::Mempool, ls: &LedgerState) -> Vec<Hash32> {
         let ctx = ls.mempool_validation_context();
         let slot = ls.first_slot_of_epoch(4) + 10;
-        sweep_pool_after_block(pool, ls, slot, &slot_config(), &ctx, false)
+        let params = &ls.epochs.protocol_params;
+        let copy = self::pool(
+            pool.tx_hashes_ordered()
+                .iter()
+                .map(|h| pool.get_tx(h).expect("pooled"))
+                .collect(),
+        );
+        let view = LivePoolView {
+            on_chain: &ls.utxo.utxo_set,
+            pool: &copy,
+        };
+        let by_the_rules = copy.revalidate_all(|tx| {
+            let major = params.protocol_version_major;
+            dugite_tx_admission::mempool_only_refusal(tx, &ctx, major, &view).is_none()
+                && dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
+                    tx,
+                    &view,
+                    params,
+                    slot,
+                    0,
+                    Some(&slot_config()),
+                    ctx.clone(),
+                    false,
+                )
+                .is_ok()
+        });
+        let removed = sweep_pool_after_block(pool, ls, slot, &slot_config(), &ctx, false);
+        assert_eq!(removed, by_the_rules, "refused by the whole rules");
+        assert_eq!(pool.tx_hashes_ordered(), copy.tx_hashes_ordered());
+        removed
+    }
+
+    /// A missing input refuses a pooled tx whichever kind it is and whatever the tx's
+    /// `is_valid`, and with it the tx that reads its output; present, the tx stays. `sweep`
+    /// compares each case with the whole rules.
+    #[test]
+    fn a_missing_input_of_any_kind_refuses_a_pooled_tx() {
+        for major in [8, 10] {
+            let mut ls = ledger();
+            ls.epochs.protocol_params.protocol_version_major = major;
+            for is_valid in [true, false] {
+                for kind in ["none", "spent", "collateral", "read"] {
+                    let at = |k: &str, tag: u8| outpoint(if kind == k { 0xA9 } else { tag }, 0);
+                    let mut a = tx(0x01, at("spent", 0xA1), 10_000_000, 400_000);
+                    a.is_valid = is_valid;
+                    a.body.collateral = vec![at("collateral", 0xA2)];
+                    a.body.reference_inputs = vec![at("read", 0xA2)];
+                    let child = tx(0x02, outpoint(0x01, 0), 9_600_000, 400_000);
+                    let (a_h, child_h) = (a.hash, child.hash);
+                    let pool = pool(vec![a, child]);
+                    let removed = sweep(&pool, &ls);
+                    let case = format!("{major}, is_valid {is_valid}, missing: {kind}");
+                    if kind == "none" && is_valid {
+                        assert_eq!(removed, vec![], "{case}");
+                        assert_eq!(pool.tx_hashes_ordered(), vec![a_h, child_h], "{case}");
+                    } else {
+                        assert_eq!(removed[0], a_h, "{case}");
+                        assert!(pool.is_empty(), "{case}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Three txs leave: one lost its input to the block, one expired, one is chained on the
+    /// first. That is one info line and no warning.
+    #[test]
+    fn a_sweep_that_removes_txs_warns_of_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::{Context, SubscriberExt};
+        #[derive(Default)]
+        struct Levels {
+            warn: AtomicUsize,
+            info: AtomicUsize,
+        }
+        struct Count(Arc<Levels>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                match *event.metadata().level() {
+                    tracing::Level::ERROR | tracing::Level::WARN => &self.0.warn,
+                    tracing::Level::INFO => &self.0.info,
+                    _ => return,
+                }
+                .fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let ls = ledger();
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let lost = tx(0x01, outpoint(0xA9, 0), 10_000_000, 400_000);
+        let chained = tx(0x02, outpoint(0x01, 0), 9_600_000, 400_000);
+        let mut expired = tx(0x03, outpoint(0xA1, 0), 10_000_000, 400_000);
+        expired.body.ttl = Some(SlotNo(slot));
+        let stays = tx(0x04, outpoint(0xA2, 0), 10_000_000, 400_000);
+        let pool = pool(vec![lost, chained, expired, stays]);
+        let ctx = ls.mempool_validation_context();
+        let levels = Arc::new(Levels::default());
+        let subscriber = tracing_subscriber::registry().with(Count(levels.clone()));
+        crate::test_log::keep_callsites_live();
+        tracing::subscriber::with_default(subscriber, || {
+            sweep_pool_after_block(&pool, &ls, slot, &slot_config(), &ctx, false)
+        });
+        assert_eq!(pool.len(), 1);
+        assert_eq!(levels.warn.load(Ordering::Relaxed), 0, "warnings");
+        assert_eq!(levels.info.load(Ordering::Relaxed), 1, "info lines");
     }
 
     /// The ledger consumes only the COLLATERAL of a tx whose Phase-2 verdict is false
@@ -1587,8 +1713,7 @@ pub(super) mod tests {
             assert_eq!(after_rollback.tx_hashes_ordered(), expected_pool);
 
             let after_block = pool(vec![voter.clone(), plain.clone()]);
-            let swept =
-                sweep_pool_after_block(&after_block, &ls, slot, &slot_config(), &ctx, false);
+            let swept = sweep(&after_block, &ls);
             assert_eq!(swept, expected_removed, "block sweep, elected={elected}");
             assert_eq!(after_block.tx_hashes_ordered(), expected_pool);
 
@@ -1652,8 +1777,7 @@ pub(super) mod tests {
 
         // The pass removes the dropped parent and every tx that reads or spends its outputs.
         let removed = if by_sweep {
-            let ctx = ls.mempool_validation_context();
-            sweep_pool_after_block(&pool, &ls, slot, &slot_config(), &ctx, false)
+            sweep(&pool, &ls)
         } else {
             rollback_pass(&pool, &ls, slot)
         };
