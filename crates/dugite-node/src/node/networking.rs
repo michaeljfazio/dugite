@@ -266,7 +266,7 @@ pub struct NodePeerManager {
     /// from several hot paths per tick and would otherwise log-storm.
     haa_warn_last_secs: std::sync::atomic::AtomicU64,
     /// Whether the sync-time trusted-only clamp is currently in force,
-    /// mirrored from the governor tick's `compute_sync_trusted_restriction`
+    /// mirrored from the governor tick's `BootstrapPeersOnly::allowed`
     /// result (`Some` ⇒ true). Read ONLY by `haa_satisfied`'s failure
     /// diagnostics to pick WARN vs debug severity (#931); it has no effect
     /// on the predicate's return value or on clamp enforcement (which lives
@@ -319,6 +319,17 @@ pub struct NodePeerManager {
     /// this, a from-genesis node with only bootstrap peers and no
     /// `peerSnapshotFile` can never satisfy the HAA and stalls in PreSyncing.
     bootstrap_peer_addrs: std::collections::HashSet<SocketAddr>,
+    /// The ones of [`Self::bootstrap_peer_addrs`] that a bootstrap peer's name resolved
+    /// to before, and does no longer. They stay for as long as we are connected to them.
+    former_bootstrap_peers: std::collections::HashSet<SocketAddr>,
+    /// Peers that are known only for having been bootstrap peers. They are forgotten when
+    /// they have no connection any more, unless something else names them before.
+    forget_when_closed: std::collections::HashSet<SocketAddr>,
+    /// Whether the topology's bootstrap peers are peers now. See
+    /// [`Self::use_bootstrap_peers`].
+    bootstrap_peers_in_use: bool,
+    /// How often a reload has brought other `bootstrapPeers`.
+    bootstrap_peers_changes: u64,
     /// Inbound-duplex peers awaiting `inboundMaturePeerDelay`.
     ///
     /// Mirrors Haskell's `freshDuplexPeers` (OrdPSQ keyed by `(SocketAddr,
@@ -435,6 +446,10 @@ impl NodePeerManager {
             big_ledger_peer_requests: PeerRequests::default(),
             public_root_requests: PeerRequests::default(),
             bootstrap_peer_addrs: std::collections::HashSet::new(),
+            former_bootstrap_peers: std::collections::HashSet::new(),
+            forget_when_closed: std::collections::HashSet::new(),
+            bootstrap_peers_in_use: true,
+            bootstrap_peers_changes: 0,
             fresh_inbound: HashMap::new(),
             gsm_event_tx: None,
             last_failure_at: HashMap::new(),
@@ -842,6 +857,16 @@ impl NodePeerManager {
             return;
         }
         self.inner.add_peer(addr, PeerSource::PeerSharing);
+        self.named_by(&addr, PeerSource::PeerSharing);
+    }
+
+    /// `source` names a peer that was to be forgotten: it stays.
+    fn named_by(&mut self, addr: &SocketAddr, source: PeerSource) {
+        if self.forget_when_closed.remove(addr) {
+            if let Some(p) = self.inner.get_peer_mut(addr) {
+                p.source = source;
+            }
+        }
     }
 
     /// Mark a peer as a big ledger peer (tests; the governor's requests add
@@ -947,6 +972,11 @@ impl NodePeerManager {
         let mut added = Vec::new();
         for addr in addrs.into_iter().map(canonical) {
             if self.is_root(&addr) {
+                if ledger.is_none() {
+                    self.named_by(&addr, PeerSource::Topology);
+                } else if self.forget_when_closed.contains(&addr) && self.add_ledger_peer(addr) {
+                    self.named_by(&addr, PeerSource::Ledger);
+                }
                 continue;
             }
             if let Some(ledger) = ledger {
@@ -1061,11 +1091,135 @@ impl NodePeerManager {
         self.debug_assert_big_ledger_peers_disjoint();
     }
 
-    /// The bootstrap peers of the topology in force are among `addrs`: any other
-    /// is one no longer.
-    pub fn retain_bootstrap_peers(&mut self, addrs: &std::collections::HashSet<SocketAddr>) {
-        self.bootstrap_peer_addrs
-            .retain(|addr| addrs.contains(addr));
+    /// The bootstrap peers of the topology in force are at `addrs`, and their names
+    /// resolved to `former` before. An address of neither is a bootstrap peer no longer:
+    /// the operator has taken it out. A former one stays until our connection to it ends,
+    /// so that other answers of a name server take no trust from the peer we sync from.
+    ///
+    /// Two differences to cardano-node (cardano-diffusion 1.4.1.0 `Governor/Monitor.hs`):
+    ///
+    /// - It keeps an established peer that a reload took out in the set as well
+    ///   (`nonEstablishedBootstrapPeers`, L432-437). The same reload sets every target to
+    ///   0 when the chain is too old, which ends that connection too, and the peer is
+    ///   forgotten then. We never give up the connection to a bootstrap peer, so for us
+    ///   the peer must stop being one. (cardano-node keeps the connection if it knows no
+    ///   peer but bootstrap peers: its state is clean before the targets take effect.)
+    /// - A former address may be dialled again there until it is forgotten.
+    ///
+    /// As there (`monitorLedgerStateJudgement`, L567-590, and the known peers' target of
+    /// 0), a peer that is a bootstrap peer no longer does not stay a known one. It is
+    /// forgotten once it has no connection, unless it is one of `other_roots`, the
+    /// topology's local and public roots, or the ledger or peer sharing names it.
+    pub fn retain_bootstrap_peers(
+        &mut self,
+        addrs: &std::collections::HashSet<SocketAddr>,
+        former: &std::collections::HashSet<SocketAddr>,
+        other_roots: &std::collections::HashSet<SocketAddr>,
+    ) {
+        self.forget_when_closed.extend(
+            self.bootstrap_peer_addrs
+                .difference(addrs)
+                .filter(|addr| !self.former_bootstrap_peers.contains(addr)),
+        );
+        self.forget_when_closed
+            .retain(|addr| !addrs.contains(addr) && !other_roots.contains(addr));
+        let established: std::collections::HashSet<_> =
+            self.established_outbound().into_iter().collect();
+        self.bootstrap_peer_addrs.retain(|addr| {
+            addrs.contains(addr) || (former.contains(addr) && established.contains(addr))
+        });
+        self.former_bootstrap_peers = self
+            .bootstrap_peer_addrs
+            .difference(addrs)
+            .copied()
+            .collect();
+        let closed: Vec<SocketAddr> = self
+            .forget_when_closed
+            .iter()
+            .filter(|addr| !self.conn_states.contains_key(addr))
+            .copied()
+            .collect();
+        for addr in closed {
+            self.forget_failed(&addr);
+        }
+    }
+
+    pub(crate) fn is_bootstrap_peer(&self, addr: &SocketAddr) -> bool {
+        self.bootstrap_peer_addrs.contains(addr)
+    }
+
+    /// Our connection to the peer has ended.
+    fn forget_former_bootstrap_peer(&mut self, addr: &SocketAddr) {
+        if self.former_bootstrap_peers.remove(addr) {
+            self.bootstrap_peer_addrs.remove(addr);
+        }
+    }
+
+    /// Whether the topology's bootstrap peers are peers now.
+    pub fn bootstrap_peers_in_use(&self) -> bool {
+        self.bootstrap_peers_in_use
+    }
+
+    /// The bootstrap peers are asked for only while they are required
+    /// (cardano-diffusion 1.4.1.0 `PeerSelectionActions.hs` L71-79), and the ones that
+    /// are not established are forgotten when they are required no longer
+    /// (`Governor/Monitor.hs`, `monitorLedgerStateJudgement`). Whether that changes
+    /// anything: the topology's roots have to be published again then.
+    pub fn use_bootstrap_peers(
+        &mut self,
+        required: bool,
+        in_flight: &std::collections::HashSet<SocketAddr>,
+    ) -> bool {
+        if self.bootstrap_peers_in_use == required {
+            return false;
+        }
+        self.bootstrap_peers_in_use = required;
+        let forgotten = !required && self.forget_bootstrap_peers(in_flight);
+        required || forgotten
+    }
+
+    /// Forget the bootstrap peers that are neither established nor in `in_flight`.
+    /// Whether there was one.
+    fn forget_bootstrap_peers(
+        &mut self,
+        in_flight: &std::collections::HashSet<SocketAddr>,
+    ) -> bool {
+        let gone: Vec<SocketAddr> = self
+            .bootstrap_peer_addrs
+            .iter()
+            .filter(|addr| !in_flight.contains(addr))
+            .filter(|addr| {
+                self.inner
+                    .get_peer(addr)
+                    .is_none_or(|p| p.state == PeerState::Cold)
+            })
+            .copied()
+            .collect();
+        for addr in &gone {
+            self.forget_failed(addr);
+        }
+        !gone.is_empty()
+    }
+
+    /// A reload brings other `bootstrapPeers`: the old ones are forgotten, unless they
+    /// are established (`Governor/Monitor.hs`, `monitorBootstrapPeersFlag`).
+    pub fn forget_replaced_bootstrap_peers(&mut self) {
+        self.forget_bootstrap_peers(&Default::default());
+    }
+
+    /// The new `bootstrapPeers` of a reload are in force.
+    pub fn bootstrap_peers_changed(&mut self) {
+        self.bootstrap_peers_changes += 1;
+    }
+
+    pub fn bootstrap_peers_changes(&self) -> u64 {
+        self.bootstrap_peers_changes
+    }
+
+    /// `publicRootBackoffs = 0`, `publicRootRetryTime = now`.
+    pub fn ask_for_public_roots_now(&mut self) {
+        self.public_root_requests.backoffs = 0;
+        self.public_root_requests.retry_at = None;
     }
 
     /// Read-only view of all known big-ledger peers.
@@ -1081,6 +1235,10 @@ impl NodePeerManager {
     fn forget_connections(&mut self, addr: &SocketAddr) {
         self.conn_states.remove(addr);
         self.promoted_inbound.remove(addr);
+        self.forget_former_bootstrap_peer(addr);
+        if self.forget_when_closed.contains(addr) {
+            self.forget_failed(addr);
+        }
     }
 
     /// The state of a peer's connection as cardano-node counts it.
@@ -1261,6 +1419,8 @@ impl NodePeerManager {
         // demote-exclusion set.
         self.big_ledger_peers.remove(addr);
         self.bootstrap_peer_addrs.remove(addr);
+        self.former_bootstrap_peers.remove(addr);
+        self.forget_when_closed.remove(addr);
         self.last_failure_at.remove(addr);
         self.clear_fail_count_at.remove(addr);
     }
@@ -1308,6 +1468,8 @@ impl NodePeerManager {
         // As a peer that we dialled first.
         if ours {
             self.fresh_inbound.remove(addr);
+        } else {
+            self.forget_former_bootstrap_peer(addr);
         }
     }
 
@@ -1539,7 +1701,7 @@ impl NodePeerManager {
     ///
     /// This is the set `haa_satisfied`'s bootstrap branch checks its closure
     /// against, and the set the sync-time clamp keeps while it holds
-    /// (`Node::compute_sync_trusted_restriction`): the two must stay in
+    /// (`BootstrapPeersOnly::allowed`): the two must stay in
     /// lockstep or the HAA closure becomes unsatisfiable again.
     pub fn trusted_peer_addrs(&self) -> std::collections::HashSet<SocketAddr> {
         let mut trusted = self.trustable_local_root_addrs();
@@ -1593,15 +1755,14 @@ impl NodePeerManager {
     ///
     /// The governor's self-healing demotion sweep (#920) demotes exactly
     /// these while the sync-time clamp holds, which is only while bootstrap
-    /// peers are required (`Node::compute_sync_trusted_restriction`). The HAA
+    /// peers are required (`BootstrapPeersOnly::allowed`). The HAA
     /// bootstrap branch's clause (b) is this set without the big-ledger peers
     /// (Haskell `viewEstablishedPeers` excludes them): it fails if and only if
     /// this set has a member that is not a big-ledger peer.
     ///
     /// Used both by the per-tick governor enforcement (which demotes every
     /// entry straight to Cold while the sync-time clamp holds — see
-    /// `Governor::compute_actions_with_blp`) and by the one-shot sweep run
-    /// on the CaughtUp→Syncing/PreSyncing boundary edge.
+    /// `Governor::compute_actions_with_blp`), see `bootstrap_peers.rs`.
     pub fn untrusted_established_outbound(&self) -> Vec<SocketAddr> {
         let trusted = self.trusted_peer_addrs();
         self.established_outbound()
@@ -1610,19 +1771,15 @@ impl NodePeerManager {
             .collect()
     }
 
-    /// The peers to give up when the node falls below CaughtUp: every untrusted
-    /// established one if only trusted peers are allowed now (`restriction`), and
-    /// none otherwise. cardano-node demotes them only while `requiresBootstrapPeers`
-    /// (cardano-diffusion 1.4.1.0 `PeerSelection/Bootstrap.hs` L44-46), which never
-    /// holds without bootstrap peers, so never in Genesis mode.
-    pub fn swept_by_clamp(
-        &self,
-        restriction: Option<&std::collections::HashSet<SocketAddr>>,
-    ) -> Vec<SocketAddr> {
-        match restriction {
-            Some(_) => self.untrusted_established_outbound(),
-            None => Vec::new(),
-        }
+    /// The outbound established peers that are no bootstrap peers, trustable local roots
+    /// included: what has to end before a node whose chain has become too old connects
+    /// again (cardano-diffusion 1.4.1.0 `Governor/Monitor.hs`,
+    /// `waitForSystemToQuiesce`, when the local roots are empty).
+    pub fn established_but_bootstrap_peers(&self) -> std::collections::HashSet<SocketAddr> {
+        self.established_outbound()
+            .into_iter()
+            .filter(|a| !self.bootstrap_peer_addrs.contains(a))
+            .collect()
     }
 
     /// Replace the topology's association-mode inputs, `useLedgerAfterSlot`
@@ -1777,9 +1934,9 @@ impl NodePeerManager {
         // reference: `outboundConnectionsState`'s `(Unrestricted,
         // DontUseBootstrapPeers, PraosMode)` branch is `UntrustedState` — a
         // normal, SILENT state in cardano-node (nothing warns about
-        // untrusted established peers there). Praos mode (the dugite
-        // default) never has a clamp, so an unconditional WARN here fired on
-        // perfectly normal ledger-peer establishment.
+        // untrusted established peers there). A node that is caught up has
+        // no clamp, so an unconditional WARN here fired on perfectly normal
+        // ledger-peer establishment.
         let diag_level = haa_diagnostic_level(self.sync_trusted_clamp_active());
         if !any_hot_trusted {
             if self.haa_warn_permitted() {
@@ -1798,8 +1955,8 @@ impl NodePeerManager {
                         hot_sample = ?hot_peers.iter().take(5).collect::<Vec<_>>(),
                         "HAA clause (a) not satisfied: no hot outbound \
                          bootstrap peer — no \
-                         sync-time clamp active; normal outside clamped \
-                         genesis-mode sync (Haskell UntrustedState is silent)"
+                         sync-time clamp active; normal once caught up \
+                         (Haskell UntrustedState is silent)"
                     ),
                 }
             }
@@ -1844,7 +2001,7 @@ impl NodePeerManager {
     }
 
     /// Mirror of the governor tick's sync-time trusted-only clamp state
-    /// (#931): `active` = `compute_sync_trusted_restriction(...)` returned
+    /// (#931): `active` = `BootstrapPeersOnly::allowed` returned
     /// `Some`. Diagnostics-only — see the `sync_trusted_clamp_active` field
     /// docs; this never feeds back into clamp enforcement or the
     /// `haa_satisfied` return value.

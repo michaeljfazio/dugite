@@ -19,7 +19,7 @@
 //! manager holds every local-root group), and then reads that live peer
 //! manager. The HAA is the real `NodePeerManager::haa_satisfied`, the GSM
 //! input the SyncStatus emitter's `gsm_active_blp_signal`, the GSM the real
-//! `GenesisStateMachine`, the clamp the real `Node::compute_sync_trusted_restriction`
+//! `GenesisStateMachine`, the clamp the real `Node::bootstrap_peers_required`
 //! and the peer selection the real `Governor`. Every wait is bounded by a
 //! count (slots, evaluations, governor ticks); real time only bounds a hang.
 
@@ -704,7 +704,7 @@ fn node_run_without_ledger_peers_ignores_the_peer_snapshot() {
 
 /// A Genesis relay with a trustable local root (its block producer), peer
 /// sharing on, ledger peers on and no usable bootstrap peers, driven tick by
-/// tick through the real clamp (`compute_sync_trusted_restriction`), the real
+/// tick through the real clamp (`bootstrap_peers_required`), the real
 /// `Governor` (sync targets while below CaughtUp, as `Node::run` applies
 /// them), the HAA and the GSM. A promotion is refused where the
 /// connection-lifecycle clamp refuses it; a dial succeeds for the
@@ -747,7 +747,10 @@ async fn genesis_relay(
     let mut trace = Vec::new();
     for _ in 0..GOVERNOR_TICKS {
         let mut pm = h.node.peer_manager.write().await;
-        let clamp = h.node.compute_sync_trusted_restriction(true, state, &pm);
+        let clamp = h
+            .node
+            .bootstrap_peers_required(state)
+            .then(|| pm.trusted_peer_addrs());
         pm.set_sync_trusted_clamp_active(clamp.is_some());
         governor.set_sync_trusted_restriction(clamp.clone());
         let big_ledger = pm.big_ledger_peers().clone();
@@ -862,7 +865,12 @@ async fn forge_under_gsm_state(state: GenesisSyncState) -> Vec<(u64, u64, bool)>
     let loe = crate::gsm::loe_without_peers(state, imm_tip, FORGE_K)
         .expect("CaughtUp and PreSyncing publish an LoE without peers");
     h.node.loe_out.store(Arc::new(loe));
+    forge_blocks(&mut h, tip).await
+}
 
+/// Forge over consecutive slots after `tip` until [`FORGE_BLOCKS`] blocks are forged
+/// (or 400 slots pass). Returns `(slot, block_no, adopted)` per forged block.
+async fn forge_blocks(h: &mut Harness, tip: u64) -> Vec<(u64, u64, bool)> {
     let mut forged: Vec<(u64, u64, bool)> = Vec::new();
     let mut slot = tip + 1;
     while forged.len() < FORGE_BLOCKS && slot < tip + 400 {
@@ -934,6 +942,128 @@ fn local_roots_only_producer_forges_and_adopts_under_the_gsm_loe() {
         assert!(
             forged.len() as u64 > FORGE_K + 1,
             "the run goes past k blocks beyond the immutable tip"
+        );
+    });
+}
+
+/// A Praos producer whose one relay is not `trustable`, on a tip far too old: the HAA
+/// does not hold (`LocalRootsOnly`, an established peer that is not trustable), so its
+/// GSM stays in PreSyncing for good. That is nothing to a producer without bootstrap
+/// peers. It keeps the relay, and forges and adopts well past `k` blocks: there is no LoE
+/// in Praos mode (`setGetLoEFragment` runs with `LoEAndGDDEnabled` only).
+///
+/// With a bootstrap peer in its topology the same relay is given up for as long as the
+/// node is not caught up, as cardano-node does (`requiresBootstrapPeers`, and
+/// `clampToTrustable` of the local roots), and the producer forges on.
+#[test]
+fn a_praos_producer_with_an_untrusted_relay_and_an_old_tip_forges_on_and_keeps_it() {
+    use super::bootstrap_peers::BootstrapPeersOnly;
+    with_hang_guard("praos_untrusted_relay", || async {
+        for (bootstrap_peers, keeps_relay) in
+            [("null".to_string(), true), (one_bootstrap_peer(), false)]
+        {
+            let h = run_until_registered(Setup {
+                topology: bp_topology(closed_loopback_addr(), &bootstrap_peers)
+                    .replace(r#""trustable": true"#, r#""trustable": false"#),
+                producer: true,
+                peer_sharing: None,
+                genesis: false,
+                peer_snapshot: None,
+            })
+            .await;
+            let snapshot = *h.node.gsm_snapshot_rx.borrow();
+            assert_eq!(snapshot.state, GenesisSyncState::PreSyncing);
+            assert!(!snapshot.genesis_sync());
+            assert_eq!(snapshot.loe_slot, None);
+            assert!(h.node.loe_out.load().is_disabled());
+
+            let mut pm = h.node.peer_manager.write().await;
+            let relay = local_root(&pm, 0);
+            pm.peer_connected(&relay, ConnectionDirection::Outbound);
+            pm.inner.promote_to_hot(&relay);
+            let states = drive_gsm(&pm);
+            assert!(stays_presyncing(&states), "{states:?}");
+
+            let mut rule = BootstrapPeersOnly::default();
+            rule.step(
+                h.node.bootstrap_peers_required(snapshot.state),
+                false,
+                std::time::Instant::now(),
+            );
+            let mut governor = syncing_governor(&h.node.config);
+            governor.set_sync_trusted_restriction(rule.allowed(&pm));
+            let given_up = governor_tick(&mut governor, &pm).iter().any(|a| {
+                matches!(a, GovernorAction::DemoteToCold(p) | GovernorAction::DemoteToWarm(p)
+                    if *p == relay)
+            });
+            assert_eq!(!given_up, keeps_relay, "bootstrapPeers {bootstrap_peers}");
+            drop(pm);
+        }
+
+        let mut h = Harness::new_with(10, FORGE_K, dugite_storage::StorageConfig::default()).await;
+        let (tip, _) = h.bootstrap(Era::Conway, 10).await;
+        h.enable_forging().await;
+        assert_eq!(
+            h.node.gsm_snapshot_rx.borrow().state,
+            GenesisSyncState::PreSyncing
+        );
+        let forged = forge_blocks(&mut h, tip).await;
+        assert_eq!(forged.len(), FORGE_BLOCKS, "{forged:?}");
+        assert!(forged.iter().all(|f| f.2), "all adopted: {forged:?}");
+    });
+}
+
+/// A Praos relay without bootstrap peers, at the tip or not: its GSM stays in PreSyncing
+/// whatever its peers are, five hot big ledger peers included, and nothing that decides
+/// about peers changes by that. No restriction to trusted peers, big ledger peers are
+/// asked for, no peer is given up, and the targets are the deadline ones. (That it dials
+/// all its peers: `bootstrap_peers_tests.rs`. The snapshot delay, which does change:
+/// `forge_gate_tests.rs`. The fetch mode: `fetch_mode.rs`.)
+#[test]
+fn a_praos_relay_without_bootstrap_peers_is_not_restricted_by_its_state() {
+    use super::bootstrap_peers::{BootstrapPeersOnly, Change};
+    with_hang_guard("praos_relay_unrestricted", || async {
+        let h = run_until_registered(Setup {
+            topology: bp_topology(closed_loopback_addr(), "null")
+                .replace(r#""useLedgerAfterSlot": -1"#, r#""useLedgerAfterSlot": 0"#),
+            producer: false,
+            peer_sharing: None,
+            genesis: false,
+            peer_snapshot: None,
+        })
+        .await;
+        let mut pm = h.node.peer_manager.write().await;
+        for n in 0..MIN_BLP as u8 {
+            let big: SocketAddr = format!("198.18.30.{}:3001", n + 1).parse().unwrap();
+            assert!(pm.add_ledger_peer(big));
+            pm.add_big_ledger_peer(big);
+            pm.peer_connected(&big, ConnectionDirection::Outbound);
+            pm.inner.promote_to_hot(&big);
+        }
+        assert!(pm.gsm_active_blp_signal(MIN_BLP) < MIN_BLP);
+        let states = drive_gsm(&pm);
+        assert!(stays_presyncing(&states), "{states:?}");
+
+        let state = GenesisSyncState::PreSyncing;
+        let mut rule = BootstrapPeersOnly::default();
+        let required = h.node.bootstrap_peers_required(state);
+        assert_eq!(
+            rule.step(required, false, std::time::Instant::now()),
+            Change::None
+        );
+        assert_eq!(rule.allowed(&pm), None);
+        assert!(rule.given_up(&pm).is_empty());
+        assert!(h.node.big_ledger_peer_requests_enabled(false, state));
+        let snapshot = crate::gsm::GsmSnapshot::starting_in(state, false, false);
+        let rt = crate::config_reload::RuntimeConfig::from_node_config(&h.node.config);
+        let targets = super::peer_selection_targets(snapshot.genesis_sync(), &h.node.config, &rt);
+        assert_eq!(
+            targets.target_hot,
+            h.node.config.target_number_of_active_peers
+        );
+        assert_eq!(
+            targets.target_warm,
+            h.node.config.target_number_of_established_peers
         );
     });
 }

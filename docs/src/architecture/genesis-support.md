@@ -105,8 +105,8 @@ Haskell's `viewEstablishedPeers`). Inbound connections are not part of the asses
 
 Case 4 is the direct "enough BLPs" gate for a from-scratch Genesis bootstrap; case 1 is what lets a
 block producer or hidden relay leave `PreSyncing`; case 2 governs a bootstrap-peer-configured
-topology; and case 3 means Praos-mode nodes without bootstrap peers never satisfy HAA (irrelevant
-to them, since the GSM only enforces HAA in Genesis mode).
+topology; and case 3 means Praos-mode nodes without bootstrap peers never satisfy HAA, so their
+GSM stays in `PreSyncing` (which restricts them in nothing).
 
 **Bootstrap peers are not used in Genesis mode.** As cardano-node does (`readTopologyFile` in
 `TopologyP2P.hs`), dugite discards the topology's `bootstrapPeers` when it runs in Genesis mode,
@@ -124,14 +124,26 @@ outbound connections to trusted peers (bootstrap peers ∪ trustable local roots
 cardano-node's `requiresBootstrapPeers` holds: bootstrap peers are configured and the ledger is
 too old. A node without bootstrap peers is never clamped, whatever its local roots, so a Genesis
 relay with local roots still reaches big-ledger peers. Because Genesis mode discards bootstrap
-peers, the clamp never engages in Genesis mode; dugite evaluates it only there (it has no Praos
-ledger judgement), so the Praos bootstrap-mode clamp cardano-node has is not implemented.
+peers, the clamp only ever engages in Praos mode.
+
+When a node that was `CaughtUp` falls behind, it first gives up all its outbound connections but
+those to bootstrap peers, trustable local roots included, and makes no new one meanwhile (Haskell
+`waitForSystemToQuiesce`). Then it connects again, to trusted peers only. A peer that follows the
+node keeps its half of the connection. (cardano-node sets every target to 0 here, so it may give up
+connections to bootstrap peers too; dugite keeps them.) If the connections have not ended after 15 minutes the node
+logs an error and shuts down, as cardano-node does (`BootstrapPeersCriticalTimeoutError`): restart
+it, since a node that starts has nothing to give up. Once the node is `CaughtUp`, bootstrap peers
+that are not connected are forgotten until they are needed again.
 
 A topology reload (SIGHUP) re-reads `useLedgerAfterSlot` and `bootstrapPeers`, after the same
 Genesis-mode discarding, and the association mode follows them, as in cardano-node. The
 `PeerSharing` input comes from the node configuration, which a topology reload does not change.
-The sync-time clamp and the big-ledger-peer request gate still read the startup topology's
-`bootstrapPeers`; in Genesis mode they are discarded either way.
+The sync-time clamp and the big-ledger-peer request gate follow it too: with another
+`bootstrapPeers` list a node that is behind gives up its connections and starts over. A bootstrap
+peer that is no longer in the list loses its trust at once, and its connection is given up too. If
+only the addresses behind a name change, the node keeps the connection it has to an old address and
+trusts that peer until the connection ends. When its connection has ended, a peer of either kind is
+forgotten, unless it is a local or public root too, or the ledger or another peer names it.
 
 ### Features
 

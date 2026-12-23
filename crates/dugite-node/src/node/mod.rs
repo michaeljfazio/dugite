@@ -17,6 +17,7 @@
 // `FetchedBlock::tip_slot`/`tip_hash`/`tip_block_number`) that is out of
 // scope for #1003 (peer-manager methods in `networking.rs`) and deserves
 // its own audit rather than a drive-by fix here.
+mod bootstrap_peers;
 #[allow(dead_code)]
 pub(crate) mod connection_lifecycle;
 mod current_chain;
@@ -6971,6 +6972,17 @@ impl Node {
 
         let mut peer_snapshot_check = crate::ledger_peers::PeerSnapshotCheck::default();
 
+        let mut bootstrap_peers_only = bootstrap_peers::BootstrapPeersOnly::default();
+        self.follow_bootstrap_peers_rule(
+            &mut bootstrap_peers_only,
+            last_seen_gsm_state,
+            &peer_manager,
+            &topology_roots,
+            &mut governor,
+            &in_flight_connects,
+        )
+        .await;
+
         info!("Main run loop entered");
         // #762: count blocks applied since the last volatile→immutable flush so
         // the flush is never starved. The main `select!` is `biased` with the
@@ -7158,6 +7170,97 @@ impl Node {
                     self.run_background_maintenance().await;
                 }
 
+                // ── Background cold->warm connection results ─────────────
+                //
+                // The governor spawns `PeerConnection::connect()` in background
+                // tasks (see `spawn_connect`) so TCP timeouts never block this
+                // loop. Results arrive here; on success we register the peer as
+                // warm and immediately promote to hot.
+                //
+                // Before the governor: a tick judges by `in_flight_connects` whether a
+                // dial is still in progress, so no finished one may be waiting here.
+                Some(result) = connect_result_rx.recv() => {
+                    match result {
+                        Ok((addr, conn, rtt_ms)) => {
+                            in_flight_connects.remove(&addr);
+                            // Clear the governor's in-flight tracking so it can
+                            // re-evaluate this peer on the next tick (e.g. if the
+                            // warm→hot promotion below fails and a reconnect is needed).
+                            governor.promotion_cold_completed(&addr);
+                            if let Some(ref mut lifecycle) = self.connection_lifecycle {
+                                let mut pm = peer_manager.write().await;
+                                match lifecycle.register_warm_connection(
+                                    addr, conn, rtt_ms, &mut pm,
+                                ).await {
+                                    Ok(()) => {
+                                        // Promote straight to hot (matching
+                                        // Haskell's established→active path).
+                                        if let Err(e) =
+                                            lifecycle.promote_to_hot(addr, &mut pm).await
+                                        {
+                                            warn!(%addr, "Warm→Hot failed after background connect: {e}");
+                                        }
+                                        self.update_peer_metrics(&pm);
+                                    }
+                                    Err(LifecycleError::AlreadyConnected(_)) => {
+                                        // A concurrent inbound connection beat us;
+                                        // discard the duplicate — it drops cleanly.
+                                        debug!(%addr, "background connect raced inbound; discarding duplicate");
+                                    }
+                                    // #920: the trusted-only clamp activated between
+                                    // `spawn_connect`'s initiation-time check and this
+                                    // registration-time recheck (mid-handshake race). This
+                                    // is a planned policy refusal, not a connection
+                                    // failure — charging `peer_failed` here would arm a
+                                    // reconnect backoff for a peer that must be
+                                    // immediately re-eligible once the clamp lifts.
+                                    Err(LifecycleError::TrustedOnlyClamp(_)) => {
+                                        debug!(%addr, "background connect raced the trusted-only clamp; discarding");
+                                    }
+                                    Err(LifecycleError::AlreadyClosed(_)) => {
+                                        debug!(%addr, "background connect ended before its registration");
+                                        charge_failed_connect(Some(&*lifecycle), &mut pm, &addr);
+                                        self.update_peer_metrics(&pm);
+                                    }
+                                    Err(e) => {
+                                        warn!(%addr, "register_warm_connection failed: {e}");
+                                        pm.peer_failed(&addr);
+                                        self.update_peer_metrics(&pm);
+                                    }
+                                }
+                            }
+                        }
+                        // #920: a policy refusal (the trusted-only clamp refusing at
+                        // `spawn_connect`'s initiation-time check) must NOT charge
+                        // `peer_failed` — it is a planned, instantaneous condition, not
+                        // a network failure, and the peer must remain immediately
+                        // re-eligible once the clamp lifts. Only a genuine I/O/handshake
+                        // failure arms the reconnect backoff.
+                        Err((addr, ConnectError::PolicyRefused(reason))) => {
+                            in_flight_connects.remove(&addr);
+                            governor.promotion_cold_completed(&addr);
+                            debug!(%addr, "background cold->warm refused by policy: {reason}");
+                        }
+                        Err((addr, error @ (ConnectError::Io(_) | ConnectError::Refused(_)))) => {
+                            in_flight_connects.remove(&addr);
+                            // Clear the governor's in-flight tracking so it retries
+                            // the peer on the next tick rather than skipping it forever.
+                            governor.promotion_cold_completed(&addr);
+                            debug!(%addr, "background cold->warm failed: {error}");
+                            if let Some(ref mut lifecycle) = self.connection_lifecycle {
+                                lifecycle.dial_failed(addr, &error);
+                            }
+                            let mut pm = peer_manager.write().await;
+                            charge_failed_connect(
+                                self.connection_lifecycle.as_ref(),
+                                &mut pm,
+                                &addr,
+                            );
+                            self.update_peer_metrics(&pm);
+                        }
+                    }
+                }
+
                 // ── Governor evaluation (periodic, every 2s) ────────────
                 _ = governor_ticker.tick() => {
                     // GC matured entries out of the fresh-inbound map so the per-tick
@@ -7222,6 +7325,15 @@ impl Node {
                         .await
                         .clear_due_fail_counts(std::time::Instant::now());
                     let removed_roots = peer_manager.write().await.take_removed_hot_roots();
+                    self.follow_bootstrap_peers_rule(
+                        &mut bootstrap_peers_only,
+                        last_seen_gsm_state,
+                        &peer_manager,
+                        &topology_roots,
+                        &mut governor,
+                        &in_flight_connects,
+                    )
+                    .await;
                     let big_ledger_peer_requests_enabled: bool;
                     let mut actions = {
                         let pm = peer_manager.read().await;
@@ -7253,49 +7365,14 @@ impl Node {
                             .volatile_wal_sync_at_tip
                             .load(std::sync::atomic::Ordering::Relaxed);
                         governor.set_bulk_sync_mode(!at_tip);
-                        // Trusted-only establishment clamp while the GSM is
-                        // below CaughtUp in genesis mode (Haskell
-                        // `requiresBootstrapPeers` — see
-                        // `Governor::set_sync_trusted_restriction`). Without
-                        // it the governor establishes public peers during
-                        // bulk sync, the `haa_satisfied` closure ("every
-                        // established outbound peer is trusted") goes
-                        // structurally false, the GSM regresses Syncing →
-                        // PreSyncing, and the LoE freezes selection at
-                        // immutable-tip + k — the 2026-07-28 mainnet
-                        // from-genesis permanent stall. Recomputed every
-                        // tick so late bootstrap DNS resolutions extend the
-                        // set. Only a node with bootstrap peers in use is
-                        // clamped; Genesis mode discards them, so this is
-                        // None there (see the function's doc).
-                        let trusted_restriction = self.compute_sync_trusted_restriction(
-                            genesis_enabled,
-                            last_seen_gsm_state,
-                            &pm,
-                        );
-                        // Store at BOTH enforcement layers: the governor
-                        // filter avoids wasted actions; the lifecycle
-                        // chokepoint catches every other promotion driver
-                        // (rotation, reconnect) — see `sync_trusted_clamp`.
-                        if let Some(ref lc) = self.connection_lifecycle {
-                            lc.store_sync_trusted_clamp(trusted_restriction.clone());
-                        }
-                        // #931: mirror the clamp's active/inactive state into
-                        // the peer manager so `haa_satisfied`'s failure
-                        // diagnostics WARN only while the clamp is genuinely
-                        // in force. Diagnostics-only — enforcement is the
-                        // governor filter + lifecycle chokepoints above.
-                        pm.set_sync_trusted_clamp_active(trusted_restriction.is_some());
                         big_ledger_peer_requests_enabled = self
                             .big_ledger_peer_requests_enabled(genesis_enabled, last_seen_gsm_state);
-                        governor.set_sync_trusted_restriction(trusted_restriction);
                         // #920: self-healing counterpart to the promotion-only
                         // clamp — every tick the clamp is active, demote any
                         // peer that was already established BEFORE the clamp
                         // (e.g. during a prior CaughtUp period) straight to
                         // Cold. See `Governor::compute_actions_with_blp` doc.
-                        let untrusted_established: std::collections::HashSet<SocketAddr> =
-                            pm.untrusted_established_outbound().into_iter().collect();
+                        let untrusted_established = bootstrap_peers_only.given_up(&pm);
                         governor.compute_actions_with_blp(
                             &pm.inner,
                             &local_root_targets,
@@ -7495,94 +7572,6 @@ impl Node {
                     }
                 }
 
-                // ── Background cold->warm connection results ─────────────
-                //
-                // The governor spawns `PeerConnection::connect()` in background
-                // tasks (see `spawn_connect`) so TCP timeouts never block this
-                // loop. Results arrive here; on success we register the peer as
-                // warm and immediately promote to hot.
-                Some(result) = connect_result_rx.recv() => {
-                    match result {
-                        Ok((addr, conn, rtt_ms)) => {
-                            in_flight_connects.remove(&addr);
-                            // Clear the governor's in-flight tracking so it can
-                            // re-evaluate this peer on the next tick (e.g. if the
-                            // warm→hot promotion below fails and a reconnect is needed).
-                            governor.promotion_cold_completed(&addr);
-                            if let Some(ref mut lifecycle) = self.connection_lifecycle {
-                                let mut pm = peer_manager.write().await;
-                                match lifecycle.register_warm_connection(
-                                    addr, conn, rtt_ms, &mut pm,
-                                ).await {
-                                    Ok(()) => {
-                                        // Promote straight to hot (matching
-                                        // Haskell's established→active path).
-                                        if let Err(e) =
-                                            lifecycle.promote_to_hot(addr, &mut pm).await
-                                        {
-                                            warn!(%addr, "Warm→Hot failed after background connect: {e}");
-                                        }
-                                        self.update_peer_metrics(&pm);
-                                    }
-                                    Err(LifecycleError::AlreadyConnected(_)) => {
-                                        // A concurrent inbound connection beat us;
-                                        // discard the duplicate — it drops cleanly.
-                                        debug!(%addr, "background connect raced inbound; discarding duplicate");
-                                    }
-                                    // #920: the trusted-only clamp activated between
-                                    // `spawn_connect`'s initiation-time check and this
-                                    // registration-time recheck (mid-handshake race). This
-                                    // is a planned policy refusal, not a connection
-                                    // failure — charging `peer_failed` here would arm a
-                                    // reconnect backoff for a peer that must be
-                                    // immediately re-eligible once the clamp lifts.
-                                    Err(LifecycleError::TrustedOnlyClamp(_)) => {
-                                        debug!(%addr, "background connect raced the trusted-only clamp; discarding");
-                                    }
-                                    Err(LifecycleError::AlreadyClosed(_)) => {
-                                        debug!(%addr, "background connect ended before its registration");
-                                        charge_failed_connect(Some(&*lifecycle), &mut pm, &addr);
-                                        self.update_peer_metrics(&pm);
-                                    }
-                                    Err(e) => {
-                                        warn!(%addr, "register_warm_connection failed: {e}");
-                                        pm.peer_failed(&addr);
-                                        self.update_peer_metrics(&pm);
-                                    }
-                                }
-                            }
-                        }
-                        // #920: a policy refusal (the trusted-only clamp refusing at
-                        // `spawn_connect`'s initiation-time check) must NOT charge
-                        // `peer_failed` — it is a planned, instantaneous condition, not
-                        // a network failure, and the peer must remain immediately
-                        // re-eligible once the clamp lifts. Only a genuine I/O/handshake
-                        // failure arms the reconnect backoff.
-                        Err((addr, ConnectError::PolicyRefused(reason))) => {
-                            in_flight_connects.remove(&addr);
-                            governor.promotion_cold_completed(&addr);
-                            debug!(%addr, "background cold->warm refused by policy: {reason}");
-                        }
-                        Err((addr, error @ (ConnectError::Io(_) | ConnectError::Refused(_)))) => {
-                            in_flight_connects.remove(&addr);
-                            // Clear the governor's in-flight tracking so it retries
-                            // the peer on the next tick rather than skipping it forever.
-                            governor.promotion_cold_completed(&addr);
-                            debug!(%addr, "background cold->warm failed: {error}");
-                            if let Some(ref mut lifecycle) = self.connection_lifecycle {
-                                lifecycle.dial_failed(addr, &error);
-                            }
-                            let mut pm = peer_manager.write().await;
-                            charge_failed_connect(
-                                self.connection_lifecycle.as_ref(),
-                                &mut pm,
-                                &addr,
-                            );
-                            self.update_peer_metrics(&pm);
-                        }
-                    }
-                }
-
                 // ── Inbound N2N connections (accepted + handshaked) ───────
                 //
                 // The N2N listener accepts TCP streams and runs the mux +
@@ -7683,67 +7672,17 @@ impl Node {
                                 "GSM state change — switching peer-selection targets"
                             );
                             governor.update_targets(targets);
-
-                            // #920: one-shot self-healing sweep on the
-                            // CaughtUp→Syncing/PreSyncing regression edge
-                            // (`syncing == true` only — never on the
-                            // PreSyncing↔Syncing flap #740 already guards
-                            // against above). A peer established during the
-                            // prior CaughtUp period is already Warm/Hot and
-                            // the promotion-only clamp can never touch it;
-                            // without this sweep the HAA closure ("every
-                            // established outbound peer is trusted") stays
-                            // broken until the next 2s governor tick's
-                            // demotion catches up. Recompute + store the
-                            // clamp here immediately (rather than waiting for
-                            // that tick) so the window closes on this exact
-                            // edge.
-                            if syncing {
-                                let mut pm = peer_manager.write().await;
-                                let trusted_restriction = self
-                                    .compute_sync_trusted_restriction(
-                                        genesis_enabled,
-                                        snap.state,
-                                        &pm,
-                                    );
-                                if let Some(ref lc) = self.connection_lifecycle {
-                                    lc.store_sync_trusted_clamp(trusted_restriction.clone());
-                                }
-                                // #931: keep the diagnostics mirror in step on
-                                // the regression edge too (see the tick site).
-                                pm.set_sync_trusted_clamp_active(trusted_restriction.is_some());
-                                let to_demote = pm.swept_by_clamp(trusted_restriction.as_ref());
-                                governor.set_sync_trusted_restriction(trusted_restriction);
-                                if !to_demote.is_empty() {
-                                    info!(
-                                        count = to_demote.len(),
-                                        sample = ?to_demote.iter().take(5).collect::<Vec<_>>(),
-                                        "GSM regressed below CaughtUp — demoting \
-                                         already-established untrusted peer(s) to \
-                                         restore the trusted-only clamp (#920)"
-                                    );
-                                    if let Some(ref mut lifecycle) = self.connection_lifecycle {
-                                        for addr in to_demote {
-                                            // Mirror the `GovernorAction::DemoteToCold`
-                                            // handler's reconciliation: a
-                                            // `NotConnected` result means the peer is
-                                            // already gone at the lifecycle layer but
-                                            // still Warm/Hot in the peer manager — move
-                                            // it to Cold directly rather than leaving it
-                                            // dangling.
-                                            if let Err(e) =
-                                                lifecycle.release_outbound(addr, &mut pm).await
-                                            {
-                                                if matches!(e, LifecycleError::NotConnected(_)) {
-                                                    pm.peer_disconnected(&addr);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    self.update_peer_metrics(&pm);
-                                }
-                            }
                         }
+                        // At once, not at the next tick.
+                        self.follow_bootstrap_peers_rule(
+                            &mut bootstrap_peers_only,
+                            snap.state,
+                            &peer_manager,
+                            &topology_roots,
+                            &mut governor,
+                            &in_flight_connects,
+                        )
+                        .await;
                     }
                 }
 
@@ -8015,53 +7954,6 @@ impl Node {
         };
         let ledger_too_old = gsm_state != crate::gsm::GenesisSyncState::CaughtUp;
         !requires_bootstrap_peers(use_bootstrap_peers, ledger_too_old)
-    }
-
-    /// Whether the sync-time trusted-only establishment clamp should be
-    /// active, and the trusted set (bootstrap peers ∪ trustable local roots)
-    /// to enforce if so.
-    ///
-    /// The clamp is cardano-node's sensitive state, which holds exactly while
-    /// `requiresBootstrapPeers ubp lsj` (cardano-diffusion 1.4.1.0
-    /// `api/lib/Cardano/Network/PeerSelection/Bootstrap.hs` L44-46):
-    ///
-    /// ```text
-    /// requiresBootstrapPeers _ubp YoungEnough = False
-    /// requiresBootstrapPeers ubp  TooOld      = isBootstrapPeersEnabled ubp
-    /// ```
-    ///
-    /// with the ledger judgement TooOld below CaughtUp (PreSyncing and Syncing
-    /// both). Without bootstrap peers there is no clamp, local roots or not.
-    /// In Genesis mode `Node::run` has already discarded `bootstrapPeers`, as
-    /// cardano-node does, so in Genesis mode the clamp never engages. dugite
-    /// evaluates it only in Genesis mode because only there does it have a
-    /// ledger judgement (the GSM); the Praos bootstrap-mode clamp is not
-    /// implemented.
-    ///
-    /// Shared by the per-tick governor path and the one-shot CaughtUp-boundary
-    /// sweep (#920) so the two can never diverge on the activation condition —
-    /// see `sync_trusted_clamp` (connection_lifecycle.rs) and
-    /// `Governor::sync_trusted_only` for the two enforcement layers this feeds.
-    /// The set may be empty while bootstrap DNS is in flight: an empty `Some`
-    /// refuses all outbound establishment, as cardano-node does with no
-    /// trusted peer reachable.
-    pub(crate) fn compute_sync_trusted_restriction(
-        &self,
-        genesis_enabled: bool,
-        gsm_state: crate::gsm::GenesisSyncState,
-        pm: &crate::node::networking::NodePeerManager,
-    ) -> Option<std::collections::HashSet<SocketAddr>> {
-        let ledger_too_old = gsm_state != crate::gsm::GenesisSyncState::CaughtUp;
-        if genesis_enabled
-            && crate::node::networking::requires_bootstrap_peers(
-                self.topology.use_bootstrap_peers(),
-                ledger_too_old,
-            )
-        {
-            Some(pm.trusted_peer_addrs())
-        } else {
-            None
-        }
     }
 
     // ─── Peer Metrics ────────────────────────────────────────────────────────
@@ -15264,11 +15156,21 @@ pub(crate) async fn add_reloaded_topology_peers(
     topology: crate::topology::Topology,
 ) {
     *public_roots.write().unwrap_or_else(|e| e.into_inner()) = public_root_access_points(&topology);
-    pm.write().await.set_topology_association_inputs(
-        crate::ledger_peers::UseLedgerPeers::from_topology(topology.use_ledger_after_slot),
-        topology.use_bootstrap_peers(),
-    );
+    let other_bootstrap_peers = roots.topology().bootstrap_peers != topology.bootstrap_peers;
+    {
+        let mut pm = pm.write().await;
+        pm.set_topology_association_inputs(
+            crate::ledger_peers::UseLedgerPeers::from_topology(topology.use_ledger_after_slot),
+            topology.use_bootstrap_peers(),
+        );
+        if other_bootstrap_peers {
+            pm.forget_replaced_bootstrap_peers();
+        }
+    }
     roots.reconfigure(pm, topology).await;
+    if other_bootstrap_peers {
+        pm.write().await.bootstrap_peers_changed();
+    }
     roots.resolve(resolver, pm).await;
     let stats = pm.read().await.stats();
     info!(%stats, "Topology reloaded");
@@ -15750,6 +15652,8 @@ mod block_no_tests;
 mod body_binding_tests;
 #[cfg(test)]
 mod body_size_tick_tests;
+#[cfg(test)]
+mod bootstrap_peers_tests;
 #[cfg(test)]
 mod byron_body_proof_tests;
 #[cfg(test)]

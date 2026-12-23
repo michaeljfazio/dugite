@@ -1667,8 +1667,8 @@ pub struct ConnectionLifecycleManager {
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
     ///
     /// `Some(set)` while the node requires bootstrap peers (Haskell
-    /// `requiresBootstrapPeers`; computed per governor tick by
-    /// `Node::compute_sync_trusted_restriction` and stored here): [`Self::promote_to_warm`] (outbound establishment) and
+    /// `requiresBootstrapPeers`; stored here at each governor tick, see
+    /// `bootstrap_peers.rs`): [`Self::promote_to_warm`] (outbound establishment) and
     /// [`Self::promote_to_hot`] (activation) refuse peers outside the set,
     /// regardless of which driver requested the transition — governor
     /// actions, dynamo/starvation rotation, or reconnect fallbacks.
@@ -1799,9 +1799,8 @@ pub enum LifecycleError {
     /// A connection already exists for the given peer address.
     AlreadyConnected(SocketAddr),
     /// The sync-time trusted-only clamp refused establishment/activation of
-    /// an untrusted peer (GSM below CaughtUp in genesis mode — Haskell
-    /// `requiresBootstrapPeers`). Benign: the peer becomes eligible again
-    /// once the node reaches CaughtUp.
+    /// an untrusted peer (Haskell `requiresBootstrapPeers`).
+    /// Benign: the peer becomes eligible again once the node reaches CaughtUp.
     TrustedOnlyClamp(SocketAddr),
     /// The connection ended while it waited to be registered.
     AlreadyClosed(SocketAddr),
@@ -1815,7 +1814,7 @@ impl std::fmt::Display for LifecycleError {
             Self::AlreadyConnected(addr) => write!(f, "already connected to {addr}"),
             Self::TrustedOnlyClamp(addr) => write!(
                 f,
-                "trusted-only clamp refused {addr} (genesis sync below CaughtUp)"
+                "{addr} refused: only bootstrap peers and trustable local roots are allowed now"
             ),
             Self::AlreadyClosed(addr) => {
                 write!(f, "the connection to {addr} ended before it was registered")
@@ -2060,7 +2059,7 @@ impl ConnectionLifecycleManager {
                         %addr,
                         trusted_total = trusted.len(),
                         "sync trusted-only clamp: refusing outbound \
-                         establishment of untrusted peer during genesis sync"
+                         establishment of untrusted peer"
                     );
                     return Err(LifecycleError::TrustedOnlyClamp(addr));
                 }
@@ -2166,7 +2165,7 @@ impl ConnectionLifecycleManager {
                         %addr,
                         trusted_total = trusted.len(),
                         "sync trusted-only clamp: refusing background \
-                         outbound connect to untrusted peer during genesis sync"
+                         outbound connect to untrusted peer"
                     );
                     // Send the failure through the normal channel so the
                     // caller's in-flight tracking is cleared (a silent
@@ -2177,7 +2176,7 @@ impl ConnectionLifecycleManager {
                             .send(Err((
                                 addr,
                                 ConnectError::PolicyRefused(
-                                    "trusted-only clamp (genesis sync below CaughtUp)".to_string(),
+                                    "only bootstrap peers and trustable local roots are allowed now".to_string(),
                                 ),
                             )))
                             .await;
@@ -2306,8 +2305,7 @@ impl ConnectionLifecycleManager {
     }
 
     /// Store the sync-time trusted-only clamp (see the `sync_trusted_clamp`
-    /// field docs). Called by the node on every governor tick with `Some`
-    /// while the GSM is below CaughtUp in genesis mode, `None` otherwise.
+    /// field docs), see `bootstrap_peers.rs`.
     pub fn store_sync_trusted_clamp(&self, trusted: Option<std::collections::HashSet<SocketAddr>>) {
         self.sync_trusted_clamp.store(Arc::new(trusted));
     }
@@ -2346,7 +2344,7 @@ impl ConnectionLifecycleManager {
                         %addr,
                         trusted_total = trusted.len(),
                         "sync trusted-only clamp: refusing hot activation of \
-                         untrusted peer during genesis sync"
+                         untrusted peer"
                     );
                     return Err(LifecycleError::TrustedOnlyClamp(addr));
                 }
