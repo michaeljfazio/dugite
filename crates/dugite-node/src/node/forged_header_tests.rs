@@ -58,6 +58,28 @@ fn wins(output: &[u8]) -> bool {
     dugite_crypto::vrf::check_leader_value_full_rational(&value, 1, 1, 1, 2)
 }
 
+/// One applied block near the end of epoch 0: the headers served on top of it are
+/// almost all in epoch 1, which our ledger has a snapshot for.
+async fn late_tip(h: &mut Harness) -> (u64, Hash32) {
+    let mut first = None;
+    for slot in 90..100 {
+        let cbor = signed_block(h, CONWAY, slot, 1, Hash32::ZERO, |_| {}).await;
+        let block = h.decode(&cbor).unwrap();
+        if h.validate_strict(&block).await.is_ok() {
+            first = Some(cbor);
+            break;
+        }
+    }
+    let first = h.deliver(&first.expect("a won slot in 90..100")).await;
+    let tip = (first.slot().0, *first.hash());
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(tip.0), tip.1),
+        "bootstrap"
+    );
+    tip
+}
+
 /// The honest chain on `tip`: a signed header for every slot the pool won, and
 /// the blocks the headers belong to.
 async fn honest_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<Vec<u8>>) {
@@ -137,12 +159,13 @@ fn forged_chain(h: &Harness, tip: (u64, Hash32)) -> (Served, Vec<u8>) {
 }
 
 /// A ChainSync server on `headers`, which extend `tip`; it answers
-/// `MsgAwaitReply` once they are all served.
+/// `MsgAwaitReply` once they are all served. Each header takes a permit of `pace`.
 async fn serve(
     mut egress_rx: mpsc::Receiver<(u16, Direction, Bytes)>,
     ingress_tx: mpsc::Sender<Bytes>,
     tip: (u64, Hash32),
     headers: Served,
+    pace: Arc<tokio::sync::Semaphore>,
 ) {
     let point = dugite_network::codec::Point::Specific(tip.0, *tip.1.as_bytes());
     let (tip_slot, tip_hash, _) = headers.last().cloned().expect("a chain");
@@ -168,12 +191,15 @@ async fn serve(
                 }
             }
             Ok(ChainSyncMessage::MsgRequestNext) => match next.next() {
-                Some((_, _, header)) => ChainSyncMessage::MsgRollForward {
-                    header,
-                    tip_slot,
-                    tip_hash,
-                    tip_block_number,
-                },
+                Some((_, _, header)) => {
+                    pace.acquire().await.expect("never closed").forget();
+                    ChainSyncMessage::MsgRollForward {
+                        header,
+                        tip_slot,
+                        tip_hash,
+                        tip_block_number,
+                    }
+                }
                 // One await answers the oldest request; the others stay open.
                 None if waiting => continue,
                 None => {
@@ -206,6 +232,17 @@ fn start(
     tip: (u64, Hash32),
     headers: Served,
 ) -> Session {
+    let pace = Arc::new(tokio::sync::Semaphore::new(headers.len()));
+    start_paced(lc, addr, tip, headers, pace)
+}
+
+fn start_paced(
+    lc: &mut ConnectionLifecycleManager,
+    addr: SocketAddr,
+    tip: (u64, Hash32),
+    headers: Served,
+    pace: Arc<tokio::sync::Semaphore>,
+) -> Session {
     let (egress_tx, egress_rx) = mpsc::channel(1024);
     let (ingress_tx, ingress_rx) = mpsc::channel(1024);
     let channel = MuxChannel::new(
@@ -216,7 +253,7 @@ fn start(
         64 * 1024,
         Arc::new(AtomicUsize::new(0)),
     );
-    let server = tokio::spawn(serve(egress_rx, ingress_tx, tip, headers));
+    let server = tokio::spawn(serve(egress_rx, ingress_tx, tip, headers, pace));
     let cancel = CancellationToken::new();
     let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
     (server, task, cancel)
@@ -247,62 +284,23 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// Every forged header would be refused and every honest one is accepted, before
-/// our ledger has any of their blocks.
-#[tokio::test(flavor = "multi_thread")]
-async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis_mode() {
-    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
-    h.node.consensus.set_strict_verification(true);
+/// A running Genesis governor.
+struct Genesis {
+    events: mpsc::Sender<GsmEvent>,
+    actions: mpsc::Receiver<GddAction>,
+    loe: Arc<arc_swap::ArcSwap<LoeState>>,
+    task: tokio::task::JoinHandle<()>,
+}
 
-    // One applied block near the end of epoch 0: the headers served on top of it
-    // are almost all in epoch 1, which the present hook has a snapshot for.
-    let mut first = None;
-    for slot in 90..100 {
-        let cbor = signed_block(&h, CONWAY, slot, 1, Hash32::ZERO, |_| {}).await;
-        let block = h.decode(&cbor).unwrap();
-        if h.validate_strict(&block).await.is_ok() {
-            first = Some(cbor);
-            break;
-        }
-    }
-    let first = h.deliver(&first.expect("a won slot in 90..100")).await;
-    let tip = (first.slot().0, *first.hash());
-    assert_eq!(
-        h.ledger_tip_point().await,
-        Point::Specific(SlotNo(tip.0), tip.1),
-        "bootstrap"
-    );
-
-    let (honest, honest_blocks) = honest_chain(&h, tip).await;
-    let (forged, forged_block) = forged_chain(&h, tip);
-    assert!(
-        honest.len() as u64 > K,
-        "the honest chain offers more than k"
-    );
-    assert!(forged.len() > honest.len(), "the forged chain is denser");
-    // Control: block apply refuses the forger's first header, and for its
-    // signature, not for its shape, number, size, pool or leader value.
-    let forged_block = h.decode(&forged_block).unwrap();
-    let refused = h.validate_strict(&forged_block).await;
-    assert!(
-        matches!(
-            refused,
-            Err(dugite_consensus::ConsensusError::InvalidOperationalCert)
-        ),
-        "{refused:?}"
-    );
-
-    let mut lc = manager(&h, tip.0).await;
-    assert_eq!(lc.security_param, K);
-
-    // The Genesis governor on the same registry and ChainDB, in Syncing.
+/// The real governor on the registry and ChainDB of `lc`, in Syncing.
+async fn start_governor(h: &Harness, lc: &mut ConnectionLifecycleManager) -> Genesis {
     let marker = h.dir.path().join("caught_up.marker");
     let (event_tx, event_rx) = mpsc::channel(1024);
     let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(GsmSnapshot {
         state: GenesisSyncState::PreSyncing,
         loe_slot: Some(0),
     });
-    let (action_tx, mut actions) = mpsc::channel(8);
+    let (action_tx, actions) = mpsc::channel(8);
     let loe = Arc::new(arc_swap::ArcSwap::from_pointee(LoeState::Disabled));
     let governor = tokio::spawn(crate::gsm::run_gsm_actor(
         GsmConfig {
@@ -338,6 +336,51 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
         snapshot_rx.borrow().state == GenesisSyncState::Syncing
     })
     .await;
+    Genesis {
+        events: event_tx,
+        actions,
+        loe,
+        task: governor,
+    }
+}
+
+/// Every forged header would be refused and every honest one is accepted, before
+/// our ledger has any of their blocks.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis_mode() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+
+    let tip = late_tip(&mut h).await;
+
+    let (honest, honest_blocks) = honest_chain(&h, tip).await;
+    let (forged, forged_block) = forged_chain(&h, tip);
+    assert!(
+        honest.len() as u64 > K,
+        "the honest chain offers more than k"
+    );
+    assert!(forged.len() > honest.len(), "the forged chain is denser");
+    // Control: block apply refuses the forger's first header, and for its
+    // signature, not for its shape, number, size, pool or leader value.
+    let forged_block = h.decode(&forged_block).unwrap();
+    let refused = h.validate_strict(&forged_block).await;
+    assert!(
+        matches!(
+            refused,
+            Err(dugite_consensus::ConsensusError::InvalidOperationalCert)
+        ),
+        "{refused:?}"
+    );
+
+    let mut lc = manager(&h, tip.0).await;
+    assert_eq!(lc.security_param, K);
+
+    let Genesis {
+        events: event_tx,
+        mut actions,
+        loe,
+        task: governor,
+    } = start_governor(&h, &mut lc).await;
 
     let honest_addr: SocketAddr = "127.0.0.1:39801".parse().unwrap();
     let forger_addr: SocketAddr = "127.0.0.1:39802".parse().unwrap();
@@ -624,4 +667,140 @@ async fn a_header_from_the_future_ends_the_session() {
     assert_eq!(offer(&h, tip, 40_001, past).await, Ok(()), "control");
     let (_, future) = won(&h, CONWAY, 75, tip, WIRE_CONWAY).await;
     assert_eq!(offer(&h, tip, 40_002, future).await, Err(()));
+}
+
+/// A signed chain on `tip`: the second slot the pool wins, and one header past the
+/// forecast range and the Genesis window of `tip`.
+async fn thin_chain(h: &Harness, tip: (u64, Hash32), honest: &Served) -> Served {
+    let near = signed_block(h, CONWAY, honest[1].0, 2, tip.1, |_| {}).await;
+    let near = served(h, &near);
+    let parent = Hash32::from_bytes(near.1);
+    let far = signed_block(h, CONWAY, tip.0 + WINDOW + 5, 3, parent, |_| {}).await;
+    vec![near, served(h, &far)]
+}
+
+/// The next header of a peer lies past the forecast range, so it waits for our own
+/// chain. The density rule knows its slot all the same (`setLatestSlot` before
+/// `checkTime`, `Client.hs` L1503-1505; `hasBlockAfter`, `Genesis/Governor.hs`
+/// L401-413): the peer has one block in the window, a denser one is there, and the
+/// thin one is disconnected while it waits. Our own chain never moves here.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_density_rule_ends_a_thin_peer_whose_next_header_waits() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let (honest, _) = honest_chain(&h, tip).await;
+    assert!(honest.len() as u64 > K, "control: more than k");
+    let thin = thin_chain(&h, tip, &honest).await;
+    let (near, far) = (thin[0].0, thin[1].0);
+    assert!(near < tip.0 + WINDOW, "control: in the window");
+    let honest_last = honest.last().unwrap().0;
+
+    let mut lc = manager(&h, tip.0).await;
+    let mut genesis = start_governor(&h, &mut lc).await;
+    let honest_addr: SocketAddr = "127.0.0.1:39811".parse().unwrap();
+    let thin_addr: SocketAddr = "127.0.0.1:39812".parse().unwrap();
+    let registry = lc.peer_registry.clone();
+    let honest_session = start(&mut lc, honest_addr, tip, honest);
+    eventually("the dense chain is taken in", || {
+        registry.get(&honest_addr).is_some_and(|p| {
+            p.fragment_snapshot().head_slot()
+                == crate::genesis_peer_state::WithOrigin::At(honest_last)
+        })
+    })
+    .await;
+    let (thin_server, thin_task, thin_cancel) = start(&mut lc, thin_addr, tip, thin);
+    let mut thin_state = None;
+    eventually("the thin peer registers", || {
+        thin_state = registry.get(&thin_addr);
+        thin_state.is_some()
+    })
+    .await;
+
+    let evicted = tokio::time::timeout(Duration::from_secs(20), genesis.actions.recv())
+        .await
+        .expect("the density rule disconnects the thin peer");
+    assert!(
+        matches!(evicted, Some(GddAction::DisconnectPeer(addr)) if addr == thin_addr),
+        "the thin one, not the dense one"
+    );
+    // During the wait: the header is known by its slot, and is not a candidate.
+    let thin_state = thin_state.unwrap();
+    let at = crate::genesis_peer_state::WithOrigin::At;
+    assert_eq!(thin_state.latest_slot(), Some(at(far)));
+    assert_eq!(thin_state.fragment_snapshot().head_slot(), at(near));
+    assert!(!thin_task.is_finished(), "the session waits");
+    assert!(!honest_session.1.is_finished(), "nor did the other one end");
+    let refused = &h.node.metrics.header_check_refused_total;
+    assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+    // What the node does on that action ends the wait.
+    thin_cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), thin_task)
+        .await
+        .expect("the wait ends")
+        .unwrap();
+    thin_server.abort();
+    let (server, task, cancel) = honest_session;
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    server.abort();
+    genesis.task.abort();
+}
+
+/// The dynamo's next header waits for our own chain, which moves only as far as the
+/// jumpers' candidates let it. So the jumpers are sent to the header before it first
+/// (`jgOnRollForward`, `Client.hs` L1502).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_jumpers_jump_while_the_header_of_the_dynamo_waits() {
+    use crate::csj::{CsjInstruction, CsjRegistry};
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let (honest, _) = honest_chain(&h, tip).await;
+    let thin = thin_chain(&h, tip, &honest).await;
+    let near = (thin[0].0, thin[0].1);
+
+    let mut lc = manager(&h, tip.0).await;
+    // Only the header past the window is far enough on for a jump.
+    let csj = CsjRegistry::new(true, WINDOW);
+    lc.csj = Some(csj.clone());
+    let dynamo: SocketAddr = "127.0.0.1:39821".parse().unwrap();
+    let jumper: SocketAddr = "127.0.0.1:39822".parse().unwrap();
+    let pace = Arc::new(tokio::sync::Semaphore::new(0));
+    let (server, task, cancel) = start_paced(&mut lc, dynamo, tip, thin, pace.clone());
+    // `MsgRollBackward` alone gives a jump, to the intersection (L1617).
+    eventually("the intersection", || {
+        csj.fragment_head_slot(&dynamo) == Some(tip.0)
+    })
+    .await;
+    csj.register(
+        jumper,
+        false,
+        crate::genesis_peer_state::WithOrigin::At(tip.0),
+    );
+    assert!(matches!(
+        csj.next_instruction(&jumper),
+        CsjInstruction::Jump(jump) if jump.tip_point() == Some((tip.0, *tip.1.as_bytes()))
+    ));
+    pace.add_permits(1);
+    eventually("the first header", || {
+        csj.fragment_head_slot(&dynamo) == Some(near.0)
+    })
+    .await;
+    assert!(
+        matches!(csj.next_instruction(&jumper), CsjInstruction::Wait),
+        "control: too near for a jump"
+    );
+    pace.add_permits(1);
+    let mut last = None;
+    eventually("the jump", || {
+        if let CsjInstruction::Jump(jump) = csj.next_instruction(&jumper) {
+            last = jump.tip_point();
+        }
+        last == Some(near)
+    })
+    .await;
+    assert!(!task.is_finished(), "the session waits");
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    server.abort();
 }
