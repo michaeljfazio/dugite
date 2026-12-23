@@ -42,6 +42,11 @@ handler, since dugite is era-agnostic at the CLI surface. This makes dugite a
 strict superset: any cardano-cli-compatible script works unchanged, and
 existing dugite scripts using the flat form keep working too.
 
+A transaction is a Conway transaction whatever the prefix: `dugite-cli babbage transaction
+build-raw` also writes a `Tx ConwayEra` file. cardano-cli 11 makes Babbage
+transactions only with `compatible babbage transaction signed-transaction`, which dugite-cli does not
+have.
+
 ## Common Patterns
 
 ### Socket Path

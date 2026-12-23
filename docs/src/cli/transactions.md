@@ -49,6 +49,7 @@ the other has built.
 | `--tx-in-inline-datum-present` | The output that the `--tx-in` before it spends has its datum inline. Takes the place of `--tx-in-datum-file` |
 | `--tx-in-redeemer-file` | Redeemer of the `--tx-in` before it, a JSON file in the same schema |
 | `--tx-in-execution-units` | Execution units budget of the `--tx-in` before it, format `mem,steps`, or `(steps,mem)` as in cardano-cli |
+| `--protocol-params-file` | Protocol parameters, as `query protocol-parameters` writes them. A transaction with a Plutus script needs them for the hash over the cost models: from this file, or from the node with `--socket-path`. As in cardano-cli, a cost model is a list, or an object with the names of the parameters |
 | `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |

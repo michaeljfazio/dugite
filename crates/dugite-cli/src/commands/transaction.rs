@@ -7,7 +7,7 @@ use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
 use super::tx_file::{read_signature, write_envelope, TxFile};
 use super::tx_outs::{Datum, TxOut, TxOuts};
-use super::{key_file, script_data, tx_ins, vote_files};
+use super::{cost_models, key_file, script_data, tx_ins, vote_files};
 use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::credentials::Credential;
@@ -1118,45 +1118,6 @@ fn conway_datums_term(witnesses: &[ScriptWitness]) -> Vec<u8> {
     buf
 }
 
-/// The cost models of a protocol-parameters JSON document, as written by
-/// `query protocol-parameters` (`"costModels": {"PlutusV1": [..], ..}`).
-///
-/// A language that is absent stays `None`. Anything that is not a list of
-/// integers is an error rather than a silently empty model.
-pub(crate) fn cost_models_from_params_json(
-    params: &serde_json::Value,
-) -> Result<dugite_primitives::transaction::CostModels> {
-    let mut cm = dugite_primitives::transaction::CostModels::default();
-    let Some(models) = params.get("costModels") else {
-        return Ok(cm);
-    };
-    let models = models
-        .as_object()
-        .ok_or_else(|| anyhow::anyhow!("protocol parameters: costModels must be a JSON object"))?;
-    for (name, slot) in [
-        ("PlutusV1", &mut cm.plutus_v1),
-        ("PlutusV2", &mut cm.plutus_v2),
-        ("PlutusV3", &mut cm.plutus_v3),
-    ] {
-        let Some(v) = models.get(name) else { continue };
-        let list = v.as_array().ok_or_else(|| {
-            anyhow::anyhow!("protocol parameters: costModels.{name} must be a list of integers")
-        })?;
-        *slot = Some(
-            list.iter()
-                .map(|n| {
-                    n.as_i64().ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "protocol parameters: costModels.{name} holds a non-integer entry"
-                        )
-                    })
-                })
-                .collect::<Result<Vec<i64>>>()?,
-        );
-    }
-    Ok(cm)
-}
-
 /// Compute the `script_data_hash` (tx body field 11) for a set of Plutus
 /// witnesses, from the cost models of the protocol parameters.
 ///
@@ -1234,20 +1195,19 @@ pub(crate) fn compute_script_data_hash_offline(
     )))
 }
 
-/// Fetch the node's current protocol parameters (JSON) over N2C.
+/// The node's current protocol parameters, as JSON.
 async fn fetch_protocol_params_json(
     socket: &std::path::Path,
     network: &NodeNetwork,
-) -> Result<serde_json::Value> {
+) -> Result<String> {
     let mut client = connect_and_acquire(socket, network).await?;
-    let params = client
+    let parameters = client
         .query_protocol_params()
         .await
         .map_err(|e| anyhow::anyhow!("Protocol params query failed: {e}"))?;
     client.release().await.ok();
     client.done().await.ok();
-    serde_json::from_str(&params)
-        .map_err(|e| anyhow::anyhow!("Node returned unparseable protocol parameters: {e}"))
+    Ok(parameters)
 }
 
 /// Build the Plutus witness set CBOR for inclusion in the signed transaction.
@@ -1625,18 +1585,17 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     let script_data_hash = if script_witnesses.is_empty() {
         None
     } else {
-        let params: serde_json::Value = if let Some(file) = &protocol_params_file {
+        let (parameters, source) = if let Some(file) = &protocol_params_file {
             let text = std::fs::read_to_string(file).map_err(|e| {
                 anyhow::anyhow!(
                     "Cannot read --protocol-params-file '{}': {e}",
                     file.display()
                 )
             })?;
-            serde_json::from_str(&text).map_err(|e| {
-                anyhow::anyhow!("Invalid --protocol-params-file '{}': {e}", file.display())
-            })?
+            (text, file.display().to_string())
         } else if let Some(sock) = &socket_path {
-            fetch_protocol_params_json(sock, &network).await?
+            let text = fetch_protocol_params_json(sock, &network).await?;
+            (text, "the node's protocol parameters".to_string())
         } else {
             bail!(
                 "Transaction uses Plutus scripts but no protocol parameters were provided. \
@@ -1647,7 +1606,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         };
         compute_script_data_hash_offline(
             &script_witnesses,
-            &cost_models_from_params_json(&params)?,
+            &cost_models::from_parameters(&parameters).context(source)?,
         )?
     };
 
@@ -2704,17 +2663,6 @@ mod tests {
         cm.plutus_v2 = None;
         let err = compute_script_data_hash_offline(&[w], &cm).unwrap_err();
         assert!(err.to_string().contains("PlutusV2 cost model"), "{err}");
-    }
-
-    #[test]
-    fn test_cost_models_from_params_json() {
-        let params = serde_json::json!({"costModels": {"PlutusV1": [1, -2], "PlutusV3": [3]}});
-        let cm = cost_models_from_params_json(&params).unwrap();
-        assert_eq!(cm.plutus_v1, Some(vec![1, -2]));
-        assert_eq!(cm.plutus_v2, None);
-        assert_eq!(cm.plutus_v3, Some(vec![3]));
-        let bad = serde_json::json!({"costModels": {"PlutusV1": {"a": 1}}});
-        assert!(cost_models_from_params_json(&bad).is_err());
     }
 
     #[test]
