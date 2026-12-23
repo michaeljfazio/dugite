@@ -42,7 +42,8 @@ dugite-rpc = { path = "../crates/dugite-rpc" }
 #
 # The node's parse surface is reached instead by compiling the individual
 # source files into the targets that need them (`#[path]`), which works because
-# genesis.rs and topology.rs have no `crate::` references at all and
+# genesis.rs has no `crate::` references at all, topology.rs only one (see
+# fuzz_targets/topology_parse.rs), and
 # n2c_query/encoding.rs references only its sibling `types`. Same technique
 # dugite-node's own lib.rs uses. See fuzz_targets/genesis_parse.rs.
 serde_json = { version = "1", features = ["raw_value"] }

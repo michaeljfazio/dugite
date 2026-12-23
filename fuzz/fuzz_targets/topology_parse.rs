@@ -10,8 +10,8 @@
 //! - the parser never panics on arbitrary input
 //! - none of the accessors panic on a topology that deserialised — including
 //!   `effective_hot_valency` / `effective_warm_valency`, which do arithmetic
-//!   on attacker-controlled counts, and `ledger_peers_enabled`, which compares
-//!   `useLedgerAfterSlot` against the current slot
+//!   on attacker-controlled counts, and `ledger_peers_available`, which compares
+//!   `useLedgerAfterSlot` against a slot
 //!
 //! Seeded from every network's real topology JSON.
 //!
@@ -20,7 +20,8 @@
 #![no_main]
 
 // Compiled in directly rather than via the `dugite-node` crate — see the note
-// in genesis_parse.rs. `topology.rs` has no `crate::` references.
+// in genesis_parse.rs. The one item `topology.rs` takes from `crate::` is
+// `ledger_peers::UseLedgerPeers`, in a file of its own that is included below.
 // These files are `pub` in dugite-node, but inside a fuzz binary they are a
 // private module, so every item this target does not call trips dead_code.
 // That is an artefact of the inclusion, not a finding.
@@ -28,6 +29,10 @@
 #[path = "../../crates/dugite-node/src/topology.rs"]
 mod topology;
 
+#[path = "../../crates/dugite-node/src/ledger_peers/use_ledger_peers.rs"]
+mod ledger_peers;
+
+use ledger_peers::UseLedgerPeers;
 use libfuzzer_sys::fuzz_target;
 use topology::Topology;
 
@@ -54,7 +59,9 @@ fuzz_target!(|data: &[u8]| {
     // Every accessor the node calls on a freshly-loaded topology.
     let _ = topology.all_peers();
     let _ = topology.detailed_peers();
-    let _ = topology.ledger_peers_enabled(slot);
+    let _ = UseLedgerPeers::from_topology(topology.use_ledger_after_slot)
+        .ledger_peers_available(Some(slot));
+    topology.log_notices(slot & 1 == 0, slot & 2 == 0);
     let _ = topology.has_bootstrap_peers();
     let _ = topology.has_trustable_peers();
 

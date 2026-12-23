@@ -1,6 +1,6 @@
 //! Big ledger peers through the node's real machinery: a node started by
-//! `Node::run` (its startup snapshot checks, its peer manager), its ordinary
-//! ledger-peer pass and the governor's big-ledger-peer step against the
+//! `Node::run` (its startup snapshot checks, its peer manager), and the governor's
+//! steps for root peers and big ledger peers against the
 //! node's own ledger and LedgerSeq, with cardano-node 11.2.4's mainnet
 //! `useLedgerAfterSlot` and peer-snapshot slot.
 //!
@@ -64,7 +64,8 @@ const LEDGER_BIG_POOLS: usize = 55;
 const OLD_TIP_AGE_SECS: u64 = 200_000;
 /// The governor's tick (`Node::run`).
 const TICK: Duration = Duration::from_secs(2);
-/// The ledger-peer pass runs every 300 s (`Node::run`), first at 300 s.
+/// Ordinary ledger peers are asked for every 300 s here. (`Node::run` looks at each
+/// tick.)
 const PASS_TICKS: usize = 150;
 /// 100 minutes of ticks: twenty passes, six bulk-sync hot churns (every
 /// 900 s), ten warm churns (every 600 s), and every 300 s demotion cooldown
@@ -152,8 +153,8 @@ fn topology_with(
 // ── The machinery under test ─────────────────────────────────────────────────
 
 /// The node's ledger-peer machinery: the ledger-peers worker `Node::run`
-/// builds (from the snapshot its startup checks accepted), the ordinary
-/// ledger-peer pass and the governor's big-ledger-peer step.
+/// builds (from the snapshot its startup checks accepted), and the governor's
+/// steps for root peers and big ledger peers.
 struct Machinery {
     worker: Arc<tokio::sync::Mutex<crate::ledger_peers::LedgerPeersWorker>>,
 }
@@ -194,27 +195,34 @@ impl Machinery {
         }
     }
 
-    /// One discovery round at `now`: the 300 s pass, then one governor tick.
+    /// One round at `now`: the governor asks for big ledger peers first, then for
+    /// root peers (ouroboros-network 2.1.1.0 `Governor.hs` L698-703).
     async fn discover(&self, h: &Harness, now: Instant, target_known: usize) {
-        self.pass(h).await;
         self.tick(h, now, target_known).await;
+        self.pass(h, now).await;
     }
 
-    /// The 300 s ledger-peer pass, with the deadline root-peer target.
-    async fn pass(&self, h: &Harness) {
-        self.pass_with(h, h.node.config.target_number_of_root_peers)
+    /// The governor tick's root-peer step (its request awaited), with the deadline
+    /// root-peer target.
+    async fn pass(&self, h: &Harness, now: Instant) {
+        self.pass_with(h, now, h.node.config.target_number_of_root_peers)
             .await;
     }
 
-    /// The 300 s ledger-peer pass with a root-peer target.
-    async fn pass_with(&self, h: &Harness, root_target: usize) {
-        super::ledger_peer_discovery_pass(
-            &h.node.ledger_state,
-            &h.node.topology,
+    /// The root-peer step with a root-peer target.
+    async fn pass_with(&self, h: &Harness, now: Instant, root_target: usize) {
+        if let Some(task) = super::public_root_peer_step(
             &h.node.peer_manager,
+            &self.worker,
+            &h.node.ledger_seq,
+            now,
             root_target,
+            super::public_root_access_points(&h.node.topology),
         )
-        .await;
+        .await
+        {
+            task.await.expect("the request task");
+        }
     }
 
     /// The governor tick's big-ledger-peer step (its request awaited), with
@@ -250,9 +258,9 @@ impl Machinery {
         }
     }
 
-    /// The ordinary pass under the sync targets (root-peer target 0).
-    async fn sync_pass(&self, h: &Harness) {
-        self.pass_with(h, h.node.config.sync_target_number_of_root_peers)
+    /// The root-peer step under the sync targets (root-peer target 0).
+    async fn sync_pass(&self, h: &Harness, now: Instant) {
+        self.pass_with(h, now, h.node.config.sync_target_number_of_root_peers)
             .await;
     }
 
@@ -712,10 +720,10 @@ async fn restart_too_old_reaches_five_hot_big_ledger_peers(h: &Harness, m: &Mach
     let mut demotions = 0usize;
     let mut clamped_ticks = 0usize;
     for tick in 0..GOVERNOR_TICKS {
-        if tick > 0 && tick % PASS_TICKS == 0 {
-            m.sync_pass(h).await;
-        }
         let now = t0 + TICK * tick as u32;
+        if tick > 0 && tick % PASS_TICKS == 0 {
+            m.sync_pass(h, now).await;
+        }
         // Node::run's order: the trusted-only clamp from the GSM state,
         // on the peer manager and the governor, then the actions.
         let clamp = {
@@ -1644,24 +1652,87 @@ fn a_big_ledger_peer_being_promoted_is_not_forgotten_in_the_same_tick() {
 /// cardano-node's Genesis sync targets ask for no root peers
 /// (`defaultSyncTargets`: `targetNumberOfRootPeers = 0`), so a syncing
 /// Genesis node requests no ordinary ledger peer that could claim a big
-/// pool's relay first. The pass under the sync root-peer target adds
-/// nothing; under the deadline one it adds the ledger's relays.
+/// pool's relay first. Under the deadline target it requests them, from the
+/// source that the immutable tip decides.
 #[test]
 fn a_syncing_genesis_node_takes_no_ordinary_ledger_peers() {
     with_hang_guard("blp_sync_pass", || async {
-        let (h, m) = relay(USE_LEDGER_AFTER + 1000, USE_LEDGER_AFTER + 1000).await;
-        assert_eq!(h.node.config.sync_target_number_of_root_peers, 0);
-        let known = |pm: &NodePeerManager| {
-            ledger_relays()
-                .iter()
-                .filter(|a| pm.inner.get_peer(a).is_some())
-                .count()
+        for (slot, relays) in [
+            (USE_LEDGER_AFTER + 1000, snapshot_relays()),
+            (SNAPSHOT_SLOT + 1000, ledger_relays()),
+        ] {
+            let (h, m) = relay(slot, slot).await;
+            assert_eq!(h.node.config.sync_target_number_of_root_peers, 0);
+            let t0 = Instant::now();
+            m.sync_pass(&h, t0).await;
+            assert!(ordinary(&h).await.is_empty());
+            m.pass(&h, t0).await;
+            let known = ordinary(&h).await;
+            assert!(!known.is_empty());
+            assert!(known.iter().all(|a| relays.contains(a)), "{known:?}");
+            assert!(h
+                .node
+                .peer_manager
+                .read()
+                .await
+                .big_ledger_peers()
+                .is_empty());
+        }
+    });
+}
+
+/// The ordinary ledger peers the node knows.
+async fn ordinary(h: &Harness) -> HashSet<SocketAddr> {
+    let pm = h.node.peer_manager.read().await;
+    pm.inner
+        .known_peers()
+        .filter(|(a, p)| {
+            p.source == dugite_network::peer::manager::PeerSource::Ledger
+                && !pm.big_ledger_peers().contains(*a)
+        })
+        .map(|(a, _)| *a)
+        .collect()
+}
+
+/// `RootPeers.belowTarget`: the node asks for as many ledger peers as it lacks root
+/// peers, big ledger peers counted, and stops at the target. An answer with nothing
+/// new makes it wait longer each time.
+#[test]
+fn ordinary_ledger_peers_are_requested_up_to_the_root_peer_target() {
+    with_hang_guard("root_peer_target", || async {
+        let slot = SNAPSHOT_SLOT + 1000;
+        let (h, m) = relay(slot, slot).await;
+        let t0 = Instant::now();
+        m.tick(&h, t0, 10).await;
+        let big = h.node.peer_manager.read().await.big_ledger_peers().len();
+        assert!((1..=10).contains(&big), "{big}");
+        // The public root is a root peer too.
+        let target = big + 1 + 20;
+        let due = |now| {
+            let pm = h.node.peer_manager.clone();
+            async move { pm.read().await.public_root_request_due(now, target) }
         };
-        m.pass_with(&h, h.node.config.sync_target_number_of_root_peers)
-            .await;
-        assert_eq!(known(&*h.node.peer_manager.read().await), 0);
-        m.pass(&h).await;
-        assert!(known(&*h.node.peer_manager.read().await) > 0);
+        assert_eq!(due(t0).await, Some(20));
+        // Each request comes 5 s after the last one's answer.
+        for round in 0..40 {
+            m.pass_with(&h, t0 + Duration::from_secs(300 * round), target)
+                .await;
+            assert!(ordinary(&h).await.len() <= 20);
+        }
+        assert_eq!(ordinary(&h).await.len(), 20);
+        let later = t0 + Duration::from_secs(300 * 100);
+        assert_eq!(due(later).await, None, "at the target");
+
+        // A target that the 60 pools cannot fill.
+        for round in 100..200 {
+            m.pass_with(&h, t0 + Duration::from_secs(300 * round), 1000)
+                .await;
+        }
+        let pm = h.node.peer_manager.read().await;
+        let last = t0 + Duration::from_secs(300 * 199);
+        let at = |secs| pm.public_root_request_due(last + Duration::from_secs(secs), 1000);
+        assert_eq!(at(255), None, "backed off: 2^8 s");
+        assert!(at(290).is_some());
     });
 }
 
