@@ -1,14 +1,14 @@
 #![allow(dead_code)] // Internal crate — methods may be used by future features
 //! `dugite-lsm` — A pure Rust LSM-tree engine.
 //!
-//! Drop-in replacement for `cardano-lsm` with additional features:
-//! - **Write-ahead log (WAL)** for crash recovery (no data loss on ungraceful shutdown)
+//! - **Snapshots are the only durable state**, as in Haskell's lsm-tree: there is no
+//!   write-ahead log, and a crash loses what was written since the last flush
 //! - **Lazy levelling compaction** (T=4 size ratio, matching Haskell lsm-tree)
 //! - **Blocked bloom filters** (cache-line aligned, ~1% FPR at 10 bits/key)
 //! - **Fence pointer indexes** for binary search over SSTable pages
 //! - **LRU block cache** for SSTable page caching
 //! - **Persistent snapshots** via hard links (zero-copy)
-//! - **CRC32 checksums** on WAL entries and SSTable pages
+//! - **CRC32 checksums** on SSTable pages
 //! - **Exclusive session lock** to prevent concurrent access corruption
 //!
 //! ## Quick start
@@ -50,7 +50,6 @@ pub(crate) mod sstable;
 pub mod timing;
 pub(crate) mod tree;
 pub(crate) mod value;
-pub(crate) mod wal;
 
 // Re-export public API types
 pub use config::LsmConfig;

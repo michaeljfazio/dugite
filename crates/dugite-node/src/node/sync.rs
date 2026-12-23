@@ -1874,7 +1874,6 @@ impl Node {
             {
                 let mut ls = ledger_state.blocking_write();
                 ls.utxo.utxo_set.set_indexing_enabled(false);
-                ls.utxo.utxo_set.set_wal_enabled(false); // WAL disabled during replay for speed
                 ls.epochs.needs_stake_rebuild = false;
             }
 
@@ -2049,7 +2048,6 @@ impl Node {
             if let Err(e) = &result {
                 if e.downcast_ref::<ChunkReplayHalt>().is_some() {
                     let mut ls = ledger_state.blocking_write();
-                    ls.utxo.utxo_set.set_wal_enabled(true);
                     ls.utxo.utxo_set.set_indexing_enabled(true);
                     return (result, counts);
                 }
@@ -2063,7 +2061,6 @@ impl Node {
                 .is_err_and(|e| e.to_string() == REPLAY_SHUTDOWN);
             if stopped {
                 let mut ls = ledger_state.blocking_write();
-                ls.utxo.utxo_set.set_wal_enabled(true);
                 ls.utxo.utxo_set.set_indexing_enabled(true);
                 if counts.applied == 0 {
                     return (result, counts);
@@ -2071,7 +2068,6 @@ impl Node {
             } else {
                 // Re-enable address indexing and rebuild the index
                 let mut ls = ledger_state.blocking_write();
-                ls.utxo.utxo_set.set_wal_enabled(true); // Re-enable WAL after replay
                 ls.utxo.utxo_set.set_indexing_enabled(true);
                 info!("Post-replay: rebuilding address index");
                 ls.utxo.utxo_set.rebuild_address_index();
@@ -2091,7 +2087,7 @@ impl Node {
                 debug!("Rebuilt address index, stake distribution, and snapshot pool stakes after chunk replay");
             }
 
-            // Save final snapshot (write lock to flush UTxO store — no WAL)
+            // Save final snapshot (write lock to flush UTxO store)
             {
                 let mut ls = ledger_state.blocking_write();
                 info!("Post-replay: saving ledger and UTxO store snapshots");
@@ -2206,7 +2202,6 @@ impl Node {
         let (start_slot, end_slot) = {
             let mut ls = self.ledger_state.write().await;
             ls.utxo.utxo_set.set_indexing_enabled(false);
-            ls.utxo.utxo_set.set_wal_enabled(false); // WAL disabled during replay for speed
             ls.epochs.needs_stake_rebuild = false;
             let start = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
             let end = db_tip.point.slot().map(|s| s.0).unwrap_or(0);
@@ -2332,7 +2327,6 @@ impl Node {
                 // snapshot within k blocks of the tip is no start point, so the next
                 // start would pass it over.
                 let mut ls = self.ledger_state.write().await;
-                ls.utxo.utxo_set.set_wal_enabled(true);
                 ls.utxo.utxo_set.set_indexing_enabled(true);
                 if replayed > 0 && !validating_volatile {
                     if let Err(e) = super::epoch::save_snapshot_files(&mut ls, &self.database_path)
@@ -2704,10 +2698,9 @@ impl Node {
             self.metrics.set_epoch(ls.epoch.0);
         }
 
-        // Re-enable WAL and address indexing after replay
+        // Re-enable address indexing after replay
         {
             let mut ls = self.ledger_state.write().await;
-            ls.utxo.utxo_set.set_wal_enabled(true);
             ls.utxo.utxo_set.set_indexing_enabled(true);
             ls.utxo.utxo_set.rebuild_address_index();
             // Rebuild stake distribution from the full UTxO set to correct any
@@ -2727,7 +2720,7 @@ impl Node {
             debug!("Rebuilt address index, stake distribution, and snapshot pool stakes after LSM replay");
         }
 
-        // Save final snapshot after replay (write lock to flush UTxO store — no WAL)
+        // Save final snapshot after replay (write lock to flush UTxO store)
         {
             let mut ls = self.ledger_state.write().await;
             if let Some(reason) = self.ledger_halted() {

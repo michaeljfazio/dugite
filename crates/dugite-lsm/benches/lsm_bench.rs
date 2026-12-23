@@ -73,7 +73,6 @@ fn bench_config() -> LsmConfig {
 
 fn open_populated(path: &std::path::Path, count: usize, seq: bool) -> LsmTree {
     let mut tree = LsmTree::open(path, bench_config()).unwrap();
-    tree.set_wal_enabled(false); // bulk-load semantics for setup
     for i in 0..count {
         let k = if seq {
             make_seq_key(i as u64)
@@ -83,7 +82,6 @@ fn open_populated(path: &std::path::Path, count: usize, seq: bool) -> LsmTree {
         tree.insert(&k, &make_value(i as u64)).unwrap();
     }
     tree.flush().unwrap();
-    tree.set_wal_enabled(true);
     tree
 }
 
@@ -100,8 +98,7 @@ fn bench_insert_random(c: &mut Criterion) {
         b.iter_batched(
             || {
                 let dir = tempfile::tempdir().unwrap();
-                let mut tree = LsmTree::open(dir.path(), bench_config()).unwrap();
-                tree.set_wal_enabled(false);
+                let tree = LsmTree::open(dir.path(), bench_config()).unwrap();
                 (dir, tree)
             },
             |(_dir, mut tree)| {
@@ -274,7 +271,6 @@ fn bench_blocks(c: &mut Criterion) {
             ..bench_config()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
-        tree.set_wal_enabled(false);
         for i in 0..1_000_000 {
             tree.insert(&make_key(i), &make_value(i)).unwrap();
         }

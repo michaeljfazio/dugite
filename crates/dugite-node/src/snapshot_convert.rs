@@ -171,7 +171,7 @@ pub fn convert_snapshot(
                 }
             };
             // Flush the memtable to a consistent on-disk snapshot so the target
-            // node finds the UTxO on startup (cardano-lsm has no WAL). Named
+            // node finds the UTxO on startup. Named
             // for the tip's slot and labelled with the tip, so startup pairs it
             // with the ledger snapshot.
             store
@@ -407,7 +407,7 @@ mod tests {
     /// byte-identical afterwards, even when its live store has moved on past the
     /// snapshot being read. Before, the source open replaced the live store's
     /// state with the snapshot's (restore marker, `active/` wiped and relinked,
-    /// WAL cleared, manifest rewritten).
+    /// manifest rewritten).
     #[test]
     fn converting_an_lsm_source_leaves_the_source_database_byte_identical() {
         let tmp = tempfile::tempdir().unwrap();

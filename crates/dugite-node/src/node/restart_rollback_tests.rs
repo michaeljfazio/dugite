@@ -126,6 +126,7 @@ pub(super) async fn graceful_stop(h: &Harness) {
 /// `Node::new` on a copy of the database as the stopped (or killed) node left
 /// it, then the startup replay, as `run` does.
 async fn restart(h: Harness, storage: &dugite_storage::StorageConfig) -> Harness {
+    super::utxo_pairing_tests::flush_store(&h.node).await;
     let image = tempfile::tempdir().expect("tempdir");
     copy_crash_image(h.dir.path(), image.path());
     drop(h);

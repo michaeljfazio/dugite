@@ -11,7 +11,7 @@ crate has a focused responsibility and well-defined dependencies.
 | `dugite-primitives` | Core types: hashes, blocks, transactions, addresses, values, protocol parameters (Byron through Conway, plus the in-progress Dijkstra era) |
 | `dugite-crypto` | Ed25519 keys, VRF, KES, text envelope format |
 | `dugite-serialization` | In-house multi-era CBOR encoding/decoding for Cardano wire format |
-| `dugite-lsm` | Pure Rust LSM-tree engine with WAL, compaction, bloom filters, and snapshots — standalone, no dependency on any other workspace crate |
+| `dugite-lsm` | Pure Rust LSM-tree engine with compaction, bloom filters, and snapshots — standalone, no dependency on any other workspace crate |
 | `dugite-network` | Ouroboros mini-protocols (ChainSync, BlockFetch, TxSubmission, KeepAlive, PeerSharing), N2N client/server, N2C server, peer manager |
 | `dugite-consensus` | Ouroboros Praos, chain selection, epoch transitions, slot leader checks |
 | `dugite-ledger` | UTxO set (LSM-backed via UTxO-HD), transaction validation, ledger state, certificate processing, native script evaluation, reward calculation |

@@ -1,6 +1,6 @@
 //! Core LsmTree implementation wiring all components together.
 //!
-//! Orchestrates: memtable → WAL → flush → runs → compaction → snapshots.
+//! Orchestrates: memtable → flush → runs → compaction → snapshots.
 //!
 //! ## Thread safety
 //!
@@ -28,7 +28,6 @@ use crate::run::{run_file_id, sync_dir, Run};
 use crate::session_lock::SessionLock;
 use crate::snapshot::{self, SnapshotMetadata};
 use crate::value::Value;
-use crate::wal::{self, WalOp, WalWriter};
 
 /// Where a test simulates a process crash inside `open_snapshot`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,7 +37,6 @@ enum SnapCrash {
     AfterMarker,
     MidWipe,
     AfterRestore,
-    AfterWalClear,
     AfterManifest,
 }
 
@@ -71,6 +69,35 @@ const MANIFEST_TMP_FILE: &str = "MANIFEST.tmp";
 /// Present while an `open_snapshot` restore is in progress.
 const RESTORE_MARKER_FILE: &str = "RESTORE-IN-PROGRESS";
 
+/// Where earlier versions kept a write-ahead log.
+const OLD_LOG_DIR: &str = "wal";
+
+/// Delete the write-ahead log that an earlier version left in the store. It is
+/// never read, so one that cannot be deleted only takes up space.
+fn remove_old_log(db_path: &Path) {
+    let dir = db_path.join(OLD_LOG_DIR);
+    match fs::remove_dir_all(&dir) {
+        Ok(()) => tracing::info!(
+            path = %dir.display(),
+            "Deleted the write-ahead log of an earlier version; it is not read"
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(
+            path = %dir.display(),
+            "The write-ahead log of an earlier version cannot be deleted; it is not read: {e}"
+        ),
+    }
+}
+
+/// The length of a key is a `u16` in the runs.
+fn check_key_len(key: &Key) -> Result<()> {
+    let (size, max) = (key.len(), u16::MAX as usize);
+    if size > max {
+        return Err(Error::KeyTooLarge { size, max });
+    }
+    Ok(())
+}
+
 /// Write the restore marker durably.
 fn write_restore_marker(db_path: &Path, fsync: bool) -> Result<()> {
     let f = fs::File::create(db_path.join(RESTORE_MARKER_FILE))?;
@@ -93,11 +120,16 @@ fn remove_restore_marker(db_path: &Path, fsync: bool) -> Result<()> {
 /// An LSM-tree database.
 ///
 /// Provides a key-value store with:
-/// - O(1) writes (append to memtable + WAL)
+/// - Writes to a memtable only
 /// - O(log N) reads (memtable + bloom/fence/page lookup)
-/// - Crash recovery via WAL
 /// - Persistent snapshots via hard links
 /// - Bounded write amplification via lazy levelling compaction
+///
+/// There is no write-ahead log, as in Haskell's lsm-tree, whose tables are lost
+/// when they are closed unless a snapshot was saved. After a crash a store
+/// opens as its last flush left it, which can be any time before the crash.
+/// Only a snapshot is a state of the caller's choice: whoever needs one after a
+/// crash saves it and restores it.
 pub struct LsmTree {
     /// Database root directory.
     db_path: PathBuf,
@@ -107,8 +139,6 @@ pub struct LsmTree {
     config: LsmConfig,
     /// In-memory sorted write buffer.
     memtable: MemTable,
-    /// Write-ahead log writer.
-    wal: WalWriter,
     /// On-disk sorted runs, keyed by run ID.
     runs: HashMap<u64, Arc<Run>>,
     /// Level structure (which runs at which level).
@@ -125,8 +155,8 @@ pub struct LsmTree {
     /// Opened with [`LsmTree::open_snapshot_read_only`]: every write is refused
     /// and nothing under the store directory is created or changed.
     read_only: bool,
-    /// An in-place restore has begun and has not finished: the memtable, the
-    /// runs and the WAL are of neither state. Every read and write fails with
+    /// An in-place restore has begun and has not finished: the memtable and
+    /// the runs are of neither state. Every read and write fails with
     /// [`Error::RestoreInProgress`] until a restore succeeds.
     restoring: bool,
     /// Test-only: simulate a process crash at this point of a compaction.
@@ -163,7 +193,7 @@ enum CrashPoint {
     AfterManifest,
     /// A flush wrote its run, but the manifest does not name it yet.
     FlushBeforeManifest,
-    /// A flush saved the manifest naming its run; the WAL is not yet cleared.
+    /// A flush saved the manifest naming its run and did nothing more.
     FlushAfterManifest,
 }
 
@@ -175,8 +205,6 @@ impl LsmTree {
 
         let active_dir = db_path.join("active");
         fs::create_dir_all(&active_dir)?;
-
-        let wal_dir = db_path.join("wal");
 
         // Acquire exclusive lock
         let lock = SessionLock::acquire(&db_path)?;
@@ -197,19 +225,7 @@ impl LsmTree {
         // compaction that died before its manifest was saved, or the inputs
         // of one that died before they were deleted.
         remove_orphan_runs(&active_dir, &named_run_ids)?;
-
-        // Replay WAL to recover memtable
-        let mut memtable = MemTable::new();
-        let wal_ops = wal::replay_wal(&wal_dir)?;
-        for op in wal_ops {
-            match op {
-                WalOp::Insert(key, value) => memtable.insert(key, value),
-                WalOp::Delete(key) => memtable.delete(key),
-            }
-        }
-
-        // Start WAL writer
-        let wal = WalWriter::new(&wal_dir, config.wal_segment_size, config.wal_enabled)?;
+        remove_old_log(&db_path);
 
         // Ensure at least one level exists
         if levels.is_empty() {
@@ -222,8 +238,7 @@ impl LsmTree {
             db_path,
             active_dir,
             config,
-            memtable,
-            wal,
+            memtable: MemTable::new(),
             runs,
             levels,
             next_run_id,
@@ -251,20 +266,19 @@ impl LsmTree {
     /// The snapshot's runs are restored to the active directory, and the tree
     /// is opened with the state captured at snapshot time.
     ///
-    /// The restored state also becomes the store's durable state: the WAL is
-    /// cleared (its ops belong to the state this replaces) and a manifest
+    /// The restored state also becomes the store's durable state: a manifest
     /// naming exactly the restored runs is saved, so a later plain
     /// [`LsmTree::open`] reads the snapshot's state.
     ///
     /// The replacement is not one atomic step, so it is bracketed by a
     /// durable marker file. The snapshot is validated first; then the marker
     /// is written (file and directory fsynced) BEFORE anything is wiped, and
-    /// removed only after the new manifest and the WAL clear are durable.
+    /// removed only after the new manifest is durable.
     /// While the marker exists a plain `open` fails with
     /// [`Error::RestoreInProgress`]: a crash part-way leaves a store that is
-    /// neither the old state nor the snapshot's (restored runs under the old
-    /// WAL, the old manifest over an emptied `active/`), and no check of the
-    /// manifest alone can tell. Calling `open_snapshot` again completes it.
+    /// neither the old state nor the snapshot's (the old manifest over an
+    /// emptied `active/`, or over some of the restored runs), and no check of
+    /// the manifest alone can tell. Calling `open_snapshot` again completes it.
     ///
     /// `next_run_id` never moves back below the replaced state's, so an id
     /// the old state used is not handed out again.
@@ -344,16 +358,13 @@ impl LsmTree {
         }
         snap_crash_point(SnapCrash::AfterRestore)?;
 
-        let wal_dir = db_path.join("wal");
-        let wal = WalWriter::new(&wal_dir, config.wal_segment_size, config.wal_enabled)?;
         let cache = Mutex::new(BlockCache::new(config.cache_capacity()));
 
-        let mut tree = LsmTree {
+        let tree = LsmTree {
             db_path,
             active_dir,
             config,
             memtable: MemTable::new(),
-            wal,
             runs,
             levels,
             next_run_id,
@@ -368,21 +379,17 @@ impl LsmTree {
             hold_compaction: None,
         };
 
-        // Make the restored state the durable one. The WAL goes first (its
-        // ops belong to the state being replaced), and its deletes are made
-        // durable before the manifest: a segment that survived a power loss
-        // would replay over the snapshot's runs.
-        tree.wal.clear()?;
+        // Make the restored state the durable one: the runs' names first, then
+        // the manifest that names them.
         if tree.config.fsync {
-            tree.wal.sync_dir()?;
             sync_dir(&tree.active_dir)?;
         }
-        snap_crash_point(SnapCrash::AfterWalClear)?;
         tree.save_manifest()?;
         snap_crash_point(SnapCrash::AfterManifest)?;
 
         // Only now is the restore complete.
         remove_restore_marker(&tree.db_path, tree.config.fsync)?;
+        remove_old_log(&tree.db_path);
         Ok(tree)
     }
 
@@ -412,11 +419,7 @@ impl LsmTree {
         let snapshots_dir = snapshot::snapshot_dir(&db_path);
         let lock = SessionLock::acquire_existing(&db_path)?;
 
-        // WAL off: a disabled writer touches nothing on disk.
-        let config = LsmConfig {
-            wal_enabled: false,
-            ..LsmConfig::default()
-        };
+        let config = LsmConfig::default();
         let (metadata, _) = validate_snapshot(&snapshots_dir, name, config.page_size)?;
         let snap_dir = snapshots_dir.join(name);
 
@@ -439,14 +442,12 @@ impl LsmTree {
             levels.push(Level::new(0));
         }
 
-        let wal = WalWriter::new(&db_path.join("wal"), config.wal_segment_size, false)?;
         let cache = Mutex::new(BlockCache::new(config.cache_capacity()));
         Ok(LsmTree {
             active_dir: db_path.join("active"),
             db_path,
             config,
             memtable: MemTable::new(),
-            wal,
             runs,
             levels,
             next_run_id: metadata.next_run_id,
@@ -522,28 +523,25 @@ impl LsmTree {
     /// Insert a key-value pair.
     ///
     /// A memtable that has reached the configured size is flushed to disk
-    /// first. The write is then logged to the WAL and applied to the memtable.
-    /// On an error the write has not happened.
+    /// first. The write is then applied to the memtable: a crash before the next
+    /// flush loses it. On an error the write has not happened.
     pub fn insert(&mut self, key: &Key, value: &Value) -> Result<()> {
         self.check_writable()?;
+        check_key_len(key)?;
         self.flush_if_full()?;
-        // WAL first (crash safety)
-        self.wal.log_insert(key, value)?;
-
-        // Apply to memtable
         self.memtable.insert(key.clone(), value.clone());
         Ok(())
     }
 
     /// Delete a key (write a tombstone).
     ///
-    /// The tombstone is logged to the WAL and applied to the memtable.
-    /// Tombstones are cleaned up during compaction at the last level. As with
-    /// [`LsmTree::insert`], on an error the delete has not happened.
+    /// The tombstone is applied to the memtable. Tombstones are cleaned up during
+    /// compaction at the last level. As with [`LsmTree::insert`], on an error the
+    /// delete has not happened.
     pub fn delete(&mut self, key: &Key) -> Result<()> {
         self.check_writable()?;
+        check_key_len(key)?;
         self.flush_if_full()?;
-        self.wal.log_delete(key)?;
         self.memtable.delete(key.clone());
         Ok(())
     }
@@ -611,13 +609,12 @@ impl LsmTree {
     /// open: calling `open_snapshot` on the same path would fail with a lock
     /// conflict because the process already owns the lock file.
     ///
-    /// The result survives a process crash: the manifest names the
-    /// snapshot's runs and the WAL is empty, so the next open comes up at the
-    /// snapshot too. The steps are ordered so that every manifest on disk
-    /// names run files that exist. A crash part-way leaves the tree at its
-    /// old runs or at the snapshot's, possibly without the discarded
-    /// memtable's ops, and a repeated restore completes it. Nothing here is
-    /// fsynced, so a power loss can still lose or reorder these writes.
+    /// The result survives a process crash: the manifest names the snapshot's
+    /// runs, so the next open comes up at the snapshot too. The steps are
+    /// ordered so that every manifest on disk names run files that exist. A
+    /// crash part-way leaves the tree at its old runs or at the snapshot's, and
+    /// a repeated restore completes it. The links are not fsynced, so a power
+    /// loss can still lose or reorder these writes.
     ///
     /// The snapshot is validated first, and an error there has changed
     /// nothing. After an error in a later step the tree is of neither state:
@@ -628,10 +625,9 @@ impl LsmTree {
     ///   1. Discard the memtable.
     ///   2. Link the snapshot's run files into active/, replacing (by rename)
     ///      any same-id file that is not already the snapshot's.
-    ///   3. Delete the WAL segments: their ops belong to the discarded state.
-    ///   4. Save a manifest that names the snapshot's runs.
-    ///   5. Delete the run files that only the old state used.
-    ///   6. Clear the block cache.
+    ///   3. Save a manifest that names the snapshot's runs.
+    ///   4. Delete the run files that only the old state used.
+    ///   5. Clear the block cache.
     ///
     /// `next_run_id` never moves back, so a run written later cannot reuse
     /// the id of a run file that still exists somewhere.
@@ -689,7 +685,6 @@ impl LsmTree {
         self.runs = runs;
         self.next_run_id = self.next_run_id.max(metadata.next_run_id);
 
-        self.wal.clear()?;
         self.save_manifest()?;
 
         for run_id in old_ids {
@@ -718,12 +713,8 @@ impl LsmTree {
     ///
     /// On an error nothing of the batch has been applied.
     ///
-    /// Writes a single WAL entry per batch (or no WAL entry when WAL is
-    /// disabled), applies all operations to the memtable, and checks the
-    /// flush threshold exactly once, before anything is written.  Compared with N individual `insert` /
-    /// `delete` calls this eliminates N-1 redundant WAL flushes and N-1
-    /// redundant flush-threshold checks — the dominant overhead during block
-    /// replay.
+    /// The flush threshold is checked once, before anything is written, so the
+    /// operations of a batch always reach the disk in the same flush.
     ///
     /// Operations are applied in the order supplied:
     ///   1. All inserts (new UTxO outputs)
@@ -735,19 +726,11 @@ impl LsmTree {
     /// is safer against any future optimisation that reorders within a batch.
     pub fn apply_batch(&mut self, inserts: &[(Key, Value)], deletes: &[Key]) -> Result<()> {
         self.check_writable()?;
+        for key in inserts.iter().map(|(key, _)| key).chain(deletes) {
+            check_key_len(key)?;
+        }
         self.flush_if_full()?;
 
-        // --- WAL logging ------------------------------------------------
-        // Serialise all inserts + deletes into one contiguous buffer and
-        // flush once (WAL::log_batch).  This eliminates the per-entry
-        // flush() syscall cost that dominated at-tip apply time (~10 µs
-        // context switch × 300 entries/block ≈ 3 ms/block; see issue #698).
-        // Durability semantics are identical to the per-entry path: each
-        // entry still carries its own CRC and the replayer processes them
-        // individually.
-        self.wal.log_batch(inserts, deletes)?;
-
-        // --- Memtable update -------------------------------------------
         // Apply all inserts then all deletes. In the memtable (an ordered map)
         // writes are O(log N) per key; collecting them in one pass avoids
         // the per-key flush-threshold check overhead.
@@ -765,18 +748,6 @@ impl LsmTree {
     /// write then fails with [`Error::RestoreInProgress`].
     pub fn is_restoring(&self) -> bool {
         self.restoring
-    }
-
-    /// Enable or disable the write-ahead log at runtime.
-    ///
-    /// Disabling the WAL during bulk replay (e.g., from Mithril import or
-    /// ImmutableDB chunk replay) provides a significant speedup because every
-    /// insert/delete no longer requires a WAL disk write + flush. Crash
-    /// recovery during replay is handled by the ledger snapshot, not the WAL.
-    ///
-    /// **Must be re-enabled** before switching to at-tip operation.
-    pub fn set_wal_enabled(&mut self, enabled: bool) {
-        self.wal.set_enabled(enabled);
     }
 
     /// Flush the memtable to disk as a new sorted run. On an error the tree
@@ -800,11 +771,8 @@ impl LsmTree {
 
     /// Internal: flush the memtable to a new run and trigger compaction if needed.
     ///
-    /// The memtable is the only copy of its entries that reads can see, and
-    /// with the WAL disabled the only copy at all. It is emptied once the run
-    /// is named by a durable manifest, and the WAL after that: a crash before
-    /// the manifest replays the WAL over the previous runs, and a failure
-    /// leaves both as they were.
+    /// The memtable is the only copy of its entries. It is emptied once the run
+    /// is named by a durable manifest, so a failure leaves it as it was.
     fn flush_memtable(&mut self) -> Result<()> {
         if self.memtable.is_empty() {
             return Ok(());
@@ -841,7 +809,6 @@ impl LsmTree {
             return Err(Error::Manifest("injected crash".to_string()));
         }
         self.memtable.clear();
-        self.wal.clear()?;
 
         // The flush alone; each compaction is counted on its own as well.
         let flush_took = started.elapsed();
@@ -1083,7 +1050,7 @@ fn remove_orphan_runs(active_dir: &Path, named: &std::collections::HashSet<u64>)
 }
 
 /// File handles a restore needs besides one for each run: the marker, the
-/// listings of a wipe, a copy where no link is possible, the WAL, the manifest.
+/// listings of a wipe, a copy where no link is possible, the manifest.
 const RESTORE_SPARE_HANDLES: usize = 8;
 
 /// Validate the snapshot `name` without changing anything, and return its
@@ -1213,7 +1180,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 4096, // Small for testing flush behavior
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let tree = LsmTree::open(dir.path(), config).unwrap();
@@ -1293,7 +1259,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 1024, // Very small to force flushes
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -1313,16 +1278,14 @@ mod tests {
         }
     }
 
-    /// A restore must survive the next open: before the fix the WAL kept the
-    /// discarded ops and the manifest still named the deleted runs, so a
-    /// reopen came up ahead of the snapshot (or failed).
+    /// A restore must survive the next open: before the fix the
+    /// manifest still named the deleted runs, so a reopen failed.
     #[test]
     fn test_restore_from_snapshot_is_durable_across_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().to_path_buf();
         let config = || LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let (a, b, c) = (Key::from([1u8]), Key::from([2u8]), Key::from([3u8]));
@@ -1331,7 +1294,7 @@ mod tests {
             tree.insert(&a, &Value::from([10u8])).unwrap();
             tree.save_snapshot("ledger", "utxo tip=7").unwrap();
             // After the snapshot: one change flushed to a run, two only in
-            // the WAL.
+            // the memtable.
             tree.insert(&c, &Value::from([30u8])).unwrap();
             tree.flush().unwrap();
             tree.insert(&b, &Value::from([20u8])).unwrap();
@@ -1348,7 +1311,7 @@ mod tests {
         assert_eq!(tree.get(&a).unwrap().unwrap().as_ref(), &[10]);
         assert!(
             tree.get(&b).unwrap().is_none(),
-            "WAL op survived the restore"
+            "unflushed write survived the restore"
         );
         assert!(
             tree.get(&c).unwrap().is_none(),
@@ -1382,7 +1345,6 @@ mod tests {
     fn test_restore_survives_a_crash_at_each_step() {
         let config = || LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let (a, b, c) = (Key::from([1u8]), Key::from([2u8]), Key::from([3u8]));
@@ -1396,6 +1358,7 @@ mod tests {
             tree.flush().unwrap();
             tree.insert(&b, &Value::from([20u8])).unwrap();
             tree.delete(&a).unwrap();
+            tree.flush().unwrap();
         }
         let state = |t: &LsmTree| {
             (
@@ -1424,7 +1387,7 @@ mod tests {
             );
         };
 
-        // Crash 1: snapshot runs linked into active/, WAL and manifest untouched.
+        // Crash 1: snapshot runs linked into active/, manifest untouched.
         let d1 = base.path().join("d1");
         copy_dir(&db, &d1);
         snapshot::link_snapshot_runs_replacing(
@@ -1435,37 +1398,23 @@ mod tests {
         .unwrap();
         finish(&d1, "crash after link");
 
-        // Crash 2: WAL cleared, manifest still the old one.
+        // Crash 2: manifest saved, old-only run files not yet deleted.
         let d2 = base.path().join("d2");
         copy_dir(&db, &d2);
-        snapshot::link_snapshot_runs_replacing(
-            &snapshot::snapshot_dir(&d2),
-            &d2.join("active"),
-            "ledger",
-        )
-        .unwrap();
-        for e in std::fs::read_dir(d2.join("wal")).unwrap() {
-            std::fs::remove_file(e.unwrap().path()).unwrap();
-        }
-        finish(&d2, "crash after wal clear");
-
-        // Crash 3: manifest saved, old-only run files not yet deleted.
-        let d3 = base.path().join("d3");
-        copy_dir(&db, &d3);
         let keep = base.path().join("old-active");
-        copy_dir(&d3.join("active"), &keep);
+        copy_dir(&d2.join("active"), &keep);
         {
-            let mut t = LsmTree::open(&d3, config()).unwrap();
+            let mut t = LsmTree::open(&d2, config()).unwrap();
             t.restore_from_snapshot("ledger").unwrap();
         }
         for e in std::fs::read_dir(&keep).unwrap() {
             let e = e.unwrap();
-            let to = d3.join("active").join(e.file_name());
+            let to = d2.join("active").join(e.file_name());
             if !to.exists() {
                 std::fs::copy(e.path(), &to).unwrap();
             }
         }
-        finish(&d3, "crash before old-run deletion");
+        finish(&d2, "crash before old-run deletion");
     }
 
     /// Every key of `batches` batches of 20 keys reads back with its value.
@@ -1497,7 +1446,6 @@ mod tests {
     fn quiet_config() -> LsmConfig {
         LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         }
     }
@@ -1520,9 +1468,10 @@ mod tests {
             // the runs the snapshot holds from `active/`.
             let more = tree.config.size_ratio as u8;
             flush_batches(&mut tree, 1..1 + more);
-            // An unflushed op sits in the WAL and belongs to the replaced state.
+            // The last write belongs to the replaced state too.
             tree.insert(&Key::from([200, 0]), &Value::from([1]))
                 .unwrap();
+            tree.flush().unwrap();
         }
         {
             let tree = LsmTree::open_snapshot(&db, "snap").unwrap();
@@ -1542,7 +1491,7 @@ mod tests {
         assert_eq!(
             tree.get(&Key::from([200, 0])).unwrap(),
             None,
-            "the replaced state's WAL must not replay over the snapshot"
+            "the last write of the replaced state is gone"
         );
     }
 
@@ -1707,25 +1656,23 @@ mod tests {
         let tree = LsmTree::open(&db, quiet_config()).unwrap();
         assert!(db.join(MANIFEST_FILE).exists(), "legacy store: rewritten");
         assert!(
-            tree.get(&Key::from([1u8])).unwrap().is_some(),
-            "the unflushed write is replayed from the WAL"
+            tree.get(&Key::from([1u8])).unwrap().is_none(),
+            "a write that was never flushed is not kept"
         );
     }
 
     /// The first flush of a new store dies after writing its run and before
     /// saving a manifest. The store never had a manifest on disk before that
     /// flush if it is not written at creation, and the reopen would refuse it
-    /// as damaged: a false halt on a store that lost nothing. With the manifest
-    /// written at creation the reopen sweeps the unnamed run and replays the
-    /// WAL.
+    /// as damaged: a false halt. With the manifest written at creation the reopen
+    /// sweeps the unnamed run, and the store is empty as before the flush.
     #[test]
-    fn test_a_crash_in_the_first_flush_reopens_and_loses_no_key() {
+    fn test_a_crash_in_the_first_flush_reopens_as_an_empty_store() {
         let base = tempfile::tempdir().unwrap();
         let db = base.path().join("db");
         let image = base.path().join("image");
         let config = || LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         {
@@ -1745,7 +1692,8 @@ mod tests {
             "control: the crash left a run no manifest names"
         );
         let tree = LsmTree::open(&image, config()).expect("a first-flush crash is not damage");
-        assert_all_keys_present(&tree, 1, "after a crash in the first flush");
+        assert!(full_state(&tree).unwrap().is_empty());
+        assert_no_stray_run(&tree, "after a crash in the first flush");
     }
 
     /// A read-only open of a store that has no lock file creates no lock file
@@ -1780,7 +1728,7 @@ mod tests {
             let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
             flush_batches(&mut tree, 0..2);
             tree.save_snapshot("snap", "label").unwrap();
-            // Live state moves on past the snapshot, and a WAL op is pending.
+            // Live state moves on past the snapshot, in runs and in the memtable.
             flush_batches(&mut tree, 2..4);
             tree.insert(&Key::from([9u8, 9]), &Value::from(vec![9u8]))
                 .unwrap();
@@ -2021,8 +1969,8 @@ mod tests {
     }
 
     /// A store with snapshot "snap" holding batch 0, then compacted past it,
-    /// then an unflushed WAL-only write. Returns `(db, old state, snapshot
-    /// state)`; the tree is closed.
+    /// then one more write. Returns `(db, old state, snapshot state)`; the tree
+    /// is closed.
     fn snapshot_scenario(base: &Path) -> (PathBuf, State, State) {
         let db = base.join("db");
         let (old, snap);
@@ -2035,6 +1983,7 @@ mod tests {
             flush_batches(&mut tree, 1..1 + more);
             tree.insert(&Key::from([200, 0]), &Value::from([1]))
                 .unwrap();
+            tree.flush().unwrap();
             old = full_state(&tree).unwrap();
         }
         assert_ne!(old, snap);
@@ -2054,7 +2003,6 @@ mod tests {
             SnapCrash::AfterMarker,
             SnapCrash::MidWipe,
             SnapCrash::AfterRestore,
-            SnapCrash::AfterWalClear,
             SnapCrash::AfterManifest,
         ] {
             let base = tempfile::tempdir().unwrap();
@@ -2094,15 +2042,15 @@ mod tests {
     }
 
     /// The old state's runs are a subset of the snapshot's (old {0},
-    /// snapshot {0, 1}) and its WAL holds an op: the shape in which a restore
-    /// that crashed after clearing the WAL used to open as the old state
-    /// without its WAL write, with the extra restored run deleted as an orphan.
+    /// snapshot {0, 1}): the old manifest names only files that a half-finished
+    /// restore has too, so a plain open would delete the extra restored run as an
+    /// orphan.
     #[test]
     fn test_open_snapshot_crash_matrix_with_old_runs_a_subset_of_the_snapshots() {
         crash_matrix(subset_scenario);
     }
 
-    /// Old manifest {0} + a WAL op; snapshot "snap" {0, 1}. Returns
+    /// Old manifest {0}; snapshot "snap" {0, 1}. Returns
     /// `(db, old state, snapshot state)`.
     fn subset_scenario(base: &Path) -> (PathBuf, State, State) {
         let db = base.join("db");
@@ -2119,13 +2067,7 @@ mod tests {
         manifest.runs.retain(|&(_, id)| id == 0);
         assert_eq!(manifest.runs.len(), 1);
         fs::write(db.join(MANIFEST_FILE), manifest.to_bytes().unwrap()).unwrap();
-        let old;
-        {
-            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
-            tree.insert(&Key::from([200, 0]), &Value::from([1]))
-                .unwrap();
-            old = full_state(&tree).unwrap();
-        }
+        let old = full_state(&LsmTree::open(&db, quiet_config()).unwrap()).unwrap();
         assert_ne!(old, snap);
         (db, old, snap)
     }
@@ -2191,41 +2133,6 @@ mod tests {
             "next_run_id went back from {before} to {}",
             tree.next_run_id
         );
-    }
-
-    /// The old WAL segments coming back after the clear (an unlink lost to a
-    /// power cut) must not make a plain open accept the store: the restore is
-    /// unfinished until the manifest is saved.
-    #[test]
-    fn test_old_wal_returning_after_the_clear_is_not_accepted() {
-        let base = tempfile::tempdir().unwrap();
-        let (db, _old, _snap) = snapshot_scenario(base.path());
-        let saved = base.path().join("wal-saved");
-        copy_dir(&db.join("wal"), &saved);
-        arm(Some(SnapCrash::AfterWalClear));
-        assert!(LsmTree::open_snapshot(&db, "snap").is_err());
-        arm(None);
-        fs::remove_dir_all(db.join("wal")).unwrap();
-        copy_dir(&saved, &db.join("wal"));
-        assert!(matches!(
-            LsmTree::open(&db, quiet_config()),
-            Err(Error::RestoreInProgress)
-        ));
-    }
-
-    /// A WAL segment that cannot be deleted fails the restore; it is never
-    /// ignored, and the store stays unfinished until a restore completes.
-    #[test]
-    fn test_open_snapshot_fails_when_a_wal_segment_cannot_be_removed() {
-        let base = tempfile::tempdir().unwrap();
-        let (db, _old, _snap) = snapshot_scenario(base.path());
-        let stuck = db.join("wal").join("wal-999999.log");
-        fs::create_dir_all(stuck.join("inner")).unwrap();
-        assert!(LsmTree::open_snapshot(&db, "snap").is_err());
-        assert!(matches!(
-            LsmTree::open(&db, quiet_config()),
-            Err(Error::RestoreInProgress)
-        ));
     }
 
     /// Insert enough to make a run of several pages and flush it.
@@ -2295,7 +2202,6 @@ mod tests {
         let db = base.path().join("db");
         let config = LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let image = base.path().join("image");
@@ -2330,7 +2236,6 @@ mod tests {
         let (_base, image) = crash_during_compaction(CrashPoint::AfterCompaction);
         let config = LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let tree = LsmTree::open(&image, config).unwrap();
@@ -2356,7 +2261,6 @@ mod tests {
         );
         let config = LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let tree = LsmTree::open(&image, config).unwrap();
@@ -2434,7 +2338,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -2454,42 +2357,33 @@ mod tests {
         assert_all_keys_present(&tree, 8, "after compaction");
     }
 
-    /// A flush that dies between writing its run and saving the manifest, or
-    /// between saving the manifest and clearing the WAL, loses no key: the
-    /// ops are in the WAL until a manifest names the run that holds them.
-    /// Before the reorder the WAL was cleared first, and the first crash lost
-    /// every op of the flushed memtable.
+    /// A flush that dies between writing its run and saving the manifest leaves the
+    /// store as the flush before it did; one that dies after the manifest leaves
+    /// all of its own keys. Never a part of them.
     #[test]
-    fn test_flush_crash_at_each_step_loses_no_key() {
-        for crash in [
-            CrashPoint::FlushBeforeManifest,
-            CrashPoint::FlushAfterManifest,
+    fn test_a_crash_in_a_flush_leaves_the_state_before_or_after_it() {
+        for (crash, batches) in [
+            (CrashPoint::FlushBeforeManifest, 1u8),
+            (CrashPoint::FlushAfterManifest, 2),
         ] {
             let base = tempfile::tempdir().unwrap();
             let db = base.path().join("db");
             let image = base.path().join("image");
-            let config = || LsmConfig {
-                memtable_size: 1024 * 1024,
-                wal_enabled: true,
-                ..LsmConfig::default()
-            };
             {
-                let mut tree = LsmTree::open(&db, config()).unwrap();
-                for b in 0u8..2 {
-                    for i in 0u8..20 {
-                        tree.insert(&Key::from([b, i]), &Value::from(vec![b; 30]))
-                            .unwrap();
-                    }
-                    if b == 0 {
-                        tree.flush().unwrap();
-                    }
+                let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+                flush_batches(&mut tree, 0..1);
+                for i in 0u8..20 {
+                    tree.insert(&Key::from([1, i]), &Value::from(vec![1; 30]))
+                        .unwrap();
                 }
                 tree.crash_at = Some(crash);
                 assert!(tree.flush().is_err(), "{crash:?}: the crash must fire");
                 copy_dir(&db, &image);
             }
-            let tree = LsmTree::open(&image, config()).unwrap();
-            assert_all_keys_present(&tree, 2, &format!("{crash:?}"));
+            let tree = LsmTree::open(&image, quiet_config()).unwrap();
+            assert_all_keys_present(&tree, batches, &format!("{crash:?}"));
+            assert_eq!(full_state(&tree).unwrap().len(), 20 * batches as usize);
+            assert_no_stray_run(&tree, &format!("{crash:?}"));
         }
     }
 
@@ -2500,7 +2394,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -2535,7 +2428,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = || LsmConfig {
             memtable_size: 1024 * 1024,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let (a, b) = (Key::from([1u8]), Key::from([2u8]));
@@ -2566,65 +2458,103 @@ mod tests {
         assert!(tree.rename_snapshot("missing", "x").is_err());
     }
 
-    /// A flush with the WAL disabled must still drop the segments written
-    /// while it was enabled, or the next open replays them over newer runs.
-    #[test]
-    fn test_flush_with_wal_disabled_drops_older_segments() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().to_path_buf();
-        let config = || LsmConfig {
-            memtable_size: 1024 * 1024,
-            wal_enabled: true,
-            ..LsmConfig::default()
-        };
-        let a = Key::from([1u8]);
-        {
-            let mut tree = LsmTree::open(&db_path, config()).unwrap();
-            tree.insert(&a, &Value::from([10u8])).unwrap();
-            tree.set_wal_enabled(false);
-            tree.delete(&a).unwrap();
-            tree.flush().unwrap();
-        }
-        let tree = LsmTree::open(&db_path, config()).unwrap();
-        assert!(
-            tree.get(&a).unwrap().is_none(),
-            "a stale WAL insert was replayed over the flushed delete"
-        );
+    /// The write-ahead log of a store that an earlier version wrote: one insert of
+    /// `[1, 2, 3]`, in that version's format.
+    fn leave_an_old_log(db: &Path) {
+        // The operation, the key and the value, each with its length in front.
+        let entry = [1u8, 3, 0, 1, 2, 3, 1, 0, 77];
+        let mut log = (entry.len() as u32).to_le_bytes().to_vec();
+        log.extend(entry);
+        log.extend(crc32fast::hash(&entry).to_le_bytes());
+        fs::create_dir_all(db.join(OLD_LOG_DIR)).unwrap();
+        fs::write(db.join(OLD_LOG_DIR).join("wal-000001.log"), log).unwrap();
     }
 
+    /// The log of an earlier version is not read, and goes at the next start, by a
+    /// plain open and by a restore. A read-only open leaves it.
     #[test]
-    fn test_wal_crash_recovery() {
+    fn test_the_log_of_an_earlier_version_is_deleted_and_not_read() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, old, snap) = snapshot_scenario(base.path());
+        let key = Key::from([1, 2, 3]);
+        leave_an_old_log(&db);
+        let before = dir_image(&db);
+        drop(LsmTree::open_snapshot_read_only(&db, "snap").unwrap());
+        assert_eq!(before, dir_image(&db));
+
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(tree.get(&key).unwrap(), None);
+        assert_eq!(full_state(&tree).unwrap(), old);
+        assert!(!db.join(OLD_LOG_DIR).exists());
+        drop(tree);
+
+        leave_an_old_log(&db);
+        let tree = LsmTree::open_snapshot(&db, "snap").unwrap();
+        assert_eq!(full_state(&tree).unwrap(), snap);
+        assert!(!db.join(OLD_LOG_DIR).exists());
+    }
+
+    /// Something at the log's place that cannot be deleted does not stop the start.
+    #[test]
+    fn test_an_old_log_that_cannot_be_deleted_is_no_obstacle() {
+        let base = tempfile::tempdir().unwrap();
+        let (db, old, _) = snapshot_scenario(base.path());
+        // Not a directory: deleting it as one fails for every user.
+        fs::write(db.join(OLD_LOG_DIR), b"x").unwrap();
+        let tree = LsmTree::open(&db, quiet_config()).unwrap();
+        assert_eq!(full_state(&tree).unwrap(), old);
+        assert!(db.join(OLD_LOG_DIR).exists(), "control");
+    }
+
+    /// A key whose length does not fit its field in a run is refused by every
+    /// write, and nothing of a batch that has one is applied.
+    #[test]
+    fn test_a_key_that_is_too_long_is_refused() {
+        let (_dir, mut tree) = temp_tree();
+        let max = u16::MAX as usize;
+        let (longest, long) = (Key::from(vec![1; max]), Key::from(vec![1; max + 1]));
+        let (good, value) = (Key::from([2]), Value::from([2]));
+        let pair = |k: &Key| (k.clone(), value.clone());
+        for refused in [
+            tree.insert(&long, &value),
+            tree.delete(&long),
+            tree.apply_batch(&[pair(&good), pair(&long)], &[]),
+            tree.apply_batch(&[pair(&good)], std::slice::from_ref(&long)),
+        ] {
+            assert!(
+                matches!(refused, Err(Error::KeyTooLarge { size, max: m }) if size == max + 1 && m == max),
+                "{refused:?}"
+            );
+        }
+        assert_eq!(tree.get(&good).unwrap(), None);
+        tree.insert(&longest, &value).unwrap();
+        tree.flush().unwrap();
+        assert_eq!(tree.get(&longest).unwrap(), Some(value));
+    }
+
+    /// Values around and above 64 KiB come back whole from a run and from a
+    /// restored snapshot.
+    #[test]
+    fn test_values_of_64_kib_and_more_survive_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().to_path_buf();
-
-        // Write some data and close without flushing
+        let db = dir.path().join("db");
+        let sizes = [0, 1, 65_534, 65_535, 65_536, 65_537, 200_000];
+        let value = |size: usize| Value::from((0..size).map(|i| i as u8).collect::<Vec<_>>());
         {
-            let config = LsmConfig {
-                memtable_size: 1024 * 1024, // Large memtable (won't flush)
-                wal_enabled: true,
-                ..LsmConfig::default()
-            };
-            let mut tree = LsmTree::open(&db_path, config).unwrap();
-            tree.insert(&Key::from([1, 2, 3]), &Value::from([10, 20, 30]))
-                .unwrap();
-            tree.insert(&Key::from([4, 5, 6]), &Value::from([40, 50, 60]))
-                .unwrap();
-            // Drop without flush — simulates crash
+            let mut tree = LsmTree::open(&db, quiet_config()).unwrap();
+            for (i, size) in sizes.into_iter().enumerate() {
+                tree.insert(&Key::from([i as u8]), &value(size)).unwrap();
+            }
+            tree.save_snapshot("s", "l").unwrap();
         }
-
-        // Reopen — WAL should recover the data
-        {
-            let config = LsmConfig {
-                memtable_size: 1024 * 1024,
-                wal_enabled: true,
-                ..LsmConfig::default()
-            };
-            let tree = LsmTree::open(&db_path, config).unwrap();
-            let v1 = tree.get(&Key::from([1, 2, 3])).unwrap();
-            assert_eq!(v1.unwrap().as_ref(), &[10, 20, 30]);
-            let v2 = tree.get(&Key::from([4, 5, 6])).unwrap();
-            assert_eq!(v2.unwrap().as_ref(), &[40, 50, 60]);
-        }
+        let whole = |tree: &LsmTree| {
+            for (i, size) in sizes.into_iter().enumerate() {
+                let got = tree.get(&Key::from([i as u8])).unwrap();
+                assert!(got == Some(value(size)), "{size} bytes");
+            }
+        };
+        whole(&LsmTree::open(&db, quiet_config()).unwrap());
+        whole(&LsmTree::open_snapshot(&db, "s").unwrap());
     }
 
     #[test]
@@ -2669,7 +2599,6 @@ mod tests {
         {
             let config = LsmConfig {
                 memtable_size: 512, // Small to force flush
-                wal_enabled: true,
                 ..LsmConfig::default()
             };
             let mut tree = LsmTree::open(&db_path, config).unwrap();
@@ -2737,7 +2666,6 @@ mod tests {
         let config = LsmConfig {
             memtable_size: 256, // Very small — forces frequent flushes
             size_ratio: 2,      // Compact at 2 runs per level
-            wal_enabled: false, // Skip WAL for speed
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -2824,95 +2752,12 @@ mod tests {
     }
 
     #[test]
-    fn test_apply_batch_wal_disabled() {
-        // Verify batch still works correctly with WAL disabled (replay mode)
-        let dir = tempfile::tempdir().unwrap();
-        let config = LsmConfig {
-            wal_enabled: false,
-            ..LsmConfig::default()
-        };
-        let mut tree = LsmTree::open(dir.path(), config).unwrap();
-
-        let inserts = vec![
-            (Key::from([1u8]), Value::from([11u8])),
-            (Key::from([2u8]), Value::from([22u8])),
-        ];
-        tree.apply_batch(&inserts, &[]).unwrap();
-
-        assert_eq!(
-            tree.get(&Key::from([1u8])).unwrap().unwrap().as_ref(),
-            &[11u8]
-        );
-        assert_eq!(
-            tree.get(&Key::from([2u8])).unwrap().unwrap().as_ref(),
-            &[22u8]
-        );
-    }
-
-    /// Verify that `apply_batch` with WAL enabled writes all entries to the
-    /// WAL in a single batch that can be fully replayed on re-open — this
-    /// validates the WAL::log_batch durability path (issue #698 Task C).
-    #[test]
-    fn test_apply_batch_wal_durability_replay() {
-        let dir = tempfile::tempdir().unwrap();
-
-        // Write entries via apply_batch with WAL enabled.
-        {
-            let config = LsmConfig {
-                wal_enabled: true,
-                memtable_size: 128 * 1024 * 1024, // large — no auto-flush
-                ..LsmConfig::default()
-            };
-            let mut tree = LsmTree::open(dir.path(), config).unwrap();
-
-            let inserts: Vec<(Key, Value)> = (0u8..20)
-                .map(|i| (Key::from([i]), Value::from([i + 100])))
-                .collect();
-            let deletes: Vec<Key> = (0u8..5).map(|i| Key::from([i])).collect();
-
-            // apply_batch uses log_batch internally.
-            tree.apply_batch(&inserts, &deletes).unwrap();
-            // Do NOT flush — we want to test WAL recovery.
-            // Tree is dropped here without explicit flush.
-        }
-
-        // Reopen the tree — WAL replay must recover all inserts and tombstones.
-        {
-            let config = LsmConfig {
-                wal_enabled: true,
-                memtable_size: 128 * 1024 * 1024,
-                ..LsmConfig::default()
-            };
-            let tree = LsmTree::open(dir.path(), config).unwrap();
-
-            // Keys 0-4 were deleted (tombstone in WAL replayed).
-            for i in 0u8..5 {
-                assert!(
-                    tree.get(&Key::from([i])).unwrap().is_none(),
-                    "key {i} should be deleted"
-                );
-            }
-            // Keys 5-19 were inserted.
-            for i in 5u8..20 {
-                let got = tree.get(&Key::from([i])).unwrap();
-                assert!(got.is_some(), "key {i} should exist after WAL replay");
-                assert_eq!(
-                    got.unwrap().as_ref(),
-                    &[i + 100],
-                    "value mismatch for key {i}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn test_stress_mixed_operations() {
         // Stress test: interleave inserts, deletes, overwrites, reads
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 512,
             size_ratio: 2,
-            wal_enabled: true,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -2974,7 +2819,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 256,
-            wal_enabled: false,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -3005,7 +2849,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 128, // Very small to cause many flushes
-            wal_enabled: false,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
@@ -3049,13 +2892,9 @@ mod tests {
 
     /// A tree one flush short of a compaction, and what it holds: three runs
     /// and a full memtable that adds, overwrites and deletes keys of them.
-    /// The WAL of that memtable is spread over many segments, and one key is
-    /// written in all of them.
-    fn tree_before_a_flush(db: &Path, wal_enabled: bool) -> (LsmTree, Contents) {
+    fn tree_before_a_flush(db: &Path) -> (LsmTree, Contents) {
         let config = LsmConfig {
             memtable_size: 20 * 32,
-            wal_segment_size: 64,
-            wal_enabled,
             ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(db, config).unwrap();
@@ -3095,33 +2934,31 @@ mod tests {
     #[test]
     fn test_a_flush_that_cannot_create_its_files_loses_nothing() {
         for obstacle in ["data", "bloom", "index", "MANIFEST.tmp"] {
-            for wal_enabled in [true, false] {
-                let label = format!("{obstacle}, WAL {wal_enabled}");
-                let dir = tempfile::tempdir().unwrap();
-                let db = dir.path().join("db");
-                let (mut tree, mut model) = tree_before_a_flush(&db, wal_enabled);
-                // A directory where the file should go: creating it fails for
-                // every user, root included.
-                let path = match obstacle {
-                    "MANIFEST.tmp" => db.join(obstacle),
-                    ext => db.join(format!("active/run-{:06}.{ext}", tree.next_run_id)),
-                };
-                fs::create_dir(&path).unwrap();
-                assert!(tree.flush().is_err(), "{label}: control: the flush fails");
-                assert_eq!(contents(&tree), model, "{label}: the running store");
-                assert!(tree.save_snapshot("s", "l").is_err(), "{label}");
-                assert_eq!(contents(&tree), model, "{label}: after the snapshot");
+            let label = obstacle;
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("db");
+            let (mut tree, mut model) = tree_before_a_flush(&db);
+            // A directory where the file should go: creating it fails for
+            // every user, root included.
+            let path = match obstacle {
+                "MANIFEST.tmp" => db.join(obstacle),
+                ext => db.join(format!("active/run-{:06}.{ext}", tree.next_run_id)),
+            };
+            fs::create_dir(&path).unwrap();
+            assert!(tree.flush().is_err(), "{label}: control: the flush fails");
+            assert_eq!(contents(&tree), model, "{label}: the running store");
+            assert!(tree.save_snapshot("s", "l").is_err(), "{label}");
+            assert_eq!(contents(&tree), model, "{label}: after the snapshot");
 
-                fs::remove_dir(&path).unwrap();
-                tree.config.memtable_size = usize::MAX;
-                tree.insert(&Key::from([9, 9]), &Value::from([9])).unwrap();
-                model.insert(vec![9, 9], vec![9]);
-                tree.flush().unwrap();
-                assert_eq!(contents(&tree), model, "{label}: after the next flush");
-                drop(tree);
-                let tree = LsmTree::open(&db, quiet_config()).unwrap();
-                assert_eq!(contents(&tree), model, "{label}: reopened");
-            }
+            fs::remove_dir(&path).unwrap();
+            tree.config.memtable_size = usize::MAX;
+            tree.insert(&Key::from([9, 9]), &Value::from([9])).unwrap();
+            model.insert(vec![9, 9], vec![9]);
+            tree.flush().unwrap();
+            assert_eq!(contents(&tree), model, "{label}: after the next flush");
+            drop(tree);
+            let tree = LsmTree::open(&db, quiet_config()).unwrap();
+            assert_eq!(contents(&tree), model, "{label}: reopened");
         }
     }
 
@@ -3176,9 +3013,10 @@ mod tests {
 
     /// Every file system call of the writing operation `op` fails in turn, each
     /// time it is made. After each failure: the call returned an error, the
-    /// running store holds exactly what it held before the call, so does a
-    /// store opened from the files as they are now, an older snapshot of the
-    /// same name is whole, and the operation succeeds when repeated.
+    /// running store holds exactly what it held before the call, a store opened
+    /// from the files as they are now holds that or what the flush before left, an
+    /// older snapshot of the same name is whole, and the operation succeeds when
+    /// repeated.
     fn a_failure_at_any_step_leaves_the_store_as_it_was(op: Op) {
         let steps = [
             Step::RunData,
@@ -3189,91 +3027,78 @@ mod tests {
             Step::ManifestWrite,
             Step::ManifestRename,
             Step::ManifestDirSync,
-            Step::WalAppend,
-            Step::WalDelete,
-            Step::WalOpen,
             Step::SnapshotLink,
             Step::SnapshotMeta,
             Step::SnapshotRename,
         ];
         let mut failures: std::collections::BTreeMap<String, usize> = Default::default();
         for step in steps {
-            for wal_enabled in [true, false] {
-                for skip in 0.. {
-                    let label = format!("{op:?}, {step:?} after {skip}, WAL {wal_enabled}");
-                    let dir = tempfile::tempdir().unwrap();
-                    let db = dir.path().join("db");
-                    let (mut tree, mut model) = tree_before_a_flush(&db, wal_enabled);
-                    // An older snapshot "s" of the three runs only.
-                    let old = {
-                        let copy = dir.path().join("old");
-                        copy_dir(&db, &copy);
-                        fs::remove_dir_all(copy.join("wal")).ok();
-                        let mut t = LsmTree::open(&copy, quiet_config()).unwrap();
-                        t.save_snapshot("s", "old").unwrap();
-                        copy_dir(&copy.join("snapshots"), &db.join("snapshots"));
-                        contents(&t)
-                    };
-                    assert_ne!(old, model);
-
-                    crate::fault::arm(step, skip);
-                    let result = op.run(&mut tree);
-                    if crate::fault::disarm() == 0 {
-                        result.unwrap();
-                        break;
-                    }
-                    *failures.entry(format!("{step:?}")).or_default() += 1;
-                    assert!(result.is_err(), "{label}: the failure is reported");
-                    assert_eq!(contents(&tree), model, "{label}: the running store");
-
-                    let copy = dir.path().join("copy");
+            for skip in 0.. {
+                let label = format!("{op:?}, {step:?} after {skip}");
+                let dir = tempfile::tempdir().unwrap();
+                let db = dir.path().join("db");
+                let (mut tree, mut model) = tree_before_a_flush(&db);
+                // An older snapshot "s" of the three runs only.
+                let old = {
+                    let copy = dir.path().join("old");
                     copy_dir(&db, &copy);
-                    let reopened = LsmTree::open(&copy, quiet_config()).unwrap();
-                    if wal_enabled {
-                        assert_eq!(contents(&reopened), model, "{label}: reopened");
-                    }
-                    assert_no_stray_run(&reopened, &label);
-                    drop(reopened);
-                    assert_eq!(snapshot::list_snapshots(&copy.join("snapshots")), ["s"]);
-                    let restored = LsmTree::open_snapshot(&copy, "s").unwrap();
-                    assert_eq!(contents(&restored), old, "{label}: the old snapshot");
+                    let mut t = LsmTree::open(&copy, quiet_config()).unwrap();
+                    t.save_snapshot("s", "old").unwrap();
+                    copy_dir(&copy.join("snapshots"), &db.join("snapshots"));
+                    contents(&t)
+                };
+                assert_ne!(old, model);
 
-                    op.run(&mut tree).unwrap();
-                    op.apply_to(&mut model);
-                    assert_eq!(contents(&tree), model, "{label}: repeated");
-                    // The step can lie past the flush: then this is one more.
-                    tree.flush().unwrap();
-                    tree.save_snapshot("s", "new").unwrap();
-                    assert_eq!(contents(&tree), model, "{label}: flushed");
-                    drop(tree);
-                    let tree = LsmTree::open(&db, quiet_config()).unwrap();
-                    assert_eq!(contents(&tree), model, "{label}: reopened at the end");
-                    assert_no_stray_run(&tree, &label);
-                    drop(tree);
-                    let tree = LsmTree::open_snapshot(&db, "s").unwrap();
-                    assert_eq!(contents(&tree), model, "{label}: the new snapshot");
+                crate::fault::arm(step, skip);
+                let result = op.run(&mut tree);
+                if crate::fault::disarm() == 0 {
+                    result.unwrap();
+                    break;
                 }
+                *failures.entry(format!("{step:?}")).or_default() += 1;
+                assert!(result.is_err(), "{label}: the failure is reported");
+                assert_eq!(contents(&tree), model, "{label}: the running store");
+
+                let copy = dir.path().join("copy");
+                copy_dir(&db, &copy);
+                let reopened = LsmTree::open(&copy, quiet_config()).unwrap();
+                let on_disk = contents(&reopened);
+                assert!(on_disk == old || on_disk == model, "{label}: reopened");
+                assert_no_stray_run(&reopened, &label);
+                drop(reopened);
+                assert_eq!(snapshot::list_snapshots(&copy.join("snapshots")), ["s"]);
+                let restored = LsmTree::open_snapshot(&copy, "s").unwrap();
+                assert_eq!(contents(&restored), old, "{label}: the old snapshot");
+
+                op.run(&mut tree).unwrap();
+                op.apply_to(&mut model);
+                assert_eq!(contents(&tree), model, "{label}: repeated");
+                // The step can lie past the flush: then this is one more.
+                tree.flush().unwrap();
+                tree.save_snapshot("s", "new").unwrap();
+                assert_eq!(contents(&tree), model, "{label}: flushed");
+                drop(tree);
+                let tree = LsmTree::open(&db, quiet_config()).unwrap();
+                assert_eq!(contents(&tree), model, "{label}: reopened at the end");
+                assert_no_stray_run(&tree, &label);
+                drop(tree);
+                let tree = LsmTree::open_snapshot(&db, "s").unwrap();
+                assert_eq!(contents(&tree), model, "{label}: the new snapshot");
             }
         }
         // The operation reached the steps it has, flush and compaction both.
         let mut expected = vec![
-            ("RunData", 4),
-            ("RunBloom", 4),
-            ("RunIndex", 4),
-            ("RunSync", 4),
-            ("CompactionRead", 8),
-            ("ManifestWrite", 4),
-            ("ManifestRename", 4),
-            ("ManifestDirSync", 4),
-            ("WalDelete", 5),
-            ("WalOpen", 1),
+            ("RunData", 2),
+            ("RunBloom", 2),
+            ("RunIndex", 2),
+            ("RunSync", 2),
+            ("CompactionRead", 4),
+            ("ManifestWrite", 2),
+            ("ManifestRename", 2),
+            ("ManifestDirSync", 2),
         ];
-        match op {
-            Op::Flush => {}
-            Op::Insert | Op::Delete | Op::Batch => expected.push(("WalAppend", 1)),
-            Op::Snapshot => {
-                expected.extend(["SnapshotLink", "SnapshotMeta", "SnapshotRename"].map(|s| (s, 1)))
-            }
+        if op == Op::Snapshot {
+            expected.extend(["SnapshotLink", "SnapshotMeta", "SnapshotRename"].map(|s| (s, 1)));
         }
         for (step, at_least) in expected {
             let n = failures.get(step).copied();
@@ -3318,7 +3143,7 @@ mod tests {
             Step::ManifestWrite,
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let (mut tree, _) = tree_before_a_flush(&dir.path().join("db"), true);
+            let (mut tree, _) = tree_before_a_flush(&dir.path().join("db"));
             let next = tree.next_run_id;
             crate::fault::arm(step, 0);
             assert!(tree.flush().is_err());
@@ -3333,7 +3158,7 @@ mod tests {
     #[test]
     fn test_a_run_that_is_not_open_is_an_error_for_every_read() {
         let dir = tempfile::tempdir().unwrap();
-        let (mut tree, _) = tree_before_a_flush(&dir.path().join("db"), true);
+        let (mut tree, _) = tree_before_a_flush(&dir.path().join("db"));
         let id = tree.levels.iter().flat_map(|l| &l.run_ids).copied().next();
         tree.runs
             .remove(&id.unwrap())
@@ -3356,15 +3181,13 @@ mod tests {
         for step in [
             Step::SnapshotLink,
             Step::RestoreOpen,
-            Step::WalDelete,
-            Step::WalOpen,
             Step::ManifestWrite,
             Step::ManifestRename,
             Step::ManifestDirSync,
         ] {
             let dir = tempfile::tempdir().unwrap();
             let db = dir.path().join("db");
-            let (mut tree, model) = tree_before_a_flush(&db, true);
+            let (mut tree, model) = tree_before_a_flush(&db);
             tree.save_snapshot("s", "l").unwrap();
             // Later state: the snapshot's runs are merged away or outnumbered.
             tree.config.memtable_size = usize::MAX;
@@ -3406,16 +3229,17 @@ mod tests {
             tree.restore_from_snapshot("s").unwrap();
             assert_eq!(contents(&tree), model, "{step:?}: repeated");
             tree.insert(&Key::from([9, 9]), &Value::from([9])).unwrap();
+            tree.flush().unwrap();
             drop(tree);
             let tree = LsmTree::open(&db, quiet_config()).unwrap();
             assert_eq!(contents(&tree).len(), model.len() + 1, "{step:?}");
         }
-        assert_eq!(refused, 7 * 8);
+        assert_eq!(refused, 5 * 8);
 
         // A snapshot that lacks a file is refused before anything is changed.
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db");
-        let (mut tree, _) = tree_before_a_flush(&db, true);
+        let (mut tree, _) = tree_before_a_flush(&db);
         tree.save_snapshot("s", "l").unwrap();
         tree.insert(&Key::from([9, 9]), &Value::from([9])).unwrap();
         let before = contents(&tree);
@@ -3432,7 +3256,7 @@ mod tests {
     fn test_an_in_place_restore_reads_the_snapshot_once() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("db");
-        let (mut tree, model) = tree_before_a_flush(&db, true);
+        let (mut tree, model) = tree_before_a_flush(&db);
         tree.save_snapshot("s", "l").unwrap();
         let runs = tree.runs.len();
         tree.config.memtable_size = usize::MAX;
@@ -3520,7 +3344,6 @@ mod proptests {
         LsmConfig {
             memtable_size: 512,
             page_size: 4096,
-            wal_enabled: false,
             fsync: false,
             ..LsmConfig::default()
         }
@@ -3610,7 +3433,6 @@ mod proptests {
             let dir = tempfile::tempdir().unwrap();
             let config = LsmConfig {
                 memtable_size: 4096,
-                wal_enabled: false,
                 fsync: false,
                 ..LsmConfig::default()
             };
@@ -3686,33 +3508,31 @@ mod proptests {
             }
         }
 
-        /// Property: WAL recovery restores identical state after crash.
+        /// Property: what was flushed is read back unchanged after a crash.
         #[test]
-        fn prop_wal_recovery(
+        fn prop_a_flushed_store_reopens_with_the_same_contents(
             entries in prop::collection::vec((arb_key(), arb_value()), 1..20)
         ) {
             let dir = tempfile::tempdir().unwrap();
             let db_path = dir.path().to_path_buf();
 
-            // Write without flushing (WAL only)
             {
                 let config = LsmConfig {
                     memtable_size: 100 * 1024 * 1024, // Large — no flush
-                    wal_enabled: true,
                     fsync: false,
-                ..LsmConfig::default()
+                    ..LsmConfig::default()
                 };
                 let mut tree = LsmTree::open(&db_path, config).unwrap();
                 for (key, value) in &entries {
                     tree.insert(key, value).unwrap();
                 }
+                tree.flush().unwrap();
                 // Drop = simulated crash
             }
 
             // Recover
             let config = LsmConfig {
                 memtable_size: 100 * 1024 * 1024,
-                wal_enabled: true,
                 fsync: false,
                 ..LsmConfig::default()
             };
@@ -3727,7 +3547,7 @@ mod proptests {
 
             for (key_bytes, val_bytes) in &expected {
                 let result = tree.get(&Key::new(key_bytes.clone())).unwrap();
-                prop_assert!(result.is_some(), "WAL recovery lost key {:?}", key_bytes);
+                prop_assert!(result.is_some(), "lost key {:?}", key_bytes);
                 let got = result.unwrap();
                 prop_assert_eq!(got.as_bytes(), val_bytes.as_slice());
             }
@@ -3784,7 +3604,7 @@ mod proptests {
 ///
 /// These tests use 36-byte keys (matching Cardano TransactionInput encoding:
 /// 32-byte tx hash + 4-byte index BE) and ~200-byte values (matching bincode-
-/// serialized TransactionOutput). They exercise compaction, merge, WAL recovery,
+/// serialized TransactionOutput). They exercise compaction, merge, snapshots,
 /// and range scans at a scale closer to production (tens of thousands of entries).
 #[cfg(test)]
 mod stress_tests {
@@ -3852,10 +3672,8 @@ mod stress_tests {
             block_cache_size: 4 * 1024 * 1024,
             bloom_filter_bits_per_key: 10,
             size_ratio: 4,
-            wal_enabled: false, // WAL tested separately
             page_size: 4096,
             fsync: false,
-            ..LsmConfig::default()
         };
         let mut tree = LsmTree::open(dir.path(), config).unwrap();
 
@@ -3949,61 +3767,12 @@ mod stress_tests {
         );
     }
 
-    /// WAL crash recovery stress test: write data, simulate crash, verify recovery.
-    #[test]
-    fn test_wal_crash_recovery_stress() {
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().to_path_buf();
-        let mut expected: StdHashMap<Vec<u8>, Vec<u8>> = StdHashMap::new();
-
-        // Phase 1: write 1000 entries with WAL, don't flush (simulates crash)
-        {
-            let config = LsmConfig {
-                memtable_size: 100 * 1024 * 1024, // Large — no auto-flush
-                wal_enabled: true,
-                fsync: false,
-                ..LsmConfig::default()
-            };
-            let mut tree = LsmTree::open(&db_path, config).unwrap();
-
-            for i in 0u32..1000 {
-                let key = utxo_key(i, 0);
-                let value = utxo_value(i);
-                tree.insert(&key, &value).unwrap();
-                expected.insert(key.as_bytes().to_vec(), value.as_bytes().to_vec());
-            }
-            // Drop without flush — simulates crash
-        }
-
-        // Phase 2: reopen and verify all data recovered
-        {
-            let config = LsmConfig {
-                memtable_size: 100 * 1024 * 1024,
-                wal_enabled: true,
-                fsync: false,
-                ..LsmConfig::default()
-            };
-            let tree = LsmTree::open(&db_path, config).unwrap();
-
-            for (key_bytes, expected_val) in &expected {
-                let result = tree.get(&Key::new(key_bytes.clone())).unwrap();
-                assert!(
-                    result.is_some(),
-                    "WAL recovery lost key (first 4 bytes: {:?})",
-                    &key_bytes[..4]
-                );
-                assert_eq!(result.unwrap().as_bytes(), expected_val.as_slice());
-            }
-        }
-    }
-
     /// Snapshot consistency test: save snapshot mid-workload, verify it's frozen.
     #[test]
     fn test_snapshot_consistency_under_load() {
         let dir = tempfile::tempdir().unwrap();
         let config = LsmConfig {
             memtable_size: 4096,
-            wal_enabled: false,
             fsync: false,
             ..LsmConfig::default()
         };
@@ -4084,7 +3853,7 @@ mod stress_tests {
 ///
 /// These tests operate on 100K-1M entry datasets matching Cardano mainnet UTxO
 /// dimensions (36-byte keys, 200-byte values) and verify correctness across
-/// compaction, tombstone cleanup, range scans, and WAL crash recovery at scale.
+/// compaction, tombstone cleanup, range scans, and the restore after a crash at scale.
 ///
 /// Run with: `cargo test -p dugite-lsm --features large-tests -- mainnet_scale`
 #[cfg(all(test, feature = "large-tests"))]
@@ -4107,8 +3876,6 @@ mod mainnet_scale_tests {
             block_cache_size: 64 * 1024 * 1024, // 64 MB cache
             bloom_filter_bits_per_key: 10,
             size_ratio: 4,
-            wal_enabled: true,
-            wal_segment_size: 64 * 1024 * 1024,
             page_size: 65536,
             fsync: true,
         }
@@ -4326,92 +4093,44 @@ mod mainnet_scale_tests {
     }
 
     // ---------------------------------------------------------------------------
-    // Test 3: WAL crash recovery at 100K scale
+    // Test 3: a crash and the restore after it at 100K scale
     // ---------------------------------------------------------------------------
 
-    /// Write 100K entries with WAL enabled, using a large memtable to suppress
-    /// all auto-flushes (so data remains only in WAL + in-memory memtable).
-    /// Drop the tree without calling flush() to simulate a process crash.
-    /// Reopen the database and verify all 100K entries are recovered from the WAL.
-    ///
-    /// This validates that:
-    /// - WAL log entries are durable before the process exits.
-    /// - WAL replay on reopen reconstructs the full memtable exactly.
-    /// - No entries are lost, corrupted, or duplicated during replay.
-    ///
-    /// The large memtable (512 MB) ensures zero automatic flushes occur during
-    /// the write phase, making the WAL the sole recovery mechanism.
+    /// 100K entries in a snapshot, later writes in a run and in the memtable, then a
+    /// crash. The restore a start does gives exactly the 100K entries.
     #[test]
-    fn test_mainnet_scale_wal_crash_recovery() {
+    fn test_mainnet_scale_restore_after_a_crash() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().to_path_buf();
-
         const TOTAL: u64 = 100_000;
-
-        // Phase 1: write without flushing — WAL is the only durability guarantee.
         {
-            let config = LsmConfig {
-                memtable_size: 512 * 1024 * 1024, // 512 MB — no auto-flush for 100K UTxOs
-                wal_enabled: true,
-                ..mainnet_config()
-            };
-            let mut tree = LsmTree::open(&db_path, config).unwrap();
-
-            eprintln!(
-                "[test_mainnet_scale_wal_crash_recovery] writing {TOTAL} entries (WAL only)..."
-            );
+            let mut tree = LsmTree::open(dir.path(), mainnet_config()).unwrap();
             for seed in 0..TOTAL {
-                let k = utxo_key(seed);
-                let v = utxo_value(seed);
-                tree.insert(&k, &v).unwrap();
+                tree.insert(&utxo_key(seed), &utxo_value(seed)).unwrap();
             }
-
-            // Drop WITHOUT calling flush() — this is the crash.
-            // All data is in the WAL on disk and the in-memory memtable only.
-            eprintln!(
-                "[test_mainnet_scale_wal_crash_recovery] simulating crash (drop without flush)..."
-            );
-        }
-
-        // Phase 2: reopen and verify WAL replay recovers all entries.
-        {
-            let config = LsmConfig {
-                memtable_size: 512 * 1024 * 1024,
-                wal_enabled: true,
-                ..mainnet_config()
-            };
-            let tree = LsmTree::open(&db_path, config).unwrap();
-            eprintln!(
-                "[test_mainnet_scale_wal_crash_recovery] reopened, verifying {TOTAL} entries..."
-            );
-
-            // Verify all TOTAL entries are present and have the correct value.
-            let mut missing = 0usize;
-            let mut wrong = 0usize;
-            for seed in 0..TOTAL {
-                let k = utxo_key(seed);
-                let expected_v = utxo_value(seed);
-                match tree.get(&k).unwrap() {
-                    Some(v) => {
-                        if v.as_bytes() != expected_v.as_bytes() {
-                            wrong += 1;
-                        }
-                    }
-                    None => missing += 1,
+            tree.save_snapshot("s", "l").unwrap();
+            for seed in 0..1_000 {
+                tree.delete(&utxo_key(seed)).unwrap();
+                tree.insert(&utxo_key(TOTAL + seed), &utxo_value(seed))
+                    .unwrap();
+                if seed == 500 {
+                    tree.flush().unwrap();
                 }
             }
-            assert_eq!(
-                missing, 0,
-                "{missing} entries lost during WAL crash recovery (out of {TOTAL})"
-            );
-            assert_eq!(
-                wrong, 0,
-                "{wrong} entries have wrong values after WAL crash recovery (out of {TOTAL})"
-            );
-
-            eprintln!(
-                "[test_mainnet_scale_wal_crash_recovery] all {TOTAL} entries recovered — PASS"
-            );
+            // Dropped without a flush: the crash.
+        }
+        let mut tree = LsmTree::open(dir.path(), mainnet_config()).unwrap();
+        assert!(
+            tree.get(&utxo_key(TOTAL)).unwrap().is_some(),
+            "control: the live state is ahead of the snapshot"
+        );
+        tree.restore_from_snapshot("s").unwrap();
+        for seed in 0..TOTAL {
+            let got = tree.get(&utxo_key(seed)).unwrap();
+            assert_eq!(got, Some(utxo_value(seed)), "entry {seed}");
+        }
+        for seed in 0..1_000 {
+            let got = tree.get(&utxo_key(TOTAL + seed)).unwrap();
+            assert_eq!(got, None, "later entry {seed}");
         }
     }
 }
@@ -4437,7 +4156,6 @@ mod levelling_tests {
             block_cache_size: 4 * 1024 * 1024,
             bloom_filter_bits_per_key: 10,
             size_ratio: 4,
-            wal_enabled: false,
             // `open_snapshot` reads with the default page size.
             fsync: false,
             ..LsmConfig::default()

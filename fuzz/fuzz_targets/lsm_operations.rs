@@ -88,8 +88,6 @@ fuzz_target!(|data: &[u8]| {
         memtable_size: 4096,
         block_cache_size: 8192,
         bloom_filter_bits_per_key: 10,
-        wal_enabled: true,
-        wal_segment_size: 4096,
         // Every insert flushes: an fsync per flush would dominate the run.
         fsync: false,
         ..LsmConfig::default()

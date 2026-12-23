@@ -142,6 +142,15 @@ pub(super) async fn deliver_tx(
     panic!("pool never elected");
 }
 
+/// Write what the UTxO store holds in memory to a run, as its flushes do between
+/// two snapshots: a crash after this leaves the store ahead of the snapshot.
+pub(super) async fn flush_store(node: &super::Node) {
+    let mut ls = node.ledger_state.write().await;
+    if let Some(store) = ls.utxo.utxo_set.store_mut() {
+        store.flush().expect("flush the UTxO store");
+    }
+}
+
 pub(super) fn copy_image(src: &std::path::Path, dst: &std::path::Path) {
     for entry in std::fs::read_dir(src).expect("read dir") {
         let entry = entry.expect("entry");
@@ -185,41 +194,24 @@ pub(super) struct Crash {
 }
 
 /// Build a chain, snapshot, then apply `n` chained spends live and take a
-/// crash image (no shutdown snapshot).
+/// crash image (no shutdown snapshot). The store has all of them in its runs.
 pub(super) async fn crash_n_ahead(
     storage: dugite_storage::StorageConfig,
     n: usize,
     variant: Variant,
 ) -> Crash {
-    crash_n_ahead_as(storage, n, variant, OutputDatum::None, Kill::default()).await
+    crash_n_ahead_as(storage, n, variant, OutputDatum::None, Some(n)).await
 }
 
-/// How much of the blocks after the snapshot a killed node leaves in the store.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Kill {
-    /// The store wrote its log.
-    pub log: bool,
-    /// The store wrote its buffer to a run after this block.
-    pub flushed_after: Option<usize>,
-}
-
-impl Default for Kill {
-    fn default() -> Self {
-        Kill {
-            log: true,
-            flushed_after: None,
-        }
-    }
-}
-
-/// As [`crash_n_ahead`], with `datum` in the output of the last block, for a kill
-/// as `kill` says.
+/// As [`crash_n_ahead`], with `datum` in the output of the last block, for a
+/// store that wrote its buffer to a run after block `flushed_after`. The blocks
+/// after that one are lost to it.
 pub(super) async fn crash_n_ahead_as(
     storage: dugite_storage::StorageConfig,
     n: usize,
     variant: Variant,
     datum: OutputDatum,
-    kill: Kill,
+    flushed_after: Option<usize>,
 ) -> Crash {
     crate::node::era_tag_tests::retain_volatile_blocks(2);
     let mut h = Harness::new_with(PV, 2, storage.clone()).await;
@@ -245,7 +237,6 @@ pub(super) async fn crash_n_ahead_as(
     };
     {
         let mut ls = h.node.ledger_state.write().await;
-        ls.utxo.utxo_set.set_wal_enabled(kill.log);
         ls.utxo
             .utxo_set
             .insert(input.clone(), out(&sk, 100_000_000));
@@ -270,10 +261,8 @@ pub(super) async fn crash_n_ahead_as(
         tip = deliver_tx(&mut h, tip, block_no, tx).await;
         hashes.push(tip.1);
         after_block(&mut h, i, variant).await;
-        if kill.flushed_after == Some(i) {
-            let mut ls = h.node.ledger_state.write().await;
-            let store = ls.utxo.utxo_set.store_mut().expect("lsm store");
-            store.flush().expect("flush");
+        if flushed_after == Some(i) {
+            flush_store(&h.node).await;
         }
     }
     let live_utxo = sorted_utxo(&h.node).await;
@@ -399,16 +388,11 @@ async fn crash_three_spends_ahead_recovers() {
     assert_recovered(&c, &o);
 }
 
-/// The same, with nothing of the store on disk but its runs: all that a store
-/// without a log leaves. The third block is lost, the first two are in a run
-/// that the snapshot does not have.
+/// The same with the last flush after the second spend: the third block is lost
+/// to the store, the first two are in a run that the snapshot does not have.
 #[tokio::test(flavor = "multi_thread")]
-async fn crash_three_spends_ahead_recovers_without_a_log() {
-    let kill = Kill {
-        log: false,
-        flushed_after: Some(2),
-    };
-    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, kill).await;
+async fn crash_two_flushed_spends_ahead_recovers() {
+    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, Some(2)).await;
     let left = left_in_the_store(&c);
     assert_ne!(left, c.live_utxo, "control: the third block is lost");
     let o = restart_and_replay(&c).await;
@@ -417,12 +401,8 @@ async fn crash_three_spends_ahead_recovers_without_a_log() {
 
 /// The same with nothing written since the snapshot.
 #[tokio::test(flavor = "multi_thread")]
-async fn crash_three_spends_ahead_recovers_without_a_log_or_a_flush() {
-    let kill = Kill {
-        log: false,
-        flushed_after: None,
-    };
-    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, kill).await;
+async fn crash_without_a_flush_since_the_snapshot_recovers() {
+    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, None).await;
     let left = left_in_the_store(&c);
     assert_ne!(left, c.live_utxo, "control: the three blocks are lost");
     let o = restart_and_replay(&c).await;
@@ -454,21 +434,7 @@ async fn crash_three_spends_ahead_recovers_in_memory() {
 /// replay), then a normal start: the restore must be repeatable.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_second_crash_right_after_the_restore_recovers() {
-    a_second_crash_recovers(Kill::default()).await;
-}
-
-/// The same without a log.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_second_crash_right_after_the_restore_recovers_without_a_log() {
-    let kill = Kill {
-        log: false,
-        flushed_after: Some(2),
-    };
-    a_second_crash_recovers(kill).await;
-}
-
-async fn a_second_crash_recovers(kill: Kill) {
-    let c = crash_n_ahead_as(lsm(), 3, Variant::Paired, OutputDatum::None, kill).await;
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
     {
         let node = build_node(c.image.path(), c.storage.clone());
         let second = tempfile::tempdir().expect("tempdir");
@@ -637,6 +603,7 @@ async fn a_kill_during_a_genesis_replay_does_not_pair_the_store_with_an_old_snap
             .utxo
             .utxo_set
             .insert(key_input(), out(&key(), 5_000_000));
+        flush_store(&node).await;
         copy_image(c.image.path(), killed.path());
     }
     let db = killed.path().join("db");
@@ -1592,6 +1559,7 @@ async fn scenario(storage: dugite_storage::StorageConfig, restart: bool) {
     assert_eq!(h.ledger_tip_point().await, t2);
 
     let mut h = if restart {
+        flush_store(&h.node).await;
         {
             let mut db = h.node.chain_db.write().await;
             db.persist().expect("persist");
@@ -1911,6 +1879,7 @@ async fn switch_image_with(
         }
     }
     let live_utxo = sorted_utxo(&h.node).await;
+    flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist ImmutableDB");
@@ -2568,8 +2537,8 @@ fn store_and_snapshots(db: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
     all
 }
 
-/// Everything in `before` is still there, unchanged. What a holder's own open
-/// adds (its `lock` file and an empty WAL segment) is allowed.
+/// Everything in `before` is still there, unchanged. The `lock` file that a
+/// holder's own open adds is allowed.
 fn assert_untouched(
     before: &[(std::path::PathBuf, u64)],
     after: &[(std::path::PathBuf, u64)],
@@ -2582,11 +2551,7 @@ fn assert_untouched(
         );
     }
     for (p, len) in after.iter().filter(|e| !before.contains(e)) {
-        let own = p.file_name().is_some_and(|n| n == "lock")
-            || (*len == 0
-                && p.parent()
-                    .and_then(|d| d.file_name())
-                    .is_some_and(|d| d == "wal"));
+        let own = p.file_name().is_some_and(|n| n == "lock");
         assert!(own, "{what}: {p:?} ({len} bytes) was added");
     }
 }

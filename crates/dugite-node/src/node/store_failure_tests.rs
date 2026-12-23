@@ -12,7 +12,7 @@ use super::empty_topology_tests::{counted_clock, with_hang_guard};
 use super::era_tag_tests::{build_node, close_node, Harness};
 use super::utxo_pairing_tests::{
     assert_recovered, crash_n_ahead, crash_n_ahead_as, deliver_tx, key, lsm, out,
-    restart_and_replay, sorted_utxo, spend, Kill, Variant,
+    restart_and_replay, sorted_utxo, spend, Variant,
 };
 
 const PV: u64 = 10;
@@ -528,6 +528,7 @@ async fn a_failure_while_the_store_is_opened_names_the_remedy() {
             tree.save_snapshot(&name, &label).unwrap();
         }
         tree.delete(&key).unwrap();
+        tree.flush().unwrap();
     }
     assert_start_names_the_remedy(crash.image.path());
 }
@@ -538,7 +539,11 @@ async fn a_failure_while_the_store_is_opened_names_the_remedy() {
 async fn what_an_unlabelled_store_holds_does_not_stop_the_start() {
     let crash = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
     let (key, garbage) = undecodable();
-    store_of(crash.image.path()).insert(&key, &garbage).unwrap();
+    {
+        let mut tree = store_of(crash.image.path());
+        tree.insert(&key, &garbage).unwrap();
+        tree.flush().unwrap();
+    }
     let node = build_node(crash.image.path(), lsm());
     assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
     assert_eq!(node.ledger_halted(), None);
@@ -546,26 +551,11 @@ async fn what_an_unlabelled_store_holds_does_not_stop_the_start() {
 }
 
 /// A start restores the snapshot saved with the ledger snapshot before it reads
-/// the store. What a crash left in the live state, in the log or in a run, is
-/// not in the way: the node starts at the snapshot and catches up from there.
+/// the store. What a crash left in the live state is not in the way: the node
+/// starts at the snapshot and catches up from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_crash_left_in_the_live_store_does_not_stop_the_start() {
-    what_a_crash_left_is_thrown_away(Kill::default(), &[false, true]).await;
-}
-
-/// The same for a store without a log, which can only leave runs.
-#[tokio::test(flavor = "multi_thread")]
-async fn what_a_crash_left_without_a_log_does_not_stop_the_start() {
-    let kill = Kill {
-        log: false,
-        flushed_after: Some(2),
-    };
-    what_a_crash_left_is_thrown_away(kill, &[true]).await;
-}
-
-async fn what_a_crash_left_is_thrown_away(kill: Kill, in_runs: &[bool]) {
-    let none = dugite_primitives::transaction::OutputDatum::None;
-    let mut crash = crash_n_ahead_as(lsm(), 3, Variant::Paired, none, kill).await;
+    let crash = crash_n_ahead(lsm(), 3, Variant::Paired).await;
     let sound = copy_of(crash.image.path());
     let node = build_node(sound.path(), lsm());
     let tip = node.ledger_state.read().await.tip.point.clone();
@@ -575,56 +565,35 @@ async fn what_a_crash_left_is_thrown_away(kill: Kill, in_runs: &[bool]) {
     drop(node);
 
     let (key, garbage) = undecodable();
-    let image = copy_of(crash.image.path());
-    for &in_a_run in in_runs {
-        crash.image = copy_of(image.path());
-        {
-            let mut tree = store_of(crash.image.path());
-            tree.insert(&key, &garbage).unwrap();
-            if in_a_run {
-                tree.flush().unwrap();
-            }
-        }
-        let opened = copy_of(crash.image.path());
-        let left = store_of(opened.path());
-        assert_eq!(left.get(&key).unwrap(), Some(garbage.clone()), "control");
-
-        let started = copy_of(crash.image.path());
-        let node = build_node(started.path(), lsm());
-        assert_eq!(node.ledger_state.read().await.tip.point, tip);
-        assert_eq!(sorted_utxo(&node).await, at_the_snapshot, "run {in_a_run}");
-        assert_eq!(node.ledger_halted(), None);
-        assert!(super::utxo_pairing_tests::store_paired(&node).await);
-        drop(node);
-        assert_recovered(&crash, &restart_and_replay(&crash).await);
+    {
+        let mut tree = store_of(crash.image.path());
+        tree.insert(&key, &garbage).unwrap();
+        tree.flush().unwrap();
     }
+    let opened = copy_of(crash.image.path());
+    let left = store_of(opened.path());
+    assert_eq!(left.get(&key).unwrap(), Some(garbage), "control");
+
+    let started = copy_of(crash.image.path());
+    let node = build_node(started.path(), lsm());
+    assert_eq!(node.ledger_state.read().await.tip.point, tip);
+    assert_eq!(sorted_utxo(&node).await, at_the_snapshot);
+    assert_eq!(node.ledger_halted(), None);
+    assert!(super::utxo_pairing_tests::store_paired(&node).await);
+    drop(node);
+    assert_recovered(&crash, &restart_and_replay(&crash).await);
 }
 
 /// A block creates an output that takes 6 KB in the block and more than 64 KiB
-/// in the store, and the node is killed. The log gives the output back whole,
-/// and the next start succeeds. (The log used to give back the start of it,
-/// and every later start failed on it.)
+/// in the store, and the node is killed after the store wrote it to a run. The
+/// next start succeeds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kill_after_a_block_with_a_large_output_does_not_stop_the_start() {
-    a_kill_after_a_large_output(Kill::default()).await;
-}
-
-/// The same for a store without a log, with the output in a run.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_kill_after_a_large_output_without_a_log_does_not_stop_the_start() {
-    let kill = Kill {
-        log: false,
-        flushed_after: Some(3),
-    };
-    a_kill_after_a_large_output(kill).await;
-}
-
-async fn a_kill_after_a_large_output(kill: Kill) {
     use dugite_primitives::transaction::{OutputDatum, PlutusData};
     let data = PlutusData::List(vec![PlutusData::List(vec![]); 5_500]);
     let raw_cbor = Some(dugite_serialization::encode_plutus_data(&data));
     let datum = OutputDatum::InlineDatum { data, raw_cbor };
-    let crash = crash_n_ahead_as(lsm(), 3, Variant::Paired, datum.clone(), kill).await;
+    let crash = crash_n_ahead_as(lsm(), 3, Variant::Paired, datum.clone(), Some(3)).await;
     let mut utxo = crash.live_utxo.iter();
     let (created, _) = utxo
         .find(|(_, o)| o.datum == datum)

@@ -1,8 +1,8 @@
 //! Startup replay after a crash, on the LSM UTxO store.
 //!
 //! The VolatileDB is replayed with `ValidateAll` at startup. After a crash the
-//! on-disk UTxO store is ahead of the ledger snapshot just loaded: its WAL
-//! replays on open, so it already holds the blocks applied after the snapshot.
+//! on-disk UTxO store is ahead of the ledger snapshot just loaded: its flushes
+//! land between snapshots, so it holds blocks applied after the snapshot.
 //! An honest block that spends an input would then fail validation, be cached
 //! as invalid and truncate the chain, and the stake distribution rebuilt from
 //! the store would be wrong. These tests drive the real node: blocks
@@ -220,6 +220,7 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
     // leaves; the live node's tasks keep its lock, so restart on a copy.
     // The ChainDB is made durable first, so the image differs from the live
     // node only in what B1 is about: no ledger snapshot after the spend.
+    super::utxo_pairing_tests::flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist ImmutableDB");
@@ -237,8 +238,8 @@ async fn crash_after_a_spend_replays_the_volatile_block() {
             Point::Specific(SlotNo(snapshot_tip.0), snapshot_tip.1),
             "the ledger comes back at the snapshot"
         );
-        // The WAL brought the store back ahead (the spend applied); opening
-        // the node restored it to the ledger snapshot.
+        // The store's last flush was after the spend; opening the node
+        // restored it to the ledger snapshot.
         assert!(
             ls.utxo.utxo_set.contains(&input),
             "Node::new must restore the store to the ledger snapshot's tip"
@@ -354,6 +355,7 @@ async fn crash_image_with_the_ledger_behind() -> (
         past.push((slot, hash, cbor));
         h.node.run_background_maintenance().await;
     }
+    super::utxo_pairing_tests::flush_store(&h.node).await;
     {
         let mut db = h.node.chain_db.write().await;
         db.persist().expect("persist ImmutableDB");

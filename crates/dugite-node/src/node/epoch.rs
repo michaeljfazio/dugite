@@ -531,10 +531,9 @@ pub(crate) fn save_snapshot_files(
 impl Node {
     /// Save a ledger state snapshot to the database directory.
     ///
-    /// When the UTxO store is backed by LSM (cardano-lsm), this also flushes
-    /// the memtable to SST files on disk via `save_utxo_snapshot()`.
-    /// cardano-lsm has no WAL — without this flush, all UTxO data is lost
-    /// on restart.
+    /// With the LSM UTxO store this also saves the store snapshot that belongs
+    /// to it, via `save_utxo_snapshot()`. The store has no write-ahead log: that
+    /// snapshot is what a restart restores.
     pub async fn save_ledger_snapshot(&self) {
         // A halted ledger is on a tip the chain has left; see `halt_ledger`.
         if self.ledger_halted().is_some() {
@@ -571,7 +570,7 @@ impl Node {
             // writes. Diffs are `#[serde(skip)]` (nothing to persist) and
             // `push_bounded` already caps live memory at k entries.
 
-            // Flush UTxO store to disk FIRST (cardano-lsm has no WAL).
+            // Flush UTxO store to disk FIRST.
             // MUST stay under the lock: `LsmTree::save_snapshot` takes
             // `&mut self` and concurrent flush is not supported.
             // #767: the LSM flush (memtable→SST + possible compaction) is a

@@ -374,6 +374,7 @@ fn lsm_round_trip(
         for (i, o) in utxos {
             store.insert(i.clone(), o.clone());
         }
+        store.flush().unwrap();
     }
     let store = UtxoStore::open(&path).unwrap();
     utxos

@@ -410,8 +410,10 @@ mod tests {
     #[test]
     fn a_store_reopens_while_a_view_of_it_is_alive() {
         let dir = tempfile::tempdir().unwrap();
-        let (tree, model) = about_to_compact(dir.path());
+        let (mut tree, model) = about_to_compact(dir.path());
         let view = tree.read_view().unwrap();
+        // Only what was flushed is there after the store is opened again.
+        tree.flush().unwrap();
         drop(tree);
 
         let mut tree = LsmTree::open(dir.path(), small()).unwrap();

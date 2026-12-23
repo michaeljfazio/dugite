@@ -3945,8 +3945,8 @@ mod tests {
     }
 
     /// After a crash the on-disk UTxO store is ahead of the ledger snapshot
-    /// loaded at startup: its WAL is replayed on open, so it already holds
-    /// the blocks applied after the snapshot. Re-validating such a block
+    /// loaded at startup: its flushes land between snapshots, so it can hold
+    /// blocks applied after the snapshot. Re-validating such a block
     /// against it fails on the inputs that block itself spent. Restoring the
     /// store to the "ledger" snapshot that pairs with the loaded ledger
     /// state makes the honest block apply again.

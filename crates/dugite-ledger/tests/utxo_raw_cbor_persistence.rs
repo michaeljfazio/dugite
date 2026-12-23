@@ -278,6 +278,7 @@ fn lsm_round_trip(utxos: &[(TransactionInput, TransactionOutput)]) -> Vec<Transa
         for (input, output) in utxos {
             store.insert(input.clone(), output.clone());
         }
+        store.flush().unwrap();
     }
     let store = UtxoStore::open(&path).unwrap();
     utxos
