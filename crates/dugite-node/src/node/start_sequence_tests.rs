@@ -17,6 +17,7 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
+use dugite_storage::chain_db::{immutable_chunk_size, DEFAULT_SECURITY_PARAM_K};
 use tokio::sync::{mpsc, watch};
 
 use super::body_binding_tests::{forge_with, missing_input_spend};
@@ -519,4 +520,56 @@ fn a_block_on_the_fork_does_not_halt_every_start() {
         }));
     }
     assert!(halts[1].2.is_none(), "every start halts: {halts:#?}");
+}
+
+/// The pruner runs on the stored chain, with the ImmutableDB tip at block 1 or 2 and the
+/// start point at block 3. It leaves the snapshot at the branch point, block 2, and no
+/// start halts.
+fn pruning_leaves_what_a_switch_at_the_start_needs(storage: dugite_storage::StorageConfig) {
+    for immutable_tip in [1usize, 2] {
+        let scene = scene(&storage, 3, true);
+        let (dir, config) = (scene.dir.path().to_path_buf(), storage.clone());
+        let base = scene.base[..immutable_tip].to_vec();
+        let (tip, expected) = process(move || async move {
+            // Straight into the ImmutableDB, as a copy leaves it whose blocks are still
+            // in the volatile log.
+            let mut immutable = dugite_storage::ImmutableDB::open_for_writing(
+                &dir.join("db/immutable"),
+                immutable_chunk_size(DEFAULT_SECURITY_PARAM_K),
+            )
+            .expect("open");
+            let mut expected = Point::Origin;
+            for cbor in &base {
+                let block = dugite_serialization::decode_block(cbor).expect("decodes");
+                let (slot, hash) = (block.slot(), *block.hash());
+                immutable
+                    .append_block(slot.0, block.block_number().0, &hash, cbor, false)
+                    .expect("append");
+                expected = Point::Specific(slot, hash);
+            }
+            immutable.flush().expect("flush");
+            drop(immutable);
+            let mut h = open(&dir, config).await;
+            h.node.snapshot_policy.max_snapshots = 1;
+            h.node.save_ledger_snapshot().await;
+            let db = h.node.chain_db.read().await;
+            (db.get_immutable_tip_point(), expected)
+        });
+        assert_eq!(tip, Some(expected), "control");
+        let first = start(&scene, &storage, Until::Runs);
+        assert_eq!(first.from, point(scene.snapshot), "control: {first:?}");
+        let next = start(&scene, &storage, Until::Runs);
+        let halts = [&first.halted, &next.halted];
+        assert_eq!(halts, [&None, &None], "ImmutableDB tip at {immutable_tip}");
+        assert_eq!(next.ledger, point(scene.fork[2].0), "{next:?}");
+    }
+}
+
+#[test]
+fn pruning_leaves_what_a_switch_at_the_start_needs_lsm() {
+    pruning_leaves_what_a_switch_at_the_start_needs(lsm_storage());
+}
+#[test]
+fn pruning_leaves_what_a_switch_at_the_start_needs_in_memory() {
+    pruning_leaves_what_a_switch_at_the_start_needs(in_memory());
 }
