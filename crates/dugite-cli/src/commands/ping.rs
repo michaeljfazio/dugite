@@ -80,13 +80,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
-/// Handshake/keepalive ingress cap — matches `dugite-node`'s own
-/// `peer_connection.rs::DEFAULT_INGRESS_LIMIT` (4 MB).
+/// Handshake/keepalive ingress cap (4 MB).
 const DEFAULT_INGRESS_LIMIT: usize = 4 * 1024 * 1024;
-/// ChainSync ingress cap — matches `dugite-node`'s
-/// `peer_connection.rs::CHAINSYNC_INGRESS_LIMIT` (a `MsgIntersectNotFound`
-/// reply is tiny, but the channel is shared infrastructure sized the same
-/// way production connections size it).
+/// ChainSync ingress cap. A `MsgIntersectNotFound` reply is tiny.
 const CHAINSYNC_INGRESS_LIMIT: usize = 512 * 1024;
 /// Interval between KeepAlive pings under `--count` — matches the ~1s
 /// cadence observed in a real `cardano-cli ping --count` capture's

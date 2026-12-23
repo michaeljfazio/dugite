@@ -49,7 +49,7 @@ use minicbor::Encoder;
 use crate::codec::Point;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
-use crate::protocol::CBOR_TAG_EMBEDDED;
+use crate::protocol::{recv_in_state, CBOR_TAG_EMBEDDED, SMALL_BYTE_LIMIT};
 use crate::{BlockLookupError, BlockProvider};
 
 use super::{decode_message, encode_message, BlockFetchMessage, TAG_BLOCK};
@@ -103,7 +103,8 @@ impl BlockFetchServer {
         block_provider: &B,
     ) -> Result<(), ProtocolError> {
         loop {
-            let msg_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+            let msg_bytes =
+                recv_in_state(channel, "BlockFetch", "BFIdle", SMALL_BYTE_LIMIT).await?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "BlockFetch",
                 reason: e,

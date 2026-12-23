@@ -43,6 +43,11 @@ const TAG_DONE: u64 = 2;
 /// reject early to prevent unbounded `Vec::reserve` from a hostile peer.
 const MAX_SHARED_ADDRS: u64 = u8::MAX as u64;
 
+/// The longest message in either state: `4 * 1440 - 8`, what fits in the peer's
+/// ingress queue with its SDU header (`byteLimitsPeerSharing`, ouroboros-network
+/// 2.1.1.0 `PeerSharing/Codec.hs`).
+pub const BYTE_LIMIT: usize = 4 * 1440 - 8;
+
 /// Encode a PeerSharing message as CBOR.
 pub fn encode_message(msg: &PeerSharingMessage) -> Vec<u8> {
     let mut buf = Vec::new();

@@ -205,9 +205,37 @@ per-protocol sections below give the upstream number.
 | PeerSharing | requests **8** peers per round, max **2** requests in flight globally; decode cap 255 addresses; non-routable addresses (RFC1918, CGNAT 100.64/10, loopback, link-local, IPv6 ULA) filtered on both sides | `protocol/peersharing/`, `node/connection_lifecycle.rs` |
 | Mux SDU payload read timeout | 30 s after a header arrives (header wait is deliberately unbounded) | `mux/ingress.rs` |
 | Inbound connection idle timeout | 300 s | `connection/manager.rs` |
-| Ingress byte limits | default 4 MB; ChainSync 512 KB; BlockFetch 48 MB; TxSubmission 8 MB; N2C channels 1 MB | `node/peer_connection.rs` |
+| Ingress byte limits | as Haskell for N2N, except the BlockFetch client's 48 MiB; N2C channels 1 MiB; see [Ingress Queue Limits](#ingress-queue-limits) | `node/peer_connection.rs`, `node/mod.rs` |
+| Message byte limits | as Haskell's per-state limits for N2N, checked while a message arrives; N2C has none in Haskell, dugite's 1 MiB ingress limit bounds the message | `protocol/mod.rs` |
 | Mux boundary walk CBOR nesting depth cap | 64 (the mux sees tag-24 byte envelopes, not the nesting of the transactions and blocks inside them; the typed decoders have no depth limit, as in Haskell) | `codec.rs` |
 | LocalStateQuery query blob cap | 4 KB | `protocol/local_state_query/server.rs` |
+
+### Ingress Queue Limits
+
+What a peer may have sent on a mini-protocol that is not read yet. The headers of
+the SDUs count too, 8 bytes each. More than the limit ends the connection
+(`IngressQueueOverRun`). The limit differs by direction: a client receives the
+replies, a server the requests.
+
+`framed(n)` is `n + 8 × ⌈n / 12288⌉`; all but the PeerSharing client's have a
+margin of 10 % on top.
+
+| Protocol | Client (bytes) | Server (bytes) |
+|---|---|---|
+| ChainSync | 300 × framed(1400): 464 640 | framed(65 535): 72 141 |
+| BlockFetch | the larger of 10 blocks of 2 MiB and 100 of 90 112 bytes: 23 083 962; **dugite 48 MiB** | ⌈65 535 / 90⌉ × framed(90): 78 586 |
+| TxSubmission2 | ⌈65 535 / 58⌉ × (framed(48) + 2 × framed(5)): 101 926 | 10 × (framed(48) + framed(65 540)): 722 084 |
+| KeepAlive | framed(1280): 1 416 | 1 416 |
+| PeerSharing | 4 × 1440: 5 760 | 1440: 1 584 |
+| all N2C | 4 294 967 295 | 4 294 967 295; **dugite 1 MiB** |
+
+In dugite the ChainSync client's limit grows with `DUGITE_PIPELINE_DEPTH` when that
+is more than 300. The BlockFetch client's is higher than Haskell's because dugite
+keeps up to two ranges of 8 MiB in flight.
+
+Source: `cardano-diffusion/lib/Cardano/Network/NodeToNode.hs`,
+`cardano-diffusion/lib/Cardano/Network/NodeToClient.hs`,
+`network-mux/src/Network/Mux/Ingress.hs`
 
 ---
 
@@ -446,12 +474,8 @@ Source: `cardano-diffusion/lib/Cardano/Network/Diffusion/Configuration.hs:defaul
 
 ### Ingress Queue Limit
 
-`highMark × 1400 bytes × 1.1 safety factor`
-
-With `highMark=300`: approximately 462 000 bytes.
-
-Dugite enforces a flat **512 KB** ingress byte limit on the ChainSync channel
-(`crates/dugite-node/src/node/peer_connection.rs`).
+464 640 bytes for the client, 72 141 for the server. See
+[Ingress Queue Limits](#ingress-queue-limits).
 
 ---
 
@@ -559,7 +583,8 @@ Source: `cardano-diffusion/lib/Cardano/Network/Diffusion/Configuration.hs:defaul
 
 ### Ingress Queue Limit
 
-`max(10 × 2 097 154, 100 × 90 112) × 1.1` ≈ 22 MB.
+23 083 962 bytes for the client (dugite: 48 MiB), 78 586 for the server. See
+[Ingress Queue Limits](#ingress-queue-limits).
 
 ---
 
@@ -717,7 +742,7 @@ Source: `ouroboros-network/ouroboros-network/protocols/lib/Ouroboros/Network/Pro
 
 The 60-second init delay is applied via `threadDelay` before the V1 server makes
 its first `MsgRequestTxIds`. This intentionally avoids requesting transactions
-during initial chain sync.
+during initial chain sync. Dugite does not have this delay.
 
 ### V2 Server Constants (experimental)
 
@@ -740,9 +765,8 @@ transitioning to `StIdle`. Sending any other message first is a protocol error.
 
 ### Ingress Queue Limit
 
-`maxUnacknowledgedTxIds × (44 + 65536) × 1.1`
-
-With `maxUnacknowledgedTxIds=100`: approximately 6 666 400 bytes.
+722 084 bytes for the server, which receives the txs, 101 926 for the client. See
+[Ingress Queue Limits](#ingress-queue-limits).
 
 ---
 
@@ -864,6 +888,10 @@ than 255 peers (`word8` max).
 |----------|-------------|
 | `StIdle` | waitForever |
 | `StBusy` | 60 s (longWait) |
+
+### Byte Limits
+
+Both states: 5752 bytes (`4 × 1440 − 8`).
 
 ### Server Address Selection Policy
 
@@ -1473,7 +1501,8 @@ connection.
 | LocalStateQuery | `AcquireFailurePointTooOld` | `SpecificPoint` is outside the volatile window |
 | LocalStateQuery | `AcquireFailurePointNotOnChain` | `SpecificPoint` not on the node's chain |
 | LocalStateQuery | `ImmutableTip` on old version | Attempting `MsgAcquire(ImmutableTip)` before N2C V16 |
-| Any             | Byte limit exceeded   | Ingress queue overflow (per-state byte limits) |
+| Any             | `IngressQueueOverRun` | More unread bytes than the ingress queue may hold |
+| Any N2N         | `ExceededSizeLimit`   | A message longer than its state allows |
 | Any             | Timeout exceeded      | Per-state timing limits (see per-protocol tables) |
 
 ---

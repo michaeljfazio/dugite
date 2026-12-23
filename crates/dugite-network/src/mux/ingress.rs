@@ -57,6 +57,13 @@ pub(crate) const INGRESS_CHANNEL_CAPACITY: usize = 4096;
 /// Reserved protocol ID that is silently discarded on ingress.
 const RESERVED_PROTOCOL_ID: u16 = 1;
 
+/// What an SDU counts in an ingress queue: its payload and its header
+/// (`len + msHeaderLength + blobLen`, network-mux 1.2.0.0 `Mux/Ingress.hs`
+/// L140-161). The channel takes the same off when it reads the chunk.
+pub(crate) const fn queued_bytes(payload_len: usize) -> usize {
+    HEADER_SIZE + payload_len
+}
+
 /// Per-SDU read deadline matching Haskell's `sduTimeout` (30 seconds).
 ///
 /// This timeout applies ONLY to in-progress SDU reads — NOT to idle waits.
@@ -192,16 +199,14 @@ impl IngressTask {
 
             match self.routes.get_mut(&key) {
                 Some(route) => {
-                    let payload_len = payload.len();
-
-                    // A-012 (security audit 2026-05-19): skip counter ops for
-                    // zero-length payloads entirely — fetch_add(0)+fetch_sub(0) is
-                    // a no-op and the atomic bus lock is wasted work.
-                    if payload_len == 0 {
+                    // A-012 (security audit 2026-05-19): a zero-length payload is not
+                    // queued, so it does not count either.
+                    if payload.is_empty() {
                         // Zero-length SDUs are valid per spec (keep-alive in some
                         // implementations). Accept silently with no counter change.
                         continue;
                     }
+                    let queued = queued_bytes(payload.len());
 
                     // Hold the SwappableSender lock across the ENTIRE
                     // counter-update + delivery critical section. This closes
@@ -226,19 +231,15 @@ impl IngressTask {
                     let sender = route.tx.lock();
 
                     // `fetch_add` returns the value *before* addition, so the new
-                    // total is `prev + payload_len`.
-                    let prev = route
-                        .bytes_in_flight
-                        .fetch_add(payload_len, Ordering::Relaxed);
-                    let new_total = prev + payload_len;
+                    // total is `prev + queued`.
+                    let prev = route.bytes_in_flight.fetch_add(queued, Ordering::Relaxed);
+                    let new_total = prev + queued;
 
                     if new_total > route.limit {
                         // Revert the addition before returning the error so that
                         // the counter stays consistent if this route is somehow
                         // reused (though in practice the connection is torn down).
-                        route
-                            .bytes_in_flight
-                            .fetch_sub(payload_len, Ordering::Relaxed);
+                        route.bytes_in_flight.fetch_sub(queued, Ordering::Relaxed);
                         return Err(MuxError::IngressQueueOverrun {
                             protocol_id: header.protocol_id,
                             bytes: new_total,
@@ -254,9 +255,7 @@ impl IngressTask {
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                             // Channel full — protocol is not consuming fast enough.
                             // Revert counter and return fatal overrun error.
-                            route
-                                .bytes_in_flight
-                                .fetch_sub(payload_len, Ordering::Relaxed);
+                            route.bytes_in_flight.fetch_sub(queued, Ordering::Relaxed);
                             return Err(MuxError::IngressQueueOverrun {
                                 protocol_id: header.protocol_id,
                                 bytes: new_total,
@@ -268,9 +267,7 @@ impl IngressTask {
                             // progress between old receiver drop and new sender install).
                             // Undo counter and continue — the mux and TCP stay alive;
                             // the next resubscribe() call will install a fresh sender.
-                            route
-                                .bytes_in_flight
-                                .fetch_sub(payload_len, Ordering::Relaxed);
+                            route.bytes_in_flight.fetch_sub(queued, Ordering::Relaxed);
                         }
                     }
                 }
@@ -782,17 +779,17 @@ mod tests {
         .await
         .unwrap();
 
-        // bytes_in_flight should reflect the 5 bytes queued in the channel
-        // (not yet consumed by the receiver).
+        // The 5 bytes in the channel, not yet consumed by the receiver, and the
+        // 8 of their SDU header.
         assert_eq!(
             bytes_in_flight.load(std::sync::atomic::Ordering::Relaxed),
-            5,
-            "bytes_in_flight should equal the payload size after delivery"
+            13,
+            "bytes_in_flight should equal header and payload after delivery"
         );
 
         // Consuming the chunk decrements bytes_in_flight via MuxChannel::recv(),
         // but here we drive it manually via the raw mpsc receiver — so counter
-        // stays at 5 until a MuxChannel consumer calls fetch_sub.
+        // stays at 13 until a MuxChannel consumer calls fetch_sub.
         let chunk = rx.recv().await.unwrap();
         assert_eq!(chunk.len(), 5);
     }

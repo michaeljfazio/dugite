@@ -229,13 +229,13 @@ pub(crate) fn txsubmission_server_task(
 /// does not have the mini-protocol there (cardano-diffusion 1.4.1.0
 /// `NodeToNode.hs` L324-333), and its mux ends the connection on the first
 /// bytes for it (`UnknownMiniProtocol`, `Network/Mux/Ingress.hs` L130). This
-/// one fails on the first message, which ends the connection too.
+/// one fails on the first bytes too, which ends the connection.
 fn peersharing_not_agreed() -> ServerProtocolTaskFn {
     Arc::new(|mut channel, cancel| {
         Box::pin(async move {
             tokio::select! {
-                message = channel.recv() => match message {
-                    Ok(_) => ServerProtocolOutcome::Failed(
+                message = channel.wait_for_data() => match message {
+                    Ok(()) => ServerProtocolOutcome::Failed(
                         "peer sharing was not agreed on".to_string(),
                     ),
                     // The connection ended.
@@ -314,7 +314,7 @@ pub(crate) async fn admit_n2n_tx(
     // (`Inbound/V2.hs` L385-392). The only byte bound on the wire is the per-message limit,
     // `largeByteLimit = 2_500_000` on `MsgReplyTxs` (`TxSubmission2/Codec.hs` L54-57,
     // `Protocol/Limits.hs` L105-106), whose breach ends the connection; dugite applies it
-    // before this function is reached (`protocol::txsubmission::check_message_size`).
+    // before this function is reached (`TxSubmissionState::byte_limit`).
     //
     // A tx over `maxTxSize` is caught only by the mempool's measure: `MaxTxSizeUTxO` from
     // `txInBlockSize`, comparing `sizeTxF` = 1 + |body| + |wits| + |aux or 1|, which does not
