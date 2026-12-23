@@ -31,7 +31,7 @@ const PV: u64 = 10;
 const BYRON_EPOCH_LENGTH: u64 = 21_600;
 const MAINNET_MAGIC: u64 = 764_824_073;
 
-fn preprod_byron_era() -> Vec<Vec<u8>> {
+pub(super) fn preprod_byron_era() -> Vec<Vec<u8>> {
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/preprod_byron_era/preprod_byron_era.hex");
     std::fs::read_to_string(&p)
@@ -76,6 +76,32 @@ fn write_chunks(dir: &std::path::Path, blocks: &[Vec<u8>]) {
     for (chunk, entries) in by_chunk {
         write_test_chunk(dir, chunk, &entries, true);
     }
+}
+
+/// An import that ends with an EBB: the tip's number is the EBB's own, which is
+/// its predecessor's, and not the number of stored blocks.
+#[test]
+fn an_ebb_as_the_tip_of_an_import_has_its_predecessors_number() {
+    let blocks = &mainnet_boundary()[..2];
+    let dir = tempfile::tempdir().unwrap();
+    let immutable = dir.path().join("immutable");
+    std::fs::create_dir(&immutable).unwrap();
+    write_chunks(&immutable, blocks);
+    let db = dugite_storage::ChainDB::open_with_genesis_parents(
+        dir.path(),
+        &dugite_storage::ImmutableConfig::default(),
+        10,
+        BYRON_EPOCH_LENGTH,
+        &[],
+    )
+    .unwrap();
+    let [last, ebb] = [&blocks[0], &blocks[1]].map(|raw| decode(raw));
+    assert!(ebb.is_byron_ebb() && !last.is_byron_ebb());
+    let tip = Tip {
+        point: Point::Specific(ebb.slot(), *ebb.hash()),
+        block_number: last.block_number(),
+    };
+    assert_eq!(db.get_immutable_tip(), tip);
 }
 
 async fn byron_harness(ledger: dugite_ledger::LedgerState) -> Harness {

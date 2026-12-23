@@ -14,6 +14,7 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 
 use super::body_binding_tests::restarted_with_stored_copy;
+use super::clock_and_genesis_wiring_tests::PREPROD_BYRON_GENESIS_HASH;
 use super::connection_lifecycle::PeerFailureKind;
 use super::era_tag_tests::Harness;
 use super::startup_replay_tests::extend;
@@ -251,7 +252,8 @@ fn genesis_ledger(network: &str, magic: u64) -> dugite_ledger::LedgerState {
 }
 
 pub(super) async fn preprod_harness() -> Harness {
-    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
+    let genesis = Hash32::from_hex(PREPROD_BYRON_GENESIS_HASH).unwrap();
+    let mut h = Harness::new_with_byron_genesis(PV, genesis).await;
     h.node.byron_epoch_length = 21_600;
     *h.node.ledger_state.write().await = genesis_ledger("preprod", PREPROD_MAGIC);
     h

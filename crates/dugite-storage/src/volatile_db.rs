@@ -1862,49 +1862,20 @@ impl VolatileDB {
             .collect()
     }
 
-    /// Bounded variant of [`selected_chain_entries`] for the immutable flush:
-    /// returns at most `max` entries whose `block_no` is in
-    /// `[start_block_no, finalize_up_to]`, iterating from the oldest end and
-    /// stopping as soon as `max` are collected or `finalize_up_to` is passed.
-    ///
-    /// This keeps `ChainDB::flush_to_immutable_batch_retain` O(batch) per call
-    /// instead of O(volatile_len). Once the volatile window is large (e.g. a
-    /// catch-up backlog of hundreds of thousands of blocks at the denser
-    /// Alonzo+ eras), materialising the entire selected chain on every 50-block
-    /// batch is O(N^2) and stalls the run loop for minutes — which freezes the
-    /// ledger tip and, via the forecast horizon, disconnects every peer.
-    pub fn selected_chain_entries_bounded(
+    /// The blocks of the selected chain, oldest first, without collecting them.
+    /// `None` for one that is not stored.
+    pub(crate) fn selected_blocks(
         &self,
-        start_block_no: u64,
-        finalize_up_to: u64,
-        max: usize,
-    ) -> Vec<(Hash32, u64, u64, Hash32)> {
-        let mut out = Vec::with_capacity(max.min(self.selected_chain.len()));
-        for hash in &self.selected_chain {
-            let Some(blk) = self.blocks.get(hash) else {
-                continue;
-            };
-            // EBB invariant: a Byron Epoch Boundary Block shares its block_no
-            // with the predecessor main block (EBBs do not increment the
-            // chain difficulty).  `start_block_no` is `last_flushed + 1`, so a
-            // strict `block_no < start_block_no` skip drops an EBB whenever a
-            // flush batch ended exactly at its predecessor (mainnet epochs
-            // 112/135/145 + the genesis EBB at block_no 0).  Let entries at
-            // exactly `last_flushed` through — the caller's
-            // `immutable.has_block` check skips the already-flushed
-            // predecessor, while the unflushed EBB is collected.
-            if blk.block_no + 1 < start_block_no {
-                continue;
-            }
-            if blk.block_no > finalize_up_to {
-                break;
-            }
-            out.push((*hash, blk.slot, blk.block_no, blk.prev_hash));
-            if out.len() >= max {
-                break;
-            }
-        }
-        out
+    ) -> impl Iterator<Item = (&Hash32, Option<&VolatileBlock>)> {
+        self.selected_chain
+            .iter()
+            .map(|hash| (hash, self.blocks.get(hash)))
+    }
+
+    /// Lose a block of the selected chain without taking it off the chain.
+    #[cfg(test)]
+    pub(crate) fn lose_block_for_test(&mut self, hash: &Hash32) {
+        self.blocks.remove(hash);
     }
 
     /// Get blocks in slot range [from, to] inclusive.
@@ -2207,7 +2178,11 @@ impl VolatileDB {
                     .first()
                     .zip(new_root_prev)
                     .is_some_and(|(root, prev)| self.is_genesis_parent(root, &prev));
-                if allow_genesis_anchor && root_prev_is_known_genesis {
+                // Only while the ImmutableDB is empty: afterwards the current
+                // chain is anchored at its tip, and no fork from genesis is
+                // reachable, whatever the ledger could do.
+                if allow_genesis_anchor && immutable_anchor.is_none() && root_prev_is_known_genesis
+                {
                     let rollback: Vec<Hash32> = self.selected_chain.iter().rev().copied().collect();
                     let apply: Vec<Hash32> = new_chain.clone();
                     debug!(

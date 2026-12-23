@@ -8,13 +8,17 @@
 //!   (`Node.hs` L549-564), so a relay sees a clock rewound beyond the tolerance
 //!   as fatal too.
 
+use dugite_primitives::block::Point;
+use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::time::{BlockNo, SlotNo};
 
 use super::era_tag_tests::Harness;
+use super::startup_replay_tests::extend;
 use crate::config::NodeConfig;
 
 /// Preprod's Byron genesis hash (the parent of its epoch-0 EBB).
-const PREPROD_BYRON_GENESIS_HASH: &str =
+pub(super) const PREPROD_BYRON_GENESIS_HASH: &str =
     "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937";
 
 /// A real `Node::new` with `ByronGenesisHash` in its configuration opens the
@@ -41,6 +45,149 @@ async fn the_node_opens_its_chain_db_with_the_configured_byron_genesis_hash() {
         vec![Hash32::from_hex(PREPROD_BYRON_GENESIS_HASH).unwrap()],
         "the configured Byron genesis hash is the ChainDB's genesis parent"
     );
+}
+
+/// The hash each network's first block names as its parent (`cardano-cli byron
+/// genesis print-genesis-hash`; mainnet's and preprod's are in the real blocks).
+const BYRON_GENESIS_HASHES: [(&str, &str); 3] = [
+    (
+        "mainnet",
+        "5f20df933584822601f9e3f8c024eb5eb252fe8cefb24d1317dc3d432e940ebb",
+    ),
+    ("preprod", PREPROD_BYRON_GENESIS_HASH),
+    (
+        "preview",
+        "83de1d7302569ad56cf9139a41e2e11346d4cb4a31c00142557b6ab3fa550761",
+    ),
+];
+
+/// From an empty store a node on each shipped Byron genesis selects a first block
+/// that names the genesis hash as its parent, and none that names another hash,
+/// with `ByronGenesisHash` in the configuration and without it: cardano-node then
+/// uses the hash it computed (`readGenesis`, `Cardano.Node.Protocol.Byron`).
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_block_of_each_shipped_network_is_selected() {
+    for (network, genesis) in BYRON_GENESIS_HASHES {
+        for configured in [None, Some(genesis)] {
+            let h = Harness::new_with_byron_genesis_file(10, network, configured).await;
+            let case = format!("{network}, ByronGenesisHash {configured:?}");
+            let genesis = Hash32::from_hex(genesis).unwrap();
+            let mut db = h.node.chain_db.write().await;
+            assert_eq!(db.genesis_parents(), [genesis], "{case}");
+            let other = Hash32::from_bytes([0x99; 32]);
+            for (parent, hash, selected) in [(other, [1; 32], false), (genesis, [2; 32], true)] {
+                let hash = Hash32::from_bytes(hash);
+                db.add_block(hash, SlotNo(0), BlockNo(0), parent, vec![0x80])
+                    .unwrap();
+                let tip = if selected {
+                    Point::Specific(SlotNo(0), hash)
+                } else {
+                    Point::Origin
+                };
+                assert_eq!(db.get_tip().point, tip, "{case}");
+            }
+        }
+    }
+}
+
+/// The database of a node that had no `ByronGenesisHash` and took another hash for
+/// its genesis: the first blocks of its chain are stored, and were not selected
+/// when it was opened again. The next start selects them.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_first_blocks_are_selected_when_the_genesis_hash_is_corrected() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../config/preprod/byron-genesis.json");
+    let of_the_bytes = dugite_primitives::hash::blake2b_256(&std::fs::read(&file).unwrap());
+    let blocks: Vec<_> = super::chunk_replay_start_tests::preprod_byron_era()[..10]
+        .iter()
+        .map(|raw| {
+            (
+                dugite_serialization::decode_block_minimal(raw).unwrap(),
+                raw.clone(),
+            )
+        })
+        .collect();
+    let last = blocks.last().unwrap().0.header.clone();
+    let config = |dir: &std::path::Path| {
+        let open = || {
+            dugite_storage::ChainDB::open_with_genesis_parents(
+                &dir.join("db"),
+                &dugite_storage::ImmutableConfig::default(),
+                40,
+                21_600,
+                &[of_the_bytes],
+            )
+            .unwrap()
+        };
+        let mut db = open();
+        for (block, raw) in blocks {
+            let h = block.header;
+            db.add_block(h.header_hash, h.slot, h.block_number, h.prev_hash, raw)
+                .unwrap();
+        }
+        db.persist().unwrap();
+        drop(db);
+        assert_eq!(
+            open().get_tip().point,
+            Point::Origin,
+            "set-up: not selected"
+        );
+        NodeConfig {
+            shelley_genesis_file: Some("shelley-genesis.json".into()),
+            network_magic: Some(42),
+            byron_genesis_file: Some(file.to_str().expect("a UTF-8 path").into()),
+            ..NodeConfig::default()
+        }
+    };
+    let storage = dugite_storage::StorageConfig::default();
+    let h = Harness::new_with_config(10, 2160, storage, |g| g, config).await;
+    assert_eq!(
+        h.chain_db_tip_point().await,
+        Point::Specific(last.slot, last.header_hash)
+    );
+}
+
+/// A network that starts in a later era, as a devnet does: its first block has no
+/// previous hash, also where a Byron genesis is configured. From an empty store
+/// the node selects and applies it, a peer's and its own, and the chain on top
+/// of it is copied to the ImmutableDB.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_that_starts_after_byron_starts_from_an_empty_store() {
+    let (network, hash) = BYRON_GENESIS_HASHES[2];
+    // No Byron genesis; its file alone; the file and `ByronGenesisHash`.
+    for byron_genesis in [None, Some(None), Some(Some(hash))] {
+        for own in [false, true] {
+            let mut h = match byron_genesis {
+                Some(hash) => Harness::new_with_byron_genesis_file(10, network, hash).await,
+                None => Harness::new(10).await,
+            };
+            assert_eq!(h.chain_db_tip_point().await, Point::Origin);
+            let mut tip = if own {
+                h.enable_forging().await;
+                h.forge_first_block_in(1, 200).await.expect("a first block")
+            } else {
+                h.bootstrap(Era::Conway, 10).await
+            };
+            let first = Point::Specific(SlotNo(tip.0), tip.1);
+            assert_eq!(h.ledger_tip_point().await, first);
+            assert_eq!(h.chain_db_tip_point().await, first);
+            let stored = h.node.chain_db.read().await.get_block(&tip.1).unwrap();
+            let block = h.decode(&stored.expect("stored")).unwrap();
+            assert_eq!(*block.prev_hash(), Hash32::ZERO, "no previous hash");
+
+            let mut third = tip;
+            for position in 2..=5 {
+                tip = extend(&mut h, tip.0 + 1, position, tip.1).await;
+                if position == 3 {
+                    third = tip;
+                }
+            }
+            let mut db = h.node.chain_db.write().await;
+            assert_eq!(db.flush_to_immutable_batch_retain(2, u64::MAX).unwrap(), 3);
+            let third = Point::Specific(SlotNo(third.0), third.1);
+            assert_eq!(db.get_immutable_tip().point, third);
+        }
+    }
 }
 
 /// The slot clock's select arm has no guard. A source scan, because the arm

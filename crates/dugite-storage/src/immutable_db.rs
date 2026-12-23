@@ -914,28 +914,48 @@ impl ImmutableDB {
         // tip.meta carries the tip block_no (not stored in secondary
         // entries) — but it is trusted ONLY when its (slot, hash) agree with
         // the last indexed entry (#928). In the 2026-07-28 incident a stale
-        // tip.meta claimed a tip 38k slots past the indexed chain, seeding
-        // `last_flushed_block_no` so the flusher believed blocks were
-        // flushed that no index backed. On disagreement the indexed chain
+        // tip.meta claimed a tip 38k slots past the indexed chain, so the
+        // flusher believed blocks were flushed that no index backed. On
+        // disagreement the indexed chain
         // wins: recover the block_no from the tip block itself and rewrite
         // tip.meta.
+        //
+        // The number in the tip block itself comes first, before any tip.meta.
+        // A database written by cardano-node or Mithril has no tip.meta, and
+        // the block count that stood in for the number is too high: it starts at
+        // 1 and counts the Byron EBBs, which have no number of their own.
+        let recovered = (total_blocks > 0)
+            .then(|| block_index.lookup(&tip_hash))
+            .flatten()
+            .and_then(|loc| {
+                Self::read_range_std(dir, loc.chunk_num, loc.block_offset, loc.block_end)
+            })
+            .and_then(|cbor| {
+                dugite_serialization::extract_block_identity(&cbor)
+                    .ok()
+                    .map(|(_, bn, _)| bn.0)
+            });
         let tip_block_no = match Self::read_tip_meta(dir) {
             Some((meta_slot, meta_hash, meta_bn))
                 if meta_slot == tip_slot && meta_hash == tip_hash =>
             {
-                meta_bn
+                let block_no = recovered.unwrap_or(meta_bn);
+                if block_no != meta_bn {
+                    warn!(
+                        tip_slot,
+                        tip_hash = %tip_hash.to_hex(),
+                        meta_block_no = meta_bn,
+                        tip_block_no = block_no,
+                        "ImmutableDB: tip.meta has a wrong block number for the tip — \
+                         using the tip block's own and rewriting tip.meta"
+                    );
+                    if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, block_no) {
+                        warn!(error = %e, "ImmutableDB: failed to rewrite tip.meta");
+                    }
+                }
+                block_no
             }
             Some((meta_slot, meta_hash, meta_bn)) if total_blocks > 0 => {
-                let recovered = block_index
-                    .lookup(&tip_hash)
-                    .and_then(|loc| {
-                        Self::read_range_std(dir, loc.chunk_num, loc.block_offset, loc.block_end)
-                    })
-                    .and_then(|cbor| {
-                        dugite_serialization::extract_block_identity(&cbor)
-                            .ok()
-                            .map(|(_, bn, _)| bn.0)
-                    });
                 let clamped_bn = recovered.unwrap_or(total_blocks);
                 warn!(
                     meta_slot,
@@ -963,7 +983,17 @@ impl ImmutableDB {
                 let _ = fs::remove_file(dir.join("tip.meta"));
                 0
             }
-            None => total_blocks,
+            None => recovered.unwrap_or_else(|| {
+                if total_blocks > 0 {
+                    warn!(
+                        total_blocks,
+                        tip_slot,
+                        "ImmutableDB: the tip block cannot be decoded and there is no \
+                         tip.meta; the number of stored blocks stands in for its number"
+                    );
+                }
+                total_blocks
+            }),
         };
 
         Ok(ImmutableDB {
@@ -1672,7 +1702,7 @@ impl ImmutableDB {
     }
 
     /// Write tip metadata to a `tip.meta` file.
-    fn write_tip_meta(
+    pub(crate) fn write_tip_meta(
         dir: &Path,
         slot: u64,
         hash: &Hash32,
@@ -3375,6 +3405,34 @@ mod tests {
         // And the on-disk tip.meta must have been repaired.
         let (s, h, _) = ImmutableDB::read_tip_meta(dir.path()).unwrap();
         assert_eq!((s, h), (102, Hash32::from_bytes([2u8; 32])));
+    }
+
+    /// The tip's number is the one in the tip block, also when `tip.meta` names
+    /// the right block with a wrong number. Without either it is the block count.
+    #[test]
+    fn the_tip_block_decides_its_own_number() {
+        let real = crate::praos_fixtures::numbered(3);
+        let undecodable = (Hash32::from_bytes([7; 32]), vec![0x55; 64]);
+        for (hash, cbor, meta, number) in [
+            (real.hash, &real.cbor, Some(9), 3),
+            (real.hash, &real.cbor, None, 3),
+            (undecodable.0, &undecodable.1, Some(9), 9),
+            (undecodable.0, &undecodable.1, None, 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+            db.append_block(real.slot, 3, &hash, cbor, false).unwrap();
+            db.flush().unwrap();
+            drop(db);
+            match meta {
+                Some(n) => {
+                    ImmutableDB::write_tip_meta(dir.path(), real.slot, &hash, n).unwrap();
+                }
+                None => fs::remove_file(dir.path().join("tip.meta")).unwrap(),
+            }
+            let db = ImmutableDB::open(dir.path()).unwrap();
+            assert_eq!(db.tip_block_no(), number);
+        }
     }
 
     /// #928: `has_verified_block` reads the block and checks its CRC —

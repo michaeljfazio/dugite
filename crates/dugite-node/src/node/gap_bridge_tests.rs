@@ -366,8 +366,8 @@ async fn shutdown_flush_keeps_k_blocks_under_the_ledger_tip() {
 /// parent check must not stop a bridge that starts at Origin.
 #[tokio::test(flavor = "multi_thread")]
 async fn bridge_applies_from_origin_over_a_genesis_parent() {
-    let mut h = Harness::new_with(PV, 40, dugite_storage::StorageConfig::default()).await;
     let genesis = Hash32::from_bytes([7; 32]);
+    let mut h = Harness::new_with_byron_genesis(PV, genesis).await;
     let b1 = store_unapplied(&mut h, (0, genesis), 1, vec![]).await;
     assert_eq!(h.ledger_tip_point().await, Point::Origin);
 
