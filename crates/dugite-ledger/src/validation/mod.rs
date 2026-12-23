@@ -5503,13 +5503,9 @@ fn validate_transaction_with_pools_impl(
     // logic focused and independently testable.
     // ------------------------------------------------------------------
     // Rule 11: collateral inputs, percentage, net-ADA check, total_collateral;
-    // Rule 11b: redeemer index bounds. Haskell's `feesOK` runs the collateral group
-    // only `unless (null redeemers)` (`Alonzo/Rules/Utxo.hs:313-314`,
-    // `Babbage/Rules/Utxo.hs:208-209`, cardano-ledger 95b369053f) — NOT when a Plutus
-    // script is merely present. A script witness with no redeemer is refused by
-    // `ExtraneousScriptWitnesses` / `MissingRedeemers` (below), so the verdict is the
-    // same; what changes is that no collateral failure is reported next to them.
-    if !tx.witness_set.redeemers.is_empty() {
+    // Rule 11b: redeemer index bounds. They run when there are redeemers, not when a
+    // Plutus script is merely present; see `collateral::needs_collateral`.
+    if collateral::needs_collateral(tx) {
         collateral::check_collateral(tx, utxo_set, params, &mut errors);
     }
 

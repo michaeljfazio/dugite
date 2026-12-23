@@ -35,9 +35,25 @@ use super::input_set::tx_in_set;
 use super::scripts::compute_script_ref_hash;
 use super::ValidationError;
 
-/// Validate all collateral-related rules for a Plutus transaction (Rule 11).
+/// Whether the collateral rules apply to `tx` ([`check_collateral`]).
 ///
-/// This function is only called when `has_plutus_scripts(tx)` is true.
+/// To Conway they do `unless (null redeemers)` (`Alonzo/Rules/Utxo.hs:313-314`,
+/// `Babbage/Rules/Utxo.hs:208-209`): a Plutus script alone does not ask for collateral. From
+/// Dijkstra they do when ANY transaction of the batch has redeemers, a sub-transaction too
+/// (`validateBatchCollateral`, `Dijkstra/Rules/Utxo.hs:258-275`, cardano-ledger 8af7a3a915);
+/// the collateral is the top level's either way. Only Dijkstra has sub-transactions.
+pub(super) fn needs_collateral(tx: &Transaction) -> bool {
+    !tx.witness_set.redeemers.is_empty()
+        || tx
+            .body
+            .sub_transactions
+            .iter()
+            .any(|sub| !sub.witness_set.redeemers.is_empty())
+}
+
+/// Validate all collateral-related rules for a transaction with redeemers (Rule 11).
+///
+/// Only called when [`needs_collateral`] is true.
 pub(crate) fn check_collateral(
     tx: &Transaction,
     utxo_set: &dyn UtxoLookup,
@@ -48,9 +64,8 @@ pub(crate) fn check_collateral(
 
     // NOTE: `TooManyCollateralInputs` (max collateral inputs count) is
     // deliberately NOT checked here — see [`check_max_collateral_inputs`],
-    // called unconditionally (not gated on `has_plutus_scripts`) from
-    // `validate_transaction_with_pools`. Checking it here too would
-    // double-report the same predicate failure for Plutus transactions.
+    // called unconditionally from `validate_transaction_with_pools_impl`.
+    // Checking it here too would report the same failure twice.
 
     // Accumulate collateral value and multi-asset balances.
     //
@@ -299,9 +314,8 @@ fn multi_asset_i128_to_value(
 /// `ScriptsNotPaidUTxO` / `CollateralContainsNonADA` / `NoCollateralInputs` /
 /// `IncorrectTotalCollateralField`.
 ///
-/// dugite previously checked this only inside [`check_collateral`], which is
-/// itself gated behind `has_plutus_scripts(tx)` in
-/// `validation::validate_transaction_with_pools` — so a transaction with NO
+/// dugite previously checked this only inside [`check_collateral`], which was
+/// then gated behind `has_plutus_scripts(tx)` — so a transaction with NO
 /// Plutus scripts and NO redeemers, but a `collateral` field declaring more
 /// inputs than `max_collateral_inputs` (syntactically legal: the CDDL
 /// `collateral` field is not restricted to Plutus transactions), was

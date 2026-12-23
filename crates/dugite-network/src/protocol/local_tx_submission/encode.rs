@@ -81,13 +81,94 @@ pub fn encode_apply_tx_err(error: &TxValidationError, era_id: u16) -> Vec<u8> {
     // Array of ConwayLedgerPredFailure items
     // `[ConwayLedgerPredFailure]` is a plain list: definite up to 23 members, indefinite
     // above (`variableListLenEncoding`), like every other list of failures.
-    list_open(&mut enc, errors.len());
-    for err in &errors {
-        encode_conway_ledger_pred_failure(&mut enc, err);
+    let mut failures: Vec<Vec<u8>> = errors
+        .iter()
+        .map(|err| {
+            let mut failure = Vec::new();
+            encode_conway_ledger_pred_failure(&mut Encoder::new(&mut failure), err);
+            failure
+        })
+        .collect();
+    if era_id == CONWAY_ERA_ID {
+        failures.sort_by_key(|failure| conway_report_rank(failure));
     }
-    list_close(&mut enc, errors.len());
+    list_open(&mut enc, failures.len());
+    for failure in &failures {
+        enc.writer_mut().extend_from_slice(failure);
+    }
+    list_close(&mut enc, failures.len());
 
     buf
+}
+
+/// The hard-fork combinator's index of Conway.
+const CONWAY_ERA_ID: u16 = 6;
+
+/// `ConwayLedgerPredFailure` tags in the order Conway's MEMPOOL rule reports them: LEDGER's own
+/// checks, CERTS, GOV, UTXOW (`Conway/Rules/Ledger.hs:376-447`; the two withdrawal failures in
+/// `Shelley/Rules/Ledger.hs:372-374`), and last MEMPOOL's own failure (7). Our text fallback has
+/// tag 7 too, so it goes last as well.
+const LEDGER_REPORT_ORDER: [u8; 9] = [5, 6, 4, 8, 9, 2, 3, 1, 7];
+
+/// `ConwayUtxoPredFailure` tags in the order UTXO checks them: `babbageUtxoValidation`
+/// (`Babbage/Rules/Utxo.hs:371-427`) with `feesOK` (L195-212) and `validateTotalCollateral`
+/// (L241-256) in place, then UTXOS (0).
+const UTXO_REPORT_ORDER: [u8; 23] = [
+    22, 2, 17, 4, // disjoint reference inputs, validity interval, forecast, no inputs
+    5, 13, 15, 12, 20, 19, // feesOK: the fee, then the collateral
+    1, 6, // bad inputs, value not conserved
+    9, 21, 11, 10, 7, 8, 16, // outputs, networks
+    3, 14, 18, // tx size, execution units, too many collateral inputs
+    0,
+];
+
+/// `ConwayUtxowPredFailure` tags in the order `babbageUtxowTransition` checks them
+/// (`Babbage/Rules/Utxow.hs:364-404`). They are reported in REVERSE, see [`conway_report_rank`].
+const UTXOW_CHECK_ORDER: [u8; 18] = [
+    4, 9, 3, 14, 11, 12, 15, 10, 1, 2, 5, 6, 7, 8, 16, 17, 13, 18,
+];
+
+/// Where an encoded `ConwayLedgerPredFailure` stands in the list cardano-node sends.
+///
+/// small-steps puts each new failure at the FRONT of the rule's list, and a rule that calls
+/// another puts the callee's failures in front one by one, which turns them around
+/// (`Control/State/Transition/Extended.hs`, `runClause`, `Predicate` and `SubTrans`;
+/// cardano-ledger 8af7a3a915). Nothing turns the final list. Conway applies a submitted
+/// transaction with `@"MEMPOOL"` (`Conway.hs:55`), so the depth decides the direction:
+///
+/// - LEDGER (one call deep): in the order checked;
+/// - UTXOW (two): latest first;
+/// - UTXO (three): in the order checked. UTXOW calls UTXO last, so UTXO's failures come before
+///   UTXOW's own.
+///
+/// Failures with the same rank keep the order they came in; that includes everything inside
+/// CERTS and inside GOV. Other eras are not ranked: Dijkstra's UTXO has another order.
+fn conway_report_rank(failure: &[u8]) -> (usize, usize) {
+    // Every level is `[tag, ..]`; only the UTXOW and UTXO levels are looked into.
+    let mut dec = minicbor::Decoder::new(failure);
+    let mut tag = || {
+        dec.array().ok()?;
+        dec.u8().ok()
+    };
+    let position = |order: &[u8], tag: Option<u8>| {
+        order
+            .iter()
+            .position(|t| Some(*t) == tag)
+            .unwrap_or(order.len())
+    };
+    let ledger = tag();
+    let within = if ledger != Some(1) {
+        0
+    } else {
+        match tag() {
+            Some(0) => position(&UTXO_REPORT_ORDER, tag()),
+            utxow => {
+                let checked = position(&UTXOW_CHECK_ORDER, utxow);
+                UTXO_REPORT_ORDER.len() + 1 + (UTXOW_CHECK_ORDER.len() - checked)
+            }
+        }
+    };
+    (position(&LEDGER_REPORT_ORDER, ledger), within)
 }
 
 /// Flatten a `TxValidationError` into a list of individual errors.
@@ -3968,6 +4049,200 @@ mod tests {
         let (era_id, n_failures) = decode_outer(&bytes);
         assert_eq!(era_id, 6);
         assert_eq!(n_failures, 2, "two flattened failures");
+    }
+
+    /// The `(ledger, utxow, utxo)` tags of every failure in an encoded reply, in order.
+    fn failure_tags(err: &TxValidationError, era_id: u16) -> Vec<(u8, Option<u8>, Option<u8>)> {
+        let bytes = encode_apply_tx_err(err, era_id);
+        let mut dec = Decoder::new(&bytes);
+        dec.array().unwrap();
+        dec.array().unwrap();
+        assert_eq!(dec.u16().unwrap(), era_id);
+        let n = dec.array().unwrap().unwrap();
+        (0..n)
+            .map(|_| {
+                let mut one = Decoder::new(&bytes[dec.position()..]);
+                dec.skip().unwrap();
+                one.array().unwrap();
+                let ledger = one.u8().unwrap();
+                if ledger != 1 {
+                    return (ledger, None, None);
+                }
+                one.array().unwrap();
+                let utxow = one.u8().unwrap();
+                if utxow != 0 {
+                    return (ledger, Some(utxow), None);
+                }
+                one.array().unwrap();
+                (ledger, Some(utxow), Some(one.u8().unwrap()))
+            })
+            .collect()
+    }
+
+    /// A transaction that fails many rules at once is refused with the failures in the order of
+    /// Conway's rules: LEDGER's own, then UTXO's (the collateral group straight after the fee
+    /// and before the bad inputs), then UTXOW's own with the last check first, then MEMPOOL's.
+    /// The expected order is read from the Haskell rules, not captured from a node.
+    #[test]
+    fn a_conway_refusal_lists_its_failures_in_cardano_nodes_order() {
+        let hash = |b: u8| hex::encode([b; 28]);
+        let expected = [
+            (
+                TxValidationError::TreasuryValueMismatch {
+                    supplied: 1,
+                    expected: 2,
+                },
+                (5, None, None),
+            ),
+            (
+                TxValidationError::ConwayTxRefScriptsSizeTooBig {
+                    maximum: 1,
+                    actual: 2,
+                },
+                (6, None, None),
+            ),
+            (
+                TxValidationError::WdrlNotDelegatedToDRep {
+                    key_hashes: vec![hash(1)],
+                },
+                (4, None, None),
+            ),
+            (
+                TxValidationError::OutsideValidityInterval {
+                    invalid_before: None,
+                    invalid_hereafter: Some(5),
+                    current_slot: 9,
+                },
+                (1, Some(0), Some(2)),
+            ),
+            (TxValidationError::NoInputs, (1, Some(0), Some(4))),
+            (
+                TxValidationError::FeeTooSmall {
+                    minimum: 2,
+                    actual: 1,
+                },
+                (1, Some(0), Some(5)),
+            ),
+            (
+                TxValidationError::CollateralHasTokens {
+                    value: dugite_primitives::value::Value::lovelace(7),
+                },
+                (1, Some(0), Some(15)),
+            ),
+            (
+                TxValidationError::InsufficientCollateral {
+                    balance: 0,
+                    required: 3,
+                },
+                (1, Some(0), Some(12)),
+            ),
+            (
+                TxValidationError::CollateralMismatch {
+                    declared: 4,
+                    computed: 0,
+                },
+                (1, Some(0), Some(20)),
+            ),
+            (
+                TxValidationError::NoCollateralInputs,
+                (1, Some(0), Some(19)),
+            ),
+            (
+                TxValidationError::BadInputsUTxO {
+                    inputs: vec![format!("{}#0", hex::encode([9u8; 32]))],
+                },
+                (1, Some(0), Some(1)),
+            ),
+            (
+                TxValidationError::TxTooLarge {
+                    maximum: 1,
+                    actual: 2,
+                },
+                (1, Some(0), Some(3)),
+            ),
+            (
+                TxValidationError::ExUnitsExceeded {
+                    total_mem: 2,
+                    total_steps: 2,
+                    max_mem: 1,
+                    max_steps: 1,
+                },
+                (1, Some(0), Some(14)),
+            ),
+            (
+                TxValidationError::TooManyCollateralInputs { max: 3, actual: 4 },
+                (1, Some(0), Some(18)),
+            ),
+            (TxValidationError::InvalidMetadataUTXOW, (1, Some(8), None)),
+            (
+                TxValidationError::MissingVKeyWitnessesUTXOW {
+                    key_hashes: vec![hash(2)],
+                },
+                (1, Some(2), None),
+            ),
+            (
+                TxValidationError::ExtraRedeemersUTXOW {
+                    purposes: vec![(0, 0)],
+                },
+                (1, Some(15), None),
+            ),
+            (
+                TxValidationError::ExtraneousScriptWitnessesUTXOW {
+                    script_hashes: vec![hash(3)],
+                },
+                (1, Some(9), None),
+            ),
+            (
+                TxValidationError::NativeScriptFailed {
+                    script_hashes: vec![hash(4)],
+                },
+                (1, Some(4), None),
+            ),
+            (
+                TxValidationError::ConwayMempoolFailure {
+                    text: "refused by the mempool rule".to_string(),
+                },
+                (7, None, None),
+            ),
+        ];
+        let want: Vec<_> = expected.iter().map(|(_, tags)| *tags).collect();
+        let failures: Vec<_> = expected.iter().map(|(err, _)| err.clone()).collect();
+
+        let mut reversed = failures.clone();
+        reversed.reverse();
+        let mut turned = failures.clone();
+        turned.rotate_left(7);
+        for order in [failures, reversed.clone(), turned] {
+            assert_eq!(failure_tags(&TxValidationError::Multiple(order), 6), want);
+        }
+
+        // Another era's rules have another order, so its list is left as it comes.
+        let mut as_given = want;
+        as_given.reverse();
+        assert_eq!(
+            failure_tags(&TxValidationError::Multiple(reversed), 7),
+            as_given
+        );
+    }
+
+    /// Failures of one constructor keep the order they came in.
+    #[test]
+    fn failures_of_the_same_kind_keep_their_order() {
+        let deposit = |supplied| TxValidationError::IncorrectDepositDELEG { supplied };
+        let one = encode_apply_tx_err(
+            &TxValidationError::Multiple(vec![TxValidationError::NoInputs, deposit(1), deposit(2)]),
+            6,
+        );
+        let other = encode_apply_tx_err(
+            &TxValidationError::Multiple(vec![deposit(1), deposit(2), TxValidationError::NoInputs]),
+            6,
+        );
+        let swapped = encode_apply_tx_err(
+            &TxValidationError::Multiple(vec![deposit(2), deposit(1), TxValidationError::NoInputs]),
+            6,
+        );
+        assert_eq!(one, other);
+        assert_ne!(one, swapped);
     }
 
     #[test]

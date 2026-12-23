@@ -2045,12 +2045,12 @@ fn decode_conway_utxo_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Optio
             let _ = decoder.skip();
             Some("OutputTooBigUTxO: output value(s) exceed CBOR size limit".to_string())
         }
-        // Tag 12: InsufficientCollateral — [balance_delta, required_collateral]
+        // Tag 12: InsufficientCollateral — [balance, required_collateral]
         12 => {
-            let delta = decoder.i64().ok().unwrap_or(0);
+            let balance = decoder.i64().ok().unwrap_or(0);
             let required = decoder.u64().ok().unwrap_or(0);
             Some(format!(
-                "InsufficientCollateral: balance {delta}, required {required} lovelace"
+                "InsufficientCollateral: balance {balance}, required {required} lovelace"
             ))
         }
         // Tag 15: CollateralContainsNonADA — value
@@ -2068,12 +2068,12 @@ fn decode_conway_utxo_pred_failure(decoder: &mut minicbor::Decoder<'_>) -> Optio
         }
         // Tag 19: NoCollateralInputs
         19 => Some("NoCollateralInputs".to_string()),
-        // Tag 20: IncorrectTotalCollateralField — [delta, declared]
+        // Tag 20: IncorrectTotalCollateralField — [balance, declared]
         20 => {
-            let delta = decoder.i64().ok().unwrap_or(0);
+            let balance = decoder.i64().ok().unwrap_or(0);
             let declared = decoder.u64().ok().unwrap_or(0);
             Some(format!(
-                "IncorrectTotalCollateralField: delta {delta}, declared {declared} lovelace"
+                "IncorrectTotalCollateralField: balance {balance}, declared {declared} lovelace"
             ))
         }
         // Tag 0: UtxosFailure — wraps ConwayUtxosPredFailure
@@ -2343,6 +2343,22 @@ mod tests {
         assert_eq!(
             decode_reject_reason(&mut minicbor::Decoder::new(&bytes)).as_deref(),
             Some("the transaction is for the Shelley era, but the node is in the Conway era")
+        );
+    }
+
+    /// The first number of `IncorrectTotalCollateralField` is the collateral's balance, not its
+    /// distance from the declared total, and the text says so.
+    #[test]
+    fn a_wrong_total_collateral_refusal_shows_the_balance() {
+        let err = crate::TxValidationError::CollateralMismatch {
+            declared: 5_000_000,
+            computed: -3,
+        };
+        let bytes = crate::protocol::local_tx_submission::encode::encode_apply_tx_err(&err, 6);
+        let shown = decode_reject_reason(&mut minicbor::Decoder::new(&bytes)).expect("decodes");
+        assert!(
+            shown.contains("IncorrectTotalCollateralField: balance -3, declared 5000000 lovelace"),
+            "{shown}"
         );
     }
 
