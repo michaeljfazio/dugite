@@ -3325,7 +3325,7 @@ impl ImmutableDB {
     /// ## Slot lookup
     /// To check if slot `r` has a block: `offset[r+1] > offset[r]`
     /// The secondary entry is at byte `offset[r]` in the `.secondary` file.
-    fn primary_index(
+    pub(crate) fn primary_index(
         chunk_num: u64,
         chunk_size: u64,
         secondary_entries: &[SecondaryEntry],
