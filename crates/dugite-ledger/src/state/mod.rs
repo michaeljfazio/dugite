@@ -2972,6 +2972,26 @@ impl LedgerState {
         }))
     }
 
+    /// The eras our chain is known to have crossed into, as `(first_epoch, era)`,
+    /// ascending: [`Self::era_starts`], which is kept in the snapshot and follows a
+    /// rollback, so the answer after a restart is the one a node that applied the blocks
+    /// live has.
+    ///
+    /// It says nothing of the epochs before its first entry, and nothing at all while it
+    /// is empty. The era the chain had there is not recorded, and a ledger imported from
+    /// another node's snapshot starts with an empty record whatever its chain crossed
+    /// before, so neither the era of slot 0 nor the ledger's own era is known to be it.
+    /// A wrong era there would refuse an honest header.
+    pub fn eras_of_own_epochs(&self) -> Vec<(EpochNo, Era)> {
+        if !self.has_era() {
+            return Vec::new();
+        }
+        self.era_starts
+            .iter()
+            .map(|(era, first)| (*first, *era))
+            .collect()
+    }
+
     /// The era the ledger is in after a tick to `target_epoch`, which is after its own.
     ///
     /// The tick is decided by this state alone, however many epochs it crosses: no block
