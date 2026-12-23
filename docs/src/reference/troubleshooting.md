@@ -506,14 +506,15 @@ a replay from genesis.
 The start stops: cannot read <file>: … The UTxO store was not wiped, and no ledger snapshot was set aside.
 ```
 
-The path is the database folder, or the file that says at which block a snapshot
-of the UTxO store was saved. If it cannot be read, the node does not know which
-ledger snapshot to start from. It does not guess, because the way on would be to
+The path is the database folder, a ledger snapshot, its `.meta.json`, or the file
+that says at which block a snapshot of the UTxO store was saved. If it cannot be
+read, the node does not know which ledger snapshot to start from. It does not guess, because the way on would be to
 wipe the store.
 
 **What to do:** check the disk and the permissions of that path, or raise the limit
 on open files (`ulimit -n`) if the message says so, and restart. Do not delete the
-store.
+store. If the disk is failing and the file stays unreadable, import the database
+again on another disk (see [Mithril snapshot import](../running/mithril.md)).
 
 ### Database corruption (last resort)
 

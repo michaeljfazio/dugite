@@ -2290,8 +2290,13 @@ impl Node {
         snapshot_path: &std::path::Path,
         database_path: &std::path::Path,
         configured: dugite_ledger::SnapshotBackend,
-    ) -> std::result::Result<LedgerState, String> {
-        let state = LedgerState::load_snapshot(snapshot_path).map_err(|e| e.to_string())?;
+    ) -> std::result::Result<LedgerState, SnapshotLoadFailure> {
+        let state = LedgerState::load_snapshot(snapshot_path).map_err(|e| match e {
+            dugite_ledger::state::LedgerError::UnreadableSnapshot(e) => {
+                SnapshotLoadFailure::Unreadable(e)
+            }
+            e => SnapshotLoadFailure::Unusable(e.to_string()),
+        })?;
         dugite_storage::progress::mark();
         match dugite_ledger::check_snapshot_backend_match(
             snapshot_path,
@@ -2329,11 +2334,11 @@ impl Node {
                      and rebuilding from chain. Run the snapshot converter to migrate without \
                      a replay."
                 );
-                Err(format!(
+                Err(SnapshotLoadFailure::Unusable(format!(
                     "snapshot backend `{}` does not match configured backend `{}`",
                     snapshot_backend.as_tag(),
                     configured_backend.as_tag()
-                ))
+                )))
             }
         }
     }
@@ -2763,26 +2768,19 @@ impl Node {
         // (~10 hours for preview) with a ~15-minute gap replay.
         let snapshot_path = args.database_path.join(start_point::LATEST_SNAPSHOT);
         let haskell_ledger_dir = args.database_path.join("haskell-ledger");
+        let refuse_import = |what: String| {
+            anyhow::anyhow!(
+                "The start stops: {what}. This is the ledger state of a Mithril import; without \
+                 it the node would replay from genesis. Check the disk and permissions (and the \
+                 limit on open files, `ulimit -n`) and restart. The UTxO store was not wiped."
+            )
+        };
+        let newest = newest_haskell_ledger_dir(&haskell_ledger_dir).map_err(|e| {
+            refuse_import(format!("cannot read {}: {e}", haskell_ledger_dir.display()))
+        })?;
         if haskell_ledger_dir.exists() {
             info!("Found Haskell ledger state from Mithril ancillary import");
-
-            // Find the newest snapshot directory (highest slot number)
-            let mut best_slot = 0u64;
-            let mut best_dir = None;
-            if let Ok(entries) = std::fs::read_dir(&haskell_ledger_dir) {
-                for entry in entries.flatten() {
-                    if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                        if let Ok(slot) = entry.file_name().to_string_lossy().parse::<u64>() {
-                            if slot > best_slot {
-                                best_slot = slot;
-                                best_dir = Some(entry.path());
-                            }
-                        }
-                    }
-                }
-            }
-
-            if let Some(snapshot_dir) = best_dir {
+            if let Some(snapshot_dir) = newest {
                 match Self::import_haskell_ledger_snapshot(
                     &snapshot_dir,
                     &snapshot_path,
@@ -2798,6 +2796,9 @@ impl Node {
                         } else {
                             info!("Removed consumed haskell-ledger directory");
                         }
+                    }
+                    Err(e) if is_failed_read(&e) => {
+                        return Err(refuse_import(format!("{e:#}")));
                     }
                     Err(e) => {
                         warn!(
@@ -2862,8 +2863,8 @@ impl Node {
         let store_dir = args.database_path.join("utxo-store");
         // Without this list a start would begin at genesis and wipe the store.
         if let Err(e) = start_point::list_ledger_snapshots(&args.database_path) {
-            let e = start_point::unreadable_folder(&args.database_path, e);
-            return Err(Self::unreadable_store_snapshot_error(&e));
+            let e = dugite_ledger::state::UnreadableStoreSnapshot::new(&args.database_path, &e);
+            return Err(Self::unreadable_store_snapshot_error(&e, false));
         }
         // Read here only to refuse before the first change; whether the store is
         // there is decided below, once no other process can hold it.
@@ -2899,7 +2900,25 @@ impl Node {
         // The first changes: every refusal above says that nothing was changed.
         // A wipe that crashed leaves its tombstone.
         start_point::remove_wipe_leftovers(&args.database_path);
-        start_point::adopt_standalone_latest(&args.database_path);
+        let latest_set_aside =
+            start_point::adopt_standalone_latest(&args.database_path).map_err(|e| match e {
+                start_point::AdoptFailure::Unreadable(e) => {
+                    Self::unreadable_store_snapshot_error(&e, false)
+                }
+                start_point::AdoptFailure::NotNamed {
+                    latest,
+                    named,
+                    error,
+                } => anyhow::anyhow!(
+                    "The start stops: the ledger snapshot {} cannot be linked to the name {}: \
+                 {error}. The node starts only from a snapshot with such a name, and without \
+                 this one it might replay from genesis. Check the disk and permissions and \
+                 restart, or rename the file to that name by hand (and its `.meta.json` with \
+                 it). The UTxO store was not wiped, and no ledger snapshot was set aside.",
+                    latest.display(),
+                    named.display()
+                ),
+            })?;
         if lsm && store_dir.exists() {
             match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
                 Ok(0) => {}
@@ -2908,7 +2927,7 @@ impl Node {
                     "Named the UTxO store's snapshots by their tip slot"
                 ),
                 Err(dugite_ledger::state::LegacySnapshotError::Unreadable(e)) => {
-                    return Err(Self::unreadable_store_snapshot_error(&e));
+                    return Err(Self::unreadable_store_snapshot_error(&e, latest_set_aside));
                 }
                 Err(e) => {
                     return Err(anyhow::anyhow!(
@@ -2921,8 +2940,12 @@ impl Node {
         }
         // A store in an older value layout is wiped, and the snapshots that
         // read it are quarantined; only one carrying its own UTxOs remains.
-        let store_schema_current =
-            !lsm || Self::utxo_store_schema_is_current(&args.database_path, &store_dir);
+        let store_schema_current = !lsm
+            || Self::utxo_store_schema_is_current(
+                &args.database_path,
+                &store_dir,
+                latest_set_aside,
+            )?;
         if !store_schema_current {
             wipe_utxo_store_before_replay = true;
         }
@@ -2930,8 +2953,10 @@ impl Node {
         // snapshots are quarantined, so the node falls back to a snapshot that
         // carries its own UTxOs, else to genesis (#1376).
         if store_missing {
-            let (kept, quarantined) =
-                Self::quarantine_snapshots_that_read_the_store(&args.database_path);
+            let (kept, quarantined) = Self::quarantine_snapshots_that_read_the_store(
+                &args.database_path,
+                latest_set_aside,
+            )?;
             if quarantined > 0 {
                 warn!(
                     path = %store_dir.display(),
@@ -2953,12 +2978,26 @@ impl Node {
         // Snapshots that are not start points, logged once the start point is
         // known (`start_point::log_passed_over`).
         let mut passed_over: Vec<start_point::PassedOver> = Vec::new();
+        // Whether a snapshot may have been set aside by now: with an unusable store
+        // above, or by its load, which does so with one of another version.
+        let mut set_aside = latest_set_aside || !store_schema_current || store_missing;
+        let mut failed_load = None;
         let ordered: Vec<start_point::Candidate> = {
             let db = chain_db
                 .try_read()
                 .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?;
             let mut load = |path: &std::path::Path| -> Option<start_point::Loaded> {
-                let state = LedgerState::load_snapshot(path).ok()?;
+                let state = match LedgerState::load_snapshot(path) {
+                    Ok(state) => state,
+                    Err(dugite_ledger::state::LedgerError::UnreadableSnapshot(e)) => {
+                        failed_load = Some(e);
+                        return None;
+                    }
+                    Err(_) => {
+                        set_aside = true;
+                        return None;
+                    }
+                };
                 let hash = *state.tip.point.hash()?;
                 // Record it, so the next start and the pruner need no load.
                 if let Some(mut meta) = dugite_ledger::SnapshotMeta::load(path) {
@@ -3007,9 +3046,17 @@ impl Node {
         // snapshot, `LedgerDB/V2/LSM.hs` L574-581, let such an error through as
         // an exception, which ends the start.)
         if let Some(e) = passed_over.iter().find_map(|p| p.unreadable.as_ref()) {
-            return Err(Self::unreadable_store_snapshot_error(e));
+            return Err(Self::unreadable_store_snapshot_error(e, set_aside));
         }
-        let any_snapshot_file = !start_point::ledger_snapshot_files(&args.database_path).is_empty();
+        if let Some(e) = failed_load {
+            return Err(Self::unreadable_store_snapshot_error(&e, set_aside));
+        }
+        let any_snapshot_file = !start_point::list_ledger_snapshots(&args.database_path)
+            .map_err(|e| {
+                let e = dugite_ledger::state::UnreadableStoreSnapshot::new(&args.database_path, &e);
+                Self::unreadable_store_snapshot_error(&e, set_aside)
+            })?
+            .is_empty();
         let chain_is_empty = chain_db
             .try_read()
             .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?
@@ -3081,7 +3128,14 @@ impl Node {
                         "the tip in it is not the selected chain's block at its slot",
                     );
                 }
-                Err(e) => {
+                // The only start point may be this one, and then the store would be
+                // wiped. (`initialize`, ouroboros-consensus 5.5.0.0
+                // `Storage/LedgerDB/API.hs` L586-653, goes to an older snapshot for
+                // bad content only; a failed read is an exception.)
+                Err(SnapshotLoadFailure::Unreadable(e)) => {
+                    return Err(Self::unreadable_store_snapshot_error(&e, true));
+                }
+                Err(SnapshotLoadFailure::Unusable(e)) => {
                     warn!(
                         snapshot = %candidate.path.display(),
                         "Failed to load ledger snapshot: {e}; trying an older one"
@@ -3224,7 +3278,10 @@ impl Node {
             // the replay rebuilds the UTxO set from scratch. (A truly fresh node
             // has no `utxo-store/` yet, so this is a no-op there.)
             if (ledger.tip.point == Point::Origin || wipe_utxo_store_before_replay)
-                && utxo_path.exists()
+                && utxo_path.try_exists().map_err(|e| {
+                    let e = dugite_ledger::state::UnreadableStoreSnapshot::new(&utxo_path, &e);
+                    Self::unreadable_store_snapshot_error(&e, true)
+                })?
             {
                 let reason = if ledger.tip.point == Point::Origin {
                     "the ledger is at origin (from-genesis replay)"
@@ -3323,7 +3380,7 @@ impl Node {
                                 return Err(Self::utxo_store_locked_error(&utxo_path, &e, false));
                             }
                             Err(PairedRestoreFailure::Unreadable(e)) => {
-                                return Err(Self::unreadable_store_snapshot_error(&e));
+                                return Err(Self::unreadable_store_snapshot_error(&e, true));
                             }
                             Err(PairedRestoreFailure::NoPair(why)) => unrepaired = Some(why),
                         }
@@ -3420,10 +3477,12 @@ impl Node {
                             ))
                         ));
                     }
-                    warn!(
-                        "Failed to open UTxO store at {}: {e}, continuing with in-memory UTxOs",
+                    return Err(anyhow::anyhow!(
+                        "Failed to open the UTxO store at {}: {e}. The node does not go on with \
+                         the UTxO set in memory instead, which can need more memory than there \
+                         is. Check the disk and permissions and restart.",
                         utxo_path.display()
-                    );
+                    ));
                 }
             }
         } else {
@@ -12712,11 +12771,18 @@ impl Node {
         })
     }
 
-    /// The error that refuses to start because a folder, or the metadata of a
-    /// UTxO store snapshot, cannot be read. Nothing was wiped or set aside.
+    /// The error that refuses to start because a folder, a ledger snapshot or the
+    /// metadata of a UTxO store snapshot cannot be read. The store was not wiped.
+    /// `set_aside`: a ledger snapshot may have been set aside before.
     fn unreadable_store_snapshot_error(
         e: &dugite_ledger::state::UnreadableStoreSnapshot,
+        set_aside: bool,
     ) -> anyhow::Error {
+        let kept = if set_aside {
+            ""
+        } else {
+            ", and no ledger snapshot was set aside"
+        };
         let remedy = if e.out_of_file_handles {
             "Raise the limit on open files (`ulimit -n`) and restart."
         } else {
@@ -12725,7 +12791,7 @@ impl Node {
         anyhow::anyhow!(
             "The start stops: {e}. Without it the node cannot tell which ledger snapshot to \
              start from. \
-             {remedy} The UTxO store was not wiped, and no ledger snapshot was set aside."
+             {remedy} The UTxO store was not wiped{kept}."
         )
     }
 
@@ -12785,16 +12851,18 @@ impl Node {
     fn utxo_store_schema_is_current(
         database_path: &std::path::Path,
         store_dir: &std::path::Path,
-    ) -> bool {
+        set_aside: bool,
+    ) -> Result<bool> {
         // Only a marker that names another layout condemns the store. A folder
         // that cannot be read has refused the start before this
         // (`store_dir_is_new`), and a marker that cannot be read is left to the
         // open below, which refuses a store it cannot check.
         let e = match dugite_ledger::utxo_store::UtxoStore::check_schema(store_dir) {
             Err(e @ dugite_ledger::utxo_store::UtxoStoreError::SchemaMismatch { .. }) => e,
-            _ => return true,
+            _ => return Ok(true),
         };
-        let (kept, quarantined) = Self::quarantine_snapshots_that_read_the_store(database_path);
+        let (kept, quarantined) =
+            Self::quarantine_snapshots_that_read_the_store(database_path, set_aside)?;
         warn!(
             path = %store_dir.display(),
             quarantined,
@@ -12803,7 +12871,7 @@ impl Node {
              snapshots that read it are quarantined; one that carries its own UTxOs \
              is kept and the store is rebuilt from it."
         );
-        false
+        Ok(false)
     }
 
     /// Quarantine every ledger snapshot in `database_path` that keeps its
@@ -12817,24 +12885,47 @@ impl Node {
     /// alias of the newest file: it is set aside too, or the next start's
     /// `adopt_standalone_latest` would name it by its tip and make it a
     /// candidate again. A sidecar goes with its file.
-    fn quarantine_snapshots_that_read_the_store(database_path: &std::path::Path) -> (usize, usize) {
-        let (mut kept, mut quarantined) = (0usize, 0usize);
-        let mut paths: Vec<std::path::PathBuf> = start_point::ledger_snapshot_files(database_path)
+    ///
+    /// Every file is read before the first one is renamed. A failed read refuses
+    /// the start with all of them in place: a snapshot with its own UTxOs would
+    /// be set aside for it. (Only one of another version may be gone by then: its
+    /// read sets it aside.) `set_aside`: one may have been before the call.
+    fn quarantine_snapshots_that_read_the_store(
+        database_path: &std::path::Path,
+        set_aside: bool,
+    ) -> Result<(usize, usize)> {
+        use dugite_ledger::state::UnreadableStoreSnapshot;
+        let refuse = |e| Self::unreadable_store_snapshot_error(&e, set_aside);
+        let mut paths: Vec<std::path::PathBuf> = start_point::list_ledger_snapshots(database_path)
+            .map_err(|e| refuse(UnreadableStoreSnapshot::new(database_path, &e)))?
             .into_iter()
             .map(|f| f.path)
             .collect();
         let latest = database_path.join(start_point::LATEST_SNAPSHOT);
-        if latest.exists() {
+        if latest
+            .try_exists()
+            .map_err(|e| refuse(UnreadableStoreSnapshot::new(&latest, &e)))?
+        {
             paths.push(latest);
         }
+        let mut reads_the_store = Vec::new();
+        let mut kept = 0usize;
+        let mut set_aside = set_aside;
         for path in paths {
-            if Self::snapshot_carries_inline_utxos(&path) {
+            let inline = Self::snapshot_carries_inline_utxos(&path)
+                .map_err(|e| Self::unreadable_store_snapshot_error(&e, set_aside))?;
+            set_aside |= !path.exists();
+            if inline {
                 kept += 1;
-            } else if Self::quarantine_with_sidecar(&path) {
-                quarantined += 1;
+            } else {
+                reads_the_store.push(path);
             }
         }
-        (kept, quarantined)
+        let quarantined = reads_the_store
+            .iter()
+            .filter(|path| Self::quarantine_with_sidecar(path))
+            .count();
+        Ok((kept, quarantined))
     }
 
     /// Quarantine the ledger snapshot at `path` and its sidecar. Whether the
@@ -12900,22 +12991,34 @@ impl Node {
     /// `state_checksum` must equal the header's payload checksum (bytes 5..37
     /// of `DUGT` + version + checksum + payload). Anything else is treated as
     /// an LSM snapshot, which is quarantined with the store.
-    fn snapshot_carries_inline_utxos(snapshot_path: &std::path::Path) -> bool {
-        let Some(meta) = dugite_ledger::SnapshotMeta::load(snapshot_path) else {
+    fn snapshot_carries_inline_utxos(
+        snapshot_path: &std::path::Path,
+    ) -> std::result::Result<bool, dugite_ledger::state::UnreadableStoreSnapshot> {
+        let Some(meta) = dugite_ledger::SnapshotMeta::read(snapshot_path)? else {
             // No sidecar to read the form from: the content says. An
             // in-memory snapshot holds its UTxO set inline, an LSM one holds
             // none. A file that does not load is not provably in-memory.
-            return LedgerState::load_snapshot(snapshot_path)
-                .is_ok_and(|state| !state.utxo.utxo_set.is_empty());
+            return match LedgerState::load_snapshot(snapshot_path) {
+                Ok(state) => Ok(!state.utxo.utxo_set.is_empty()),
+                Err(dugite_ledger::state::LedgerError::UnreadableSnapshot(e)) => Err(e),
+                Err(_) => Ok(false),
+            };
         };
         if meta.backend != dugite_ledger::SnapshotBackend::DugiteMem.as_tag() {
-            return false;
+            return Ok(false);
         }
         let mut header = [0u8; 37];
         let read = std::fs::File::open(snapshot_path)
             .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header));
-        if read.is_err() || &header[..4] != b"DUGT" {
-            return false;
+        match read {
+            Ok(()) if &header[..4] == b"DUGT" => {}
+            Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => {
+                return Err(dugite_ledger::state::UnreadableStoreSnapshot::new(
+                    snapshot_path,
+                    &e,
+                ));
+            }
+            _ => return Ok(false),
         }
         let file_checksum: String = header[5..37].iter().map(|b| format!("{b:02x}")).collect();
         if meta.state_checksum != file_checksum {
@@ -12924,9 +13027,9 @@ impl Node {
                 "Ledger snapshot sidecar does not describe the snapshot beside it \
                  (checksum differs) — not trusting its in-memory backend tag."
             );
-            return false;
+            return Ok(false);
         }
-        true
+        Ok(true)
     }
 
     /// A snapshot kept only because it carries its own UTxOs must load with a
@@ -15636,7 +15739,7 @@ mod tests {
         std::fs::write(&older, &v39).unwrap();
 
         // No store yet: nothing to wipe.
-        assert!(Node::utxo_store_schema_is_current(db, &path));
+        assert!(Node::utxo_store_schema_is_current(db, &path, false).expect("read"));
         drop(
             dugite_ledger::utxo_store::UtxoStore::open_with_config(
                 &path,
@@ -15646,7 +15749,7 @@ mod tests {
             )
             .unwrap(),
         );
-        assert!(Node::utxo_store_schema_is_current(db, &path));
+        assert!(Node::utxo_store_schema_is_current(db, &path, false).expect("read"));
         assert!(
             snapshot.exists() && older.exists(),
             "a usable store keeps its snapshots"
@@ -15655,7 +15758,7 @@ mod tests {
         // The store as a pre-#1275 binary left it: same files, no marker.
         // Every snapshot that reads it goes, the low-slot one included.
         std::fs::remove_file(path.join(dugite_ledger::utxo_store::SCHEMA_FILE)).unwrap();
-        assert!(!Node::utxo_store_schema_is_current(db, &path));
+        assert!(!Node::utxo_store_schema_is_current(db, &path, false).expect("read"));
         for p in [&snapshot, &older] {
             assert!(!p.exists(), "{} must not stay loadable", p.display());
             assert_eq!(std::fs::read(quarantine(p, 39)).unwrap(), v39);
@@ -15686,7 +15789,7 @@ mod tests {
             tip_hash: None,
         };
         meta.write_atomic(&snapshot).unwrap();
-        assert!(!Node::utxo_store_schema_is_current(db, &path));
+        assert!(!Node::utxo_store_schema_is_current(db, &path, false).expect("read"));
         assert_eq!(
             std::fs::read(&snapshot).unwrap(),
             mem40,
@@ -15703,7 +15806,7 @@ mod tests {
             ..meta.clone()
         };
         stale.write_atomic(&snapshot).unwrap();
-        assert!(!Node::utxo_store_schema_is_current(db, &path));
+        assert!(!Node::utxo_store_schema_is_current(db, &path, false).expect("read"));
         assert!(!snapshot.exists());
         assert_eq!(std::fs::read(quarantine(&snapshot, 40)).unwrap(), mem40);
         std::fs::remove_file(quarantine(&snapshot, 40)).unwrap();
@@ -15717,7 +15820,7 @@ mod tests {
             ..meta
         };
         lsm.write_atomic(&snapshot).unwrap();
-        assert!(!Node::utxo_store_schema_is_current(db, &path));
+        assert!(!Node::utxo_store_schema_is_current(db, &path, false).expect("read"));
         assert!(!snapshot.exists());
     }
 
@@ -19682,6 +19785,46 @@ pub(crate) fn classify_store_open_failure(
     } else {
         StoreOpenFailure::Other
     }
+}
+
+/// Why a ledger snapshot could not be loaded.
+#[derive(Debug)]
+pub(crate) enum SnapshotLoadFailure {
+    /// The read failed. The snapshot may be whole.
+    Unreadable(dugite_ledger::state::UnreadableStoreSnapshot),
+    /// Its content is of no use to this node.
+    Unusable(String),
+}
+
+/// Whether `e` comes from a read that failed for a reason other than the file:
+/// it is there, and it was not cut short.
+fn is_failed_read(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind::{InvalidData, NotFound, UnexpectedEof};
+    e.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|e| !matches!(e.kind(), NotFound | UnexpectedEof | InvalidData))
+}
+
+/// The newest `<slot>` folder in `haskell-ledger`, if there is one.
+fn newest_haskell_ledger_dir(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    #[cfg(test)]
+    start_point::tests_failed_read::check(dir)?;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut newest: Option<(u64, std::path::PathBuf)> = None;
+    for entry in entries {
+        let entry = entry?;
+        let Ok(slot) = entry.file_name().to_string_lossy().parse::<u64>() else {
+            continue;
+        };
+        if entry.file_type()?.is_dir() && slot > newest.as_ref().map_or(0, |(s, _)| *s) {
+            newest = Some((slot, entry.path()));
+        }
+    }
+    Ok(newest.map(|(_, path)| path))
 }
 
 /// Why no paired store snapshot could repair a damaged store.
