@@ -18,8 +18,7 @@ use tracing::warn;
 pub(crate) const MAX_DUMPS: usize = 16;
 
 /// The BlockFetch limit of one message, which no block from a peer can exceed.
-pub(crate) const MAX_DUMP_BYTES: usize =
-    dugite_network::protocol::blockfetch::client::MAX_MSG_BLOCK_BYTES;
+pub(crate) const MAX_DUMP_BYTES: usize = dugite_network::protocol::LARGE_BYTE_LIMIT;
 
 /// The file being written. There is one, so what a crash leaves is overwritten.
 const UNFINISHED: &str = "unfinished_dump.tmp";

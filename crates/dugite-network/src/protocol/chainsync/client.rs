@@ -20,6 +20,7 @@ use tokio_util::sync::CancellationToken;
 use crate::codec::Point;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::{recv_in_state, SMALL_BYTE_LIMIT};
 
 use super::{decode_message, encode_message, ChainSyncMessage};
 
@@ -107,7 +108,8 @@ impl PipelinedChainSyncClient {
         let msg = encode_message(&ChainSyncMessage::MsgFindIntersect(points));
         channel.send(msg).await.map_err(ProtocolError::from)?;
 
-        let response_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+        let response_bytes =
+            recv_in_state(channel, "ChainSync", "StIntersect", SMALL_BYTE_LIMIT).await?;
         let response = decode_message(&response_bytes).map_err(|e| ProtocolError::CborDecode {
             protocol: "ChainSync",
             reason: e,
@@ -171,9 +173,7 @@ impl PipelinedChainSyncClient {
 
             // Receive a response (or wait for cancellation)
             let response_bytes = tokio::select! {
-                result = channel.recv() => {
-                    result.map_err(ProtocolError::from)?
-                }
+                result = recv_in_state(channel, "ChainSync", "StNext", SMALL_BYTE_LIMIT) => result?,
                 _ = self.cancel.cancelled() => {
                     let done = encode_message(&ChainSyncMessage::MsgDone);
                     let _ = channel.send(done).await;

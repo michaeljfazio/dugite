@@ -20,6 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::codec::try_decode_cbor_boundary;
 use crate::error::MuxError;
+use crate::mux::ingress::queued_bytes;
 use crate::mux::segment::Direction;
 
 /// Bounded capacity for the egress send channel (messages, not bytes).
@@ -42,7 +43,7 @@ pub struct MuxChannel {
     pub(crate) ingress_rx: mpsc::Receiver<Bytes>,
     /// Reassembly buffer — accumulates byte chunks until a complete CBOR message is detected.
     reassembly_buf: Vec<u8>,
-    /// Maximum size for the reassembly buffer (prevents unbounded growth from malformed data).
+    /// The longest message [`Self::recv`] takes (prevents unbounded growth from malformed data).
     ingress_limit: usize,
     /// Shared byte-in-flight counter with the paired [`IngressRoute`]. This channel
     /// decrements the counter whenever it consumes a chunk from `ingress_rx`, giving
@@ -139,24 +140,46 @@ impl MuxChannel {
         self.egress_tx.closed().await;
     }
 
+    /// Append a chunk from ingress to the reassembly buffer.
+    fn append(&mut self, chunk: &[u8]) {
+        // The chunk has left the queue, and the SDU header counted with it.
+        self.bytes_in_flight
+            .fetch_sub(queued_bytes(chunk.len()), Ordering::Relaxed);
+        self.reassembly_buf.extend_from_slice(chunk);
+    }
+
     /// Append the next chunk from ingress to the reassembly buffer.
     async fn read_chunk(&mut self) -> Result<(), MuxError> {
         let chunk = self.ingress_rx.recv().await.ok_or(MuxError::BearerClosed)?;
-        // Decrement the shared byte counter now that we have consumed this
-        // chunk from the channel. This unblocks the IngressTask from sending
-        // more data without triggering a false overrun.
-        self.bytes_in_flight
-            .fetch_sub(chunk.len(), Ordering::Relaxed);
-        self.reassembly_buf.extend_from_slice(&chunk);
-        // Check buffer limit to prevent unbounded growth from malformed data
-        if self.reassembly_buf.len() > self.ingress_limit {
-            return Err(MuxError::IngressQueueOverrun {
-                protocol_id: self.protocol_id,
-                bytes: self.reassembly_buf.len(),
-                limit: self.ingress_limit,
-            });
-        }
+        self.append(&chunk);
         Ok(())
+    }
+
+    /// The next message, if all of it is in the reassembly buffer. The error is
+    /// the length so far of one that is longer than `limit`, complete or not.
+    fn take_message(&mut self, limit: usize) -> Result<Option<Vec<u8>>, usize> {
+        let complete = try_decode_cbor_boundary(&self.reassembly_buf);
+        let bytes = complete.unwrap_or(self.reassembly_buf.len());
+        if bytes > limit {
+            return Err(bytes);
+        }
+        Ok(complete.map(|boundary| self.reassembly_buf.drain(..boundary).collect()))
+    }
+
+    fn overrun(&self, bytes: usize) -> MuxError {
+        MuxError::IngressQueueOverrun {
+            protocol_id: self.protocol_id,
+            bytes,
+            limit: self.ingress_limit,
+        }
+    }
+
+    fn too_long(&self, bytes: usize, limit: usize) -> MuxError {
+        MuxError::MessageTooLong {
+            protocol_id: self.protocol_id,
+            bytes,
+            limit,
+        }
     }
 
     /// Receive a complete CBOR message from the multiplexer.
@@ -165,87 +188,56 @@ impl MuxChannel {
     /// byte chunks. Uses CBOR boundary detection to handle messages that span
     /// multiple SDU segments.
     ///
+    /// For the protocols whose states have no byte limit (N2C): the ingress
+    /// limit bounds the message. The N2N protocols use [`Self::recv_at_most`].
+    ///
     /// Returns `MuxError::BearerClosed` if the ingress channel is closed (connection gone).
-    /// Returns `MuxError::IngressQueueOverrun` if the reassembly buffer exceeds the limit
-    /// without producing a complete message (malformed data protection).
+    /// Returns `MuxError::IngressQueueOverrun` if the message exceeds the ingress limit
+    /// (malformed data protection).
     pub async fn recv(&mut self) -> Result<Vec<u8>, MuxError> {
         loop {
-            // Check if we already have a complete CBOR message in the buffer
-            if let Some(boundary) = try_decode_cbor_boundary(&self.reassembly_buf) {
-                let msg = self.reassembly_buf[..boundary].to_vec();
-                // Remove consumed bytes from buffer, keeping any remainder
-                self.reassembly_buf.drain(..boundary);
-                return Ok(msg);
+            match self.take_message(self.ingress_limit) {
+                Ok(Some(message)) => return Ok(message),
+                Ok(None) => self.read_chunk().await?,
+                Err(bytes) => return Err(self.overrun(bytes)),
             }
-
-            // Need more data — read next chunk from ingress
-            self.read_chunk().await?;
         }
     }
 
-    /// As [`Self::recv`], for a message of at most `limit` bytes. A longer one is
-    /// an error as soon as more than that has come, also if it is not complete
-    /// (`runDecoderWithLimit`, ouroboros-network 2.1.1.0 `Driver/Limits.hs`).
+    /// As [`Self::recv`], for a message of at most `limit` bytes, the byte limit
+    /// of the state it comes in. A longer one is an error as soon as more than
+    /// that has come, also if it is not complete (`runDecoderWithLimit`,
+    /// ouroboros-network 2.1.1.0 `Driver/Limits.hs`). The ingress limit does not
+    /// bound it: that is for what has come and is not read yet.
     pub async fn recv_at_most(&mut self, limit: usize) -> Result<Vec<u8>, MuxError> {
         loop {
-            let complete = try_decode_cbor_boundary(&self.reassembly_buf);
-            let bytes = complete.unwrap_or(self.reassembly_buf.len());
-            if bytes > limit {
-                return Err(MuxError::IngressQueueOverrun {
-                    protocol_id: self.protocol_id,
-                    bytes,
-                    limit,
-                });
+            match self.take_message(limit) {
+                Ok(Some(message)) => return Ok(message),
+                Ok(None) => self.read_chunk().await?,
+                Err(bytes) => return Err(self.too_long(bytes, limit)),
             }
-            if complete.is_some() {
-                return self.recv().await;
-            }
-            self.read_chunk().await?;
         }
     }
 
-    /// Non-blocking attempt to receive a complete CBOR message.
+    /// As [`Self::recv_at_most`], without waiting: `Ok(None)` if no complete
+    /// message has come yet.
     ///
-    /// Returns `Ok(Some(msg))` if a complete message is available,
-    /// `Ok(None)` if no complete message is ready yet,
-    /// `Err` on channel closure or buffer overflow.
+    /// Reads no further than the end of the message, so that what the peer sends
+    /// beyond it still counts towards the ingress limit.
     ///
     /// Used by TxSubmission2 for non-blocking tx ID polling.
-    pub fn try_recv(&mut self) -> Result<Option<Vec<u8>>, MuxError> {
-        // Drain any available chunks from the ingress channel
+    pub fn try_recv_at_most(&mut self, limit: usize) -> Result<Option<Vec<u8>>, MuxError> {
         loop {
-            match self.ingress_rx.try_recv() {
-                Ok(chunk) => {
-                    // Decrement the shared byte counter as we consume this chunk.
-                    self.bytes_in_flight
-                        .fetch_sub(chunk.len(), Ordering::Relaxed);
-                    self.reassembly_buf.extend_from_slice(&chunk);
-                    if self.reassembly_buf.len() > self.ingress_limit {
-                        return Err(MuxError::IngressQueueOverrun {
-                            protocol_id: self.protocol_id,
-                            bytes: self.reassembly_buf.len(),
-                            limit: self.ingress_limit,
-                        });
-                    }
-                }
-                Err(mpsc::error::TryRecvError::Empty) => break,
-                Err(mpsc::error::TryRecvError::Disconnected) => {
-                    // Channel closed — check if we have a complete message buffered first
-                    if try_decode_cbor_boundary(&self.reassembly_buf).is_some() {
-                        break;
-                    }
-                    return Err(MuxError::BearerClosed);
-                }
+            match self.take_message(limit) {
+                Ok(Some(message)) => return Ok(Some(message)),
+                Ok(None) => {}
+                Err(bytes) => return Err(self.too_long(bytes, limit)),
             }
-        }
-
-        // Check if we have a complete CBOR message
-        if let Some(boundary) = try_decode_cbor_boundary(&self.reassembly_buf) {
-            let msg = self.reassembly_buf[..boundary].to_vec();
-            self.reassembly_buf.drain(..boundary);
-            Ok(Some(msg))
-        } else {
-            Ok(None)
+            match self.ingress_rx.try_recv() {
+                Ok(chunk) => self.append(&chunk),
+                Err(mpsc::error::TryRecvError::Empty) => return Ok(None),
+                Err(mpsc::error::TryRecvError::Disconnected) => return Err(MuxError::BearerClosed),
+            }
         }
     }
 
@@ -379,7 +371,7 @@ mod tests {
             channel = returned.try_recv().unwrap();
         }
         assert_eq!(in_flight.load(Ordering::Relaxed), 0);
-        assert!(channel.try_recv().unwrap().is_none());
+        assert!(channel.try_recv_at_most(65_536).unwrap().is_none());
     }
 
     #[tokio::test]
@@ -419,6 +411,30 @@ mod tests {
         }
     }
 
+    /// What has been read leaves the count of the queue with its SDU headers, whichever way it
+    /// is read, and [`MuxChannel::try_recv_at_most`] reads no further than the message.
+    #[tokio::test]
+    async fn a_read_chunk_no_longer_counts_and_an_unread_one_does() {
+        let (egress_tx, _egress_rx) = mpsc::channel(32);
+        let (ingress_tx, ingress_rx) = mpsc::channel(32);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let direction = Direction::InitiatorDir;
+        let mut channel =
+            MuxChannel::new(2, direction, egress_tx, ingress_rx, 4, Arc::clone(&queued));
+        for chunk in [&[0x82, 0x01][..], &[0x02], &[0x03], &[0x04]] {
+            queued.fetch_add(queued_bytes(chunk.len()), Ordering::Relaxed);
+            ingress_tx.try_send(Bytes::copy_from_slice(chunk)).unwrap();
+        }
+        assert_eq!(queued.load(Ordering::Relaxed), 37);
+        let message = channel.try_recv_at_most(3).unwrap();
+        assert_eq!(message, Some(vec![0x82, 0x01, 0x02]));
+        assert_eq!(queued.load(Ordering::Relaxed), 18, "two are not read yet");
+        assert_eq!(channel.recv_at_most(3).await.unwrap(), [0x03]);
+        assert_eq!(queued.load(Ordering::Relaxed), 9);
+        assert_eq!(channel.recv().await.unwrap(), [0x04]);
+        assert_eq!(queued.load(Ordering::Relaxed), 0);
+    }
+
     #[tokio::test]
     async fn try_recv_returns_none_when_empty() {
         let (egress_tx, _egress_rx) = mpsc::channel(32);
@@ -433,7 +449,7 @@ mod tests {
             Arc::new(AtomicUsize::new(0)),
         );
 
-        assert_eq!(channel.try_recv().unwrap(), None);
+        assert_eq!(channel.try_recv_at_most(65_536).unwrap(), None);
     }
 
     #[tokio::test]
@@ -457,7 +473,7 @@ mod tests {
         // Small delay to let the channel buffer
         tokio::task::yield_now().await;
 
-        let msg = channel.try_recv().unwrap();
+        let msg = channel.try_recv_at_most(65_536).unwrap();
         assert_eq!(msg, Some(vec![0x81, 0x05]));
     }
 }

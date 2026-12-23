@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::{recv_in_state, SMALL_BYTE_LIMIT};
 
 use super::{decode_message, encode_message, KeepAliveMessage};
 
@@ -88,8 +89,8 @@ impl KeepAliveClient {
             // is taken, however late we look.
             tokio::select! {
                 biased;
-                result = channel.recv() => {
-                    let response_bytes = result.map_err(ProtocolError::from)?;
+                result = recv_in_state(channel, "KeepAlive", "StServer", SMALL_BYTE_LIMIT) => {
+                    let response_bytes = result?;
                     let response = decode_message(&response_bytes).map_err(|e| {
                         ProtocolError::CborDecode {
                             protocol: "KeepAlive",

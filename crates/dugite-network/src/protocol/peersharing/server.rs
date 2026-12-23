@@ -2,10 +2,11 @@
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::recv_in_state;
 use std::future::Future;
 use std::net::SocketAddr;
 
-use super::{decode_message, encode_message, is_routable, PeerSharingMessage};
+use super::{decode_message, encode_message, is_routable, PeerSharingMessage, BYTE_LIMIT};
 
 /// PeerSharing server that serves addresses filtered for routability.
 pub struct PeerSharingServer;
@@ -25,7 +26,7 @@ impl PeerSharingServer {
         Peers: Future<Output = Vec<SocketAddr>>,
     {
         loop {
-            let msg_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+            let msg_bytes = recv_in_state(channel, "PeerSharing", "StIdle", BYTE_LIMIT).await?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "PeerSharing",
                 reason: e,

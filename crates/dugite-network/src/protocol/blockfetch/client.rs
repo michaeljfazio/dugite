@@ -8,6 +8,7 @@
 use crate::codec::Point;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::{recv_in_state, LARGE_BYTE_LIMIT, SMALL_BYTE_LIMIT};
 
 use super::{decode_message, encode_message, BlockFetchMessage};
 
@@ -19,17 +20,6 @@ use super::{decode_message, encode_message, BlockFetchMessage};
 /// ledger).  The Haskell typed protocol knows the exact expected block count;
 /// we approximate with a generous cap matching the server's `MAX_BLOCKS_PER_BATCH`.
 pub const MAX_BLOCKS_PER_FETCH: usize = 2_000;
-
-/// Per-`MsgBlock` payload byte cap, mirroring Haskell's `largeByteLimit`
-/// (`Ouroboros.Network.Protocol.Limits`): every message in the BFStreaming
-/// state is bounded to 2,500,000 bytes, connection-fatal on violation, in
-/// ALL eras (the largest real block — Byron's 2 MB cap — fits well under
-/// it; mainnet `maxBlockBodySize` has never exceeded 90,112). This is the
-/// only per-message bound for ranges the #751 declared-size abort cannot
-/// arm (Byron/average-estimated), and it convicts a size-flooding peer
-/// with attribution instead of letting a single giant frame ride toward
-/// the 48 MB mux ingress backstop.
-pub const MAX_MSG_BLOCK_BYTES: usize = 2_500_000;
 
 /// BlockFetch client for downloading block ranges.
 pub struct BlockFetchClient;
@@ -90,7 +80,8 @@ impl BlockFetchClient {
         F: FnMut(Vec<u8>) -> Result<(), ProtocolError>,
     {
         // Receive MsgStartBatch or MsgNoBlocks
-        let response_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+        let response_bytes =
+            recv_in_state(channel, "BlockFetch", "BFBusy", SMALL_BYTE_LIMIT).await?;
         let response = decode_message(&response_bytes).map_err(|e| ProtocolError::CborDecode {
             protocol: "BlockFetch",
             reason: e,
@@ -129,7 +120,12 @@ impl BlockFetchClient {
         // a flood of spurious BoundsExceeded disconnects on deep Byron sync.)
         let mut block_count = 0;
         loop {
-            let block_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+            // `largeByteLimit` bounds every message of BFStreaming, in all eras: the
+            // largest real block (Byron's 2 MB cap) fits well under it. It is the only
+            // per-message bound for ranges the declared-size abort of the node cannot
+            // arm (Byron, or estimated from an average).
+            let block_bytes =
+                recv_in_state(channel, "BlockFetch", "BFStreaming", LARGE_BYTE_LIMIT).await?;
             let msg = decode_message(&block_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "BlockFetch",
                 reason: e,
@@ -143,19 +139,6 @@ impl BlockFetchClient {
                             reason: format!(
                                 "peer sent more than {MAX_BLOCKS_PER_FETCH} MsgBlock messages \
                                  without MsgBatchDone"
-                            ),
-                        });
-                    }
-                    // Haskell `largeByteLimit` parity: no single MsgBlock may
-                    // exceed 2.5 MB in any era (see MAX_MSG_BLOCK_BYTES).
-                    if data.len() > MAX_MSG_BLOCK_BYTES {
-                        return Err(ProtocolError::BoundsExceeded {
-                            protocol: "BlockFetch",
-                            reason: format!(
-                                "peer sent a {}-byte MsgBlock exceeding the \
-                                 {MAX_MSG_BLOCK_BYTES}-byte protocol limit \
-                                 (largeByteLimit parity)",
-                                data.len()
                             ),
                         });
                     }
@@ -644,18 +627,22 @@ mod tests {
         );
     }
 
-    /// Haskell `largeByteLimit` parity: a single MsgBlock above
-    /// 2,500,000 bytes is a connection-fatal bounds violation — the only
-    /// per-message bound for ranges the #751 declared-size abort cannot arm
-    /// (Byron). A maximum-size honest block must still pass.
+    /// A `MsgBlock` of more than `largeByteLimit` (2,500,000 bytes, the whole message) is a
+    /// connection-fatal bounds violation, as soon as that much of it has come: the only
+    /// per-message bound for ranges the declared-size abort of the node cannot arm (Byron).
+    /// One of exactly the limit passes.
     #[tokio::test]
     async fn msg_block_byte_cap_enforced() {
         use crate::protocol::blockfetch::encode_message as bf_enc;
 
-        // The default test channel's 1 MB reassembly limit sits below the
-        // 2.5 MB protocol cap under test — build channels with the real
-        // 48 MB-class headroom so the MsgBlock cap (not the mux limit) is
-        // what fires.
+        let msg_block = |len: usize| {
+            let overhead =
+                bf_enc(&BlockFetchMessage::MsgBlock(vec![0xAA; 100_000])).len() - 100_000;
+            let message = bf_enc(&BlockFetchMessage::MsgBlock(vec![0xAA; len - overhead]));
+            assert_eq!(message.len(), len);
+            message
+        };
+
         fn make_big_channel() -> (
             MuxChannel,
             mpsc::Receiver<(u16, crate::mux::Direction, Bytes)>,
@@ -674,7 +661,7 @@ mod tests {
             (channel, egress_rx, ingress_tx)
         }
 
-        // Oversized: 2,500,001 bytes → BoundsExceeded.
+        // One byte too many, and the message is not even complete.
         let (mut channel, mut egress_rx, ingress_tx) = make_big_channel();
         let handle = tokio::spawn(async move {
             BlockFetchClient::fetch_range(
@@ -691,24 +678,21 @@ mod tests {
             .await
             .unwrap();
         ingress_tx
-            .send(Bytes::from(bf_enc(&BlockFetchMessage::MsgBlock(vec![
-                0xAA;
-                MAX_MSG_BLOCK_BYTES + 1
-            ]))))
+            .send(Bytes::from(msg_block(2_600_000)).slice(..2_500_001))
             .await
             .unwrap();
         match handle.await.unwrap() {
             Err(ProtocolError::BoundsExceeded { protocol, reason }) => {
                 assert_eq!(protocol, "BlockFetch");
                 assert!(
-                    reason.contains("largeByteLimit"),
-                    "cap violation must cite the Haskell limit: {reason}"
+                    reason.contains("BFStreaming") && reason.contains("2500000-byte"),
+                    "the error names the state and the limit: {reason}"
                 );
             }
             other => panic!("expected BoundsExceeded, got {other:?}"),
         }
 
-        // Exactly at the cap: an honest maximum-size block passes.
+        // Exactly at the limit.
         let (mut channel, mut egress_rx, ingress_tx) = make_big_channel();
         let handle = tokio::spawn(async move {
             BlockFetchClient::fetch_range(
@@ -725,10 +709,7 @@ mod tests {
             .await
             .unwrap();
         ingress_tx
-            .send(Bytes::from(bf_enc(&BlockFetchMessage::MsgBlock(vec![
-                0xBB;
-                MAX_MSG_BLOCK_BYTES
-            ]))))
+            .send(Bytes::from(msg_block(2_500_000)))
             .await
             .unwrap();
         ingress_tx

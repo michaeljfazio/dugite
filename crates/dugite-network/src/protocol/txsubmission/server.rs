@@ -19,11 +19,10 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
-use crate::protocol::recv_within;
 
 use super::{
-    check_message_size, decode_message, encode_message, TxAdmission, TxIdAndSize,
-    TxSubmissionMessage, TxSubmissionState,
+    decode_message, encode_message, TxAdmission, TxIdAndSize, TxSubmissionMessage,
+    TxSubmissionState,
 };
 
 /// Maximum number of tx IDs to request in a single MsgRequestTxIds: `maxTxIdsToRequest`
@@ -52,6 +51,18 @@ type TxId = [u8; 32];
 enum Awaited {
     TxIds { blocking: bool, req_count: u16 },
     Txs(Vec<TxId>),
+}
+
+impl Awaited {
+    /// The state in which the peer answers it.
+    fn state(&self) -> TxSubmissionState {
+        match self {
+            Self::TxIds { blocking, .. } => TxSubmissionState::StTxIds {
+                blocking: *blocking,
+            },
+            Self::Txs(_) => TxSubmissionState::StTxs,
+        }
+    }
 }
 
 /// What the server knows of the peer's txs: `ServerState` (`Inbound/V1.hs`).
@@ -190,7 +201,7 @@ impl TxSubmissionServer {
     ///   `acknowledgedTxIds`, L295-296), not reply order.
     /// - No delivered body is compared with the size its id was advertised with: V1 has no such
     ///   check (only V2 has one, within 32 bytes). The only byte bound is the per-message
-    ///   limit, [`check_message_size`], applied before decoding.
+    ///   limit, [`TxSubmissionState::byte_limit`], applied before decoding.
     ///
     /// `known` says whether the mempool already holds a txid. An announced txid it knows is
     /// acknowledged and its tx is not requested (see the comment where it is read).
@@ -216,8 +227,7 @@ impl TxSubmissionServer {
         let mut stats = TxSubmissionStats::default();
 
         // Wait for MsgInit
-        let init_bytes = channel.recv().await.map_err(ProtocolError::from)?;
-        check_message_size(TxSubmissionState::StInit, init_bytes.len())?;
+        let init_bytes = TxSubmissionState::StInit.recv(channel, None).await?;
         let init_msg = decode_message(&init_bytes).map_err(|e| ProtocolError::CborDecode {
             protocol: "TxSubmission2",
             reason: e,
@@ -236,17 +246,17 @@ impl TxSubmissionServer {
             // `serverIdle`. With txs to request, a reply is only taken if it is there already.
             let reply = if window.available.is_empty() {
                 None
-            } else if awaited.is_empty() {
-                Self::request_txs_and_ids(channel, &mut window, &mut awaited).await?;
-                continue;
-            } else {
-                match channel.try_recv().map_err(ProtocolError::from)? {
+            } else if let Some(request) = awaited.front() {
+                match request.state().try_recv(channel)? {
                     Some(reply) => Some(reply),
                     None => {
                         Self::request_txs_and_ids(channel, &mut window, &mut awaited).await?;
                         continue;
                     }
                 }
+            } else {
+                Self::request_txs_and_ids(channel, &mut window, &mut awaited).await?;
+                continue;
             };
             if awaited.is_empty() {
                 // Nothing in flight and nothing to fetch, so everything announced is settled
@@ -260,27 +270,15 @@ impl TxSubmissionServer {
                     reason: "no room to ask for tx ids".to_string(),
                 });
             };
-            let state = match &request {
-                Awaited::TxIds { blocking, .. } => TxSubmissionState::StTxIds {
-                    blocking: *blocking,
-                },
-                Awaited::Txs(_) => TxSubmissionState::StTxs,
-            };
             // The time runs from here, not from the request: a reply that came while a tx
             // waited for the mempool is not late.
-            let reply = match (reply, &request) {
+            let reply = match (reply, request.state()) {
                 (Some(reply), _) => reply,
-                (None, Awaited::TxIds { blocking: true, .. }) => {
-                    channel.recv().await.map_err(ProtocolError::from)?
+                (None, state @ TxSubmissionState::StTxIds { blocking: true }) => {
+                    state.recv(channel, None).await?
                 }
-                (None, Awaited::TxIds { .. }) => {
-                    recv_within(channel, "TxSubmission2", "StTxIds", REPLY_TIME_LIMIT).await?
-                }
-                (None, Awaited::Txs(_)) => {
-                    recv_within(channel, "TxSubmission2", "StTxs", REPLY_TIME_LIMIT).await?
-                }
+                (None, state) => state.recv(channel, Some(REPLY_TIME_LIMIT)).await?,
             };
-            check_message_size(state, reply.len())?;
             let reply = decode_message(&reply).map_err(|e| ProtocolError::CborDecode {
                 protocol: "TxSubmission2",
                 reason: e,
