@@ -111,10 +111,18 @@ impl HeaderClock {
 
     /// `votingDeadline` of the epoch `slot` is in (`Shelley/Ledger/Ledger.hs`
     /// L720-721): two stability windows before the epoch ends.
-    fn voting_deadline(&self, slot: SlotNo) -> u64 {
+    pub fn voting_deadline(&self, slot: SlotNo) -> u64 {
         let next = self.epoch_of_slot(slot).0.saturating_add(1);
         self.first_slot_of_epoch(next)
             .saturating_sub(self.window_3kf.saturating_mul(2))
+    }
+
+    /// The first slot whose block counts for [`AfterVoting`] in the epoch `slot` is in.
+    /// The count starts again with every epoch (L554-559), and in one shorter than two
+    /// stability windows the deadline is before its start.
+    pub fn votes_count_from(&self, slot: SlotNo) -> u64 {
+        self.voting_deadline(slot)
+            .max(self.first_slot_of_epoch(self.epoch_of_slot(slot).0))
     }
 }
 
@@ -147,15 +155,15 @@ impl Nonces {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterVoting {
     pub blocks: u64,
-    /// `false` when the history starts at a ledger loaded inside the window: the
-    /// blocks before it are not in `blocks`, which is then a lower bound.
-    pub exact: bool,
+    /// Set when the history starts at a ledger loaded inside the window, whose last
+    /// block this is: `blocks` counts only those after it, and is a lower bound.
+    pub uncounted: Option<HeaderTip>,
 }
 
 impl AfterVoting {
     const NONE: Self = Self {
         blocks: 0,
-        exact: true,
+        uncounted: None,
     };
 }
 
@@ -229,7 +237,7 @@ impl HeaderState {
             nonces: Nonces::of(c),
             after_voting: AfterVoting {
                 blocks: 0,
-                exact: tip.is_none_or(|t| t.slot.0 < clock.voting_deadline(t.slot)),
+                uncounted: tip.filter(|t| t.slot.0 >= clock.voting_deadline(t.slot)),
             },
             opcert_counters: c.opcert_counters.iter().map(|(k, v)| (*k, *v)).collect(),
         }
@@ -541,7 +549,7 @@ impl HeaderHistory {
             }
             // The count starts where the history does, and a boundary block's
             // epoch depends on its slot.
-            let votes_agree = !(a.after_voting.exact && b.after_voting.exact)
+            let votes_agree = a.after_voting.uncounted != b.after_voting.uncounted
                 || a.tip != b.tip
                 || a.after_voting == b.after_voting;
             let counters_agree = match (i.checked_sub(1), j.checked_sub(1)) {
@@ -578,6 +586,23 @@ impl HeaderHistory {
         self.position(slot, hash).is_some()
     }
 
+    /// The oldest header a rewind to `point` takes away. `None` when there is none,
+    /// or the point is not in the history.
+    pub fn first_after(&self, point: &Point) -> Option<HeaderTip> {
+        let keep = self.index_of(point)?;
+        (keep < self.undo.len())
+            .then(|| self.tip_at(keep + 1))
+            .flatten()
+    }
+
+    /// Where the state at `point` is.
+    fn index_of(&self, point: &Point) -> Option<usize> {
+        match point {
+            Point::Specific(slot, hash) if !point.denotes_origin() => self.position(*slot, *hash),
+            _ => self.position_of(None),
+        }
+    }
+
     /// The oldest state's tip.
     pub fn oldest(&self) -> Option<HeaderTip> {
         self.tip_at(0)
@@ -588,11 +613,7 @@ impl HeaderHistory {
     /// followed from there.
     #[must_use]
     pub fn rewind(&mut self, point: &Point) -> bool {
-        let keep = match point {
-            Point::Specific(slot, hash) if !point.denotes_origin() => self.position(*slot, *hash),
-            _ => self.position_of(None),
-        };
-        let Some(keep) = keep else {
+        let Some(keep) = self.index_of(point) else {
             return false;
         };
         for undo in self.undo.split_off(keep).iter().rev() {

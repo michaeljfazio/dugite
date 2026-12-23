@@ -3364,6 +3364,11 @@ impl ConnectionLifecycleManager {
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
                 info!(%addr, "chainsync task started");
+                let turned_invalid = super::invalid_blocks::chain_turned_invalid(
+                    header_shadow.invalid_blocks(),
+                    peer_registry.clone(),
+                    addr,
+                );
                 // `cancel` drops the client where it stands, for a connection
                 // that is closed; `clean_end.stop` lets it get to its `Done`
                 // state.
@@ -3420,6 +3425,8 @@ impl ConnectionLifecycleManager {
                         debug!(%addr, "chainsync task cancelled");
                         return ClientProtocolOutcome::Ended;
                     }
+                    // Drops the client in the middle of whatever it does.
+                    e = turned_invalid => Err(e),
                     r = run => r
                 };
                 match result {
@@ -3437,6 +3444,8 @@ impl ConnectionLifecycleManager {
                         }
                     }
                     Err(e) => {
+                        // Not done yet when the client was dropped.
+                        candidate_chains.write().await.remove(&addr);
                         warn!(%addr, error = %e, "chainsync task failed");
                         return ClientProtocolOutcome::Failed(e.to_string());
                     }
@@ -8162,6 +8171,27 @@ pub(crate) mod tests {
     /// Refuse messages about headers older than this, except in `CaughtUp`.
     pub(crate) fn set_historicity_cutoff(lc: &mut ConnectionLifecycleManager, secs: u64) {
         lc.historicity_cutoff_secs = Some(secs);
+        // Slots of one second, the first of them long ago.
+        let era = dugite_consensus::EraParams {
+            epoch_size: 432_000,
+            slot_length_ms: 1_000,
+            safe_zone: 129_600,
+            genesis_window: 129_600,
+        };
+        let times = super::super::header_shadow::SlotTimes {
+            era_history: Arc::new(RwLock::new(dugite_consensus::EraHistory::from_genesis(
+                era.clone(),
+                era,
+                0,
+            ))),
+            system_start: dugite_primitives::time::SystemStart {
+                utc_time: chrono::DateTime::UNIX_EPOCH,
+            },
+        };
+        let unused = super::super::header_shadow::HeaderShadow::new(lc.metrics.clone());
+        let shadow = std::mem::replace(&mut lc.header_shadow, Arc::new(unused));
+        let shadow = Arc::try_unwrap(shadow).ok().expect("no client runs yet");
+        lc.header_shadow = Arc::new(shadow.with_slot_times(Some(times)));
     }
 
     /// Ask the ChainSync client of `addr` to stop.

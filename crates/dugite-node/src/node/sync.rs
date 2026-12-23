@@ -5,7 +5,9 @@
 //! after a Mithril snapshot import.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -2430,7 +2432,10 @@ impl Node {
                 .unwrap_or(dugite_primitives::hash::Hash32::ZERO)
         };
         // The header check needs the views of the epochs before the tip's too, which
-        // only a ledger in them can give.
+        // only a ledger in them can give. The chunk replay before this one has
+        // published the state we start from. It is published here too, so that the
+        // views do not depend on that call: without the first epoch's, an honest
+        // peer that forks there would wait.
         let mut published_epoch = {
             let ls = self.ledger_state.read().await;
             self.header_shadow.publish(&ls);
@@ -4236,7 +4241,7 @@ pub(crate) enum ChainSyncClientResult {
     RolledBackPastIntersection,
     /// Not one of Haskell's: a header had to wait for something only we can
     /// supply, and our own chain did not move for
-    /// [`super::header_wait::OWN_CHAIN_STALL`].
+    /// [`super::header_wait::OWN_CHAIN_STALL`], or we could not check it.
     OwnChainStalled,
 }
 
@@ -4383,6 +4388,10 @@ pub(crate) async fn drain_pipeline_and_terminate(
     Ok(discarded)
 }
 
+/// What the session does when the peer says `MsgAwaitReply`.
+type OnAwaitReply<'a> =
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> + Sync + 'a;
+
 /// Collect and discard the replies to all `outstanding` requests (`drainThePipe`),
 /// within the time limits above. Returns the number of frames.
 ///
@@ -4398,7 +4407,7 @@ async fn drain_pipeline(
     peer_addr: SocketAddr,
     outstanding: &mut usize,
     awaiting_since: &mut Option<tokio::time::Instant>,
-    mut in_session: Option<(&mut Patience<'_>, &(dyn Fn() -> Result<()> + Sync))>,
+    mut in_session: Option<(&mut Patience<'_>, &OnAwaitReply<'_>)>,
 ) -> Result<usize, anyhow::Error> {
     use dugite_network::protocol::chainsync::server::{
         CHAINSYNC_MUST_REPLY_TIMEOUT_MAX, CHAINSYNC_MUST_REPLY_TIMEOUT_MIN,
@@ -4446,7 +4455,7 @@ async fn drain_pipeline(
                 *awaiting_since = Some(now);
                 deadline = must_reply_by(now);
                 if let Some((patience, on_await_reply)) = in_session.as_mut() {
-                    on_await_reply()?;
+                    on_await_reply().await?;
                     // No reply here has it run again, but the client's next step does,
                     // after the new intersection (`nextStep`, L1269-1279).
                     patience.bucket.pause(now.into_std());
@@ -5330,8 +5339,9 @@ pub(crate) async fn chainsync_client_task(
     let mut peer_headers = PeerHeaderChain::new(chain_db.read().await.genesis_parents());
     seed_peer_headers(&mut peer_headers, &chain_db, &our_part, byron_epoch_length).await;
     drop(our_part);
+    let invalid_blocks = header_shadow.invalid_blocks();
     let mut shadow =
-        super::header_shadow::PeerShadow::new(header_shadow, &consensus_seed, peer_addr);
+        super::header_shadow::PeerShadow::new(header_shadow.clone(), &consensus_seed, peer_addr);
     let tips = super::header_wait::Tips {
         chain_db: Arc::clone(&chain_db),
         candidates: Arc::clone(&candidate_chains),
@@ -5406,59 +5416,42 @@ pub(crate) async fn chainsync_client_task(
     // Historicity check (Haskell HistoricityCheck.judgeMessageHistoricity):
     // reject MsgRollBackward / MsgAwaitReply about headers older than the
     // cutoff while PreSyncing/Syncing (CaughtUp and praos: noCheck).
-    // The slot→wallclock translation is the Shelley-anchored linear map;
-    // pre-Shelley slots saturate to the Shelley start, which still vastly
-    // exceeds the cutoff — exactly the verdict such ancient points deserve.
-    let judge_historicity =
-        |judged_slot: u64, view: &super::ledger_view::LedgerView, what: &str| -> Result<()> {
-            let Some(cutoff) = historicity_cutoff_secs else {
-                return Ok(());
-            };
-            let sc = &view.slot_config;
-            let slot_ms = sc
-                .zero_time
-                .saturating_add(judged_slot.saturating_sub(sc.zero_slot) * sc.slot_length as u64);
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis() as u64;
-            let age_secs = now_ms.saturating_sub(slot_ms) / 1000;
-            if age_secs > cutoff {
-                return Err(anyhow::anyhow!(
-                    "ChainSync: {peer_addr} sent historical {what} \
-                 (judged slot {judged_slot}, age {age_secs}s > cutoff {cutoff}s) \
-                 — HistoricityError, disconnecting"
-                ));
-            }
-            Ok(())
-        };
+    let historicity = super::historicity::Check {
+        shadow: header_shadow.clone(),
+        cutoff_secs: historicity_cutoff_secs,
+        peer: peer_addr,
+    };
 
     // Haskell's `onMsgAwaitReply`; the caller pauses the bucket (`lbPause`), since a
     // peer at its tip uses no patience.
-    let on_await_reply = || -> Result<()> {
-        // Historicity: a peer that says our candidate's tip is the tip of its chain
-        // while that is older than the cutoff is stalling us on a stale chain
-        // (`HistoricalMsgAwaitReply`).
-        if historicity_cutoff_secs.is_some()
-            && gsm_snapshot_rx.borrow().state != crate::gsm::GenesisSyncState::CaughtUp
-        {
-            let head = peer_state.fragment_snapshot().head();
-            if let crate::genesis_peer_state::FragAnchor::Point(judged, _) = head {
-                judge_historicity(judged, &ledger_view.load(), "MsgAwaitReply")?;
-            }
+    let on_await_reply = {
+        let (historicity, gsm_snapshot_rx) = (&historicity, &gsm_snapshot_rx);
+        let (peer_state, csj, gsm_event_tx) = (&peer_state, &csj, &gsm_event_tx);
+        move |head: Point| -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {
+            Box::pin(async move {
+                // Historicity: a peer that says our candidate's tip is the tip of its
+                // chain while that is older than the cutoff is stalling us on a stale
+                // chain (`HistoricalMsgAwaitReply`).
+                let caught_up =
+                    gsm_snapshot_rx.borrow().state == crate::gsm::GenesisSyncState::CaughtUp;
+                if historicity_cutoff_secs.is_some() && !caught_up {
+                    historicity.judge(&head, "MsgAwaitReply").await?;
+                }
+                // `idlingStart`. The GSM event below is a hint to wake up only.
+                peer_state.on_await_reply();
+                // Any peer that says it has no more headers leaves CSJ (`jgOnAwaitReply`:
+                // disengage, and backfill or elect a successor).
+                if let Some(csj) = csj {
+                    csj.on_await_reply(&peer_addr);
+                }
+                if let Err(e) =
+                    gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerIdling { addr: peer_addr })
+                {
+                    debug!(%peer_addr, "GSM PeerIdling event dropped: {e}");
+                }
+                Ok(())
+            })
         }
-        // `idlingStart`. The GSM event below is a hint to wake up only.
-        peer_state.on_await_reply();
-        // Any peer that says it has no more headers leaves CSJ (`jgOnAwaitReply`:
-        // disengage, and backfill or elect a successor).
-        if let Some(ref csj) = csj {
-            csj.on_await_reply(&peer_addr);
-        }
-        if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerIdling { addr: peer_addr })
-        {
-            debug!(%peer_addr, "GSM PeerIdling event dropped: {e}");
-        }
-        Ok(())
     };
 
     // Main loop: receive responses and update candidate_chains.
@@ -5668,6 +5661,24 @@ pub(crate) async fn chainsync_client_task(
                         // (L1455, L1464).
                         peer_state.on_message_received();
 
+                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent a header at slot {slot} whose \
+                                 parent cannot be read; disconnecting"
+                            ));
+                        };
+                        // A peer that builds on an invalid block has accepted it
+                        // (`checkKnownInvalid`, `Client.hs` L1652). The header's own hash
+                        // is not asked: its block can be on the way to the peer's check.
+                        let parent = dugite_primitives::hash::Hash32::from_bytes(facts.prev_hash);
+                        if let Some(reason) = invalid_blocks.read().await.refuted(&parent) {
+                            return Err(anyhow::anyhow!(
+                                "ChainSync: {peer_addr} sent the header of slot {slot} on an \
+                                 invalid block ({}): {reason}; disconnecting",
+                                parent.to_hex()
+                            ));
+                        }
+
                         // Jumps come before the checks too, and go no further than the
                         // headers that passed them (`rollForward`, `Client.hs`
                         // L1502). While this header waits for our ledger, the ledger
@@ -5755,6 +5766,8 @@ pub(crate) async fn chainsync_client_task(
                             );
                             // The candidate stands still until then, and holds
                             // the Limit on Eagerness: the peer's patience runs.
+                            let head = shadow.at().clone();
+                            let at_its_tip = || on_await_reply(head.clone());
                             let mut patience = Patience {
                                 bucket: &mut lop_bucket,
                                 gsm: gsm_snapshot_rx.clone(),
@@ -5772,7 +5785,7 @@ pub(crate) async fn chainsync_client_task(
                                     peer_addr,
                                     &mut outstanding,
                                     &mut awaiting_since,
-                                    Some((&mut patience, &on_await_reply)),
+                                    Some((&mut patience, &at_its_tip)),
                                 ) => drained?,
                             };
                             let found = patience
@@ -5902,12 +5915,6 @@ pub(crate) async fn chainsync_client_task(
                         // the intersection or the last rollback point, is a
                         // protocol violation, and is refused before it can be
                         // fetched, stored or counted by chain selection.
-                        let Some(facts) = header_facts(&header, slot, hash, header_block_no) else {
-                            return Err(anyhow::anyhow!(
-                                "ChainSync: {peer_addr} sent a header at slot {slot} whose \
-                                 parent cannot be read; disconnecting"
-                            ));
-                        };
                         if let Err(e) = peer_headers.roll_forward(&facts) {
                             return Err(anyhow::anyhow!(
                                 "ChainSync: {peer_addr} sent a header at slot {slot} that does \
@@ -5955,7 +5962,11 @@ pub(crate) async fn chainsync_client_task(
                         // meanwhile, and this then finds another one than the wait did.
                         // It moves counters only; before it decides anything, both have
                         // to go by the same view of our chain.
-                        shadow.roll_forward(&super::header_shadow::WireHeader {
+                        //
+                        // The session waits for the check, and for room to run it: the
+                        // peer does not answer for that time either.
+                        lop_bucket.pause(std::time::Instant::now());
+                        let checked = shadow.roll_forward(&super::header_shadow::WireHeader {
                             tip: dugite_ledger::state::header_state::HeaderTip {
                                 slot: dugite_primitives::time::SlotNo(slot),
                                 hash: dugite_primitives::hash::Hash32::from_bytes(hash),
@@ -5965,7 +5976,35 @@ pub(crate) async fn chainsync_client_task(
                                 facts.prev_hash,
                             )),
                             wrapped: &header,
-                        });
+                        }, &cancel, channel.closed())
+                        .await;
+                        lop_bucket.resume(std::time::Instant::now());
+                        use super::header_shadow::Checked;
+                        match checked {
+                            Checked::Done => {}
+                            // No header goes on that nobody could check.
+                            Checked::Failed | Checked::Stalled => {
+                                warn!(
+                                    %peer_addr,
+                                    slot,
+                                    why = ?checked,
+                                    "ChainSync: we could not check a header; ending the session, \
+                                     the peer is not at fault"
+                                );
+                                return Ok(ChainSyncClientResult::OwnChainStalled
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+                            Checked::Cancelled => {
+                                return Ok(ChainSyncClientResult::AskedToTerminate
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+                            Checked::Closed => {
+                                return Err(anyhow::anyhow!(
+                                    "ChainSync: {peer_addr} closed the connection while a header \
+                                     waited for its check"
+                                ));
+                            }
+                        }
 
                         // Issue #654 P1.b — eager per-peer header
                         // validation (everything but the VRF, opcert and
@@ -6235,6 +6274,7 @@ pub(crate) async fn chainsync_client_task(
                             byron_epoch_length,
                         )
                         .await;
+                        let oldest_rewound = shadow.oldest_rewound(&from_codec_point(&point));
                         shadow.anchor(&from_codec_point(&point));
 
                         let rollback_slot = match &point {
@@ -6379,15 +6419,20 @@ pub(crate) async fn chainsync_client_task(
                             && gsm_snapshot_rx.borrow().state
                                 != crate::gsm::GenesisSyncState::CaughtUp
                         {
-                            let frag = peer_state.fragment_snapshot();
-                            let oldest_rewound = frag
-                                .entries
-                                .iter()
-                                .find(|e| e.slot > rollback_slot)
-                                .map(|e| e.slot);
-                            if let Some(judged) = oldest_rewound {
-                                let view = ledger_view.load();
-                                judge_historicity(judged, &view, "MsgRollBackward")?;
+                            // The candidate fragment where the header states are not known.
+                            let judged = match oldest_rewound {
+                                Some(t) => Some(Point::Specific(t.slot, t.hash)),
+                                None => peer_state
+                                    .fragment_snapshot()
+                                    .entries
+                                    .iter()
+                                    .find(|e| e.slot > rollback_slot)
+                                    .map(|e| {
+                                        from_codec_point(&CodecPoint::Specific(e.slot, e.hash))
+                                    }),
+                            };
+                            if let Some(judged) = judged {
+                                historicity.judge(&judged, "MsgRollBackward").await?;
                             }
                         }
 
@@ -6539,7 +6584,7 @@ pub(crate) async fn chainsync_client_task(
                         // consume a request. The server will eventually respond
                         // with MsgRollForward or MsgRollBackward.
                         awaiting_since.get_or_insert_with(tokio::time::Instant::now);
-                        on_await_reply()?;
+                        on_await_reply(shadow.at().clone()).await?;
                         lop_bucket.pause(std::time::Instant::now());
                         if !at_tip {
                             at_tip = true;

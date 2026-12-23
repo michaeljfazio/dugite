@@ -1224,6 +1224,25 @@ impl OuroborosPraos {
         envelope_pv_major: Option<u64>,
         ledger_tip_slot: Option<SlotNo>,
     ) -> Result<(), ConsensusError> {
+        self.with_chain_counters(chain_dep_counters, header, strict)
+            .validate_header_full(
+                header,
+                current_slot,
+                issuer_info,
+                overlay_ctx,
+                ValidationMode::Full,
+                envelope_pv_major,
+                ledger_tip_slot,
+            )
+    }
+
+    /// This engine with the counter of the header's issuer from its parent state.
+    fn with_chain_counters(
+        &self,
+        chain_dep_counters: &HashMap<Hash28, u64>,
+        header: &BlockHeader,
+        strict: bool,
+    ) -> Self {
         // Only the issuer's entry is read by the opcert check (and the one
         // written back is discarded), so copy that one instead of the whole
         // map, which the caller holds the ledger lock for.
@@ -1234,15 +1253,33 @@ impl OuroborosPraos {
             .unwrap_or_default();
         let mut temp = self.with_counters(counters);
         temp.strict_verification = strict;
-        temp.validate_header_full(
-            header,
-            current_slot,
-            issuer_info,
-            overlay_ctx,
-            ValidationMode::Full,
-            envelope_pv_major,
-            ledger_tip_slot,
-        )
+        temp
+    }
+
+    /// [`Self::validate_stored_header_full`] for a header that has passed it before
+    /// with the same epoch nonce: everything but the opcert signature, the KES
+    /// signature and the VRF proof, which depend on nothing else.
+    ///
+    /// What the chain decides is judged again: the KES period, the opcert counter,
+    /// the pool's registration and VRF key, and the leader threshold.
+    pub fn validate_stored_header_again(
+        &self,
+        chain_dep_counters: &HashMap<Hash28, u64>,
+        header: &BlockHeader,
+        issuer_info: Option<&BlockIssuerInfo>,
+        overlay_ctx: Option<&OverlayContext>,
+        envelope_pv_major: Option<u64>,
+    ) -> Result<(), ConsensusError> {
+        self.with_chain_counters(chain_dep_counters, header, true)
+            .validate_header_full(
+                header,
+                header.slot,
+                issuer_info,
+                overlay_ctx,
+                ValidationMode::Replay,
+                envelope_pv_major,
+                None,
+            )
     }
 
     /// [`Self::validate_header_with_chain_counters`] for a block read back from

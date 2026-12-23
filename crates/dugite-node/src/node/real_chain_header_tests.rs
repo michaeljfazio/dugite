@@ -30,7 +30,9 @@ use dugite_primitives::era::Era;
 use dugite_primitives::time::{EpochNo, SlotNo};
 
 use super::era_tag_tests::try_build_node_with_config;
-use super::header_check::{extra_entropy, prepare, Arrived, Chain, CryptoCheck, Prepared, Wait};
+use super::header_check::{
+    extra_entropy, prepare, Arrived, Chain, CryptoCheck, KnownProofs, Prepared, Wait,
+};
 
 const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
 /// Headers after each epoch boundary that are verified in full, and of the others
@@ -134,11 +136,13 @@ struct Ahead {
 fn run_checks(pending: &mut Vec<Pending>, consensus: &OuroborosPraos) {
     let wrong: Vec<String> = pending
         .par_iter()
-        .filter_map(|p| match (p.check.run(consensus), p.forged) {
-            (Ok(()), false) | (Err(_), true) => None,
-            (Err(e), false) => Some(format!("slot {}: refused: {e}", p.slot)),
-            (Ok(()), true) => Some(format!("slot {}: a forged header is accepted", p.slot)),
-        })
+        .filter_map(
+            |p| match (p.check.run(consensus, &KnownProofs::default()), p.forged) {
+                (Ok(()), false) | (Err(_), true) => None,
+                (Err(e), false) => Some(format!("slot {}: refused: {e}", p.slot)),
+                (Ok(()), true) => Some(format!("slot {}: a forged header is accepted", p.slot)),
+            },
+        )
         .collect();
     assert!(wrong.is_empty(), "{} wrong: {wrong:#?}", wrong.len());
     pending.clear();
@@ -175,6 +179,8 @@ async fn real_preprod_headers_are_accepted_at_every_distance() {
         })
         .collect();
 
+    let stored = dugite_storage::ImmutableDB::open(&immutable).expect("the ImmutableDB opens");
+    let mut votes_compared = 0u64;
     let source = blocks_of(immutable);
     // The blocks our ledger has not applied, and their headers: the first is
     // number `applied` of the chain.
@@ -331,7 +337,9 @@ async fn real_preprod_headers_are_accepted_at_every_distance() {
                 }
                 if peer.lead == Lead::Range {
                     let av = intersection.after_voting;
-                    era_seen_from.entry(a.era).or_insert((av.blocks, av.exact));
+                    era_seen_from
+                        .entry(a.era)
+                        .or_insert((av.blocks, av.uncounted.is_none()));
                 }
                 let extra = extra_entropy(
                     &clock,
@@ -385,6 +393,21 @@ async fn real_preprod_headers_are_accepted_at_every_distance() {
         if boundary || since_boundary <= 3 || applied.is_multiple_of(500) {
             let own = ledger.header_history();
             let point = own.current().point();
+            // Counted from the store, the blocks after the deadline are the same.
+            // A Byron boundary block has no slot of its own there, and no use here.
+            if block.era != Era::Byron {
+                let mark = own.current().mark();
+                let (slot, votes) = (block.slot(), mark.after_voting);
+                let counted = stored
+                    .count_blocks_in_slot_range(clock.voting_deadline(slot), slot.0)
+                    .expect("the index is readable");
+                assert_eq!(
+                    (votes.blocks, votes.uncounted),
+                    (counted as u64, None),
+                    "{point}"
+                );
+                votes_compared += u64::from(counted > 0);
+            }
             for peer in &peers {
                 let mut chain = peer.chain.clone();
                 assert!(
@@ -439,6 +462,6 @@ async fn real_preprod_headers_are_accepted_at_every_distance() {
         }
     }
     assert!(epoch > last_epoch, "the database ends in epoch {epoch}");
-    assert!(states_compared > 0);
+    assert!(states_compared > 0 && votes_compared > 0);
     assert!(peers[2].counts.range_waits > 0 && peers[2].counts.most_ahead > 1_000);
 }

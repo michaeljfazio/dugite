@@ -546,7 +546,7 @@ pub struct NodeMetrics {
     pub header_check_accepted_total: AtomicU64,
     /// ChainSync headers the full header check (not enforced yet) would refuse.
     pub header_check_refused_total: AtomicU64,
-    /// ChainSync headers the full header check already knew, most from another peer; not judged again.
+    /// ChainSync headers the full header check accepts again, most from another peer.
     pub header_check_repeated_total: AtomicU64,
     /// ChainSync headers that do not follow the header sent before them; the full header check does not judge them.
     pub header_check_out_of_place_total: AtomicU64,
@@ -554,8 +554,8 @@ pub struct NodeMetrics {
     pub header_check_unmeasured_no_state_total: AtomicU64,
     /// ChainSync headers not judged: they would have to wait for our own chain.
     pub header_check_unmeasured_wait_total: AtomicU64,
-    /// ChainSync headers not judged: the queue of checks was full.
-    pub header_check_unmeasured_queue_full_total: AtomicU64,
+    /// ChainSync headers not judged: their check did not come to an end, and ended the session.
+    pub header_check_unmeasured_unfinished_total: AtomicU64,
     /// ChainSync headers not judged: Byron headers on Byron slots.
     pub header_check_unmeasured_byron_total: AtomicU64,
     /// ChainSync headers whose signatures were not judged: Shelley to Alonzo.
@@ -965,7 +965,7 @@ impl NodeMetrics {
             header_check_out_of_place_total: AtomicU64::new(0),
             header_check_unmeasured_no_state_total: AtomicU64::new(0),
             header_check_unmeasured_wait_total: AtomicU64::new(0),
-            header_check_unmeasured_queue_full_total: AtomicU64::new(0),
+            header_check_unmeasured_unfinished_total: AtomicU64::new(0),
             header_check_unmeasured_byron_total: AtomicU64::new(0),
             header_check_unmeasured_older_era_total: AtomicU64::new(0),
             header_check_unmeasured_undecodable_total: AtomicU64::new(0),
@@ -1886,7 +1886,7 @@ impl NodeMetrics {
             ),
             (
                 "dugite_header_check_repeated_total",
-                "ChainSync headers the full header check already knew; not judged again",
+                "ChainSync headers the full header check accepts again",
                 &self.header_check_repeated_total,
             ),
             (
@@ -1905,9 +1905,9 @@ impl NodeMetrics {
                 &self.header_check_unmeasured_wait_total,
             ),
             (
-                "dugite_header_check_unmeasured_queue_full_total",
-                "ChainSync headers not judged: the queue of checks was full",
-                &self.header_check_unmeasured_queue_full_total,
+                "dugite_header_check_unmeasured_unfinished_total",
+                "ChainSync headers not judged: their check did not come to an end, and ended the session",
+                &self.header_check_unmeasured_unfinished_total,
             ),
             (
                 "dugite_header_check_unmeasured_byron_total",

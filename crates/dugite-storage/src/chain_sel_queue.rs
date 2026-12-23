@@ -172,8 +172,19 @@ pub enum AddBlockResult {
 // Invalid-block cache
 // ---------------------------------------------------------------------------
 
+/// Whose failure an entry of the invalid-block cache records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidCause {
+    /// The block breaks a rule: every node refuses it.
+    Block,
+    /// We could not judge or apply it. It is not selected, but no peer is held
+    /// to it: other nodes can have it on their chain.
+    Ours,
+}
+
 /// An entry in the invalid-block cache.
 struct InvalidEntry {
+    cause: InvalidCause,
     /// Human-readable reason the block was rejected.
     reason: String,
     /// Monotonic instant at which this entry was inserted.
@@ -204,6 +215,9 @@ pub struct InvalidBlockCache {
     /// Stored blocks whose slot has not come yet, with that slot. They are not
     /// invalid: chain selection passes over them until they are released.
     early: HashMap<BlockHeaderHash, SlotNo>,
+    /// Marked changed by every insertion (the fingerprint of Haskell's
+    /// `cdbInvalid`).
+    changed: tokio::sync::watch::Sender<()>,
 }
 
 impl InvalidBlockCache {
@@ -230,7 +244,22 @@ impl InvalidBlockCache {
             ttl,
             order: std::collections::VecDeque::new(),
             early: HashMap::new(),
+            changed: tokio::sync::watch::Sender::new(()),
         }
+    }
+
+    /// Wakes when a block is added.
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changed.subscribe()
+    }
+
+    /// Why the block is invalid on every node (Haskell `getIsInvalidBlock`).
+    /// `None` also for one that only we could not judge.
+    pub fn refuted(&self, hash: &BlockHeaderHash) -> Option<&str> {
+        self.entries
+            .get(hash)
+            .filter(|e| e.cause == InvalidCause::Block && e.inserted_at.elapsed() < self.ttl)
+            .map(|e| e.reason.as_str())
     }
 
     /// Insert a block hash into the cache with the given rejection reason.
@@ -239,9 +268,16 @@ impl InvalidBlockCache {
     /// first.  If `hash` is already present its entry is updated in-place
     /// (TTL reset, reason updated) without affecting the eviction queue order.
     pub fn insert(&mut self, hash: BlockHeaderHash, reason: String) {
+        self.insert_for(hash, reason, InvalidCause::Block);
+    }
+
+    /// [`Self::insert`] with whose failure it is.
+    pub fn insert_for(&mut self, hash: BlockHeaderHash, reason: String, cause: InvalidCause) {
+        self.changed.send_replace(());
         if self.entries.contains_key(&hash) {
             // Refresh the existing entry in-place; no queue change needed.
             if let Some(entry) = self.entries.get_mut(&hash) {
+                entry.cause = cause;
                 entry.reason = reason;
                 entry.inserted_at = Instant::now();
             }
@@ -258,6 +294,7 @@ impl InvalidBlockCache {
         self.entries.insert(
             hash,
             InvalidEntry {
+                cause,
                 reason,
                 inserted_at: Instant::now(),
             },
@@ -2222,6 +2259,29 @@ mod tests {
         }
         assert!(!cache.hold_early(hash(max), SlotNo(101), SlotNo(100)));
         assert_eq!(cache.excluded().unwrap().len(), max + 1);
+    }
+
+    #[test]
+    fn only_a_block_that_is_at_fault_itself_is_refuted() {
+        let mut cache = InvalidBlockCache::with_ttl(Duration::from_millis(200));
+        let mut changes = cache.changes();
+        let (bad, ours) = (Hash32::from_bytes([1; 32]), Hash32::from_bytes([2; 32]));
+        cache.insert(bad, "bad".into());
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        cache.insert_for(ours, "store".into(), InvalidCause::Ours);
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(
+            (cache.refuted(&bad), cache.refuted(&ours)),
+            (Some("bad"), None)
+        );
+        // Neither is selected.
+        assert!(cache.get(&bad).is_some() && cache.get(&ours).is_some());
+        // Judged again, it can turn out to be the block after all.
+        cache.insert(ours, "bad too".into());
+        assert_eq!(cache.refuted(&ours), Some("bad too"));
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!((cache.refuted(&bad), cache.refuted(&ours)), (None, None));
     }
 
     #[test]
