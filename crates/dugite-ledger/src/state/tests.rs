@@ -23923,6 +23923,25 @@ mod gov_import {
         );
     }
 
+    /// The load checks the plan's copy of the coefficient too.
+    #[test]
+    fn a_snapshot_with_an_impossible_coefficient_in_its_plan_is_refused() {
+        let mut hs = base_hs();
+        hs.new_epoch_state.gov_state.drep_pulsing = Some(pulser_enacting_param_change(5));
+        let mut state = LedgerState::from_haskell_snapshot(&hs);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        state.save_snapshot(&path).unwrap();
+        LedgerState::load_snapshot(&path).expect("control: the state loads");
+
+        let gov = std::sync::Arc::make_mut(&mut state.gov.governance);
+        let pulser = gov.drep_pulsing_state.as_mut().unwrap();
+        pulser.ratify_state.cur_pparams.active_slots_coeff.numerator = 0;
+        state.save_snapshot(&path).unwrap();
+        let e = LedgerState::load_snapshot(&path).unwrap_err().to_string();
+        assert!(e.contains("active slot coefficient 0/20"), "{e}");
+    }
+
     /// Encode a committee as the wire's `Committee` (small epochs and counts only).
     fn committee_cbor(c: &HaskellCommittee) -> Vec<u8> {
         // Committee = array(2) [map{cred => epoch}, tag(30) [num, den]]

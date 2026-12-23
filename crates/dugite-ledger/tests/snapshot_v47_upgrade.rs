@@ -47,7 +47,7 @@ fn quarantined(path: &Path, version: u8) -> PathBuf {
 }
 
 #[test]
-fn a_version_47_snapshot_is_refused_quarantined_and_replayed() {
+fn a_version_47_snapshot_is_refused_and_quarantined() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger-snapshot-epoch500-slot123.bin");
     std::fs::write(&path, framed(47, &v47_payload())).unwrap();
@@ -201,19 +201,19 @@ fn v48_payload() -> Vec<u8> {
 }
 
 #[test]
-fn a_version_48_snapshot_is_refused_quarantined_and_replayed() {
+fn a_version_48_snapshot_is_refused_and_quarantined() {
     refused_quarantined_and_replayed(48, v48_payload());
     assert!(load_as_current(&v48_payload()).is_err());
 }
 
 #[test]
-fn a_version_49_snapshot_is_refused_quarantined_and_replayed() {
+fn a_version_49_snapshot_is_refused_and_quarantined() {
     refused_quarantined_and_replayed(49, v49_payload());
     assert!(load_as_current(&v49_payload()).is_err());
 }
 
 #[test]
-fn a_version_50_snapshot_is_refused_quarantined_and_replayed() {
+fn a_version_50_snapshot_is_refused_and_quarantined() {
     refused_quarantined_and_replayed(50, v50_payload());
     assert!(load_as_current(&v50_payload()).is_err());
 
@@ -236,7 +236,7 @@ fn a_version_50_snapshot_is_refused_quarantined_and_replayed() {
 }
 
 #[test]
-fn a_version_51_snapshot_is_refused_quarantined_and_replayed() {
+fn a_version_51_snapshot_is_refused_and_quarantined() {
     refused_quarantined_and_replayed(51, v51_payload());
     assert!(load_as_current(&v51_payload()).is_err());
 }
