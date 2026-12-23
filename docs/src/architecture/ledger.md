@@ -49,8 +49,8 @@ flowchart TD
 
 | Mode | Plutus Evaluation | Use Case |
 |------|------------------|----------|
-| `ValidateAll` | Re-evaluate, verify `is_valid` flag | New blocks from peers |
-| `ApplyOnly` | Trust `is_valid` flag | ImmutableDB replay, Mithril import, self-forged blocks |
+| `ValidateAll` | Re-evaluate, verify `is_valid` flag | New blocks: from peers and self-forged |
+| `ApplyOnly` | Trust `is_valid` flag | ImmutableDB replay, Mithril import |
 
 Invalid transactions (`is_valid: false`) skip normal input/output processing. Instead, collateral inputs are consumed and collateral return is added.
 

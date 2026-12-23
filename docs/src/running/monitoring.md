@@ -291,8 +291,8 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
 | `dugite_leader_checks_total` | Total VRF leader checks performed |
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |
-| `dugite_forge_slots_missed_total` | Slots that went by without a leadership check while this node was forging, because it was busy (an epoch boundary, for example) or suspended. Slots in which no check was due, because forging was off or the chain too far behind, are not counted. cardano-node's `slotsMissed` counts one more for each such gap |
-| `dugite_forge_failures_total` | Block forge attempts that failed |
+| `dugite_forge_slots_missed_total` | Slots that went by without a leadership check while this node was forging, because it was busy (an epoch boundary, for example) or suspended, or because its ledger was not on the tip of the selected chain. Slots in which no check was due, because forging was off or the chain too far behind, are not counted. cardano-node's `slotsMissed` counts one more for each such gap |
+| `dugite_forge_failures_total` | Blocks that could not be made, or were made and then refused by this node's own checks or not stored. The ERROR log line gives the reason. A producer whose operational certificate has a wrong counter makes one in each slot it leads (`TraceForgedInvalidBlock`) |
 | `dugite_blocks_announced_total` | Blocks successfully announced to peers |
 | `dugite_forge_race_lost_total` | Forged blocks that lost the race to another pool |
 | `dugite_forge_deferred_total` | Forged blocks that were stored but not adopted at once, because the Limit on Eagerness (Genesis mode, while syncing) did not reach them. They lost to no other block |
@@ -414,8 +414,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | Metric | Description |
 |--------|-------------|
 | `dugite_uptime_seconds` | Seconds since node startup |
-| `dugite_is_block_producer` | 1 while the node forges, 0 for a relay, a standby, a producer demoted by SIGHUP, or one whose forging has stopped |
-| `dugite_forging_stopped` | 1 when forging has stopped until restart after an unhandled chain-selection outcome for a forged block (a dugite safety stop with no cardano-node equivalent; the ERROR log line gives the reason), else 0 |
+| `dugite_is_block_producer` | 1 while the node forges, 0 for a relay, a standby, or a producer demoted by SIGHUP |
 | `dugite_disk_available_bytes` / `dugite_disk_used_bytes` / `dugite_disk_total_bytes` | Database volume disk usage |
 | `dugite_mem_resident_bytes` | Resident set size (RSS) in bytes |
 | `dugite_mem_peak_bytes` | Peak RSS in bytes |
