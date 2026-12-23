@@ -52,6 +52,11 @@ pub enum QueryResult {
     /// `GetUTxOByAddress` / `GetUTxOWhole` / `GetUTxOByTxIn` (tags 6, 7, 15): `UTxO era`, each
     /// output written as the answering era's `TxOut`.
     UtxoByAddress(Vec<UtxoSnapshot>, ShelleyBasedEra),
+    /// `GetUTxOWhole` (tag 7), already written: the byte `0x81` (the HFC wrapper of a
+    /// successful `QueryIfCurrent`, an array of one) followed by the `UTxO era` map. The
+    /// whole set is written entry by entry as it is read (`encoding::UtxoMapWriter`) and
+    /// these bytes are the reply's only copy: `handle_query` hands them on as they are.
+    UtxoEncoded(Vec<u8>),
     StakeSnapshots(StakeSnapshotsResult),
     /// Set of pool key hashes (GetStakePools tag 16)
     StakePools(Vec<Vec<u8>>),

@@ -12064,10 +12064,7 @@ impl Node {
             r = mux_handle => {
                 match r {
                     Ok(Err(e)) if transport_ended(&e) => debug!("N2C mux ended: {e}"),
-                    Ok(Err(e)) => warn!(
-                        reason = %e,
-                        "Local connection closed by this node: the multiplexer stopped"
-                    ),
+                    Ok(Err(e)) => warn_local_close("the multiplexer", mux_error_kind(&e), &e),
                     Ok(Ok(())) => {}
                     Err(e) => log_local_task_panic("the multiplexer", Err(e)),
                 }
@@ -13331,14 +13328,121 @@ impl dugite_network::QueryHandler for PerQueryHandler {
     }
 }
 
-/// Whether a mux error is the transport going away (the local client closed its socket,
-/// or the connection's own tasks were dropped) and not a limit or check of this node.
+/// Whether a mux error is the transport going away (the local client closed its socket
+/// or reset the connection, or the connection's own tasks were dropped) and not a limit,
+/// a check or an I/O failure of this node. An I/O error that is not a reset, and a
+/// timeout, are not the client leaving.
 fn transport_ended(e: &dugite_network::error::MuxError) -> bool {
-    use dugite_network::error::MuxError;
+    use dugite_network::error::{BearerError, MuxError};
     matches!(
         e,
-        MuxError::BearerClosed | MuxError::ChannelClosed | MuxError::Bearer(_)
+        MuxError::BearerClosed
+            | MuxError::ChannelClosed
+            | MuxError::Bearer(BearerError::ConnectionReset)
     )
+}
+
+/// At most one warning a minute about one kind of event, with the number of those not
+/// logged since: a local client that sends one bad query after another cannot fill the
+/// log.
+pub(crate) struct WarnGate {
+    last: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl WarnGate {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+    pub(crate) const fn new() -> Self {
+        WarnGate {
+            last: None,
+            suppressed: 0,
+        }
+    }
+
+    /// `Some(n)` if this one is to be logged, `n` being how many were not since the
+    /// last that was; `None` if it is not (and is counted).
+    pub(crate) fn admit(&mut self, now: std::time::Instant) -> Option<u64> {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < Self::EVERY => {
+                self.suppressed += 1;
+                None
+            }
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
+    }
+}
+
+/// One [`WarnGate`] per reason a local connection was closed for: the protocol (or the
+/// multiplexer) and the kind of error. A flood of one reason does not hide another. The
+/// kinds are the error types' variants, so the map is small and cannot grow with what a
+/// client sends.
+#[derive(Default)]
+pub(crate) struct WarnGates(std::collections::HashMap<(&'static str, &'static str), WarnGate>);
+
+impl WarnGates {
+    pub(crate) fn admit(
+        &mut self,
+        what: &'static str,
+        kind: &'static str,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        self.0
+            .entry((what, kind))
+            .or_insert_with(WarnGate::new)
+            .admit(now)
+    }
+}
+
+static LOCAL_CLOSE_WARNINGS: std::sync::LazyLock<std::sync::Mutex<WarnGates>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The kind of a mux error, for [`WarnGates`]: its variant, without what it carries.
+fn mux_error_kind(e: &dugite_network::error::MuxError) -> &'static str {
+    use dugite_network::error::MuxError;
+    match e {
+        MuxError::InvalidHeader { .. } => "mux: invalid header",
+        MuxError::IngressQueueOverrun { .. } => "mux: ingress queue overrun",
+        MuxError::UnknownProtocol(_) => "mux: unknown protocol",
+        MuxError::SduReadTimeout => "mux: read timeout",
+        MuxError::Bearer(_) => "mux: bearer",
+        _ => "mux: other",
+    }
+}
+
+/// The kind of a protocol error, for [`WarnGates`].
+fn protocol_error_kind(e: &dugite_network::error::ProtocolError) -> &'static str {
+    use dugite_network::error::ProtocolError;
+    match e {
+        ProtocolError::AgencyViolation { .. } => "agency violation",
+        ProtocolError::InvalidMessage { .. } => "invalid message",
+        // Also how a query this node refuses reaches the LocalStateQuery server.
+        ProtocolError::CborDecode { .. } => "decode or refused query",
+        ProtocolError::StateViolation { .. } => "state violation",
+        ProtocolError::Mux(mux) => mux_error_kind(mux),
+        _ => "other",
+    }
+}
+
+/// Warn that this node closed a local connection, at most once a minute per reason.
+fn warn_local_close(what: &'static str, kind: &'static str, reason: &dyn std::fmt::Display) {
+    let admitted = LOCAL_CLOSE_WARNINGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .admit(what, kind, std::time::Instant::now());
+    match admitted {
+        Some(not_logged) => warn!(
+            what,
+            kind,
+            reason = %reason,
+            not_logged_in_the_last_minute = not_logged,
+            "Local connection closed by this node: the client sees only its socket close"
+        ),
+        None => debug!("N2C {what} ended: {reason} (warning not repeated within a minute)"),
+    }
 }
 
 /// Log the end of a local (N2C) mini-protocol server that returned an error.
@@ -13349,14 +13453,10 @@ fn transport_ended(e: &dugite_network::error::MuxError) -> bool {
 /// connection, for a reason only it knows: a query it refuses or cannot answer
 /// (LocalStateQuery has no message for a refusal, so the only way to refuse is to
 /// close), a message it cannot decode, a protocol state violation. That is a warning
-/// with the reason.
+/// with the reason, at most one a minute per reason ([`WarnGates`]).
 fn log_local_protocol_end(protocol: &'static str, e: &dugite_network::error::ProtocolError) {
     if ended_by_this_node(e) {
-        warn!(
-            protocol,
-            reason = %e,
-            "Local connection closed by this node: the client sees only its socket close"
-        );
+        warn_local_close(protocol, protocol_error_kind(e), e);
     } else {
         debug!("N2C {protocol} ended: {e}");
     }

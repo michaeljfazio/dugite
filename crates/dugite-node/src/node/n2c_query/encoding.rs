@@ -235,6 +235,11 @@ pub(crate) fn encode_query_result_value(
         QueryResult::UtxoByAddress(utxos, era) => {
             encode_utxo_by_address(enc, *era, utxos);
         }
+        QueryResult::UtxoEncoded(wrapped) => {
+            // Only where the value is wanted without the wrapper (a `GetCBOR` around
+            // it): the first byte is the HFC wrapper, the rest is the map.
+            enc.writer_mut().extend_from_slice(&wrapped[1..]);
+        }
         QueryResult::StakeAddressInfo(addrs) => {
             encode_stake_address_info(enc, addrs);
         }
@@ -760,6 +765,56 @@ fn encode_utxo_by_address(
     }
     if indefinite {
         enc.end().ok();
+    }
+}
+
+/// Writes a `UTxO era` reply one entry at a time, for a set too large to hold as a list
+/// first: the same bytes as [`encode_utxo_by_address`] inside the HFC wrapper of a
+/// successful `QueryIfCurrent` (`0x81`), which is what `encode_query_result_payload`
+/// gives for `QueryResult::UtxoByAddress`.
+///
+/// The caller gives the entries in ascending `TxIn` order; they are not sorted here.
+/// `encodeMap` writes a definite header up to 23 entries and the indefinite form above,
+/// and the count is known only at the end: the map is opened as indefinite, and
+/// [`Self::finish`] turns the one header byte into the definite one for a small map.
+pub(crate) struct UtxoMapWriter {
+    /// `0x81`, the map header, the entries.
+    buf: Vec<u8>,
+    era: ShelleyBasedEra,
+    entries: usize,
+}
+
+impl UtxoMapWriter {
+    /// Where the map header is in `buf`.
+    const HEADER_AT: usize = 1;
+
+    pub(crate) fn new(era: ShelleyBasedEra) -> Self {
+        UtxoMapWriter {
+            buf: vec![0x81, 0xbf],
+            era,
+            entries: 0,
+        }
+    }
+
+    /// The next entry, above every one before it in `TxIn` order.
+    pub(crate) fn entry(&mut self, utxo: &UtxoSnapshot) {
+        let mut enc = minicbor::Encoder::new(&mut self.buf);
+        enc.array(2).ok();
+        enc.bytes(&utxo.tx_hash).ok();
+        enc.u32(utxo.output_index).ok();
+        encode_utxo_output(&mut enc, self.era, utxo);
+        self.entries += 1;
+    }
+
+    /// The reply: `0x81` and the map.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        if self.entries > ENCODE_MAP_DEFINITE_MAX {
+            self.buf.push(0xff);
+        } else {
+            // A definite map of up to 23 entries has a one-byte header, `0xa0 + n`.
+            self.buf[Self::HEADER_AT] = 0xa0 + self.entries as u8;
+        }
+        self.buf
     }
 }
 

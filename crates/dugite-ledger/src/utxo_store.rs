@@ -122,6 +122,51 @@ impl UtxoLookup for UtxoReadView {
     }
 }
 
+impl UtxoReadView {
+    /// Every entry of the view, in ascending order of `(transaction id, index)`: the key
+    /// is the id followed by the index in big-endian, so the store's key order is the
+    /// order of `TxIn`.
+    ///
+    /// Read in 256 parts by the first byte of the id, as [`UtxoStore::scan_all`] does, so
+    /// that only one part is in memory at a time. Nothing waits for it: blocks are applied
+    /// to the store while it runs. The scan ends when `f` answers `false`.
+    ///
+    /// # Panics
+    ///
+    /// On a read error and on an entry that does not decode, as the store does: a scan
+    /// that left an entry out would answer with a short UTxO set.
+    pub fn scan_while<F>(&self, mut f: F)
+    where
+        F: FnMut(TransactionInput, TransactionOutput) -> bool,
+    {
+        let mut from = [0x00u8; KEY_SIZE];
+        let mut to = [0xFFu8; KEY_SIZE];
+        for prefix in 0u8..=255 {
+            from[0] = prefix;
+            to[0] = prefix;
+            let entries = match self.0.range(&Key::from(&from[..]), &Key::from(&to[..])) {
+                Ok(entries) => entries,
+                Err(e) => panic!("FATAL: UtxoReadView scan failed: {e}"),
+            };
+            for (key, value) in entries {
+                let Some(input) = decode_key(&key) else {
+                    panic!(
+                        "FATAL: UtxoReadView scan: a stored key has {} bytes",
+                        key.as_ref().len()
+                    )
+                };
+                let output = decode_value(&value).unwrap_or_else(|e| {
+                    let (tx, index) = (&input.transaction_id, input.index);
+                    panic!("FATAL: the stored output {tx}#{index} does not decode: {e}")
+                });
+                if !f(input, output) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 // Key encoding: 32-byte tx_hash + 4-byte index (big-endian)
 const KEY_SIZE: usize = 36;
 
@@ -1427,6 +1472,67 @@ mod tests {
         let after = store.read_view();
         assert!(!after.contains(&spent) && after.contains(&created));
         assert_eq!(after.lookup(&created).map(|o| o.value.coin.0), Some(4));
+    }
+
+    /// The view's scan gives every entry it had when it was taken, in `TxIn` order, also
+    /// after the store has spent, created and flushed.
+    #[test]
+    fn test_a_read_view_scans_its_own_moment_in_order() {
+        let mut store = UtxoStore::new_temp().unwrap();
+        // Inserted out of order, some flushed to a run and some left in the memtable.
+        for (hash_byte, index) in [(9u8, 0u32), (1, 1), (200, 0), (1, 0)] {
+            store.insert(
+                make_input(hash_byte, index),
+                make_output(u64::from(hash_byte)),
+            );
+        }
+        store.flush().unwrap();
+        store.insert(make_input(7, 3), make_output(7));
+        let view = store.read_view();
+
+        let created = make_input(2, 0);
+        store
+            .apply_transaction(
+                &created.transaction_id,
+                &[make_input(9, 0), make_input(7, 3)],
+                &[make_output(4)],
+            )
+            .unwrap();
+        store.flush().unwrap();
+
+        let mut seen = Vec::new();
+        view.scan_while(|input, output| {
+            seen.push((input, output.value.coin.0));
+            true
+        });
+        let expected: Vec<_> = [(1u8, 0u32), (1, 1), (7, 3), (9, 0), (200, 0)]
+            .into_iter()
+            .map(|(hash_byte, index)| (make_input(hash_byte, index), u64::from(hash_byte)))
+            .collect();
+        assert_eq!(seen, expected);
+
+        let mut now = Vec::new();
+        store.read_view().scan_while(|input, _| {
+            now.push(input);
+            true
+        });
+        assert_eq!(
+            now,
+            vec![
+                make_input(1, 0),
+                make_input(1, 1),
+                make_input(2, 0),
+                make_input(200, 0)
+            ]
+        );
+
+        // `false` ends the scan: nothing after the entry that said so.
+        let mut first_two = Vec::new();
+        view.scan_while(|input, _| {
+            first_two.push(input);
+            first_two.len() < 2
+        });
+        assert_eq!(first_two, vec![make_input(1, 0), make_input(1, 1)]);
     }
 
     #[test]

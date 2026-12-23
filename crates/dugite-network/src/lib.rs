@@ -1963,6 +1963,30 @@ pub trait UtxoQueryProvider: Send + Sync {
     fn utxos_all(&self, _at: &UtxoViewPoint) -> Option<Vec<UtxoSnapshot>> {
         Some(vec![])
     }
+
+    /// Give every UTxO as of `at` to `emit`, one at a time, in ascending order of
+    /// `(tx_hash, output_index)`: the order of the reply's map (`Ord TxIn`). `emit`
+    /// answers whether it wants the next one; after `false` it is not called again.
+    /// `None` as for the other lookups.
+    ///
+    /// The default collects [`Self::utxos_all`] and sorts it. A provider over a large set
+    /// overrides this so that the set is never held in memory as a whole.
+    fn utxos_all_in_order(
+        &self,
+        at: &UtxoViewPoint,
+        emit: &mut dyn FnMut(UtxoSnapshot) -> bool,
+    ) -> Option<()> {
+        let mut all = self.utxos_all(at)?;
+        all.sort_by(|a, b| {
+            (a.tx_hash.as_slice(), a.output_index).cmp(&(b.tx_hash.as_slice(), b.output_index))
+        });
+        for utxo in all {
+            if !emit(utxo) {
+                break;
+            }
+        }
+        Some(())
+    }
 }
 
 /// A single asset within a multi-asset value: `(asset_name, quantity)`.
