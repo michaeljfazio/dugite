@@ -1,5 +1,5 @@
 //! `dugite-cli query stake-distribution | era-history | slot-number | leadership-schedule |
-//! utxo`
+//! utxo | kes-period-info | protocol-state`
 //! against a mock node that enforces LocalStateQuery's state machine the way cardano-node
 //! does.
 //!
@@ -129,6 +129,11 @@ fn tip_fixture(name: &str) -> Vec<u8> {
 
 /// Run `dugite-cli query <args>` against a mock node answering `script`.
 fn run(args: &[&str], script: Script) -> (std::process::Output, Vec<String>) {
+    run_in(Path::new("."), args, script)
+}
+
+/// [`run`] in the working directory `cwd`.
+fn run_in(cwd: &Path, args: &[&str], script: Script) -> (std::process::Output, Vec<String>) {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("node.socket");
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -139,6 +144,7 @@ fn run(args: &[&str], script: Script) -> (std::process::Output, Vec<String>) {
     let listener = rt.block_on(async { tokio::net::UnixListener::bind(&socket).unwrap() });
     let server = rt.spawn(serve(listener, script));
     let output = Command::new(BIN)
+        .current_dir(cwd)
         .arg("query")
         .args(args)
         .arg("--socket-path")
@@ -781,5 +787,91 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
         );
         let wanted = format!("UNEXPECTED 8203820082008206{query}");
         assert!(asked.contains(&wanted), "{args:?}: {asked:?}");
+    }
+}
+
+/// `kes-period-info` and `protocol-state` against hand-made node states. The certificates, the
+/// states and the expected output are not dugite's: `cardano_cli_11.json` holds what cardano-cli
+/// 11.7.0.0 (git rev 206291115de9cc2c6661827e60748468062f421b) printed for the same replies.
+#[test]
+fn kes_period_info_and_protocol_state_print_what_cardano_cli_prints() {
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/kes_period_info/cardano_cli_11.json")).unwrap();
+    let mut names = Vec::new();
+    for case in golden["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut replies = golden["replies"].as_object().unwrap().clone();
+        if let Some(own) = case["replies"].as_object() {
+            replies.extend(own.clone());
+        }
+        let script = Script(
+            replies
+                .iter()
+                .map(|(query, reply)| {
+                    let reply = hex::decode(reply.as_str().unwrap()).unwrap();
+                    (hex::decode(query).unwrap(), reply)
+                })
+                .collect(),
+        );
+        let mut args = vec![case["command"].as_str().unwrap()];
+        if let Some(cert) = case.get("cert") {
+            std::fs::write(dir.path().join("node.cert"), cert.to_string()).unwrap();
+            args.extend(["--op-cert-file", "node.cert"]);
+        }
+        args.extend(
+            case["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|a| a.as_str().unwrap()),
+        );
+
+        // A certificate that does not decode is refused before the node is asked.
+        let (output, asked) = if case["asks_the_node"] == true {
+            run_in(dir.path(), &args, script)
+        } else {
+            let mut command = Command::new(BIN);
+            command.current_dir(dir.path()).arg("query").args(&args);
+            command.args(["--socket-path", "no-node", "--testnet-magic", "1"]);
+            (command.output().unwrap(), Vec::new())
+        };
+        assert_eq!(
+            output.status.code().map(i64::from),
+            case["exit"].as_i64(),
+            "{name}: {} {asked:?}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            case["stdout"].as_str().unwrap(),
+            "{name}"
+        );
+        if let Some(file) = case["out_file"].as_str() {
+            let written = std::fs::read_to_string(dir.path().join("out.json")).unwrap();
+            assert_eq!(written, file, "{name}");
+        }
+        if let Some(error) = case["error"].as_str() {
+            // The text of a CBOR error is the library's own; what comes before it is not.
+            let error = error.split(" DecoderError").next().unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stderr.contains(error), "{name}: {stderr}");
+        }
+        names.push(name.to_string());
+    }
+    // Every case of the fixture ran; the ones #1992 names are among them.
+    assert_eq!(names.len(), 28);
+    for wanted in [
+        "valid",
+        "last_period",
+        "just_expired",
+        "not_yet_valid",
+        "counter_too_low",
+        "counter_one_higher",
+        "counter_two_higher",
+        "no_blocks_yet",
+        "state_json",
+    ] {
+        assert!(names.iter().any(|n| n == wanted), "{wanted}");
     }
 }

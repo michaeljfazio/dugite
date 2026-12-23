@@ -9,6 +9,7 @@ pub mod friendly;
 pub mod genesis;
 pub mod governance;
 pub mod hash;
+pub(crate) mod kes_period_info;
 pub mod key;
 pub(crate) mod leadership;
 pub mod node;

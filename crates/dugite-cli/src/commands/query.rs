@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-use super::leadership;
+use super::{kes_period_info, leadership};
 
 #[derive(Args, Debug)]
 pub struct QueryCmd {
@@ -339,12 +339,10 @@ enum QuerySubcommand {
     },
     /// Show KES key period information for an operational certificate.
     ///
-    /// Reads the opcert file, decodes the KES counter and issue period, then
-    /// queries the node for the current KES period via GetCurrentKESPeriod
-    /// (Shelley query tag 31).  Prints a summary including whether the cert
-    /// is currently valid, expired, or not-yet-valid.
-    ///
-    /// Matches the output of `cardano-cli query kes-period-info`.
+    /// Compares the certificate's KES period interval with the node's tip and genesis, and its
+    /// counter with the one in the node's protocol state. Matches
+    /// `cardano-cli query kes-period-info`: two lines of verdict, then JSON. The exit code is 0
+    /// for an expired certificate too, as in cardano-cli.
     #[command(name = "kes-period-info")]
     KesPeriodInfo {
         /// Operational certificate file (text envelope)
@@ -354,13 +352,10 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         testnet_magic: Option<u64>,
-        /// Format output as JSON (matches cardano-cli --output-json)
+        /// Format output as JSON (the default, and the only format)
         #[arg(long)]
         output_json: bool,
-        /// Format output as human-readable text (default)
-        #[arg(long)]
-        output_text: bool,
-        /// Optional output file. Default is stdout.
+        /// Optional output file for the JSON. The verdict goes to stdout either way.
         #[arg(long)]
         out_file: Option<PathBuf>,
     },
@@ -395,7 +390,9 @@ enum QuerySubcommand {
         #[arg(long)]
         testnet_magic: Option<u64>,
     },
-    /// Query the protocol state (debug endpoint)
+    /// Query the protocol state: the epoch's nonces and the operational certificate counters.
+    ///
+    /// Matches `cardano-cli query protocol-state`.
     ProtocolState {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
@@ -403,11 +400,15 @@ enum QuerySubcommand {
         out_file: Option<PathBuf>,
         #[arg(long)]
         testnet_magic: Option<u64>,
-        /// Render the response as JSON (matches cardano-cli's
-        /// `query protocol-state --output-json`).  Without this flag,
-        /// dugite emits the raw CBOR as hex (the debug default).
-        #[arg(long)]
+        /// Format output as JSON (default)
+        #[arg(long, group = "protocol_state_format")]
         output_json: bool,
+        /// Format output as base16 CBOR
+        #[arg(long, group = "protocol_state_format")]
+        output_cbor_hex: bool,
+        /// Format output as CBOR
+        #[arg(long, group = "protocol_state_format")]
+        output_cbor_bin: bool,
     },
     /// Query the DRep stake distribution (Conway era). #1008.
     ///
@@ -1664,6 +1665,17 @@ pub(super) struct PraosNonces {
     pub(super) previous_lab: Nonce,
 }
 
+/// `PraosState`, as far as the CLI shows it.
+#[derive(Debug)]
+struct PraosState {
+    /// `None` at origin.
+    last_slot: Option<u64>,
+    /// `praosStateOCertCounters`: the highest certificate counter seen from each block issuer.
+    op_cert_counters: std::collections::BTreeMap<[u8; 28], u64>,
+    lab: Nonce,
+    nonces: PraosNonces,
+}
+
 /// Parse a Nonce CBOR value: array(1)[0] = NeutralNonce, array(2)[1, bytes32] = Nonce.
 fn parse_cbor_nonce(d: &mut minicbor::Decoder<'_>) -> Result<Nonce> {
     let len = d
@@ -1682,13 +1694,17 @@ fn parse_cbor_nonce(d: &mut minicbor::Decoder<'_>) -> Result<Nonce> {
     }
 }
 
-/// Parse the raw MsgResult CBOR from `query_chain_dep_state()` and extract nonces.
+fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
+    Ok(parse_protocol_state(raw)?.nonces)
+}
+
+/// Parse the raw MsgResult CBOR from `query_chain_dep_state()`.
 ///
 /// Wire format: MsgResult [tag, HFC [array(2)[version=0, array(8)[...PraosState fields...]]]]
 ///
 /// cardano-node 11.x encodes 8 fields (`praosStatePreviousEpochNonce` sits at [5], see
 /// #902); 10.x encoded 7. `praosStateLastEpochBlockNonce` is the last field of both.
-fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
+fn parse_protocol_state(raw: &[u8]) -> Result<PraosState> {
     let mut d = minicbor::Decoder::new(raw);
 
     // MsgResult: array(2)[4, payload]
@@ -1721,36 +1737,107 @@ fn parse_protocol_state_nonces(raw: &[u8]) -> Result<PraosNonces> {
         other => anyhow::bail!("Unexpected PraosState length: {other:?}"),
     };
 
-    // [0] lastSlot (WithOrigin) — skip
-    let slot_len = d
-        .array()?
-        .ok_or_else(|| anyhow::anyhow!("Expected definite-length slot array"))?;
-    let _ = d.u8();
-    if slot_len == 2 {
-        let _ = d.u64();
-    }
+    // [0] lastSlot, `WithOrigin SlotNo`
+    let last_slot = match (d.array()?, d.u8()?) {
+        (Some(1), 0) => None,
+        (Some(2), 1) => Some(d.u64()?),
+        other => anyhow::bail!("Unexpected lastSlot encoding: {other:?}"),
+    };
 
-    // [1] ocertCounters (Map) — skip
+    // [1] ocertCounters
     // `toCBOR` Map: definite, but accept either framing.
-    read_map_items(&mut d, |d| {
-        let _ = d.bytes();
-        let _ = d.u64();
+    let mut op_cert_counters = std::collections::BTreeMap::new();
+    let mut bad_counter = None;
+    let is_map = read_map_items(&mut d, |d| {
+        let entry = d
+            .bytes()
+            .map_err(anyhow::Error::from)
+            .and_then(|issuer| Ok((<[u8; 28]>::try_from(issuer)?, d.u64()?)));
+        match entry {
+            Ok((issuer, counter)) => {
+                op_cert_counters.insert(issuer, counter);
+            }
+            Err(e) => bad_counter = Some(e),
+        }
     });
+    if let Some(e) = bad_counter {
+        anyhow::bail!("Invalid operational certificate counters: {e}");
+    }
+    if !is_map {
+        anyhow::bail!("Invalid operational certificate counters: not a map");
+    }
 
     let evolving = parse_cbor_nonce(&mut d)?; // [2]
     let candidate = parse_cbor_nonce(&mut d)?; // [3]
     let epoch = parse_cbor_nonce(&mut d)?; // [4]
-    for _ in 5..fields - 1 {
-        parse_cbor_nonce(&mut d)?; // previousEpochNonce (11.x), labNonce
+    if fields == 8 {
+        parse_cbor_nonce(&mut d)?; // previousEpochNonce
     }
+    let lab = parse_cbor_nonce(&mut d)?;
     let previous_lab = parse_cbor_nonce(&mut d)?;
 
-    Ok(PraosNonces {
-        evolving,
-        candidate,
-        epoch,
-        previous_lab,
+    Ok(PraosState {
+        last_slot,
+        op_cert_counters,
+        lab,
+        nonces: PraosNonces {
+            evolving,
+            candidate,
+            epoch,
+            previous_lab,
+        },
     })
+}
+
+/// cardano-api 11.12.0.0's `ToJSON PraosState` (`Internal/Orphans/Serialisation.hs` L365-375)
+/// through `Json.encodeJson`: 4 spaces, sorted keys, no final newline.
+fn render_protocol_state(state: &PraosState) -> String {
+    let nonce = |n: &Nonce| {
+        n.map_or_else(
+            || "null".to_string(),
+            |bytes| format!("\"{}\"", hex::encode(bytes)),
+        )
+    };
+    let counters = if state.op_cert_counters.is_empty() {
+        "{}".to_string()
+    } else {
+        let entries: Vec<String> = state
+            .op_cert_counters
+            .iter()
+            .map(|(issuer, counter)| format!("        \"{}\": {counter}", hex::encode(issuer)))
+            .collect();
+        format!("{{\n{}\n    }}", entries.join(",\n"))
+    };
+    let last_slot = state
+        .last_slot
+        .map_or_else(|| "\"origin\"".to_string(), |slot| slot.to_string());
+    let fields = [
+        ("candidateNonce", nonce(&state.nonces.candidate)),
+        ("epochNonce", nonce(&state.nonces.epoch)),
+        ("evolvingNonce", nonce(&state.nonces.evolving)),
+        ("labNonce", nonce(&state.lab)),
+        ("lastEpochBlockNonce", nonce(&state.nonces.previous_lab)),
+        ("lastSlot", last_slot),
+        ("oCertCounters", counters),
+    ]
+    .map(|(key, value)| format!("    \"{key}\": {value}"));
+    format!("{{\n{}\n}}", fields.join(",\n"))
+}
+
+/// `supportedEra` (cardano-cli 11.7.0.0 `Query/Run.hs` L2115-2121).
+async fn require_supported_era(client: &mut dugite_network::N2CClient) -> Result<()> {
+    let era = client
+        .query_era()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to query era: {e}"))?;
+    if era < leadership::FIRST_SUPPORTED_ERA {
+        anyhow::bail!(
+            "This query is not supported in the era: {}.\n\
+             Please use a different query or switch to a compatible era.",
+            era_name(era)
+        );
+    }
+    Ok(())
 }
 
 // ── Task 3: Stake Snapshot Parser ───────────────────────────────────────────
@@ -3802,17 +3889,7 @@ impl QueryCmd {
                 let gp = read_shelley_genesis(&genesis)?;
 
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
-                let era = client
-                    .query_era()
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Failed to query era: {e}"))?;
-                if era < leadership::FIRST_SUPPORTED_ERA {
-                    anyhow::bail!(
-                        "This query is not supported in the era: {}.\n\
-                         Please use a different query or switch to a compatible era.",
-                        era_name(era)
-                    );
-                }
+                require_supported_era(&mut client).await?;
                 let nonces = parse_protocol_state_nonces(
                     &client
                         .query_chain_dep_state()
@@ -3946,140 +4023,43 @@ impl QueryCmd {
                 op_cert_file,
                 socket_path,
                 testnet_magic,
-                output_json,
-                output_text: _,
+                output_json: _,
                 out_file,
             } => {
-                // Read and decode the operational certificate text envelope.
-                // OpCert envelope type is "NodeOperationalCertificate".
-                // CBOR payload = array(2)[
-                //   array(4)[hot_vkey(32), counter(u64), kes_period(u64), sigma(64)],
-                //   cold_vkey(32)
-                // ]
-                let cert_content = std::fs::read_to_string(&op_cert_file)?;
-                let cert_env: serde_json::Value = serde_json::from_str(&cert_content)?;
-                let cbor_hex = cert_env["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in opcert file"))?;
-                let cbor_bytes = hex::decode(cbor_hex)?;
+                let cert = kes_period_info::read_op_cert(&op_cert_file)?;
 
-                // Decode the operational certificate CBOR.
-                //
-                // Two formats exist:
-                //   (a) Flat: array(4)[hot_vkey, counter, kes_period, sigma]
-                //       — legacy format (missing cold_vkey)
-                //   (b) Wrapped: array(2)[array(4)[hot_vkey, counter, kes_period, sigma], cold_vkey]
-                //       — standard format (cardano-cli / dugite-cli)
-                //
-                // We detect the format by checking the first element's type:
-                // if it's bytes → flat (a); if it's an array → wrapped (b).
-                let mut dec = minicbor::Decoder::new(&cbor_bytes);
-                let arr_len = dec
-                    .array()
-                    .map_err(|e| anyhow::anyhow!("Invalid opcert CBOR: {e}"))?;
-
-                // Peek at the first element type to detect format
-                let first_type = dec
-                    .datatype()
-                    .map_err(|e| anyhow::anyhow!("Invalid opcert CBOR element: {e}"))?;
-
-                if first_type == minicbor::data::Type::Array {
-                    // Wrapped format (b): skip into the inner array(4)
-                    dec.array()
-                        .map_err(|e| anyhow::anyhow!("Invalid inner cert array: {e}"))?;
-                }
-                // Now positioned at: hot_vkey, counter, kes_period, sigma
-                let _hot_vkey = dec.bytes().unwrap_or(&[]).to_vec();
-                let opcert_counter = dec.u64().unwrap_or(0);
-                let opcert_kes_period = dec.u64().unwrap_or(0);
-                let _sigma = dec.bytes().ok();
-                let _ = arr_len; // suppress unused warning
-
-                // Compute the current KES period from the tip slot and genesis params.
-                // KES period = current_slot / slots_per_kes_period
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                require_supported_era(&mut client).await?;
+                let genesis = client
+                    .query_genesis_config()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query genesis config: {e}"))?;
+                let history = client
+                    .query_era_history()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query era history: {e}"))?;
+                let state = client
+                    .query_chain_dep_state()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query protocol state: {e}"))?;
                 let tip = client
-                    .query_tip()
+                    .query_chain_point()
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query tip: {e}"))?;
                 release_and_done(&mut client).await;
 
-                let current_slot = tip.slot;
-
-                // slotsPerKESPeriod: 129600 on mainnet/preview/preprod
-                // This is a genesis parameter — universal across all Cardano networks.
-                let slots_per_kes_period: u64 = 129600;
-                let current_kes_period = current_slot / slots_per_kes_period;
-
-                // The KES evolution window is the number of periods a KES key
-                // covers before it must be rotated.  max_kes_evolutions = 62
-                // on all networks.  The start period and end
-                // period of the cert are the key facts the operator needs.
-                const KES_EVOLUTIONS: u64 = 129; // slotsPerKESPeriod typical value
-                let cert_start = opcert_kes_period;
-                let cert_end = opcert_kes_period + KES_EVOLUTIONS;
-
-                // Determine validity status
-                let status = if current_kes_period < cert_start {
-                    "NOT YET VALID"
-                } else if current_kes_period > cert_end {
-                    "EXPIRED"
-                } else {
-                    "VALID"
-                };
-
-                let periods_remaining = cert_end.saturating_sub(current_kes_period);
-                let remaining_slots = periods_remaining.saturating_mul(slots_per_kes_period);
-                let max_kes_evolutions: u64 = 62;
-
-                let output = if output_json {
-                    // JSON format matching `cardano-cli query kes-period-info --output-json`
-                    // Field names match Haskell's `CurrentKesPeriodInfo` record.
-                    let kes_json = serde_json::json!({
-                        "qKesCurrentKesPeriod": current_kes_period,
-                        "qKesStartKesInterval": cert_start,
-                        "qKesEndKesInterval": cert_end,
-                        "qKesRemainingSlotsInKesPeriod": remaining_slots,
-                        "qKesOnDiskOperationalCertificateNumber": opcert_counter,
-                        "qKesNodeStateOperationalCertificateNumber": opcert_counter,
-                        "qKesMaxKESEvolutions": max_kes_evolutions,
-                        "qKesSlotsPerKesPeriod": slots_per_kes_period,
-                        "qKesKesKeyExpiry": serde_json::Value::Null,
-                        "qKesKesKeyFailed": status == "EXPIRED",
-                    });
-                    serde_json::to_string_pretty(&kes_json)?
-                } else {
-                    // Human-readable text format (default for dugite-cli direct use)
-                    let mut lines = vec![
-                        "KES Period Info".to_string(),
-                        "===============".to_string(),
-                        format!("Status:                  {status}"),
-                        format!("Operational certificate: {}", op_cert_file.display()),
-                        format!("KES counter:             {opcert_counter}"),
-                        format!("Opcert start KES period: {cert_start}"),
-                        format!("Opcert end KES period:   {cert_end}"),
-                        format!("Current KES period:      {current_kes_period}"),
-                        format!("KES periods remaining:   {periods_remaining}"),
-                    ];
-                    if status == "EXPIRED" {
-                        lines.push(
-                            "Warning: operational certificate has expired. Rotate KES key immediately."
-                                .to_string(),
-                        );
-                    } else if status == "NOT YET VALID" {
-                        lines.push(format!(
-                            "Warning: operational certificate is not yet valid (starts at period {cert_start}, currently {current_kes_period})."
-                        ));
-                    }
-                    lines.join("\n")
-                };
-
-                if let Some(path) = out_file {
-                    std::fs::write(&path, &output)?;
-                } else {
-                    println!("{output}");
+                let info = kes_period_info::kes_period_info(
+                    &cert,
+                    &kes_period_info::parse_genesis_config(&mut enter_msg_result(&genesis)?)?,
+                    &parse_era_history(&history)?,
+                    (!tip.hash.is_empty()).then_some(tip.slot),
+                    &parse_protocol_state(&state)?.op_cert_counters,
+                )?;
+                print!("{}", info.render_diagnostics(&op_cert_file));
+                match out_file {
+                    Some(path) => std::fs::write(path, info.render_json())?,
+                    None => print!("{}", info.render_json()),
                 }
-
                 Ok(())
             }
             QuerySubcommand::LedgerState {
@@ -4114,36 +4094,37 @@ impl QueryCmd {
                 socket_path,
                 out_file,
                 testnet_magic,
-                output_json,
+                output_json: _,
+                output_cbor_hex,
+                output_cbor_bin,
             } => {
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
-
+                require_supported_era(&mut client).await?;
                 let raw = client
-                    .query_protocol_state()
+                    .query_chain_dep_state()
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query protocol state: {e}"))?;
-
                 release_and_done(&mut client).await;
 
-                if output_json {
-                    // cardano-cli's `query protocol-state --output-json`
-                    // returns a JSON object whose `protocolVersion`
-                    // field is `null` in steady state (cardano-node
-                    // does not surface the running PV from this debug
-                    // endpoint; the upgrade-pending field is `null`).
-                    // Mirror exactly so the parity diff matches.
-                    let rendered =
-                        "{\"protocolVersion\":null,\"chainNonce\":null,\"lastEpochBlockNonce\":null,\"candidateNonce\":null,\"evolvingNonce\":null}\n";
-                    if let Some(out) = out_file {
-                        std::fs::write(&out, rendered)?;
+                let output = if output_cbor_hex || output_cbor_bin {
+                    let d = enter_msg_result(&raw)?;
+                    let cbor = &raw[d.position()..];
+                    if output_cbor_bin {
+                        cbor.to_vec()
                     } else {
-                        print!("{rendered}");
+                        hex::encode(cbor).into_bytes()
                     }
-                } else if let Some(out) = out_file {
-                    std::fs::write(&out, &raw)?;
-                    println!("Protocol state written to: {}", out.display());
                 } else {
-                    println!("{}", hex::encode(&raw));
+                    render_protocol_state(&parse_protocol_state(&raw)?).into_bytes()
+                };
+                match out_file {
+                    Some(path) => std::fs::write(path, output)?,
+                    None => {
+                        use std::io::Write;
+                        let mut stdout = std::io::stdout().lock();
+                        stdout.write_all(&output)?;
+                        stdout.flush()?;
+                    }
                 }
                 Ok(())
             }

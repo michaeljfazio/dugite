@@ -97,7 +97,7 @@ dugite-cli query kes-period-info \
   --testnet-magic 1
 ```
 
-This reads the opcert, decodes its counter and issue period, queries the node for the current KES period (`GetCurrentKESPeriod`), and reports whether the certificate is valid, expired, or not yet valid — matching `cardano-cli query kes-period-info`.
+This reads the opcert, decodes its counter and issue period, takes the KES parameters, the tip and the counter the chain holds for your pool from the node, and reports whether the certificate is valid, expired, or not yet valid, and whether its counter is one the chain accepts. The output is that of `cardano-cli query kes-period-info`; the exit code is 0 even for an expired certificate.
 
 ## Running as Block Producer
 
@@ -218,7 +218,7 @@ dugite-cli query kes-period-info \
   --testnet-magic 1
 ```
 
-Plan the rotation about two weeks before the expiry period. Missing it is not a soft failure: once the current KES period passes `startPeriod + 62`, the node can no longer sign headers and the pool silently stops producing blocks.
+Plan the rotation about two weeks before the expiry period. Missing it is not a soft failure: once the current KES period reaches `startPeriod + 62`, the node can no longer sign headers and the pool silently stops producing blocks.
 
 ### Rotation procedure
 

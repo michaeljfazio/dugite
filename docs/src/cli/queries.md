@@ -444,29 +444,30 @@ dugite-cli query kes-period-info \
   --op-cert-file opcert.cert
 ```
 
-Unlike the other queries above, the default output here is the
-human-readable text summary shown below; pass `--output-json` for JSON, or
-`--out-file` to write to a file.
-
-Output:
+The output is cardano-cli's: a verdict on the KES period and one on the counter, then JSON.
+`--out-file` writes the JSON to a file; the verdict still goes to stdout.
 
 ```
-KES Period Info
-===============
-On-chain: yes
-Operational certificate counter on-chain: 3
-Certificate issue counter: 3
-
-Current KES period: 418
-Operational certificate start KES period: 418
-KES max evolutions: 62
-KES periods remaining: 62
-
-Node start time: 2026-03-19T08:00:00Z
-KES key expiry: 2026-09-14T08:00:00Z
+✓ Operational certificate's KES period is within the correct KES period interval
+✓ The operational certificate counter agrees with the node protocol state counter
+{
+    "qKesCurrentKesPeriod": 418,
+    "qKesEndKesInterval": 462,
+    "qKesKesKeyExpiry": "2022-05-01T21:44:51Z",
+    "qKesMaxKESEvolutions": 62,
+    "qKesNodeStateOperationalCertificateNumber": 3,
+    "qKesOnDiskOperationalCertificateNumber": 3,
+    "qKesRemainingSlotsInKesPeriod": 5637600,
+    "qKesSlotsPerKesPeriod": 129600,
+    "qKesStartKesInterval": 400
+}
 ```
 
-Use this command to verify that a KES key is current and to determine when rotation is needed.
+A certificate is valid from `qKesStartKesInterval` up to, but not including,
+`qKesEndKesInterval`. Outside that interval the remaining slots and the expiry time are `null`.
+The certificate's counter must equal the node's or be one higher; the node's is `null` until
+the pool's first block. The exit code is 0 in all these cases, as in cardano-cli: read the
+verdict, not the exit code.
 
 ## Leadership Schedule
 
@@ -537,20 +538,22 @@ dugite-cli query ledger-state \
 
 ## Protocol State (Debug)
 
-Dump the raw protocol (consensus) state — includes the KES evolving nonce,
-candidate nonce, and epoch nonce (debug endpoint):
+Show the protocol (consensus) state: the evolving, candidate, epoch, lab and last epoch block
+nonces, the last slot, and the highest operational certificate counter seen from each pool:
 
 ```bash
-# Raw CBOR hex (default)
+# JSON (default)
 dugite-cli query protocol-state --socket-path ./node.sock
 
-# JSON, matching cardano-cli's --output-json
+# The state as the node encodes it
 dugite-cli query protocol-state \
   --socket-path ./node.sock \
-  --output-json
+  --output-cbor-hex
 ```
 
 | Flag | Description |
 |------|-------------|
-| `--output-json` | Render the response as JSON (matches cardano-cli's `query protocol-state --output-json`). Without this flag, dugite emits the raw CBOR as hex |
+| `--output-json` | JSON, as cardano-cli prints it (default) |
+| `--output-cbor-hex` | The state's CBOR, base16 |
+| `--output-cbor-bin` | The state's CBOR |
 | `--out-file` | Optional output file. Default is stdout |
