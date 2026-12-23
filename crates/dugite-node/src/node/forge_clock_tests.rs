@@ -620,7 +620,7 @@ async fn burst_beside_the_slot_clock(
             () => {{
                 let signal = slot_clock.slot_rx.borrow_and_update().clone();
                 match signal {
-                    SlotSignal::Slot(s) => out.checks.push((s.0, clock())),
+                    SlotSignal::Slot(s, _) => out.checks.push((s.0, clock())),
                     SlotSignal::Fatal(f) => {
                         out.fatal = Some((f, tokio::time::Instant::now(), !rx.is_empty()));
                         break;
@@ -890,4 +890,31 @@ fn the_at_tip_judgement_uses_the_bounded_summary() {
         wall_clock_slot_at(&eh, &sys, at(&sys, 1300.0), Some(SlotNo(1100))),
         WallClockSlot::At(1300)
     );
+}
+
+/// Each slot comes with the time it began, so that whoever gets to it late can say how late.
+/// The slot the clock starts in has none: nobody was late for it.
+#[tokio::test(start_paused = true)]
+async fn the_clock_says_when_a_slot_began() {
+    let origin = at(&system_start(), 100.9);
+    let (clock, _) = clock_for(shelley_only(), origin);
+    let mut clock = spawn_slot_clock(clock);
+    clock.slot_rx.changed().await.unwrap();
+    let first = match clock.slot_rx.borrow_and_update().clone() {
+        SlotSignal::Slot(slot, None) => slot.0,
+        other => panic!("{other:?}"),
+    };
+
+    clock.slot_rx.changed().await.unwrap();
+    let late = |signal: SlotSignal, slot: u64| match signal {
+        SlotSignal::Slot(s, Some(began)) if s.0 == slot => began.elapsed().as_millis(),
+        other => panic!("{other:?}, not slot {slot}"),
+    };
+    let on_time = late(clock.slot_rx.borrow_and_update().clone(), first + 1);
+    assert!(on_time <= 5, "{on_time}");
+
+    // The reader is busy for 3.4 slots.
+    tokio::time::sleep(Duration::from_millis(3400)).await;
+    let busy = late(clock.slot_rx.borrow_and_update().clone(), first + 4);
+    assert!((395..=410).contains(&busy), "{busy}");
 }
