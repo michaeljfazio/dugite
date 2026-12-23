@@ -933,7 +933,7 @@ async fn a_replay_over_several_epochs_keeps_the_views_between() {
   "staking": {{
     "pools": {{ "{pool}": {{
       "cost": 340000000, "margin": 0.1, "metadata": null, "owners": ["{key}"],
-      "pledge": 0, "publicKey": "{vrf}", "relays": [],
+      "pledge": 0, "publicKey": "{pool}", "vrf": "{vrf}", "relays": [],
       "rewardAccount": {{ "credential": {{ "keyHash": "{key}" }}, "network": "Testnet" }}
     }} }},
     "stake": {{ "{key}": "{pool}" }}
