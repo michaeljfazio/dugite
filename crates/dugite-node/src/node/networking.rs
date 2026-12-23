@@ -24,6 +24,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use super::connection_lifecycle::REPROMOTE_ERROR_DELAY;
+
 /// Returns true for IPs that should NEVER be accepted from P2P peer-sharing
 /// or ledger-published relay records: loopback, unspecified (0.0.0.0/::),
 /// link-local, private RFC1918 ranges, multicast, IPv4 broadcast, IPv6
@@ -1143,6 +1145,22 @@ impl NodePeerManager {
     /// first: one teardown can be reported by both the protocol task and the
     /// dead-connection GC, and Haskell backs off per connection *attempt* (#908).
     pub fn peer_failed(&mut self, addr: &SocketAddr) {
+        self.record_end(addr, None);
+    }
+
+    /// The connection of an established peer has failed. That counts like a failed
+    /// dial, but the delay before the next one does not grow: 10 s
+    /// (`repromoteErrorDelay`) plus 0.1 to 4 s, however often it has happened
+    /// (ouroboros-network 2.1.1.0 `Governor/Monitor.hs` L146-201; the delay that
+    /// doubles is `Governor/EstablishedPeers.hs` L525-530, for a dial).
+    pub fn established_peer_failed(&mut self, addr: &SocketAddr) {
+        let fuzz = rand::Rng::random_range(&mut rand::rng(), 0.1..4.0);
+        let delay = REPROMOTE_ERROR_DELAY + std::time::Duration::from_secs_f64(fuzz);
+        self.record_end(addr, Some(delay));
+    }
+
+    /// `delay`: before the next dial, if not the one that grows with the count.
+    fn record_end(&mut self, addr: &SocketAddr, delay: Option<std::time::Duration>) {
         if !self.count_failure(addr) {
             // Same teardown, second reporter — the backoff and forget
             // accounting have already been applied for this attempt.
@@ -1157,6 +1175,9 @@ impl NodePeerManager {
             self.forget_failed(addr);
         } else {
             self.inner.demote_to_cold(addr);
+            if let (Some(delay), Some(peer)) = (delay, self.inner.get_peer_mut(addr)) {
+                peer.next_connect_after = Some(std::time::Instant::now() + delay);
+            }
         }
     }
 
@@ -2037,6 +2058,31 @@ mod tests {
             pm.inner.peers_eligible_to_connect().contains(&addr),
             "the peer must be immediately re-eligible once the clamp lifts"
         );
+    }
+
+    #[test]
+    fn the_delay_after_a_lost_connection_does_not_grow() {
+        let addr: SocketAddr = "203.0.113.11:3001".parse().unwrap();
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        pm.inner.add_peer(addr, PeerSource::Topology);
+        let delay = |pm: &NodePeerManager| {
+            let at = pm.inner.get_peer(&addr).unwrap().next_connect_after;
+            at.unwrap()
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs_f64()
+        };
+        for n in 1..=8 {
+            pm.last_failure_at.clear();
+            pm.inner.promote_to_warm(&addr);
+            pm.established_peer_failed(&addr);
+            let waits = delay(&pm);
+            assert!((10.0..=14.0).contains(&waits), "failure {n}: {waits}");
+            assert_eq!(pm.inner.get_peer(&addr).unwrap().failure_count, n);
+        }
+        // A dial that fails then has the delay of a ninth failure.
+        pm.last_failure_at.clear();
+        pm.peer_failed(&addr);
+        assert!(delay(&pm) > 150.0, "{}", delay(&pm));
     }
 
     /// One teardown can be reported twice — by the protocol task AND by the

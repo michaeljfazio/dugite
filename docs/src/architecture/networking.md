@@ -331,7 +331,8 @@ what the single-fetcher BlockFetch worker uses to pick the fastest peer during b
 
 ### Failure Handling
 
-- **Exponential backoff** on connection failures: 5s → 10s → 20s → 40s → 80s → 160s (capped), with ±2s random fuzz
+- **Exponential backoff** after a failed dial: 5s → 10s → 20s → 40s → 80s → 160s (capped), with ±2s random fuzz
+- **Fixed delay** after an established connection has failed: 10 s plus 0.1 to 4 s
 - **Max cold failures**: 5 consecutive failures before a peer is evicted from the peer table
 - **Failure decay**: Failure counts halve every 5 minutes, allowing peers to recover reputation over time
 
