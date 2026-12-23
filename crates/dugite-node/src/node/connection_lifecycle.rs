@@ -831,6 +831,9 @@ pub const ABERRANT_WINDOW: Duration = Duration::from_secs(30);
 /// matching the Haskell `FetchClientRegistry` / `FetchDecisionPolicy` pattern.
 #[derive(Debug, Clone, Default)]
 pub struct CandidateChainState {
+    /// Whether the peer has agreed on an intersection. The entry is there before that,
+    /// while the client asks.
+    pub intersected: bool,
     /// Slot of the peer's reported tip.
     pub tip_slot: u64,
     /// Hash of the peer's reported tip block.
@@ -2806,8 +2809,10 @@ impl ConnectionLifecycleManager {
     /// Tell the operator when for minutes every peer that we asked has had none of our
     /// last k blocks. Only a log line: see [`super::no_shared_chain`].
     pub(crate) async fn notice_if_no_peer_shares_our_chain(&mut self, now: std::time::Instant) {
-        // A peer has a candidate chain from the intersection to the end of the session.
-        let follows_a_peer = !self.candidate_chains.read().await.is_empty();
+        // Not a peer that is only being asked.
+        let chains = self.candidate_chains.read().await;
+        let follows_a_peer = chains.values().any(|c| c.intersected);
+        drop(chains);
         let ended = self
             .metrics
             .chainsync_sessions_ended(ChainSyncClientResult::ForkTooDeep);
@@ -8088,6 +8093,7 @@ pub(crate) mod tests {
     ) -> ((u64, [u8; 32]), usize) {
         let chains = lc.candidate_chains.read().await;
         let c = &chains[&addr];
+        assert!(c.intersected, "the peer has agreed on an intersection");
         ((c.tip_slot, c.tip_hash), c.pending_headers.len())
     }
 

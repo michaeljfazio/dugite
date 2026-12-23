@@ -558,7 +558,8 @@ async fn end_by_rolling_back(us: &mut Us, addr: SocketAddr, to: Wire) {
 
 /// What an operator sees who is on the wrong chain: one warning for each session that
 /// ended because the peer's chain is not ours, with our immutable tip and the peer's
-/// tip. No warning when the peer did nothing but wait for us.
+/// tip. One plain line when the peer says that it is behind us, as one that is still
+/// syncing does, and none when it did nothing but wait for us.
 #[tokio::test]
 async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     let _one = one_log_test_at_a_time().await;
@@ -566,19 +567,19 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     // Our window goes back to block 60, below the immutable tip, as after an import.
     let mut us = Us::new(100, 80, (100, hash(0, 100)));
     let addr = |i: usize| SocketAddr::from(([192, 0, 2, 100 + i as u8], 3001));
-    let warnings_of = |addr: SocketAddr, tip: u64| {
-        let lines = logs.lines_with(&format!("peer_addr={addr} "));
-        let warnings: Vec<_> = lines.into_iter().filter(|l| l.contains(" WARN ")).collect();
-        for line in &warnings {
+    let lines_of = |addr: SocketAddr, tip: u64| {
+        let mut lines = logs.lines_with(&format!("peer_addr={addr} "));
+        lines.retain(|l| l.contains("no longer following"));
+        for line in &lines {
             for part in [
                 format!("our_immutable_tip={} ", point((80, hash(0, 80)))),
-                format!("peer_tip_slot={tip} peer_tip_block={tip} "),
+                format!("our_tip_block=100 peer_tip_slot={tip} peer_tip_block={tip} "),
             ] {
                 assert!(line.contains(&part), "no {part} in {line}");
             }
-            assert!(line.contains("whose chain is not ours"), "{line}");
         }
-        warnings.len()
+        let count = |level| lines.iter().filter(|l| l.contains(level)).count();
+        [count(" WARN "), count(" INFO ")]
     };
 
     let foreign = |slot: u64| Wire::Specific(slot, [0xAB; 32]);
@@ -593,16 +594,28 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     ];
     for (i, to) in points.into_iter().enumerate() {
         end_by_rolling_back(&mut us, addr(i), to.clone()).await;
-        assert_eq!(warnings_of(addr(i), 1_000), 1, "{to:?}");
+        assert_eq!(lines_of(addr(i), 1_000), [1, 0], "{to:?}");
     }
 
     // `ForkTooDeep`.
-    let mut peer = us.follow_at(addr(10));
-    let offer = peer.offer().await;
-    assert_eq!(peer.answer(&offer, 30).await, None);
     let deep = PeerFailureKind::Ended(ChainSyncClientResult::ForkTooDeep);
-    assert_eq!(us.ended().await, deep);
-    assert_eq!(warnings_of(addr(10), 30), 1);
+    for (i, tip, lines) in [
+        (10, 1_000, [1, 0]),
+        (12, 100, [1, 0]),
+        (13, 99, [0, 1]),
+        (14, 30, [0, 1]),
+    ] {
+        let mut peer = us.follow_at(addr(i));
+        peer.offer().await;
+        peer.send(ChainSyncMessage::MsgIntersectNotFound {
+            tip_slot: tip,
+            tip_hash: [0x77; 32],
+            tip_block_number: tip,
+        })
+        .await;
+        assert_eq!(us.ended().await, deep);
+        assert_eq!(lines_of(addr(i), tip), lines, "tip {tip}");
+    }
 
     // The intersection has become immutable: the peer is on our chain.
     let mut peer = us.follow_at(addr(11));
@@ -613,12 +626,12 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     peer.answer_all(ours(70)).await;
     let none = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
     assert_eq!(us.ended().await, none);
-    assert_eq!(warnings_of(addr(11), 1_000), 0);
+    assert_eq!(lines_of(addr(11), 1_000), [0, 0]);
 
     let metrics = metrics_of(&us.lc).to_prometheus();
     for (reason, count) in [
         ("asked_to_terminate", 0),
-        ("fork_too_deep", 1),
+        ("fork_too_deep", 4),
         ("no_more_intersection", 1),
         ("rolled_back_past_intersection", 6),
     ] {
@@ -629,7 +642,7 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
 }
 
 /// One louder line when for minutes no peer has had any of our last k blocks, and none
-/// while one peer has.
+/// while one peer has. A peer that is asked and does not answer shares nothing yet.
 #[tokio::test]
 async fn a_node_that_no_peer_shares_a_chain_with_says_so() {
     let _one = one_log_test_at_a_time().await;
@@ -641,6 +654,8 @@ async fn a_node_that_no_peer_shares_a_chain_with_says_so() {
         logs.lines_with("No peer has any of our last k blocks")
             .len()
     };
+    let mut silent = us.follow_at("192.0.2.18:3001".parse().unwrap());
+    silent.offer().await;
     for minutes in [0, 2, 4] {
         let mut peer = us.follow();
         let offer = peer.offer().await;
@@ -669,6 +684,8 @@ async fn a_node_that_no_peer_shares_a_chain_with_says_so() {
     ] {
         assert!(line.contains(&part), "no {part} in {line}");
     }
+
+    assert!(us.goes_on().await, "both peers are still being asked");
 
     // The last peer has our chain.
     peer.answer(&offer, 100).await;

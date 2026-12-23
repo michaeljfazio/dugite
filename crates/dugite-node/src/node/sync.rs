@@ -4808,22 +4808,40 @@ struct Intersection {
 /// Tell the operator that we stop following a peer whose chain is not ours. One such
 /// peer means little. If it is all of them, the tips show whether we are ahead of them
 /// or on the wrong chain. The node goes on, as cardano-node does: what a peer sends
-/// proves nothing about our chain.
-fn warn_of_another_chain(
+/// proves nothing about our chain. No warning for a peer that says it is behind us: it
+/// is most likely still syncing, and is asked again every two minutes.
+async fn report_another_chain(
     peer_addr: SocketAddr,
     reason: &str,
-    our_immutable_tip: Option<Point>,
+    chain_db: &RwLock<dugite_storage::ChainDB>,
     (peer_tip_slot, peer_tip_block): (u64, u64),
 ) {
+    let (our_tip_block, our_immutable_tip) = {
+        let db = chain_db.read().await;
+        let immutable_tip = db.get_immutable_tip_point().unwrap_or(Point::Origin);
+        (db.get_tip().block_number.0, immutable_tip)
+    };
+    if peer_tip_block < our_tip_block {
+        info!(
+            %peer_addr,
+            reason,
+            %our_immutable_tip,
+            our_tip_block,
+            peer_tip_slot,
+            peer_tip_block,
+            "ChainSync: no longer following a peer that is behind us"
+        );
+        return;
+    }
     warn!(
         %peer_addr,
         reason,
-        our_immutable_tip = %our_immutable_tip.unwrap_or(Point::Origin),
+        %our_immutable_tip,
+        our_tip_block,
         peer_tip_slot,
         peer_tip_block,
         "ChainSync: no longer following a peer whose chain is not ours. If this happens \
-         with every peer and their tips are ahead of ours, this node may be on the \
-         wrong chain"
+         with every peer, this node may be on the wrong chain"
     );
 }
 
@@ -4865,12 +4883,13 @@ async fn find_intersection(
             tip_slot,
             tip_block_number,
         } => {
-            warn_of_another_chain(
+            report_another_chain(
                 peer_addr,
                 "it has none of our last k blocks",
-                chain_db.read().await.get_immutable_tip_point(),
+                chain_db,
                 (tip_slot, tip_block_number),
-            );
+            )
+            .await;
             return Ok(None);
         }
     };
@@ -5083,6 +5102,7 @@ pub(crate) async fn chainsync_client_task(
             ));
         };
         *entry = CandidateChainState {
+            intersected: true,
             tip_slot: intersection_slot,
             tip_hash: intersection_hash,
             tip_block_number: 0,
@@ -5934,12 +5954,13 @@ pub(crate) async fn chainsync_client_task(
                             // to the intersection. The headers after any other
                             // point would extend a chain that we never saw.
                             if !on_their_chain {
-                                warn_of_another_chain(
+                                report_another_chain(
                                     peer_addr,
                                     &format!("it rolled back to {prim_point}, not on its chain"),
-                                    immutable_tip,
+                                    &chain_db,
                                     peer_tip,
-                                );
+                                )
+                                .await;
                                 return Ok(ChainSyncClientResult::RolledBackPastIntersection
                                     .with_outstanding(outstanding, awaiting_since));
                             }
@@ -5962,14 +5983,15 @@ pub(crate) async fn chainsync_client_task(
                                     return Ok(ChainSyncClientResult::NoMoreIntersection
                                         .with_outstanding(outstanding, awaiting_since));
                                 }
-                                warn_of_another_chain(
+                                report_another_chain(
                                     peer_addr,
                                     &format!(
                                         "it rolled back to {prim_point}, before our immutable tip"
                                     ),
-                                    immutable_tip,
+                                    &chain_db,
                                     peer_tip,
-                                );
+                                )
+                                .await;
                                 return Ok(ChainSyncClientResult::RolledBackPastIntersection
                                     .with_outstanding(outstanding, awaiting_since));
                             }
@@ -6003,15 +6025,16 @@ pub(crate) async fn chainsync_client_task(
                                         .saturating_mul(slots_per_block)
                                         .saturating_mul(2);
                                     if depth_slots > threshold_slots {
-                                        warn_of_another_chain(
+                                        report_another_chain(
                                             peer_addr,
                                             &format!(
                                                 "it rolled back {depth_slots} slots, more \
                                                  than {threshold_slots}"
                                             ),
-                                            immutable_tip,
+                                            &chain_db,
                                             peer_tip,
-                                        );
+                                        )
+                                        .await;
                                         return Ok(
                                             ChainSyncClientResult::RolledBackPastIntersection
                                                 .with_outstanding(outstanding, awaiting_since),
