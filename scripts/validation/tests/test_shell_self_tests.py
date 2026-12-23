@@ -44,3 +44,7 @@ def test_tx_load_verdict() -> None:
 
 def test_expect_log_errors_and_sourced_files() -> None:
     assert run_self_test("test-expect-log-errors.sh").count("PASS: expect-log-errors") == 1
+
+
+def test_simultaneous_open_verdict() -> None:
+    assert run_self_test("test-simultaneous-open.sh").count("ALL PASS") == 1

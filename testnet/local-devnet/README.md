@@ -85,6 +85,24 @@ joined by SIGHUP. Run it at k and at k+1:
 It runs `setup.sh` itself. Exit 0 pass, 1 fail, 3 nothing measured. Logs go to
 `evidence-archive/fork-depth/`.
 
+## Simultaneous-open round (`simultaneous-open-round.sh`)
+
+dugite and cardano-node 11.2.4 open one TCP connection to each other at the same
+time, and must agree on it. macOS only; no root and no packet filter:
+
+```sh
+./simultaneous-open-round.sh
+```
+
+`tools/hold_syns.py` listens on `127.0.0.1` at both nodes' ports with full accept
+queues, next to the nodes' own listeners on `0.0.0.0`. The kernel then drops every
+SYN to these ports, so a connection between the two can only come from two dials
+that met. The holder checks at the end that this was true for the whole run.
+
+It runs `setup.sh` itself, with the pinned binaries of the Genesis round, and uses
+its own ports (3111, 3112, 13111 to 13113). Exit 0 pass, 1 fail, 3 not measured. Logs
+go to `evidence-archive/simultaneous-open/`.
+
 ## Genesis round (`run-genesis.sh`)
 
 This round runs one oracle only, the cardano-node 11.2.4 release copy in

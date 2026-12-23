@@ -23,3 +23,5 @@ config/genesis-hashes.env
 !.gitkeep
 # Logs of fork-depth-round.sh, kept across setup.sh
 evidence-archive/fork-depth/
+# Logs of simultaneous-open-round.sh
+evidence-archive/simultaneous-open/
