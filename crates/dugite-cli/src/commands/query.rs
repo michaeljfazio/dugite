@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use super::envelope::{NodeNetwork, MAINNET_MAGIC};
 use super::friendly::json_yaml;
+use super::tx_metadata::Json;
 use super::{
     address_text, committee_state, credential, gov_state, haskell_json, kes_period_info, key_file,
     leadership, ledger_json, pool_state, stake_address_info, utxo_output,
@@ -2340,7 +2341,7 @@ impl QueryCmd {
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query stake deposits: {e}"))?;
                 let drep = client
-                    .query_filtered_vote_delegatees(is_script, hash)
+                    .query_filtered_vote_delegatees(&[(is_script, *hash)])
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query vote delegation: {e}"))?;
                 let proposals = client
@@ -3390,23 +3391,44 @@ impl QueryCmd {
                     .query_spo_stake_distr(&pool_ids)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query SPO stake distribution: {e}"))?;
-                release_and_done(&mut client).await;
-
-                let mut decoder = enter_msg_result(&raw)?;
-                let mut entries = serde_json::Map::new();
-                decode_map_entries(&mut decoder, |dec| {
-                    let pool_id = ledger_json::hash::<28>(dec)?;
-                    let stake = dec.u64()?;
-                    entries.insert(pool_id.clone(), serde_json::json!(stake));
-                    Ok(pool_id)
+                let stakes = ledger_json::whole(enter_msg_result(&raw)?, |d| {
+                    ledger_json::map(d, |d| Ok((ledger_json::hash_bytes::<28>(d)?, d.u64()?)))
                 })?;
 
-                let rendered = serde_json::to_string_pretty(&serde_json::Value::Object(entries))?;
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => println!("{rendered}"),
-                }
-                Ok(())
+                // The third field is the DRep that the pool's reward account delegates to.
+                let pools: Vec<Vec<u8>> = stakes.keys().cloned().collect();
+                let raw = client
+                    .query_pool_state(Some(&pools))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
+                let accounts =
+                    ledger_json::whole(enter_msg_result(&raw)?, pool_state::reward_accounts)?;
+                let credentials = accounts
+                    .values()
+                    .map(ledger_json::Credential::parts)
+                    .collect::<Result<Vec<_>>>()?;
+                let raw = client
+                    .query_filtered_vote_delegatees(&credentials)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query vote delegation: {e}"))?;
+                release_and_done(&mut client).await;
+                let dreps = ledger_json::whole(enter_msg_result(&raw)?, |d| {
+                    ledger_json::map(d, |d| {
+                        Ok((ledger_json::credential(d)?, ledger_json::drep(d)?))
+                    })
+                })?;
+
+                let rows = stakes.into_iter().map(|(pool, stake)| {
+                    let pool = hex::encode(pool);
+                    let drep = accounts.get(&pool).and_then(|account| dreps.get(account));
+                    Json::Array(vec![
+                        ledger_json::string(pool),
+                        ledger_json::number(stake),
+                        ledger_json::or_null(drep.cloned().map(Json::String)),
+                    ])
+                });
+                let rows = Json::Array(rows.collect());
+                write_output(out_file.as_deref(), ledger_json::pretty(&rows))
             }
             QuerySubcommand::StakePoolDefaultVote {
                 spo_verification_key,

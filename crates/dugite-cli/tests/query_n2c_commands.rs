@@ -954,6 +954,14 @@ fn utxo_and_drep_queries_print_what_cardano_cli_prints() {
     assert_eq!(prints_what_cardano_cli_prints(utxo), (25, 7));
 }
 
+/// `fixtures/n2c_chained_replies.json`: commands that ask again with the first reply. A pool in the
+/// stake distribution of the pools has the DRep of its reward account.
+#[test]
+fn queries_with_a_second_question_print_what_cardano_cli_prints() {
+    let chained = include_str!("fixtures/n2c_chained_replies.json");
+    assert_eq!(prints_what_cardano_cli_prints(chained), (10, 3));
+}
+
 /// `fixtures/n2c_mempool_replies.json`: what cardano-cli 11.7.0.0 asks a node's mempool, and prints.
 /// The ID of a transaction goes with its era.
 #[test]
@@ -1062,17 +1070,20 @@ fn prints_what_cardano_cli_prints(cases: &str) -> (u32, u32) {
             .iter()
             .map(|arg| arg.as_str().unwrap())
             .collect();
-        let query = bytes(&case["query"]);
-        let sent = format!("query {}", hex::encode(&query));
-        let (output, asked) = run(
-            &args,
-            Script(vec![
-                (query_bytes("era"), tip_fixture("era")),
-                (query, bytes(&case["reply"])),
-            ]),
-        );
+        let mut script = vec![
+            (query_bytes("era"), tip_fixture("era")),
+            (bytes(&case["query"]), bytes(&case["reply"])),
+        ];
+        for next in case["then"].as_array().into_iter().flatten() {
+            script.push((bytes(&next["query"]), bytes(&next["reply"])));
+        }
+        let sent = |(query, _): &Exchange| format!("query {}", hex::encode(query));
+        let sent: Vec<String> = script[1..].iter().map(sent).collect();
+        let (output, asked) = run(&args, Script(script));
         let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(asked.contains(&sent), "{args:?}: {asked:?} {stderr}");
+        for sent in sent {
+            assert!(asked.contains(&sent), "{args:?}: {asked:?} {stderr}");
+        }
         match case["stdout"].as_str() {
             Some(expected) => {
                 assert!(output.status.success(), "{case}: {stderr}");
