@@ -2,6 +2,7 @@
 //! writes. The files are the outputs that `query_n2c_commands.rs` compares with that query, one
 //! for each shape of `PParams`; the parameters no command reads are the ratios and thresholds.
 
+use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
@@ -20,75 +21,97 @@ fn params(dir: &Path, era: &str, changes: &[(&str, u64, u64)]) -> String {
     file.to_str().unwrap().to_string()
 }
 
-fn run(args: &[&str]) -> String {
+/// What was printed, or the error.
+fn run(args: &[&str]) -> Result<String, String> {
     let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
         .arg("transaction")
         .args(args)
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{args:?}: {stderr}");
-    String::from_utf8(output.stdout).unwrap()
+    match output.status.success() {
+        true => Ok(String::from_utf8(output.stdout).unwrap()),
+        false => Err(String::from_utf8(output.stderr).unwrap()),
+    }
+}
+
+/// How many bytes a number takes in CBOR.
+fn width(number: u64) -> u64 {
+    match number {
+        0..=0x17 => 1,
+        0x18..=0xff => 2,
+        0x100..=0xffff => 3,
+        _ => 5,
+    }
 }
 
 #[test]
 fn the_minimum_fee_follows_the_queried_parameters() {
     let dir = tempfile::tempdir().unwrap();
     let body = dir.path().join("body");
-    let text = r#"{"type": "Tx ConwayEra", "description": "", "cborHex": "a0"}"#;
+    // [{0: inputs, 1: outputs, 2: fee}, {}, true, null], with no input and no output
+    let text =
+        r#"{"type": "Tx ConwayEra", "description": "", "cborHex": "84a300d901028001800200a0f5f6"}"#;
     std::fs::write(&body, text).unwrap();
     let body = body.to_str().unwrap();
-    for era in ["shelley", "alonzo", "babbage", "conway"] {
-        let fee = |per_byte, fixed| {
-            let changes = [
-                ("txFeePerByte", 44, per_byte),
-                ("txFeeFixed", 155_381, fixed),
-            ];
-            let params = params(dir.path(), era, &changes);
-            let printed = run(&[
-                "calculate-min-fee",
-                "--tx-body-file",
-                body,
-                "--witness-count",
-                "1",
-                "--protocol-params-file",
-                &params,
-            ]);
-            let number = printed.trim().strip_suffix(" Lovelace").unwrap();
-            number.parse::<u64>().unwrap()
-        };
-        let size = fee(1, 0);
-        assert!(size > 0, "{era}");
-        assert_eq!(fee(0, 7), 7, "{era}");
-        assert_eq!(fee(3, 11), 3 * size + 11, "{era}");
-        assert_eq!(fee(44, 155_381), 44 * size + 155_381, "{era}");
+    let fee = |per_byte, fixed| {
+        let changes = [
+            ("txFeePerByte", 44, per_byte),
+            ("txFeeFixed", 155_381, fixed),
+        ];
+        let params = params(dir.path(), "conway", &changes);
+        let printed = run(&[
+            "calculate-min-fee",
+            "--tx-body-file",
+            body,
+            "--witness-count",
+            "1",
+            "--protocol-params-file",
+            &params,
+        ])
+        .unwrap();
+        let printed: Value = serde_json::from_str(&printed).unwrap();
+        printed["fee"].as_u64().unwrap()
+    };
+    // Without the fee: the array's head, the body, the witness set with one key witness, and the
+    // null. cardano-cli 11.7 gives these fees too: 120, 7, 374 and 160793.
+    let size = 1 + 9 + (1 + 1 + 3 + 1 + 101) + 1;
+    for (per_byte, fixed) in [(1, 0), (0, 7), (3, 11), (44, 155_381)] {
+        let fee = fee(per_byte, fixed);
+        let expected = per_byte * (size + width(fee)) + fixed;
+        assert_eq!(fee, expected, "{per_byte} {fixed}");
     }
 }
 
-/// Shelley's parameters have no price per byte.
 #[test]
 fn the_minimum_of_an_output_follows_the_queried_parameters() {
     let dir = tempfile::tempdir().unwrap();
-    let tx_out = format!(
-        "addr_test1vp2fg770ddmqxxduasjsas39l5wwvwa04nj8ud95fde7f7guscp6v+2000000+5 {}.6162",
-        "ab".repeat(28)
-    );
-    for era in ["alonzo", "babbage", "conway"] {
-        let minimum = |price| {
-            let params = params(dir.path(), era, &[("utxoCostPerByte", 4310, price)]);
-            let printed = run(&[
-                "calculate-min-required-utxo",
-                "--tx-out",
-                &tx_out,
-                "--protocol-params-file",
-                &params,
-            ]);
-            let number = printed.trim().strip_prefix("Coin ").unwrap();
-            number.parse::<u64>().unwrap()
-        };
-        let size = minimum(100_000) / 100_000;
-        assert!(size > 160, "{era}");
-        assert_eq!(minimum(100_000), size * 100_000, "{era}");
-        assert_eq!(minimum(200_000), size * 200_000, "{era}");
+    let minimum = |price| {
+        let changes = [("utxoCostPerByte", 4310, price)];
+        let params = params(dir.path(), "conway", &changes);
+        let printed = run(&min_utxo(&params)).unwrap();
+        let number = printed.trim().strip_prefix("Coin ").unwrap();
+        number.parse::<u64>().unwrap()
+    };
+    let size = minimum(100_000) / 100_000;
+    assert!(size > 160);
+    assert_eq!(minimum(100_000), size * 100_000);
+    assert_eq!(minimum(200_000), size * 200_000);
+}
+
+const TX_OUT: &str = "addr_test1vp2fg770ddmqxxduasjsas39l5wwvwa04nj8ud95fde7f7guscp6v+2000000\
+                      +5 abababababababababababababababababababababababababababab.6162";
+
+fn min_utxo(params: &str) -> [&str; 5] {
+    let [out, file] = ["--tx-out", "--protocol-params-file"];
+    ["calculate-min-required-utxo", out, TX_OUT, file, params]
+}
+
+/// cardano-cli 11.7 takes only a file of the current era: these three lack parameters.
+#[test]
+fn the_parameters_of_an_earlier_era_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    for era in ["shelley", "alonzo", "babbage"] {
+        let error = run(&min_utxo(&params(dir.path(), era, &[]))).unwrap_err();
+        assert!(error.contains("the protocol parameters have no"), "{error}");
     }
 }
