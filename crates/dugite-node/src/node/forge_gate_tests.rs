@@ -373,3 +373,44 @@ async fn a_producer_whose_only_peer_went_away_keeps_forging_on_its_own_chain() {
     assert!(second.0 > first.0);
     assert_ne!(second.1, first.1);
 }
+
+/// How many leadership checks run in the first slots after an epoch boundary with the hard
+/// forks to `next`, all at once, on a chain that is still empty and in `tip_era`.
+async fn checks_across(tip_era: Era, next: &[Era]) -> u64 {
+    /// The first slot of epoch 1: the forecast range of an empty chain ends later, at 240.
+    const BOUNDARY: u64 = 100;
+    let mut h = Harness::new(PV).await;
+    h.enable_forging().await;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        ls.set_shelley_transition(1, BOUNDARY, 42);
+        ls.set_hard_fork_triggers(next.iter().map(|era| (*era, 1)).collect());
+        ls.era = tip_era;
+        let last = *next.last().expect("a hard fork");
+        assert_eq!(ls.era_at_slot_after_tick(BOUNDARY), last);
+    }
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+    for slot in BOUNDARY..BOUNDARY + 5 {
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+    }
+    leader_checks(&h)
+}
+
+/// Past the end of the tip's era there is a ledger view of the next era only. A chain in Byron
+/// that enters Conway in one tick has Shelley's view there, so cardano-node cannot make a block,
+/// and would refuse ours. The same holds for any tick over more than one hard fork.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_leadership_check_across_more_than_one_hard_fork() {
+    let from_byron = [
+        Era::Shelley,
+        Era::Allegra,
+        Era::Mary,
+        Era::Alonzo,
+        Era::Babbage,
+        Era::Conway,
+    ];
+    assert_eq!(checks_across(Era::Byron, &from_byron).await, 0);
+    assert_eq!(checks_across(Era::Alonzo, &from_byron[4..]).await, 0);
+    // One hard fork: the view is of the slot's era.
+    assert!(checks_across(Era::Babbage, &from_byron[5..]).await > 0);
+}
