@@ -779,7 +779,8 @@ pub(crate) fn decode_conway_tx_body(
                 // Wire shape per
                 // `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceInterval`:
                 // each value is a CBOR `array(2)` of two `coin / null`
-                // entries — `[lower, upper]` — with at least one non-null.
+                // entries — `[lower, upper]` — with at least one non-null,
+                // or a bare `coin`, the exact balance.
                 // Conway rejects key 26 (falls through to the default).
                 account_balance_intervals = decode_account_balance_intervals(r)?;
                 crate::decode::helpers::require_non_empty(
@@ -1182,13 +1183,28 @@ pub(crate) fn decode_account_balance_intervals(
     )
 }
 
-/// Decode a single `AccountBalanceInterval` — a 2-element CBOR array
-/// `[lower, upper]` of `coin / null`.
+/// Decode a single `AccountBalanceInterval`: a 2-element CBOR array `[lower, upper]` of
+/// `coin / null`, or a bare `coin`, the exact balance.
+///
+/// cardano-ledger `8af7a3a915`, `Dijkstra/Scripts.hs` L684-696: `peekTokenType`, and
+/// `TypeUInt` / `TypeUInt64` is `AccountBalanceExact <$> decCBOR`; anything else goes to
+/// `decodeRecordNamed "AccountBalanceInterval" (const 2)`.
 pub(crate) fn decode_account_balance_interval(
     r: &mut Reader<'_>,
 ) -> Result<dugite_primitives::transaction::AccountBalanceInterval, SerializationError> {
     use dugite_primitives::transaction::AccountBalanceInterval;
     use dugite_primitives::value::Lovelace;
+
+    // An unsigned integer is the exact balance, in any width.
+    if matches!(
+        r.peek_major()?,
+        minicbor::data::Type::U8
+            | minicbor::data::Type::U16
+            | minicbor::data::Type::U32
+            | minicbor::data::Type::U64
+    ) {
+        return Ok(AccountBalanceInterval::exactly(Lovelace(r.read_uint()?)));
+    }
 
     // Haskell `decodeRecordNamed "AccountBalanceInterval" (const 2)` (`Dijkstra/Scripts.hs:652`).
     let indef = r.read_record_header("AccountBalanceInterval", 2)?;
@@ -1216,7 +1232,11 @@ pub(crate) fn decode_account_balance_interval(
         ));
     }
 
-    Ok(AccountBalanceInterval { lower, upper })
+    Ok(AccountBalanceInterval {
+        lower,
+        upper,
+        exact: None,
+    })
 }
 
 /// `decodePositiveCoin` (`Coin.hs` L226-231): a `Word64` that must not be zero.

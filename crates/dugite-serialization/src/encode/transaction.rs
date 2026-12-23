@@ -1128,10 +1128,14 @@ pub(super) fn encode_transaction_body_for_era(body: &TransactionBody, era: Era) 
 }
 
 /// Encode a single `AccountBalanceInterval` as a 2-element CBOR array
-/// `[lower, upper]`, with `null` for missing bounds.
-fn encode_account_balance_interval(
+/// `[lower, upper]`, with `null` for missing bounds; an exact balance as the coin alone
+/// (`AccountBalanceExact exactCoin -> encCBOR exactCoin`, `Dijkstra/Scripts.hs` L682).
+pub(crate) fn encode_account_balance_interval(
     iv: &dugite_primitives::transaction::AccountBalanceInterval,
 ) -> Vec<u8> {
+    if let Some(exact) = iv.exact {
+        return encode_uint(exact.0);
+    }
     let mut buf = encode_array_header(2);
     match iv.lower {
         Some(c) => buf.extend(encode_uint(c.0)),
@@ -3378,6 +3382,7 @@ mod tests {
                         AccountBalanceInterval {
                             lower: Some(Lovelace(1)),
                             upper: None,
+                            exact: None,
                         },
                     )
                 })
