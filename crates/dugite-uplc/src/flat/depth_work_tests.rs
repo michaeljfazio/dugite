@@ -16,18 +16,24 @@
 //! level grows quadratically, and the second step adds about three times as much as the
 //! first.
 //!
-//! What is NOT counted: `TypeTag` and `Constant` equality and drop (type equality has a tally
-//! of its own, read by the `mkCons` check at the end of this file and by nothing else), the `TypeInterner`
-//! lookups, `read_bytestring`'s byte copy, and any other walk that neither calls `step` nor
-//! allocates per node. A quadratic re-walk through one of those that allocates nothing per
-//! node passes both tallies. It is caught only by the backstop, [`DECODE_CAP`]: a wall-clock
-//! hang guard on each decode, far above the healthy time.
+//! Type equality has a tally of its own ([`super::work::type_eq_steps`]): the pairs of type
+//! nodes `TypeTag::eq` compares. A decode may compare at most
+//! [`MAX_TYPE_COMPARISONS_PER_LEVEL`] pairs per level of its constant. Comparing each level's
+//! element type with its parent's walks the depth at every level, and its count grows with
+//! the square of the depth.
+//!
+//! What is NOT counted: `Constant` equality, `TypeTag` and `Constant` drop, the
+//! `TypeInterner` lookups, `read_bytestring`'s byte copy, and any other walk that neither
+//! calls `step`, compares types, nor allocates per node. A quadratic re-walk through one of
+//! those that allocates nothing per node passes every tally. It is caught only by the
+//! backstop, [`DECODE_CAP`]: a wall-clock hang guard on each decode, far above the healthy
+//! time.
 
 use std::rc::Rc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use super::work::counts;
+use super::work::{counts, type_eq_steps};
 use crate::term::{ConstList, TypeTag};
 use crate::{Constant, Program, Term};
 
@@ -45,6 +51,12 @@ const NODE_STACK: usize = 2 * 1024 * 1024;
 /// reads 200% on allocations. A re-walk through an uncounted path that allocates nothing
 /// per node is left to [`DECODE_CAP`].
 const MAX_SECOND_DIFFERENCE_PERCENT: u64 = 10;
+
+/// Pairs of type nodes one decode may compare, per level of its constant. A decoder that
+/// checks a level's type against another's does it once, and equal types share their
+/// subtrees, so `TypeTag::eq` stops at the first pair. Re-walking the type at every level
+/// compares `depth / 2` pairs per level on average: 468 at [`SMALL_DEPTH`], not 4.
+const MAX_TYPE_COMPARISONS_PER_LEVEL: u64 = 4;
 
 /// The backstop for work the tallies do not see: each decode (and the drop of what it built)
 /// must finish within this, on the node stack. A single cap, not a ratio. Measured for the
@@ -84,10 +96,10 @@ fn deep_value_constant(depth: usize) -> Constant {
     cur
 }
 
-/// Steps and allocation calls of one decode of a `depth`-deep constant, on the node stack,
-/// and the wall-clock time of the decode and the drop of the result. Panics if that does
-/// not finish within [`DECODE_CAP`].
-fn decode_work(depth: usize) -> (u64, u64, Duration) {
+/// Steps, allocation calls and compared pairs of type nodes of one decode of a `depth`-deep
+/// constant, on the node stack, and the wall-clock time of the decode and the drop of the
+/// result. Panics if that does not finish within [`DECODE_CAP`].
+fn decode_work(depth: usize) -> (u64, u64, u64, Duration) {
     // The fixture is built on a huge stack; it is not what is under test.
     let bytes = run_on_stack(1 << 30, move || {
         Program {
@@ -103,10 +115,12 @@ fn decode_work(depth: usize) -> (u64, u64, Duration) {
         .spawn(move || {
             let start = Instant::now();
             let (s0, a0) = counts();
+            let e0 = type_eq_steps();
             let program = Program::from_cbor(&bytes).expect("decode");
             let (s1, a1) = counts();
+            let e1 = type_eq_steps();
             drop(program);
-            let _ = done.send((s1 - s0, a1 - a0, start.elapsed()));
+            let _ = done.send((s1 - s0, a1 - a0, e1 - e0, start.elapsed()));
         })
         .expect("spawn");
     match finished.recv_timeout(DECODE_CAP) {
@@ -129,19 +143,29 @@ fn second_difference_percent(x1: u64, x2: u64, x4: u64) -> u64 {
 }
 
 /// Decodes at `d`, `2d` and `4d` levels, each within [`DECODE_CAP`], and asserts that the
-/// steps and the allocation calls grow linearly.
+/// steps and the allocation calls grow linearly, and that no decode compares more than
+/// [`MAX_TYPE_COMPARISONS_PER_LEVEL`] pairs of type nodes per level.
 fn assert_linear_from(d: usize) {
-    let (s1, a1, t1) = decode_work(d);
-    let (s2, a2, t2) = decode_work(2 * d);
-    let (s4, a4, t4) = decode_work(4 * d);
+    let (s1, a1, e1, t1) = decode_work(d);
+    let (s2, a2, e2, t2) = decode_work(2 * d);
+    let (s4, a4, e4, t4) = decode_work(4 * d);
     let steps = second_difference_percent(s1, s2, s4);
     let allocs = second_difference_percent(a1, a2, a4);
     eprintln!(
         "decode work at depth {d}, {}, {}: steps {s1}, {s2}, {s4} ({steps}%); \
-         allocations {a1}, {a2}, {a4} ({allocs}%); time {t1:?}, {t2:?}, {t4:?}",
+         allocations {a1}, {a2}, {a4} ({allocs}%); type comparisons {e1}, {e2}, {e4}; \
+         time {t1:?}, {t2:?}, {t4:?}",
         2 * d,
         4 * d
     );
+    for (depth, compared) in [(d, e1), (2 * d, e2), (4 * d, e4)] {
+        assert!(
+            compared <= MAX_TYPE_COMPARISONS_PER_LEVEL * depth as u64,
+            "decoding a constant {depth} levels deep compared {compared} pairs of type nodes: \
+             more than {MAX_TYPE_COMPARISONS_PER_LEVEL} per level, the type is walked again \
+             at every level"
+        );
+    }
     assert!(
         steps <= MAX_SECOND_DIFFERENCE_PERCENT,
         "decode steps {s1}, {s2}, {s4} at depth {d}, 2x, 4x: not linear ({steps}%)"
