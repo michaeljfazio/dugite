@@ -133,6 +133,15 @@ async fn the_running_node_copies_every_block_that_is_more_than_k_deep() {
     }
 }
 
+/// The node takes its periodic snapshots every 40k slots, with the k of its genesis.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_snapshot_interval_is_forty_k_slots() {
+    let config = |dir: &std::path::Path| node_config_with(dir, Some(K));
+    let h = Harness::new_with_config(PV, K, in_memory(), |g| g, config).await;
+    let scheduler = &h.node.bg_snapshot_scheduler;
+    assert_eq!(scheduler.snapshot_slot_interval(), 40 * K);
+}
+
 /// The graceful stop as `run` performs it: the shutdown flush (which persists
 /// the ChainDB), then the shutdown ledger snapshot.
 pub(super) async fn graceful_stop(h: &Harness) {

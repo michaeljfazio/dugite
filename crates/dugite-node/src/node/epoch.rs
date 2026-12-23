@@ -359,13 +359,12 @@ pub fn initial_era_history(
 
 // ─── Snapshot policy ─────────────────────────────────────────────────────────
 
-/// Snapshot policy matching Haskell cardano-node's `SnapshotPolicy`.
-///
-/// What is left of it is the retention count and counters nothing asks. The limit on
-/// snapshots during a bulk sync is not here: it is `SnapshotMinIntervalBulkSync`, read by
-/// the storage background task.
+/// How many snapshots are kept. When one is taken is decided elsewhere: by
+/// `dugite_storage::background::SnapshotScheduler` while the node runs (with
+/// `SnapshotMinIntervalBulkSync` as the limit during a bulk sync), and by the
+/// startup replay for itself. The interval here has no reader left but tests.
 pub struct SnapshotPolicy {
-    /// Time between snapshots during normal operation (k * 2 seconds)
+    /// Time between snapshots during normal operation. Not Haskell's interval.
     #[allow(dead_code)] // orphaned when the unwired `process_forward_blocks` was deleted
     pub normal_interval: std::time::Duration,
     /// Newest snapshots always kept (`--snapshot-max-retained`). A minimum:
@@ -379,7 +378,7 @@ pub struct SnapshotPolicy {
 }
 
 impl SnapshotPolicy {
-    /// Create a new snapshot policy with defaults matching Haskell cardano-node.
+    /// Create a new snapshot policy with the default number of snapshots.
     #[allow(dead_code)] // referenced by epoch.rs unit tests
     pub fn new(security_param_k: u64) -> Self {
         SnapshotPolicy {
