@@ -1080,102 +1080,101 @@ impl LedgerState {
         // `SNothing` applies NO reward update at all. Ungated by protocol
         // version — unlike the pv≤6 `addrs_rew` prefilter below, this governs
         // whether the update happens AT ALL, in every era.
-        if block.era != Era::Byron && !self.epochs.rupd_pulser_started {
-            let window = crate::state::reward_pulser::RewardWindow::new(
-                self.first_slot_of_epoch(self.epoch.0),
-                self.randomness_stabilisation_window,
+        let reward_timing = crate::state::reward_pulser::RewardWindow::new(
+            self.first_slot_of_epoch(self.epoch.0),
+            self.randomness_stabilisation_window,
+        )
+        .classify(block.slot());
+        if block.era != Era::Byron
+            && !self.epochs.rupd_pulser_started
+            && reward_timing != crate::state::reward_pulser::RewardTiming::TooEarly
+        {
+            self.epochs.rupd_pulser_started = true;
+
+            // Phase 1a: freeze the monetary step HERE, from the state as it
+            // stands at the mark — Haskell's `startStep` reads
+            // `casReserves`/`prevPParams`/`ssFee`/`nesBprev` at this instant,
+            // not at the boundary.
+            let pp = &self.epochs.prev_protocol_params;
+            let blocks: u64 = self.epochs.snapshots.bprev_blocks_by_pool.values().sum();
+            let monetary = crate::state::reward_pulser::start_step_monetary(
+                (pp.rho.numerator, pp.rho.denominator),
+                (pp.tau.numerator, pp.tau.denominator),
+                (self.epochs.prev_d.numerator, self.epochs.prev_d.denominator),
+                pp.active_slot_coeff_rational(),
+                self.epochs.reserves.0,
+                self.epochs.snapshots.ss_fee.0,
+                blocks,
+                self.epoch_length,
+                // The node's CONFIGURED supply, not the constant: they
+                // coincide on mainnet but a network with a different
+                // maxLovelaceSupply would freeze the wrong total_stake,
+                // and total_stake is sigma's denominator.
+                self.max_lovelace_supply,
             );
-            if window.classify(block.slot()) != crate::state::reward_pulser::RewardTiming::TooEarly
-            {
-                self.epochs.rupd_pulser_started = true;
+            self.epochs.rupd_monetary = Some(monetary);
+            // This process froze the pulser, so the fold built from it is
+            // the one cardano-node holds, credential for credential.
+            self.epochs.rupd_fold = crate::state::reward_pulser::InFlightFold {
+                exact_from_mark: true,
+                ..Default::default()
+            };
+            // `startStep` builds an unpulsed pulser: `rupd_pulses` is
+            // already 0, reset with the previous pulser at the boundary
+            // (the only place it is reset; a pulser is only ever created
+            // after one, or on a ledger that has never pulsed).
 
-                // Phase 1a: freeze the monetary step HERE, from the state as it
-                // stands at the mark — Haskell's `startStep` reads
-                // `casReserves`/`prevPParams`/`ssFee`/`nesBprev` at this instant,
-                // not at the boundary.
-                let pp = &self.epochs.prev_protocol_params;
-                let blocks: u64 = self.epochs.snapshots.bprev_blocks_by_pool.values().sum();
-                let monetary = crate::state::reward_pulser::start_step_monetary(
-                    (pp.rho.numerator, pp.rho.denominator),
-                    (pp.tau.numerator, pp.tau.denominator),
-                    (self.epochs.prev_d.numerator, self.epochs.prev_d.denominator),
-                    pp.active_slot_coeff_rational(),
-                    self.epochs.reserves.0,
-                    self.epochs.snapshots.ss_fee.0,
-                    blocks,
-                    self.epoch_length,
-                    // The node's CONFIGURED supply, not the constant: they
-                    // coincide on mainnet but a network with a different
-                    // maxLovelaceSupply would freeze the wrong total_stake,
-                    // and total_stake is sigma's denominator.
-                    self.max_lovelace_supply,
-                );
-                self.epochs.rupd_monetary = Some(monetary);
-                // This process froze the pulser, so the fold built from it is
-                // the one cardano-node holds, credential for credential.
-                self.epochs.rupd_fold = crate::state::reward_pulser::InFlightFold {
-                    exact_from_mark: true,
-                    ..Default::default()
-                };
-                // `startStep` builds an unpulsed pulser: `rupd_pulses` is
-                // already 0, reset with the previous pulser at the boundary
-                // (the only place it is reset; a pulser is only ever created
-                // after one, or on a ledger that has never pulsed).
-
-                // #1071: `nesRu` becomes `SJust (Pulsing snap pulser)` — the
-                // WIRE mirror of the pair set above (see
-                // `EpochSubState::rupd_snapshot`'s doc for why it is a
-                // separate field). Its `likelihoods`/`leaders` are filled in
-                // below, on the first pulse — they need the per-pool table,
-                // which does not exist yet at this instant.
-                self.epochs.rupd_snapshot =
-                    Some(crate::state::reward_pulser::PulsingRewUpdate::Pulsing(
-                        Box::new(crate::state::reward_pulser::RewardSnapShot {
-                            fees: self.epochs.snapshots.ss_fee,
-                            protocol_version: (
+            // #1071: `nesRu` becomes `SJust (Pulsing snap pulser)` — the
+            // WIRE mirror of the pair set above (see
+            // `EpochSubState::rupd_snapshot`'s doc for why it is a
+            // separate field). Its `likelihoods`/`leaders` are filled in
+            // below, on the first pulse — they need the per-pool table,
+            // which does not exist yet at this instant.
+            self.epochs.rupd_snapshot =
+                Some(crate::state::reward_pulser::PulsingRewUpdate::Pulsing(
+                    Box::new(crate::state::reward_pulser::RewardSnapShot {
+                        fees: self.epochs.snapshots.ss_fee,
+                        protocol_version: (
+                            self.epochs.prev_protocol_version_major,
+                            pp.protocol_version_minor,
+                        ),
+                        // `rewNonMyopic` — the OLD estimate, as it stood
+                        // before THIS epoch's `updateNonMyopic` runs at the
+                        // boundary.
+                        non_myopic: self.epochs.non_myopic.clone(),
+                        delta_r1: Lovelace(monetary.delta_r1),
+                        r: Lovelace(monetary.r),
+                        delta_t1: Lovelace(monetary.delta_t1),
+                        likelihoods: std::collections::HashMap::new(),
+                        leaders: std::collections::HashMap::new(),
+                        free_vars: crate::state::reward_pulser::FreeVars {
+                            // `fvAddrsRew`. Up to pv6 it is the member
+                            // prefilter's set, filled in below by the same
+                            // mechanism as `rupd_addrs_rew`. Above pv6 no
+                            // reward reads it, so `rupd_addrs_rew` stays
+                            // `None`; this wire-only copy is taken HERE, at
+                            // the freeze, before this block's certificates
+                            // apply — the instant `startStep` reads
+                            // `accounts` — because the `Pulsing` arm of
+                            // `nesRu` reports it and it cannot be rebuilt
+                            // from the live accounts later.
+                            addrs_rew: (self.epochs.prev_protocol_version_major > 6).then(|| {
+                                std::sync::Arc::new(
+                                    self.certs
+                                        .reward_accounts
+                                        .keys()
+                                        .copied()
+                                        .collect::<std::collections::HashSet<_>>(),
+                                )
+                            }),
+                            total_stake: monetary.total_stake,
+                            prot_ver: (
                                 self.epochs.prev_protocol_version_major,
                                 pp.protocol_version_minor,
                             ),
-                            // `rewNonMyopic` — the OLD estimate, as it stood
-                            // before THIS epoch's `updateNonMyopic` runs at the
-                            // boundary.
-                            non_myopic: self.epochs.non_myopic.clone(),
-                            delta_r1: Lovelace(monetary.delta_r1),
-                            r: Lovelace(monetary.r),
-                            delta_t1: Lovelace(monetary.delta_t1),
-                            likelihoods: std::collections::HashMap::new(),
-                            leaders: std::collections::HashMap::new(),
-                            free_vars: crate::state::reward_pulser::FreeVars {
-                                // `fvAddrsRew`. Up to pv6 it is the member
-                                // prefilter's set, filled in below by the same
-                                // mechanism as `rupd_addrs_rew`. Above pv6 no
-                                // reward reads it, so `rupd_addrs_rew` stays
-                                // `None`; this wire-only copy is taken HERE, at
-                                // the freeze, before this block's certificates
-                                // apply — the instant `startStep` reads
-                                // `accounts` — because the `Pulsing` arm of
-                                // `nesRu` reports it and it cannot be rebuilt
-                                // from the live accounts later.
-                                addrs_rew: (self.epochs.prev_protocol_version_major > 6).then(
-                                    || {
-                                        std::sync::Arc::new(
-                                            self.certs
-                                                .reward_accounts
-                                                .keys()
-                                                .copied()
-                                                .collect::<std::collections::HashSet<_>>(),
-                                        )
-                                    },
-                                ),
-                                total_stake: monetary.total_stake,
-                                prot_ver: (
-                                    self.epochs.prev_protocol_version_major,
-                                    pp.protocol_version_minor,
-                                ),
-                            },
-                        }),
-                    ));
-            }
+                        },
+                    }),
+                ));
         }
 
         // Phase 1b: freeze `fvAddrsRew` — and freeze it BEFORE the first pulse.
@@ -1222,7 +1221,8 @@ impl LedgerState {
             }
         }
 
-        // Phase 3: at most one pulse of the member fold per block, spreading
+        // Phase 3: at most one pulse of the member fold per block (all of the rest on a
+        // block past the window's end, `RewardsTooLate`), spreading
         // the ~2.55 s mainnet-scale boundary fold (Phase 0) across the
         // pulsing window. Note the block that FREEZES the pulser above (the
         // one that first crosses the 4k/f mark) performs ZERO pulses here —
@@ -1250,6 +1250,7 @@ impl LedgerState {
                 pv,
                 k,
                 self.epoch_length,
+                reward_timing,
             );
         }
 

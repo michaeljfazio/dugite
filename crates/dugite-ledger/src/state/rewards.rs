@@ -1,5 +1,5 @@
 use super::non_myopic::{leader_probability, Likelihood, NonMyopic};
-use super::reward_pulser::{MemberFoldCtx, PoolRewardInfo, RewardEntry, RewardFold};
+use super::reward_pulser::{MemberFoldCtx, PoolRewardInfo, RewardEntry, RewardFold, RewardTiming};
 use super::{LedgerState, PendingRewardUpdate, StakeSnapshot};
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
@@ -249,6 +249,11 @@ fn build_new_likelihoods(
 /// from the GO snapshot at the boundary — this function's timing affects only
 /// what `nesRu` reports mid-epoch, never a credited amount.
 ///
+/// Past the end of the window (`timing` is `TooLate`) one tick does all that is left:
+/// `RewardsTooLate` in `Rupd.hs` L137-150 runs `completeStep`, after `startStep` when nothing
+/// has started yet, so `nesRu` is `Complete` after the first such block. The pulses it takes
+/// for that are counted in `rupd_pulses` like any others, so a restored state replays them.
+///
 /// # #1103 — a missing GO snapshot is EMPTY, not ABSENT
 ///
 /// `ssStakeGo` is never `Maybe` in Haskell. `SnapShots`' `Default` instance
@@ -292,7 +297,9 @@ pub(crate) fn pulse_rupd_member_fold(
     prev_protocol_version_major: u64,
     security_param_k: u64,
     epoch_length: u64,
+    timing: RewardTiming,
 ) {
+    let too_late = timing == RewardTiming::TooLate;
     let Some(monetary) = epochs.rupd_monetary else {
         return; // before the mark — nothing frozen, nothing to pulse
     };
@@ -336,6 +343,7 @@ pub(crate) fn pulse_rupd_member_fold(
             // tick — true starting the NEXT tick, never this one. Falling
             // through to the pulse below on the SAME call that just built the
             // fold would perform a pulse Haskell's creation tick never performs.
+            // Only a tick past the window goes on, to the end.
             let (table, likelihoods, leaders) = start_step_member_terms(
                 epochs,
                 &go,
@@ -354,63 +362,74 @@ pub(crate) fn pulse_rupd_member_fold(
                 snap.likelihoods = likelihoods;
                 snap.leaders = leaders;
             }
+            if !too_late {
+                return;
+            }
+        } else {
+            // A RESTORED state (a rollback, a failed-apply undo or a snapshot
+            // load) whose fold was dropped. Haskell restores `nesRu` with the rest
+            // of the ledger state, pulser position included, so rebuild the fold
+            // where `rupd_pulses` says it was, then take THIS tick as the forward
+            // path would have.
+            epochs.rupd_fold = restored_fold_at(
+                epochs,
+                &go,
+                &monetary,
+                prev_d,
+                prev_protocol_version_major,
+                security_param_k,
+            );
+        }
+    }
+
+    if !epochs.rupd_fold.is_complete() {
+        let addrs = epochs.rupd_addrs_rew.clone();
+        let registered =
+            move |c: &Hash32| -> bool { addrs.as_ref().is_none_or(|set| set.contains(c)) };
+        let fold_state = &mut epochs.rupd_fold;
+        let Some(fold) = fold_state.fold.as_mut() else {
             return;
+        };
+        let n = RewardFold::pulse_size(go.delegations.len(), security_param_k);
+        let ctx = MemberFoldCtx {
+            table: &fold_state.table,
+            delegations: &go.delegations,
+            stake: &go.stake_distribution,
+            pv_major: prev_protocol_version_major,
+            registered: &registered,
+        };
+        loop {
+            fold.pulse(n, &ctx);
+            epochs.rupd_pulses += 1;
+            if !too_late {
+                // Deliberately NO `is_done()` check/promotion here. Haskell's `pulseStep`
+                // wraps the post-pulse state in `Pulsing` UNCONDITIONALLY, even when this
+                // exact pulse exhausts the queue — the wire only becomes `Complete`
+                // starting the tick AFTER this one, via the promotion below.
+                // Promoting here would be the one-tick-early bug this function exists to
+                // avoid.
+                return;
+            }
+            if fold.is_done() {
+                break;
+            }
         }
-        // A RESTORED state (a rollback, a failed-apply undo or a snapshot
-        // load) whose fold was dropped. Haskell restores `nesRu` with the rest
-        // of the ledger state, pulser position included, so rebuild the fold
-        // where `rupd_pulses` says it was, then take THIS tick as the forward
-        // path would have.
-        epochs.rupd_fold = restored_fold_at(
-            epochs,
-            &go,
-            &monetary,
-            prev_d,
-            prev_protocol_version_major,
-            security_param_k,
-        );
     }
 
-    if epochs.rupd_fold.is_complete() {
-        // `completeStep`'s Pulsing -> Complete transition, for the WIRE arm
-        // (#1071) ONLY — `epochs.rupd_fold`'s own `is_done()` already turned
-        // true the instant the LAST pulse drained the queue, on a PREVIOUS
-        // call to this function; that internal bookkeeping is immediate and
-        // deliberately untouched by this fix (`compute_reward_update`'s
-        // `prepulsed` consumer needs it to be). What was wrong is *this* wire
-        // promotion happening on the SAME tick as that draining pulse — see
-        // the `pulseStep` clause order quoted above the doc comment. `.take()`
-        // + `.complete()` is idempotent (`PulsingRewUpdate::complete` is a
-        // no-op on an already-`Complete` value), so repeating it on every
-        // subsequent tick is harmless; it only actually flips state once.
-        if let Some(snap_state) = epochs.rupd_snapshot.take() {
-            epochs.rupd_snapshot = Some(snap_state.complete());
-        }
-        return; // `completeStep` on an already-complete fold does no fold work
+    // `completeStep`'s Pulsing -> Complete transition, for the WIRE arm
+    // (#1071) ONLY — `epochs.rupd_fold`'s own `is_done()` already turned
+    // true the instant the LAST pulse drained the queue, on a PREVIOUS
+    // call to this function; that internal bookkeeping is immediate and
+    // deliberately untouched by this fix (`compute_reward_update`'s
+    // `prepulsed` consumer needs it to be). What was wrong is *this* wire
+    // promotion happening on the SAME tick as that draining pulse — see
+    // the `pulseStep` clause order quoted above the doc comment. `.take()`
+    // + `.complete()` is idempotent (`PulsingRewUpdate::complete` is a
+    // no-op on an already-`Complete` value), so repeating it on every
+    // subsequent tick is harmless; it only actually flips state once.
+    if let Some(snap_state) = epochs.rupd_snapshot.take() {
+        epochs.rupd_snapshot = Some(snap_state.complete());
     }
-
-    let addrs = epochs.rupd_addrs_rew.clone();
-    let registered = move |c: &Hash32| -> bool { addrs.as_ref().is_none_or(|set| set.contains(c)) };
-    let fold_state = &mut epochs.rupd_fold;
-    let Some(fold) = fold_state.fold.as_mut() else {
-        return;
-    };
-    let n = RewardFold::pulse_size(go.delegations.len(), security_param_k);
-    let ctx = MemberFoldCtx {
-        table: &fold_state.table,
-        delegations: &go.delegations,
-        stake: &go.stake_distribution,
-        pv_major: prev_protocol_version_major,
-        registered: &registered,
-    };
-    fold.pulse(n, &ctx);
-    epochs.rupd_pulses += 1;
-    // Deliberately NO `is_done()` check/promotion here. Haskell's `pulseStep`
-    // wraps the post-pulse state in `Pulsing` UNCONDITIONALLY, even when this
-    // exact pulse exhausts the queue — the wire only becomes `Complete`
-    // starting the tick AFTER this one, via the `is_complete()` check above.
-    // Promoting here would be the one-tick-early bug this function exists to
-    // avoid.
 }
 
 /// The member-fold terms `startStep` fixes at the mark: the per-pool table the
@@ -3418,7 +3437,14 @@ mod tests {
             let prev_d = state.epochs.prev_d.clone();
             let pv = state.epochs.prev_protocol_version_major;
             let epoch_length = state.epoch_length;
-            super::pulse_rupd_member_fold(&mut state.epochs, &prev_d, pv, k, epoch_length);
+            super::pulse_rupd_member_fold(
+                &mut state.epochs,
+                &prev_d,
+                pv,
+                k,
+                epoch_length,
+                super::RewardTiming::JustRight,
+            );
         };
         let is_pulsing = |state: &LedgerState| {
             matches!(
@@ -3565,7 +3591,14 @@ mod tests {
         let prev_d = state.epochs.prev_d.clone();
         let pv = state.epochs.prev_protocol_version_major;
         let epoch_length = state.epoch_length;
-        super::pulse_rupd_member_fold(&mut state.epochs, &prev_d, pv, k, epoch_length);
+        super::pulse_rupd_member_fold(
+            &mut state.epochs,
+            &prev_d,
+            pv,
+            k,
+            epoch_length,
+            super::RewardTiming::JustRight,
+        );
     }
 
     /// `nesRu`'s `Pulsing` arm reports the pulser where `pulseM` leaves it: the credentials
@@ -3764,7 +3797,14 @@ mod tests {
             let prev_d = state.epochs.prev_d.clone();
             let pv = state.epochs.prev_protocol_version_major;
             let epoch_length = state.epoch_length;
-            super::pulse_rupd_member_fold(&mut state.epochs, &prev_d, pv, k, epoch_length);
+            super::pulse_rupd_member_fold(
+                &mut state.epochs,
+                &prev_d,
+                pv,
+                k,
+                epoch_length,
+                super::RewardTiming::JustRight,
+            );
         };
         let is_pulsing = |state: &LedgerState| {
             matches!(
