@@ -502,6 +502,7 @@ async fn states_made_with_a_wrong_era_are_dropped_when_ours_is_known() {
     h.deliver(&blocks[1].0).await;
     send(&mut peer, &blocks[2].1);
 
+    eventually("all judged", || read(&m.header_check_accepted_total) == 3).await;
     assert_eq!(counted(&m), [("accepted", 3)]);
     assert_eq!(read(&m.header_check_states_compared_total), 1);
     assert_eq!(alarms(&m), (0, 0, 0));
