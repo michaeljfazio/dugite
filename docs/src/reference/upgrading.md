@@ -416,6 +416,11 @@ whatever was in `cborHex`, and `debug transaction view` took a file of unknown t
 shows Dijkstra transactions too, but no longer those of an era before Conway, as cardano-cli. `submit`
 refuses the unsigned `TxBodyConway` files of earlier versions: sign them first.
 
+**`dugite-cli transaction assemble` takes only a `TxWitness ConwayEra` file as a witness**, and
+`--certificate-file` only a file of the type `Certificate`, `CertificateConway` or
+`CertificateShelley`, as cardano-cli does. The type was not looked at. Earlier versions wrote a witness as
+`TxWitness ShelleyEra`: make it again with `transaction witness`.
+
 **`--change-address` together with `--fee` is refused.** It had no effect: the change was paid to
 nobody, and the node refused the transaction. Give the change as a `--tx-out`.
 

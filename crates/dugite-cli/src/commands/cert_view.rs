@@ -55,7 +55,11 @@ pub struct PoolParams {
     pub metadata: Option<(String, Vec<u8>)>,
 }
 
-/// Read a `"Certificate"` text envelope from a file, or stdin for `-`.
+/// The types that cardano-cli 11.7.0.0 takes for a certificate, in `build-raw` and in
+/// `debug certificate view`. It writes the first; dugite-cli also wrote the other two.
+const CERTIFICATE_TYPES: [&str; 3] = ["Certificate", "CertificateConway", "CertificateShelley"];
+
+/// Read a certificate's text envelope from a file, or stdin for `-`.
 pub fn read_certificate_envelope(path: &Path) -> Result<Vec<u8>> {
     let content = if path == Path::new("-") {
         let mut s = String::new();
@@ -69,10 +73,11 @@ pub fn read_certificate_envelope(path: &Path) -> Result<Vec<u8>> {
     let ty = env["type"]
         .as_str()
         .ok_or_else(|| anyhow!("{}: text envelope has no \"type\"", path.display()))?;
-    if ty != "Certificate" {
+    if !CERTIFICATE_TYPES.contains(&ty) {
         bail!(
-            "{}: TextEnvelope type error:  Expected: Certificate Actual: {ty}",
-            path.display()
+            "{}: TextEnvelope type error:  Expected one of: {} Actual: {ty}",
+            path.display(),
+            CERTIFICATE_TYPES.join(", ")
         );
     }
     let hex_str = env["cborHex"]
