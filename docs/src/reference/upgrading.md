@@ -199,7 +199,7 @@ server ended with a panic while it started: the node ran on without it, and clie
 got "connection refused". If you put a proxy in front only for that reason, you can
 now use `Rpc.Tls`. A certificate or key that cannot be used now stops the node at
 startup, as a missing file already did. The server also takes at most 64 connections,
-16 of them from one address. If your clients come through one proxy, set
+16 of them from one address (with IPv6, from one /64). If your clients come through one proxy, set
 `MaxConnectionsPerAddress`. See
 [Connection limits](../running/utxo-rpc.md#connection-limits).
 

@@ -153,6 +153,8 @@ async fn run_server(
         .http2_keepalive_timeout(Some(config.timeouts.keep_alive_timeout));
 
     if config.web_enabled {
+        // From tonic 0.14.9 on, an HTTP/1.1 client that is idle or does not complete
+        // the headers of its request is closed after 30 seconds, hyper's default.
         builder = builder.accept_http1(true);
     }
 

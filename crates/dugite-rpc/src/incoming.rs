@@ -2,7 +2,7 @@
 //!
 //! tonic has no limit on their number and no deadline before the first request, and
 //! its accept loop ends for good after an error such as no free file descriptor
-//! (tonic 0.14.6 `transport/server/io_stream.rs`, `handle_tcp_accept_error`).
+//! (tonic 0.14.9 `transport/server/io_stream.rs`, `handle_tcp_accept_error`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
-use dugite_network::accept::{AcceptFailures, LogLimit};
+use dugite_network::accept::{limit_key, AcceptFailures, LogLimit};
 use futures::Stream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
@@ -29,7 +29,7 @@ use crate::config::{ConnectionTimeouts, RpcTlsConfig};
 /// The length of the preface an HTTP/2 client begins with (RFC 9113, 3.4).
 const PREFACE: usize = 24;
 
-/// The open connections, counted by address.
+/// The open connections, counted by the [`limit_key`] of their address.
 pub(crate) struct Places {
     max: u32,
     max_per_address: u32,
@@ -48,7 +48,7 @@ impl Places {
     /// A place for a connection from `address`, or `None` if all are taken or all
     /// this address may have.
     fn take(self: &Arc<Self>, address: IpAddr) -> Option<Place> {
-        let address = address.to_canonical();
+        let address = limit_key(address);
         let mut taken = self.taken.lock().unwrap_or_else(PoisonError::into_inner);
         let all: u32 = taken.values().sum();
         let own = taken.get(&address).copied().unwrap_or(0);
@@ -66,6 +66,7 @@ impl Places {
 /// A connection's place, given back on drop.
 struct Place {
     places: Arc<Places>,
+    /// The key it is counted by.
     address: IpAddr,
 }
 
@@ -315,5 +316,17 @@ mod tests {
         assert!(take("192.0.2.3").is_some());
         drop((_second, _other));
         assert!(places.taken.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_addresses_of_one_ipv6_64_share_their_places() {
+        let places = Places::new(9, 2);
+        let take = |address: &str| places.take(address.parse().unwrap());
+        let first = take("2001:db8::1").unwrap();
+        let _second = take("2001:db8::2:0:0:1").unwrap();
+        assert!(take("2001:db8::3").is_none(), "a third from one /64");
+        let _other = take("2001:db8:0:1::1").expect("another /64");
+        drop(first);
+        assert!(take("2001:db8::3").is_some());
     }
 }

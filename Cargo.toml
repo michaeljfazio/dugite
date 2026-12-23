@@ -106,7 +106,8 @@ async-trait = "0.1"
 # and `tonic-prost-build` (build.rs codegen); the whole tonic-*/prost-* family
 # must move to 0.14 in lockstep (tonic 0.14 requires prost 0.14). The 0.13
 # step also renamed the rustls TLS feature `tls` -> `tls-ring`.
-tonic = { version = "0.14", features = ["transport", "tls-ring", "gzip"] }
+# 0.14.9 is the first with a timeout for HTTP/1.1 headers.
+tonic = { version = "0.14.9", features = ["transport", "tls-ring", "gzip"] }
 # Makes the certificate of the TLS tests. The version rustls uses.
 ring = "0.17"
 # The version and backend tonic uses.

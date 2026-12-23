@@ -106,7 +106,7 @@ All fields are optional. Defaults:
 | `Port` | `50051` | The de-facto UTxO RPC port used by Dolos, Demeter, and others. |
 | `MaxConcurrentStreams` | `64` | HTTP/2 streams per connection. |
 | `MaxConnections` | `64` | Open connections, all together. See [Connection limits](#connection-limits). |
-| `MaxConnectionsPerAddress` | `16` | Open connections from one address. |
+| `MaxConnectionsPerAddress` | `16` | Open connections from one address, or from one /64 with IPv6. |
 | `StreamBufferSize` | `256` | Per-stream event buffer. Slow consumers exceeding this drop with `RESOURCE_EXHAUSTED`. |
 | `ReflectionEnabled` | `true` | Exposes `grpc.reflection.v1.ServerReflection` so `grpcurl -plaintext :50051 list` works without a schema bundle. |
 | `WebEnabled` | `false` | Accept gRPC-Web (HTTP/1.1) for browser dApps. Costs a small per-connection bookkeeping when enabled. |
@@ -156,9 +156,10 @@ connections: refused one`, at most once a minute. Neither can be 0. The node cou
 files](../reference/troubleshooting.md#too-many-open-files).
 
 **A reverse proxy counts as one address**, and so do all applications on the node's
-own host and all clients behind one NAT. If a proxy opens more than 16 connections,
-set `MaxConnectionsPerAddress` to the value of `MaxConnections`, and limit the
-clients in the proxy.
+own host and all clients behind one NAT. With IPv6 a /64 counts as one address,
+since one host usually has a whole one; hosts that share a /64 share its places. If
+a proxy opens more than 16 connections, set `MaxConnectionsPerAddress` to the value
+of `MaxConnections`, and limit the clients in the proxy.
 
 A connection gives its place back when the client closes it, and also when the
 client
@@ -168,12 +169,16 @@ client
 - does not answer an HTTP/2 ping within 20 seconds. The node sends one when
   it has received nothing from the client for 60 seconds. gRPC libraries answer by themselves.
 
-With `WebEnabled`, an HTTP/1.1 client is closed only if its host is gone. One that is
-there and idle keeps its place.
+HTTP/1.1, which `WebEnabled` allows, has no ping. There a client is closed if it does
+not complete the headers of a request within 30 seconds, or sends no further request
+within 30 seconds after a response. While it waits for a response, such as a stream
+with no news, it keeps its place. If its host vanishes without closing the
+connection, the system notices that after about 12 minutes with the usual settings
+of Linux (one minute of silence, then 9 probes, 75 seconds apart).
 
 The server has no authentication, and these limits do not replace it: a client that
-answers pings can keep its place for as long as it likes, and one with several
-addresses, which is easy with IPv6, can take them all. Do not open the port to hosts
+answers pings, or has a stream open, can keep its place for as long as it likes, and
+one with several addresses can take them all. Do not open the port to hosts
 you do not trust. Put a reverse proxy in front that authenticates the clients, or
 let only known addresses through in the firewall.
 

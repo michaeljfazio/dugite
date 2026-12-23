@@ -79,7 +79,7 @@ backe... |
 | [reqwest](https://github.com/seanmonstar/reqwest) | 0.13.3 | MIT OR Apache-2.0 | higher level HTTP client library |
 | [socket2](https://github.com/rust-lang/socket2) | 0.6.3 | MIT OR Apache-2.0 | Utilities for handling networking sockets with a maximal amount of configurat... |
 | [hickory-resolver](https://github.com/hickory-dns/hickory-dns) | 0.26.1 | MIT OR Apache-2.0 | hickory-resolver is a safe and secure DNS stub resolver library intended to b... |
-| [tonic](https://github.com/hyperium/tonic) | 0.14.6 | MIT | A gRPC over HTTP/2 implementation focused on high performance, interoperabili... |
+| [tonic](https://github.com/grpc/grpc-rust) | 0.14.9 | MIT | A gRPC over HTTP/2 implementation focused on high performance, interoperabili... |
 | [prost](https://github.com/tokio-rs/prost) | 0.14.4 | Apache-2.0 | A Protocol Buffers implementation for the Rust Language. |
 | [serde](https://github.com/serde-rs/serde) | 1.0.228 | MIT OR Apache-2.0 | A generic serialization/deserialization framework |
 | [serde_json](https://github.com/serde-rs/json) | 1.0.150 | MIT OR Apache-2.0 | A JSON serialization file format |
@@ -590,7 +590,7 @@ Complete list of all third-party crates used by Dugite, sorted alphabetically.
 | [toml_datetime](https://github.com/toml-rs/toml) | 1.1.1+spec-1.1.0 | MIT OR Apache-2.0 |
 | [toml_parser](https://github.com/toml-rs/toml) | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 |
 | [toml_writer](https://github.com/toml-rs/toml) | 1.1.1+spec-1.1.0 | MIT OR Apache-2.0 |
-| [tonic](https://github.com/hyperium/tonic) | 0.14.6 | MIT |
+| [tonic](https://github.com/grpc/grpc-rust) | 0.14.9 | MIT |
 | [tonic-build](https://github.com/hyperium/tonic) | 0.14.6 | MIT |
 | [tonic-prost](https://github.com/hyperium/tonic) | 0.14.6 | MIT |
 | [tonic-prost-build](https://github.com/hyperium/tonic) | 0.14.6 | MIT |

@@ -67,6 +67,7 @@ tempfile = { workspace = true }
 libc = { workspace = true }
 base64 = { workspace = true }
 ring = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 # Reflection client for the server smoke test — pairs with the server-side
 # tonic-reflection registration to confirm the descriptor set is wire-
 # discoverable.

@@ -12,6 +12,7 @@
 //!   able to stop the node by using up its file descriptors.
 
 use std::future::Future;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 use tokio::time::Instant;
 use tracing::{debug, error};
@@ -41,6 +42,18 @@ impl LogLimit {
         }
         self.last = Some(Instant::now());
         Some(std::mem::take(&mut self.left_out))
+    }
+}
+
+/// What a limit on the connections from one address counts by. With IPv6 it is the /64:
+/// a host usually has a whole one, and could take a new address for each connection.
+/// Not for the limits on peers, which count as cardano-node does.
+pub fn limit_key(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(v6) if !v6.is_loopback() => {
+            Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64)).into()
+        }
+        address => address,
     }
 }
 
@@ -124,6 +137,17 @@ impl AcceptFailures {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ipv6_address_counts_as_its_64_and_any_other_as_itself() {
+        let key = |address: &str| limit_key(address.parse().unwrap()).to_string();
+        assert_eq!(key("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+        assert_eq!(key("2001:db8:1:2:ffff::"), "2001:db8:1:2::");
+        assert_eq!(key("2001:db8:1:3:3:4:5:6"), "2001:db8:1:3::");
+        assert_eq!(key("::1"), "::1");
+        assert_eq!(key("192.0.2.1"), "192.0.2.1");
+        assert_eq!(key("::ffff:192.0.2.1"), "192.0.2.1");
+    }
 
     #[test]
     fn only_an_error_of_one_connection_is_passed_over_without_a_pause() {

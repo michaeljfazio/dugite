@@ -91,7 +91,8 @@ impl Default for RpcConfig {
 #[derive(Debug, Clone, Copy)]
 pub struct ConnectionTimeouts {
     /// From the accept to the end of the TLS handshake and of the client's HTTP/2
-    /// preface, or the first 24 bytes with HTTP/1.1.
+    /// preface, or the first 24 bytes with HTTP/1.1. For the rest of an HTTP/1.1
+    /// request's headers, and for the next request, hyper gives 30 seconds.
     pub handshake: Duration,
     /// After nothing was received for this long, an HTTP/2 client gets a ping, and an HTTP/1.1
     /// client a TCP keep-alive probe.

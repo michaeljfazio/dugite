@@ -293,3 +293,104 @@ async fn an_idle_client_keeps_its_place_only_while_it_answers_pings() {
     assert_served_soon(&server).await;
     server.stop().await;
 }
+
+/// HTTP/1.1 is allowed, and the deadline for the first bytes is too far away to be
+/// what closes a connection.
+fn http1() -> RpcConfig {
+    RpcConfig {
+        web_enabled: true,
+        timeouts: ConnectionTimeouts {
+            handshake: Duration::from_secs(24 * 3600),
+            ..Default::default()
+        },
+        ..config(1, 1)
+    }
+}
+
+/// An HTTP/1.1 request to `method` with an empty message.
+fn http1_request(method: &str) -> Vec<u8> {
+    let head = format!(
+        "POST /utxorpc.v1beta.{method} HTTP/1.1\r\nhost: localhost\r\n\
+         content-type: application/grpc\r\nte: trailers\r\ncontent-length: 5\r\n\r\n"
+    );
+    [head.as_bytes(), &[0; 5]].concat()
+}
+
+/// Read a response up to the end of its headers.
+async fn response_headers(stream: &mut TcpStream) -> String {
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        let byte = tokio::time::timeout(HANG_GUARD, stream.read_u8()).await;
+        headers.push(byte.expect("no response").expect("closed"));
+    }
+    String::from_utf8(headers).unwrap()
+}
+
+/// Let `time` pass for the server, which runs on the runtime of the test, and say
+/// whether it then closes the connection.
+async fn closed_after(stream: &mut TcpStream, time: Duration) -> bool {
+    tokio::time::pause();
+    tokio::time::advance(time).await;
+    tokio::time::resume();
+    let mut rest = Vec::new();
+    let end = stream.read_to_end(&mut rest);
+    let end = tokio::time::timeout(Duration::from_millis(200), end).await;
+    end.is_ok()
+}
+
+/// Longer than hyper gives an HTTP/1.1 client for the headers of a request.
+const HEADERS: Duration = Duration::from_secs(31);
+
+/// The time starts when the server has read what the client sent, which takes long on
+/// a loaded host: then the first turns do not count.
+async fn assert_closed_when_idle(stream: &mut TcpStream, what: &str) {
+    let start = Instant::now();
+    while !closed_after(stream, HEADERS).await {
+        assert!(start.elapsed() < HANG_GUARD, "{what}: not closed");
+    }
+}
+
+#[tokio::test]
+async fn an_http1_client_that_does_not_complete_its_headers_is_closed() {
+    let server = TestServer::start_with(http1()).await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let request = http1_request("sync.SyncService/ReadTip");
+    stream.write_all(&request[..PREFACE.len()]).await.unwrap();
+    assert_closed_when_idle(&mut stream, "unfinished headers").await;
+    assert_served_soon(&server).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_http1_client_that_sends_no_further_request_is_closed() {
+    let server = TestServer::start_with(http1()).await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    // The second shows that the connection stays open for further requests.
+    for _ in 0..2 {
+        let request = http1_request("sync.SyncService/ReadTip");
+        stream.write_all(&request).await.unwrap();
+        let headers = response_headers(&mut stream).await;
+        assert!(headers.contains("grpc-status: 12"), "{headers}");
+        assert!(headers.contains("content-length: 0"), "{headers}");
+    }
+    assert_closed_when_idle(&mut stream, "no further request").await;
+    assert_served_soon(&server).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_http1_stream_without_news_stays_open() {
+    let server = TestServer::start_with(http1()).await;
+    let mut stream = TcpStream::connect(server.addr).await.unwrap();
+    let request = http1_request("watch.WatchService/WatchTx");
+    stream.write_all(&request).await.unwrap();
+    let headers = response_headers(&mut stream).await;
+    assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+    assert!(!headers.contains("grpc-status"), "{headers}");
+    for turn in 0..10 {
+        let closed = closed_after(&mut stream, 2 * HEADERS).await;
+        assert!(!closed, "closed in turn {turn}");
+    }
+    drop(stream);
+    server.stop().await;
+}
