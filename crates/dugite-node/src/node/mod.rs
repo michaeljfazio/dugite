@@ -2486,17 +2486,37 @@ impl Node {
             .as_deref()
             .and_then(|h| dugite_primitives::hash::Hash32::from_hex(h).ok())
             .or(byron_genesis_file_hash);
-        // The Byron genesis hash is the parent of a Byron chain's epoch-0 EBB, so
-        // with an empty ImmutableDB it is where restart selection roots (Haskell's
-        // anchor is genesis). A Shelley-only chain's null prev hash needs no entry.
-        let genesis_parents: Vec<dugite_primitives::hash::Hash32> =
-            expected_byron_genesis_hash.into_iter().collect();
-        let opened_chain_db = ChainDB::open_with_genesis_parents(
+        let chunk_size = dugite_storage::chain_db::immutable_chunk_size(byron_k);
+        // The network magic, which gives the Shelley transition epoch, and so the
+        // era the chain starts in: the Conway genesis below depends on it.
+        let network_magic = args.config.network_magic.unwrap_or_else(|| {
+            if let Some(ref sg) = shelley_genesis {
+                sg.network_magic
+            } else {
+                args.config.network.magic()
+            }
+        });
+        // Before the open, which may cut a chain it takes for damaged, and before a
+        // replay from genesis, which would run another network's blocks over this
+        // genesis. The marker is written once the database is open.
+        let genesis_start = genesis_start(
+            &args.config,
+            byron_genesis_file_hash,
+            chunk_size,
+            network_magic,
+        );
+        let is_our_network = dugite_storage::chain_db::check_network(
+            &args.database_path,
+            network_magic,
+            &genesis_start,
+            chunk_size,
+        )?;
+        let opened_chain_db = ChainDB::open_with_genesis(
             &args.database_path,
             &args.storage_config.immutable,
             chain_db_k as usize,
-            dugite_storage::chain_db::immutable_chunk_size(byron_k),
-            &genesis_parents,
+            chunk_size,
+            &genesis_start,
             stored_body_bound_to_header,
         )?;
         dugite_storage::progress::mark();
@@ -2563,15 +2583,6 @@ impl Node {
         let mut conway_committee_threshold: Option<(u64, u64)> = None;
         let mut conway_committee_members: Vec<([u8; 32], u64)> = Vec::new();
         let mut conway_constitution: Option<dugite_primitives::transaction::Constitution> = None;
-        // The network magic, which gives the Shelley transition epoch, and so the
-        // era the chain starts in: the Conway genesis below depends on it.
-        let network_magic = args.config.network_magic.unwrap_or_else(|| {
-            if let Some(ref sg) = shelley_genesis {
-                sg.network_magic
-            } else {
-                args.config.network.magic()
-            }
-        });
         let mut conway_injection = crate::genesis::ConwayInjection::default();
         let mut conway_genesis_file_hash: Option<dugite_primitives::hash::Hash32> = None;
         let mut conway_v3_cost_model: Option<Vec<i64>> = None;
@@ -2708,11 +2719,14 @@ impl Node {
         // a non-empty database directory outright — "Missing protocolMagicId but
         // the folder was not empty" — however correct the chunks inside are
         // (#1081). It is written here rather than at ChainDB::open because the
-        // magic is only resolved now.
-        if let Err(e) =
-            dugite_storage::chain_db::write_db_marker(&args.database_path, network_magic)
-        {
-            warn!(error = %e, "Failed to write the database marker");
+        // directory was checked before the open, and a marker says that it was. One
+        // whose network cannot be told gets none.
+        if is_our_network {
+            if let Err(e) =
+                dugite_storage::chain_db::write_db_marker(&args.database_path, network_magic)
+            {
+                warn!(error = %e, "Failed to write the database marker");
+            }
         }
 
         // The Conway genesis the ledger keeps for its era-transition rules.
@@ -13147,6 +13161,37 @@ impl Node {
     }
 }
 
+/// How the configured chain starts.
+///
+/// The Byron genesis hash (the configured one before that of the file) is the parent of a
+/// Byron chain's epoch-0 EBB, so with an empty ImmutableDB it is where restart selection
+/// roots (Haskell's anchor is genesis). A Shelley-only chain's null prev hash needs no entry.
+///
+/// Whether there is a Byron era comes from the configured triggers first, and only then
+/// from the network magic, as for [`chain_start_era`].
+pub(crate) fn genesis_start(
+    config: &crate::config::NodeConfig,
+    byron_genesis_file_hash: Option<dugite_primitives::hash::Hash32>,
+    byron_epoch_length: u64,
+    network_magic: u64,
+) -> dugite_storage::immutable_validation::GenesisStart {
+    let shelley_epoch = config
+        .hard_fork_triggers()
+        .get(&dugite_primitives::era::Era::Shelley)
+        .copied()
+        .unwrap_or_else(|| epoch::shelley_transition_epoch_for_magic(network_magic));
+    dugite_storage::immutable_validation::GenesisStart {
+        parents: config
+            .byron_genesis_hash
+            .as_deref()
+            .and_then(|h| dugite_primitives::hash::Hash32::from_hex(h).ok())
+            .or(byron_genesis_file_hash)
+            .into_iter()
+            .collect(),
+        byron_slots: shelley_epoch.saturating_mul(byron_epoch_length),
+    }
+}
+
 /// The era of the chain's first block: the ledger's own era schedule
 /// ([`dugite_ledger::era_due_from`]) at epoch 0.
 pub(crate) fn chain_start_era(
@@ -15324,6 +15369,8 @@ mod mempool_capacity_tests;
 mod mempool_chain_tests;
 #[cfg(test)]
 mod mempool_timeout_tests;
+#[cfg(test)]
+mod network_marker_tests;
 #[cfg(test)]
 mod opcert_startup_tests;
 #[cfg(test)]

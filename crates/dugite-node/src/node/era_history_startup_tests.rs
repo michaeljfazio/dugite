@@ -12,7 +12,7 @@ use dugite_primitives::era::Era;
 use super::era_tag_tests::try_build_node_for_magic;
 
 /// Shelley genesis with the real shape of `magic`'s network.
-fn genesis_json(epoch_length: u64, k: u64) -> String {
+pub(super) fn genesis_json(epoch_length: u64, k: u64) -> String {
     genesis_json_with_slot_length(epoch_length, k, "1")
 }
 

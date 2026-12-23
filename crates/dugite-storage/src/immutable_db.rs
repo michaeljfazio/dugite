@@ -32,7 +32,7 @@ use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::{
     change, last_chunk_is_intact, last_of_is_intact, read_file, remove_if_there,
-    shelley_body_check, validate, BodyCheck,
+    shelley_body_check, validate_from, BodyCheck, GenesisStart,
 };
 use crate::stop::{StopCause, StopState};
 #[cfg(test)]
@@ -2505,7 +2505,13 @@ impl ImmutableDB {
         config: &ImmutableConfig,
         chunk_size: u64,
     ) -> Result<Self, ImmutableDBError> {
-        Self::open_for_writing_checked(dir, config, chunk_size, &[], shelley_body_check)
+        Self::open_for_writing_checked(
+            dir,
+            config,
+            chunk_size,
+            &GenesisStart::default(),
+            shelley_body_check,
+        )
     }
 
     /// [`Self::open_for_writing_with_config`] with the body check that the
@@ -2518,13 +2524,13 @@ impl ImmutableDB {
     /// indexes are looked over and that each chunk follows the one before. What that
     /// finds is then settled by the full check.
     ///
-    /// `genesis_parents`: what the first block of the chain may name as its parent,
+    /// `genesis`: what the first block of the chain may name as its parent,
     /// see [`validate`].
     pub fn open_for_writing_checked(
         dir: &Path,
         config: &ImmutableConfig,
         chunk_size: u64,
-        genesis_parents: &[Hash32],
+        genesis: &GenesisStart,
         body_check: BodyCheck,
     ) -> Result<Self, ImmutableDBError> {
         if chunk_size == 0 {
@@ -2562,7 +2568,7 @@ impl ImmutableDB {
 
         let clean = has_clean_marker(dir)?;
         if !clean {
-            validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
+            validate_from(dir, chunk_size, genesis, body_check)?.apply()?;
         }
         let mut db = match Self::scan(dir, config, Some(chunk_size), None) {
             Err(ImmutableDBError::InconsistentChunk { chunk, reason }) if clean => {
@@ -2570,7 +2576,7 @@ impl ImmutableDB {
                     chunk,
                     reason, "ImmutableDB: this chunk is not as it should be"
                 );
-                validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
+                validate_from(dir, chunk_size, genesis, body_check)?.apply()?;
                 Self::scan(dir, config, Some(chunk_size), None)?
             }
             opened => opened?,
@@ -2581,7 +2587,7 @@ impl ImmutableDB {
                 "ImmutableDB: the index of the last chunk is not the one its blocks give, or \
                  they do not follow each other"
             );
-            validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
+            validate_from(dir, chunk_size, genesis, body_check)?.apply()?;
             db = Self::scan(dir, config, Some(chunk_size), None)?;
         }
 

@@ -239,6 +239,40 @@ changes nothing and stops. Fix the cause and start again: the limit on open file
 the permissions, or the disk. If the disk cannot read the file any more
 (`Input/output error`), move the database to another disk or re-import it.
 
+### Database of another network - node refuses to start
+
+**Error:**
+
+```
+this database belongs to another network: ./db/protocolMagicId holds network magic 2,
+and 1 is expected. Nothing was changed. ...
+```
+
+The file `protocolMagicId` in the database directory names the network of the stored
+chain, as in cardano-node. It is read before anything else in the directory. Check that
+the configuration (or `--network-magic` of `mithril-import`, whose default is mainnet)
+and `--database-path` belong to the same network. `dugite-node db info` shows the magic
+of a database.
+
+`... which is no network magic` or `cannot be read` means that the file itself is
+damaged or not readable. If you are sure which network the database belongs to, write
+its magic into the file, for example `echo 2 > ./db/protocolMagicId` for preview.
+
+A database of an older release may have no such file. Its first stored block is then
+compared with the configured genesis, and the file is written if they fit.
+`there is no network marker ..., and the first stored block follows ...` means that the
+chain is another network's.
+
+A chain that starts in Shelley or later, like preview's, names no genesis in its first
+block. The node then starts, writes no file, and warns at every start:
+
+```
+It is not known which network this database belongs to: there is no network marker
+./db/protocolMagicId, and the first stored block does not tell. ...
+```
+
+If the database is the right one, write the magic into the file as above, once.
+
 ### ImmutableDB cannot be used - node refuses to start
 
 **Error:**

@@ -383,6 +383,10 @@ pub async fn import_snapshot(
     allow_stale_pparams: bool,
     include_ancillary: bool,
 ) -> Result<()> {
+    // Before anything is changed or downloaded: the import replaces the database, and
+    // `--network-magic` has a default.
+    refuse_another_network(database_path, network_magic)?;
+
     // Held until the import is done: a node that runs on this directory would have
     // its files replaced under it.
     fs::create_dir_all(database_path)?;
@@ -588,10 +592,21 @@ pub async fn import_snapshot(
         );
     }
     let dest_immutable = database_path.join("immutable");
+    refuse_another_chain(database_path, network_magic, &src_immutable)?;
     info!("Moving chunk files to permanent storage");
     let only_verified_files = replace_immutable(&src_immutable, &dest_immutable, |from, to| {
         fs::rename(from, to)
     })?;
+    // From here on the stored chain is that of this network. The import goes on without
+    // the marker: ending here would leave out the ledger state, and the node would replay
+    // the whole chain for a file that its next start can write.
+    if let Err(e) = dugite_storage::chain_db::write_db_marker(database_path, network_magic) {
+        warn!(
+            error = %e,
+            "The network marker of the database could not be written; the node compares the \
+             stored chain with its genesis at the next start"
+        );
+    }
 
     // Step 7: Place the Haskell ledger state so Node::new can deserialise it
     // directly and skip the full block-replay path.
@@ -678,6 +693,66 @@ pub async fn import_snapshot(
 
     info!("Mithril import complete");
     Ok(())
+}
+
+/// Refuse to import `network_magic` over the database of another network, as far as that
+/// can be told without the download.
+fn refuse_another_network(database_path: &Path, network_magic: u64) -> Result<()> {
+    use dugite_storage::immutable_validation::FirstBlock;
+    if dugite_storage::chain_db::check_db_marker(database_path, network_magic)? {
+        return Ok(());
+    }
+    if let FirstBlock::Block {
+        byron_magic: Some(found),
+        ..
+    } = first_block_of(&database_path.join("immutable"))?
+    {
+        anyhow::ensure!(
+            u64::from(found) == network_magic,
+            "{} has no network marker, and its first block is of network magic {found}, not \
+             {network_magic}. Nothing was changed. Check --database-path and --network-magic, \
+             or remove the old database",
+            database_path.display(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse to replace a chain that is not the downloaded one in `src`.
+///
+/// Only for a database without a marker. An import has no genesis file, so the download
+/// says what the first block of this network follows. An old chain whose first block is
+/// damaged is replaced: an import is the way to repair it.
+fn refuse_another_chain(database_path: &Path, network_magic: u64, src: &Path) -> Result<()> {
+    use dugite_storage::immutable_validation::FirstBlock;
+    if dugite_storage::chain_db::check_db_marker(database_path, network_magic)? {
+        return Ok(());
+    }
+    let old = first_block_of(&database_path.join("immutable"))?;
+    let new = first_block_of(src)?;
+    if let (FirstBlock::Block { prev: old, .. }, FirstBlock::Block { prev: new, .. }) = (old, new) {
+        let name = |p: Option<dugite_primitives::hash::Hash32>| {
+            p.map_or("no block".to_string(), |h| h.to_string())
+        };
+        anyhow::ensure!(
+            old == new,
+            "{} has no network marker, and its chain is not the one of network magic \
+             {network_magic}: its first block follows {}, and the first block of the import \
+             follows {}. The stored chain was not changed. Check --database-path and \
+             --network-magic, or remove the old database",
+            database_path.display(),
+            name(old),
+            name(new),
+        );
+    }
+    Ok(())
+}
+
+/// The slot of the block is not used, so any chunk size will do.
+fn first_block_of(immutable: &Path) -> Result<dugite_storage::immutable_validation::FirstBlock> {
+    Ok(dugite_storage::immutable_validation::first_block(
+        immutable, 1,
+    )?)
 }
 
 /// Put the chunk files of the import in the place of the old ones. Returns whether
@@ -2615,6 +2690,77 @@ mod tests {
         let import = import_snapshot(0xdead, dir.path(), None, None, true, false, false);
         let err = format!("{:#}", import.await.unwrap_err());
         assert!(err.contains("in use"), "{err}");
+    }
+
+    /// The first block of preprod, which follows the genesis, and the one after it.
+    fn first_preprod_blocks() -> Vec<Vec<u8>> {
+        fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../dugite-storage/tests/fixtures/preprod_chunk0/blocks.txt"
+        ))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .take(2)
+        .map(|l| hex::decode(l.split_whitespace().last().unwrap()).unwrap())
+        .collect()
+    }
+
+    /// `--network-magic` has a default, and an import replaces the database: that of another
+    /// network is refused before anything is fetched or changed.
+    #[tokio::test]
+    async fn an_import_over_the_database_of_another_network_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("protocolMagicId"), "1").unwrap();
+        // An unknown network without a key, so that nothing is fetched in any case.
+        let import = import_snapshot(0xdead, dir.path(), None, None, true, false, false);
+        let err = format!("{:#}", import.await.unwrap_err());
+        assert!(
+            err.contains("holds network magic 1") && err.contains("57005"),
+            "{err}"
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "no lock file");
+    }
+
+    /// Without a marker the chains themselves are compared, before the old one goes. A
+    /// Byron block names its network magic, so that is told before the download.
+    #[test]
+    fn an_import_compares_an_unmarked_chain_with_the_download() {
+        let blocks = first_preprod_blocks();
+        let database = |first: Option<&[u8]>| {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(data) = first {
+                fs::create_dir(dir.path().join("immutable")).unwrap();
+                fs::write(dir.path().join("immutable/00000.chunk"), data).unwrap();
+            }
+            dir
+        };
+        let import = database(Some(&blocks[0]));
+        let src = import.path().join("immutable");
+        // The first block of preprod, a boundary block of 83 bytes, without its second half.
+        let damaged = &blocks[0][..blocks[0].len() / 2];
+        let first = first_block_of(&database(Some(damaged)).path().join("immutable")).unwrap();
+        let unreadable = dugite_storage::immutable_validation::FirstBlock::Unreadable;
+        assert_eq!(first, unreadable, "control");
+        for (what, old, replaced) in [
+            ("no database", None, true),
+            ("the same chain", Some(&blocks[0][..]), true),
+            ("a damaged chain", Some(damaged), true),
+            ("another chain", Some(&blocks[1][..]), false),
+        ] {
+            let db = database(old);
+            let checked = refuse_another_chain(db.path(), 1, &src);
+            assert_eq!(checked.is_ok(), replaced, "{what}: {checked:?}");
+            refuse_another_network(db.path(), 1).expect("the same network magic");
+            let tells = matches!(what, "the same chain" | "another chain");
+            let other = refuse_another_network(db.path(), 764_824_073);
+            assert_eq!(other.is_err(), tells, "{what}: {other:?}");
+            let marker = db.path().join("protocolMagicId");
+            assert!(
+                !marker.exists(),
+                "{what}: marked after the replacement only"
+            );
+        }
     }
 
     /// The clean marker says that nobody has to look for damage. It is written over the

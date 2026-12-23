@@ -17,7 +17,9 @@ use tracing::{debug, info, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
-use crate::immutable_validation::{shelley_body_check, BodyCheck};
+use crate::immutable_validation::{
+    first_block, shelley_body_check, BodyCheck, FirstBlock, GenesisStart, StartOf,
+};
 use crate::stop::{StopCause, StopState};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 use crate::write_failure::WriteFailure;
@@ -128,26 +130,128 @@ pub(crate) fn is_byron_ebb_envelope(cbor: &[u8]) -> bool {
 /// one it rejects before reading a single chunk (issue #1081).
 const DB_MARKER: &str = "protocolMagicId";
 
-/// Write cardano-node's `protocolMagicId` marker into a database directory.
+/// The network magic in the `protocolMagicId` marker of a database directory.
+/// `None`: there is no marker. Changes nothing.
+///
+/// A marker that cannot be read, or that holds no network magic, is an error, as in
+/// cardano-node (`CorruptDbMarker`): it is not known whose blocks these are.
+pub fn read_db_marker(db_path: &Path) -> Result<Option<u32>, ChainDBError> {
+    let path = db_path.join(DB_MARKER);
+    let refused = |what: String| {
+        ChainDBError::Io(std::io::Error::other(format!(
+            "the network marker {} {what}",
+            path.display()
+        )))
+    };
+    match std::fs::read(&path) {
+        Ok(found) => {
+            let found = String::from_utf8_lossy(&found);
+            match found.trim().parse() {
+                Ok(magic) => Ok(Some(magic)),
+                Err(_) => {
+                    let start: String = found.chars().take(40).collect();
+                    Err(refused(format!(
+                        "holds {start:?}, which is no network magic"
+                    )))
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(refused(format!("cannot be read: {e}"))),
+    }
+}
+
+/// Check that the marker of a database directory names the network
+/// `network_magic`. Returns whether there is a marker. Changes nothing.
+///
+/// cardano-node: `checkDbMarker`, ouroboros-consensus 5.5.0.0 `Node/DbMarker.hs`.
+/// It also refuses a directory that has files and no marker; see
+/// [`check_network`] for those.
+pub fn check_db_marker(db_path: &Path, network_magic: u64) -> Result<bool, ChainDBError> {
+    let advice = "Nothing was changed. Check the database path and the network of the \
+                  configuration";
+    match read_db_marker(db_path) {
+        Ok(None) => Ok(false),
+        Ok(Some(found)) if u64::from(found) == network_magic => Ok(true),
+        Ok(Some(found)) => Err(ChainDBError::Io(std::io::Error::other(format!(
+            "this database belongs to another network: {} holds network magic {found}, and \
+             {network_magic} is expected. {advice}",
+            db_path.join(DB_MARKER).display(),
+        )))),
+        Err(e) => Err(ChainDBError::Io(std::io::Error::other(format!(
+            "{e}; {network_magic} is expected. {advice}"
+        )))),
+    }
+}
+
+/// Check that the database at `db_path` belongs to the network `network_magic`, and
+/// change nothing. Call this before anything in the directory is opened: an open
+/// repairs what it takes for damage. cardano-node checks its marker first of all too.
+///
+/// A database of an older dugite release has no marker. Its first stored block is then
+/// compared with `genesis`. `true`: this network's database, or a new one. Mark it with
+/// [`write_db_marker`], and this comparison is not needed again. `false`: it cannot be
+/// told, so it must not be marked: a marker says that somebody checked.
+///
+/// Another genesis with the same network magic passes when there is a marker, as in
+/// cardano-node.
+pub fn check_network(
+    db_path: &Path,
+    network_magic: u64,
+    genesis: &GenesisStart,
+    chunk_size: u64,
+) -> Result<bool, ChainDBError> {
+    if check_db_marker(db_path, network_magic)? {
+        return Ok(true);
+    }
+    let marker = db_path.join(DB_MARKER);
+    let start = match first_block(&db_path.join("immutable"), chunk_size)? {
+        FirstBlock::NoBlock => return Ok(true),
+        FirstBlock::Block { prev, slot, .. } => genesis.judge(prev, slot),
+        FirstBlock::Unreadable => StartOf::Unknown,
+    };
+    match start {
+        StartOf::ThisNetwork => Ok(true),
+        StartOf::Another(why) => Err(ImmutableDBError::NotThisChain {
+            chunk: 0,
+            reason: format!(
+                "there is no network marker {}, and the first stored block {why}. The likely \
+                 cause is the genesis configuration or the database path of another network; \
+                 nothing was changed",
+                marker.display(),
+            ),
+        }
+        .into()),
+        StartOf::Unknown => {
+            warn!(
+                "It is not known which network this database belongs to: there is no network \
+                 marker {marker}, and the first stored block does not tell. The start goes on, \
+                 for network magic {network_magic}. If that is right, write {network_magic} into \
+                 this file; if not, stop the node and correct the database path",
+                marker = marker.display(),
+            );
+            Ok(false)
+        }
+    }
+}
+
+/// Write cardano-node's `protocolMagicId` marker into a database directory. It is
+/// there as a whole or not at all: an empty one would refuse the next start.
 ///
 /// Idempotent, and refuses to overwrite a marker naming a DIFFERENT network —
 /// that would relabel one chain's database as another's.
 pub fn write_db_marker(db_path: &Path, network_magic: u64) -> Result<(), ChainDBError> {
-    let path = db_path.join(DB_MARKER);
-    let expected = network_magic.to_string();
-    match std::fs::read_to_string(&path) {
-        Ok(existing) if existing.trim() == expected => Ok(()),
-        Ok(existing) => Err(ChainDBError::Io(std::io::Error::other(format!(
-            "database at {} is marked for network magic {} but this node is \
-             configured for {network_magic}",
-            db_path.display(),
-            existing.trim()
-        )))),
-        Err(_) => {
-            std::fs::write(&path, expected)?;
-            Ok(())
-        }
+    use std::io::Write;
+    if check_db_marker(db_path, network_magic)? {
+        return Ok(());
     }
+    let unfinished = db_path.join(format!("{DB_MARKER}.tmp"));
+    let mut file = std::fs::File::create(&unfinished)?;
+    file.write_all(network_magic.to_string().as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&unfinished, db_path.join(DB_MARKER))?;
+    crate::immutable_db::sync_dir(db_path)?;
+    Ok(())
 }
 
 /// Slots per ImmutableDB chunk, `10 * k`.
@@ -430,7 +534,7 @@ impl ChainDB {
     /// Open or create a ChainDB with an explicit ImmutableDB chunk size.
     ///
     /// Only tests and tools should need this; the node opens through
-    /// [`Self::open_with_genesis_parents`], with the consensus `k` (the rollback
+    /// [`Self::open_with_genesis`], with the consensus `k` (the rollback
     /// window), the chunk size of the genesis `k` and its genesis parents.
     pub fn open_with_chunk_size(
         db_path: &Path,
@@ -455,6 +559,23 @@ impl ChainDB {
         genesis_parents: &[Hash32],
         body_check: BodyCheck,
     ) -> Result<Self, ChainDBError> {
+        let genesis = GenesisStart {
+            parents: genesis_parents.to_vec(),
+            byron_slots: 0,
+        };
+        Self::open_with_genesis(db_path, config, k, chunk_size, &genesis, body_check)
+    }
+
+    /// As [`Self::open_with_genesis_parents`], also saying whether the chain starts in
+    /// Byron. The node opens through this.
+    pub fn open_with_genesis(
+        db_path: &Path,
+        config: &ImmutableConfig,
+        k: usize,
+        chunk_size: u64,
+        genesis: &GenesisStart,
+        body_check: BodyCheck,
+    ) -> Result<Self, ChainDBError> {
         debug!(path = %db_path.display(), k, index_type = ?config.index_type, "Opening ChainDB");
         std::fs::create_dir_all(db_path)?;
 
@@ -470,7 +591,7 @@ impl ChainDB {
             &immutable_dir,
             config,
             chunk_size,
-            genesis_parents,
+            genesis,
             body_check,
         )?;
 
@@ -588,7 +709,7 @@ impl ChainDB {
             // to genesis stays stored (Haskell's VolatileDB drops blocks only by
             // slot, `garbageCollect`, once the ImmutableDB has passed them).
             open_prune = UnreachablePrune::default();
-            volatile.set_genesis_anchor(genesis_parents.to_vec(), true);
+            volatile.set_genesis_anchor(genesis.parents.clone(), true);
             if volatile.genesis_anchor_has_no_root() {
                 warn!(
                     "VolatileDB holds blocks but none follows genesis: no genesis \
@@ -2814,6 +2935,58 @@ mod tests {
             b"764824073",
             "the existing marker must be left alone"
         );
+    }
+
+    /// The marker appears whole or not at all, so a stop while it is written, or a
+    /// failure, does not leave an empty one, which would refuse every later start.
+    #[test]
+    fn a_marker_is_not_there_until_it_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let unfinished = dir.path().join("protocolMagicId.tmp");
+        // What a stop left behind does not count as a marker, and is written over.
+        std::fs::write(&unfinished, "76482").unwrap();
+        assert!(!check_db_marker(dir.path(), 1).unwrap());
+        write_db_marker(dir.path(), 1).unwrap();
+        assert!(!unfinished.exists());
+        assert_eq!(std::fs::read(dir.path().join(DB_MARKER)).unwrap(), b"1");
+
+        // The write fails before the rename: there is no marker.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("protocolMagicId.tmp")).unwrap();
+        write_db_marker(dir.path(), 1).unwrap_err();
+        assert!(!dir.path().join(DB_MARKER).exists());
+    }
+
+    /// Reading the marker writes nothing. One that cannot be read, or holds no
+    /// network magic, is not taken for a missing one, and is not written over.
+    #[test]
+    fn a_marker_that_says_nothing_is_refused_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join(DB_MARKER);
+        assert!(!check_db_marker(dir.path(), 1).unwrap());
+        assert!(!marker.exists(), "a check must not write the marker");
+
+        for held in [&b""[..], b"mainnet", b"-1", b"4294967296", b"\xff\xfe"] {
+            std::fs::write(&marker, held).unwrap();
+            read_db_marker(dir.path()).unwrap_err();
+            let error = check_db_marker(dir.path(), 77).unwrap_err().to_string();
+            assert!(
+                error.contains(&marker.display().to_string()) && error.contains("77"),
+                "names the file and what is expected: {error}"
+            );
+            write_db_marker(dir.path(), 77).unwrap_err();
+            assert_eq!(std::fs::read(&marker).unwrap(), held);
+        }
+        // Whitespace around the number is allowed, as in Haskell's `readMaybe`.
+        std::fs::write(&marker, "77\n").unwrap();
+        assert!(check_db_marker(dir.path(), 77).unwrap());
+
+        // A directory in place of the file: the read fails for every user.
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::create_dir(&marker).unwrap();
+        check_db_marker(dir.path(), 1).unwrap_err();
+        write_db_marker(dir.path(), 1).unwrap_err();
+        assert!(marker.is_dir());
     }
 
     /// Point-aware successor lookup across the volatile/immutable seam:
