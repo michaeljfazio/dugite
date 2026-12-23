@@ -1,6 +1,8 @@
-use anyhow::Result;
+use super::key_file;
+use super::op_cert_counter::IssueCounter;
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Args, Debug)]
 pub struct NodeCmd {
@@ -157,29 +159,34 @@ fn key_output_format(
 /// `hrp` is the bech32 human-readable prefix cardano-cli uses for this key
 /// role (e.g. `kes_vk`, `vrf_sk`); `payload` is the RAW key bytes, which the
 /// text-envelope path CBOR-wraps and the bech32 path encodes directly.
+///
+/// A signing key is written by [`super::secret_file`].
 fn write_key_file(
-    path: &std::path::Path,
+    path: &Path,
     format: KeyOutputFormat,
     hrp: &str,
     envelope_type: &str,
     description: &str,
     payload: &[u8],
 ) -> Result<()> {
-    match format {
-        KeyOutputFormat::TextEnvelope => {
-            let env = serde_json::json!({
-                "type": envelope_type,
-                "description": description,
-                "cborHex": hex::encode(simple_cbor_wrap(payload)),
-            });
-            std::fs::write(path, serde_json::to_string_pretty(&env)?)?;
-        }
+    let text = match format {
+        KeyOutputFormat::TextEnvelope => serde_json::to_string_pretty(&serde_json::json!({
+            "type": envelope_type,
+            "description": description,
+            "cborHex": hex::encode(simple_cbor_wrap(payload)),
+        }))?,
         KeyOutputFormat::Bech32 => {
-            let encoded = bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp)?, payload)?;
-            std::fs::write(path, encoded)?;
+            bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp)?, payload)?
         }
+    };
+    match envelope_type {
+        "StakePoolSigningKey_ed25519" => super::secret_file::write_key(path, text),
+        "KesSigningKey_ed25519_kes_2^6" | "VrfSigningKey_PraosVRF" => {
+            super::secret_file::write_node_key(path, text)
+        }
+        t if t.contains("SigningKey") => anyhow::bail!("no rule for writing a {t}"),
+        _ => Ok(std::fs::write(path, text)?),
     }
-    Ok(())
 }
 
 fn simple_cbor_wrap(data: &[u8]) -> Vec<u8> {
@@ -216,18 +223,10 @@ impl NodeCmd {
                     key_output_format.as_deref(),
                 )?;
 
-                // Counter starts at 0, includes the cold vkey
-                let mut counter_cbor = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut counter_cbor);
-                enc.array(2)?;
-                enc.u64(0)?; // counter starts at 0
-                enc.bytes(&simple_cbor_wrap(&vk.to_bytes()))?;
-
-                let counter = serde_json::json!({
-                    "type": "NodeOperationalCertificateIssueCounter",
-                    "description": "Next certificate issue number: 0",
-                    "cborHex": hex::encode(&counter_cbor)
-                });
+                let counter = IssueCounter {
+                    number: 0,
+                    cold_vkey: vk.to_bytes(),
+                };
 
                 write_key_file(
                     &cold_signing_key_file,
@@ -245,10 +244,7 @@ impl NodeCmd {
                     "Stake Pool Operator Cold Verification Key",
                     &vk.to_bytes(),
                 )?;
-                std::fs::write(
-                    &operational_certificate_counter_file,
-                    serde_json::to_string_pretty(&counter)?,
-                )?;
+                counter.write(&operational_certificate_counter_file)?;
 
                 println!("Node cold keys generated.");
                 println!(
@@ -358,28 +354,12 @@ impl NodeCmd {
                 counter_value,
                 operational_certificate_counter_file,
             } => {
-                let vk_content = std::fs::read_to_string(&cold_verification_key_file)?;
-                let vk_env: serde_json::Value = serde_json::from_str(&vk_content)?;
-                let vk_cbor_hex = vk_env["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in cold vkey file"))?;
-                let vk_cbor = hex::decode(vk_cbor_hex)?;
-
-                let mut counter_cbor = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut counter_cbor);
-                enc.array(2)?;
-                enc.u64(counter_value)?;
-                enc.bytes(&vk_cbor)?;
-
-                let counter_env = serde_json::json!({
-                    "type": "NodeOperationalCertificateIssueCounter",
-                    "description": format!("Next certificate issue number: {counter_value}"),
-                    "cborHex": hex::encode(&counter_cbor)
-                });
-                std::fs::write(
-                    &operational_certificate_counter_file,
-                    serde_json::to_string_pretty(&counter_env)?,
-                )?;
+                let cold_vkey = key_file::BLOCK_ISSUER.read(&cold_verification_key_file)?;
+                IssueCounter {
+                    number: counter_value,
+                    cold_vkey,
+                }
+                .write(&operational_certificate_counter_file)?;
 
                 println!("Counter created: {counter_value}");
                 println!(
@@ -394,28 +374,8 @@ impl NodeCmd {
                 out_file,
             } => {
                 let vrf_key_bytes = match (&verification_key_file, &verification_key) {
-                    (Some(path), _) => {
-                        let content = std::fs::read_to_string(path)?;
-                        let env: serde_json::Value = serde_json::from_str(&content)?;
-                        let cbor_hex = env["cborHex"].as_str().ok_or_else(|| {
-                            anyhow::anyhow!("Missing cborHex in {}", path.display())
-                        })?;
-                        let cbor = hex::decode(cbor_hex)?;
-                        // Strict exact-match unwrap (#935 item 6 / #934 rule):
-                        // the old `(b[0] & 0xe0) == 0x40` heuristic silently ate
-                        // the first byte of any RAW key starting in 0x40..=0x5f.
-                        crate::commands::envelope::unwrap_key_bytes(
-                            &cbor,
-                            32,
-                            "VRF verification key",
-                        )?
-                        .to_vec()
-                    }
-                    (None, Some(s)) => crate::commands::envelope::parse_inline_verification_key(
-                        s,
-                        32,
-                        "VRF verification key",
-                    )?,
+                    (Some(path), _) => key_file::VRF.read(path)?,
+                    (None, Some(text)) => key_file::VRF.parse(text)?,
                     (None, None) => anyhow::bail!(
                         "one of --verification-key-file or --verification-key is required"
                     ),
@@ -437,60 +397,48 @@ impl NodeCmd {
 
 /// Issue an operational certificate. Shared between `node issue-op-cert` and `stake-pool issue-op-cert`.
 pub fn issue_op_cert(
-    kes_verification_key_file: &PathBuf,
-    cold_signing_key_file: &PathBuf,
-    operational_certificate_counter_file: &PathBuf,
+    kes_verification_key_file: &Path,
+    cold_signing_key_file: &Path,
+    operational_certificate_counter_file: &Path,
     kes_period: u64,
-    out_file: &PathBuf,
+    out_file: &Path,
 ) -> Result<()> {
-    // Read the KES verification key
-    let kes_content = std::fs::read_to_string(kes_verification_key_file)?;
-    let kes_env: serde_json::Value = serde_json::from_str(&kes_content)?;
-    let kes_cbor_hex = kes_env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in KES vkey file"))?;
-    let kes_cbor = hex::decode(kes_cbor_hex)?;
-    let kes_vkey =
-        crate::commands::envelope::unwrap_key_bytes(&kes_cbor, 32, "KES verification key")?;
+    let kes_vkey = key_file::KES.read(kes_verification_key_file)?;
+    let (_, cold_sk) =
+        key_file::read_signing_key(cold_signing_key_file, key_file::COLD_SIGNING_TYPES)?;
 
-    // Read the cold signing key
-    let cold_content = std::fs::read_to_string(cold_signing_key_file)?;
-    let cold_env: serde_json::Value = serde_json::from_str(&cold_content)?;
-    let cold_cbor_hex = cold_env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in cold skey file"))?;
-    let cold_cbor = hex::decode(cold_cbor_hex)?;
-    let cold_key_bytes =
-        crate::commands::envelope::unwrap_key_bytes(&cold_cbor, 32, "cold signing key")?;
-    let cold_sk = dugite_crypto::keys::PaymentSigningKey::from_bytes(cold_key_bytes)?;
-
-    // Read the counter
-    let counter_content = std::fs::read_to_string(operational_certificate_counter_file)?;
-    let counter_env: serde_json::Value = serde_json::from_str(&counter_content)?;
-    let counter_cbor_hex = counter_env["cborHex"].as_str().unwrap_or("8200");
-    let counter_cbor = hex::decode(counter_cbor_hex)?;
-
-    // Parse counter value
-    let mut decoder = minicbor::Decoder::new(&counter_cbor);
-    let _ = decoder.array();
-    let counter_value = decoder.u64().unwrap_or(0);
-
+    // The counter must be this cold key's own: its number is this pool's next one.
+    let counter = IssueCounter::read(operational_certificate_counter_file)?;
+    let cold_vk = cold_sk.verification_key();
+    if counter.cold_vkey != cold_vk.to_bytes() {
+        anyhow::bail!(
+            "Key mismatch: the signing key does not match the one that goes with the counter {}",
+            operational_certificate_counter_file.display()
+        );
+    }
+    let counter_value = counter.number;
+    let next = IssueCounter {
+        number: counter_value
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("the issue counter is at its highest number"))?,
+        ..counter
+    };
     // Build OCertSignable and sign with the cold key. The byte layout
     // (kes_vkey(32) || seqNo(8 BE) || kesPeriod(8 BE), no CBOR) lives in
     // dugite_crypto::ocert so the verifier and signer share one definition.
-    let cert_body = dugite_crypto::ocert::ocert_signable_bytes(kes_vkey, counter_value, kes_period);
+    let cert_body =
+        dugite_crypto::ocert::ocert_signable_bytes(&kes_vkey, counter_value, kes_period);
     let signature = cold_sk.sign(&cert_body);
 
     // Build the full operational certificate matching Haskell's OperationalCertificate:
     // array(2) [ocert, cold_vkey]
     // where ocert = array(4) [hot_vkey, sequence_number, kes_period, cold_key_signature]
-    let cold_vk = cold_sk.verification_key();
     let mut opcert_cbor = Vec::new();
     let mut enc = minicbor::Encoder::new(&mut opcert_cbor);
     enc.array(2)?;
     // [0] OCert body
     enc.array(4)?;
-    enc.bytes(kes_vkey)?;
+    enc.bytes(&kes_vkey)?;
     enc.u64(counter_value)?;
     enc.u64(kes_period)?;
     enc.bytes(&signature)?;
@@ -503,30 +451,51 @@ pub fn issue_op_cert(
         "cborHex": hex::encode(&opcert_cbor)
     });
 
-    std::fs::write(out_file, serde_json::to_string_pretty(&opcert_env)?)?;
-
-    // Increment the counter
-    let new_counter = counter_value + 1;
-    let mut new_counter_cbor = Vec::new();
-    let mut enc = minicbor::Encoder::new(&mut new_counter_cbor);
-    enc.array(2)?;
-    enc.u64(new_counter)?;
-    enc.bytes(&simple_cbor_wrap(&cold_vk.to_bytes()))?;
-
-    let new_counter_env = serde_json::json!({
-        "type": "NodeOperationalCertificateIssueCounter",
-        "description": format!("Next certificate issue number: {new_counter}"),
-        "cborHex": hex::encode(&new_counter_cbor)
-    });
-    std::fs::write(
-        operational_certificate_counter_file,
-        serde_json::to_string_pretty(&new_counter_env)?,
-    )?;
+    // cardano-cli's order, `Cardano/CLI/EraIndependent/Node/Run.hs`: "Write the counter first, to
+    // reduce the chance of ending up with a new cert but without updating the counter." Two
+    // certificates with one number would be worse than a number that is lost. But the chain also
+    // refuses a certificate more than one above the last, so first see that both can be written.
+    let out_file_is_new = out_file.symlink_metadata().is_err();
+    for (what, path, create) in [
+        ("issue counter", operational_certificate_counter_file, false),
+        ("certificate", out_file, true),
+    ] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .open(path)
+            .with_context(|| {
+                format!(
+                    "cannot write the {what} {}; nothing has been changed",
+                    path.display()
+                )
+            })?;
+    }
+    if let Err(error) = next.write(operational_certificate_counter_file) {
+        if out_file_is_new {
+            // The error to report is the first one.
+            let _ = std::fs::remove_file(out_file);
+        }
+        return Err(error);
+    }
+    std::fs::write(out_file, serde_json::to_string_pretty(&opcert_env)?).with_context(|| {
+        format!(
+            "the counter is at {} already, but certificate {counter_value} could not be written to \
+             {}. The chain refuses a certificate more than one above the pool's last one, so set \
+             the counter back before you issue the next: dugite-cli node new-counter \
+             --cold-verification-key-file COLD_VKEY --counter-value {counter_value} \
+             --operational-certificate-issue-counter-file {}",
+            next.number,
+            out_file.display(),
+            operational_certificate_counter_file.display()
+        )
+    })?;
 
     println!("Operational certificate issued.");
     println!("Certificate: {}", out_file.display());
     println!("KES period: {kes_period}");
-    println!("Counter: {counter_value} -> {new_counter}");
+    println!("Counter: {counter_value} -> {}", next.number);
     Ok(())
 }
 
@@ -639,6 +608,19 @@ mod tests {
         )
     }
 
+    /// The counter that goes with a cold signing key from `make_cold_key_pair`.
+    fn write_counter(path: &std::path::Path, number: u64, cold_skey_json: &str) {
+        let env: serde_json::Value = serde_json::from_str(cold_skey_json).unwrap();
+        let raw = hex::decode(&env["cborHex"].as_str().unwrap()[4..]).unwrap();
+        let skey = dugite_crypto::keys::PaymentSigningKey::from_bytes(&raw).unwrap();
+        IssueCounter {
+            number,
+            cold_vkey: skey.verification_key().to_bytes(),
+        }
+        .write(path)
+        .unwrap();
+    }
+
     #[test]
     fn test_issue_op_cert_produces_valid_envelope() {
         let dir = tempfile::tempdir().unwrap();
@@ -655,25 +637,7 @@ mod tests {
         std::fs::write(&kes_vk_path, &kes_vk).unwrap();
         std::fs::write(&cold_vk_path, &_cold_vk).unwrap();
 
-        // Build a minimal counter file with counter=0 (array(2)[0, bytes(vkey_cbor)])
-        // The real issue_op_cert reads: array() → u64 counter → (ignores the rest).
-        // We include a placeholder vkey cbor bytes to match the format.
-        let placeholder_vkey_cbor = simple_cbor_wrap(&[0u8; 32]);
-        let mut counter_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut counter_cbor);
-        enc.array(2).unwrap();
-        enc.u64(0).unwrap();
-        enc.bytes(&placeholder_vkey_cbor).unwrap();
-        let cold_vk_env = serde_json::json!({
-            "type": "NodeOperationalCertificateIssueCounter",
-            "description": "Next certificate issue number: 0",
-            "cborHex": hex::encode(&counter_cbor)
-        });
-        std::fs::write(
-            &counter_path,
-            serde_json::to_string_pretty(&cold_vk_env).unwrap(),
-        )
-        .unwrap();
+        write_counter(&counter_path, 0, &cold_sk);
 
         let result = issue_op_cert(&kes_vk_path, &cold_sk_path, &counter_path, 0, &opcert_path);
         assert!(result.is_ok(), "issue_op_cert failed: {:?}", result.err());
@@ -708,23 +672,7 @@ mod tests {
         std::fs::write(&cold_sk_path, &cold_sk).unwrap();
         std::fs::write(&kes_vk_path, &kes_vk).unwrap();
 
-        // Counter starts at 5 — same format as issue_op_cert expects
-        let placeholder_vkey_cbor = simple_cbor_wrap(&[0u8; 32]);
-        let mut counter_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut counter_cbor);
-        enc.array(2).unwrap();
-        enc.u64(5).unwrap();
-        enc.bytes(&placeholder_vkey_cbor).unwrap();
-        let counter_env = serde_json::json!({
-            "type": "NodeOperationalCertificateIssueCounter",
-            "description": "Next certificate issue number: 5",
-            "cborHex": hex::encode(&counter_cbor)
-        });
-        std::fs::write(
-            &counter_path,
-            serde_json::to_string_pretty(&counter_env).unwrap(),
-        )
-        .unwrap();
+        write_counter(&counter_path, 5, &cold_sk);
 
         issue_op_cert(&kes_vk_path, &cold_sk_path, &counter_path, 42, &opcert_path).unwrap();
 
@@ -762,17 +710,12 @@ mod tests {
         let (_, kes_vk_json, kes_pk_bytes) = make_kes_key_pair();
         std::fs::write(&kes_vk_path, &kes_vk_json).unwrap();
 
-        let mut counter_cbor = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut counter_cbor);
-        enc.array(2).unwrap();
-        enc.u64(3).unwrap();
-        enc.bytes(&simple_cbor_wrap(&cold_vk.to_bytes())).unwrap();
-        let counter_env = serde_json::json!({
-            "type": "NodeOperationalCertificateIssueCounter",
-            "description": "Next certificate issue number: 3",
-            "cborHex": hex::encode(&counter_cbor)
-        });
-        std::fs::write(&counter_path, serde_json::to_string(&counter_env).unwrap()).unwrap();
+        IssueCounter {
+            number: 3,
+            cold_vkey: cold_vk.to_bytes(),
+        }
+        .write(&counter_path)
+        .unwrap();
 
         issue_op_cert(&kes_vk_path, &cold_sk_path, &counter_path, 17, &opcert_path).unwrap();
 
@@ -823,7 +766,7 @@ mod tests {
         .unwrap();
         let (cold_sk, _) = make_cold_key_pair();
         std::fs::write(&cold_sk_path, &cold_sk).unwrap();
-        std::fs::write(&counter_path, r#"{"cborHex": "8200"}"#).unwrap();
+        write_counter(&counter_path, 0, &cold_sk);
 
         let result = issue_op_cert(&kes_vk_path, &cold_sk_path, &counter_path, 0, &opcert_path);
         assert!(result.is_err(), "missing cborHex in KES vkey must error");
@@ -872,7 +815,7 @@ mod tests {
             "cborHex": format!("5810{}", hex::encode([0u8; 16]))
         });
         std::fs::write(&cold_sk_path, serde_json::to_string(&bad_sk).unwrap()).unwrap();
-        std::fs::write(&counter_path, r#"{"cborHex": "8200"}"#).unwrap();
+        write_counter(&counter_path, 0, &make_cold_key_pair().0);
 
         let result = issue_op_cert(&kes_vk_path, &cold_sk_path, &counter_path, 0, &opcert_path);
         assert!(result.is_err(), "truncated cold key must error");
@@ -917,7 +860,7 @@ mod tests {
             "cold vkey file must match the cold skey file"
         );
 
-        // Counter: array(2)[0, bytes(cbor-wrapped vkey)] with the vkey embedded.
+        // Counter: array(2)[0, vkey], the key as in its own file, as cardano-cli writes it.
         let counter_env: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&counter_path).unwrap()).unwrap();
         assert_eq!(
@@ -929,9 +872,9 @@ mod tests {
         assert_eq!(d.array().unwrap(), Some(2));
         assert_eq!(d.u64().unwrap(), 0, "fresh counter must start at 0");
         assert_eq!(
-            d.bytes().unwrap(),
-            vk_cbor.as_slice(),
-            "counter must embed the cold vkey CBOR"
+            counter_cbor[d.position()..],
+            vk_cbor,
+            "counter must hold the cold vkey"
         );
     }
 
@@ -1025,10 +968,10 @@ mod tests {
         let mut d = minicbor::Decoder::new(&cbor);
         assert_eq!(d.array().unwrap(), Some(2));
         assert_eq!(d.u64().unwrap(), 42, "counter CBOR must carry the value");
-        // The embedded bytes must be the vkey file's cborHex bytes.
+        // The embedded bytes are the key itself, as cardano-cli writes them, not its CBOR.
         let vk_env: serde_json::Value = serde_json::from_str(&cold_vk).unwrap();
         let vk_cbor = hex::decode(vk_env["cborHex"].as_str().unwrap()).unwrap();
-        assert_eq!(d.bytes().unwrap(), vk_cbor.as_slice());
+        assert_eq!(d.bytes().unwrap(), &vk_cbor[2..]);
     }
 
     #[test]

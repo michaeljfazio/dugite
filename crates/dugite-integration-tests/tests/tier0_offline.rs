@@ -940,11 +940,8 @@ fn tier0_issue_opcert_signature_verifies_against_consensus_verifier() {
 
 // ─── Governance Actions ───────────────────────────────────────────────
 
-/// Helper to generate a valid testnet enterprise address for governance tests.
-fn test_return_addr() -> String {
-    let keys = TempKeys::new();
-    keys.enterprise_address_testnet().trim().to_string()
-}
+/// A stake address: cardano-cli refuses every other kind for the return address.
+const RETURN_ADDR: &str = "stake_test1urryy6kknt7fsjl2pqn9tuhsq53206cuds00m0qc5l85mpsx5g8qn";
 
 #[test]
 fn tier0_governance_create_info_action() {
@@ -962,7 +959,7 @@ fn tier0_governance_create_info_action() {
         "--deposit",
         "100000000000",
         "--return-addr",
-        &test_return_addr(),
+        RETURN_ADDR,
         "--out-file",
         &out_file,
     ]);
@@ -991,7 +988,7 @@ fn tier0_governance_create_no_confidence() {
         "--deposit",
         "100000000000",
         "--return-addr",
-        &test_return_addr(),
+        RETURN_ADDR,
         "--out-file",
         &out_file,
     ]);
@@ -1016,7 +1013,7 @@ fn tier0_governance_create_constitution() {
         "--deposit",
         "100000000000",
         "--return-addr",
-        &test_return_addr(),
+        RETURN_ADDR,
         "--constitution-url",
         "https://example.com/constitution.txt",
         "--constitution-hash",

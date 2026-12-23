@@ -182,9 +182,9 @@ done
 # Synthesised, not copied: the repo holds no committed key material and must
 # not start. These are structurally real key encodings over all-zero bytes.
 #
-# fuzz_cli_envelope reads byte 0 as a width selector and everything after it as
-# the payload, so each seed carries that prefix. Index 3 of the target's WIDTHS
-# table is 32 — the Ed25519 key width.
+# fuzz_cli_envelope reads byte 0 as a selector of the envelope type and everything
+# after it as the payload, so each seed carries that prefix. Index 3 of the target's
+# TYPES table is a stake verification key: 32 bytes.
 # ---------------------------------------------------------------------------
 seed_cli() {
     local name="$1" hexbody="$2"
@@ -200,7 +200,7 @@ seed_cli_text() {
 }
 ZERO32="0000000000000000000000000000000000000000000000000000000000000000"
 # 0x58 0x20 — the canonical 2-byte CBOR header for a 32-byte payload, the shape
-# unwrap_key_bytes must accept.
+# that is a key.
 seed_cli "cbor-wrapped-32" "5820$ZERO32"
 # The same 32 bytes with NO CBOR wrapper. Its first byte is 0x00 here, but the
 # pre-#935 `& 0xe0` heuristic ate the first byte of any raw key starting
@@ -208,10 +208,12 @@ seed_cli "cbor-wrapped-32" "5820$ZERO32"
 seed_cli "raw-32" "$ZERO32"
 # A raw key that BEGINS 0x58, i.e. one that looks like a CBOR header and is not.
 seed_cli "raw-32-leading-0x58" "58${ZERO32:2}"
-# Text forms for parse_inline_verification_key: hex and bech32.
+# Text forms: a key and a pool id, in hex and bech32.
 seed_cli_text "hex-32.txt" "$ZERO32"
 seed_cli_text "bech32-vkey.txt" \
-    "ed25519_pk1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqz5sqce"
+    "stake_vk1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq4ayre4"
+seed_cli_text "bech32-pool-id.txt" \
+    "pool1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq8a7a2d"
 
 # ---------------------------------------------------------------------------
 # Committed crash fixtures: fuzz/tests/fixtures/<target>/<file> -> fuzz/seeds/<target>/<file>.

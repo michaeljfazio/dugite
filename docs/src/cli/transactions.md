@@ -38,20 +38,47 @@ transaction build-raw` work unchanged.
 
 | Argument | Description |
 |----------|-------------|
-| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) to attach to the most recently specified `--tx-in`. The Nth occurrence pairs with the Nth `--tx-in` by declaration order |
-| `--tx-in-datum-file` | Datum JSON file (cardano-cli PlutusData schema) for the script-bearing input at the same position |
-| `--tx-in-redeemer-file` | Redeemer JSON file (same schema) for the script-bearing input at the same position |
-| `--tx-in-execution-units` | Execution units budget for the script-bearing input, format `mem,steps` |
+| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) for an input. The Nth one goes to the Nth `--tx-in`, see below |
+| `--tx-in-datum-file` | Datum JSON file in the detailed schema, `{"int": 42}`, for the `--tx-in-script-file` with the same number |
+| `--tx-in-redeemer-file` | Redeemer JSON file (same schema) for the `--tx-in-script-file` with the same number |
+| `--tx-in-execution-units` | Execution units budget for the `--tx-in-script-file` with the same number, format `mem,steps` |
 | `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |
 | `--read-only-tx-in-reference` | Reference input visible to Plutus scripts but not consumed (CIP-31), format `tx_hash#index` (can be repeated) |
-| `--tx-out-inline-datum-value` | Inline datum for a transaction output (CIP-32), format `INDEX:JSON` or bare `JSON` (defaults to output 0) |
-| `--tx-out-inline-datum-file` | Inline datum file for a transaction output (CIP-32), format `INDEX:FILE` or bare `FILE` |
-| `--tx-out-reference-script-file` | Reference script for a transaction output (CIP-33), format `INDEX:FILE` or bare `FILE` |
+| `--tx-out-inline-datum-value` | Inline datum (CIP-32) of the `--tx-out` before it, as JSON without a schema: `42` is a number, `{"int": 42}` is a map |
+| `--tx-out-inline-datum-file` | File with the inline datum of the `--tx-out` before it, in the detailed JSON schema: `{"int": 42}` |
+| `--tx-out-reference-script-file` | Reference script (CIP-33) of the `--tx-out` before it |
 | `--vote-file` | Vote file to include (Conway governance, can be repeated) |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
+
+**The `--tx-in-*` options are counted, not placed.** The first `--tx-in-script-file` goes to the
+first `--tx-in`, wherever it stands, and so on. Give the inputs that a script locks before all
+others. In cardano-cli the options belong to the `--tx-in` before them, so the same command line can
+mean another input there.
+
+The three `--tx-out-*` options belong to the `--tx-out` before them, as in
+cardano-cli:
+
+```bash
+dugite-cli transaction build-raw \
+  --tx-in <tx_hash>#0 \
+  --tx-out "$PAYMENT+2000000" \
+  --tx-out "$SCRIPT+3000000" --tx-out-inline-datum-value 42 \
+  --fee 200000 --out-file tx.raw
+```
+
+An option before the first `--tx-out` and a second datum or script for the same
+output are refused. This is a difference from cardano-cli, which gives them to
+the `--tx-out` that comes next. `INDEX:VALUE` names the output instead, counted
+from 0: `--tx-out-inline-datum-value 1:42`.
+
+Datums and redeemers get the same bytes as in cardano-cli. A datum hash is over the bytes, so an
+output that was locked with the hash of the same value in other bytes, for example with lists that
+start with their length, needs exactly those bytes. Put them into a file and check it with
+`transaction hash-script-data --script-data-cbor-file`; `cardano-cli transaction build` takes the
+file as `--tx-in-datum-cbor-file`.
 
 #### Auto-balance mode
 
@@ -285,20 +312,20 @@ dugite-cli transaction policyid --script-file policy.script
 
 ## Hash Script Data
 
-Compute the script-data hash (datum + redeemers + language views) used in a
-transaction's `scriptDataHash` field:
+Print the hash of a datum, the value that a script output carries when it names
+its datum by hash:
 
 ```bash
-dugite-cli transaction hash-script-data \
-  --datum-file datum.json \
-  --redeemer-file redeemer.json
+dugite-cli transaction hash-script-data --script-data-file datum.json
 ```
+
+Exactly one of these is required:
 
 | Argument | Description |
 |----------|-------------|
-| `--datum-file` | Datum JSON file (optional) |
-| `--redeemer-file` | Redeemer JSON file (optional) |
-| `--script-data-file` | Script data JSON file (optional) |
+| `--script-data-file` | JSON file in the detailed schema: `{"int": 42}` |
+| `--script-data-value` | JSON without a schema: `42` is a number, `{"int": 42}` is a map |
+| `--script-data-cbor-file` | CBOR file; the hash is taken over its bytes as they are |
 
 ## Complete Workflow
 

@@ -134,7 +134,7 @@ dugite-cli governance action create-info \
   --anchor-url "https://example.com/proposal.json" \
   --anchor-data-hash "a1b2c3d4..." \
   --deposit 100000000000 \
-  --return-addr "addr_test1qz..." \
+  --return-addr "stake_test1uq..." \
   --out-file info-action.json
 ```
 
@@ -147,7 +147,7 @@ dugite-cli governance action create-no-confidence \
   --anchor-url "https://example.com/no-confidence.json" \
   --anchor-data-hash "a1b2c3d4..." \
   --deposit 100000000000 \
-  --return-addr "addr_test1qz..." \
+  --return-addr "stake_test1uq..." \
   --prev-governance-action-tx-id "d4e5f6a7..." \
   --prev-governance-action-index 0 \
   --out-file no-confidence.json
@@ -162,7 +162,7 @@ dugite-cli governance action create-constitution \
   --anchor-url "https://example.com/constitution-proposal.json" \
   --anchor-data-hash "a1b2c3d4..." \
   --deposit 100000000000 \
-  --return-addr "addr_test1qz..." \
+  --return-addr "stake_test1uq..." \
   --constitution-url "https://example.com/constitution.txt" \
   --constitution-hash "e5f6a7b8..." \
   --constitution-script-hash "b8c9d0e1..." \
@@ -178,7 +178,7 @@ dugite-cli governance action create-hard-fork-initiation \
   --anchor-url "https://example.com/hardfork.json" \
   --anchor-data-hash "a1b2c3d4..." \
   --deposit 100000000000 \
-  --return-addr "addr_test1qz..." \
+  --return-addr "stake_test1uq..." \
   --protocol-major-version 10 \
   --protocol-minor-version 0 \
   --out-file hardfork.json
@@ -193,7 +193,7 @@ dugite-cli governance action create-protocol-parameters-update \
   --anchor-url "https://example.com/pp-update.json" \
   --anchor-data-hash "a1b2c3d4..." \
   --deposit 100000000000 \
-  --return-addr "addr_test1qz..." \
+  --return-addr "stake_test1uq..." \
   --protocol-parameters-update pp-changes.json \
   --prev-governance-action-tx-id "d4e5f6a7..." \
   --prev-governance-action-index 0 \
@@ -225,7 +225,7 @@ dugite-cli governance action create-update-committee \
   --anchor-url "https://example.com/committee-update.json" \
   --anchor-data-hash "a1b2c3d4..." \
   --deposit 100000000000 \
-  --return-addr "addr_test1qz..." \
+  --return-addr "stake_test1uq..." \
   --remove-cc-cold-verification-key-hash "old_member_hash" \
   --add-cc-cold-verification-key-hash "new_member_hash,500" \
   --threshold "2/3" \
@@ -243,7 +243,7 @@ dugite-cli governance action create-treasury-withdrawal \
   --anchor-url "https://example.com/withdrawal.json" \
   --anchor-data-hash "a1b2c3d4..." \
   --deposit 100000000000 \
-  --return-addr "addr_test1qz..." \
+  --return-addr "stake_test1uq..." \
   --funds-receiving-stake-verification-key-file recipient.vkey \
   --transfer 50000000000 \
   --out-file treasury-withdrawal.json

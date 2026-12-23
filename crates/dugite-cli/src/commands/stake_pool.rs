@@ -1,6 +1,10 @@
+use super::key_file;
+use super::op_cert_counter::IssueCounter;
+use super::pool_args;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
+use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
@@ -88,30 +92,31 @@ enum StakePoolSubcommand {
         pledge: u64,
         #[arg(long)]
         cost: u64,
-        #[arg(long)]
-        margin: f64,
+        /// Exact fraction from 0 to 1: 0.05, 5e-2 or 1/20
+        #[arg(long, value_parser = pool_args::margin)]
+        margin: pool_args::Margin,
         #[arg(long)]
         reward_account_verification_key_file: PathBuf,
-        #[arg(long)]
+        #[arg(long, required = true)]
         pool_owner_verification_key_file: Vec<PathBuf>,
-        /// Pool relay: IP address (e.g., "1.2.3.4:3001")
-        #[arg(long)]
-        pool_relay_ipv4: Vec<String>,
+        /// Pool relay: IP address with port (e.g., "1.2.3.4:3001")
+        #[arg(long, value_parser = pool_args::ipv4_relay)]
+        pool_relay_ipv4: Vec<(Ipv4Addr, u16)>,
         /// Pool relay: DNS hostname with port (e.g., "relay.example.com:3001")
-        #[arg(long)]
-        single_host_pool_relay: Vec<String>,
+        #[arg(long, value_parser = pool_args::host_relay)]
+        single_host_pool_relay: Vec<(String, u16)>,
         /// Pool relay: DNS SRV record name (e.g., "_cardano._tcp.example.com")
-        #[arg(long)]
+        #[arg(long, value_parser = pool_args::dns_name)]
         multi_host_pool_relay: Vec<String>,
         /// Pool metadata URL
-        #[arg(long)]
+        #[arg(long, value_parser = pool_args::metadata_url, requires = "metadata_hash")]
         metadata_url: Option<String>,
         /// Use testnet network ID for reward account (default: mainnet)
         #[arg(long)]
         testnet: bool,
         /// Pool metadata hash (hex)
-        #[arg(long)]
-        metadata_hash: Option<String>,
+        #[arg(long, value_parser = pool_args::metadata_hash, requires = "metadata_url")]
+        metadata_hash: Option<[u8; 32]>,
         #[arg(long)]
         out_file: PathBuf,
     },
@@ -160,19 +165,12 @@ impl StakePoolCmd {
                     "cborHex": hex::encode(simple_cbor_wrap(&vk.to_bytes()))
                 });
 
-                let mut counter_cbor = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut counter_cbor);
-                enc.array(2)?;
-                enc.u64(0)?;
-                enc.bytes(&simple_cbor_wrap(&vk.to_bytes()))?;
+                let counter = IssueCounter {
+                    number: 0,
+                    cold_vkey: vk.to_bytes(),
+                };
 
-                let counter = serde_json::json!({
-                    "type": "NodeOperationalCertificateIssueCounter",
-                    "description": "Next certificate issue number: 0",
-                    "cborHex": hex::encode(&counter_cbor)
-                });
-
-                std::fs::write(
+                super::secret_file::write_key(
                     &cold_signing_key_file,
                     serde_json::to_string_pretty(&sk_env)?,
                 )?;
@@ -180,10 +178,7 @@ impl StakePoolCmd {
                     &cold_verification_key_file,
                     serde_json::to_string_pretty(&vk_env)?,
                 )?;
-                std::fs::write(
-                    &operational_certificate_counter_file,
-                    serde_json::to_string_pretty(&counter)?,
-                )?;
+                counter.write(&operational_certificate_counter_file)?;
 
                 println!("Pool cold keys generated.");
                 Ok(())
@@ -191,16 +186,7 @@ impl StakePoolCmd {
             StakePoolSubcommand::Id {
                 cold_verification_key_file,
             } => {
-                let content = std::fs::read_to_string(&cold_verification_key_file)?;
-                let env: serde_json::Value = serde_json::from_str(&content)?;
-                let cbor_hex = env["cborHex"].as_str().unwrap_or("");
-                let cbor_bytes = hex::decode(cbor_hex)?;
-                let key_bytes = if cbor_bytes.len() > 2 {
-                    &cbor_bytes[2..]
-                } else {
-                    &cbor_bytes
-                };
-                let hash = dugite_primitives::hash::blake2b_224(key_bytes);
+                let hash = key_file::POOL.read_hash(&cold_verification_key_file)?;
                 let pool_id =
                     bech32::encode::<bech32::Bech32>(bech32::Hrp::parse("pool")?, hash.as_bytes())?;
                 println!("{pool_id}");
@@ -224,7 +210,10 @@ impl StakePoolCmd {
                     "cborHex": hex::encode(simple_cbor_wrap(&kp.public_key))
                 });
 
-                std::fs::write(&signing_key_file, serde_json::to_string_pretty(&sk_env)?)?;
+                super::secret_file::write_node_key(
+                    &signing_key_file,
+                    serde_json::to_string_pretty(&sk_env)?,
+                )?;
                 std::fs::write(
                     &verification_key_file,
                     serde_json::to_string_pretty(&vk_env)?,
@@ -258,7 +247,10 @@ impl StakePoolCmd {
                     "cborHex": hex::encode(simple_cbor_wrap(&pk_bytes))
                 });
 
-                std::fs::write(&signing_key_file, serde_json::to_string_pretty(&sk_env)?)?;
+                super::secret_file::write_node_key(
+                    &signing_key_file,
+                    serde_json::to_string_pretty(&sk_env)?,
+                )?;
                 std::fs::write(
                     &verification_key_file,
                     serde_json::to_string_pretty(&vk_env)?,
@@ -285,7 +277,9 @@ impl StakePoolCmd {
                 epoch,
                 out_file,
             } => {
-                let pool_hash = load_vkey_hash(&cold_verification_key_file)?;
+                let pool_hash = key_file::POOL
+                    .read_hash(&cold_verification_key_file)?
+                    .to_vec();
 
                 // PoolRetirement (cert type 4) = [4, pool_hash, epoch]
                 let mut cert_cbor = Vec::new();
@@ -326,54 +320,33 @@ impl StakePoolCmd {
                 out_file,
             } => {
                 // Read pool operator (cold) vkey
-                let cold_vk = load_vkey_hash(&cold_verification_key_file)?;
+                let cold_vk = key_file::POOL
+                    .read_hash(&cold_verification_key_file)?
+                    .to_vec();
                 // Read VRF vkey (blake2b-256 hash, 32 bytes — not blake2b-224)
-                let vrf_vk = load_vrf_vkey_hash(&vrf_verification_key_file)?;
+                let vrf_vk = blake2b_256(&key_file::VRF.read(&vrf_verification_key_file)?).to_vec();
                 // Read reward account key
-                let reward_vk = load_vkey_hash(&reward_account_verification_key_file)?;
+                let reward_vk = key_file::STAKE
+                    .read_hash(&reward_account_verification_key_file)?
+                    .to_vec();
                 // Read pool owner keys
                 let owners: Vec<Vec<u8>> = pool_owner_verification_key_file
                     .iter()
-                    .map(|f| load_vkey_hash(f).map(|h| h.to_vec()))
+                    .map(|f| Ok::<_, anyhow::Error>(key_file::STAKE.read_hash(f)?.to_vec()))
                     .collect::<Result<_>>()?;
 
-                // Convert margin to rational (find close fraction)
-                let margin_num = (margin * 1_000_000.0) as u64;
-                let margin_den = 1_000_000u64;
-
-                // Build relay list
                 let mut relays: Vec<RelaySpec> = Vec::new();
-                for ipv4_str in &pool_relay_ipv4 {
-                    let parts: Vec<&str> = ipv4_str.rsplitn(2, ':').collect();
-                    let (port, ip) = if parts.len() == 2 {
-                        (parts[0].parse::<u16>().unwrap_or(3001), parts[1])
-                    } else {
-                        (3001, ipv4_str.as_str())
-                    };
-                    let octets: Vec<u8> = ip.split('.').filter_map(|s| s.parse().ok()).collect();
-                    if octets.len() == 4 {
-                        relays.push(RelaySpec::SingleHostAddr {
-                            port,
-                            ipv4: [octets[0], octets[1], octets[2], octets[3]],
-                        });
-                    }
-                }
-                for dns_str in &single_host_pool_relay {
-                    let parts: Vec<&str> = dns_str.rsplitn(2, ':').collect();
-                    let (port, host) = if parts.len() == 2 {
-                        (parts[0].parse::<u16>().unwrap_or(3001), parts[1])
-                    } else {
-                        (3001, dns_str.as_str())
-                    };
-                    relays.push(RelaySpec::SingleHostName {
+                for (address, port) in pool_relay_ipv4 {
+                    relays.push(RelaySpec::SingleHostAddr {
                         port,
-                        dns_name: host.to_string(),
+                        ipv4: address.octets(),
                     });
                 }
-                for dns_name in &multi_host_pool_relay {
-                    relays.push(RelaySpec::MultiHostName {
-                        dns_name: dns_name.clone(),
-                    });
+                for (dns_name, port) in single_host_pool_relay {
+                    relays.push(RelaySpec::SingleHostName { port, dns_name });
+                }
+                for dns_name in multi_host_pool_relay {
+                    relays.push(RelaySpec::MultiHostName { dns_name });
                 }
 
                 // Build registration certificate CBOR
@@ -391,8 +364,8 @@ impl StakePoolCmd {
                 // margin as tag 30 [num, den]
                 enc.tag(minicbor::data::Tag::new(30))?;
                 enc.array(2)?;
-                enc.u64(margin_num)?;
-                enc.u64(margin_den)?;
+                enc.u64(margin.numerator)?;
+                enc.u64(margin.denominator)?;
                 // reward account: e0 = testnet, e1 = mainnet
                 let network_byte = if testnet { 0xe0u8 } else { 0xe1u8 };
                 let mut reward_account = vec![network_byte];
@@ -410,11 +383,10 @@ impl StakePoolCmd {
                 }
                 // pool metadata
                 match (&metadata_url, &metadata_hash) {
-                    (Some(url), Some(hash_hex)) => {
-                        let hash_bytes = hex::decode(hash_hex)?;
+                    (Some(url), Some(hash)) => {
                         enc.array(2)?;
                         enc.str(url)?;
-                        enc.bytes(&hash_bytes)?;
+                        enc.bytes(hash)?;
                     }
                     _ => {
                         enc.null()?;
@@ -483,41 +455,6 @@ fn encode_relay(enc: &mut minicbor::Encoder<&mut Vec<u8>>, relay: &RelaySpec) ->
         }
     }
     Ok(())
-}
-
-/// Load a verification key file and return the blake2b-224 hash of the raw key bytes
-fn load_vkey_hash(path: &PathBuf) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex)?;
-    let key_bytes = if cbor_bytes.len() > 2 {
-        &cbor_bytes[2..]
-    } else {
-        &cbor_bytes
-    };
-    let hash = dugite_primitives::hash::blake2b_224(key_bytes);
-    Ok(hash.as_bytes().to_vec())
-}
-
-/// Load a VRF verification key file and return the blake2b-256 hash (32 bytes).
-/// VRF keyhash in pool registration uses Hash<32>, not Hash<28>.
-fn load_vrf_vkey_hash(path: &PathBuf) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex)?;
-    let key_bytes = if cbor_bytes.len() > 2 {
-        &cbor_bytes[2..]
-    } else {
-        &cbor_bytes
-    };
-    let hash = dugite_primitives::hash::blake2b_256(key_bytes);
-    Ok(hash.as_bytes().to_vec())
 }
 
 #[cfg(test)]
@@ -618,61 +555,6 @@ mod tests {
         assert_eq!(dec.array().unwrap(), Some(2));
         assert_eq!(dec.u32().unwrap(), 2);
         assert_eq!(dec.str().unwrap(), "_cardano._tcp.example.com");
-    }
-
-    // ── load_vkey_hash ───────────────────────────────────────────────────────
-
-    #[test]
-    fn test_load_vkey_hash_roundtrip() {
-        use std::path::PathBuf;
-
-        let dir = tempfile::tempdir().unwrap();
-        let vk_path = dir.path().join("test.vkey");
-
-        // Generate a fresh Ed25519 key, wrap in a text envelope
-        let sk = dugite_crypto::keys::PaymentSigningKey::generate();
-        let vk = sk.verification_key();
-        let raw_vk_bytes = vk.to_bytes();
-
-        // Wrap key bytes with simple_cbor_wrap, as the real commands do
-        let cbor_hex = hex::encode(simple_cbor_wrap(&raw_vk_bytes));
-        let env = serde_json::json!({
-            "type": "StakePoolVerificationKey_ed25519",
-            "description": "test",
-            "cborHex": cbor_hex
-        });
-        std::fs::write(&vk_path, serde_json::to_string_pretty(&env).unwrap()).unwrap();
-
-        let hash = load_vkey_hash(&PathBuf::from(&vk_path)).unwrap();
-
-        // Hash must be 28 bytes (Blake2b-224)
-        assert_eq!(hash.len(), 28, "pool ID hash must be 28 bytes");
-
-        // Loading a second time must produce the same hash (deterministic)
-        let hash2 = load_vkey_hash(&PathBuf::from(&vk_path)).unwrap();
-        assert_eq!(hash, hash2, "repeated load must yield same hash");
-    }
-
-    // ── load_vrf_vkey_hash ───────────────────────────────────────────────────
-
-    #[test]
-    fn test_load_vrf_vkey_hash_is_32_bytes() {
-        use std::path::PathBuf;
-
-        let dir = tempfile::tempdir().unwrap();
-        let vk_path = dir.path().join("vrf.vkey");
-
-        let kp = dugite_crypto::vrf::generate_vrf_keypair();
-        let cbor_hex = hex::encode(simple_cbor_wrap(&kp.public_key));
-        let env = serde_json::json!({
-            "type": "VrfVerificationKey_PraosVRF",
-            "description": "VRF Verification Key",
-            "cborHex": cbor_hex
-        });
-        std::fs::write(&vk_path, serde_json::to_string_pretty(&env).unwrap()).unwrap();
-
-        let hash = load_vrf_vkey_hash(&PathBuf::from(&vk_path)).unwrap();
-        assert_eq!(hash.len(), 32, "VRF keyhash in pool cert must be 32 bytes");
     }
 
     // ── pool registration certificate: CBOR structure ───────────────────────

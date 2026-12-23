@@ -130,17 +130,28 @@ dugite-cli query stake-address-info \
   --testnet-magic 2
 ```
 
-Output:
+The address may belong to a key (`stake1u...`, `stake_test1u...`) or to a script (`stake17...`,
+`stake_test17...`). The output is cardano-cli's; `--output-yaml` and `--out-file` work as
+they do there:
 
 ```json
 [
-  {
-    "address": "stake_test1uz...",
-    "delegation": "pool1abc...",
-    "rewardAccountBalance": 5234000
-  }
+    {
+        "address": "stake_test1uz...",
+        "govActionDeposits": {},
+        "rewardAccountBalance": 5234000,
+        "stakeDelegation": {
+            "stakePoolBech32": "pool1...",
+            "stakePoolHex": "44..."
+        },
+        "stakeRegistrationDeposit": 2000000,
+        "voteDelegation": "alwaysAbstain"
+    }
 ]
 ```
+
+`[]` means that the address is not registered. An address that is not a stake address, or that
+belongs to another network than the one given, is refused with exit code 1.
 
 ## Stake Pools
 
@@ -444,8 +455,9 @@ dugite-cli query kes-period-info \
   --op-cert-file opcert.cert
 ```
 
-The output is cardano-cli's: a verdict on the KES period and one on the counter, then JSON.
-`--out-file` writes the JSON to a file; the verdict still goes to stdout.
+The output is cardano-cli's: a verdict on the KES period and one on the counter, then JSON,
+or YAML with `--output-yaml`. `--out-file` writes the JSON or YAML to a file; the verdict still
+goes to stdout.
 
 ```
 ✓ Operational certificate's KES period is within the correct KES period interval
@@ -468,6 +480,9 @@ A certificate is valid from `qKesStartKesInterval` up to, but not including,
 The certificate's counter must equal the node's or be one higher; the node's is `null` until
 the pool's first block. The exit code is 0 in all these cases, as in cardano-cli: read the
 verdict, not the exit code.
+
+The verdict is relative to the node's tip: a node that is still syncing can show an expired
+certificate as valid. The KES signing key on disk is not compared with the certificate.
 
 ## Leadership Schedule
 
@@ -554,6 +569,7 @@ dugite-cli query protocol-state \
 | Flag | Description |
 |------|-------------|
 | `--output-json` | JSON, as cardano-cli prints it (default) |
+| `--output-yaml` | The same as YAML |
 | `--output-cbor-hex` | The state's CBOR, base16 |
 | `--output-cbor-bin` | The state's CBOR |
 | `--out-file` | Optional output file. Default is stdout |

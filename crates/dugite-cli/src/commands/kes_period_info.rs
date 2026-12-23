@@ -2,7 +2,7 @@
 //! (`runQueryKesPeriodInfoCmd`, `EraBased/Query/Run.hs` L348 on; the JSON is
 //! `QueryKesPeriodInfoOutput`, `Type/Output.hs` L35-98).
 //!
-//! The verdict is text and JSON only: cardano-cli exits 0 for an expired certificate or a
+//! The verdict is in the output only: cardano-cli exits 0 for an expired certificate or a
 //! counter the chain refuses, and so does this command.
 
 use std::collections::BTreeMap;
@@ -179,12 +179,14 @@ pub(super) fn kes_period_info(
         Interval::Expired
     };
 
+    // `opCertNodeAndOnDiskCounters`, its guards in their order: with the node at 2^64 - 1 the sum
+    // is 0, and an equal counter is "too far ahead".
     let counter = match counters.get(&cert.pool_id) {
         None => Counter::NoBlocksYet,
         Some(&node) if cert.counter < node => Counter::Behind(node),
-        Some(&node) if cert.counter == node => Counter::Equal(node),
-        Some(&node) if cert.counter - node == 1 => Counter::AheadByOne(node),
-        Some(&node) => Counter::TooFarAhead(node),
+        Some(&node) if cert.counter > node.wrapping_add(1) => Counter::TooFarAhead(node),
+        Some(&node) if cert.counter == node.wrapping_add(1) => Counter::AheadByOne(node),
+        Some(&node) => Counter::Equal(node),
     };
 
     Ok(KesPeriodInfo {
@@ -261,45 +263,33 @@ impl KesPeriodInfo {
         format!("{interval}\n{counter}\n")
     }
 
-    /// `Json.encodeJson`: aeson-pretty, 4 spaces, sorted keys, no final newline.
-    pub(super) fn render_json(&self) -> String {
-        let null = || "null".to_string();
+    /// `QueryKesPeriodInfoOutput`'s `ToJSON`.
+    pub(super) fn to_json(&self) -> serde_json::Value {
         let (remaining, expiry) = match &self.interval {
             Interval::Within {
                 slots_till_expiry,
                 expiry,
-            } => (
-                slots_till_expiry.to_string(),
-                expiry.as_ref().map_or_else(null, |t| format!("\"{t}\"")),
-            ),
-            Interval::InTheFuture | Interval::Expired => (null(), null()),
+            } => (Some(*slots_till_expiry), expiry.as_deref()),
+            Interval::InTheFuture | Interval::Expired => (None, None),
         };
         let node = match self.counter {
             Counter::Equal(n)
             | Counter::AheadByOne(n)
             | Counter::TooFarAhead(n)
-            | Counter::Behind(n) => n.to_string(),
-            Counter::NoBlocksYet => null(),
+            | Counter::Behind(n) => Some(n),
+            Counter::NoBlocksYet => None,
         };
-        let fields = [
-            ("qKesCurrentKesPeriod", self.current_period.to_string()),
-            ("qKesEndKesInterval", self.end_period.to_string()),
-            ("qKesKesKeyExpiry", expiry),
-            ("qKesMaxKESEvolutions", self.max_kes_evolutions.to_string()),
-            ("qKesNodeStateOperationalCertificateNumber", node),
-            (
-                "qKesOnDiskOperationalCertificateNumber",
-                self.on_disk.to_string(),
-            ),
-            ("qKesRemainingSlotsInKesPeriod", remaining),
-            (
-                "qKesSlotsPerKesPeriod",
-                self.slots_per_kes_period.to_string(),
-            ),
-            ("qKesStartKesInterval", self.start_period.to_string()),
-        ]
-        .map(|(key, value)| format!("    \"{key}\": {value}"));
-        format!("{{\n{}\n}}", fields.join(",\n"))
+        serde_json::json!({
+            "qKesCurrentKesPeriod": self.current_period,
+            "qKesEndKesInterval": self.end_period,
+            "qKesKesKeyExpiry": expiry,
+            "qKesMaxKESEvolutions": self.max_kes_evolutions,
+            "qKesNodeStateOperationalCertificateNumber": node,
+            "qKesOnDiskOperationalCertificateNumber": self.on_disk,
+            "qKesRemainingSlotsInKesPeriod": remaining,
+            "qKesSlotsPerKesPeriod": self.slots_per_kes_period,
+            "qKesStartKesInterval": self.start_period,
+        })
     }
 }
 
