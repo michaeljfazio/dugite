@@ -255,6 +255,24 @@ async fn a_tx_judged_before_a_block_that_spends_its_input_does_not_outlive_the_s
     );
 }
 
+/// The sync after a block copies no pooled output that no pooled tx names. It used to copy all
+/// of them after every block, for a re-decode that only a hard fork needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_sync_after_a_block_does_not_copy_the_pooled_outputs() {
+    let mut h = Harness::new_with(PV, 40, lsm_storage()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    fund(&h, &[0x51, 0x52]).await;
+    let pool = h.node.mempool.clone();
+    for tag in [0x51, 0x52] {
+        let tx = signed_spend(&spender(), input(tag), 10_000_000);
+        pool.add_tx(tx.hash, tx, 600).expect("pooled");
+    }
+    let before = pool.virtual_outputs_copied();
+    super::startup_replay_tests::extend(&mut h, tip.0 + 1, 2, tip.1).await;
+    assert_eq!(pool.len(), 2, "both txs stay");
+    assert_eq!(pool.virtual_outputs_copied() - before, 0, "outputs copied");
+}
+
 /// Make the node (at PV 9) forge, and pool two txs whose block its own ledger refuses: one
 /// whose script fails, which the pool wrongly believes in, and a good one. Returns their hashes.
 pub(super) async fn pool_a_refused_block(h: &mut Harness) -> (Hash32, Hash32) {

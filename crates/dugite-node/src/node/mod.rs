@@ -11791,9 +11791,10 @@ impl Node {
                 let history = self.era_history.read().await;
                 forge_snapshot::with_horizon(ls.slot_config, &history, &ls.tip.point)
             };
-            let virtual_utxos = self.mempool.virtual_utxo_snapshot();
-            let utxo_view =
-                dugite_ledger::utxo::CompositeUtxoView::new(&ls.utxo.utxo_set, virtual_utxos);
+            let utxo_view = forge_snapshot::LivePoolView {
+                on_chain: &ls.utxo.utxo_set,
+                pool: &self.mempool,
+            };
             let ctx = ls.mempool_validation_context();
             // After a hard fork the pooled txs are re-decoded in the new era (a tx its decoder
             // refuses is evicted), so the era every `GenTxId` is announced under is one each tx
