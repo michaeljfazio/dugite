@@ -104,8 +104,9 @@ fn too_old(error: &ConsensusError) -> Option<String> {
     };
     Some(format!(
         "This node is too old for the block: the chain is at protocol version {chain_pv}, and \
-         this version of the node supports up to {node_max_pv}. Upgrade the node. The block is \
-         not judged invalid; it is removed from the store and fetched again after the upgrade."
+         this version of the node supports up to {node_max_pv}. Upgrade the node. Until then it \
+         refuses the block and disconnects from peers that build on it. The block may be \
+         valid: it is removed from the store and fetched again after the upgrade."
     ))
 }
 
@@ -280,6 +281,7 @@ mod tests {
     use crate::node::startup_replay_tests::copy_crash_image;
 
     /// A node that is too old asks for an upgrade and does not call the block invalid.
+    /// The message says what it does with the block until then.
     #[test]
     fn an_obsolete_node_asks_for_an_upgrade() {
         let error = dugite_consensus::ConsensusError::ObsoleteNode {
@@ -292,7 +294,8 @@ mod tests {
             "version 12",
             "up to 11",
             "Upgrade the node",
-            "not judged invalid",
+            "disconnects from peers",
+            "may be valid",
         ] {
             assert!(message.contains(part), "{part}: {message}");
         }
