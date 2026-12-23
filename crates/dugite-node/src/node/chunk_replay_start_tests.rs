@@ -260,6 +260,7 @@ async fn start_at_the_ebb(immutable: usize) -> (Point, Point, tempfile::TempDir,
     *node.ledger_state.write().await = mainnet_ledger_at(at(1), blocks[1].block_number().0);
     // As `Node::new` leaves it: the replay reads the ledger's slot from the published view.
     node.publish_view_now().await;
+    node.reanchor_ledger_seq("test").await;
 
     let (_running, shutdown) = watch::channel(false);
     node.replay_ledger_from_storage(shutdown.clone()).await;
@@ -281,15 +282,79 @@ async fn a_start_at_an_ebb_applies_the_final_block_in_its_slot() {
 }
 
 /// The same with that block in the VolatileDB: nothing has judged it, so it must not
-/// stay selected above the ledger. It stays stored, for the reselection.
+/// stay selected above the ledger. It stays stored, and the reselection validates and
+/// applies it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_start_at_an_ebb_takes_back_the_volatile_block_in_its_slot() {
     let blocks = mainnet_boundary();
     let (ebb, main) = (decode(&blocks[1]), decode(&blocks[2]));
-    let (ledger, chain, _dir, node) = start_at_the_ebb(2).await;
+    let (ledger, chain, _dir, mut node) = start_at_the_ebb(2).await;
     assert_eq!(ledger, Point::Specific(ebb.slot(), *ebb.hash()));
     assert_eq!(chain, ledger, "the selection ends at the ledger's tip");
     assert!(node.chain_db.read().await.has_block(main.hash()));
+
+    node.reprocess_stored_blocks().await;
+
+    let best = Point::Specific(main.slot(), *main.hash());
+    assert_eq!(node.ledger_state.read().await.tip.point, best);
+    assert_eq!(node.chain_db.read().await.get_tip().point, best);
+}
+
+/// The ledger at that volatile block already, one ahead of an ImmutableDB that ends at the
+/// EBB in the same slot: it is on the chain, and nothing is to be caught up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_ledger_one_block_after_a_final_ebb_is_not_halted() {
+    let main = decode(&mainnet_boundary()[2]);
+    let best = Point::Specific(main.slot(), *main.hash());
+    let (_, _, _dir, mut node) = start_at_the_ebb(2).await;
+    node.reprocess_stored_blocks().await;
+    assert_eq!(node.ledger_state.read().await.tip.point, best, "control");
+
+    let (_running, shutdown) = watch::channel(false);
+    node.settle_chain_db_with_ledger(&shutdown).await;
+
+    assert_eq!(node.ledger_halted(), None);
+    assert_eq!(node.ledger_state.read().await.tip.point, best);
+    assert_eq!(node.chain_db.read().await.get_tip().point, best);
+}
+
+/// A ledger at the origin under a selected chain that is one block in slot 0, number 0:
+/// slot and number are the origin's too. The block is taken back like any other that
+/// nothing has judged, and the reselection applies it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_at_the_origin_takes_back_a_block_in_slot_0() {
+    let raw = &preprod_byron_era()[0];
+    let ebb = decode(raw);
+    assert_eq!((ebb.slot(), ebb.block_number()), (SlotNo(0), BlockNo(0)));
+    let mut h = super::block_no_tests::preprod_harness().await;
+    h.node.reanchor_ledger_seq("test").await;
+    h.node
+        .chain_db
+        .write()
+        .await
+        .add_block(
+            *ebb.hash(),
+            ebb.slot(),
+            ebb.block_number(),
+            *ebb.prev_hash(),
+            raw.clone(),
+        )
+        .expect("store");
+    let best = Point::Specific(ebb.slot(), *ebb.hash());
+    assert_eq!(h.chain_db_tip_point().await, best, "control: selected");
+    assert_eq!(h.ledger_tip_point().await, Point::Origin, "control");
+
+    let (_running, shutdown) = watch::channel(false);
+    h.node.settle_chain_db_with_ledger(&shutdown).await;
+
+    assert_eq!(h.node.ledger_halted(), None);
+    assert_eq!(h.chain_db_tip_point().await, Point::Origin);
+    assert!(h.node.chain_db.read().await.has_block(ebb.hash()));
+
+    h.node.reprocess_stored_blocks().await;
+
+    assert_eq!(h.ledger_tip_point().await, best);
+    assert_eq!(h.chain_db_tip_point().await, best);
 }
 
 /// (c) A block that does not apply halts the replay instead of a warning and going

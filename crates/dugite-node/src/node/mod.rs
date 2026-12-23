@@ -4470,7 +4470,16 @@ impl Node {
     pub(crate) async fn settle_chain_db_with_ledger(&self, shutdown_rx: &watch::Receiver<bool>) {
         let ledger_point = self.ledger_state.read().await.tip.point.clone();
         let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
-        let imm_point = self.chain_db.read().await.get_immutable_tip_point();
+        let (imm_point, ledger_parent) = {
+            let db = self.chain_db.read().await;
+            let link = ledger_point
+                .hash()
+                .and_then(|h| db.get_volatile_block_link(h));
+            (
+                db.get_immutable_tip_point(),
+                link.map(|(_, _, parent)| parent),
+            )
+        };
         let imm_slot = imm_point
             .as_ref()
             .and_then(|p| p.slot())
@@ -4479,9 +4488,14 @@ impl Node {
 
         // Behind the ImmutableDB tip by slot, or AT its slot on another block (a
         // Byron EBB shares its slot with the first main block of the epoch): both
-        // leave the ledger off the final chain.
+        // leave the ledger off the final chain. Not so when that other block is the
+        // stored child of the ImmutableDB tip, an EBB: then the ledger is one ahead.
+        // The VolatileDB is that short only after it was damaged or lost.
         let off_immutable_tip = imm_point.as_ref().is_some_and(|imm| {
-            ledger_slot < imm_slot || (ledger_slot == imm_slot && ledger_point.hash() != imm.hash())
+            ledger_slot < imm_slot
+                || (ledger_slot == imm_slot
+                    && ledger_point.hash() != imm.hash()
+                    && ledger_parent.as_ref() != imm.hash())
         });
         if let Some(imm_point) = imm_point.as_ref().filter(|_| off_immutable_tip) {
             warn!(
@@ -4590,16 +4604,14 @@ impl Node {
             }
         }
 
-        let ledger_tip = self.ledger_state.read().await.tip.clone();
-        let ledger_point = ledger_tip.point.clone();
+        let ledger_point = self.ledger_state.read().await.tip.point.clone();
         let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
-        let chain_tip = self.chain_db.read().await.get_tip();
-        let chain_slot = chain_tip.point.slot().map(|s| s.0).unwrap_or(0);
-        // With the ledger at a Byron boundary block, the block after it can have the same
-        // slot. Its number is higher: a boundary block has its predecessor's.
-        let ahead_in_the_same_slot =
-            chain_slot == ledger_slot && chain_tip.block_number > ledger_tip.block_number;
-        if chain_slot > ledger_slot || ahead_in_the_same_slot {
+        let chain_point = self.chain_db.read().await.get_tip().point;
+        let chain_slot = chain_point.slot().map(|s| s.0).unwrap_or(0);
+        // In one slot, two tips can differ: a Byron boundary block and the block after it,
+        // or the origin and a block in slot 0, which has the origin's number too. The chain
+        // is ahead if the ledger's tip is on it, which is asked below.
+        if chain_slot > ledger_slot || (chain_slot == ledger_slot && chain_point != ledger_point) {
             let mut db = self.chain_db.write().await;
             // `rollback_to_point` falls back by slot: only cut when the ledger's
             // own block is on the selected chain, else it would cut to some other
