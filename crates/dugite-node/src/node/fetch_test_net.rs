@@ -220,7 +220,6 @@ impl Net {
             Arc::new(RwLock::new(ledger)),
             registry.clone(),
             K,
-            false,
         );
         let (fetched_tx, fetched) = mpsc::channel(1_000);
         set_fetched_blocks_tx(&mut lc, fetched_tx);

@@ -329,6 +329,40 @@ impl PeerChainState {
     }
 }
 
+/// The state of a peer in the registry for as long as its ChainSync client runs.
+///
+/// A client whose connection has died ends a little after the connection is removed,
+/// and the peer's next client may have started by then. So only the client's own
+/// state is removed.
+pub struct Registration {
+    registry: Arc<PeerStateRegistry>,
+    addr: SocketAddr,
+    pub state: Arc<PeerChainState>,
+}
+
+impl Registration {
+    /// With no intersection yet.
+    pub fn new(registry: &Arc<PeerStateRegistry>, addr: SocketAddr) -> Self {
+        Self {
+            registry: registry.clone(),
+            addr,
+            state: registry.register(addr, FragAnchor::Origin),
+        }
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        let mut peers = self.registry.peers.write().expect("registry lock");
+        if peers
+            .get(&self.addr)
+            .is_some_and(|state| Arc::ptr_eq(state, &self.state))
+        {
+            peers.remove(&self.addr);
+        }
+    }
+}
+
 /// Registry of all connected peers' ChainSync states (Haskell
 /// `ChainSyncClientHandleCollection`'s map half).
 #[derive(Debug, Default)]
@@ -501,6 +535,19 @@ mod tests {
         assert!(!st.reanchor_to_immutable_tip(102, &h(0x55)));
         // Fragment untouched.
         assert_eq!(st.fragment_snapshot().len(), 1);
+    }
+
+    /// The old client of a peer ends after its new one has started.
+    #[test]
+    fn a_late_end_leaves_the_state_of_the_next_client() {
+        let reg = PeerStateRegistry::new();
+        let old = Registration::new(&reg, addr(1));
+        let new = Registration::new(&reg, addr(1));
+        drop(old);
+        let kept = reg.get(&addr(1)).expect("the new client's state");
+        assert!(Arc::ptr_eq(&kept, &new.state));
+        drop(new);
+        assert!(reg.get(&addr(1)).is_none());
     }
 
     #[test]

@@ -261,7 +261,6 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     lc.byron_epoch_length = h.node.byron_epoch_length;
     lc.security_param = K;
     lc.active_slots_coeff = (1, 2);
-    lc.loe_enabled = true;
     let (failure_tx, mut failures) = mpsc::channel(8);
     lc.peer_failure_tx = failure_tx;
 

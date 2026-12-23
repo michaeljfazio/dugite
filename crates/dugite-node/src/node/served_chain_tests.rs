@@ -81,9 +81,10 @@ impl ChainSyncPeer {
         chainsync::decode_message(&self.peer.recv().await).unwrap()
     }
 
-    /// Intersects at `at`, and returns the tip the server names.
+    /// Intersects at `at`, and returns the tip the server names. The first answer
+    /// after it is a rollback to `at`.
     async fn intersect(&mut self, at: Point) -> (u64, [u8; 32], u64) {
-        match self
+        let tip = match self
             .ask(ChainSyncMessage::MsgFindIntersect(vec![at.clone()]))
             .await
         {
@@ -97,7 +98,12 @@ impl ChainSyncPeer {
                 (tip_slot, tip_hash, tip_block_number)
             }
             other => panic!("no intersection at {at:?}: {other:?}"),
+        };
+        match self.ask(ChainSyncMessage::MsgRequestNext).await {
+            ChainSyncMessage::MsgRollBackward { point, .. } => assert_eq!(point, at),
+            other => panic!("no rollback to {at:?}: {other:?}"),
         }
+        tip
     }
 
     async fn next_header(&mut self) -> Vec<u8> {
