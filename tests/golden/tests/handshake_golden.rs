@@ -16,10 +16,7 @@
 //!     handshake/test-data/` (already covered in `cbor_golden.rs`).
 //!   - dugite production encoders in `dugite-network::handshake::{n2n, n2c}`.
 
-use dugite_network::handshake::n2c::{
-    encode_n2c_version, is_n2c_version, N2CVersionData, N2C_V16, N2C_V17, N2C_V18, N2C_V19,
-    N2C_V20, N2C_V21, N2C_V22, N2C_V23,
-};
+use dugite_network::handshake::n2c::{encode_n2c_version, is_n2c_version, N2CVersionData, N2C_V23};
 use dugite_network::handshake::n2n::{N2NVersionData, N2N_V14, N2N_V15};
 use minicbor::Encoder;
 
@@ -125,19 +122,18 @@ fn golden_n2n_refuse_version_mismatch() {
 #[test]
 fn golden_n2c_bit15_encoding_all_versions() {
     // The N2C wire version is bit-15 OR'd against the logical version.
+    // The codec writes any version; the node offers 23 only.
     // V16 -> 0x8010 = 32784
     // V23 -> 0x8017 = 32791
-    assert_eq!(encode_n2c_version(N2C_V16), 0x8010);
-    assert_eq!(encode_n2c_version(N2C_V17), 0x8011);
-    assert_eq!(encode_n2c_version(N2C_V18), 0x8012);
-    assert_eq!(encode_n2c_version(N2C_V19), 0x8013);
-    assert_eq!(encode_n2c_version(N2C_V20), 0x8014);
-    assert_eq!(encode_n2c_version(N2C_V21), 0x8015);
-    assert_eq!(encode_n2c_version(N2C_V22), 0x8016);
+    assert_eq!(encode_n2c_version(16), 0x8010);
+    assert_eq!(encode_n2c_version(17), 0x8011);
+    assert_eq!(encode_n2c_version(18), 0x8012);
+    assert_eq!(encode_n2c_version(19), 0x8013);
+    assert_eq!(encode_n2c_version(20), 0x8014);
+    assert_eq!(encode_n2c_version(21), 0x8015);
+    assert_eq!(encode_n2c_version(22), 0x8016);
     assert_eq!(encode_n2c_version(N2C_V23), 0x8017);
-    for v in [
-        N2C_V16, N2C_V17, N2C_V18, N2C_V19, N2C_V20, N2C_V21, N2C_V22, N2C_V23,
-    ] {
+    for v in [16, 17, 18, 19, 20, 21, 22, N2C_V23] {
         assert!(is_n2c_version(encode_n2c_version(v)));
     }
 }
@@ -175,9 +171,7 @@ fn golden_n2c_propose_versions_v16_through_v22() {
     let mut enc = Encoder::new(&mut buf);
     enc.array(2).unwrap();
     enc.u64(0).unwrap();
-    let versions = [
-        N2C_V16, N2C_V17, N2C_V18, N2C_V19, N2C_V20, N2C_V21, N2C_V22,
-    ];
+    let versions = [16, 17, 18, 19, 20, 21, 22];
     enc.map(versions.len() as u64).unwrap();
     for v in versions {
         enc.u32(encode_n2c_version(v) as u32).unwrap();
@@ -204,7 +198,7 @@ fn golden_n2c_accept_version_v22() {
     let mut enc = Encoder::new(&mut buf);
     enc.array(3).unwrap();
     enc.u64(1).unwrap();
-    enc.u32(encode_n2c_version(N2C_V22) as u32).unwrap();
+    enc.u32(encode_n2c_version(22) as u32).unwrap();
     data.encode(&mut enc);
     // 0x83 01 19 8016 82 02 F4
     assert_eq!(buf, h("8301198016 8202f4".replace(' ', "").as_str()));

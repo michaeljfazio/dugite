@@ -25,7 +25,6 @@
 //! - `MAX_INTERSECT_POINTS` (B19, ChainSync intersect) — `mod.rs`
 //! - `MAX_INFLIGHT` (B2, TxSubmission2) — `txsubmission/mod.rs`
 //! - `MAX_SHARED_ADDRS` (PeerSharing) — `peersharing/mod.rs`
-//! - `MAX_HANDSHAKE_VERSIONS` (A-003, Handshake) — `handshake/mod.rs`
 //!
 //! This module exists so that NEW decoders can reach for `bounded_capacity`
 //! by default instead of `with_capacity(declared_len as usize)`.

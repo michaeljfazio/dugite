@@ -85,15 +85,21 @@ const MSG_REFUSE: u64 = 2;
 /// MsgQueryReply tag (server → client, query mode only).
 const MSG_QUERY_REPLY: u64 = 3;
 
-/// Maximum number of version entries accepted in a `MsgProposeVersions` map.
-///
-/// A peer can send a CBOR map header advertising `2^63` entries, causing the
-/// decode loop to run for billions of iterations, pegging a CPU core for the
-/// 10-second handshake window. Haskell's `decodeVersions` is bounded to the
-/// version table size (≤ 16 entries for N2N). We cap at 32 which is above
-/// any real cardano-node version table while rejecting clearly adversarial
-/// inputs early (A-003, security audit 2026-05-19).
-const MAX_HANDSHAKE_VERSIONS: u64 = 32;
+/// The longest handshake message: `maxTransmissionUnit` (ouroboros-network
+/// 2.1.1.0 `Protocol/Handshake/Codec.hs`). The version table in it has no limit
+/// of its own, there or here; this one bounds the work it can cost us.
+const MAX_HANDSHAKE_MESSAGE: usize = 4 * 1440;
+
+/// The peer's handshake message, within the limits `Codec.hs` sets on it.
+async fn receive_message(channel: &mut MuxChannel) -> Result<Vec<u8>, HandshakeError> {
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        channel.recv_at_most(MAX_HANDSHAKE_MESSAGE),
+    )
+    .await
+    .map_err(|_| HandshakeError::Timeout)?
+    .map_err(HandshakeError::from)
+}
 
 /// Run the handshake as the client (initiator) for N2N connections.
 ///
@@ -107,11 +113,7 @@ pub async fn run_n2n_handshake_client(
     let msg = encode_propose_versions_n2n(n2n::N2N_VERSIONS, our_data);
     channel.send(msg).await.map_err(HandshakeError::from)?;
 
-    // Receive response (with timeout to prevent indefinite blocking)
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, channel.recv())
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
-        .map_err(HandshakeError::from)?;
+    let response = receive_message(channel).await?;
 
     let result = decode_handshake_response(&response, our_data)?;
 
@@ -133,11 +135,7 @@ pub async fn run_n2n_handshake_server(
     channel: &mut MuxChannel,
     our_data: &N2NVersionData,
 ) -> Result<HandshakeResult, HandshakeError> {
-    // Receive MsgProposeVersions (with timeout)
-    let proposal = tokio::time::timeout(HANDSHAKE_TIMEOUT, channel.recv())
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
-        .map_err(HandshakeError::from)?;
+    let proposal = receive_message(channel).await?;
 
     let remote_versions = decode_propose_versions_n2n(&proposal)?;
 
@@ -228,11 +226,7 @@ pub async fn run_n2c_handshake_client(
     let msg = encode_propose_versions_n2c(n2c::N2C_VERSIONS, our_data);
     channel.send(msg).await.map_err(HandshakeError::from)?;
 
-    // Receive response (with timeout)
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, channel.recv())
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
-        .map_err(HandshakeError::from)?;
+    let response = receive_message(channel).await?;
 
     // Decode, converting wire versions back to logical
     decode_handshake_response_n2c(&response, our_data)
@@ -243,11 +237,7 @@ pub async fn run_n2c_handshake_server(
     channel: &mut MuxChannel,
     our_data: &N2CVersionData,
 ) -> Result<HandshakeResult, HandshakeError> {
-    // Receive MsgProposeVersions (with timeout)
-    let proposal = tokio::time::timeout(HANDSHAKE_TIMEOUT, channel.recv())
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
-        .map_err(HandshakeError::from)?;
+    let proposal = receive_message(channel).await?;
 
     let remote_versions = decode_propose_versions_n2c(&proposal)?;
 
@@ -358,16 +348,13 @@ pub async fn run_n2c_handshake_server(
 pub async fn query_n2n_versions(
     channel: &mut MuxChannel,
     network_magic: u64,
-) -> Result<Vec<(u16, N2NVersionData)>, HandshakeError> {
+) -> Result<QueriedVersions<N2NVersionData>, HandshakeError> {
     let mut our_data = N2NVersionData::new(network_magic, true, false);
     our_data.query = true;
     let msg = encode_propose_versions_n2n(n2n::N2N_VERSIONS, &our_data);
     channel.send(msg).await.map_err(HandshakeError::from)?;
 
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, channel.recv())
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
-        .map_err(HandshakeError::from)?;
+    let response = receive_message(channel).await?;
 
     decode_query_reply_n2n(&response)
 }
@@ -376,126 +363,49 @@ pub async fn query_n2n_versions(
 pub async fn query_n2c_versions(
     channel: &mut MuxChannel,
     network_magic: u64,
-) -> Result<Vec<(u16, N2CVersionData)>, HandshakeError> {
+) -> Result<QueriedVersions<N2CVersionData>, HandshakeError> {
     let mut our_data = N2CVersionData::new(network_magic);
     our_data.query = true;
     let msg = encode_propose_versions_n2c(n2c::N2C_VERSIONS, &our_data);
     channel.send(msg).await.map_err(HandshakeError::from)?;
 
-    let response = tokio::time::timeout(HANDSHAKE_TIMEOUT, channel.recv())
-        .await
-        .map_err(|_| HandshakeError::Timeout)?
-        .map_err(HandshakeError::from)?;
+    let response = receive_message(channel).await?;
 
     decode_query_reply_n2c(&response)
 }
 
-fn decode_query_reply_n2n(data: &[u8]) -> Result<Vec<(u16, N2NVersionData)>, HandshakeError> {
-    let mut dec = Decoder::new(data);
-    let _ = dec
-        .array()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-    let tag = dec
-        .u64()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
+/// The versions of a queried peer that we know, each with its version data or
+/// the reason why that does not decode (`decodeQueryResult`).
+pub type QueriedVersions<T> = Vec<(u16, Result<T, String>)>;
 
-    if tag == MSG_ACCEPT_VERSION {
-        // Server does not implement query mode; it just accepted the best
-        // common version. Report that single version — see doc comment.
-        let version = dec
-            .u16()
-            .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-        let data = N2NVersionData::decode(&mut dec)
-            .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-        return Ok(vec![(version, data)]);
-    }
-    if tag == MSG_REFUSE {
-        return Err(decode_refuse_reason(&mut dec));
-    }
-    if tag != MSG_QUERY_REPLY {
-        return Err(HandshakeError::DecodeError(format!(
-            "expected MsgQueryReply (tag 3), got {tag}"
-        )));
-    }
-
-    let map_len = dec
-        .map()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?
-        .ok_or_else(|| HandshakeError::DecodeError("indefinite map not supported".to_string()))?;
-    if map_len > MAX_HANDSHAKE_VERSIONS {
-        return Err(HandshakeError::DecodeError(format!(
-            "MsgQueryReply: too many versions ({map_len} > {MAX_HANDSHAKE_VERSIONS})"
-        )));
-    }
-    let mut versions = Vec::new();
-    for _ in 0..map_len {
-        let version = dec
-            .u16()
-            .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-        if n2n::N2N_VERSIONS.contains(&version) {
-            let data = N2NVersionData::decode(&mut dec)
-                .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-            versions.push((version, data));
-        } else {
-            dec.skip()
-                .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-        }
-    }
-    Ok(versions)
+fn decode_query_reply_n2n(data: &[u8]) -> Result<QueriedVersions<N2NVersionData>, HandshakeError> {
+    decode_query_reply(data, known_n2n, N2NVersionData::decode)
 }
 
-fn decode_query_reply_n2c(data: &[u8]) -> Result<Vec<(u16, N2CVersionData)>, HandshakeError> {
+fn decode_query_reply_n2c(data: &[u8]) -> Result<QueriedVersions<N2CVersionData>, HandshakeError> {
+    decode_query_reply(data, known_n2c, N2CVersionData::decode)
+}
+
+fn decode_query_reply<T>(
+    data: &[u8],
+    known: fn(u16) -> Option<u16>,
+    decode: fn(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
+) -> Result<QueriedVersions<T>, HandshakeError> {
     let mut dec = Decoder::new(data);
-    let _ = dec
-        .array()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-    let tag = dec
-        .u64()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-
-    if tag == MSG_ACCEPT_VERSION {
-        let wire_version = dec
-            .u16()
-            .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-        let version = n2c::decode_n2c_version(wire_version);
-        let data = N2CVersionData::decode(&mut dec)
-            .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-        return Ok(vec![(version, data)]);
-    }
-    if tag == MSG_REFUSE {
-        return Err(decode_refuse_reason(&mut dec));
-    }
-    if tag != MSG_QUERY_REPLY {
-        return Err(HandshakeError::DecodeError(format!(
-            "expected MsgQueryReply (tag 3), got {tag}"
-        )));
-    }
-
-    let map_len = dec
-        .map()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?
-        .ok_or_else(|| HandshakeError::DecodeError("indefinite map not supported".to_string()))?;
-    if map_len > MAX_HANDSHAKE_VERSIONS {
-        return Err(HandshakeError::DecodeError(format!(
-            "MsgQueryReply: too many versions ({map_len} > {MAX_HANDSHAKE_VERSIONS})"
-        )));
-    }
-    let mut versions = Vec::new();
-    for _ in 0..map_len {
-        let wire_version = dec
-            .u16()
-            .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-        let logical_version = n2c::decode_n2c_version(wire_version);
-        if n2c::N2C_VERSIONS.contains(&logical_version) {
-            let data = N2CVersionData::decode(&mut dec)
-                .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-            versions.push((logical_version, data));
-        } else {
-            dec.skip()
-                .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
+    match decode_head(&mut dec)? {
+        // Server does not implement query mode; it just accepted the best
+        // common version. Report that single version — see doc comment.
+        (MSG_ACCEPT_VERSION, 3) => {
+            let version = decode_accepted_version(&mut dec, known)?;
+            Ok(vec![(version, decode(&mut dec).map_err(|e| e.to_string()))])
         }
+        (MSG_REFUSE, 2) => Err(decode_refuse_reason(&mut dec)),
+        (MSG_QUERY_REPLY, 2) => {
+            let versions = decode_proposed(&mut dec, known, decode)?;
+            Ok(versions.into_iter().collect())
+        }
+        head => Err(unexpected_message(head)),
     }
-    Ok(versions)
 }
 
 // ─── Encoding helpers ───
@@ -608,9 +518,12 @@ fn encode_accept_version_n2c(version: u16, data: &N2CVersionData) -> Vec<u8> {
 /// Encode MsgRefuse for a VersionMismatch: `[2, [0, [v1, v2, ...]]]`.
 ///
 /// Per CDDL `refuseReasonVersionMismatch = (0, [*versionNumber])`.
-/// The second element is a list of the versions *we* support — not a
-/// `(version, reason_text)` pair as was previously (incorrectly) encoded.
+/// The second element is a list of the versions *we* support, in ascending order
+/// (`Map.keys` in `acceptOrRefuse`) — not a `(version, reason_text)` pair as was
+/// previously (incorrectly) encoded.
 fn encode_refuse_version_mismatch(our_versions: &[u16]) -> Vec<u8> {
+    let mut our_versions = our_versions.to_vec();
+    our_versions.sort_unstable();
     let mut buf = Vec::new();
     let mut enc = Encoder::new(&mut buf);
     enc.array(2).expect("infallible");
@@ -619,7 +532,7 @@ fn encode_refuse_version_mismatch(our_versions: &[u16]) -> Vec<u8> {
     enc.array(2).expect("infallible");
     enc.u8(0).expect("infallible");
     enc.array(our_versions.len() as u64).expect("infallible");
-    for v in our_versions {
+    for v in &our_versions {
         enc.u16(*v).expect("infallible");
     }
     buf
@@ -652,88 +565,147 @@ fn encode_refuse_with_reason(tag: u8, version: u16, reason: &str) -> Vec<u8> {
 /// (ouroboros-network 2.1.1.0 `Handshake/Client.hs` L197-210).
 type ProposedVersions<T> = BTreeMap<u16, Result<T, String>>;
 
-/// Decode the version map of a `MsgProposeVersions`. `known` turns a version
-/// number on the wire into ours, if it is one we support. The others are
-/// skipped: a peer proposes all its versions, and the data of older ones has
-/// another shape.
-fn decode_version_map<T>(
-    dec: &mut Decoder<'_>,
-    known: impl Fn(u16) -> Option<u16>,
-    decode: fn(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
-) -> Result<ProposedVersions<T>, HandshakeError> {
-    let invalid = |e: minicbor::decode::Error| HandshakeError::DecodeError(e.to_string());
+fn invalid(e: minicbor::decode::Error) -> HandshakeError {
+    HandshakeError::DecodeError(e.to_string())
+}
+
+/// `decodeNetworkMagic`: a `Word32`.
+fn decode_network_magic(dec: &mut Decoder<'_>) -> Result<u64, minicbor::decode::Error> {
+    let magic = dec.u64()?;
+    if magic > u64::from(u32::MAX) {
+        return Err(minicbor::decode::Error::message(format!(
+            "networkMagic out of bound: {magic}"
+        )));
+    }
+    Ok(magic)
+}
+
+/// The tag of a message and the length of its list. As in `codecHandshake`, each
+/// message is known by both, and the length is definite.
+fn decode_head(dec: &mut Decoder<'_>) -> Result<(u64, u64), HandshakeError> {
+    let len = dec.array().map_err(invalid)?.ok_or_else(|| {
+        HandshakeError::DecodeError("indefinite message list not supported".to_string())
+    })?;
+    Ok((dec.u64().map_err(invalid)?, len))
+}
+
+fn unexpected_message((tag, len): (u64, u64)) -> HandshakeError {
+    HandshakeError::DecodeError(format!(
+        "unexpected handshake message: tag {tag}, list length {len}"
+    ))
+}
+
+/// Decode a version map, as `decodeVersions` does (ouroboros-network 2.1.1.0
+/// `Protocol/Handshake/Codec.hs`). `known` turns a version number on the wire
+/// into ours, if it is one we support. The others are skipped, whatever their key
+/// is: a peer proposes all its versions, and the data of older ones has another
+/// shape. The known ones must come in ascending order, each once.
+fn decode_versions<'b>(
+    dec: &mut Decoder<'b>,
+    known: fn(u16) -> Option<u16>,
+) -> Result<BTreeMap<u16, &'b [u8]>, HandshakeError> {
     let map_len = dec
         .map()
         .map_err(invalid)?
         .ok_or_else(|| HandshakeError::DecodeError("indefinite map not supported".to_string()))?;
 
-    // A-003 (security audit 2026-05-19): reject absurdly large version maps
-    // before iterating. A malicious peer advertising 2^63 entries would peg a
-    // CPU core for the full 10-second handshake window. Cap at 32 — above any
-    // real cardano-node version table (≤ 16 for N2N).
-    if map_len > MAX_HANDSHAKE_VERSIONS {
-        return Err(HandshakeError::DecodeError(format!(
-            "MsgProposeVersions: too many versions ({map_len} > {MAX_HANDSHAKE_VERSIONS})"
-        )));
-    }
-
     let mut versions = BTreeMap::new();
+    // An entry takes two bytes or more, so the message ends this soon enough
+    // whatever length the map claims.
     for _ in 0..map_len {
-        let version = dec.u16().map_err(invalid)?;
-        let start = dec.position();
-        dec.skip().map_err(invalid)?;
-        if let Some(version) = known(version) {
-            let data = &dec.input()[start..dec.position()];
-            versions.insert(
-                version,
-                decode(&mut Decoder::new(data)).map_err(|e| e.to_string()),
-            );
+        let mut item = || {
+            let start = dec.position();
+            dec.skip().map_err(invalid)?;
+            Ok::<_, HandshakeError>(&dec.input()[start..dec.position()])
+        };
+        let (key, data) = (item()?, item()?);
+        let Some(version) = Decoder::new(key).u16().ok().and_then(known) else {
+            continue;
+        };
+        if versions
+            .last_key_value()
+            .is_some_and(|(last, _)| version <= *last)
+        {
+            return Err(HandshakeError::DecodeError(format!(
+                "unordered version {version}"
+            )));
         }
+        versions.insert(version, data);
     }
     Ok(versions)
+}
+
+/// The version map of a `MsgProposeVersions`.
+fn decode_proposed<T>(
+    dec: &mut Decoder<'_>,
+    known: fn(u16) -> Option<u16>,
+    decode: fn(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
+) -> Result<ProposedVersions<T>, HandshakeError> {
+    let versions = decode_versions(dec, known)?;
+    Ok(versions
+        .into_iter()
+        .map(|(version, data)| {
+            let data = decode(&mut Decoder::new(data)).map_err(|e| e.to_string());
+            (version, data)
+        })
+        .collect())
+}
+
+/// The version of a `MsgAcceptVersion`, which must be one we know.
+fn decode_accepted_version(
+    dec: &mut Decoder<'_>,
+    known: fn(u16) -> Option<u16>,
+) -> Result<u16, HandshakeError> {
+    let version = dec.u16().map_err(invalid)?;
+    known(version).ok_or_else(|| {
+        HandshakeError::DecodeError(format!(
+            "MsgAcceptVersion: not recognized version {version}"
+        ))
+    })
 }
 
 fn known_n2n(version: u16) -> Option<u16> {
     n2n::N2N_VERSIONS.contains(&version).then_some(version)
 }
 
+/// Without bit 15 it is a node-to-node version, which no client may propose.
 fn known_n2c(wire_version: u16) -> Option<u16> {
     let version = n2c::decode_n2c_version(wire_version);
-    n2c::N2C_VERSIONS.contains(&version).then_some(version)
+    (n2c::is_n2c_version(wire_version) && n2c::N2C_VERSIONS.contains(&version)).then_some(version)
 }
 
-/// Check the head of a `MsgProposeVersions` and leave `dec` at its version map.
-fn decode_propose_head(dec: &mut Decoder<'_>) -> Result<(), HandshakeError> {
-    let _arr_len = dec
-        .array()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-    let tag = dec
-        .u64()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-    if tag != MSG_PROPOSE_VERSIONS {
-        return Err(HandshakeError::DecodeError(format!(
-            "expected MsgProposeVersions (tag 0), got {tag}"
-        )));
+/// Decode a `MsgProposeVersions`.
+fn decode_propose_versions<T>(
+    data: &[u8],
+    known: fn(u16) -> Option<u16>,
+    decode: fn(&mut Decoder<'_>) -> Result<T, minicbor::decode::Error>,
+) -> Result<ProposedVersions<T>, HandshakeError> {
+    let mut dec = Decoder::new(data);
+    match decode_head(&mut dec)? {
+        (MSG_PROPOSE_VERSIONS, 2) => decode_proposed(&mut dec, known, decode),
+        head => Err(unexpected_message(head)),
     }
-    Ok(())
 }
 
 /// Decode MsgProposeVersions for N2N. Returns a map of version → version_data.
 fn decode_propose_versions_n2n(
     data: &[u8],
 ) -> Result<ProposedVersions<N2NVersionData>, HandshakeError> {
-    let mut dec = Decoder::new(data);
-    decode_propose_head(&mut dec)?;
-    decode_version_map(&mut dec, known_n2n, N2NVersionData::decode)
+    decode_propose_versions(data, known_n2n, N2NVersionData::decode)
 }
 
 /// Decode MsgProposeVersions for N2C. Converts wire versions (bit-15) to logical.
 fn decode_propose_versions_n2c(
     data: &[u8],
 ) -> Result<ProposedVersions<N2CVersionData>, HandshakeError> {
-    let mut dec = Decoder::new(data);
-    decode_propose_head(&mut dec)?;
-    decode_version_map(&mut dec, known_n2c, N2CVersionData::decode)
+    decode_propose_versions(data, known_n2c, N2CVersionData::decode)
+}
+
+/// Both decoders of a `MsgProposeVersions`, for the fuzz target.
+#[doc(hidden)]
+pub fn fuzz_propose_versions(data: &[u8]) {
+    let _ = decode_propose_versions_n2n(data);
+    let _ = decode_propose_versions_n2c(data);
 }
 
 /// Decode a RefuseReason from a CBOR decoder positioned after the `[2, ...]` tag.
@@ -749,15 +721,10 @@ fn decode_refuse_reason(dec: &mut Decoder<'_>) -> HandshakeError {
         0 => {
             // VersionMismatch: [0, [v1, v2, ...]] per CDDL refuseReasonVersionMismatch.
             //
-            // #554: Cap the array length at MAX_HANDSHAKE_VERSIONS BEFORE
-            // iterating. Without this cap a peer could declare
-            // `array(u64::MAX)` and force `(0..n).collect()` to spin for
-            // ~9e18 iterations (and the implicit `Vec::with_capacity` in
-            // `collect()` for `n=u64::MAX as usize` would attempt a huge
-            // allocation on 64-bit hosts).
+            // #554: the peer may declare `array(u64::MAX)`, so stop at the end of
+            // the message.
             let versions: Vec<u16> = if let Ok(Some(n)) = dec.array() {
-                let n = n.min(MAX_HANDSHAKE_VERSIONS);
-                (0..n).filter_map(|_| dec.u16().ok()).collect()
+                (0..n).map_while(|_| dec.u16().ok()).collect()
             } else {
                 vec![]
             };
@@ -791,18 +758,9 @@ fn decode_handshake_response(
     our_data: &N2NVersionData,
 ) -> Result<HandshakeResult, HandshakeError> {
     let mut dec = Decoder::new(data);
-    let _arr_len = dec
-        .array()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-    let tag = dec
-        .u64()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-
-    match tag {
-        MSG_ACCEPT_VERSION => {
-            let version = dec
-                .u16()
-                .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
+    match decode_head(&mut dec)? {
+        (MSG_ACCEPT_VERSION, 3) => {
+            let version = decode_accepted_version(&mut dec, known_n2n)?;
             // #880: a peer that accepts with another network magic is on another
             // network. Data that does not decode ends the handshake too, as it
             // would hide the magic: `handshakeClientPeer` gives
@@ -838,36 +796,22 @@ fn decode_handshake_response(
                 negotiated_peer_sharing: our_data.peer_sharing && their_data.peer_sharing,
             })
         }
-        MSG_QUERY_REPLY => {
+        // Nothing was accepted, and the reply is not held to our magic.
+        (MSG_QUERY_REPLY, 2) if !our_data.query => Err(HandshakeError::DecodeError(
+            "the peer answered a version query, but we asked none".to_string(),
+        )),
+        (MSG_QUERY_REPLY, 2) => {
             // #880: the responder answered our query-mode proposal with its
             // version table. Return the highest version we both support (best
             // effort) flagged as a query result; the caller closes the
             // connection (no mini-protocols run in query mode).
-            let map_len = dec
-                .map()
-                .map_err(|e| HandshakeError::DecodeError(e.to_string()))?
-                .ok_or_else(|| {
-                    HandshakeError::DecodeError("indefinite map not supported".to_string())
-                })?;
-            if map_len > MAX_HANDSHAKE_VERSIONS {
-                return Err(HandshakeError::DecodeError(format!(
-                    "MsgQueryReply: too many versions ({map_len} > {MAX_HANDSHAKE_VERSIONS})"
-                )));
-            }
-            let mut their_versions = std::collections::BTreeSet::new();
-            for _ in 0..map_len {
-                let version = dec
-                    .u16()
-                    .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-                // Not decoded, so that bad data of one version does not lose the
-                // others (`decodeQueryResult` keeps a result for each).
-                dec.skip()
-                    .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-                their_versions.insert(version);
-            }
+            //
+            // The data is not decoded, so that bad data of one version does not
+            // lose the others (`decodeQueryResult` keeps a result for each).
+            let their_versions = decode_versions(&mut dec, known_n2n)?;
             let version = n2n::N2N_VERSIONS
                 .iter()
-                .find(|v| their_versions.contains(v))
+                .find(|v| their_versions.contains_key(v))
                 .copied()
                 .unwrap_or(0);
             Ok(HandshakeResult {
@@ -880,11 +824,11 @@ fn decode_handshake_response(
                 negotiated_peer_sharing: false,
             })
         }
-        MSG_REFUSE => Err(decode_refuse_reason(&mut dec)),
-        MSG_PROPOSE_VERSIONS => {
+        (MSG_REFUSE, 2) => Err(decode_refuse_reason(&mut dec)),
+        (MSG_PROPOSE_VERSIONS, 2) => {
             // Simultaneous open — the remote also sent MsgProposeVersions.
             // Decode their version map and negotiate from it, acting as responder.
-            let remote_versions = decode_version_map(&mut dec, known_n2n, N2NVersionData::decode)?;
+            let remote_versions = decode_proposed(&mut dec, known_n2n, N2NVersionData::decode)?;
 
             // Find highest common version (same logic as server-side negotiation)
             for &our_version in n2n::N2N_VERSIONS {
@@ -920,9 +864,7 @@ fn decode_handshake_response(
                 theirs: their_versions,
             })
         }
-        _ => Err(HandshakeError::DecodeError(format!(
-            "unexpected handshake message tag: {tag}"
-        ))),
+        head => Err(unexpected_message(head)),
     }
 }
 
@@ -932,28 +874,22 @@ fn decode_handshake_response_n2c(
     our_data: &N2CVersionData,
 ) -> Result<HandshakeResult, HandshakeError> {
     let mut dec = Decoder::new(data);
-    let _arr_len = dec
-        .array()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-    let tag = dec
-        .u64()
-        .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-
-    match tag {
-        MSG_ACCEPT_VERSION => {
-            let wire_version = dec
-                .u16()
-                .map_err(|e| HandshakeError::DecodeError(e.to_string()))?;
-            let version = n2c::decode_n2c_version(wire_version);
-            // #880: re-validate the responder's network magic rather than
-            // discarding the accepted version_data.
-            if let Ok(their_data) = N2CVersionData::decode(&mut dec) {
-                if their_data.network_magic != our_data.network_magic {
-                    return Err(HandshakeError::NetworkMagicMismatch {
-                        ours: our_data.network_magic,
-                        theirs: their_data.network_magic,
-                    });
+    match decode_head(&mut dec)? {
+        (MSG_ACCEPT_VERSION, 3) => {
+            let version = decode_accepted_version(&mut dec, known_n2c)?;
+            // As in `decode_handshake_response`: another magic is another network,
+            // and data that does not decode could hide it.
+            let their_data = N2CVersionData::decode(&mut dec).map_err(|e| {
+                HandshakeError::UndecodableVersionData {
+                    version,
+                    reason: e.to_string(),
                 }
+            })?;
+            if their_data.network_magic != our_data.network_magic {
+                return Err(HandshakeError::NetworkMagicMismatch {
+                    ours: our_data.network_magic,
+                    theirs: their_data.network_magic,
+                });
             }
             Ok(HandshakeResult {
                 version,
@@ -964,10 +900,8 @@ fn decode_handshake_response_n2c(
                 negotiated_peer_sharing: false,
             })
         }
-        MSG_REFUSE => Err(decode_refuse_reason(&mut dec)),
-        _ => Err(HandshakeError::DecodeError(format!(
-            "unexpected N2C handshake message tag: {tag}"
-        ))),
+        (MSG_REFUSE, 2) => Err(decode_refuse_reason(&mut dec)),
+        head => Err(unexpected_message(head)),
     }
 }
 
@@ -1003,8 +937,15 @@ mod tests {
         assert_eq!(dec.array().unwrap(), Some(2));
         assert_eq!(dec.u64().unwrap(), MSG_QUERY_REPLY);
 
-        // Client-side: decode_handshake_response must classify it as a query.
-        let result = decode_handshake_response(&reply, &our_data).unwrap();
+        // Client-side: decode_handshake_response must classify it as a query,
+        // if we asked one. If not, the peer accepted nothing.
+        let asked = N2NVersionData {
+            query: true,
+            ..our_data.clone()
+        };
+        let result = decode_handshake_response(&reply, &our_data);
+        assert!(result.is_err(), "we asked no query: {result:?}");
+        let result = decode_handshake_response(&reply, &asked).unwrap();
         assert!(result.query, "MsgQueryReply must yield a query result");
         assert!(
             n2n::N2N_VERSIONS.contains(&result.version),
@@ -1083,10 +1024,20 @@ mod tests {
         let bad = [0x84, 0x02, 0xf4, 0x02, 0xf4];
         let good = [0x84, 0x02, 0xf4, 0x01, 0xf4];
         let reply = [&[0x82, 0x03, 0xa2, 0x0e][..], &bad, &[0x0f], &good].concat();
-        let result = decode_handshake_response(&reply, &N2NVersionData::new(2, false, true));
-        let result = result.unwrap();
+        let ours = N2NVersionData {
+            query: true,
+            ..N2NVersionData::new(2, false, true)
+        };
+        let result = decode_handshake_response(&reply, &ours).unwrap();
         assert!(result.query);
         assert_eq!(result.version, 15);
+
+        // `ping -Q` shows both (`decodeQueryResult`), and so for N2C.
+        let versions = decode_query_reply_n2n(&reply).map(|versions| versions.len());
+        assert!(matches!(versions, Ok(2)), "{versions:?}");
+        let reply = [0x82, 0x03, 0xa1, 0x19, 0x80, 0x17, 0x81, 0x02];
+        let versions = decode_query_reply_n2c(&reply).map(|versions| versions.len());
+        assert!(matches!(versions, Ok(1)), "{versions:?}");
     }
 
     #[test]
@@ -1145,19 +1096,19 @@ mod tests {
         let data = N2CVersionData::new(2);
         let encoded = encode_propose_versions_n2c(n2c::N2C_VERSIONS, &data);
         let decoded = decode_propose_versions_n2c(&encoded).unwrap();
-        // All 8 N2C versions should be present (as logical versions)
-        for &v in n2c::N2C_VERSIONS {
-            assert!(decoded.contains_key(&v), "missing version {v}");
+        // As logical versions.
+        assert_eq!(decoded.len(), n2c::N2C_VERSIONS.len());
+        for v in n2c::N2C_VERSIONS {
+            assert_eq!(decoded[v].as_ref().unwrap().network_magic, 2);
         }
-        assert_eq!(decoded[&16].as_ref().unwrap().network_magic, 2);
     }
 
     #[test]
     fn n2c_accept_encode_decode() {
         let data = N2CVersionData::new(2);
-        let encoded = encode_accept_version_n2c(22, &data);
+        let encoded = encode_accept_version_n2c(23, &data);
         let result = decode_handshake_response_n2c(&encoded, &data).unwrap();
-        assert_eq!(result.version, 22); // logical, not wire
+        assert_eq!(result.version, 23); // logical, not wire
 
         // #880: a mismatched magic on the accepted version_data is rejected.
         let ours = N2CVersionData::new(1);
@@ -1171,15 +1122,15 @@ mod tests {
     fn n2c_bit15_wire_format() {
         // Verify the wire format contains bit-15 encoded versions
         let data = N2CVersionData::new(2);
-        let encoded = encode_propose_versions_n2c(&[n2c::N2C_V16], &data);
-        // The encoded bytes should contain 32784 (V16 | 0x8000) as a CBOR integer
+        let encoded = encode_propose_versions_n2c(&[n2c::N2C_V23], &data);
+        // The encoded bytes should contain 32791 (V23 | 0x8000) as a CBOR integer
         let mut dec = Decoder::new(&encoded);
         dec.array().unwrap(); // outer array
         dec.u64().unwrap(); // tag 0
         let map_len = dec.map().unwrap().unwrap();
         assert_eq!(map_len, 1);
         let wire_version = dec.u16().unwrap();
-        assert_eq!(wire_version, 32784); // 16 | 0x8000
+        assert_eq!(wire_version, 32791); // 23 | 0x8000
     }
 
     /// #1101: `run_n2c_handshake_server` never checked the client's `query`
@@ -1463,106 +1414,158 @@ mod tests {
         );
     }
 
-    // ── A-003: handshake version map cap (security audit 2026-05-19) ─────────
+    // ── What bounds a handshake message ──────────────────────────────────────
 
-    /// Build a raw MsgProposeVersions N2N CBOR with `n` map entries.
-    fn build_n2n_propose_with_n_versions(n: u64) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.array(2).unwrap();
-        enc.u64(MSG_PROPOSE_VERSIONS).unwrap();
-        enc.map(n).unwrap();
-        // Fill with `n` version entries (version=99, data=[2,false,false,false])
-        for _ in 0..n {
-            enc.u16(99).unwrap(); // unknown version key
-            enc.array(4).unwrap();
-            enc.u64(2).unwrap(); // network_magic
-            enc.bool(false).unwrap(); // initiatorOnlyDiffusionMode
-            enc.bool(false).unwrap(); // peerSharing
-            enc.bool(false).unwrap(); // query
+    /// `MsgProposeVersions` of exactly `bytes` bytes: version 14 with `data`, and
+    /// an unknown one whose data fills the rest.
+    fn n2n_proposal_of(bytes: usize) -> Vec<u8> {
+        let mut msg = vec![0x82, 0x00, 0xa2, 0x0e, 0x84, 0x02, 0xf4, 0x00, 0xf4];
+        msg.extend([0x18, 0x63, 0x59]);
+        let rest = bytes - msg.len() - 2;
+        msg.extend((rest as u16).to_be_bytes());
+        msg.resize(bytes, 0);
+        msg
+    }
+
+    /// Our answer to `chunks`, after which the peer waits, and how long it took.
+    async fn answer_to(chunks: &[&[u8]]) -> (Result<HandshakeResult, HandshakeError>, u64) {
+        let (mut channel, _sent, peer) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
+        for chunk in chunks {
+            peer.send(bytes::Bytes::copy_from_slice(chunk))
+                .await
+                .unwrap();
         }
-        buf
+        let start = tokio::time::Instant::now();
+        let ours = N2NVersionData::new(2, false, false);
+        let result = run_n2n_handshake_server(&mut channel, &ours).await;
+        (result, start.elapsed().as_secs())
     }
 
-    /// Build a raw MsgProposeVersions N2C CBOR with `n` map entries.
-    fn build_n2c_propose_with_n_versions(n: u64) -> Vec<u8> {
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.array(2).unwrap();
-        enc.u64(MSG_PROPOSE_VERSIONS).unwrap();
-        enc.map(n).unwrap();
-        for _ in 0..n {
-            // N2C version with bit-15 set: wire version 0x8011 = logical 17
-            enc.u16(0x8011).unwrap();
-            enc.array(2).unwrap();
-            enc.u64(2).unwrap(); // network_magic
-            enc.bool(false).unwrap(); // query
+    /// `byteLimitsHandshake` (ouroboros-network 2.1.1.0
+    /// `Protocol/Handshake/Codec.hs`): 4 * 1440 bytes, in one piece or several.
+    #[tokio::test(start_paused = true)]
+    async fn a_handshake_message_has_5760_bytes_at_most() {
+        let longest = n2n_proposal_of(5760);
+        for chunks in [vec![&longest[..]], longest.chunks(1000).collect()] {
+            let (result, _) = answer_to(&chunks).await;
+            assert_eq!(result.unwrap().version, 14);
         }
-        buf
-    }
-
-    #[test]
-    fn n2n_propose_within_version_cap_accepted() {
-        // Exactly MAX_HANDSHAKE_VERSIONS entries — must decode OK.
-        let buf = build_n2n_propose_with_n_versions(MAX_HANDSHAKE_VERSIONS);
-        // All versions are unknown (99), so decoded map will be empty — that's fine.
-        let result = decode_propose_versions_n2n(&buf);
-        assert!(
-            result.is_ok(),
-            "version count == MAX should succeed, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn n2n_propose_exceeding_version_cap_rejected() {
-        let buf = build_n2n_propose_with_n_versions(MAX_HANDSHAKE_VERSIONS + 1);
-        let result = decode_propose_versions_n2n(&buf);
-        assert!(
-            matches!(result, Err(HandshakeError::DecodeError(_))),
-            "version count > MAX must be rejected, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn n2c_propose_within_version_cap_accepted() {
-        let buf = build_n2c_propose_with_n_versions(MAX_HANDSHAKE_VERSIONS);
-        let result = decode_propose_versions_n2c(&buf);
-        assert!(
-            result.is_ok(),
-            "N2C version count == MAX should succeed, got: {result:?}"
-        );
-    }
-
-    #[test]
-    fn n2c_propose_exceeding_version_cap_rejected() {
-        let buf = build_n2c_propose_with_n_versions(MAX_HANDSHAKE_VERSIONS + 1);
-        let result = decode_propose_versions_n2c(&buf);
-        assert!(
-            matches!(result, Err(HandshakeError::DecodeError(_))),
-            "N2C version count > MAX must be rejected, got: {result:?}"
-        );
-    }
-
-    /// Property test: version count lattice [0, MAX/2, MAX, MAX+1, MAX*4].
-    #[test]
-    fn n2n_version_count_lattice() {
-        for n in [0u64, 1, MAX_HANDSHAKE_VERSIONS / 2, MAX_HANDSHAKE_VERSIONS] {
-            let buf = build_n2n_propose_with_n_versions(n);
-            let result = decode_propose_versions_n2n(&buf);
-            assert!(
-                result.is_ok(),
-                "count {n} <= MAX should succeed; got: {result:?}"
-            );
+        let too_long = n2n_proposal_of(5761);
+        for chunks in [vec![&too_long[..]], too_long.chunks(1000).collect()] {
+            let (result, _) = answer_to(&chunks).await;
+            assert!(result.is_err(), "{result:?}");
         }
-        for n in [
-            MAX_HANDSHAKE_VERSIONS + 1,
-            MAX_HANDSHAKE_VERSIONS * 2,
-            MAX_HANDSHAKE_VERSIONS * 4,
+    }
+
+    /// What comes with the message and after it does not count
+    /// (`runDecoderWithLimit`).
+    #[tokio::test(start_paused = true)]
+    async fn bytes_after_the_message_do_not_count() {
+        let mut bytes = n2n_proposal_of(5760);
+        bytes.extend([0; 1000]);
+        let (result, _) = answer_to(&[&bytes]).await;
+        assert_eq!(result.unwrap().version, 14);
+    }
+
+    /// A message past the limit is refused when that is known, not when it is
+    /// complete or the time is up.
+    #[tokio::test(start_paused = true)]
+    async fn an_unfinished_message_past_the_limit_ends_the_handshake_at_once() {
+        let unfinished = &n2n_proposal_of(8000)[..5761];
+        let (result, secs) = answer_to(&[unfinished]).await;
+        assert!(result.is_err() && secs == 0, "{result:?} after {secs} s");
+        let (result, secs) = answer_to(&[&unfinished[..5760]]).await;
+        assert!(result.is_err() && secs == 10, "{result:?} after {secs} s");
+    }
+
+    /// The length a version map claims costs nothing (security audit 2026-05-19,
+    /// A-003).
+    #[test]
+    fn a_huge_version_map_ends_with_the_message() {
+        let msg = [&[0x82, 0x00, 0xbb][..], &[0xff; 8]].concat();
+        assert!(decode_propose_versions_n2n(&msg).is_err());
+        assert!(decode_propose_versions_n2c(&msg).is_err());
+        let reply = [&[0x82, 0x03, 0xbb][..], &[0xff; 8]].concat();
+        assert!(decode_query_reply_n2n(&reply).is_err());
+        assert!(decode_query_reply_n2c(&reply).is_err());
+        // So does the length of the list in a `VersionMismatch` (#554).
+        let refusal = [&[0x82, 0x02, 0x82, 0x00, 0x9b][..], &[0xff; 8], &[0x0e]].concat();
+        let result = decode_query_reply_n2n(&refusal);
+        assert!(
+            matches!(&result, Err(HandshakeError::Refused { reason, .. }) if reason.contains("[14]")),
+            "{result:?}"
+        );
+    }
+
+    // ── What a client takes for an answer ────────────────────────────────────
+
+    /// The answers of `codecHandshake` in `StConfirm`
+    /// (`Protocol/Handshake/Codec.hs`): anything else ends the handshake.
+    #[test]
+    fn a_client_takes_only_the_answers_of_the_codec() {
+        let n2n =
+            |msg: &[u8]| decode_handshake_response(msg, &N2NVersionData::new(2, false, false));
+        let n2c = |msg: &[u8]| decode_handshake_response_n2c(msg, &N2CVersionData::new(2));
+        let data = [0x84, 0x02, 0xf4, 0x00, 0xf4];
+
+        let accept = |head: &[u8]| n2n(&[head, &data].concat());
+        assert_eq!(accept(&[0x83, 0x01, 0x0e]).unwrap().version, 14);
+        for (head, what) in [
+            (&[0x82, 0x01, 0x0e][..], "a list of two"),
+            (&[0x84, 0x01, 0x0e], "a list of four"),
+            (&[0x83, 0x01, 0x0d], "version 13"),
+            (&[0x83, 0x01, 0x10], "version 16"),
         ] {
-            let buf = build_n2n_propose_with_n_versions(n);
-            let result = decode_propose_versions_n2n(&buf);
-            assert!(result.is_err(), "count {n} > MAX must fail; got: Ok(..)");
+            assert!(accept(head).is_err(), "{what}");
         }
+        let asked = N2NVersionData {
+            query: true,
+            ..N2NVersionData::new(2, false, false)
+        };
+        let query_reply = |entries: &[u8]| {
+            let reply = [&[0x82, 0x03, 0xa2][..], entries].concat();
+            decode_handshake_response(&reply, &asked)
+        };
+        let (low, high) = ([&[0x0e], &data[..]].concat(), [&[0x0f], &data[..]].concat());
+        assert_eq!(
+            query_reply(&[&low[..], &high].concat()).unwrap().version,
+            15
+        );
+        assert!(
+            query_reply(&[&high[..], &low].concat()).is_err(),
+            "unordered"
+        );
+
+        assert_eq!(
+            n2c(&[0x83, 0x01, 0x19, 0x80, 0x17, 0x82, 0x02, 0xf4])
+                .unwrap()
+                .version,
+            23
+        );
+        for (msg, what) in [
+            (
+                &[0x83, 0x01, 0x17, 0x82, 0x02, 0xf4][..],
+                "23 without bit 15",
+            ),
+            (
+                &[0x83, 0x01, 0x19, 0x80, 0x16, 0x82, 0x02, 0xf4],
+                "version 22",
+            ),
+            (
+                &[0x82, 0x01, 0x19, 0x80, 0x17, 0x82, 0x02, 0xf4],
+                "a list of two",
+            ),
+        ] {
+            assert!(n2c(msg).is_err(), "{what}");
+        }
+        let undecodable = n2c(&[0x83, 0x01, 0x19, 0x80, 0x17, 0x81, 0x02]);
+        assert!(
+            matches!(
+                undecodable,
+                Err(HandshakeError::UndecodableVersionData { version: 23, .. })
+            ),
+            "{undecodable:?}"
+        );
     }
 
     // ── #1091: `ping -Q`/`--query-versions` full-table decode ────────────
@@ -1588,8 +1591,8 @@ mod tests {
 
         let versions = decode_query_reply_n2n(&buf).unwrap();
         assert_eq!(versions.len(), 2);
-        let map: BTreeMap<u16, N2NVersionData> = versions.into_iter().collect();
-        assert_eq!(map, data_by_version);
+        let expected = data_by_version.into_iter().map(|(v, data)| (v, Ok(data)));
+        assert_eq!(versions, expected.collect::<Vec<_>>());
     }
 
     /// A server that does NOT implement query mode (dugite-node's own N2C
@@ -1603,7 +1606,7 @@ mod tests {
         let data = N2NVersionData::new(2, true, false);
         let accept = encode_accept_version_n2n(n2n::N2N_V15, &data);
         let versions = decode_query_reply_n2n(&accept).unwrap();
-        assert_eq!(versions, vec![(n2n::N2N_V15, data)]);
+        assert_eq!(versions, vec![(n2n::N2N_V15, Ok(data))]);
     }
 
     #[test]
@@ -1626,8 +1629,9 @@ mod tests {
     /// bit-15 wire encoding round-trip.
     #[test]
     fn decode_query_reply_n2c_full_table() {
+        // As cardano-node before 11.2 answers: also with versions we do not know.
         let mut data_by_version = BTreeMap::new();
-        data_by_version.insert(n2c::N2C_V16, N2CVersionData::new(2));
+        data_by_version.insert(22, N2CVersionData::new(2));
         data_by_version.insert(n2c::N2C_V23, N2CVersionData::new(2));
         let mut buf = Vec::new();
         let mut enc = Encoder::new(&mut buf);
@@ -1640,9 +1644,7 @@ mod tests {
         }
 
         let versions = decode_query_reply_n2c(&buf).unwrap();
-        assert_eq!(versions.len(), 2);
-        let map: BTreeMap<u16, N2CVersionData> = versions.into_iter().collect();
-        assert_eq!(map, data_by_version);
+        assert_eq!(versions, vec![(n2c::N2C_V23, Ok(N2CVersionData::new(2)))]);
     }
 
     /// Live-verified fallback (see `ping.rs`'s module doc): dugite-node's
@@ -1653,7 +1655,7 @@ mod tests {
         let data = N2CVersionData::new(2);
         let accept = encode_accept_version_n2c(n2c::N2C_V23, &data);
         let versions = decode_query_reply_n2c(&accept).unwrap();
-        assert_eq!(versions, vec![(n2c::N2C_V23, data)]);
+        assert_eq!(versions, vec![(n2c::N2C_V23, Ok(data))]);
     }
 
     #[tokio::test]
@@ -1668,7 +1670,7 @@ mod tests {
         });
 
         let versions = query_n2n_versions(&mut client_ch, 9).await.unwrap();
-        assert_eq!(versions, vec![(n2n::N2N_V15, data)]);
+        assert_eq!(versions, vec![(n2n::N2N_V15, Ok(data))]);
         server.await.unwrap();
     }
 
@@ -1677,7 +1679,6 @@ mod tests {
         let (mut client_ch, mut server_rx, server_tx) = make_test_mux_channel(PROTOCOL_HANDSHAKE);
 
         let mut table = BTreeMap::new();
-        table.insert(n2c::N2C_V16, N2CVersionData::new(9));
         table.insert(n2c::N2C_V23, N2CVersionData::new(9));
         let mut reply = Vec::new();
         let mut enc = Encoder::new(&mut reply);
@@ -1694,9 +1695,8 @@ mod tests {
         });
 
         let versions = query_n2c_versions(&mut client_ch, 9).await.unwrap();
-        assert_eq!(versions.len(), 2);
-        let map: BTreeMap<u16, N2CVersionData> = versions.into_iter().collect();
-        assert_eq!(map, table);
+        let expected = table.into_iter().map(|(v, data)| (v, Ok(data)));
+        assert_eq!(versions, expected.collect::<Vec<_>>());
         server.await.unwrap();
     }
 

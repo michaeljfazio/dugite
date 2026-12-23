@@ -284,13 +284,14 @@ async fn ping_n2n(
         );
         let entries: Vec<serde_json::Value> = versions
             .iter()
-            .map(|(v, d)| {
-                serde_json::json!({
+            .map(|(v, data)| match data {
+                Ok(d) => serde_json::json!({
                     "version": format!("NodeToNodeVersionV{v}"),
                     "magic": d.network_magic,
                     "initiator": if d.initiator_only { "InitiatorOnly" } else { "InitiatorAndResponder" },
                     "peersharing": if d.peer_sharing { "PeerSharingEnabled" } else { "PeerSharingDisabled" },
-                })
+                }),
+                Err(e) => serde_json::json!({"version": format!("NodeToNodeVersionV{v}"), "error": e}),
             })
             .collect();
         if !quiet {
@@ -302,7 +303,10 @@ async fn ping_n2n(
             } else {
                 let names: Vec<String> = versions
                     .iter()
-                    .map(|(v, d)| format!("NodeToNodeVersionV{v} {}", d.network_magic))
+                    .map(|(v, data)| match data {
+                        Ok(d) => format!("NodeToNodeVersionV{v} {}", d.network_magic),
+                        Err(e) => format!("NodeToNodeVersionV{v} {e}"),
+                    })
                     .collect();
                 println!("{endpoint} Queried versions [{}]", names.join(", "));
             }
@@ -480,7 +484,10 @@ async fn ping_n2c(
         );
         let entries: Vec<serde_json::Value> = versions
             .iter()
-            .map(|(v, d)| serde_json::json!({"version": format!("NodeToClientVersionV{v}"), "magic": d.network_magic}))
+            .map(|(v, data)| match data {
+                Ok(d) => serde_json::json!({"version": format!("NodeToClientVersionV{v}"), "magic": d.network_magic}),
+                Err(e) => serde_json::json!({"version": format!("NodeToClientVersionV{v}"), "error": e}),
+            })
             .collect();
         if !quiet {
             if json {
@@ -491,7 +498,10 @@ async fn ping_n2c(
             } else {
                 let names: Vec<String> = versions
                     .iter()
-                    .map(|(v, _)| format!("NodeToClientVersionV{v} {magic}"))
+                    .map(|(v, data)| match data {
+                        Ok(d) => format!("NodeToClientVersionV{v} {}", d.network_magic),
+                        Err(e) => format!("NodeToClientVersionV{v} {e}"),
+                    })
                     .collect();
                 println!("{endpoint} Queried versions [{}]", names.join(", "));
             }

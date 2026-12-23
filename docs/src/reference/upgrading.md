@@ -254,6 +254,15 @@ is not the hash of the datum: with a datum in the detailed schema, `--script-dat
 a Plutus script address with such a hash as its datum hash **cannot be spent**, with the old datum
 bytes neither, because no datum has that hash.
 
+**Local tools need node-to-client version 23.** On its local socket the node now offers
+only the version that cardano-node 11.2.4 offers. Versions up to v2.8.0 also took 16 to 22.
+A tool that works with cardano-node 11.2.4 works with dugite. A tool built for a
+cardano-node older than 10.7.0 no longer connects: this can be an old `cardano-cli`, or an
+old release of a program that uses the socket, such as db-sync or Ogmios. Its handshake is
+refused with `VersionMismatch`, which lists 23 as the only version of the node (some tools
+print it as 32791, the number on the wire). Upgrade the tool. The `dugite-cli` of this
+release works.
+
 **gRPC with TLS works, and connections have a limit.** With `Rpc.Tls` set, the gRPC
 server ended with a panic while it started: the node ran on without it, and clients
 got "connection refused". If you put a proxy in front only for that reason, you can
@@ -468,7 +477,7 @@ the log and ignored). See [Troubleshooting](./troubleshooting.md#sighup-topology
 ## Protocol version compatibility
 
 Dugite tracks the handshake versions supported by the current `cardano-node`
-release: **N2N v14–v15** and **N2C v16–v23**. If the network hard-forks to an
+release: **N2N v14–v15** and **N2C v23**. If the network hard-forks to an
 era your build predates, peers will refuse the handshake — upgrade Dugite
 before the fork. See the [Mini-Protocol Reference](./mini-protocols.md).
 

@@ -177,11 +177,189 @@ async fn undecodable_version_data_of_a_lower_version_does_not_matter() {
     assert_eq!(accepted.unwrap().version, 15);
 }
 
+/// `MsgProposeVersions` with these keys and values, each as on the wire.
+fn raw_proposal(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    let mut msg = vec![0x82, 0x00, 0xb9];
+    msg.extend((entries.len() as u16).to_be_bytes());
+    for (key, data) in entries {
+        msg.extend_from_slice(key);
+        msg.extend_from_slice(data);
+    }
+    msg
+}
+
+/// `codecHandshake` (ouroboros-network 2.1.1.0 `Protocol/Handshake/Codec.hs`) fails
+/// on these, and the connection is closed without a reply.
+#[tokio::test]
+async fn a_proposal_that_does_not_decode_gets_no_reply() {
+    let data = n2n_data(MAGIC, false);
+    let entry = [&[0x0e], &data[..]].concat();
+    let too_long = [&[0x59, 0x16, 0x80][..], &[0; 5760]].concat();
+    for (msg, what) in [
+        (
+            raw_proposal(&[(&[15], &data), (&[14], &data)]),
+            "out of order",
+        ),
+        (
+            raw_proposal(&[(&[14], &data), (&[14], &data)]),
+            "duplicated",
+        ),
+        // The unknown one between them does not start the order anew.
+        (
+            raw_proposal(&[(&[15], &data), (&[3], &data), (&[14], &data)]),
+            "out of order around an unknown one",
+        ),
+        (
+            [&[0x83, 0x00, 0xa1][..], &entry, &[0x00]].concat(),
+            "a list of three",
+        ),
+        (
+            [&[0x9f, 0x00, 0xa1][..], &entry, &[0xff]].concat(),
+            "a list of indefinite length",
+        ),
+        (
+            [&[0x82, 0x00, 0xbf][..], &entry, &[0xff]].concat(),
+            "a map of indefinite length",
+        ),
+        (
+            raw_proposal(&[(&[14], &data), (&[0x18, 99], &too_long)]),
+            "more than 5760 bytes",
+        ),
+    ] {
+        let (_, reply, accepted) = propose(&msg).await;
+        assert!(reply.is_err(), "{what}: {reply:02x?}");
+        assert!(accepted.is_err(), "{what}");
+    }
+}
+
+/// `decodeVersions` skips a version it does not know, whatever its key is and
+/// wherever it stands, and has no limit on their number.
+#[tokio::test]
+async fn unknown_versions_do_not_matter() {
+    let data = n2n_data(MAGIC, false);
+    let known: [(&[u8], &[u8]); 2] = [(&[14], &data), (&[15], &data)];
+    for (key, what) in [
+        (&[0x18, 99][..], "99"),
+        (&[13], "13"),
+        (&[16], "16, which cardano-node does not offer by default"),
+        (&[0x20], "-1"),
+        (&[0x1a, 0x00, 0x01, 0x00, 0x0e], "65550"),
+        (
+            &[0x1b, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+            "2^64 - 1",
+        ),
+        (&[0xc2, 0x41, 0x0f], "15 as a bignum"),
+        (&[0x61, b'x'], "a text"),
+        (&[0x81, 0x0f], "a list"),
+    ] {
+        for at in 0..=known.len() {
+            let mut entries = known.to_vec();
+            entries.insert(at, (key, &[0x80]));
+            let (_, reply, accepted) = propose(&raw_proposal(&entries)).await;
+            assert_reply(reply, ACCEPT);
+            assert_eq!(accepted.unwrap().version, 15, "{what} at {at}");
+        }
+    }
+
+    let mut many: Vec<(&[u8], &[u8])> = vec![(&[0x18, 99], &[0x80]); 1000];
+    many.extend(known);
+    let (_, reply, accepted) = propose(&raw_proposal(&many)).await;
+    assert_reply(reply, ACCEPT);
+    assert_eq!(accepted.unwrap().version, 15);
+}
+
+/// `TInt 14`, however many bytes it takes.
+#[tokio::test]
+async fn a_version_number_may_be_longer_than_it_needs() {
+    let data = n2n_data(MAGIC, false);
+    let key = [0x1b, 0, 0, 0, 0, 0, 0, 0, 14];
+    let (_, reply, accepted) = propose(&raw_proposal(&[(&key, &data)])).await;
+    assert_reply(reply, ACCEPT);
+    assert_eq!(accepted.unwrap().version, 14);
+}
+
+/// What `nodeToNodeCodecCBORTerm` (cardano-diffusion 1.4.1.0
+/// `NodeToNode/Version.hs`) does not decode is a `HandshakeDecodeError`, also
+/// where the magic is another one.
+#[tokio::test]
+async fn version_data_out_of_bound_is_a_decode_error() {
+    let mut magic = vec![0x84, 0x1b, 0, 0, 0, 1];
+    magic.extend(MAGIC.to_be_bytes());
+    magic.extend([0xf4, 0x00, 0xf4]);
+    let mut sharing = n2n_data(MAGIC, false);
+    sharing[7] = 0x02;
+    let mut five = n2n_data(MAGIC, false);
+    five[0] = 0x85;
+    five.push(0xf4);
+    for (data, what) in [
+        (magic, "a magic above 32 bits"),
+        (sharing, "peerSharing 2"),
+        (five, "the version data of 16"),
+    ] {
+        let (_, reply, accepted) = propose(&proposal(&[(14, data)])).await;
+        let reply = reply.expect(what);
+        assert!(
+            reply.starts_with(REFUSE_DECODE_ERROR),
+            "{what}: {reply:02x?}"
+        );
+        assert!(accepted.is_err(), "{what}");
+    }
+}
+
+/// `Map.keys` of our versions in `acceptOrRefuse`.
+#[tokio::test]
+async fn a_version_mismatch_lists_our_versions_in_ascending_order() {
+    let (_, reply, _) = propose(&proposal(&[(13, n2n_data(MAGIC, false))])).await;
+    assert_eq!(
+        reply.unwrap(),
+        [REFUSE_VERSION_MISMATCH, &[0x82, 14, 15]].concat()
+    );
+}
+
 #[tokio::test]
 async fn a_version_query_is_answered_before_the_close() {
     let (_, reply, accepted) = propose(&proposal(&[(14, n2n_data(MAGIC, true))])).await;
     assert_reply(reply, QUERY_REPLY);
     assert!(accepted.is_err(), "no protocols run on a query");
+}
+
+/// Whether we take `reply` to our own proposal for an accepted version.
+async fn connects_on(reply: &[u8]) -> bool {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_peer, connection) = tokio::join!(
+        async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            receive(&mut stream).await.expect("a proposal");
+            // The top bit: from the responder.
+            let frame = frame(HANDSHAKE | 0x8000, reply);
+            stream.write_all(&frame).await.unwrap();
+            stream
+        },
+        PeerConnection::connect(addr, u64::from(MAGIC), false, false, None, None)
+    );
+    connection.is_ok()
+}
+
+/// A peer we dial that answers with something else than an accept gets no
+/// connection: a query reply, when we asked no query, is not even held to our
+/// magic.
+#[tokio::test]
+async fn only_an_accepted_version_makes_a_connection() {
+    let data = n2n_data(MAGIC, false);
+    let answer = |head: &[u8]| [head, &data[..]].concat();
+    assert!(
+        connects_on(&answer(&[0x83, 0x01, 0x0e])).await,
+        "accepts 14"
+    );
+    assert!(
+        !connects_on(&answer(&[0x82, 0x03, 0xa1, 0x0e])).await,
+        "query reply"
+    );
+    assert!(
+        !connects_on(&answer(&[0x83, 0x01, 0x10])).await,
+        "accepts 16"
+    );
 }
 
 /// A connection whose version query `accept` has answered, and its peer.
@@ -404,6 +582,59 @@ fn an_answered_query_frees_its_slot() {
             "the close is the querier's for 20 s"
         );
     });
+}
+
+/// A client gets the answers of cardano-node 11.2.4, which offers version 23 only
+/// (`supportedNodeToClientVersions`, ouroboros-consensus 5.5.0.0
+/// `Cardano/Node.hs`).
+#[test]
+fn a_local_client_gets_the_answer_of_cardano_node() {
+    with_node(
+        "n2c_answers",
+        |_| {},
+        |node| async move {
+            let data = n2c_data(node.magic as u32, false);
+            let v = |version: u16| {
+                let [high, low] = (version | 0x8000).to_be_bytes();
+                [0x19, high, low]
+            };
+            let only_magic = [&[0x81], &data[1..6]].concat();
+            let mismatch = [REFUSE_VERSION_MISMATCH, &[0x81, 0x19, 0x80, 23]].concat();
+            let old: Vec<_> = (16..23).map(v).collect();
+            let old: Vec<(&[u8], &[u8])> = old.iter().map(|key| (&key[..], &data[..])).collect();
+            let v23 = v(23);
+            let with_old = [&old[..], &[(&v23, &data)]].concat();
+            for (msg, expected, what) in [
+                (raw_proposal(&with_old), ACCEPT, "16 to 23"),
+                (raw_proposal(&old), &mismatch, "16 to 22"),
+                (
+                    raw_proposal(&[(&[23], &data)]),
+                    &mismatch,
+                    "23 without bit 15",
+                ),
+                (
+                    raw_proposal(&[(&v(23), &only_magic)]),
+                    REFUSE_DECODE_ERROR,
+                    "[magic]",
+                ),
+                (
+                    raw_proposal(&[(&v(23), &data), (&v(23), &data)]),
+                    &[],
+                    "23 twice",
+                ),
+            ] {
+                let mut client = once_up(|| UnixStream::connect(&node.socket)).await;
+                send(&mut client, HANDSHAKE, &msg).await;
+                match receive(&mut client).await {
+                    Ok(reply) => assert!(
+                        !expected.is_empty() && reply.starts_with(expected),
+                        "{what}: {reply:02x?}"
+                    ),
+                    Err(e) => assert!(expected.is_empty(), "{what}: {e}"),
+                }
+            }
+        },
+    );
 }
 
 /// Node-to-client refusals and query replies arrive too, and a queried
