@@ -724,6 +724,21 @@ fn the_query_snapshot_reports_the_ledger_ratios_of_every_genesis() {
     );
 }
 
+/// A decentralisation parameter that is neither 0 nor 1 reaches the reply as its exact ratio.
+#[test]
+fn the_query_snapshot_reports_a_fractional_decentralisation_parameter() {
+    let dir = &genesis_dirs()[0].1;
+    let text = std::fs::read_to_string(dir.join("shelley-genesis.json")).unwrap();
+    let mut json: Value = serde_json::from_str(&text).unwrap();
+    json["protocolParams"]["decentralisationParam"] = serde_json::json!(0.35);
+    let out = tempfile::tempdir().unwrap();
+    let path = out.path().join("shelley-genesis.json");
+    std::fs::write(&path, json.to_string()).unwrap();
+    let (genesis, _) = ShelleyGenesis::load_with_hash(&path).unwrap();
+    let p = super::query::genesis_config_snapshot(&genesis).protocol_params;
+    assert_eq!((p.d_num, p.d_den), (7, 20));
+}
+
 /// `FromJSON AlonzoGenesis` (`Alonzo/Genesis.hs` L224-245), `FromJSON ConwayGenesis`
 /// (`Conway/Genesis.hs` L156-165) and the parsers under them.
 #[tokio::test(flavor = "multi_thread")]
