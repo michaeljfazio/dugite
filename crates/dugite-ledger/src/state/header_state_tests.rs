@@ -589,6 +589,7 @@ fn the_ledgers_history_follows_a_rollback() {
     let h = c.ledger.header_history();
     assert_eq!(h.len(), to - 3 + 1);
     assert_same_state(h.current(), &c.applied[to - 3].live);
+    assert_eq!(h.restarts(), 0, "nothing was lost");
 
     // A snapshot of a chain this ledger was never on starts a new history.
     let mut other = Chain::new();
@@ -597,6 +598,33 @@ fn the_ledgers_history_follows_a_rollback() {
     let h = other.ledger.header_history();
     assert!(h.is_empty());
     assert_eq!(h.current().point(), c.ledger.tip.point);
+    assert_eq!(h.restarts(), 1);
+}
+
+/// A history that does not lead to the ledger's state starts again at the tip. That is
+/// counted each time, and not when it had the state of the tip only.
+#[test]
+fn a_history_that_loses_its_states_is_counted() {
+    let mut c = Chain::new();
+    c.full_epoch(0, |_| {});
+    c.ledger.sync_header_history();
+    assert_eq!(c.ledger.header_history().restarts(), 0);
+    for lost in 1..=2 {
+        assert!(!c.ledger.header_history().is_empty(), "control");
+        c.ledger.consensus.evolving_nonce = Hash32::from_bytes([lost; 32]);
+        for _ in 0..2 {
+            // Reading it changes nothing.
+            let h = c.ledger.header_history();
+            assert_eq!((h.len(), h.restarts()), (0, u64::from(lost)));
+        }
+        c.ledger.sync_header_history();
+        // It had one state: nothing is lost.
+        c.ledger.consensus.evolving_nonce = Hash32::from_bytes([lost + 10; 32]);
+        c.ledger.sync_header_history();
+        assert_eq!(c.ledger.header_history().restarts(), u64::from(lost));
+        c.apply(c.applied.last().unwrap().block.slot().0 + 1);
+        assert_eq!(c.ledger.header_history().len(), 1);
+    }
 }
 
 /// No snapshot of the ledger has the history in it, and a state loaded from one

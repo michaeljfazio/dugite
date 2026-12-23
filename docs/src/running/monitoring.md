@@ -284,6 +284,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_header_check_states_compared_total` | Header states of peer chains compared with the ledger's for the same block |
 | `dugite_header_check_states_skipped_total` | Header states of peer chains that were not compared, because the ledger was more than k blocks past them |
 | `dugite_header_check_state_mismatches_total` | Header states of peer chains that differ from the ledger's. Must stay 0 |
+| `dugite_header_history_lost_total` | How often the header states of our own last k blocks were lost. Until k more blocks are applied, headers of a chain that leaves ours before that point cannot be judged. Must stay 0 |
 | `dugite_chainsync_own_chain_stalled_total` | ChainSync sessions ended, without blaming the peer, because our own chain did not move for 300 s while one of the peer's headers waited for it |
 | `dugite_era_rule_disagreements_total` | Blocks of our own chain that a replay applied although they start another era than the hard-fork rule gives. It must stay 0: the same block from a peer would be refused |
 | `dugite_blocks_forged_total` | Total blocks forged by this node |

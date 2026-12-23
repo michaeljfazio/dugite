@@ -578,6 +578,8 @@ pub struct NodeMetrics {
     pub header_check_states_skipped_total: AtomicU64,
     /// Header states of peer chains that differ from the ledger state for the same block; must stay 0.
     pub header_check_state_mismatches_total: AtomicU64,
+    /// How often the header states of our own last k blocks were lost; must stay 0.
+    pub header_history_lost_total: AtomicU64,
     /// ChainSync sessions ended because our own chain did not move while a header
     /// waited for it. The peer is not at fault.
     pub chainsync_own_chain_stalled_total: AtomicU64,
@@ -976,6 +978,7 @@ impl NodeMetrics {
             header_check_states_compared_total: AtomicU64::new(0),
             header_check_states_skipped_total: AtomicU64::new(0),
             header_check_state_mismatches_total: AtomicU64::new(0),
+            header_history_lost_total: AtomicU64::new(0),
             chainsync_own_chain_stalled_total: AtomicU64::new(0),
             leader_checks_total: AtomicU64::new(0),
             leader_checks_not_elected: AtomicU64::new(0),
@@ -1982,6 +1985,11 @@ impl NodeMetrics {
                 "dugite_header_check_state_mismatches_total",
                 "Header states of peer chains that differ from the ledger state for the same block; must stay 0",
                 &self.header_check_state_mismatches_total,
+            ),
+            (
+                "dugite_header_history_lost_total",
+                "How often the header states of our own last k blocks were lost: headers of forks were not judged until k more blocks were applied; must stay 0",
+                &self.header_history_lost_total,
             ),
             (
                 "dugite_chainsync_own_chain_stalled_total",
