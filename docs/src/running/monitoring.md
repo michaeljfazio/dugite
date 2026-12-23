@@ -347,7 +347,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_utxo_store_compaction_max_us` | Longest single LSM compaction of the UTxO store since start, microseconds |
 | `dugite_utxo_store_compaction_last_us` | Most recent LSM compaction of the UTxO store, microseconds |
 | `dugite_ledger_replay_duration_seconds` | Duration of last ledger replay in seconds |
-| `dugite_gsm_state` | Genesis State Machine state: 0=PreSyncing, 1=Syncing, 2=CaughtUp |
+| `dugite_gsm_state` | Genesis State Machine state, in both consensus modes: 0=PreSyncing, 1=Syncing, 2=CaughtUp. A Praos node that uses ledger peers or peer sharing and no `bootstrapPeers` stays at 0 for good, at the tip too, as cardano-node does: take `dugite_tip_age_seconds` for its health |
 | `dugite_consensus_mode` | 0=Praos, 1=Ouroboros Genesis |
 | `dugite_loe_tip_slot` | Limit on Eagerness tip slot published to chain selection |
 | `dugite_utxo_count` | Number of entries in the UTxO set |

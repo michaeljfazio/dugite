@@ -21,7 +21,13 @@ dugite-node run \
   ...
 ```
 
-When not enabled (the default `praos` mode), the GSM immediately enters `CaughtUp` and all Genesis constraints are disabled. This is the recommended mode for nodes that sync from Mithril snapshots.
+In the default `praos` mode the state machine goes through the same states, as cardano-node's does, but there is no Limit on Eagerness, no density rule and no other Genesis constraint. The state then decides three things only:
+
+- with `bootstrapPeers` in the topology, whether the node may use bootstrap peers and trustable local roots only (below `CaughtUp`);
+- with `bootstrapPeers`, that the node is in bulk-sync mode (below `CaughtUp`);
+- whether ledger snapshots wait out a random delay (once it has been in `CaughtUp`).
+
+A Praos node that uses ledger peers or peer sharing and has no `bootstrapPeers` stays in `PreSyncing` for good, at the tip too. That is normal and restricts nothing. `praos` is the recommended mode for nodes that sync from Mithril snapshots.
 
 ### State Transitions
 

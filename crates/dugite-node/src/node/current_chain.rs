@@ -183,12 +183,13 @@ impl CurrentChainCheck {
     /// theirFrag (anchor ourFrag')`), if it goes back further. `shared` headers of it
     /// are on our chain, `depth` blocks of ours come after those.
     ///
-    /// Not while the node is `Syncing`: then the governor anchors the candidates at our
+    /// Not while a Genesis node is `Syncing`: then the governor anchors the candidates at our
     /// immutable tip, which can be thousands of blocks further back, and would have to
     /// put that part back at every run. This only saves work. Where a trim is done, the
     /// governor puts it back from the same state of the ChainDB (`Governor::run`).
     fn trim(&self, candidate: &CandidateFragment, shared: usize, depth: usize) {
-        if self.gsm.borrow().state == GenesisSyncState::Syncing {
+        let gsm = *self.gsm.borrow();
+        if gsm.genesis_mode && gsm.state == GenesisSyncState::Syncing {
             return;
         }
         let last_k = usize::try_from(self.k).unwrap_or(usize::MAX);
@@ -251,6 +252,7 @@ mod tests {
         let gsm = watch::channel(GsmSnapshot {
             state: GenesisSyncState::CaughtUp,
             loe_slot: None,
+            genesis_mode: true,
         });
         let mut check =
             CurrentChainCheck::new(addr, Candidates::default(), db, peer.clone(), gsm.1, 40);
@@ -271,6 +273,7 @@ mod tests {
         let gsm = watch::channel(GsmSnapshot {
             state: GenesisSyncState::CaughtUp,
             loe_slot: None,
+            genesis_mode: true,
         });
         // Whichever hash is the lower one.
         for (boundary, main) in [(2, 3), (3, 2)] {

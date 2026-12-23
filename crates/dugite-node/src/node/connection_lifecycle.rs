@@ -4118,10 +4118,7 @@ impl ConnectionLifecycleManager {
                                 }
                                 if let (Some(ref cs), Some(since)) = (&csj, unproductive_since_ms)
                                 {
-                                    let is_genesis_bulk_sync = gsm_snapshot_rx_for_starv
-                                        .borrow()
-                                        .state
-                                        != crate::gsm::GenesisSyncState::CaughtUp;
+                                    let is_genesis_bulk_sync = gsm_snapshot_rx_for_starv.borrow().genesis_sync();
                                     let starv = chainsel_starvation_ms
                                         .load(std::sync::atomic::Ordering::Relaxed);
                                     let last_starvation_ms =
@@ -4412,8 +4409,7 @@ impl ConnectionLifecycleManager {
                                             (&csj, unproductive_since_ms)
                                         {
                                             let is_genesis_bulk_sync =
-                                                gsm_snapshot_rx_for_starv.borrow().state
-                                                    != crate::gsm::GenesisSyncState::CaughtUp;
+                                                gsm_snapshot_rx_for_starv.borrow().genesis_sync();
                                             let starv = chainsel_starvation_ms
                                                 .load(std::sync::atomic::Ordering::Relaxed);
                                             let last_starvation_ms =
@@ -4474,10 +4470,7 @@ impl ConnectionLifecycleManager {
                             // regardless, but only the dynamo role rotates.
                             if let Some(ref cs) = csj {
                                 if let Some(claim_ms) = claim_start_ms {
-                                    let is_genesis_bulk_sync = gsm_snapshot_rx_for_starv
-                                        .borrow()
-                                        .state
-                                        != crate::gsm::GenesisSyncState::CaughtUp;
+                                    let is_genesis_bulk_sync = gsm_snapshot_rx_for_starv.borrow().genesis_sync();
                                     if is_genesis_bulk_sync {
                                         let now_ms = std::time::SystemTime::now()
                                             .duration_since(std::time::UNIX_EPOCH)
@@ -5713,6 +5706,7 @@ impl ConnectionLifecycleManager {
             tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
                 state: crate::gsm::GenesisSyncState::CaughtUp,
                 loe_slot: None,
+                genesis_mode: false,
             })
             .1,
             None,
@@ -5796,6 +5790,7 @@ impl ConnectionLifecycleManager {
             tokio::sync::watch::channel(crate::gsm::GsmSnapshot {
                 state: crate::gsm::GenesisSyncState::CaughtUp,
                 loe_slot: None,
+                genesis_mode: false,
             })
             .1,
             None,
@@ -8571,6 +8566,7 @@ pub(crate) mod tests {
         let snapshot = crate::gsm::GsmSnapshot {
             state,
             loe_slot: None,
+            genesis_mode: true,
         };
         let (states, now) = tokio::sync::watch::channel(snapshot);
         lc.gsm_snapshot_rx = now;

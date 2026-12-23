@@ -114,6 +114,14 @@ pub fn requires_bootstrap_peers(
     ledger_too_old && use_bootstrap_peers != UseBootstrapPeers::DontUseBootstrapPeers
 }
 
+/// The number at which the GSM takes the HAA for satisfied, see
+/// [`NodePeerManager::gsm_active_blp_signal`]: the configured
+/// `MinBigLedgerPeersForTrustedState`, or 1 if that is 0, so that there is a number
+/// for "not satisfied".
+pub fn gsm_min_active_blp(configured: usize) -> usize {
+    configured.max(1)
+}
+
 /// Configuration for the node's peer management.
 ///
 /// `diffusion_mode`, `peer_sharing_enabled`, `use_ledger_peers` and
@@ -1710,14 +1718,17 @@ impl NodePeerManager {
     }
 
     /// The `active_blp_count` the SyncStatus emitter (`node/mod.rs`) sends the
-    /// GSM: `min_active_blp` while [`Self::haa_satisfied`] holds (Haskell
-    /// `TrustedStateWithExternalPeers`), else the real active big-ledger-peer
-    /// count. The GSM's PreSyncing → Syncing gate is `>= min_active_blp`.
+    /// GSM: at least [`gsm_min_active_blp`], its gate from PreSyncing to Syncing, if
+    /// and only if [`Self::haa_satisfied`] holds (Haskell
+    /// `TrustedStateWithExternalPeers`). Else the active big ledger peers, but never
+    /// so many that the gate opens: outside the Genesis branch of the HAA no number
+    /// of them does (a Praos relay has five and is in `UntrustedState`).
     pub fn gsm_active_blp_signal(&self, min_active_blp: usize) -> usize {
+        let gate = gsm_min_active_blp(min_active_blp);
         if self.haa_satisfied(min_active_blp) {
-            min_active_blp
+            gate
         } else {
-            self.active_big_ledger_peer_count()
+            self.active_big_ledger_peer_count().min(gate - 1)
         }
     }
 

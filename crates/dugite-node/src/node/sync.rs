@@ -3642,8 +3642,8 @@ pub(crate) async fn forecast_park_with_window(
     // at the immutable tip, deadlocking the sync). Park and wait instead.
     gsm_snapshot_rx: Option<&watch::Receiver<crate::gsm::GsmSnapshot>>,
     // Highest tip slot reported by any peer (global monotonic max,
-    // `metrics.max_advertised_peer_tip_untrusted()`). In **Praos** mode the GSM is always
-    // `CaughtUp`, so `gsm_snapshot_rx` never marks bulk sync — yet a Praos
+    // `metrics.max_advertised_peer_tip_untrusted()`). In **Praos** mode
+    // `gsm_snapshot_rx` never marks a Genesis sync — yet a Praos
     // from-genesis resync IS bulk sync and legitimately lags the header tip by
     // far more than a stability window. We compare this against our local tip
     // to detect "behind the network" and pick the longer, patient timeout.
@@ -3710,10 +3710,10 @@ pub(crate) async fn forecast_park_with_window(
             Err(out) => {
                 let first_after_tip = out.at.map_or(0, |at| at.0 + 1);
                 let range = out.max_for.0.saturating_sub(first_after_tip);
-                let genesis_bulk_sync = gsm_snapshot_rx
-                    .is_some_and(|rx| rx.borrow().state != crate::gsm::GenesisSyncState::CaughtUp);
-                // Praos from-genesis resync is bulk sync too, but GSM is always
-                // `CaughtUp` so `genesis_bulk_sync` can't see it. Detect "behind
+                let genesis_bulk_sync =
+                    gsm_snapshot_rx.is_some_and(|rx| rx.borrow().genesis_sync());
+                // Praos from-genesis resync is bulk sync too, but not under the rules
+                // of Genesis mode, which `genesis_bulk_sync` is about. Detect "behind
                 // the network" from the tip gap: if the highest peer-reported
                 // tip leads our local tip by more than a (per-era) stability
                 // window, our ledger is legitimately lagging the header tip and
@@ -9855,6 +9855,7 @@ mod fix1_replay_publish_tests {
         let (gsm_tx, gsm_rx) = watch::channel(GsmSnapshot {
             state: GenesisSyncState::Syncing,
             loe_slot: None,
+            genesis_mode: true,
         });
         let _ = gsm_tx; // keep alive
 
