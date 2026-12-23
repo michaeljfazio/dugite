@@ -892,6 +892,51 @@ fn pool_queries_are_the_bytes_cardano_cli_sends() {
     }
 }
 
+/// `fixtures/n2c_small_replies.json`: what cardano-cli 11.7.0.0 (`latest query ..`) printed for
+/// a reply, or `null` where it printed nothing and exited 1. dugite-cli does the same: a reply
+/// it cannot read is never printed as 0, as an empty text or as `DefaultNo`.
+#[test]
+fn small_queries_print_what_cardano_cli_prints() {
+    let cases: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/n2c_small_replies.json")).unwrap();
+    let bytes = |value: &serde_json::Value| hex::decode(value.as_str().unwrap()).unwrap();
+    let (mut printed, mut refused) = (0, 0);
+    for case in cases.as_array().unwrap() {
+        let args: Vec<&str> = case["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|arg| arg.as_str().unwrap())
+            .collect();
+        let query = bytes(&case["query"]);
+        let sent = format!("query {}", hex::encode(&query));
+        let (output, asked) = run(
+            &args,
+            Script(vec![
+                (query_bytes("era"), tip_fixture("era")),
+                (query, bytes(&case["reply"])),
+            ]),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(asked.contains(&sent), "{args:?}: {asked:?} {stderr}");
+        match case["stdout"].as_str() {
+            Some(expected) => {
+                assert!(output.status.success(), "{case}: {stderr}");
+                // cardano-cli writes no line end here; ours of `treasury` stays.
+                let ours = stdout(&output);
+                assert_eq!(ours.strip_suffix('\n').unwrap_or(&ours), expected, "{case}");
+                printed += 1;
+            }
+            None => {
+                assert_eq!(output.status.code(), Some(1), "{case}");
+                assert_eq!(stdout(&output), "", "{case}");
+                refused += 1;
+            }
+        }
+    }
+    assert_eq!((printed, refused), (12, 13));
+}
+
 /// cardano-cli 11.7.0.0 refuses each of these command lines, before it opens the socket: it
 /// needs `--all-stake-pools` or an id, and an id has the prefix `pool` or is hex.
 #[test]

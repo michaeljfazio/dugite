@@ -59,13 +59,13 @@ Exactly one of `--address`, `--tx-in`, or `--whole` must be provided.
 Output:
 
 ```
-TxHash#Ix                                                            Datum           Lovelace
-------------------------------------------------------------------------------------------------
-a1b2c3d4...#0                                                           no            5000000
-e5f6a7b8...#1                                                          yes           10000000
-
-Total UTxOs: 2
+                           TxHash                                TxIx         Amount
+--------------------------------------------------------------------------------------
+a1b2c3d4... 0    5000000 lovelace + TxOutDatumNone
+e5f6a7b8... 1    10000000 lovelace + 7 <policy id>.<asset name in hex> + TxOutDatumInline
 ```
+
+Tokens follow the lovelace. The datum and the reference script are not shown.
 
 ## Protocol Parameters
 
@@ -223,6 +223,9 @@ dugite-cli query stake-snapshot \
   --socket-path ./node.sock \
   --stake-pool-id pool1abc...
 ```
+
+The output is cardano-cli's JSON: `stakeMark`, `stakeSet` and `stakeGo` in lovelace, for each
+pool under `pools` and for all stake under `total`.
 
 ## Governance State (Conway)
 
@@ -388,13 +391,17 @@ dugite-cli query constitution --socket-path ./node.sock
 
 Output:
 
+```json
+{
+    "anchor": {
+        "dataHash": "a1b2c3d4e5f6...",
+        "url": "https://constitution.gov/hash.json"
+    },
+    "script": "fa24fb30..."
+}
 ```
-Constitution
-============
-URL:         https://constitution.gov/hash.json
-Data Hash:   a1b2c3d4e5f6...
-Script Hash: none
-```
+
+`script` is left out if the constitution has no guardrails script.
 
 ## Ratification State (Conway)
 
