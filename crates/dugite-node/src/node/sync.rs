@@ -5790,11 +5790,10 @@ pub(crate) async fn chainsync_client_task(
                             }
                         }
 
-                        // Soon after the wait, but not at once: `our_chain.intersects()`
-                        // above takes the lock of the ChainDB. Our chain can change
-                        // meanwhile, and this then finds another one than the wait did.
-                        // It moves counters only; before it decides anything, both have
-                        // to go by the same view of our chain.
+                        // By the same view of our chain as the wait ended with
+                        // (`checkTime` hands its ledger view to `checkValid`): our chain
+                        // can have changed since, as `our_chain.intersects()` above takes
+                        // the lock of the ChainDB.
                         //
                         // The session waits for the check, and for room to run it: the
                         // peer does not answer for that time either.

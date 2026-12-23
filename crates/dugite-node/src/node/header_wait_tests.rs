@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use super::connection_lifecycle::PendingHeader;
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
-use super::header_shadow::{HeaderShadow, PeerShadow, WireHeader};
+use super::header_shadow::{Finding, HeaderShadow, LeftOut, PeerShadow, WireHeader};
 use super::header_shadow_tests::{at, chain, header_of, send, send_wire, session, sibling, tagged};
 use super::header_wait::{wait_for_header, Gate, Tips, OWN_CHAIN_STALL};
 use super::vrf_output_tests::{conway_wire_header, signed_block};
@@ -84,6 +84,48 @@ async fn a_header_past_the_forecast_range_waits_for_our_chain() {
         assert_eq!(over(&mut waiting).await, None, "our tip is {}", ours.slot.0);
     }
     panic!("our chain never got there");
+}
+
+/// A header that has waited is judged by our chain as the wait found it, also when that
+/// has changed since: `checkTime` hands its ledger view to `checkValid`
+/// (`ChainSync/Client.hs`). Otherwise a header that is no longer in range would have to
+/// be left out after its wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_is_judged_by_the_chain_that_its_wait_found() {
+    let (mut h, tip, _) = node().await;
+    let blocks = chain(&h, tip, 2, 5).await;
+    let mut waited = session(&h, &at(tip));
+    let mut other = session(&h, &at(tip));
+    for (_, header) in &blocks {
+        for peer in [&mut waited, &mut other] {
+            assert_eq!(send(peer, header).await, Finding::Passed, "control");
+        }
+    }
+    let before = restarted_ledger(&h).await;
+    for (block, _) in &blocks {
+        h.deliver(block).await;
+    }
+    let last = header_of(&blocks[4].1);
+    let last = (last.slot.0, last.header_hash);
+    assert_eq!(h.ledger_tip_point().await, at(last), "control: applied");
+
+    // In range of our tip, and past the range of the tip we had before.
+    let from = (last.0 + 1).max(tip.0 + 1 + WINDOW);
+    let (next, block) = won_block(&h, CONWAY, from, 7, last.1).await;
+    assert!(next.0 < last.0 + 1 + WINDOW, "control");
+    let header = conway_wire_header(&block);
+    let cancel = CancellationToken::new();
+    assert_eq!(wait(&mut waited, next.0, &cancel).await, READY);
+
+    // Our chain goes back between the wait and the check.
+    h.node.header_shadow.publish(&before);
+    assert_eq!(send(&mut waited, &header).await, Finding::Passed);
+    let found = send(&mut other, &header).await;
+    assert_eq!(found, Finding::LeftOut(LeftOut::Wait), "control");
+    // One header only is judged by it.
+    waited.anchor(&at(last));
+    let found = send(&mut waited, &header).await;
+    assert_ne!(found, Finding::Passed);
 }
 
 /// The first slot past the range waits and the one before does not

@@ -654,6 +654,16 @@ pub(crate) struct PeerShadow {
     mismatch_logged: bool,
     /// The headers whose results this session holds, the oldest first.
     held: VecDeque<HeaderId>,
+    /// Our own chain as the wait for the header in this slot last saw it, once that
+    /// can judge the slot. The header is judged by it, as Haskell's `checkValid` takes
+    /// the ledger view of `checkTime`: our chain may have moved since.
+    pinned: Option<Pinned>,
+}
+
+struct Pinned {
+    slot: SlotNo,
+    own: Arc<OwnChain>,
+    intersection: HeaderMark,
 }
 
 /// Why it is not known where a peer's chain stands.
@@ -724,6 +734,7 @@ impl PeerShadow {
             assumed: None,
             mismatch_logged: false,
             held: VecDeque::new(),
+            pinned: None,
         }
     }
 
@@ -731,6 +742,7 @@ impl PeerShadow {
     /// rollback.
     pub(crate) fn anchor(&mut self, point: &Point) {
         self.at = point.clone();
+        self.pinned = None;
         if self.chain.as_mut().is_some_and(|c| c.rewind(point)) {
             let tip = self.chain.as_ref().and_then(|c| c.current().tip());
             if self.compared.map(|t| t.slot) > tip.map(|t| t.slot) {
@@ -797,21 +809,29 @@ impl PeerShadow {
         Ok((own, intersection))
     }
 
-    /// Where a next header at `slot` would stand.
+    /// Where a next header at `slot` would stand. When our chain can judge it, the
+    /// header is judged by that chain ([`Self::roll_forward`]).
     pub(crate) fn standing(&mut self, slot: SlotNo) -> Result<Standing, Unplaced> {
+        self.pinned = None;
         let (own, intersection) = self.meet()?;
         let parent = self.chain.as_ref().ok_or(Unplaced::NoState)?.current();
         let from = Chain {
             intersection,
             parent,
         };
-        Ok(Standing {
+        let standing = Standing {
             intersection: intersection.tip.map(|t| t.slot),
             era: slot_view(&own.clock, &own.views, own.security_param, &from, slot)
                 .map(|(_, era)| era),
             ours: own.history.current().tip(),
             theirs: parent.tip(),
-        })
+        };
+        self.pinned = standing.era.is_ok().then_some(Pinned {
+            slot,
+            own,
+            intersection,
+        });
+        Ok(standing)
     }
 
     /// The peer's next header, and what was found of it. The error ends the session.
@@ -881,8 +901,13 @@ impl PeerShadow {
     /// Everything but the cryptography.
     fn judge(&mut self, arrived: &WireHeader<'_>) -> Outcome {
         use Outcome::LeftOut as Not;
-        let Ok((own, intersection)) = self.meet() else {
-            return Not(LeftOut::NoState);
+        let seen = self.pinned.take().filter(|p| p.slot == arrived.tip.slot);
+        let (own, intersection) = match seen {
+            Some(pinned) => (pinned.own, pinned.intersection),
+            None => match self.meet() {
+                Ok(met) => met,
+                Err(_) => return Not(LeftOut::NoState),
+            },
         };
 
         let Some((era, size)) = era_and_size(arrived.wrapped) else {
