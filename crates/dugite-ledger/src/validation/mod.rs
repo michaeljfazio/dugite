@@ -609,18 +609,12 @@ pub struct ValidationContext {
     // ---------------------------------------------------------------------
     // MIR (Move Instantaneous Rewards) — Shelley–Babbage only.
     //
-    // All four fields are optional so the lenient-default convention used
+    // The fields are optional so the lenient-default convention used
     // by every other context field (return false / no error when None) is
     // preserved.  See `validation/mir.rs` for the predicates.
     // ---------------------------------------------------------------------
-    /// Treasury pot balance (in lovelace).  Used by the MIR predicates
-    /// `InsufficientForInstantaneousRewards` /
-    /// `InsufficientForTransferDELEG` when the source is `Treasury`.
-    pub treasury: Option<Lovelace>,
-    /// Reserves pot balance (in lovelace).  Used by the MIR predicates
-    /// `InsufficientForInstantaneousRewards` /
-    /// `InsufficientForTransferDELEG` when the source is `Reserves`.
-    pub reserves: Option<Lovelace>,
+    /// The pots and `dsIRewards` before the transaction, which the MIR rules on amounts read.
+    pub mir_pots: Option<Arc<mir::MirPots>>,
     /// Number of slots per epoch (e.g. 432_000 for mainnet).  Required by
     /// the MIR `MIRCertificateTooLateInEpoch` predicate to compute the
     /// first slot of the next epoch.
@@ -630,17 +624,6 @@ pub struct ValidationContext {
     /// `ProtocolParameters`) to compute `stabilityWindow = ceil(3k / f)`
     /// for the MIR `MIRCertificateTooLateInEpoch` predicate.
     pub security_param: Option<u64>,
-    /// Snapshot of the per-credential accumulated MIR rewards for the
-    /// current epoch (Haskell `dsIRewards`).  Used by the Alonzo+ MIR
-    /// `MIRProducesNegativeUpdate` predicate to detect a delta that
-    /// would push a recipient's balance below zero.
-    ///
-    /// Keys are credential hashes padded to `Hash32` (zero-extended) for
-    /// symmetry with `reward_accounts` and `registered_dreps`.  When
-    /// `None` the predicate is silently skipped (lenient default —
-    /// callers without `dsIRewards` plumbing must accept this partial
-    /// limitation).
-    pub accumulated_mir_balances: Option<Arc<HashMap<Hash32, i64>>>,
     /// Set of currently registered genesis-delegate keys (`keysSet
     /// GenDelegs` in Haskell).  Used by the Shelley PPUP predicate
     /// `NonGenesisUpdatePPUP` to verify that every key in a pre-Conway
@@ -931,10 +914,14 @@ impl ValidationContext {
         self
     }
 
-    /// Set the Treasury and Reserves pot balances used by MIR predicates.
-    pub fn with_pots(mut self, treasury: Lovelace, reserves: Lovelace) -> Self {
-        self.treasury = Some(treasury);
-        self.reserves = Some(reserves);
+    /// Set the pots of an epoch that has had no MIR certificate so far.
+    pub fn with_pots(self, treasury: Lovelace, reserves: Lovelace) -> Self {
+        self.with_mir_pots(mir::MirPots::new(treasury, reserves))
+    }
+
+    /// Set the pots and the MIR certificates' rewards and transfers of the epoch so far.
+    pub fn with_mir_pots(mut self, pots: mir::MirPots) -> Self {
+        self.mir_pots = Some(Arc::new(pots));
         self
     }
 
@@ -943,76 +930,6 @@ impl ValidationContext {
     pub fn with_epoch_geometry(mut self, epoch_length: u64, security_param: u64) -> Self {
         self.epoch_length = Some(epoch_length);
         self.security_param = Some(security_param);
-        self
-    }
-
-    /// Set the per-credential accumulated MIR rewards snapshot used by
-    /// the Alonzo+ MIR `MIRProducesNegativeUpdate` predicate.
-    pub fn with_accumulated_mir_balances(mut self, balances: HashMap<Hash32, i64>) -> Self {
-        self.accumulated_mir_balances = Some(Arc::new(balances));
-        self
-    }
-
-    pub fn with_accumulated_mir_balances_arc(
-        mut self,
-        balances: Arc<HashMap<Hash32, i64>>,
-    ) -> Self {
-        self.accumulated_mir_balances = Some(balances);
-        self
-    }
-
-    /// Populate `accumulated_mir_balances` from a [`crate::state::LedgerState`]
-    /// snapshot.
-    ///
-    /// In Haskell, `dsIRewards` is the per-credential pending MIR delta map
-    /// stored on `DState` for both Reserves and Treasury pots — it tracks
-    /// MIR-cert deltas that have been *announced* but not yet credited (the
-    /// drain happens at the epoch boundary).  Dugite does not yet maintain a
-    /// separate pending-delta map: MIR distributions update
-    /// `certs.reward_accounts` immediately on cert apply.
-    ///
-    /// This helper takes a *post-distribution* snapshot of `reward_accounts`
-    /// and exposes it as `accumulated_mir_balances`, so the Alonzo+
-    /// `MIRProducesNegativeUpdate` predicate can fire when a fresh negative
-    /// delta would push a credential's recorded balance below zero.
-    ///
-    /// ## Bounded fidelity
-    ///
-    /// This is **not** a faithful Haskell `dsIRewards` reconstruction — it is
-    /// the post-credit reward-accounts view, which is suitable for catching
-    /// obvious negative updates in pre-Conway replay tests but **not** for
-    /// exact byte-for-byte parity with Haskell on the Shelley–Babbage history.
-    /// Use it for fixture-driven tests, not for live replay assertions that
-    /// require strict parity.
-    ///
-    /// ## Mainnet impact: zero
-    ///
-    /// Mainnet has been Conway (PV ≥ 9) since September 2024.  MIR certs were
-    /// removed at the era boundary; [`mir::validate_mir_cert`] short-circuits
-    /// `Ok(())` for `pv >= 9`, so this helper is exercised only by pre-Conway
-    /// fixtures and replay paths.  The Conway short-circuit here returns an
-    /// empty accumulator, mirroring the live behaviour.
-    pub fn with_accumulated_mir_balances_from_ledger(
-        mut self,
-        ledger: &crate::state::LedgerState,
-    ) -> Self {
-        // Conway+ has no MIR certs — accumulator is structurally empty.
-        if ledger.epochs.protocol_params.protocol_version_major >= 9 {
-            self.accumulated_mir_balances = Some(Arc::new(HashMap::new()));
-            return self;
-        }
-        // Pre-Conway: snapshot reward_accounts as best-effort i64 deltas.
-        // Lovelace is u64; clamp to i64::MAX on the (impossible-in-practice)
-        // overflow so the predicate's signed arithmetic stays well-defined.
-        let snapshot: HashMap<Hash32, i64> = ledger
-            .certs
-            .reward_accounts
-            .iter()
-            .map(|(cred_hash, lovelace)| {
-                (*cred_hash, i64::try_from(lovelace.0).unwrap_or(i64::MAX))
-            })
-            .collect();
-        self.accumulated_mir_balances = Some(Arc::new(snapshot));
         self
     }
 
@@ -2746,11 +2663,6 @@ pub enum ValidationError {
     /// aggregating an MIR cert's deltas with the existing `dsIRewards`
     /// accumulator, no recipient may end up with a negative balance.
     ///
-    /// Dugite implements this conservatively when an
-    /// `accumulated_mir_balances` snapshot is supplied by the caller; when
-    /// the snapshot is `None`, the check is silently skipped (documented
-    /// limitation — full simulation requires `dsIRewards` plumbing).
-    ///
     /// Reference: Haskell `checkStakeAddressesMIR` (Alonzo+ branch) in
     /// `Shelley.Rules.Deleg`.
     #[error("MIRProducesNegativeUpdate: credentials={credentials:?}")]
@@ -4324,11 +4236,12 @@ pub fn validate_transaction_with_context(
     // Reference: `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Deleg.hs`.
     // -------------------------------------------------------------------
     if params.protocol_version_major < 9 {
-        for cert in &tx.body.certificates {
-            if let Err(errs) = mir::validate_mir_cert(cert, params, current_slot, context) {
-                extra_errors.extend(errs);
-            }
-        }
+        extra_errors.extend(mir::validate_mir_certs(
+            &tx.body.certificates,
+            params,
+            current_slot,
+            context,
+        ));
     }
 
     // -------------------------------------------------------------------

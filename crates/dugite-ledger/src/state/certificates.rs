@@ -76,9 +76,8 @@ pub(crate) fn is_conway_only_certificate(cert: &Certificate) -> bool {
 /// itself does not re-verify per-credential non-negativity at this
 /// boundary (that is enforced by the earlier, separate DELEG-time
 /// `MIRProducesNegativeUpdate` / `InsufficientForInstantaneousRewards`
-/// checks — see `validation/mir.rs`, which documents known Phase-1
-/// admission gaps for this). Since dugite cannot yet guarantee those
-/// checks always ran, this function also requires every registered
+/// checks — see `validation/mir.rs`). Blocks applied without validation do
+/// not run those checks, so this function also requires every registered
 /// credential's resulting balance to stay non-negative before committing;
 /// any violation is folded into the same `NoMirTransfer` no-op path rather
 /// than panicking. This never changes behavior on valid history (the

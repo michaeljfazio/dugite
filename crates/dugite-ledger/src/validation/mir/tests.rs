@@ -52,6 +52,21 @@ fn mir_cert_transfer(source: MIRSource, coin: u64) -> Certificate {
     }
 }
 
+/// Judge one certificate.
+fn validate_mir_cert(
+    cert: &Certificate,
+    params: &ProtocolParameters,
+    current_slot: u64,
+    ctx: &ValidationContext,
+) -> Result<(), Vec<ValidationError>> {
+    let errors = validate_mir_certs(std::slice::from_ref(cert), params, current_slot, ctx);
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
 /// Default lenient test context — no MIR-specific state plumbed.
 fn ctx_lenient() -> ValidationContext {
     ValidationContext::default()
@@ -185,50 +200,163 @@ fn test_mir_negatives_pre_alonzo_rejected() {
         .any(|e| matches!(e, ValidationError::MIRNegativesNotCurrentlyAllowed)));
 }
 
+/// From Alonzo on a certificate may take back what an earlier one of the epoch gives.
 #[test]
 fn test_mir_negatives_alonzo_allowed() {
     let params = params_with_pv(5); // Alonzo
-                                    // No accumulated_mir_balances → MIRProducesNegativeUpdate skipped.
     let ctx = ctx_full(1_000_000, 1_000_000);
-    let cert = mir_cert_distribute(MIRSource::Reserves, vec![(cred([1u8; 28]), -100)]);
-    assert!(validate_mir_cert(&cert, &params, 0, &ctx).is_ok());
+    let give_and_take = |taken: i64| {
+        let certs = [100, -taken].map(|amount| {
+            mir_cert_distribute(MIRSource::Reserves, vec![(cred([1u8; 28]), amount)])
+        });
+        validate_mir_certs(&certs, &params, 0, &ctx)
+    };
+    assert!(give_and_take(100).is_empty());
+    let errors = give_and_take(101);
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [ValidationError::MIRProducesNegativeUpdate { credentials }] if credentials.len() == 1
+        ),
+        "{errors:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------
-// MIRProducesNegativeUpdate (Alonzo+)
+// The state the certificates before this one left (`dsIRewards`)
 // ---------------------------------------------------------------------------
 
+/// A credential's reward out of one pot takes nothing from its reward out of the other.
 #[test]
-fn test_mir_produces_negative_update_alonzo() {
-    let params = params_with_pv(5); // Alonzo
-    let credential = cred([7u8; 28]);
-    let key = credential.to_hash().to_hash32_padded();
-    let mut accumulated = std::collections::HashMap::new();
-    accumulated.insert(key, 50i64); // recipient already has 50 accumulated
-
-    let ctx = ctx_full(1_000_000, 1_000_000).with_accumulated_mir_balances(accumulated);
-
-    // delta = -100 → 50 + (-100) = -50 → reject.
-    let cert = mir_cert_distribute(MIRSource::Reserves, vec![(credential, -100)]);
-    let errors = validate_mir_cert(&cert, &params, 0, &ctx).unwrap_err();
-    assert!(errors
-        .iter()
-        .any(|e| matches!(e, ValidationError::MIRProducesNegativeUpdate { .. })));
+fn a_negative_amount_needs_a_reward_from_the_same_pot() {
+    let params = params_with_pv(5);
+    let ctx = ctx_full(1_000_000, 1_000_000);
+    let who = || cred([7u8; 28]);
+    let certs = [
+        mir_cert_distribute(MIRSource::Treasury, vec![(who(), 500)]),
+        mir_cert_distribute(MIRSource::Reserves, vec![(who(), -100)]),
+    ];
+    let errors = validate_mir_certs(&certs, &params, 0, &ctx);
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [ValidationError::MIRProducesNegativeUpdate { .. }]
+        ),
+        "{errors:?}"
+    );
 }
 
+/// Up to Mary a credential's later amount replaces the earlier one (`Map.union`), from Alonzo on
+/// it adds to it (`Map.unionWith (<>)`). What the pot must hold follows from that.
 #[test]
-fn test_mir_negative_delta_does_not_produce_negative_update() {
-    let params = params_with_pv(5); // Alonzo
-    let credential = cred([7u8; 28]);
-    let key = credential.to_hash().to_hash32_padded();
-    let mut accumulated = std::collections::HashMap::new();
-    accumulated.insert(key, 200i64); // recipient has 200 accumulated
+fn the_pot_must_hold_what_the_epoch_pays_so_far() {
+    let ctx = ctx_full(0, 100);
+    let pays = |pv, second_to: u8, second| {
+        let certs = [(1, 60), (second_to, second)].map(|(who, amount)| {
+            mir_cert_distribute(MIRSource::Reserves, vec![(cred([who; 28]), amount)])
+        });
+        validate_mir_certs(&certs, &params_with_pv(pv), 0, &ctx)
+    };
+    let too_much = |errors: &[ValidationError], sum| {
+        matches!(
+            errors,
+            [ValidationError::InsufficientForInstantaneousRewards { required, available: 100, .. }]
+                if *required == sum
+        )
+    };
+    for pv in [4, 5] {
+        assert!(pays(pv, 2, 40).is_empty(), "version {pv}");
+        assert!(too_much(&pays(pv, 2, 41), 101), "version {pv}");
+    }
+    assert!(pays(4, 1, 100).is_empty());
+    assert!(too_much(&pays(4, 1, 101), 101));
+    assert!(pays(5, 1, 40).is_empty());
+    assert!(too_much(&pays(5, 1, 41), 101));
+}
 
-    let ctx = ctx_full(1_000_000, 1_000_000).with_accumulated_mir_balances(accumulated);
+/// `availableAfterMIR`: the pot, less the epoch's rewards out of it, with the epoch's transfers.
+#[test]
+fn a_transfer_takes_what_rewards_and_transfers_leave() {
+    let params = params_with_pv(5);
+    let ctx = ctx_full(50, 100);
+    let reward = || mir_cert_distribute(MIRSource::Reserves, vec![(cred([1u8; 28]), 30)]);
+    let to = mir_cert_transfer;
+    let judge = |certs: &[Certificate]| validate_mir_certs(certs, &params, 0, &ctx);
+    let short_of = |errors: &[ValidationError], left| {
+        matches!(
+            errors,
+            [ValidationError::InsufficientForTransferDELEG { available, .. }] if *available == left
+        )
+    };
+    use MIRSource::{Reserves, Treasury};
+    assert!(judge(&[reward(), to(Reserves, 70)]).is_empty());
+    assert!(short_of(&judge(&[reward(), to(Reserves, 71)]), 70));
+    assert!(judge(&[to(Reserves, 60), to(Reserves, 40)]).is_empty());
+    assert!(short_of(&judge(&[to(Reserves, 60), to(Reserves, 41)]), 40));
+    // What came from the other pot can go back.
+    assert!(judge(&[to(Reserves, 100), to(Treasury, 150)]).is_empty());
+    assert!(short_of(
+        &judge(&[to(Reserves, 100), to(Treasury, 151)]),
+        150
+    ));
+    // A reward after a transfer finds the pot without it.
+    let errors = judge(&[to(Reserves, 71), reward()]);
+    assert!(
+        matches!(
+            errors.as_slice(),
+            [ValidationError::InsufficientForInstantaneousRewards {
+                required: 30,
+                available: 29,
+                ..
+            }]
+        ),
+        "{errors:?}"
+    );
+}
 
-    // delta = -100 → 200 + (-100) = 100 → ok.
-    let cert = mir_cert_distribute(MIRSource::Reserves, vec![(credential, -100)]);
-    assert!(validate_mir_cert(&cert, &params, 0, &ctx).is_ok());
+/// Up to Mary a refused transfer moves nothing.
+#[test]
+fn a_transfer_before_alonzo_leaves_the_pots() {
+    let mut pots = MirPots::new(Lovelace(5), Lovelace(7));
+    let transfer = MIRTarget::OtherAccountingPot(3);
+    assert!(pots.apply(&MIRSource::Reserves, &transfer, 4).is_empty());
+    assert_eq!(pots, MirPots::new(Lovelace(5), Lovelace(7)));
+}
+
+/// [`MirPots`] follows a certificate as the ledger does.
+#[test]
+fn the_pots_after_a_certificate_are_the_ledgers() {
+    use MIRSource::{Reserves, Treasury};
+    let pay =
+        |source, who: u8, amount| mir_cert_distribute(source, vec![(cred([who; 28]), amount)]);
+    let mary = [
+        pay(Reserves, 1, 9),
+        pay(Treasury, 1, 8),
+        pay(Reserves, 1, 4),
+    ];
+    let alonzo = [
+        pay(Reserves, 1, 9),
+        pay(Reserves, 1, -4),
+        mir_cert_transfer(Reserves, 20),
+        pay(Treasury, 2, 8),
+        mir_cert_transfer(Treasury, 6),
+    ];
+    for (pv, certs) in [(4, &mary[..]), (5, &alonzo[..])] {
+        let mut ledger = crate::state::LedgerState::new(params_with_pv(pv));
+        ledger.epochs.treasury = Lovelace(1_000);
+        ledger.epochs.reserves = Lovelace(2_000);
+        let mut pots = MirPots::of(&ledger);
+        for cert in certs {
+            let before = pots.clone();
+            let Certificate::MoveInstantaneousRewards { source, target } = cert else {
+                unreachable!()
+            };
+            assert!(pots.apply(source, target, pv).is_empty(), "{cert:?}");
+            ledger.process_certificate(cert);
+            assert_ne!(pots, before, "{cert:?} did something");
+            assert_eq!(pots, MirPots::of(&ledger), "{cert:?}");
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -328,83 +456,6 @@ fn test_validate_mir_cert_non_mir_is_ok() {
     let ctx = ctx_full(1_000_000, 1_000_000);
     let cert = Certificate::StakeRegistration(cred([1u8; 28]));
     assert!(validate_mir_cert(&cert, &params, 0, &ctx).is_ok());
-}
-
-// ---------------------------------------------------------------------------
-// with_accumulated_mir_balances_from_ledger — populates from LedgerState
-// ---------------------------------------------------------------------------
-
-/// Build a minimal `LedgerState` for accumulator-helper tests.  The PV and
-/// the reward_accounts map are the only fields that matter for the helper.
-fn ledger_for_accumulator_test(
-    pv: u64,
-    reward_accounts: Vec<(dugite_primitives::hash::Hash32, u64)>,
-) -> crate::state::LedgerState {
-    let mut params = ProtocolParameters::mainnet_defaults();
-    params.protocol_version_major = pv;
-    let mut state = crate::state::LedgerState::new(params);
-    let map: imbl::HashMap<dugite_primitives::hash::Hash32, Lovelace> = reward_accounts
-        .into_iter()
-        .map(|(k, v)| (k, Lovelace(v)))
-        .collect();
-    state.certs.reward_accounts = map;
-    state
-}
-
-#[test]
-fn test_with_accumulated_mir_balances_from_ledger_populates_field() {
-    let credential = cred([1u8; 28]);
-    let key = credential.to_hash().to_hash32_padded();
-    let ledger = ledger_for_accumulator_test(5, vec![(key, 50_000)]);
-
-    let ctx = ValidationContext::new().with_accumulated_mir_balances_from_ledger(&ledger);
-    let map = ctx
-        .accumulated_mir_balances
-        .as_ref()
-        .expect("accumulator must be populated");
-    assert_eq!(map.len(), 1);
-    assert_eq!(*map.get(&key).expect("cred must be in map"), 50_000i64);
-}
-
-#[test]
-fn test_with_accumulated_mir_balances_in_conway_returns_empty() {
-    // Even with a non-empty reward_accounts map, Conway+ short-circuits to
-    // an empty accumulator (MIR was removed at the Conway era boundary).
-    let credential = cred([1u8; 28]);
-    let key = credential.to_hash().to_hash32_padded();
-    let ledger = ledger_for_accumulator_test(9, vec![(key, 50_000)]);
-
-    let ctx = ValidationContext::new().with_accumulated_mir_balances_from_ledger(&ledger);
-    let map = ctx
-        .accumulated_mir_balances
-        .as_ref()
-        .expect("accumulator must be set (Some)");
-    assert!(map.is_empty(), "Conway accumulator must be empty");
-}
-
-#[test]
-fn test_mir_produces_negative_update_fires_with_populated_accumulator() {
-    // Set up: cred has 50_000 in reward_accounts, MIR cert applies a
-    // -100_000 delta.  After populating the accumulator from the ledger,
-    // MIRProducesNegativeUpdate must fire (50_000 + (-100_000) = -50_000).
-    let params = params_with_pv(5); // Alonzo
-    let credential = cred([1u8; 28]);
-    let key = credential.to_hash().to_hash32_padded();
-    let ledger = ledger_for_accumulator_test(5, vec![(key, 50_000)]);
-
-    let ctx = ValidationContext::default()
-        .with_pots(Lovelace(1_000_000), Lovelace(1_000_000))
-        .with_epoch_geometry(432_000, 432)
-        .with_accumulated_mir_balances_from_ledger(&ledger);
-
-    let cert = mir_cert_distribute(MIRSource::Reserves, vec![(credential, -100_000)]);
-    let errors = validate_mir_cert(&cert, &params, 0, &ctx).unwrap_err();
-    assert!(
-        errors
-            .iter()
-            .any(|e| matches!(e, ValidationError::MIRProducesNegativeUpdate { .. })),
-        "expected MIRProducesNegativeUpdate, got {errors:?}"
-    );
 }
 
 // ---------------------------------------------------------------------------

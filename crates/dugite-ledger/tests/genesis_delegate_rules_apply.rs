@@ -6,7 +6,9 @@
 //! * PPUP (`Shelley/Rules/Ppup.hs`): only genesis keys propose an update, and it names this epoch
 //!   before `firstSlotNextEpoch *- (2 * stabilityWindow)` and the next one from there on;
 //! * UTXOW `witsVKeyNeededGenDelegs` (`Shelley/UTxO.hs` L188-201): the delegate of each genesis
-//!   key that proposes an update signs the transaction.
+//!   key that proposes an update signs the transaction;
+//! * DELEG's rules on the pots (`Shelley/Rules/Deleg.hs` L374-426, L455-470): a MIR certificate
+//!   pays or moves no more than the pot has left after the epoch's earlier ones.
 //!
 //! The epochs are preprod's: 4 of 21,600 slots, then 432,000 each. Counting every epoch as 432,000
 //! slots puts the end of an epoch 1,641,600 slots too late, so no deadline was ever met.
@@ -407,6 +409,171 @@ fn what_the_ledger_does_not_know_refuses_nothing() {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// The rewards of `amounts` (credential, lovelace) out of the reserves.
+fn rewards(amounts: &[(u8, i64)]) -> Certificate {
+    let credential = |i| Credential::VerificationKey(Hash28::from_bytes([i; 28]));
+    let amounts = amounts.iter().map(|(i, amount)| (credential(*i), *amount));
+    Certificate::MoveInstantaneousRewards {
+        source: MIRSource::Reserves,
+        target: MIRTarget::StakeCredentials(amounts.collect()),
+    }
+}
+
+fn transfer(source: MIRSource, coin: u64) -> Certificate {
+    Certificate::MoveInstantaneousRewards {
+        source,
+        target: MIRTarget::OtherAccountingPot(coin),
+    }
+}
+
+/// The `n`th of a chain of transactions, each spending the one before it.
+fn nth(n: u8, certificate: Certificate) -> Transaction {
+    let hash = |n| Hash32::from_bytes([0x5C + n; 32]);
+    let mut tx = Transaction::empty_with_hash(hash(n));
+    tx.era = Era::Shelley;
+    tx.body.fee = Lovelace(FEE);
+    tx.body.outputs = vec![out(INPUT_AMOUNT - FEE * (u64::from(n) + 1))];
+    tx.body.inputs = vec![match n {
+        0 => seed_input(),
+        n => TransactionInput {
+            transaction_id: hash(n - 1),
+            index: 0,
+        },
+    }];
+    tx.witness_set.vkey_witnesses = [spender(), delegate(0)]
+        .map(|sk| VKeyWitness {
+            vkey: sk.verification_key().to_bytes().to_vec(),
+            signature: sk.sign(tx.hash.as_bytes()),
+        })
+        .to_vec();
+    tx.body.certificates = vec![certificate];
+    tx
+}
+
+/// Apply `certificates` at protocol version `pv` to a ledger with 1,000 lovelace of reserves and
+/// 500 of treasury, in every way an epoch can hold them: in one transaction, in one block and in
+/// a block each. All give the same answer.
+#[track_caller]
+fn in_one_epoch(pv: u64, certificates: &[Certificate]) -> Result<(), String> {
+    let slot = MIR_TOO_LATE - 100;
+    let era = match pv {
+        4 => Era::Mary,
+        5 => Era::Alonzo,
+        _ => Era::Shelley,
+    };
+    let ledger = || {
+        let mut ledger = ledger_before(slot, Some(&genesis()));
+        ledger.era = era;
+        ledger.epochs.protocol_params.protocol_version_major = pv;
+        ledger.epochs.reserves = Lovelace(1_000);
+        ledger.epochs.treasury = Lovelace(500);
+        ledger
+    };
+    // The `n`th block from `slot` on.
+    let nth_block = |n: u8, transactions: Vec<Transaction>| {
+        let mut block = block(slot + u64::from(n), tx(&[]));
+        block.era = era;
+        block.header.protocol_version.major = pv;
+        block.header.block_number = BlockNo(u64::from(n) + 1);
+        block.header.header_hash = Hash32::from_bytes([n + 1; 32]);
+        block.header.prev_hash = Hash32::from_bytes([n; 32]);
+        block.transactions = transactions;
+        for tx in &mut block.transactions {
+            tx.era = era;
+        }
+        block
+    };
+    let validate = |ledger: &mut LedgerState, block: Block| {
+        ledger
+            .apply_block(&block, BlockValidationMode::ValidateAll)
+            .map_err(|e| e.to_string())
+    };
+
+    let mut in_one_tx = tx(&[delegate(0)]);
+    in_one_tx.body.certificates = certificates.to_vec();
+    let one_tx = validate(&mut ledger(), nth_block(0, vec![in_one_tx]));
+
+    let txs = || (0u8..).zip(certificates).map(|(n, c)| nth(n, c.clone()));
+    let one_block = validate(&mut ledger(), nth_block(0, txs().collect()));
+
+    let mut chain = ledger();
+    let mut blocks = (0u8..).zip(txs()).map(|(n, tx)| nth_block(n, vec![tx]));
+    let blocks = blocks.try_for_each(|block| validate(&mut chain, block));
+
+    assert_eq!(
+        one_tx.is_ok(),
+        one_block.is_ok(),
+        "{one_tx:?} {one_block:?}"
+    );
+    assert_eq!(one_tx.is_ok(), blocks.is_ok(), "{one_tx:?} {blocks:?}");
+    blocks
+}
+
+#[test]
+fn the_rewards_of_an_epoch_do_not_exceed_the_pot() {
+    let before = genesis_rule_counts();
+    let short = "InsufficientForInstantaneousRewards";
+    for pv in [2, 5] {
+        accepted(in_one_epoch(
+            pv,
+            &[rewards(&[(1, 600)]), rewards(&[(2, 400)])],
+        ));
+        let result = in_one_epoch(pv, &[rewards(&[(1, 600)]), rewards(&[(2, 401)])]);
+        refused(result, &[short, "required=1001", "available=1000"]);
+    }
+    // A second amount for the same credential replaces the first up to Mary and adds to it from
+    // Alonzo on.
+    let twice = [rewards(&[(1, 600)]), rewards(&[(1, 500)])];
+    accepted(in_one_epoch(4, &twice));
+    refused(in_one_epoch(5, &twice), &[short, "required=1100"]);
+    assert!(genesis_rule_counts().mir_pots >= before.mir_pots + 36);
+}
+
+#[test]
+fn a_transfer_does_not_exceed_what_the_epoch_leaves_of_the_pot() {
+    use MIRSource::{Reserves, Treasury};
+    let short = "InsufficientForTransferDELEG";
+    accepted(in_one_epoch(
+        5,
+        &[rewards(&[(1, 600)]), transfer(Reserves, 400)],
+    ));
+    let result = in_one_epoch(5, &[rewards(&[(1, 600)]), transfer(Reserves, 401)]);
+    refused(result, &[short, "requested=401", "available=400"]);
+    // A transfer into the pot counts, one out of it too.
+    accepted(in_one_epoch(
+        5,
+        &[transfer(Reserves, 100), transfer(Treasury, 600)],
+    ));
+    let result = in_one_epoch(5, &[transfer(Reserves, 100), transfer(Treasury, 601)]);
+    refused(result, &[short, "available=600"]);
+    let result = in_one_epoch(5, &[transfer(Reserves, 100), rewards(&[(1, 901)])]);
+    refused(
+        result,
+        &["InsufficientForInstantaneousRewards", "available=900"],
+    );
+}
+
+/// What counts is the epoch's reward out of the same pot, not what is in the account.
+#[test]
+fn a_negative_amount_takes_back_no_more_than_the_epoch_gave() {
+    accepted(in_one_epoch(
+        5,
+        &[rewards(&[(1, 600)]), rewards(&[(1, -600)])],
+    ));
+    let result = in_one_epoch(5, &[rewards(&[(1, 600)]), rewards(&[(1, -601)])]);
+    refused(result, &["MIRProducesNegativeUpdate"]);
+    let account = Credential::VerificationKey(Hash28::from_bytes([1; 28])).to_typed_hash32();
+    let slot = MIR_TOO_LATE - 100;
+    let mut ledger = ledger_before(slot, Some(&genesis()));
+    ledger.epochs.protocol_params.protocol_version_major = 5;
+    ledger
+        .certs
+        .reward_accounts
+        .insert(account, Lovelace(1_000));
+    let result = apply_to(&mut ledger, slot, nth(0, rewards(&[(1, -1)])));
+    refused(result, &["MIRProducesNegativeUpdate"]);
+}
+
 /// A replay applies the blocks it has validated before and judges none of this again.
 #[test]
 fn a_replay_does_not_judge() {
@@ -414,5 +581,12 @@ fn a_replay_does_not_judge() {
     let mut ledger = ledger_before(slot, Some(&genesis()));
     ledger
         .apply_block(&block(slot, mir()), BlockValidationMode::ApplyOnly)
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let mut ledger = ledger_before(slot - 1, Some(&genesis()));
+    ledger.epochs.reserves = Lovelace(999);
+    let more_than_there_is = block(slot - 1, nth(0, rewards(&[(1, 1_000)])));
+    ledger
+        .apply_block(&more_than_there_is, BlockValidationMode::ApplyOnly)
         .unwrap_or_else(|e| panic!("{e}"));
 }

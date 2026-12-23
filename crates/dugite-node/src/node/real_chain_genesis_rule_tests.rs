@@ -128,5 +128,7 @@ async fn preprod_updates_and_mir_certificates_are_accepted() {
     assert_eq!(counts.update_witnesses, updates);
     assert_eq!(counts.update_this_epoch + counts.update_next_epoch, updates);
     assert_eq!(counts.mir_quorum, mirs);
+    // Per certificate, and a transaction may have several.
+    assert!(counts.mir_pots >= mirs, "{counts:?}");
     assert!(counts.mir_deadline >= mirs);
 }
