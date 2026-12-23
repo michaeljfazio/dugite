@@ -438,6 +438,8 @@ pub struct HeaderHistory {
     /// Behind a pointer: the vector moves chunks of 64 records through the stack,
     /// which took over 600 KiB of it in a debug build when it held the records.
     undo: imbl::Vector<Arc<Undo>>,
+    /// See [`Self::restarts`].
+    restarts: u64,
 }
 
 /// The ledger state has one of these: its `Debug` must not print k records.
@@ -456,7 +458,16 @@ impl HeaderHistory {
         Self {
             current: first,
             undo: imbl::Vector::new(),
+            restarts: 0,
         }
+    }
+
+    /// How often the history of our own chain has started again with one state, because
+    /// it did not lead to the ledger's state. After a rollback to a ledger snapshot that
+    /// is older than all its states, the blocks applied again fill it: whether anything
+    /// is missing shows when the ledger is published.
+    pub fn restarts(&self) -> u64 {
+        self.restarts
     }
 
     /// The state after the last header.
@@ -729,8 +740,17 @@ impl LedgerState {
     pub fn header_history(&self) -> HeaderHistory {
         match &self.header_history {
             Some(h) if h.describes(self) => h.clone(),
-            _ => HeaderHistory::new(HeaderState::of_ledger(self)),
+            _ => self.new_header_history(),
         }
+    }
+
+    /// A history with the state of our tip only, in place of the one we have.
+    fn new_header_history(&self) -> HeaderHistory {
+        let mut new = HeaderHistory::new(HeaderState::of_ledger(self));
+        if let Some(old) = &self.header_history {
+            new.restarts = old.restarts + u64::from(!old.is_empty());
+        }
+        new
     }
 
     /// Make the history end at the current tip, before a block goes on top.
@@ -740,7 +760,7 @@ impl LedgerState {
             .as_ref()
             .is_some_and(|h| h.describes(self))
         {
-            self.header_history = Some(HeaderHistory::new(HeaderState::of_ledger(self)));
+            self.header_history = Some(self.new_header_history());
         }
     }
 

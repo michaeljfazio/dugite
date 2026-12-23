@@ -499,10 +499,38 @@ impl HeaderShadow {
         self.publish_from(ls, true);
     }
 
+    /// Our own history started again, and is short of states it had when the ledger was
+    /// last published. A rollback to an older ledger snapshot starts it again too, but
+    /// further back.
+    fn count_lost_states(&self, before: &HeaderHistory, now: &HeaderHistory, k: u64) {
+        let oldest = |h: &HeaderHistory| h.oldest().map(|t| t.slot);
+        if now.restarts() == before.restarts()
+            || now.len() as u64 >= k
+            || oldest(now) <= oldest(before)
+        {
+            return;
+        }
+        let total = &self.shared.metrics.header_history_lost_total;
+        // Once: the count tells of the others.
+        if total.fetch_add(1, Ordering::Relaxed) == 0 {
+            warn!(
+                states = now.len() + 1,
+                before = before.len() + 1,
+                tip = %now.current().point(),
+                "Header states of our own last k blocks are lost: they did not lead to the \
+                 ledger's state. Headers of a chain that leaves ours before the oldest one \
+                 left cannot be checked until k more blocks are applied"
+            );
+        }
+    }
+
     fn publish_from(&self, ls: &LedgerState, recomputed: bool) {
         let clock = HeaderClock::of(ls);
         let history = ls.header_history();
         let before = self.shared.own.load_full();
+        if let Some(before) = &before {
+            self.count_lost_states(&before.history, &history, ls.security_param);
+        }
         let mut views = before
             .as_ref()
             .map_or_else(HeaderViews::default, |b| b.views.clone());
