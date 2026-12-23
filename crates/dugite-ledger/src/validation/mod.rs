@@ -13,6 +13,7 @@
 //! - [`scripts`]   — Rule 12 + script hash utilities + native script evaluation
 //! - [`conway`]    — Era-gating checks + deposit/refund accounting
 
+pub mod checks_run;
 mod collateral;
 mod conway;
 mod datum;
@@ -87,6 +88,7 @@ use std::cell::Cell;
 use tracing::{debug, trace, warn};
 
 use crate::plutus::{evaluate_plutus_scripts, SlotConfig};
+use crate::state::header_state::HeaderClock;
 use crate::state::{PoolRegistration, ProposalState};
 use crate::utxo::UtxoLookup;
 pub use registered::{Contains, Registered};
@@ -655,6 +657,15 @@ pub struct ValidationContext {
     /// Reference: Haskell `NonGenesisUpdatePPUP` in
     /// `eras/shelley/impl/src/Cardano/Ledger/Shelley/Rules/Ppup.hs`.
     pub genesis_delegates: Option<Arc<HashSet<Hash28>>>,
+    /// The delegate key hash of each genesis key (`dsGenDelegs` without the VRF hashes): who
+    /// must witness an update that a genesis key proposes
+    /// ([`ppup::check_update_witnesses`]). When `None`, that check is skipped.
+    pub genesis_delegate_of: Option<Arc<HashMap<Hash28, Hash28>>>,
+    /// The chain's epochs, Byron's included, for the deadlines of MIR certificates and
+    /// protocol parameter updates. The ledger supplies it for every block and for the
+    /// mempool. When `None`, the deadlines come from [`Self::epoch_length`] and
+    /// [`Self::security_param`], which are right only for a chain without Byron epochs.
+    pub clock: Option<HeaderClock>,
     /// Set of currently registered genesis-DELEGATE (hot/delegate) keys —
     /// `Map.elems (dsGenDelegs ds)`'s `genDelegKeyHash` values, i.e. the
     /// map's VALUES.  This is the OPPOSITE side from [`Self::genesis_delegates`]
@@ -1009,6 +1020,18 @@ impl ValidationContext {
     /// the Shelley PPUP `NonGenesisUpdatePPUP` predicate.
     pub fn with_genesis_delegates(mut self, keys: HashSet<Hash28>) -> Self {
         self.genesis_delegates = Some(Arc::new(keys));
+        self
+    }
+
+    /// Set the delegate of each genesis key ([`Self::genesis_delegate_of`]).
+    pub fn with_genesis_delegate_of(mut self, delegates: HashMap<Hash28, Hash28>) -> Self {
+        self.genesis_delegate_of = Some(Arc::new(delegates));
+        self
+    }
+
+    /// Set the chain's epochs ([`Self::clock`]).
+    pub fn with_clock(mut self, clock: HeaderClock) -> Self {
+        self.clock = Some(clock);
         self
     }
 
@@ -1382,6 +1405,10 @@ pub enum ValidationError {
     RedeemerIndexOutOfRange { tag: String, index: u32, max: usize },
     #[error("Missing VKey witness for input credential: {0}")]
     MissingInputWitness(String),
+    /// The delegate of a genesis key that proposes a protocol parameter update did not sign
+    /// (`witsVKeyNeededGenDelegs`, part of `MissingVKeyWitnessesUTXOW`).
+    #[error("Missing VKey witness of a genesis delegate for a protocol parameter update: {0}")]
+    MissingGenesisDelegateWitness(String),
     /// A needed script that the transaction does not provide, for any purpose: a spent
     /// input, a certificate, a vote or a proposal's guardrail. Haskell's
     /// `MissingScriptWitnessesUTXOW (Set ScriptHash)` names the script hashes only.
@@ -3012,6 +3039,7 @@ impl ValidationError {
             | Self::MissingRedeemer { .. }
             | Self::RedeemerIndexOutOfRange { .. }
             | Self::MissingInputWitness(..)
+            | Self::MissingGenesisDelegateWitness(..)
             | Self::MissingScriptWitness(..)
             | Self::MissingWithdrawalWitness(..)
             | Self::MissingWithdrawalScriptWitness(..)
@@ -3354,12 +3382,14 @@ pub fn validate_transaction_with_context(
     // An `is_valid = false` transaction skips the certificate, governance and
     // pre-Conway protocol-parameter-update rules below: Haskell's LEDGER rule
     // runs only UTXOW for it (see the note in `validate_transaction_with_pools`).
-    // Only the genesis-delegate quorum for a MIR certificate is a UTXOW
-    // predicate (`validateMIRInsufficientGenesisSigs`, Shelley to Babbage), and
-    // it applies to either tag.
+    // Two genesis-delegate checks are UTXOW predicates (Shelley to Babbage) and
+    // apply to either tag: the quorum for a MIR certificate
+    // (`validateMIRInsufficientGenesisSigs`) and the delegates' signatures on an
+    // update (`validateNeededWitnesses`).
     if !tx.is_valid {
         let mut utxow_errors: Vec<ValidationError> = Vec::new();
         if params.protocol_version_major < 9 {
+            ppup::check_update_witnesses(tx, params, context, &mut utxow_errors);
             mir::check_mir_genesis_quorum(tx, params, context, &mut utxow_errors);
         }
         // UTXOW checks the MIR quorum before it calls UTXO (cardano-ledger
@@ -4307,6 +4337,7 @@ pub fn validate_transaction_with_context(
     // Guarded identically to the per-cert MIR loop above (#804).
     // -------------------------------------------------------------------
     if params.protocol_version_major < 9 {
+        ppup::check_update_witnesses(tx, params, context, &mut extra_errors);
         mir::check_mir_genesis_quorum(tx, params, context, &mut extra_errors);
     }
 

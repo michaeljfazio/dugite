@@ -13,6 +13,7 @@
 //! has to be derived (the live proposals, the committee's sets) is kept beside them and updated
 //! by the transactions that change it.
 
+use super::header_state::HeaderClock;
 use super::{CertSubState, GovernanceState, LedgerState};
 use crate::validation::{Registered, ValidationContext, VrfKeyRegistry};
 use dugite_primitives::transaction::{Certificate, GovAction, GovActionId, Transaction};
@@ -44,6 +45,9 @@ impl TxContexts {
             .with_update_quorum(ls.update_quorum);
         if let Some(network) = ls.node_network {
             derived = derived.with_network(network);
+        }
+        if ls.epochs.protocol_params.protocol_version_major < 9 {
+            derived = with_genesis_rules(derived, ls);
         }
         // #1028: with a constitution enacted, its guardrail is authoritative INCLUDING its
         // absence (`SNothing`), which a proposal must match. Only with no constitution at all is
@@ -130,6 +134,26 @@ impl TxContexts {
         #[cfg(test)]
         tests::assert_same_derived(&self.derived, gov);
     }
+}
+
+/// What the rules for protocol parameter updates and MIR certificates read (Shelley to
+/// Babbage).
+///
+/// Neither part is made up when the ledger does not have it. `dsGenDelegs` is never empty on a
+/// chain, so an empty map means that it is not known, and then no key is refused for not being
+/// in it. A ledger that was given no Shelley genesis has only default epoch lengths, which say
+/// nothing about where its epochs end.
+fn with_genesis_rules(mut ctx: ValidationContext, ls: &LedgerState) -> ValidationContext {
+    if !ls.genesis_delegates.is_empty() {
+        let delegate_of = ls.genesis_delegates.iter().map(|(k, (d, _))| (*k, *d));
+        ctx = ctx
+            .with_genesis_delegates(ls.genesis_delegates.keys().copied().collect())
+            .with_genesis_delegate_of(delegate_of.collect());
+    }
+    if ls.genesis_config().is_some_and(|c| c.shelley.is_some()) {
+        ctx = ctx.with_clock(HeaderClock::of(ls));
+    }
+    ctx
 }
 
 fn with_proposals(ctx: ValidationContext, gov: &GovernanceState) -> ValidationContext {
