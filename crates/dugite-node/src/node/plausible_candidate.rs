@@ -364,6 +364,7 @@ mod tests {
     use super::*;
     use crate::genesis_peer_state::FragEntry;
     use crate::node::fetch_better_chain_tests::{block, Leader, TestBlock, US};
+    use crate::node::wire_header_tests::{preprod_main, wrap_byron, MAINNET_LAST_EBB};
     use dugite_primitives::era::Era;
     use dugite_primitives::time::SlotNo;
 
@@ -855,22 +856,22 @@ mod tests {
             )
             .unwrap();
             let c = candidate(Some(9), 9, 10);
-            // [0, [[kind, size], #6.24([magic, previous hash])]]
-            let mut inner = vec![0x82, 0x01, 0x58, 0x20];
-            inner.extend(hash(0, 9).as_bytes());
-            let mut cbor = vec![
-                0x82, 0x00, 0x82, 0x82, kind, 0x18, 0x53, 0xd8, 0x18, 0x58, 36,
-            ];
-            cbor.extend(inner);
+            // A real header of the kind. Its place in the chain is given beside it.
+            let inner = match kind {
+                0 => hex::decode(MAINNET_LAST_EBB).unwrap(),
+                _ => preprod_main(),
+            };
             let header = PendingHeader {
                 slot: 10,
                 hash: *hash(1, 10).as_bytes(),
-                header_cbor: cbor,
+                header_cbor: wrap_byron(kind, &inner),
                 body_size: None,
                 prev_hash: None,
                 block_no: None,
                 is_ebb: false,
             };
+            // One that does not decode is not better either, and would pass for a loss.
+            assert!(view_of_wire_header(&header, 10).is_some(), "kind {kind}");
             let got = is_plausible(&c, &[header], &db, K, &mut LastVerdict::default());
             assert_eq!(
                 got, want,
