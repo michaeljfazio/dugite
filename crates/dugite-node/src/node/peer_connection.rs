@@ -323,8 +323,8 @@ pub struct PeerConnection {
     ///
     /// See `.claude/agent-memory/cardano-haskell-oracle/n2n-diffusionmode-dataflow-duplex-gating.md`.
     pub(crate) negotiated_duplex: bool,
-    /// Whether both sides agreed on peer sharing. If not, a peer that asks for
-    /// addresses is not answered.
+    /// Whether both sides agreed on peer sharing. If not, we neither ask this
+    /// peer for addresses nor answer it.
     pub peer_sharing: bool,
 
     // ── Client protocol channels ──

@@ -1221,15 +1221,21 @@ impl Governor {
         if cold_count < self.config.targets.max_cold / 2 {
             actions.push(GovernorAction::DiscoverMore);
 
-            // PeerSharing active outreach: ask a random sharing-capable warm peer
-            // for addresses. The orchestrator sends MsgShareRequest and adds
-            // routable responses to the cold set.
-            // One is asked again only after a while (`setPeerShareTime`).
+            // PeerSharing active outreach: ask a random established peer that
+            // shares for addresses (`availableForPeerShare`). The orchestrator
+            // sends MsgShareRequest and adds routable responses to the cold set.
+            // One is asked again only after a while (`setPeerShareTime`), and
+            // one that dialled us only once it is no longer fresh.
             let mut sharing_peers = peer_manager.peers_with_peer_sharing(PeerState::Warm);
+            sharing_peers.extend(peer_manager.peers_with_peer_sharing(PeerState::Hot));
             sharing_peers.retain(|addr| {
-                peer_manager
-                    .get_peer(addr)
-                    .is_some_and(|peer| peer.can_be_asked_for_peers(now))
+                // Nobody is asked while only trusted peers may be used
+                // (`enableProgressMakingActions`).
+                self.sync_trusted_only.is_none()
+                    && !fresh_inbound.contains(addr)
+                    && peer_manager
+                        .get_peer(addr)
+                        .is_some_and(|peer| peer.can_be_asked_for_peers(now))
             });
             if !sharing_peers.is_empty() {
                 if let Some(&peer) = sharing_peers.choose(&mut rand::rng()) {
@@ -1646,6 +1652,73 @@ mod tests {
                 .any(|a| matches!(a, GovernorAction::PeerShareRequest(_))),
             "should emit PeerShareRequest when cold pool is low and sharing peers exist"
         );
+    }
+
+    /// The peers asked for addresses in 50 decisions, 300 s after `pm` was
+    /// made. The governor picks one of those it may ask at random.
+    fn asked_for_peers(
+        pm: &PeerManager,
+        fresh_inbound: &HashSet<SocketAddr>,
+        trusted: Option<HashSet<SocketAddr>>,
+    ) -> HashSet<SocketAddr> {
+        let mut gov = Governor::new(GovernorConfig {
+            targets: PeerTargets {
+                target_warm: 0,
+                target_hot: 0,
+                max_cold: 100,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        gov.set_sync_trusted_restriction(trusted);
+        let now = Instant::now() + Duration::from_secs(300);
+        let none = HashSet::new();
+        (0..50)
+            .flat_map(|_| {
+                gov.compute_actions_with_blp_at(now, pm, &[], &none, fresh_inbound, None, &none)
+            })
+            .filter_map(|a| match a {
+                GovernorAction::PeerShareRequest(addr) => Some(addr),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every established peer that shares may be asked, a hot one too
+    /// (`EstablishedPeers.availableForPeerShare`). One that dialled us may only
+    /// after 15 minutes: until then cardano-node's governor does not know it
+    /// (`inboundMaturePeerDelay`, ouroboros-network 2.1.1.0
+    /// `InboundGovernor.hs` L85-86).
+    #[test]
+    fn hot_peers_are_asked_for_peers_and_fresh_inbound_ones_are_not() {
+        let mut pm = PeerManager::new();
+        let [warm, hot, fresh, cold] = [1, 2, 3, 4].map(test_addr);
+        for addr in [warm, hot, fresh, cold] {
+            pm.add_peer(addr, PeerSource::Dns);
+            if addr != cold {
+                pm.promote_to_warm(&addr);
+            }
+            pm.get_peer_mut(&addr).unwrap().peer_sharing = true;
+        }
+        pm.promote_to_hot(&hot);
+        let asked = asked_for_peers(&pm, &HashSet::from([fresh]), None);
+        assert_eq!(asked, HashSet::from([warm, hot]));
+    }
+
+    /// While the node may use trusted peers only, it asks nobody for more
+    /// (`KnownPeers.belowTarget` is one of the `enableProgressMakingActions`,
+    /// `not . requiresBootstrapPeers`).
+    #[test]
+    fn nobody_is_asked_for_peers_while_only_trusted_ones_may_be_used() {
+        let mut pm = PeerManager::new();
+        let trusted = test_addr(1);
+        pm.add_peer(trusted, PeerSource::Dns);
+        pm.promote_to_warm(&trusted);
+        pm.get_peer_mut(&trusted).unwrap().peer_sharing = true;
+        let only = Some(HashSet::from([trusted]));
+        assert_eq!(asked_for_peers(&pm, &HashSet::new(), only), HashSet::new());
+        let all = asked_for_peers(&pm, &HashSet::new(), None);
+        assert_eq!(all, HashSet::from([trusted]));
     }
 
     #[test]
