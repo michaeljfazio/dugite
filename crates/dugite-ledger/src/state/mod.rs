@@ -2438,14 +2438,13 @@ impl LedgerState {
 
     /// Clone without UTxO data — for LedgerSeq checkpoints.
     ///
-    /// Returns a LedgerState with an empty UtxoSet and DiffSeq. All non-UTxO
-    /// state (delegations, pools, rewards, governance, epochs, consensus) is
-    /// cloned normally. UTxO state is reconstructed from diffs during
-    /// `LedgerSeq::state_at_index()`.
+    /// Returns a LedgerState that has no UTxO set ([`UtxoSet::absent`]) and an
+    /// empty DiffSeq. All non-UTxO state (delegations, pools, rewards,
+    /// governance, epochs, consensus) is cloned normally.
     pub fn clone_without_utxos(&self) -> Self {
         LedgerState {
             utxo: UtxoSubState {
-                utxo_set: UtxoSet::new(),
+                utxo_set: UtxoSet::absent(),
                 diff_seq: DiffSeq::new(),
                 epoch_fees: self.utxo.epoch_fees,
                 pending_donations: self.utxo.pending_donations,
