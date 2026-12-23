@@ -38,6 +38,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
+use crate::accept_limit::InboundSlot;
 use dugite_network::handshake::n2n::N2NVersionData;
 use dugite_network::handshake::{run_n2n_handshake_client, run_n2n_handshake_server};
 use dugite_network::mux::channel::MuxChannel;
@@ -415,6 +416,9 @@ pub struct PeerConnection {
 
     /// See [`ConnectionNumber`].
     number: ConnectionNumber,
+
+    /// Counts this connection against the limit of inbound ones.
+    inbound_slot: Option<InboundSlot>,
 
     // ── Running protocol task handles ──
     //
@@ -881,6 +885,7 @@ impl PeerConnection {
             server_cancel,
             mux_ended,
             number: ConnectionNumber::next(),
+            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1082,6 +1087,7 @@ impl PeerConnection {
             server_cancel,
             mux_ended,
             number: ConnectionNumber::next(),
+            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1674,6 +1680,16 @@ impl PeerConnection {
         let _ = (&mut self.mux_handle).await;
     }
 
+    /// Count this connection against the limit of inbound ones until it is closed.
+    pub fn count_as_inbound(&mut self, slot: InboundSlot) {
+        self.inbound_slot = Some(slot);
+    }
+
+    /// It is being closed, and counts no more.
+    pub fn release_inbound_slot(&mut self) {
+        self.inbound_slot = None;
+    }
+
     /// Our governor takes this connection.
     pub fn take_into_use(&mut self) {
         self.in_our_use = true;
@@ -1864,6 +1880,7 @@ impl PeerConnection {
             server_cancel,
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
+            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -1936,6 +1953,7 @@ impl PeerConnection {
             server_cancel,
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
+            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -2012,6 +2030,7 @@ impl PeerConnection {
             server_cancel,
             mux_ended,
             number: ConnectionNumber::next(),
+            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
@@ -2111,6 +2130,7 @@ impl PeerConnection {
             server_cancel,
             mux_ended: CancellationToken::new(),
             number: ConnectionNumber::next(),
+            inbound_slot: None,
             warm_tasks: Vec::new(),
             hot_tasks: Vec::new(),
             server_tasks: Vec::new(),
