@@ -9602,6 +9602,19 @@ mod forecast_horizon_intake_tests {
     /// below `4k/f` (172 800), and a reconnect after a fault does not move it.
     #[tokio::test(flavor = "multi_thread")]
     async fn intake_stops_at_three_k_over_f_while_the_ledger_is_stuck() {
+        assert_eq!(intake_with_a_stuck_ledger(true).await, 0);
+    }
+
+    /// The same when the header states of the peer's chain are not known: the bound
+    /// is then the one from our own tip.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn intake_stops_at_three_k_over_f_without_a_header_state() {
+        let without = intake_with_a_stuck_ledger(false).await;
+        assert!(without > 6_000, "only {without} headers had no state");
+    }
+
+    /// Returns how many of the headers came when the state before them was not known.
+    async fn intake_with_a_stuck_ledger(states_known: bool) -> u64 {
         let mut lc = ConnectionLifecycleManager::new_for_test();
         let (sw3, sw4) = {
             let v = lc.ledger_view.load();
@@ -9614,6 +9627,15 @@ mod forecast_horizon_intake_tests {
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
         ledger.shelley_transition_epoch = 0;
+        if !states_known {
+            // The full check refuses the first header for its size, which ends no
+            // session yet, and does not follow the peer past it.
+            ledger.epochs.protocol_params.max_block_header_size = 1;
+        }
+        let metrics = Arc::new(NodeMetrics::new());
+        lc.header_shadow = Arc::new(super::super::header_shadow::HeaderShadow::new(
+            metrics.clone(),
+        ));
         lc.header_shadow.publish(&ledger);
         let addr: SocketAddr = "127.0.0.1:39601".parse().unwrap();
 
@@ -9633,6 +9655,9 @@ mod forecast_horizon_intake_tests {
         lc.candidate_chains.write().await.remove(&addr);
         let second = highest_accepted_slot(&mut lc, addr).await;
         assert!(second < sw3, "reconnect moved the horizon: {second}");
+        metrics
+            .header_check_unmeasured_no_state_total
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
