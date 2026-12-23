@@ -442,7 +442,7 @@ GOV_DEPOSIT=$(jq -r '.govActionDeposit // 100000000000' "$PPARAMS")
 ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
 . ./tx-zoo/lib/tx-zoo-common.sh
 set +e
-zoo_anchor_start >/dev/null 2>&1
+zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
 trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
 ANCHOR_URL=$(zoo_anchor_url hardfork)
 ANCHOR_HASH=$(zoo_anchor_hash hardfork)

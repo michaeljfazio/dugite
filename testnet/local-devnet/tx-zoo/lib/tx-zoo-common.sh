@@ -485,25 +485,33 @@ _zoo_anchor_seed() {
 }
 
 # Start the anchor HTTP server. Idempotent: if already running, no-op.
+# Fails at once when the server cannot start: when its process ends, or when
+# another server holds the port (it cannot return this run's token file).
 zoo_anchor_start() {
     if [ -f "$ZOO_ANCHOR_PID" ] && kill -0 "$(cat "$ZOO_ANCHOR_PID")" 2>/dev/null; then
         return 0
     fi
     _zoo_anchor_seed
+    local token pid i=0
+    token="$$-$RANDOM-$RANDOM"
+    printf '%s' "$token" > "$ZOO_ANCHOR_DIR/server-token"
+    # The log is opened out here: ZOO_STATE may be a relative path, and the
+    # subshell changes the directory.
     ( cd "$ZOO_ANCHOR_DIR" && exec python3 -m http.server "$ZOO_ANCHOR_PORT" \
-        --bind 127.0.0.1 >"$ZOO_LOGS/anchor-server.log" 2>&1 ) &
-    echo $! > "$ZOO_ANCHOR_PID"
-    # Wait up to 3 s for the server to accept connections.
-    local i=0
-    while [ "$i" -lt 30 ]; do
-        if curl -sf "http://127.0.0.1:$ZOO_ANCHOR_PORT/" >/dev/null 2>&1; then
+        --bind 127.0.0.1 ) >"$ZOO_LOGS/anchor-server.log" 2>&1 &
+    pid=$!
+    echo "$pid" > "$ZOO_ANCHOR_PID"
+    # Wait up to 3 s for this server to answer.
+    while [ "$i" -lt 30 ] && kill -0 "$pid" 2>/dev/null; do
+        if [ "$(curl -sf --max-time 2 "http://127.0.0.1:$ZOO_ANCHOR_PORT/server-token" 2>/dev/null)" = "$token" ]; then
             zoo_info "anchor server up on http://127.0.0.1:$ZOO_ANCHOR_PORT"
             return 0
         fi
         sleep 0.1
         i=$((i+1))
     done
-    zoo_fail "anchor server did not come up on port $ZOO_ANCHOR_PORT"
+    zoo_fail "anchor server did not start on port $ZOO_ANCHOR_PORT: $(tail -n 1 "$ZOO_LOGS/anchor-server.log" 2>/dev/null)"
+    zoo_anchor_stop
     return 1
 }
 
