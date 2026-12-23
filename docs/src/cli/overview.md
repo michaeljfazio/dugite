@@ -57,8 +57,9 @@ Most commands that interact with a running node require `--socket-path` to speci
 dugite-cli query tip --socket-path ./node.sock --testnet-magic 2
 ```
 
-Without the option, `transaction submit` and `transaction build` take the path from the environment
-variable `CARDANO_NODE_SOCKET_PATH`, as cardano-cli does; if it isn't set, `submit` fails.
+Without the option, the queries, `transaction submit` and `transaction build` take the path from the
+environment variable `CARDANO_NODE_SOCKET_PATH`, as cardano-cli does. If it isn't set, the queries and
+`submit` fail.
 
 ### Testnet Magic
 
