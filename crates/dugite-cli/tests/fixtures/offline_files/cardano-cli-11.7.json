@@ -1,5 +1,6 @@
 {
  "cardano_cli": "cardano-cli 11.7.0.0 - darwin-aarch64 - ghc-9.6",
+ "genesis_delegation": "{\n    \"type\": \"Certificate\",\n    \"description\": \"Genesis Key Delegation Certificate\",\n    \"cborHex\": \"8405581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d8658205f16c42f51cbf499d910f89ba5423c6dc3ed92e9d4b77a59afa5a17dd67f68c3\"\n}\n",
  "drep_registration": "{\n    \"type\": \"Certificate\",\n    \"description\": \"DRep Key Registration Certificate\",\n    \"cborHex\": \"84108200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a1dcd6500f6\"\n}\n",
  "drep_update": "{\n    \"type\": \"Certificate\",\n    \"description\": \"DRep Key Update Certificate\",\n    \"cborHex\": \"83128200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86f6\"\n}\n",
  "drep_registration_anchor": "{\n    \"type\": \"Certificate\",\n    \"description\": \"DRep Key Registration Certificate\",\n    \"cborHex\": \"84108200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a1dcd6500826d68747470733a2f2f612e622f6358202222222222222222222222222222222222222222222222222222222222222222\"\n}\n",

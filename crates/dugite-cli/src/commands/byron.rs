@@ -258,15 +258,14 @@ fn cmd_convert_byron_key(from_path: &Path, out_path: &Path) -> Result<()> {
     let (sk_extended, chain_code) =
         load_byron_signing_key(from_path).with_context(|| format!("{}", from_path.display()))?;
 
-    // Shelley Ed25519BIP32 signing key = 96-byte CBOR bstr: sk_extended || chain_code
-    let mut key96 = [0u8; 96];
-    key96[..64].copy_from_slice(&sk_extended);
-    key96[64..].copy_from_slice(&chain_code);
+    // cardano-cli's file has the public key between the extended secret key and the chain code.
+    let pubkey = extended_scalar_to_pubkey(&sk_extended)?;
+    let key = [&sk_extended[..], &pubkey, &chain_code].concat();
 
     let out_envelope = serde_json::json!({
         "type": "PaymentExtendedSigningKeyShelley_ed25519_bip32",
         "description": "Payment Signing Key",
-        "cborHex": hex::encode(cbor_wrap(&key96))
+        "cborHex": hex::encode(cbor_wrap(&key))
     });
     super::secret_file::write_key(out_path, serde_json::to_string_pretty(&out_envelope)?)
         .with_context(|| format!("writing {}", out_path.display()))?;
@@ -623,8 +622,8 @@ mod tests {
         let cbor_hex = env["cborHex"].as_str().unwrap();
         let cbor_bytes = hex::decode(cbor_hex).unwrap();
         let raw = unwrap_cbor_bytestring(&cbor_bytes);
-        assert_eq!(raw.len(), 96);
-        assert_eq!(raw, &key96[..]);
+        assert_eq!(raw.len(), 128);
+        assert_eq!((&raw[..64], &raw[96..]), (&key96[..64], &key96[64..]));
     }
 
     // -----------------------------------------------------------------------

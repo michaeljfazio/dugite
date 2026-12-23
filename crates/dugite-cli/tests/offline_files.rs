@@ -77,3 +77,37 @@ fn a_drep_certificate_is_the_file_of_cardano_cli() {
         assert_eq!(ours, recorded[name].as_str().unwrap(), "{line}");
     }
 }
+
+#[test]
+fn a_genesis_delegation_is_the_file_of_cardano_cli() {
+    let dir = keys();
+    let kinds = [
+        "GenesisVerificationKey_ed25519",
+        "GenesisDelegateVerificationKey_ed25519",
+        "VrfVerificationKey_PraosVRF",
+    ];
+    let line = |[genesis, delegate, vrf]: [&str; 3]| {
+        format!(
+            "genesis genesis-delegation --genesis-verification-key-file {genesis} \
+             --genesis-delegate-verification-key-file {delegate} \
+             --vrf-verification-key-file {vrf} --out-file OUT"
+        )
+    };
+    let ours = written(dir.path(), &line(kinds));
+    assert_eq!(ours, recorded()["genesis_delegation"].as_str().unwrap());
+
+    // cardano-cli takes no key of another type for any of the three.
+    for place in 0..3 {
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let kind = entry.unwrap().file_name().into_string().unwrap();
+            if kind == "OUT" || kind == kinds[place] {
+                continue;
+            }
+            let mut wrong = kinds;
+            wrong[place] = &kind;
+            let line = line(wrong);
+            let args: Vec<&str> = line.split(' ').collect();
+            assert_eq!(run(dir.path(), &args), None, "{line}");
+        }
+    }
+}
