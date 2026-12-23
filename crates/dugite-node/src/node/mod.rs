@@ -1836,7 +1836,8 @@ pub struct Node {
     /// Whether the forge has said that our chain is too far behind the clock for a
     /// ledger view. Cleared once our tip is back in range.
     no_ledger_view_reported: bool,
-    /// The era before Babbage for which the forge has said that it makes no blocks.
+    /// The era for which the forge has last said that it makes no blocks: one before Babbage,
+    /// or a tip's era that is more than one hard fork behind the slot's.
     no_forge_era_logged: Option<dugite_primitives::era::Era>,
 
     /// Block ingestion back-pressure flag set by the disk monitor.
@@ -14199,6 +14200,29 @@ impl Node {
                     %era,
                     "Not forging: dugite makes blocks from the Babbage era on, and the chain is \
                      in {era}. Forging starts by itself when the chain gets there"
+                );
+            }
+            return;
+        }
+        // The ledger view of a slot past the end of the tip's era is the NEXT era's, whatever
+        // the ticked era is: "we assume that we only ever have to translate to the /next/ era"
+        // (ouroboros-consensus 5.5.0.0, `HardFork/Combinator/Ledger.hs` L569-577 and L605-619).
+        // The leader proof is of the view's era, and `hardForkForgeBlock` needs it to be the
+        // ticked ledger's (`Forging.hs` L320-326, `mustMatchNS "IsLeader"`). So cardano-node
+        // makes no block when a tick crosses more than one hard fork, and refuses one made
+        // (`HardForkEnvelopeErrWrongEra`). From a Byron tip that is every era dugite makes
+        // blocks in.
+        if era.to_era_index() > ls.era.to_era_index() + 1 {
+            let tip_era = ls.era;
+            drop(ls);
+            if self.no_forge_era_logged.replace(tip_era) != Some(tip_era) {
+                warn!(
+                    target: "forge",
+                    %tip_era,
+                    %era,
+                    "Not forging: the slot is more than one hard fork past the chain's tip, and \
+                     there is no ledger view for that. Forging starts by itself when the chain \
+                     gets to the era before the slot's"
                 );
             }
             return;
