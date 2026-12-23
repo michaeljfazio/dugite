@@ -4,9 +4,10 @@ use dugite_primitives::genesis::ratio::{parse_bounded_ratio_word64, RatioBounds}
 use std::path::PathBuf;
 
 use super::envelope::{NodeNetwork, MAINNET_MAGIC};
+use super::friendly::json_yaml;
 use super::{
     address_text, committee_state, credential, gov_state, haskell_json, kes_period_info, key_file,
-    leadership, ledger_json, pool_state, stake_address_info,
+    leadership, ledger_json, pool_state, stake_address_info, utxo_output,
 };
 
 #[derive(Args, Debug)]
@@ -26,23 +27,29 @@ enum QuerySubcommand {
     },
     /// Query UTxOs at an address or by specific transaction input(s).
     ///
-    /// Use --address to query all UTxOs at a bech32 address, or --tx-in to query
-    /// one or more specific UTxOs by transaction input reference (tx_hash#index).
-    /// Both flags may be repeated. If neither flag is provided, --address is required.
+    /// One of --address, --tx-in and --whole-utxo is needed; the first two may be repeated.
+    #[command(group = clap::ArgGroup::new("utxo_filter")
+        .required(true)
+        .args(["address", "tx_in", "whole_utxo"]))]
     Utxo {
-        /// Bech32 address to query UTxOs for
+        /// Address to query UTxOs for. May be repeated.
         #[arg(long)]
-        address: Option<String>,
+        address: Vec<String>,
         /// Specific UTxO input reference to query (format: tx_hash#index). May be repeated.
         #[arg(long = "tx-in", value_name = "TX_HASH#INDEX")]
         tx_in: Vec<String>,
         /// Return the entire UTxO set (warning: very large on mainnet)
-        #[arg(long)]
-        whole: bool,
+        #[arg(long, alias = "whole")]
+        whole_utxo: bool,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
         #[command(flatten)]
         network: NodeNetwork,
+        #[command(flatten)]
+        format: UtxoFormat,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Query protocol parameters
     ProtocolParameters {
@@ -183,16 +190,26 @@ enum QuerySubcommand {
     TxMempool {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        /// Subcommand: info, next-tx, tx-exists (cardano-cli's canonical
-        /// spelling; `has-tx` is accepted as a deprecated alias for existing
-        /// dugite scripts — #1008)
-        #[arg(default_value = "info")]
-        subcmd: String,
+        /// What to ask. `has-tx` is an old name of `tx-exists`.
+        #[arg(value_enum, default_value = "info")]
+        subcmd: MempoolQuery,
         /// Transaction ID (for tx-exists)
+        #[arg(value_name = "TX_ID", conflicts_with = "tx_id")]
+        tx: Option<String>,
+        /// Transaction ID (for tx-exists), dugite's own form
         #[arg(long)]
         tx_id: Option<String>,
         #[command(flatten)]
         network: NodeNetwork,
+        /// Format output as JSON (default).
+        #[arg(long, conflicts_with = "output_yaml")]
+        output_json: bool,
+        /// Format output as YAML.
+        #[arg(long)]
+        output_yaml: bool,
+        /// Optional output file. Default is stdout.
+        #[arg(long, value_name = "FILEPATH")]
+        out_file: Option<PathBuf>,
     },
     /// Query registered stake pools.
     ///
@@ -1164,6 +1181,39 @@ fn era_name(era: u32) -> &'static str {
     }
 }
 
+/// The question of `query tx-mempool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum MempoolQuery {
+    /// The capacity of the mempool, and the size and number of its transactions
+    Info,
+    /// The first transaction in the mempool
+    NextTx,
+    /// Whether a transaction is in the mempool
+    #[value(alias = "has-tx")]
+    TxExists,
+}
+
+/// The output of `query utxo`: JSON, unless an option gives another form.
+#[derive(clap::Args, Debug, Default)]
+#[group(multiple = false)]
+struct UtxoFormat {
+    /// Format output as JSON (default).
+    #[arg(long)]
+    output_json: bool,
+    /// Format output as a table.
+    #[arg(long)]
+    output_text: bool,
+    /// Format output as YAML.
+    #[arg(long)]
+    output_yaml: bool,
+    /// Format output as CBOR.
+    #[arg(long)]
+    output_cbor_bin: bool,
+    /// Format output as CBOR in hex.
+    #[arg(long)]
+    output_cbor_hex: bool,
+}
+
 /// Connect to the node, perform handshake, and acquire state
 async fn connect_and_handshake(
     socket_path: &std::path::Path,
@@ -1897,18 +1947,6 @@ pub(super) fn slot_to_utc(slot: u64, system_start_unix: u64, slot_length_micros:
     )
 }
 
-/// Parse and print a UTxO query response in the cardano-cli tabular format.
-///
-/// The `raw` bytes are a full LocalStateQuery MsgResult payload:
-///   `[4, [Map<[tx_hash, index], TransactionOutput>]]`
-/// where the inner array(1) is the HFC success wrapper.
-///
-/// Output format matches cardano-cli `query utxo` exactly:
-/// ```
-///                            TxHash                                 TxIx        Amount
-/// --------------------------------------------------------------------------------------
-/// <64-char-hash>                                                        0        5000000 lovelace + TxOutDatumNone
-/// ```
 /// Drain a CBOR map entry by entry using a callback.
 ///
 /// Handles both definite-length maps (`map_len = Some(n)`) and indefinite-length
@@ -1986,18 +2024,18 @@ async fn query_pool_state(
         .map_err(|e| anyhow::anyhow!("Failed to query pool state: {e}"))?;
     release_and_done(&mut client).await;
     let state = ledger_json::whole(enter_msg_result(&raw)?, pool_state::pool_state)?;
-    write_output(out_file, &ledger_json::pretty(&state))
+    write_output(out_file, ledger_json::pretty(&state))
 }
 
 /// `text` as it is, to the file or to stdout.
-fn write_output(out_file: Option<&std::path::Path>, text: &str) -> Result<()> {
+fn write_output(out_file: Option<&std::path::Path>, output: impl AsRef<[u8]>) -> Result<()> {
     use std::io::Write;
     match out_file {
-        Some(path) => std::fs::write(path, text)
+        Some(path) => std::fs::write(path, output)
             .map_err(|e| anyhow::anyhow!("failed to write {}: {e}", path.display()))?,
         None => {
             let mut stdout = std::io::stdout().lock();
-            stdout.write_all(text.as_bytes())?;
+            stdout.write_all(output.as_ref())?;
             stdout.flush()?;
         }
     }
@@ -2035,53 +2073,41 @@ fn parse_non_myopic_rewards(raw: &[u8]) -> Result<Vec<(String, Vec<(String, u64)
     Ok(entries)
 }
 
-fn print_utxo_result(raw: &[u8], output_era: u16) -> Result<()> {
-    print!("{}", format_utxo_result(raw, output_era)?);
-    Ok(())
+/// A UTxO reply in the chosen form.
+fn render_utxo(raw: &[u8], output_era: u16, format: &UtxoFormat) -> Result<Vec<u8>> {
+    let entries = super::utxo_reply::decode_utxo_reply(raw, output_era)?;
+    if format.output_cbor_bin {
+        return Ok(utxo_output::cbor(&entries));
+    }
+    let text = if format.output_text {
+        utxo_output::text(&entries)
+    } else if format.output_cbor_hex {
+        hex::encode(utxo_output::cbor(&entries))
+    } else if format.output_yaml {
+        json_yaml(&utxo_output::json(&entries)?)
+    } else {
+        ledger_json::pretty(&utxo_output::json(&entries)?)
+    };
+    Ok(text.into_bytes())
 }
 
-/// Render a UTxO reply as `query utxo` prints it.  The reply is decoded by the shared
-/// [`super::utxo_reply::decode_utxo_reply`], which reads every output form a node sends.
-fn format_utxo_result(raw: &[u8], output_era: u16) -> Result<String> {
-    use dugite_primitives::transaction::OutputDatum;
-    use std::fmt::Write as _;
-
-    let entries = super::utxo_reply::decode_utxo_reply(raw, output_era)?;
-    let mut out = String::new();
-    // cardano-cli header: TxHash is 64 chars wide, TxIx 4 chars, Amount fills the rest
-    writeln!(
-        out,
-        "{:<64} {:<4}         Amount",
-        "                           TxHash", "TxIx"
-    )?;
-    writeln!(out, "{}", "-".repeat(86))?;
-    for entry in entries {
-        let tx_hash = hex::encode(entry.input.transaction_id.as_ref());
-        let output_index = entry.input.index;
-        let lovelace = entry.output.value.coin.0;
-        // cardano-cli amount format: "<lovelace> lovelace + TxOutDatumNone"
-        let datum_suffix = match entry.output.datum {
-            OutputDatum::None => "+ TxOutDatumNone",
-            OutputDatum::DatumHash(_) => "+ TxOutDatumHash",
-            OutputDatum::InlineDatum { .. } => "+ TxOutDatumInline",
-        };
-        // As cardano-cli 11.7: ` + 9 <policy>` for the empty name, ` + 7 <policy>.<name in hex>`.
-        let mut tokens = String::new();
-        for (policy, assets) in &entry.output.value.multi_asset {
-            for (name, quantity) in assets {
-                write!(tokens, "+ {quantity} {}", policy.to_hex())?;
-                if !name.0.is_empty() {
-                    write!(tokens, ".{}", hex::encode(&name.0))?;
-                }
-                tokens.push(' ');
-            }
-        }
-        writeln!(
-            out,
-            "{tx_hash:<64} {output_index:<4} {lovelace} lovelace {tokens}{datum_suffix}"
-        )?;
+/// `<transaction id>#<index>`
+fn tx_in(text: &str) -> Result<(Vec<u8>, u32)> {
+    let (id, index) = text.split_once('#').ok_or_else(|| {
+        anyhow::anyhow!("Invalid --tx-in format '{text}': expected tx_hash#index")
+    })?;
+    let id = hex::decode(id).map_err(|e| anyhow::anyhow!("Invalid tx hash in '{text}': {e}"))?;
+    if id.len() != 32 {
+        anyhow::bail!(
+            "Tx hash must be 32 bytes (64 hex chars), got {} bytes in '{text}'",
+            id.len()
+        );
     }
-    Ok(out)
+    // cardano-cli takes a larger index too, and asks for its remainder: another output.
+    let index: u16 = index
+        .parse()
+        .map_err(|e| anyhow::anyhow!("Invalid output index in '{text}': {e}"))?;
+    Ok((id, index.into()))
 }
 
 impl QueryCmd {
@@ -2198,76 +2224,36 @@ impl QueryCmd {
             }
             QuerySubcommand::Utxo {
                 address,
-                tx_in,
-                whole,
+                tx_in: inputs,
+                whole_utxo: _,
                 socket_path,
                 network,
+                format,
+                out_file,
             } => {
-                // Validate: must have at least --address, --tx-in, or --whole
-                if address.is_none() && tx_in.is_empty() && !whole {
-                    anyhow::bail!(
-                        "At least one of --address or --tx-in must be provided.\n\
-                         Examples:\n  \
-                         --address addr1...\n  \
-                         --tx-in <txhash>#<index>"
-                    );
-                }
-
-                let address = address
-                    .map(|text| address_text::payment_address("--address", &text))
-                    .transpose()?;
+                let addresses = address
+                    .iter()
+                    .map(|text| Ok(address_text::payment_address("--address", text)?.to_bytes()))
+                    .collect::<Result<std::collections::BTreeSet<_>>>()?;
+                let inputs = inputs
+                    .iter()
+                    .map(|text| tx_in(text))
+                    .collect::<Result<Vec<_>>>()?;
 
                 let mut client = connect_and_acquire(&socket_path, &network).await?;
                 // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
                 let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
-
-                // Collect all UTxO responses into a single raw CBOR payload.
-                // For --tx-in queries we issue a single GetUTxOByTxIn (tag 15) with all inputs;
-                // for --address we issue GetUTxOByAddress (tag 6).
-                let raw: Vec<u8> = if whole {
-                    client
-                        .query_utxo_whole()
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to query whole UTxO set: {e}"))?
-                } else if !tx_in.is_empty() {
-                    // Parse each "tx_hash#index" argument
-                    let mut inputs: Vec<(Vec<u8>, u32)> = Vec::new();
-                    for arg in &tx_in {
-                        let (hash_str, idx_str) = arg.split_once('#').ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "Invalid --tx-in format '{arg}': expected tx_hash#index"
-                            )
-                        })?;
-                        let hash_bytes = hex::decode(hash_str)
-                            .map_err(|e| anyhow::anyhow!("Invalid tx hash in '{arg}': {e}"))?;
-                        if hash_bytes.len() != 32 {
-                            anyhow::bail!(
-                                "Tx hash must be 32 bytes (64 hex chars), got {} bytes in '{arg}'",
-                                hash_bytes.len()
-                            );
-                        }
-                        let index: u32 = idx_str
-                            .parse()
-                            .map_err(|e| anyhow::anyhow!("Invalid output index in '{arg}': {e}"))?;
-                        inputs.push((hash_bytes, index));
-                    }
-                    client
-                        .query_utxo_by_txin(&inputs)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to query UTxOs by tx-in: {e}"))?
+                let raw = if !inputs.is_empty() {
+                    client.query_utxo_by_txin(&inputs).await
+                } else if !addresses.is_empty() {
+                    client.query_utxo_by_addresses(&addresses).await
                 } else {
-                    // --address mode
-                    let addr = address.unwrap();
-                    client
-                        .query_utxo_by_address(&addr.to_bytes())
-                        .await
-                        .map_err(|e| anyhow::anyhow!("Failed to query UTxOs: {e}"))?
-                };
-
+                    client.query_utxo_whole().await
+                }
+                .map_err(|e| anyhow::anyhow!("Failed to query UTxOs: {e}"))?;
                 release_and_done(&mut client).await;
 
-                print_utxo_result(&raw, output_era)?;
-                Ok(())
+                write_output(out_file.as_deref(), render_utxo(&raw, output_era, &format)?)
             }
             QuerySubcommand::ProtocolParameters {
                 socket_path,
@@ -2414,7 +2400,7 @@ impl QueryCmd {
                 } else {
                     ledger_json::pretty(&state)
                 };
-                write_output(out_file.as_deref(), &output)
+                write_output(out_file.as_deref(), output)
             }
             QuerySubcommand::DrepState {
                 all_dreps,
@@ -2429,33 +2415,31 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                // ── Resolve selector → (kind, optional 28-byte hash filter) ─
-                // kind: 0 = keyHash, 1 = scriptHash, None = no type filter (all).
-                let (filter_kind, filter_hash): (Option<u8>, Option<Vec<u8>>) = if all_dreps {
-                    (None, None)
+                // `(0 key | 1 script, hash)`; none asks for every DRep.
+                let asked: Vec<(u8, Vec<u8>)> = if all_dreps {
+                    Vec::new()
                 } else {
-                    let (kind, hash) = drep_credential(
+                    vec![drep_credential(
                         drep_script_hash.as_deref(),
                         drep_verification_key.as_deref(),
                         drep_verification_key_file.as_deref(),
                         drep_key_hash.as_deref(),
-                    )?;
-                    (Some(kind), Some(hash))
+                    )?]
                 };
-
-                if output_yaml {
-                    anyhow::bail!("--output-yaml is not yet supported (JSON only)");
-                }
 
                 let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw_state = client
-                    .query_drep_state()
+                    .query_drep_state(&asked)
                     .await
                     .map_err(|e| anyhow::anyhow!("Failed to query DRep state: {e}"))?;
 
                 let stake_map: std::collections::BTreeMap<(u8, Vec<u8>), u64> = if include_stake {
-                    let raw_stake = client.query_drep_stake_distr(&[]).await.map_err(|e| {
+                    let asked: Vec<_> = asked
+                        .iter()
+                        .map(|(kind, hash)| (*kind, Some(hash.clone())))
+                        .collect();
+                    let raw_stake = client.query_drep_stake_distr(&asked).await.map_err(|e| {
                         anyhow::anyhow!("Failed to query DRep stake distribution: {e}")
                     })?;
                     parse_drep_stake_distr(&raw_stake)?
@@ -2484,12 +2468,6 @@ impl QueryCmd {
 
                 let entries: Vec<serde_json::Value> = dreps
                     .iter()
-                    .filter(|d| match (filter_kind, &filter_hash) {
-                        (None, _) => true,
-                        (Some(k), Some(h)) => d.cred_type == k && d.hash == *h,
-                        // Selector demanded a type but parsing produced no hash — shouldn't happen.
-                        _ => false,
-                    })
                     .map(|d| {
                         let cred_key = if d.cred_type == 0 {
                             "keyHash"
@@ -2524,23 +2502,12 @@ impl QueryCmd {
                     .collect();
 
                 let out = serde_json::Value::Array(entries);
-                // Match cardano-cli: 4-space indent, no trailing newline.
-                let mut buf = Vec::new();
-                let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
-                let mut ser = serde_json::Serializer::with_formatter(&mut buf, formatter);
-                serde::Serialize::serialize(&out, &mut ser)?;
-                let rendered = String::from_utf8(buf)?;
-                match out_file {
-                    Some(path) => std::fs::write(&path, &rendered)?,
-                    None => {
-                        use std::io::Write;
-                        let stdout = std::io::stdout();
-                        let mut handle = stdout.lock();
-                        handle.write_all(rendered.as_bytes())?;
-                    }
-                }
-
-                Ok(())
+                let rendered = if output_yaml {
+                    super::friendly::encode_yaml(&out)
+                } else {
+                    super::friendly::encode_json(&out)
+                };
+                write_output(out_file.as_deref(), rendered)
             }
             QuerySubcommand::CommitteeState {
                 socket_path,
@@ -2571,94 +2538,62 @@ impl QueryCmd {
             QuerySubcommand::TxMempool {
                 socket_path,
                 subcmd,
+                tx,
                 tx_id,
                 network,
+                output_json: _,
+                output_yaml,
+                out_file,
             } => {
-                let mut client = connect_and_handshake(&socket_path, &network).await?;
-
-                match subcmd.as_str() {
-                    "info" => {
-                        let slot = client
-                            .monitor_acquire()
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Monitor acquire failed: {e}"))?;
-                        let (capacity, size, num_txs) = client
-                            .monitor_get_sizes()
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Monitor get sizes failed: {e}"))?;
-
-                        println!("Mempool snapshot at slot {slot}:");
-                        println!("  Capacity:     {capacity} bytes");
-                        println!("  Size:         {size} bytes");
-                        println!("  Transactions: {num_txs}");
-
-                        let _ = client.monitor_done().await;
+                let id = match (subcmd, tx.or(tx_id)) {
+                    (MempoolQuery::TxExists, Some(id)) => Some(
+                        dugite_primitives::hash::Hash32::from_hex(&id)
+                            .map_err(|e| anyhow::anyhow!("Invalid transaction ID '{id}': {e}"))?,
+                    ),
+                    (MempoolQuery::TxExists, None) => {
+                        anyhow::bail!("tx-exists needs the ID of a transaction")
                     }
-                    // cardano-cli's canonical name is `tx-exists`; `has-tx` is
-                    // dugite's original (pre-#1008) name, kept working for
-                    // back-compat.
-                    "has-tx" | "tx-exists" => {
-                        let id = tx_id.ok_or_else(|| {
-                            anyhow::anyhow!("--tx-id is required for tx-exists subcommand")
-                        })?;
-                        let hash_bytes = hex::decode(&id)
-                            .map_err(|e| anyhow::anyhow!("Invalid tx ID hex: {e}"))?;
-                        if hash_bytes.len() != 32 {
-                            return Err(anyhow::anyhow!(
-                                "Transaction ID must be 32 bytes (64 hex chars)"
-                            ));
-                        }
-                        let mut tx_hash = [0u8; 32];
-                        tx_hash.copy_from_slice(&hash_bytes);
-
-                        let _slot = client
-                            .monitor_acquire()
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Monitor acquire failed: {e}"))?;
-                        let has_tx = client
-                            .monitor_has_tx(&tx_hash)
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Monitor has-tx failed: {e}"))?;
-
-                        if has_tx {
-                            println!("Transaction {id} is in the mempool");
-                        } else {
-                            println!("Transaction {id} is NOT in the mempool");
-                        }
-
-                        let _ = client.monitor_done().await;
+                    (_, Some(id)) => anyhow::bail!("only tx-exists takes a transaction ID: {id}"),
+                    (_, None) => None,
+                };
+                // As cardano-cli, asks for the network of the node first.
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
+                let failed = |e| anyhow::anyhow!("Failed to query the mempool: {e}");
+                let slot = client.monitor_acquire().await.map_err(failed)?;
+                let answer = match (subcmd, id) {
+                    (MempoolQuery::NextTx, _) => {
+                        let next = client.monitor_next_tx().await.map_err(failed)?;
+                        serde_json::json!({
+                            "nextTx": next.map(|(id, _)| hex::encode(id)),
+                            "slot": slot,
+                        })
                     }
-                    "next-tx" => {
-                        let _slot = client
-                            .monitor_acquire()
-                            .await
-                            .map_err(|e| anyhow::anyhow!("Monitor acquire failed: {e}"))?;
-
-                        loop {
-                            match client.monitor_next_tx().await {
-                                Ok(Some((tx_hash, tx_cbor))) => {
-                                    println!("TxHash: {}", hex::encode(&tx_hash));
-                                    println!("CBOR size: {} bytes", tx_cbor.len());
-                                    println!("{}", hex::encode(&tx_cbor));
-                                    println!();
-                                }
-                                Ok(None) => {
-                                    println!("No more transactions in mempool");
-                                    break;
-                                }
-                                Err(e) => {
-                                    return Err(anyhow::anyhow!("next-tx failed: {e}"));
-                                }
-                            }
-                        }
-
-                        let _ = client.monitor_done().await;
+                    (_, Some(id)) => serde_json::json!({
+                        "exists": client.monitor_has_tx(id.as_bytes()).await.map_err(failed)?,
+                        "slot": slot,
+                        "txId": id.to_hex(),
+                    }),
+                    (_, None) => {
+                        let (capacity, size, txs) =
+                            client.monitor_get_sizes().await.map_err(failed)?;
+                        serde_json::json!({
+                            "capacityInBytes": capacity,
+                            "numberOfTxs": txs,
+                            "sizeInBytes": size,
+                            "slot": slot,
+                        })
                     }
-                    _ => {
-                        println!("Available subcommands: info, next-tx, tx-exists (has-tx)");
-                    }
-                }
-                Ok(())
+                };
+                client.monitor_release().await.ok();
+                client.monitor_done().await.ok();
+                release_and_done(&mut client).await;
+
+                let output = if output_yaml {
+                    super::friendly::encode_yaml(&answer)
+                } else {
+                    super::friendly::encode_json(&answer)
+                };
+                write_output(out_file.as_deref(), output)
             }
             QuerySubcommand::StakePools {
                 socket_path,
@@ -2870,7 +2805,7 @@ impl QueryCmd {
 
                 let constitution =
                     ledger_json::whole(enter_msg_result(&raw)?, gov_state::constitution)?;
-                write_output(None, &ledger_json::pretty(&constitution))
+                write_output(None, ledger_json::pretty(&constitution))
             }
             QuerySubcommand::RatifyState {
                 socket_path,
@@ -2886,7 +2821,7 @@ impl QueryCmd {
                 release_and_done(&mut client).await;
 
                 let state = ledger_json::whole(enter_msg_result(&raw)?, gov_state::ratify_state)?;
-                write_output(None, &ledger_json::pretty(&state))
+                write_output(None, ledger_json::pretty(&state))
             }
             QuerySubcommand::LeadershipSchedule {
                 socket_path,
@@ -3200,7 +3135,7 @@ impl QueryCmd {
                 release_and_done(&mut client).await;
 
                 let proposals = ledger_json::whole(enter_msg_result(&raw)?, gov_state::proposals)?;
-                write_output(out_file.as_deref(), &ledger_json::pretty(&proposals))
+                write_output(out_file.as_deref(), ledger_json::pretty(&proposals))
             }
             QuerySubcommand::DrepStakeDistribution {
                 all_dreps,
@@ -4936,16 +4871,16 @@ mod tests {
         assert!(read_shelley_genesis(&p).is_err());
     }
 
-    // ── print_utxo_result ────────────────────────────────────────────────────
+    // ── query utxo ────────────────────────────────────────────────────────
 
     #[test]
-    fn test_print_utxo_result_rejects_wrong_tag() {
+    fn query_utxo_rejects_a_wrong_tag() {
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(2).unwrap();
         enc.u32(3).unwrap(); // not MsgResult
         enc.map(0).unwrap();
-        let err = print_utxo_result(&buf, 6).unwrap_err();
+        let err = render_utxo(&buf, 6, &UtxoFormat::default()).unwrap_err();
         assert!(
             err.to_string().contains("Expected MsgResult tag 4"),
             "unexpected error: {err}"
@@ -4964,80 +4899,45 @@ mod tests {
         hex::decode(text.trim()).expect("fixture is hex")
     }
 
-    /// The tokens of the third output of `output_forms`, as cardano-cli 11.7.0.0 prints them: 24
-    /// assets under one policy, then one asset under each of 23 policies.
-    fn output_forms_tokens() -> String {
-        let one_policy = (0..24u32).map(|i| (100 + i, 0x10u8, format!("asset{i:02}")));
-        let one_asset = (0x11..=0x27u8).map(|p| (1, p, "asset00".to_string()));
-        one_policy
-            .chain(one_asset)
-            .map(|(n, p, name)| format!("{n} {}.{}", hex::encode([p; 28]), hex::encode(name)))
-            .collect::<Vec<_>>()
-            .join(" + ")
+    /// `query utxo --output-text`
+    fn utxo_text(name: &str) -> String {
+        let format = UtxoFormat {
+            output_text: true,
+            ..UtxoFormat::default()
+        };
+        String::from_utf8(render_utxo(&reply_fixture(name), 6, &format).unwrap()).unwrap()
     }
 
     /// `query utxo` reads every output form the node sends: the real preprod Babbage map
     /// with a native reference script (8ec13824#0), the Shelley `[address, coin]` and the
     /// Alonzo `[address, value, datum_hash]` whose 24-entry multi-asset maps are indefinite.
     #[test]
-    fn test_format_utxo_result_reads_every_output_form() {
-        let text = format_utxo_result(&reply_fixture("output_forms"), 6).unwrap();
-        let rows: Vec<&str> = text.lines().skip(2).collect();
+    fn query_utxo_reads_every_output_form() {
+        // `query utxo --whole-utxo --output-text` of cardano-cli 11.7.0.0 for this reply
         assert_eq!(
-            rows,
-            vec![
-                format!(
-                    "{:<64} {:<4} {} lovelace + TxOutDatumNone",
-                    "8ec1382498ff6e73cbbc9da5386b40aa9158a5f3cf30550723b73041235ea451",
-                    0,
-                    OUTPUT_C_LOVELACE
-                ),
-                format!(
-                    "{:<64} {:<4} 2000000 lovelace + TxOutDatumNone",
-                    "a1".repeat(32),
-                    0
-                ),
-                format!(
-                    "{:<64} {:<4} 3000000 lovelace + {} + TxOutDatumHash",
-                    "a2".repeat(32),
-                    1,
-                    output_forms_tokens()
-                ),
-            ]
+            utxo_text("output_forms"),
+            include_str!("../../tests/fixtures/n2c_utxo_replies/output_forms.txt")
         );
     }
 
-    /// The lovelace of the real preprod output 8ec13824#0 (block 5182921).
-    const OUTPUT_C_LOVELACE: u64 = 40_000_000;
-
     /// More than 23 UTxOs: the node writes the UTxO map in the indefinite form.
     #[test]
-    fn test_format_utxo_result_reads_an_indefinite_utxo_map() {
-        let text = format_utxo_result(&reply_fixture("many_utxos"), 6).unwrap();
-        let rows: Vec<&str> = text.lines().skip(2).collect();
-        assert_eq!(rows.len(), 26);
-        for (i, row) in (1..=26u64).zip(&rows) {
-            assert_eq!(
-                *row,
-                format!(
-                    "{:<64} {:<4} {} lovelace + TxOutDatumNone",
-                    hex::encode([i as u8; 32]),
-                    i,
-                    i * 1_000_000
-                )
-            );
-        }
+    fn query_utxo_reads_an_indefinite_utxo_map() {
+        assert_eq!(
+            utxo_text("many_utxos"),
+            include_str!("../../tests/fixtures/n2c_utxo_replies/many_utxos.txt")
+        );
     }
 
     /// Either side of `encodeMap`'s 23-entry threshold, and two outputs of one
     /// transaction in `TxIx` order.
     #[test]
-    fn test_format_utxo_result_reads_both_sides_of_the_map_threshold() {
+    fn query_utxo_reads_both_sides_of_the_map_threshold() {
         for (name, n) in [("utxos_23", 23usize), ("utxos_24", 24)] {
-            let text = format_utxo_result(&reply_fixture(name), 6).unwrap();
+            let text = utxo_text(name);
             assert_eq!(text.lines().skip(2).count(), n, "{name}");
         }
-        let text = format_utxo_result(&reply_fixture("same_txid"), 6).unwrap();
+        let text = utxo_text("same_txid");
         let ixs: Vec<&str> = text
             .lines()
             .skip(2)
@@ -5047,8 +4947,8 @@ mod tests {
     }
 
     #[test]
-    fn test_format_utxo_result_empty_reply_prints_only_the_header() {
-        let text = format_utxo_result(&reply_fixture("empty"), 6).unwrap();
+    fn query_utxo_of_an_empty_reply_prints_only_the_header() {
+        let text = utxo_text("empty");
         assert_eq!(text.lines().count(), 2);
     }
 

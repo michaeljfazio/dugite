@@ -36,9 +36,8 @@ dugite-cli query utxo \
   --testnet-magic 2
 ```
 
-Alternatively, query one or more specific UTxOs by transaction input
-reference (`--tx-in` may be repeated), or dump the entire UTxO set with
-`--whole` (warning: very large on mainnet):
+Or by transaction input reference, or the entire UTxO set with `--whole-utxo` (warning: very large on
+mainnet):
 
 ```bash
 dugite-cli query utxo \
@@ -47,21 +46,47 @@ dugite-cli query utxo \
   --socket-path ./node.sock \
   --testnet-magic 2
 
-dugite-cli query utxo --whole --socket-path ./node.sock --testnet-magic 2
+dugite-cli query utxo --whole-utxo --socket-path ./node.sock --testnet-magic 2
 ```
 
-Exactly one of `--address`, `--tx-in`, or `--whole` must be provided.
+Exactly one of `--address`, `--tx-in` and `--whole-utxo` must be provided. The first two may be repeated.
 
-Output:
+| Flag | Description |
+|------|-------------|
+| `--output-json` | JSON (the default) |
+| `--output-text` | A table |
+| `--output-yaml` | YAML |
+| `--output-cbor-hex`, `--output-cbor-bin` | The outputs as the ledger encodes them |
+| `--out-file` | Optional output file. Default is stdout |
+
+The output is what cardano-cli prints. As JSON:
+
+```json
+{
+    "abc123...#0": {
+        "address": "addr_test1qz...",
+        "datum": null,
+        "datumhash": null,
+        "inlineDatum": null,
+        "inlineDatumRaw": null,
+        "referenceScript": null,
+        "value": {
+            "<policy id>": {
+                "<asset name in hex>": 7
+            },
+            "lovelace": 10000000
+        }
+    }
+}
+```
+
+As text, without the address and the reference script:
 
 ```
-                           TxHash                                TxIx         Amount
+                           TxHash                                 TxIx        Amount
 --------------------------------------------------------------------------------------
-a1b2c3d4... 0    5000000 lovelace + TxOutDatumNone
-e5f6a7b8... 1    10000000 lovelace + 7 <policy id>.<asset name in hex> + TxOutDatumInline
+abc123...     0        10000000 lovelace + 7 <policy id>.<asset name in hex> + NoDatum
 ```
-
-Tokens follow the lovelace. The datum and the reference script are not shown.
 
 ## Protocol Parameters
 
@@ -311,15 +336,22 @@ These selector flags are mutually exclusive — pass exactly one.
 
 Output:
 
-```
-DRep State (Conway)
-===================
-Total DReps: 456
-
-Credential Hash                                                    Deposit (ADA)    Epoch
---------------------------------------------------------------------------------------------
-a1b2c3d4...                                                                500      412
-  Anchor: https://example.com/drep-metadata.json
+```json
+[
+    [
+        {
+            "keyHash": "a1b2c3d4..."
+        },
+        {
+            "anchor": {
+                "dataHash": "e5f6a7b8...",
+                "url": "https://example.com/drep-metadata.json"
+            },
+            "deposit": 500000000,
+            "expiry": 412
+        }
+    ]
+]
 ```
 
 ## Committee State (Conway)
@@ -364,20 +396,26 @@ Query the node's transaction mempool:
 # Mempool info (size, capacity, tx count)
 dugite-cli query tx-mempool info --socket-path ./node.sock --testnet-magic 2
 
+# The first transaction in the mempool
+dugite-cli query tx-mempool next-tx --socket-path ./node.sock --testnet-magic 2
+
 # Check if a specific transaction is in the mempool
-dugite-cli query tx-mempool has-tx \
+dugite-cli query tx-mempool tx-exists a1b2c3d4... \
   --socket-path ./node.sock \
-  --testnet-magic 2 \
-  --tx-id a1b2c3d4...
+  --testnet-magic 2
 ```
+
+`--output-yaml` prints YAML instead of JSON, and `--out-file` writes to a file.
 
 Info output:
 
-```
-Mempool snapshot at slot 73429851:
-  Capacity:     2000000 bytes
-  Size:         45320 bytes
-  Transactions: 12
+```json
+{
+    "capacityInBytes": 178176,
+    "numberOfTxs": 12,
+    "sizeInBytes": 45320,
+    "slot": 73429851
+}
 ```
 
 ## Treasury

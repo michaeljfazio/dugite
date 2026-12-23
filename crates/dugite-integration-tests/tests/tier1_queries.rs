@@ -87,7 +87,7 @@ fn tier1_query_utxo_fresh_address() {
     let keys = dugite_integration_tests::helpers::keys::TempKeys::new();
     let addr = keys.enterprise_address_testnet();
 
-    let output = query(&socket, &["utxo", "--address", &addr]);
+    let output = query(&socket, &["utxo", "--output-text", "--address", &addr]);
     // Fresh address should have empty or header-only output
     let lines: Vec<&str> = output
         .lines()

@@ -38,7 +38,7 @@ echo "Current slot: $TIP_SLOT, TTL: $TTL"
 
 # Get UTxOs
 echo "Fetching UTxOs..."
-$CLI query utxo --socket-path $SOCKET --testnet-magic $MAGIC --address "$ADDR" 2>/dev/null | \
+$CLI query utxo --output-text --socket-path $SOCKET --testnet-magic $MAGIC --address "$ADDR" 2>/dev/null | \
     grep "lovelace" | awk '{print $1, $2, $3}' > "$WORK_DIR/utxos.txt"
 
 UTXO_COUNT=$(wc -l < "$WORK_DIR/utxos.txt" | tr -d ' ')

@@ -453,6 +453,8 @@ impl N2CClient {
         &mut self,
         inputs: &[(Vec<u8>, u32)],
     ) -> Result<Vec<u8>, NetworkError> {
+        // A set is written in its order, each member once.
+        let inputs: std::collections::BTreeSet<_> = inputs.iter().collect();
         // Inner: array(2)[15, tag(258) Set<TxIn>]
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
@@ -469,22 +471,24 @@ impl N2CClient {
         self.block_query(&inner).await
     }
 
-    /// Query UTxOs at a specific address (`GetUTxOByAddress` -- Shelley query tag 6).
+    /// Query the UTxOs at some addresses (`GetUTxOByAddress` -- Shelley query tag 6).
     ///
-    /// `addr_bytes` is the raw address bytes (e.g. decoded from bech32).
+    /// `addresses` are raw address bytes (e.g. decoded from bech32).
     /// Returns raw MsgResult CBOR payload.
-    pub async fn query_utxo_by_address(
+    pub async fn query_utxo_by_addresses(
         &mut self,
-        addr_bytes: &[u8],
+        addresses: &std::collections::BTreeSet<Vec<u8>>,
     ) -> Result<Vec<u8>, NetworkError> {
-        // Inner: array(2)[6, tag(258) [addr_bytes]]: the argument is a `Set Addr`.
+        // Inner: array(2)[6, tag(258) [address, ...]]: the argument is a `Set Addr`.
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(6).map_err(cbor_err)?; // GetUTxOByAddress
         enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-        enc.array(1).map_err(cbor_err)?;
-        enc.bytes(addr_bytes).map_err(cbor_err)?;
+        enc.array(addresses.len() as u64).map_err(cbor_err)?;
+        for address in addresses {
+            enc.bytes(address).map_err(cbor_err)?;
+        }
         self.block_query(&inner).await
     }
 
@@ -561,15 +565,23 @@ impl N2CClient {
     ///
     /// Returns raw MsgResult CBOR payload.
     ///
-    /// `(2, 25)`: the argument is a `Set (Credential DRepRole)`; an empty set means every
-    /// DRep (`queryDRepState nes creds | null creds = <every DRep>`).
-    pub async fn query_drep_state(&mut self) -> Result<Vec<u8>, NetworkError> {
+    /// `(2, 25)`: the argument is a `Set (Credential DRepRole)`, here `(0 key | 1 script, hash)`;
+    /// an empty set means every DRep (`queryDRepState nes creds | null creds = <every DRep>`).
+    pub async fn query_drep_state(
+        &mut self,
+        dreps: &[(u8, Vec<u8>)],
+    ) -> Result<Vec<u8>, NetworkError> {
         let mut inner = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(25).map_err(cbor_err)?; // GetDRepState
         enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
-        enc.array(0).map_err(cbor_err)?;
+        enc.array(dreps.len() as u64).map_err(cbor_err)?;
+        for (kind, hash) in dreps {
+            enc.array(2).map_err(cbor_err)?;
+            enc.u8(*kind).map_err(cbor_err)?;
+            enc.bytes(hash).map_err(cbor_err)?;
+        }
         self.block_query(&inner).await
     }
 
@@ -925,12 +937,16 @@ impl N2CClient {
         Ok(slot)
     }
 
-    /// Check if a transaction is in the mempool.
+    /// Check if a transaction is in the mempool: `[7, [era, id]]`, a `OneEraGenTxId` of the
+    /// node's current era. cardano-node cannot read an id without its era.
     pub async fn monitor_has_tx(&mut self, tx_hash: &[u8; 32]) -> Result<bool, NetworkError> {
+        let era = self.current_era_of_any_state().await?;
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(7).map_err(cbor_err)?;
+        enc.array(2).map_err(cbor_err)?;
+        enc.u8(era).map_err(cbor_err)?;
         enc.bytes(tx_hash).map_err(cbor_err)?;
 
         self.tx_monitor_channel
@@ -1033,61 +1049,22 @@ impl N2CClient {
                 // MsgReplyNextTx — array(1) means no tx, array(2) means tx present
                 let has_tx = matches!(arr_len, Ok(Some(n)) if n >= 2);
                 if has_tx {
-                    // #874: the present reply is [6, <GenTx>] where
-                    //   <GenTx> = [era_index, tag(24) bstr(tx_cbor)]
-                    // (byte-identical to MsgSubmitTx). Accept a bare bytestring
-                    // defensively for interop with peers still emitting the old
-                    // flat shape.
-                    let era_index = match dec.datatype() {
-                        Ok(minicbor::data::Type::Array) => {
-                            let _ = dec.array().map_err(|e| {
-                                protocol_err_for("LocalTxMonitor", format!("bad GenTx array: {e}"))
-                            })?;
-                            dec.u32().map_err(|e| {
-                                protocol_err_for(
-                                    "LocalTxMonitor",
-                                    format!("bad GenTx era index: {e}"),
-                                )
-                            })?
-                        }
-                        // Legacy flat shape [6, bstr(tx)] — no era wrapper.
-                        _ => u32::MAX,
+                    // `<GenTx>` = `[era index, tag(24) bytes]`, as in `MsgSubmitTx`.
+                    let bad = |e: minicbor::decode::Error| {
+                        protocol_err_for("LocalTxMonitor", format!("bad GenTx: {e}"))
                     };
-                    let tx_cbor = match dec.datatype() {
-                        Ok(minicbor::data::Type::Tag) => {
-                            let _ = dec.tag();
-                            dec.bytes()
-                                .map_err(|e| {
-                                    protocol_err_for(
-                                        "LocalTxMonitor",
-                                        format!("bad GenTx tx bytes: {e}"),
-                                    )
-                                })?
-                                .to_vec()
-                        }
-                        _ => dec
-                            .bytes()
-                            .map_err(|e| {
-                                protocol_err_for(
-                                    "LocalTxMonitor",
-                                    format!("bad GenTx tx bytes: {e}"),
-                                )
-                            })?
-                            .to_vec(),
-                    };
-                    // Canonical tx id = blake2b_256(raw_body_cbor) — the body-span
-                    // hash the decoder computes — NOT blake2b over the whole tx
-                    // CBOR (#874 Related). Fall back to the whole-tx hash only if
-                    // the era is unknown / the tx fails to decode.
-                    let tx_hash = match dugite_serialization::decode_transaction(
-                        era_index as u16,
-                        &tx_cbor,
-                    ) {
-                        Ok(tx) => tx.hash.as_bytes().to_vec(),
-                        Err(_) => dugite_primitives::hash::blake2b_256(&tx_cbor)
-                            .as_ref()
-                            .to_vec(),
-                    };
+                    dec.array().map_err(bad)?;
+                    let era = dec.u16().map_err(bad)?;
+                    dec.tag().map_err(bad)?;
+                    let tx_cbor = dec.bytes().map_err(bad)?.to_vec();
+                    // The id is the hash of the body's own bytes, which the decoder computes.
+                    let tx_hash = dugite_serialization::decode_transaction(era, &tx_cbor)
+                        .map_err(|e| {
+                            protocol_err_for("LocalTxMonitor", format!("bad transaction: {e}"))
+                        })?
+                        .hash
+                        .as_bytes()
+                        .to_vec();
                     Ok(Some((tx_hash, tx_cbor)))
                 } else {
                     Ok(None)
@@ -1136,17 +1113,7 @@ impl N2CClient {
         // MsgSubmitTx: [0, [era_id, tag(24, tx_bytes)]]
         // era_id is the node's current era (HFC index, `GetCurrentEra`); the tx is
         // wrapped in CBOR tag 24 (wrapCBORinCBOR)
-        // `GetCurrentEra` is a LocalStateQuery query, so it needs an acquired state;
-        // a connection that has not asked anything yet acquires just for it.
-        let era = match self.block_query_era {
-            Some(era) => era,
-            None => {
-                self.acquire().await?;
-                let era = self.current_block_query_era().await;
-                self.release().await.ok();
-                era?
-            }
-        };
+        let era = self.current_era_of_any_state().await?;
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(2).map_err(cbor_err)?;
@@ -1222,6 +1189,18 @@ impl N2CClient {
             .map_err(|_| protocol_err(format!("the node reported era index {era}")))?;
         self.block_query_era = Some(era);
         Ok(era)
+    }
+
+    /// The node's current era for the other protocols. `GetCurrentEra` is a LocalStateQuery query,
+    /// so it needs an acquired state: a connection that has none acquires one just for it.
+    async fn current_era_of_any_state(&mut self) -> Result<u8, NetworkError> {
+        if self.acquired || self.block_query_era.is_some() {
+            return self.current_block_query_era().await;
+        }
+        self.acquire().await?;
+        let era = self.current_block_query_era().await;
+        self.release().await.ok();
+        era
     }
 
     /// Send a `QueryIfCurrent` (era-specific) `BlockQuery` in the node's current

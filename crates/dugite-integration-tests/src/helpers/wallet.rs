@@ -13,6 +13,7 @@ pub fn get_utxos_cli(socket: &str, address: &str) -> Vec<Utxo> {
     let output = run_cli_ok(&[
         "query",
         "utxo",
+        "--output-text",
         "--address",
         address,
         "--socket-path",

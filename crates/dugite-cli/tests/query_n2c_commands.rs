@@ -39,6 +39,8 @@ fn fixture(dir: &str, scenario: &str, name: &str) -> Vec<u8> {
 /// A `MsgQuery` body that the command sends, and the reply to it.
 type Exchange = (Vec<u8>, Vec<u8>);
 
+/// The exchanges of LocalStateQuery, and those of LocalTxMonitor.
+#[derive(Clone)]
 struct Script(Vec<Exchange>);
 
 /// What the mock saw, in order. `QUERY_BEFORE_ACQUIRE` and `UNEXPECTED ..` end the session
@@ -57,7 +59,25 @@ async fn serve(listener: tokio::net::UnixListener, magic: u64, script: Script) -
         dugite_network::Direction::ResponderDir,
         1_048_576,
     );
+    let mut monitor = mux.subscribe(
+        protocol::PROTOCOL_N2C_TXMONITOR,
+        dugite_network::Direction::ResponderDir,
+        1_048_576,
+    );
     let mux_task = tokio::spawn(async move { mux.run().await });
+    let monitored = tokio::spawn({
+        let script = script.clone();
+        async move {
+            let mut asked = Vec::new();
+            while let Ok(msg) = monitor.recv().await {
+                if let Some((_, reply)) = script.0.iter().find(|(asked, _)| msg[..] == **asked) {
+                    asked.push(format!("monitor {}", hex::encode(&msg)));
+                    monitor.send(reply.clone()).await.unwrap();
+                }
+            }
+            asked
+        }
+    });
     dugite_network::handshake::run_n2c_handshake_server(
         &mut hs,
         &dugite_network::N2CVersionData::new(magic),
@@ -111,6 +131,7 @@ async fn serve(listener: tokio::net::UnixListener, magic: u64, script: Script) -
         }
     }
     mux_task.abort();
+    asked.extend(monitored.await.unwrap());
     asked
 }
 
@@ -923,6 +944,109 @@ fn governance_and_pool_queries_print_what_cardano_cli_prints() {
     assert_eq!(prints_what_cardano_cli_prints(gov), (22, 48));
 }
 
+/// `fixtures/n2c_utxo_queries.json`: outputs with every kind of address, value, datum and reference
+/// script in each output form, the selection of addresses, inputs and DReps, and replies that are
+/// not a UTxO.
+#[test]
+fn utxo_and_drep_queries_print_what_cardano_cli_prints() {
+    let utxo = include_str!("fixtures/n2c_utxo_queries.json");
+    assert_eq!(prints_what_cardano_cli_prints(utxo), (23, 7));
+}
+
+/// `fixtures/n2c_mempool_replies.json`: what cardano-cli 11.7.0.0 asks a node's mempool, and prints.
+/// The ID of a transaction goes with its era.
+#[test]
+fn tx_mempool_prints_what_cardano_cli_prints() {
+    let cases = include_str!("fixtures/n2c_mempool_replies.json");
+    let cases: serde_json::Value = serde_json::from_str(cases).unwrap();
+    let cases = cases.as_array().unwrap();
+    assert_eq!(cases.len(), 10);
+    for case in cases {
+        let texts = |list: &serde_json::Value| -> Vec<String> {
+            let texts = list.as_array().unwrap().iter();
+            texts.map(|t| t.as_str().unwrap().to_string()).collect()
+        };
+        let mut script = vec![(query_bytes("era"), tip_fixture("era"))];
+        let mut wanted = Vec::new();
+        for exchange in case["exchanges"].as_array().unwrap() {
+            let exchange = texts(exchange);
+            wanted.push(format!("monitor {}", exchange[0]));
+            let [ask, reply] = [0, 1].map(|i| hex::decode(&exchange[i]).unwrap());
+            script.push((ask, reply));
+        }
+        let args = texts(&case["args"]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (output, asked) = run(&args, Script(script));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{args:?}: {stderr}");
+        assert!(asked.ends_with(&wanted), "{args:?}: {asked:?}");
+        assert_eq!(
+            stdout(&output),
+            case["stdout"].as_str().unwrap(),
+            "{args:?}"
+        );
+    }
+}
+
+/// A transaction ID belongs to `tx-exists`, and only to it.
+#[test]
+fn tx_mempool_refuses_a_wrong_command_line() {
+    let id = "ab".repeat(32);
+    let short = "ab".repeat(31);
+    let exists = "tx-exists";
+    for (args, message) in [
+        (vec![exists], "tx-exists needs the ID"),
+        (vec![exists, &short], "Invalid transaction ID"),
+        (vec!["info", &id], "only tx-exists takes"),
+        (vec!["size"], "invalid value 'size'"),
+        (
+            vec!["info", "--output-json", "--output-yaml"],
+            "cannot be used with",
+        ),
+    ] {
+        refused_before_the_socket("tx-mempool", &args, message);
+    }
+}
+
+/// One kind of selection, and one output form. cardano-cli takes an index above 65535 and asks for
+/// its remainder.
+#[test]
+fn utxo_refuses_a_wrong_command_line() {
+    let address = "addr_test1vqg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygxrcya6";
+    let tx_in = format!("{}#0", "01".repeat(32));
+    let large = format!("{}#65536", "01".repeat(32));
+    for (args, message) in [
+        (vec![], "required arguments were not provided"),
+        (
+            vec!["--address", address, "--tx-in", &tx_in],
+            "cannot be used with",
+        ),
+        (
+            vec!["--address", address, "--whole-utxo"],
+            "cannot be used with",
+        ),
+        (
+            vec!["--whole-utxo", "--output-json", "--output-text"],
+            "cannot be used with",
+        ),
+        (vec!["--tx-in", &large], "Invalid output index"),
+    ] {
+        refused_before_the_socket("utxo", &args, message);
+    }
+}
+
+fn refused_before_the_socket(command: &str, args: &[&str], message: &str) {
+    let output = Command::new(BIN)
+        .args(["query", command, "--socket-path", "no-such-socket"])
+        .args(["--testnet-magic", "1"])
+        .args(args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{command} {args:?}");
+    assert!(stderr.contains(message), "{command} {args:?}: {stderr}");
+}
+
 /// The cases hold what cardano-cli 11.7.0.0 (`latest query ..`) printed for a reply, or `null`
 /// where it printed nothing and exited 1, and dugite-cli must do the same. Returns how many
 /// were printed and how many refused.
@@ -953,7 +1077,9 @@ fn prints_what_cardano_cli_prints(cases: &str) -> (u32, u32) {
                 assert!(output.status.success(), "{case}: {stderr}");
                 // cardano-cli writes no line end here; ours of `treasury` stays.
                 let ours = stdout(&output);
-                assert_eq!(ours.strip_suffix('\n').unwrap_or(&ours), expected, "{case}");
+                if ours.strip_suffix('\n') != Some(expected) {
+                    assert_eq!(ours, expected, "{case}");
+                }
                 printed += 1;
             }
             None => {
@@ -1221,16 +1347,23 @@ fn a_query_refuses_a_node_of_the_other_network() {
         ),
         (testnet, 0, 1, None),
     ];
-    for (network, era, network_id, refusal) in cases {
+    let commands = [&["era-history"][..], &["tx-mempool", "info"]];
+    for ((network, era, network_id, refusal), command) in cases
+        .into_iter()
+        .flat_map(|case| commands.map(|command| (case, command)))
+    {
         let script = Script(vec![
             (query_bytes("era"), vec![0x82, 0x04, era]),
             (genesis_query.clone(), genesis(network_id)),
             (query_bytes("history"), tip_fixture("history")),
+            // `MsgAcquire`, and `MsgGetSizes`
+            (vec![0x81, 0x01], vec![0x82, 0x02, 0x05]),
+            (vec![0x81, 0x09], vec![0x82, 0x0a, 0x83, 0x03, 0x02, 0x01]),
         ]);
-        let args = [&["era-history"][..], network].concat();
+        let args = [command, network].concat();
         let (output, asked) = run_on(MAINNET_MAGIC, Path::new("."), &args, script);
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let case = format!("{network:?}, era {era}, id {network_id}: {stderr} ({asked:?})");
+        let case = format!("{args:?}, era {era}, id {network_id}: {stderr} ({asked:?})");
         match refusal {
             None => assert!(output.status.success(), "{case}"),
             Some(text) => {
