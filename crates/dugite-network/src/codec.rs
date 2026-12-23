@@ -124,23 +124,89 @@ pub fn decode_tip(dec: &mut Decoder<'_>) -> Result<(u64, [u8; 32], u64), minicbo
 /// may deliver partial CBOR across SDU segments, so we need to detect when a
 /// complete message has been assembled before dispatching it.
 pub fn try_decode_cbor_boundary(data: &[u8]) -> Option<usize> {
-    if data.is_empty() {
-        return None;
+    CborBoundary::default().find_end(data)
+}
+
+/// Where a walk to the end of the first CBOR value of a growing buffer has got to.
+///
+/// A message comes in as many SDUs as it takes. [`Self::find_end`] continues after the last
+/// item that was complete, so all calls for one message together read it once.
+#[derive(Debug, Default)]
+pub struct CborBoundary {
+    /// The open containers, outermost first: how many items each still needs, `None` for an
+    /// indefinite one.
+    open: Vec<Option<u64>>,
+    /// The outermost value has begun.
+    started: bool,
+    /// The end of the last complete item, or of the last header of a container.
+    position: usize,
+    /// The item at `position` is no CBOR we take, whatever comes after it.
+    malformed: bool,
+}
+
+impl CborBoundary {
+    /// As [`try_decode_cbor_boundary`]. `data` is what it was in the calls before, and maybe
+    /// more after it. For another value, start with a new walk.
+    pub fn find_end(&mut self, data: &[u8]) -> Option<usize> {
+        if self.malformed {
+            return None;
+        }
+        let mut dec = Decoder::new(data);
+        dec.set_position(self.position);
+        match self.walk(&mut dec) {
+            Ok(()) => Some(self.position),
+            Err(e) => {
+                self.malformed = !e.is_end_of_input();
+                None
+            }
+        }
     }
-    let mut dec = Decoder::new(data);
-    match skip_cbor_value(&mut dec) {
-        Ok(()) => Some(dec.position()),
-        Err(_) => None,
+
+    /// Walks to the end of the value. After an error the walk is where the item that has it
+    /// begins, whether that is not complete yet or malformed.
+    fn walk(&mut self, dec: &mut Decoder<'_>) -> Result<(), minicbor::decode::Error> {
+        loop {
+            // Close every container that is complete at this position.
+            loop {
+                match self.open.last() {
+                    Some(Some(0)) => {
+                        self.open.pop();
+                    }
+                    Some(None) if dec.datatype()? == minicbor::data::Type::Break => {
+                        dec.skip()?;
+                        self.open.pop();
+                        self.position = dec.position();
+                    }
+                    _ => break,
+                }
+            }
+            if self.started && self.open.is_empty() {
+                return Ok(());
+            }
+            // The value about to be read sits at depth `open.len()`.
+            if self.open.len() > MAX_CBOR_DEPTH {
+                return Err(minicbor::decode::Error::message(
+                    "CBOR nesting depth exceeded maximum (A-004)",
+                ));
+            }
+            let container = skip_item(dec)?;
+            // It was the next item of the enclosing container.
+            if let Some(Some(n)) = self.open.last_mut() {
+                *n -= 1;
+            }
+            self.open.extend(container);
+            self.started = true;
+            self.position = dec.position();
+        }
     }
 }
 
 /// Maximum CBOR nesting depth the mux boundary walk accepts.
 ///
 /// The walk runs over a peer-controlled reassembly buffer of up to the ingress limit
-/// (48 MiB on a BlockFetch channel) and is repeated whenever another chunk arrives.
-/// Without a bound, a buffer of `0x81` bytes would cost a work-stack frame per byte,
-/// 16 to 21 times the buffer, on every walk: an unauthenticated memory and CPU
-/// amplification (finding A-004, security audit 2026-05-19, was the stack-overflow
+/// (48 MiB on a BlockFetch channel). Without a bound, a buffer of `0x81` bytes would
+/// cost a work-stack frame per byte, 16 to 21 times the buffer: an unauthenticated
+/// memory amplification (finding A-004, security audit 2026-05-19, was the stack-overflow
 /// form of the same input).
 ///
 /// The bound is safe because nothing legitimate nests anywhere near it at this layer.
@@ -159,113 +225,86 @@ pub const MAX_CBOR_DEPTH: usize = 64;
 /// complete item, which is exactly what we need for boundary detection. The walk
 /// keeps an explicit stack of open containers, so the native stack use is constant,
 /// and rejects nesting beyond [`MAX_CBOR_DEPTH`] with an error (which the mux treats
-/// as "no complete message yet", and the ingress limit then ends the connection).
+/// as "no complete message yet", and the limit of the message then ends the connection).
 pub fn skip_cbor_value(dec: &mut Decoder<'_>) -> Result<(), minicbor::decode::Error> {
+    CborBoundary::default().walk(dec)
+}
+
+/// Skip one CBOR data item, of a container or a tag the header only. The result is then how
+/// many items belong to it, `Some(None)` for as many as come before a break.
+fn skip_item(dec: &mut Decoder<'_>) -> Result<Option<Option<u64>>, minicbor::decode::Error> {
     use minicbor::data::Type;
 
-    /// An open container: remaining item count, or `None` for indefinite.
-    struct Open(Option<u64>);
-
-    let mut stack: Vec<Open> = Vec::new();
-    let mut started = false;
-    loop {
-        // Close every container that is complete at this position.
-        loop {
-            match stack.last() {
-                Some(Open(Some(0))) => {
-                    stack.pop();
-                }
-                Some(Open(None)) if dec.datatype()? == Type::Break => {
-                    dec.skip()?;
-                    stack.pop();
-                }
-                _ => break,
-            }
+    match dec.datatype()? {
+        // Unsigned integers
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+            dec.u64()?;
         }
-        if started && stack.is_empty() {
-            return Ok(());
+        // Signed integers
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
+            dec.i64()?;
         }
-        started = true;
-        // The value about to be read sits at depth `stack.len()`.
-        if stack.len() > MAX_CBOR_DEPTH {
-            return Err(minicbor::decode::Error::message(
-                "CBOR nesting depth exceeded maximum (A-004)",
-            ));
+        Type::Bool => {
+            dec.bool()?;
         }
-        // This value is the next item of the enclosing container.
-        if let Some(Open(Some(n))) = stack.last_mut() {
-            *n -= 1;
+        Type::Null => {
+            dec.null()?;
         }
-        match dec.datatype()? {
-            // Unsigned integers
-            Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
-                dec.u64()?;
-            }
-            // Signed integers
-            Type::I8 | Type::I16 | Type::I32 | Type::I64 => {
-                dec.i64()?;
-            }
-            Type::Bool => {
-                dec.bool()?;
-            }
-            Type::Null => {
-                dec.null()?;
-            }
-            // Byte strings (definite and indefinite length)
-            Type::Bytes | Type::BytesIndef => {
-                dec.bytes()?;
-            }
-            // Text strings (definite and indefinite length)
-            Type::String | Type::StringIndef => {
-                dec.str()?;
-            }
-            // CBOR tags: skip the tag, then exactly one tagged value
-            Type::Tag => {
-                dec.tag()?;
-                stack.push(Open(Some(1)));
-            }
-            Type::Array => {
-                let len = dec.array()?.expect("definite array");
-                stack.push(Open(Some(len)));
-            }
-            Type::ArrayIndef => {
-                dec.array()?; // consume the indefinite-length header
-                stack.push(Open(None));
-            }
-            Type::Map => {
-                let len = dec.map()?.expect("definite map");
-                stack.push(Open(Some(len.saturating_mul(2))));
-            }
-            Type::MapIndef => {
-                dec.map()?; // consume the indefinite-length header
-                stack.push(Open(None));
-            }
-            // Simple values (other than bool/null/undefined)
-            Type::Simple => {
-                dec.simple()?;
-            }
-            // Floating point numbers (minicbor 0.25: F16, F32, F64)
-            Type::F16 | Type::F32 | Type::F64 => {
-                dec.f64()?;
-            }
-            // Large integers that span multiple CBOR bytes
-            Type::Int => {
-                dec.i64()?;
-            }
-            Type::Undefined => {
-                dec.undefined()?;
-            }
-            // A break outside an indefinite container is consumed, as before.
-            Type::Break => {
-                dec.skip()?;
-            }
-            t => {
-                return Err(minicbor::decode::Error::message(format!(
-                    "unsupported CBOR type: {t:?}"
-                )));
-            }
+        // Byte strings (definite and indefinite length)
+        Type::Bytes | Type::BytesIndef => {
+            dec.bytes()?;
+        }
+        // Text strings (definite and indefinite length)
+        Type::String | Type::StringIndef => {
+            dec.str()?;
+        }
+        // CBOR tags: skip the tag, then exactly one tagged value
+        Type::Tag => {
+            dec.tag()?;
+            return Ok(Some(Some(1)));
+        }
+        Type::Array => {
+            let len = dec.array()?.expect("definite array");
+            return Ok(Some(Some(len)));
+        }
+        Type::ArrayIndef => {
+            dec.array()?;
+            return Ok(Some(None));
+        }
+        Type::Map => {
+            let len = dec.map()?.expect("definite map");
+            return Ok(Some(Some(len.saturating_mul(2))));
+        }
+        Type::MapIndef => {
+            dec.map()?;
+            return Ok(Some(None));
+        }
+        // Simple values (other than bool/null/undefined)
+        Type::Simple => {
+            dec.simple()?;
+        }
+        // Floating point numbers (minicbor 0.25: F16, F32, F64)
+        Type::F16 | Type::F32 | Type::F64 => {
+            dec.f64()?;
+        }
+        // Large integers that span multiple CBOR bytes
+        Type::Int => {
+            dec.i64()?;
+        }
+        Type::Undefined => {
+            dec.undefined()?;
+        }
+        // A break outside an indefinite container is consumed, as before.
+        Type::Break => {
+            dec.skip()?;
+        }
+        t => {
+            return Err(minicbor::decode::Error::message(format!(
+                "unsupported CBOR type: {t:?}"
+            )));
         }
     }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -331,6 +370,120 @@ mod tests {
         // Incomplete CBOR array (array of 2 with only 1 element)
         let incomplete = vec![0x82, 0x00];
         assert_eq!(try_decode_cbor_boundary(&incomplete), None);
+    }
+
+    /// A pseudo-random CBOR value, or something close to one: every kind of item, containers
+    /// in containers, and now and then a byte that belongs to nothing.
+    fn random_item(next: &mut impl FnMut(u64) -> u64, depth: u64, out: &mut Vec<u8>) {
+        let mut enc = Encoder::new(&mut *out);
+        let kinds = if depth == 0 { 9 } else { 14 };
+        match next(kinds) {
+            0 => enc.u64(next(u64::MAX)).map(|_| ()).unwrap(),
+            1 => enc.i64(-1 - next(1 << 40) as i64).map(|_| ()).unwrap(),
+            2 => enc.bool(true).map(|_| ()).unwrap(),
+            3 => enc.null().map(|_| ()).unwrap(),
+            4 => enc.undefined().map(|_| ()).unwrap(),
+            5 => enc.f64(1.5).map(|_| ()).unwrap(),
+            6 => enc
+                .bytes(&vec![0xff; next(300) as usize])
+                .map(|_| ())
+                .unwrap(),
+            7 => enc.str(&"é".repeat(next(20) as usize)).map(|_| ()).unwrap(),
+            // A break, a reserved header, an indefinite byte string, text that is not UTF-8.
+            8 if next(20) == 0 => {
+                let odd: [&[u8]; 4] = [&[0xff], &[0x1c], &[0x5f, 0x41, 0x00, 0xff], &[0x61, 0xff]];
+                out.extend_from_slice(odd[next(4) as usize]);
+            }
+            8 => enc.u8(0).map(|_| ()).unwrap(),
+            kind => {
+                let (header, items, indefinite) = match (kind, next(5)) {
+                    (9, n) => (vec![0x80 | n as u8], n, false),
+                    (10, n) => (vec![0xa0 | n as u8], 2 * n, false),
+                    (11, n) => (vec![0x9f], n, true),
+                    (12, n) => (vec![0xbf], 2 * n, true),
+                    _ => (vec![0xd8, 0x18], 1, false),
+                };
+                out.extend(header);
+                for _ in 0..items {
+                    random_item(next, depth - 1, out);
+                }
+                if indefinite {
+                    out.push(0xff);
+                }
+            }
+        }
+    }
+
+    /// However a value is cut up, the walk that continues finds the same end at the same
+    /// moment as one from the start.
+    #[test]
+    fn a_continued_boundary_walk_agrees_with_one_from_the_start() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let (mut ended, mut never) = (0, 0);
+        for _ in 0..3_000 {
+            let mut data = Vec::new();
+            random_item(&mut next, 5, &mut data);
+            // What follows belongs to the next message.
+            data.extend_from_slice(&[0x01, 0x82]);
+            let mut walk = CborBoundary::default();
+            let (mut len, mut end) = (0, None);
+            while end.is_none() && len < data.len() {
+                len = data.len().min(len + next(40) as usize);
+                end = walk.find_end(&data[..len]);
+                assert_eq!(end, try_decode_cbor_boundary(&data[..len]), "{data:02x?}");
+            }
+            match end {
+                // Asked again, it still knows.
+                Some(_) => {
+                    assert_eq!(walk.find_end(&data), end);
+                    ended += 1;
+                }
+                None => never += 1,
+            }
+        }
+        assert!(ended > 1_000 && never > 10, "{ended} ended, {never} never");
+    }
+
+    /// Each call reads what is new, not what was read before: a count, not a clock. Also when
+    /// the walk cannot get on, in an item that is not complete or that is malformed.
+    #[test]
+    fn a_continued_boundary_walk_reads_each_item_once() {
+        // `[_ 0, 0, ..]`, a byte at a time.
+        let mut data = vec![0x9f];
+        let mut walk = CborBoundary::default();
+        for _ in 0..1_000 {
+            data.push(0x00);
+            let mut dec = Decoder::new(&data);
+            dec.set_position(walk.position);
+            let from = dec.position();
+            assert!(walk.walk(&mut dec).is_err());
+            assert!(dec.position() - from <= 2);
+            assert_eq!(walk.position, data.len());
+        }
+        // A byte string that is not all there, a reserved header, and text that is not UTF-8.
+        for (stuck, malformed) in [
+            (&[0x5a, 0x00, 0x10, 0x00, 0x00][..], false),
+            (&[0x1c][..], true),
+            (&[0x62, 0x20, 0xff][..], true),
+        ] {
+            let mut data = [&[0x82, 0x00][..], stuck].concat();
+            let mut walk = CborBoundary::default();
+            for _ in 0..3 {
+                data.resize(data.len() + 1_000, 0x00);
+                assert_eq!(walk.find_end(&data), None);
+                assert_eq!(
+                    (walk.position, walk.malformed),
+                    (2, malformed),
+                    "{stuck:02x?}"
+                );
+            }
+        }
     }
 
     #[test]

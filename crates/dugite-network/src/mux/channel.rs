@@ -10,7 +10,7 @@
 //!
 //! ## Receive path
 //! `recv()` reads byte chunks delivered by the ingress task and accumulates them in an
-//! internal buffer. It uses [`codec::try_decode_cbor_boundary`] to detect when a complete
+//! internal buffer. It uses [`CborBoundary`] to detect when a complete
 //! CBOR message has been assembled, then returns the complete message bytes.
 
 use bytes::Bytes;
@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::codec::try_decode_cbor_boundary;
+use crate::codec::CborBoundary;
 use crate::error::MuxError;
 use crate::mux::ingress::queued_bytes;
 use crate::mux::segment::Direction;
@@ -43,6 +43,8 @@ pub struct MuxChannel {
     pub(crate) ingress_rx: mpsc::Receiver<Bytes>,
     /// Reassembly buffer — accumulates byte chunks until a complete CBOR message is detected.
     reassembly_buf: Vec<u8>,
+    /// How far the walk to the end of the message at its start has got.
+    boundary: CborBoundary,
     /// The longest message [`Self::recv`] takes (prevents unbounded growth from malformed data).
     ingress_limit: usize,
     /// Shared byte-in-flight counter with the paired [`IngressRoute`]. This channel
@@ -64,6 +66,7 @@ impl Drop for MuxChannel {
                 egress_tx: self.egress_tx.clone(),
                 ingress_rx: std::mem::replace(&mut self.ingress_rx, mpsc::channel(1).1),
                 reassembly_buf: std::mem::take(&mut self.reassembly_buf),
+                boundary: std::mem::take(&mut self.boundary),
                 ingress_limit: self.ingress_limit,
                 bytes_in_flight: Arc::clone(&self.bytes_in_flight),
                 owner: None,
@@ -96,6 +99,7 @@ impl MuxChannel {
             egress_tx,
             ingress_rx,
             reassembly_buf: Vec::new(),
+            boundary: CborBoundary::default(),
             ingress_limit,
             bytes_in_flight,
             owner: None,
@@ -168,12 +172,15 @@ impl MuxChannel {
     /// The next message, if all of it is in the reassembly buffer. The error is
     /// the length so far of one that is longer than `limit`, complete or not.
     fn take_message(&mut self, limit: usize) -> Result<Option<Vec<u8>>, usize> {
-        let complete = try_decode_cbor_boundary(&self.reassembly_buf);
+        let complete = self.boundary.find_end(&self.reassembly_buf);
         let bytes = complete.unwrap_or(self.reassembly_buf.len());
         if bytes > limit {
             return Err(bytes);
         }
-        Ok(complete.map(|boundary| self.reassembly_buf.drain(..boundary).collect()))
+        Ok(complete.map(|end| {
+            self.boundary = CborBoundary::default();
+            self.reassembly_buf.drain(..end).collect()
+        }))
     }
 
     fn overrun(&self, bytes: usize) -> MuxError {
@@ -353,6 +360,39 @@ mod tests {
 
         let received = channel.recv().await.unwrap();
         assert_eq!(received, vec![0x82, 0x01, 0x02]);
+    }
+
+    /// A message that is begun in one run and ends in the next is found, and so is the one
+    /// after it.
+    #[tokio::test]
+    async fn a_lent_channel_comes_back_in_the_middle_of_a_message() {
+        let (egress_tx, _egress_rx) = mpsc::channel(32);
+        let (ingress_tx, ingress_rx) = mpsc::channel(32);
+        let channel = MuxChannel::new(
+            2,
+            Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            65536,
+            Arc::new(AtomicUsize::new(100)),
+        );
+        let (mut lent, mut returned) = channel.lend();
+        ingress_tx
+            .send(Bytes::from(vec![0x9f, 0x01, 0x82, 0x02]))
+            .await
+            .unwrap();
+        assert_eq!(lent.try_recv_at_most(65_536).unwrap(), None);
+        drop(lent);
+        let mut channel = returned.try_recv().unwrap();
+        ingress_tx
+            .send(Bytes::from(vec![0x03, 0xff, 0x81, 0x04]))
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.recv().await.unwrap(),
+            [0x9f, 0x01, 0x82, 0x02, 0x03, 0xff]
+        );
+        assert_eq!(channel.recv().await.unwrap(), [0x81, 0x04]);
     }
 
     #[tokio::test]
