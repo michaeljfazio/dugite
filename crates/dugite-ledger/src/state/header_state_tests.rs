@@ -846,6 +846,36 @@ fn a_rewind_equals_the_state_of_its_target() {
     }
 }
 
+/// A rollback and a block apply run deep in the node's futures, on a stack of 2 MiB.
+/// The history must leave most of it to them, in a debug build too: a stack that is
+/// too small ends the process.
+#[test]
+fn the_history_needs_little_stack() {
+    let c = Chain::with_every_change();
+    let clock = c.clock();
+    let first = c.applied[0].live.clone();
+    let (h, len) = std::thread::Builder::new()
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut h = HeaderHistory::new(first);
+            for a in &c.applied[1..] {
+                h.follow(&clock, a.block.era, Nonce::Neutral, &a.block.header);
+            }
+            let len = h.len();
+            h.trim_before(c.applied[2].block.slot());
+            assert!(h.rewind(&point(&c.applied[len / 2].block)));
+            (h, len)
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert!(
+        len > 64,
+        "control: more than one chunk of the vector: {len}"
+    );
+    assert!(h.len() < len, "control: rewound");
+}
+
 /// Trimming forgets what lies before the immutable tip and nothing else.
 #[test]
 fn trimming_keeps_every_state_from_the_immutable_tip_on() {
