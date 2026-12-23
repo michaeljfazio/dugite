@@ -648,7 +648,7 @@ Monitor disk usage and ensure adequate free space.
 Dugite's memory usage depends on:
 - UTxO set size (the largest memory consumer)
 - Number of connected peers
-- VolatileDB (last k=2160 blocks in memory)
+- VolatileDB (the newest 10 000 blocks in memory by default, `DUGITE_VOLATILE_RETAIN`, and the blocks of forks from the same slots)
 
 For mainnet, expect memory usage of 8-16 GB depending on sync progress.
 

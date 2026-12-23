@@ -6,16 +6,16 @@ Dugite's storage layer is implemented in the `dugite-storage` and `dugite-ledger
 
 ```mermaid
 flowchart TD
-    CDB[ChainDB] --> VOL[VolatileDB<br/>In-Memory HashMap<br/>Last k=2160 blocks]
+    CDB[ChainDB] --> VOL[VolatileDB<br/>In-Memory HashMap<br/>Recent blocks, forks too]
     CDB --> IMM[ImmutableDB<br/>Append-Only Chunk Files<br/>Finalized blocks]
 
     NEW[New Block] -->|add_block| VOL
-    VOL -->|flush when > k blocks| IMM
+    VOL -->|copy, 10 000 blocks behind the tip| IMM
 
     READ[Block Query] -->|1. check volatile| VOL
     READ -->|2. fallback to immutable| IMM
 
-    ROLL[Rollback] -->|remove from volatile| VOL
+    ROLL[Rollback] -->|select an earlier block| VOL
 
     LS[LedgerState] --> UTXO[UtxoStore<br/>dugite-lsm LSM tree<br/>On-disk UTxO set]
     LS --> DIFF[DiffSeq<br/>Last k UTxO diffs<br/>For rollback]
@@ -87,13 +87,15 @@ process leaves `clean` absent and relies entirely on the open-time reconciliatio
 
 ### VolatileDB (In-Memory HashMap)
 
-The VolatileDB stores recent blocks (the last k=2160 blocks) in an in-memory `HashMap`. This enables:
+The VolatileDB stores recent blocks in an in-memory `HashMap`: the newest 10 000 blocks of the selected chain by default (`DUGITE_VOLATILE_RETAIN`, never fewer than k), and the blocks of every fork from the same slots. This enables:
 
 - **Fast reads** — no disk I/O for recent blocks
-- **Efficient rollback** — blocks can be removed without touching disk
+- **Efficient rollback** — another chain is selected without touching disk; the blocks left behind stay stored
 - **Simple eviction** — when a block becomes k-deep, it is flushed to the ImmutableDB
 
 The VolatileDB is held in memory and backed by a write-ahead log (`volatile/`). On restart the WAL is replayed, blocks that do not connect to the ImmutableDB tip stay stored but are not selected, and the selection is rebuilt from what remains, anchored at the ImmutableDB tip, as Haskell's `initialChainSelection` does. The last k blocks are therefore still volatile, and can still be rolled back, after a restart.
+
+**Blocks of forks.** A fork is not deleted for having lost, because it can win again. All blocks from before the slot of the ImmutableDB tip, of any fork, are deleted 60 to 70 seconds after the copy that moved the tip there. There is no limit on the number of fork blocks or on their size, neither here nor in cardano-node. In practice they are few: a block is only fetched if its chain is better than the selected one at that moment and leaves it at most k blocks from the tip, and a block at or below the block number of the ImmutableDB tip is not stored. While the selected chain does not grow, nothing is copied and nothing is deleted. The log on disk (`volatile/`) holds the same blocks, and up to 400 MiB of blocks that are already copied or deleted, or as much again as the stored blocks if those are more than 400 MiB.
 
 ### ChainDB
 
@@ -205,7 +207,7 @@ database-path/
 
 - **Block writes** — append-only chunk files provide consistent write performance without compaction pauses
 - **UTxO lookups** — LSM tree with bloom filters provides efficient point lookups for transaction validation
-- **Memory usage** — the VolatileDB holds approximately k blocks in memory (typically a few hundred MB). The UTxO set lives on disk, significantly reducing memory pressure compared to an all-in-memory approach
+- **Memory usage** — the VolatileDB holds 10 000 blocks of the selected chain in memory by default, and the blocks of forks from the same slots (typically a few hundred MB, at most about 900 MB for the selected chain with full 90 KB blocks). The UTxO set lives on disk, significantly reducing memory pressure compared to an all-in-memory approach
 - **Batch size** — the flush batch size balances memory usage against write efficiency
 
 ## Storage Profiles
