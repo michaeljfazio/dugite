@@ -25,3 +25,5 @@ config/genesis-hashes.env
 evidence-archive/fork-depth/
 # Logs of simultaneous-open-round.sh
 evidence-archive/simultaneous-open/
+# Logs of gsm-alone-round.sh
+evidence-archive/gsm-alone/
