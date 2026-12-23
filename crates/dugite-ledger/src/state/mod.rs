@@ -3931,8 +3931,13 @@ impl LedgerState {
             }
         }
 
-        if snapshot_stake.is_empty() {
-            // No pools registered or no delegated stake yet — nothing to snapshot.
+        // `snapShotFromInstantStake` (cardano-ledger 8af7a3a915, `State/SnapShots.hs`
+        // L626-628) is `resetStakePoolsSnapShot (VMap.fromMap psStakePools) $ mkSnapShot
+        // activeStake VMap.empty`: the mark holds EVERY registered pool, with or without
+        // stake delegated to it. So a genesis with pools and no delegated stake still has a
+        // mark, one without active stake. Only a genesis with neither leaves Haskell's
+        // empty snapshot, which is `None` here.
+        if snapshot_stake.is_empty() && self.certs.pool_params.is_empty() {
             return;
         }
 

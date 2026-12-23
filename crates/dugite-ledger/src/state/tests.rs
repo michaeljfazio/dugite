@@ -17409,6 +17409,59 @@ fn finalize_genesis_state_no_op_on_mithril_restored_state() {
     );
 }
 
+/// A genesis that registers a pool and delegates no stake to it still has a mark that
+/// holds the pool: `snapShotFromInstantStake` (cardano-ledger 8af7a3a915,
+/// `State/SnapShots.hs` L626-628) builds `ssStakePoolsSnapShot` from all of
+/// `psStakePools`. `seedInitialStakeSnapshots` then copies it to set and go on a chain
+/// that starts Shelley-based.
+#[test]
+fn finalize_genesis_state_keeps_a_pool_without_delegated_stake() {
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    let pool_id = Hash28::from_bytes([0xAA; 28]);
+    state.seed_genesis_pool(PoolRegistration {
+        pool_id,
+        vrf_keyhash: Hash32::from_bytes([0x11; 32]),
+        pledge: Lovelace(7),
+        cost: Lovelace(340_000_000),
+        margin_numerator: 1,
+        margin_denominator: 10,
+        reward_account: vec![0xe0; 29],
+        owners: vec![],
+        relays: vec![],
+        metadata_url: None,
+        metadata_hash: None,
+    });
+    assert!(state.certs.delegations.is_empty());
+
+    state.finalize_genesis_state();
+    state.seed_initial_stake_snapshots();
+
+    let snapshots = &state.epochs.snapshots;
+    for (name, snap) in [
+        ("mark", &snapshots.mark),
+        ("set", &snapshots.set),
+        ("go", &snapshots.go),
+    ] {
+        let snap = snap
+            .as_ref()
+            .unwrap_or_else(|| panic!("{name} must hold the registered pool"));
+        assert_eq!(
+            snap.pool_params.keys().collect::<Vec<_>>(),
+            vec![&pool_id],
+            "{name}"
+        );
+        assert_eq!(
+            snap.pool_params[&pool_id].cost,
+            Lovelace(340_000_000),
+            "{name}"
+        );
+        assert!(snap.stake_distribution.is_empty(), "{name}");
+        assert!(snap.delegations.is_empty(), "{name}");
+        assert!(snap.pool_stake.is_empty(), "{name}");
+        assert!(snap.pool_num_delegators.is_empty(), "{name}");
+    }
+}
+
 #[test]
 fn finalize_genesis_state_no_pools_is_safe_noop() {
     // With no seeded pools/delegations, finalize_genesis_state must not
