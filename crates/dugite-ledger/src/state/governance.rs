@@ -1325,7 +1325,7 @@ pub(crate) fn ratify_at_boundary(
                 boundary_epoch = boundary_epoch.0,
                 "No frozen DRep pulser at a Conway epoch boundary — nothing can \
                  ratify (expected once at the first Conway boundary, or once \
-                 after loading a pre-v33 snapshot) (#988)"
+                 after loading a pre-v33 snapshot)"
             );
         }
         let g = Arc::make_mut(&mut gov.governance);
@@ -1348,7 +1348,7 @@ pub(crate) fn ratify_at_boundary(
             ratify_epoch = epoch.0,
             plan_epoch = plan.computed_at_epoch.0,
             "DRep pulser plan is stamped with the wrong epoch — it was frozen at \
-             a boundary other than the immediately preceding one (#988)"
+             a boundary other than the immediately preceding one"
         );
     }
 
@@ -1585,7 +1585,7 @@ fn apply_ratify_decision(
                 index = action_id.action_index,
                 epoch = epoch.0,
                 "DRep pulser planned to enact a governance action that is in \
-                 neither the frozen nor the live proposal set — skipping (#988)"
+                 neither the frozen nor the live proposal set — skipping"
             );
             continue;
         };
