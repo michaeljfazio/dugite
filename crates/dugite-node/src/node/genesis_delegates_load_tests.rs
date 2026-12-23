@@ -70,7 +70,7 @@ fn a_snapshot_load_keeps_an_adopted_genesis_delegate() {
 }
 
 #[test]
-fn a_snapshot_without_a_map_takes_the_genesis_files_delegates() {
+fn a_snapshot_at_origin_takes_the_genesis_files_delegates() {
     let g = genesis();
     let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
     Node::apply_genesis_config_to_loaded_snapshot(&mut state, Some(&g), &config_of(&g));
@@ -102,12 +102,18 @@ fn a_haskell_import_keeps_its_imported_genesis_delegates() {
         "only the imported map: the genesis file does not add to it"
     );
 
-    // An import with no map at all is seeded from the file.
-    let hs2 = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
-        pp.clone(),
-        pp.clone(),
-    );
-    let seeded =
-        Node::ledger_state_from_decoded_haskell_snapshot(&hs2, &pp, &config_of(&g)).unwrap();
-    assert_eq!(seeded.genesis_delegates.len(), g.gen_delegs_entries().len());
+    // An import with no map at all is not seeded from the file, which the chain may have
+    // overtaken. Below protocol version 9 the ledger needs the map: the import is refused.
+    let import = |major: u64| {
+        let mut pp = pp.clone();
+        pp.protocol_version_major = major;
+        let hs = dugite_serialization::haskell_snapshot::minimal_haskell_state_for_test(
+            pp.clone(),
+            pp.clone(),
+        );
+        Node::ledger_state_from_decoded_haskell_snapshot(&hs, &pp, &config_of(&g))
+    };
+    assert!(import(9).unwrap().genesis_delegates.is_empty());
+    let refusal = import(8).expect_err("refused").to_string();
+    assert!(refusal.contains("replay"), "{refusal}");
 }

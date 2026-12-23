@@ -62,7 +62,8 @@ pub struct ShelleyGenesisTerms {
     /// `updateQuorum`.
     pub update_quorum: u64,
     /// `genDelegs` as `(genesis key hash, delegate key hash, VRF key hash)` raw bytes. The
-    /// ledger's own map wins when it has one (see [`LedgerState::seed_genesis_delegates_if_absent`]).
+    /// They are for a ledger without a block; any other has its own map
+    /// (see [`LedgerState::seed_genesis_delegates_if_absent`]).
     pub genesis_delegates: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)>,
 }
 

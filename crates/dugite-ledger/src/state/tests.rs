@@ -4693,8 +4693,7 @@ fn an_adopted_genesis_key_delegation_survives_a_snapshot_reload_and_the_genesis_
         "the adopted delegate, not the genesis file's"
     );
 
-    // A ledger with no map takes the genesis values (fresh ledger, or a state that predates
-    // the field).
+    // A fresh ledger takes the genesis values.
     let mut empty = LedgerState::new(ProtocolParameters::mainnet_defaults());
     assert!(empty.seed_genesis_delegates_if_absent(std::slice::from_ref(&genesis_entry)));
     assert_eq!(
@@ -4723,6 +4722,70 @@ fn a_haskell_import_keeps_its_own_genesis_delegates() {
     let genesis_entry = (vec![0x11u8; 28], vec![0xAAu8; 28], vec![0xBBu8; 32]);
     assert!(!state.seed_genesis_delegates_if_absent(std::slice::from_ref(&genesis_entry)));
     assert_eq!(state.genesis_delegates.get(&gkey), Some(&rotated));
+}
+
+/// A re-delegation that was pending when cardano-node wrote the state is adopted at its slot,
+/// in Conway too.
+#[test]
+fn a_haskell_import_keeps_a_pending_genesis_key_delegation() {
+    let gkey = Hash28::from_bytes([0x11; 28]);
+    let old = (
+        Hash28::from_bytes([0xAA; 28]),
+        Hash32::from_bytes([0xBB; 32]),
+    );
+    let new = (
+        Hash28::from_bytes([0x22; 28]),
+        Hash32::from_bytes([0x33; 32]),
+    );
+    let mut hs = gov_import::base_hs();
+    let slot = hs.tip_slot.0 + 10;
+    let dstate = &mut hs.new_epoch_state.cert_state.dstate;
+    dstate.genesis_delegates.insert(gkey, old);
+    dstate.future_gen_delegs.insert((slot, gkey), new);
+
+    let mut state = LedgerState::from_haskell_snapshot(&hs);
+    assert_eq!(state.genesis_delegates.get(&gkey), Some(&old));
+    assert_eq!(state.future_gen_delegs.get(&(slot, gkey)), Some(&new));
+    crate::eras::common::adopt_matured_genesis_delegs(
+        slot,
+        &mut state.future_gen_delegs,
+        &mut state.genesis_delegates,
+    );
+    assert_eq!(state.genesis_delegates.get(&gkey), Some(&new));
+    assert!(state.future_gen_delegs.is_empty());
+}
+
+/// A state with a tip and no genesis delegates is not given those of the genesis file, which
+/// the chain may have replaced. Below protocol version 9 it cannot be used.
+#[test]
+fn a_ledger_with_a_tip_is_not_seeded_with_genesis_delegates() {
+    let mut config = genesis_config_with_supply(MAX_LOVELACE_SUPPLY);
+    let entry = (vec![0x11u8; 28], vec![0xAAu8; 28], vec![0xBBu8; 32]);
+    config.shelley.as_mut().unwrap().genesis_delegates = vec![entry];
+    let tip = Tip {
+        point: Point::Specific(SlotNo(5), Hash32::from_bytes([0x01; 32])),
+        block_number: BlockNo(1),
+    };
+    for (tip, major, seeded, lacks) in [
+        (Tip::origin(), 8, true, false),
+        (tip.clone(), 8, false, true),
+        (tip.clone(), 9, false, false),
+    ] {
+        let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+        state.tip = tip;
+        state.epochs.protocol_params.protocol_version_major = major;
+        state.apply_genesis_config(&config);
+        assert_eq!(!state.genesis_delegates.is_empty(), seeded, "PV{major}");
+        assert_eq!(state.lacks_genesis_delegates(), lacks, "PV{major}");
+    }
+
+    // A network whose genesis file names none has lost nothing.
+    config.shelley.as_mut().unwrap().genesis_delegates.clear();
+    let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+    state.tip = tip;
+    state.epochs.protocol_params.protocol_version_major = 8;
+    state.apply_genesis_config(&config);
+    assert!(!state.lacks_genesis_delegates());
 }
 
 /// A rollback across the adoption boundary must restore BOTH
