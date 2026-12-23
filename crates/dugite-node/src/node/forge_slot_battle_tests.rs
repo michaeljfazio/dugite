@@ -13,6 +13,7 @@
 
 use std::sync::atomic::Ordering;
 
+use dugite_ledger::ledger_seq::LedgerSeq;
 use dugite_ledger::state::ledger_view::{LedgerView, ParentState};
 use dugite_ledger::utxo::UtxoLookup;
 use dugite_ledger::LedgerState;
@@ -28,7 +29,10 @@ use dugite_primitives::transaction::{
 use dugite_primitives::value::Lovelace;
 use dugite_uplc::term::{Constant, Term};
 
-use super::era_tag_tests::{pool_credentials_with_counter, Harness, EPOCH_LENGTH};
+use super::era_tag_tests::{
+    pool_credentials, pool_credentials_with_counter, Harness, EPOCH_LENGTH,
+};
+use super::forge_check::ForgeFacts;
 use super::forge_era_tests::signed_mint;
 use super::startup_replay_tests::{extend, lsm_storage, output_to, spender};
 
@@ -430,7 +434,7 @@ async fn the_tip_answers_for_the_parent_only_inside_an_epoch() {
         let parent = ParentState::rebuild(&seq).expect("a block to undo");
         let parent = parent.state();
         assert_eq!(parent.epoch.0, before);
-        let keeps = seq.newest_block_keeps_leadership(&ls);
+        let keeps = keeps_leadership(&seq, &ls);
         assert_eq!(keeps, ls.epoch == parent.epoch, "slot {}", tip.0);
         if keeps {
             inside += 1;
@@ -462,6 +466,12 @@ async fn the_tip_answers_for_the_parent_only_inside_an_epoch() {
     );
 }
 
+/// As the leadership check asks it.
+fn keeps_leadership(seq: &LedgerSeq, ls: &LedgerState) -> bool {
+    let facts = ForgeFacts::of(ls, &pool_credentials().0.pool_id);
+    seq.newest_block_keeps_leadership(&facts.tip, facts.has_stake_snapshot)
+}
+
 /// Without a stake snapshot the distribution is read from the live delegations, which any block
 /// can change: then the tip never answers for the parent.
 #[tokio::test(flavor = "multi_thread")]
@@ -470,11 +480,11 @@ async fn the_tip_does_not_answer_without_a_stake_snapshot() {
     b.compete(vec![]).await;
     let mut ls = b.h.node.ledger_state.write().await;
     let seq = b.h.node.ledger_seq.read().await;
-    assert!(seq.newest_block_keeps_leadership(&ls));
+    assert!(keeps_leadership(&seq, &ls));
     ls.epochs.snapshots.set = None;
-    assert!(seq.newest_block_keeps_leadership(&ls), "`mark` stands in");
+    assert!(keeps_leadership(&seq, &ls), "`mark` stands in");
     ls.epochs.snapshots.mark = None;
-    assert!(!seq.newest_block_keeps_leadership(&ls));
+    assert!(!keeps_leadership(&seq, &ls));
 }
 
 /// Right after the LedgerSeq was anchored on the competing block nothing can say what came before

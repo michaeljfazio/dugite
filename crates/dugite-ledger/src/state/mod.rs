@@ -2867,6 +2867,16 @@ impl LedgerState {
         })
     }
 
+    /// The hard forks this ledger already knows of, in order, with the epoch each one starts
+    /// in: what [`Self::era_at_slot_after_tick`] answers from for a slot past the ledger's
+    /// epoch. Empty for a ledger without an era ([`Self::has_era`]).
+    pub fn known_forks(&self) -> Vec<(Era, u64)> {
+        if !self.has_era() {
+            return Vec::new();
+        }
+        self.forks_until(u64::MAX).collect()
+    }
+
     /// The era the ledger will be in after the NEXT epoch tick, see
     /// [`Self::era_due_at_epoch`].
     pub fn era_due_at_next_boundary(&self) -> Era {

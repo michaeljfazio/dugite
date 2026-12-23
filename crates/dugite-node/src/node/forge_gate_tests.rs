@@ -96,7 +96,10 @@ async fn a_stale_own_tip_does_not_forge() {
 
     assert_eq!(forged, None, "no block on a stale own tip");
     assert_eq!(h.ledger_tip_point().await, before);
-    assert!(h.node.no_ledger_view_reported, "it says why, once");
+    assert!(
+        h.node.leadership.no_ledger_view_reported,
+        "it says why, once"
+    );
     assert_eq!(
         leader_checks(&h),
         0,
@@ -113,7 +116,7 @@ async fn a_stale_own_tip_does_not_forge() {
         "tip + 3k/f is inside the forecast range"
     );
     assert!(
-        !h.node.no_ledger_view_reported,
+        !h.node.leadership.no_ledger_view_reported,
         "the next time it says so again"
     );
 }
