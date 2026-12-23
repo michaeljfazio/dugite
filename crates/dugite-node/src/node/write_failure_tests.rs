@@ -80,8 +80,13 @@ async fn restarted(h: Harness) -> Harness {
     let image = tempfile::tempdir().expect("tempdir");
     copy_image(h.dir.path(), image.path());
     std::fs::remove_dir(blocker(image.path())).expect("rmdir");
-    let mut node = build_node(image.path(), Default::default());
+    let node = build_node(image.path(), Default::default());
     drop(h);
+    started(node, image).await
+}
+
+/// `node`, built on the database in `image`, with its ledger replayed.
+pub(super) async fn started(mut node: super::Node, image: tempfile::TempDir) -> Harness {
     let (tx, rx) = tokio::sync::mpsc::channel(16);
     node.fetched_blocks_rx = Some(rx);
     let (peer_tx, peer_rx) = tokio::sync::mpsc::channel(16);

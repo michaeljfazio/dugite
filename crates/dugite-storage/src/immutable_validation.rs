@@ -1521,10 +1521,10 @@ mod tests {
     }
 
     /// A cut far below the blocks in the VolatileDB leaves these without a parent. They
-    /// are not selected and not kept, so they can be fetched again, and the chain is
-    /// whole again once the removed blocks are back.
+    /// stay stored and are not selected. Once the removed blocks are back, the chain goes
+    /// on through them.
     #[test]
-    fn a_deep_cut_leaves_no_disconnected_blocks() {
+    fn a_deep_cut_keeps_the_blocks_above_and_does_not_select_them() {
         use crate::chain_db::ChainDB;
         use dugite_primitives::time::{BlockNo, SlotNo};
         let dir = tempfile::tempdir().unwrap();
@@ -1572,9 +1572,10 @@ mod tests {
         for start in 1..=2 {
             let db = open_chain();
             assert_eq!(db.get_tip_info().unwrap().1, chain[3].hash, "start {start}");
-            for lost in chain[4..].iter().map(|b| &b.hash).chain(&above) {
-                assert!(!db.has_block(lost), "start {start}: it is fetched again");
+            for lost in &chain[4..] {
+                assert!(!db.has_block(&lost.hash), "start {start}: fetched again");
             }
+            assert!(above.iter().all(|h| db.has_block(h)), "start {start}");
         }
         let mut db = open_chain();
         let mut no = db.get_tip_info().unwrap().2 .0;
@@ -1590,7 +1591,10 @@ mod tests {
             )
             .unwrap();
         }
-        add_above(&mut db, no);
+        assert_eq!(db.get_tip_info().unwrap().1, chain[LEN - 1].hash);
+        let plan = db.switch_to_fork(&above[1], true).expect("it connects");
+        assert_eq!((plan.rollback, plan.apply), (vec![], above.clone()));
+        assert_eq!(db.get_tip_info().unwrap().1, above[1]);
     }
 
     /// A read that fails is no proof of damage: the start fails and every file is

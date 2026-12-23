@@ -13,7 +13,7 @@ use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use tracing::{debug, info, trace, warn};
+use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
@@ -628,26 +628,19 @@ impl ChainDB {
         let stop = immutable.stop_state();
         volatile.share_stop(stop.clone());
 
-        // Crash-recovery validation (Haskell: VolatileDB open-time
-        // validation): drop any persisted volatile block not reachable from
-        // the immutable tip via prev-hash links. A crash mid-flush can leave
-        // a GAP in the volatile chain; without this prune the boot ledger
-        // replay fails on every block above the gap and the node enters live
-        // sync permanently wedged (ledger_tip << ChainDB tip while
-        // BlockFetch's has_block filter refuses to re-fetch the gap region —
-        // observed live 2026-06-12 after a SIGBUS crash). Pruned blocks are
-        // simply re-fetched from the network. Skipped when the ImmutableDB
-        // is empty (fresh node: the volatile chain is anchored at genesis,
-        // not at an immutable tip).
+        // Haskell's initial chain selection considers only the blocks that descend
+        // from the ImmutableDB's tip, or from genesis when that is empty, and
+        // deletes nothing (`initialChainSelection`, `ChainSel.hs` L115-206 in
+        // ouroboros-consensus 5.5.0.0). So a block above the tip that does not
+        // connect to it stays stored: a crash can leave such a gap, or a cut at the
+        // end of the ImmutableDB. Selecting it would put the ChainDB's tip above
+        // blocks the ledger cannot apply; kept, it is selected as soon as the
+        // blocks before it have arrived.
         //
-        // The prune also removes the stale persisted copies of blocks that
-        // are already in the ImmutableDB: the volatile→immutable flush defers
-        // WAL reclamation (`remove_flushed_blocks`), so every restart — a
-        // clean one included — replays the flushed ancestors. Those, and dead
-        // forks at or below the immutable tip, are garbage (Haskell's
-        // VolatileDB GCs them by slot) and are logged at debug only. The WARN
-        // is reserved for blocks above the immutable tip that do not connect
-        // to it: those really were dropped and must be re-fetched.
+        // At or below the tip the blocks are dropped, as Haskell's garbage
+        // collection by slot does: the copy to the ImmutableDB defers WAL
+        // reclamation (`remove_flushed_blocks`), so every restart, a clean one
+        // included, replays the copied blocks.
         //
         // Opening does not fsync a pristine tail chunk, so blocks flushed into
         // it before a crash may be in the page cache only, and the prune
@@ -676,29 +669,28 @@ impl ChainDB {
                 );
             }
             if dead_forks > 0 {
-                info!(
-                    removed = dead_forks,
+                debug!(
+                    blocks = dead_forks,
                     anchor_slot = anchor_slot.0,
-                    "VolatileDB: dropped blocks of forks that branched off before the \
-                     immutable tip; they can no longer be adopted"
+                    "VolatileDB: holds blocks of forks that branched off before the \
+                     immutable tip; they can no longer be adopted and are \
+                     garbage-collected once the immutable tip has passed them"
                 );
             }
             let disconnected = open_prune.above_anchor.saturating_sub(dead_forks);
             if disconnected > 0 {
                 warn!(
-                    pruned = disconnected,
+                    blocks = disconnected,
                     anchor = %anchor_hash.to_hex(),
                     anchor_slot = anchor_slot.0,
-                    "VolatileDB: pruned blocks unreachable from the immutable tip \
-                     (crash-recovery validation); they will be re-fetched from peers"
+                    "VolatileDB: holds blocks unreachable from the immutable tip, because \
+                     blocks before them are missing. They are kept, and can be selected \
+                     once the missing blocks have been fetched from peers"
                 );
             }
-            // The WAL replay selected among ALL stored blocks, before this prune.
-            // Haskell's initial chain selection considers only blocks reachable
-            // from the immutable tip (`ChainSel.initialChainSelection`), so select
-            // again over what is left; the prune alone only dropped the unreachable
-            // blocks from the selection, leaving a tip chosen among them.
-            if open_prune.at_or_below_anchor + open_prune.above_anchor > 0 {
+            // The WAL replay selected among ALL stored blocks.
+            volatile.anchor_at(anchor_hash);
+            if open_prune.total() > 0 {
                 volatile.reselect_selected_chain();
             }
         } else {
@@ -736,9 +728,8 @@ impl ChainDB {
         })
     }
 
-    /// What the open-time crash-recovery prune removed from the persisted
-    /// VolatileDB: blocks at or below the immutable tip (garbage) versus
-    /// blocks above it that did not connect (dropped, re-fetched).
+    /// The stored blocks that did not descend from the immutable tip at the open:
+    /// removed at or below it, kept above it.
     pub fn open_prune(&self) -> UnreachablePrune {
         self.open_prune
     }
@@ -1079,7 +1070,7 @@ impl ChainDB {
                 .append_block(slot.0, block_no.0, hash, cbor, is_ebb)
                 .inspect_err(|e| self.keep_immutable_failure("appended to", e))?;
             self.immutable_tip = Some((slot, *hash, block_no));
-            self.volatile.clear_genesis_anchor();
+            self.volatile.anchor_at(*hash);
         }
         Ok(())
     }
@@ -2019,7 +2010,7 @@ impl ChainDB {
         }
         if !moved.is_empty() {
             self.volatile.schedule_gc(blocks[moved.len() - 1].0);
-            self.volatile.clear_genesis_anchor();
+            self.volatile.anchor_at(moved[moved.len() - 1]);
             // Remove only the moved canonical blocks, by hash and not by slot:
             // fork blocks at the same slots must survive until they are
             // garbage-collected.
@@ -4282,9 +4273,9 @@ mod tests {
 
     /// Restart selection ranges over what is REACHABLE from the immutable tip
     /// (Haskell `ChainSel.initialChainSelection`). The WAL replay selects among
-    /// everything stored, before the open-time prune; a stored tip whose ancestry
-    /// does not reach the immutable tip is dropped by the prune and must not have
-    /// decided the selection. Real, decodable blocks: the unreachable tip has the
+    /// everything stored, before the immutable tip is known; a stored tip whose
+    /// ancestry does not reach it must not have decided the selection. It stays
+    /// stored. Real, decodable blocks: the unreachable tip has the
     /// LOWER VRF output at the same height, so the Praos order would pick it were
     /// it a candidate; the reachable tip must be selected.
     #[test]
@@ -4323,14 +4314,14 @@ mod tests {
         assert_eq!(
             db.open_prune().above_anchor,
             1,
-            "the unreachable tip is pruned"
+            "the unreachable tip is counted"
         );
         assert_eq!(
             db.get_tip_info(),
             Some((SlotNo(10), reachable.hash, BlockNo(10))),
-            "the selection is the reachable tip, not the pruned lower-VRF one"
+            "the selection is the reachable tip, not the unreachable lower-VRF one"
         );
-        assert!(!db.has_block(&unreachable.hash));
+        assert!(db.has_block(&unreachable.hash), "nothing above is deleted");
     }
 
     /// The first five blocks of preprod's ImmutableDB chunk 00000 (the epoch-0
@@ -4470,12 +4461,13 @@ mod tests {
         assert_eq!(db.open_prune().above_anchor, 0, "no prune ran");
     }
 
-    /// Control: a persisted volatile block ABOVE the immutable tip whose
-    /// parent is missing really is disconnected. It is still dropped and
-    /// still reported with the WARN, alongside the silent drop of the
-    /// already-immutable replayed blocks; the connected window survives.
+    /// Control: a persisted volatile block ABOVE the immutable tip whose parent
+    /// is missing really is disconnected. It is reported with the WARN, alongside
+    /// the silent drop of the already-immutable replayed blocks, and it is neither
+    /// selected nor deleted (Haskell `initialChainSelection` only selects), at this
+    /// start and the next.
     #[test]
-    fn restart_warns_and_drops_disconnected_volatile_block() {
+    fn restart_warns_of_a_disconnected_volatile_block_and_keeps_it() {
         let dir = tempfile::tempdir().unwrap();
         let k = 3;
         let orphan = make_hash(50);
@@ -4496,27 +4488,31 @@ mod tests {
             db.persist().unwrap();
         }
 
-        let (db, warns) = reopen_capturing_unreachable_warns(dir.path(), k);
-        assert_eq!(warns.len(), 1, "exactly one unreachable WARN: {warns:?}");
-        assert!(
-            warns[0].contains("pruned=1"),
-            "the WARN counts only the disconnected block: {warns:?}"
-        );
-        assert_eq!(
-            db.open_prune(),
-            UnreachablePrune {
-                at_or_below_anchor: 7,
-                above_anchor: 1
+        for replayed in [7, 0] {
+            let (db, warns) = reopen_capturing_unreachable_warns(dir.path(), k);
+            assert_eq!(warns.len(), 1, "exactly one unreachable WARN: {warns:?}");
+            assert!(
+                warns[0].contains("blocks=1 "),
+                "the WARN counts only the disconnected block: {warns:?}"
+            );
+            assert_eq!(
+                db.open_prune(),
+                UnreachablePrune {
+                    at_or_below_anchor: replayed,
+                    above_anchor: 1
+                }
+            );
+            assert!(db.has_block(&orphan), "the disconnected block is kept");
+            for i in 1..=10u8 {
+                assert!(db.has_block(&make_hash(i)), "block {i} must survive");
             }
-        );
-        assert!(!db.has_block(&orphan), "the disconnected block is dropped");
-        for i in 1..=10u8 {
-            assert!(db.has_block(&make_hash(i)), "block {i} must survive");
+            let tip = db.get_tip_info().map(|(_, hash, _)| hash);
+            assert_eq!(tip, Some(make_hash(10)), "and not selected");
         }
     }
 
     /// Blocks above the immutable tip whose fork branched off before it are what a
-    /// GC leaves of a fork: dropped at the next open without a WARN, because
+    /// GC leaves of a fork: the next open keeps them without a WARN, because
     /// nothing is missing. A block after a real gap still gets the WARN.
     #[test]
     fn restart_does_not_warn_about_the_rest_of_a_collected_fork() {
@@ -4526,6 +4522,7 @@ mod tests {
             // would cut anything else before the prune.
             let mut chain = vec![make_hash(90)];
             let block_7;
+            let mut rest = Vec::new();
             {
                 // The first block of an empty database is selected only after genesis.
                 let mut db = ChainDB::open_with_genesis_parents(
@@ -4548,11 +4545,11 @@ mod tests {
                 }
                 // Block 7 will be the immutable tip. This fork's block 7 is gone,
                 // its blocks 8 and 9 are still stored.
-                let fork_8 = add(12, 8, make_hash(57));
-                add(13, 9, fork_8);
+                rest.push(add(12, 8, make_hash(57)));
+                rest.push(add(13, 9, rest[0]));
                 if gap {
                     // The first number that is no longer a child of block 7.
-                    add(14, 9, make_hash(68));
+                    rest.push(add(14, 9, make_hash(68)));
                 }
                 assert_eq!(db.flush_k_deep_on_shutdown().unwrap(), 7);
                 block_7 = Point::Specific(SlotNo(7), chain[7]);
@@ -4561,9 +4558,10 @@ mod tests {
             }
             let (db, warns) = reopen_capturing_unreachable_warns(dir.path(), 3);
             assert_eq!(db.get_immutable_tip().point, block_7, "nothing was cut");
-            assert_eq!(db.open_prune().above_anchor, 2 + warned, "all are dropped");
+            assert_eq!(db.open_prune().above_anchor, 2 + warned);
+            assert!(rest.iter().all(|h| db.has_block(h)), "all are kept");
             assert_eq!(warns.len(), warned, "{warns:?}");
-            assert!(warns.iter().all(|w| w.contains("pruned=1 ")), "{warns:?}");
+            assert!(warns.iter().all(|w| w.contains("blocks=1 ")), "{warns:?}");
             assert_eq!(db.get_tip_info().unwrap().1, chain[10]);
         }
     }
