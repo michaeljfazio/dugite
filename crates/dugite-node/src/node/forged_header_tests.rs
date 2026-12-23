@@ -356,6 +356,11 @@ async fn start_governor(h: &Harness, lc: &mut ConnectionLifecycleManager) -> Gen
         true,
         lc.peer_registry.clone(),
         lc.chain_db.clone(),
+        crate::node::plausible_candidate::OurChain {
+            chain_db: lc.chain_db.clone(),
+            candidates: lc.candidate_chains.clone(),
+            k: K,
+        },
         h.node.era_history.clone(),
         loe.clone(),
         h.node.reselect.clone(),

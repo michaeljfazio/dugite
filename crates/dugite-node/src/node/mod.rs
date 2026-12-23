@@ -6796,6 +6796,11 @@ impl Node {
             //    processes GsmEvent messages, publishing GsmSnapshot via watch.
             let gsm_actor_shutdown = shutdown_rx.clone();
             let gsm_chain_db = self.chain_db.clone();
+            let gsm_our_chain = plausible_candidate::OurChain {
+                chain_db: self.chain_db.clone(),
+                candidates: candidate_chains.clone(),
+                k: parts.config.security_param_k,
+            };
             let gsm_era_history = self.era_history.clone();
             let system_start = self
                 .shelley_genesis
@@ -6844,6 +6849,7 @@ impl Node {
                         parts.enabled,
                         parts.registry,
                         gsm_chain_db,
+                        gsm_our_chain,
                         gsm_era_history,
                         parts.loe_out,
                         parts.reselect,
