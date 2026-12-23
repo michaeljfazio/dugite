@@ -47,6 +47,8 @@
 //! ordinary tx metadata (label 94), which the ledger already carries
 //! opaquely regardless of which CLI (if any) produces or consumes it.
 
+use super::key_file;
+use super::stake_address_info::StakeAddress;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
@@ -531,7 +533,10 @@ impl GovernanceCmd {
                         "cborHex": hex::encode(simple_cbor_wrap(&vk.to_bytes()))
                     });
 
-                    std::fs::write(&signing_key_file, serde_json::to_string_pretty(&sk_env)?)?;
+                    super::secret_file::write_key(
+                        &signing_key_file,
+                        serde_json::to_string_pretty(&sk_env)?,
+                    )?;
                     std::fs::write(
                         &verification_key_file,
                         serde_json::to_string_pretty(&vk_env)?,
@@ -544,7 +549,9 @@ impl GovernanceCmd {
                     drep_verification_key_file,
                     output_format,
                 } => {
-                    let key_hash = load_key_hash(&drep_verification_key_file)?;
+                    let key_hash = key_file::DREP
+                        .read_hash(&drep_verification_key_file)?
+                        .to_vec();
 
                     if output_format == "hex" {
                         println!("{}", hex::encode(&key_hash));
@@ -571,7 +578,9 @@ impl GovernanceCmd {
                     anchor_data_hash,
                     out_file,
                 } => {
-                    let key_hash = load_key_hash(&drep_verification_key_file)?;
+                    let key_hash = key_file::DREP
+                        .read_hash(&drep_verification_key_file)?
+                        .to_vec();
 
                     // Build DRep registration certificate CBOR
                     // Conway cert type 16 = RegDRep
@@ -612,7 +621,9 @@ impl GovernanceCmd {
                     deposit_amt,
                     out_file,
                 } => {
-                    let key_hash = load_key_hash(&drep_verification_key_file)?;
+                    let key_hash = key_file::DREP
+                        .read_hash(&drep_verification_key_file)?
+                        .to_vec();
 
                     // Conway cert type 17 = UnregDRep
                     let mut cert_cbor = Vec::new();
@@ -643,7 +654,9 @@ impl GovernanceCmd {
                     anchor_data_hash,
                     out_file,
                 } => {
-                    let key_hash = load_key_hash(&drep_verification_key_file)?;
+                    let key_hash = key_file::DREP
+                        .read_hash(&drep_verification_key_file)?
+                        .to_vec();
 
                     // Conway cert type 18 = UpdateDRep
                     let mut cert_cbor = Vec::new();
@@ -762,11 +775,11 @@ impl GovernanceCmd {
                     let (voter_type, voter_hash) = if let Some(ref cc_file) =
                         cc_hot_verification_key_file
                     {
-                        (0u32, load_key_hash(cc_file)?)
+                        (0u32, key_file::CC_HOT.read_hash(cc_file)?.to_vec())
                     } else if let Some(ref cold_file) = cold_verification_key_file {
-                        (4, load_key_hash(cold_file)?)
+                        (4, key_file::POOL.read_hash(cold_file)?.to_vec())
                     } else if let Some(ref drep_file) = drep_verification_key_file {
-                        (2, load_key_hash(drep_file)?)
+                        (2, key_file::DREP.read_hash(drep_file)?.to_vec())
                     } else {
                         anyhow::bail!(
                                 "Must provide --drep-verification-key-file, --cold-verification-key-file, or --cc-hot-verification-key-file"
@@ -934,7 +947,7 @@ impl GovernanceCmd {
                     out_file,
                 } => {
                     let anchor_hash = hex::decode(&anchor_data_hash)?;
-                    let (_, return_addr_bytes) = bech32::decode(&return_addr)?;
+                    let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Build governance action CBOR
                     // ProposalProcedure: [deposit, return_addr, gov_action, anchor]
@@ -971,7 +984,7 @@ impl GovernanceCmd {
                     out_file,
                 } => {
                     let anchor_hash = hex::decode(&anchor_data_hash)?;
-                    let (_, return_addr_bytes) = bech32::decode(&return_addr)?;
+                    let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     let mut action_cbor = Vec::new();
                     let mut enc = minicbor::Encoder::new(&mut action_cbor);
@@ -1014,7 +1027,7 @@ impl GovernanceCmd {
                     out_file,
                 } => {
                     let anchor_hash = hex::decode(&anchor_data_hash)?;
-                    let (_, return_addr_bytes) = bech32::decode(&return_addr)?;
+                    let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
                     let const_hash = hex::decode(&constitution_hash)?;
 
                     let mut action_cbor = Vec::new();
@@ -1070,7 +1083,7 @@ impl GovernanceCmd {
                     out_file,
                 } => {
                     let anchor_hash = hex::decode(&anchor_data_hash)?;
-                    let (_, return_addr_bytes) = bech32::decode(&return_addr)?;
+                    let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     let mut action_cbor = Vec::new();
                     let mut enc = minicbor::Encoder::new(&mut action_cbor);
@@ -1135,7 +1148,7 @@ impl GovernanceCmd {
                     out_file,
                 } => {
                     let anchor_hash = hex::decode(&anchor_data_hash)?;
-                    let (_, return_addr_bytes) = bech32::decode(&return_addr)?;
+                    let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Read protocol parameter update JSON
                     let pp_content = std::fs::read_to_string(&protocol_parameters_update)?;
@@ -1197,7 +1210,7 @@ impl GovernanceCmd {
                     out_file,
                 } => {
                     let anchor_hash = hex::decode(&anchor_data_hash)?;
-                    let (_, return_addr_bytes) = bech32::decode(&return_addr)?;
+                    let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Parse threshold as rational "num/den"
                     let thresh_parts: Vec<&str> = threshold.split('/').collect();
@@ -1234,8 +1247,11 @@ impl GovernanceCmd {
                     // element once).
                     let mut removals: Vec<Vec<u8>> = remove_cc_cold_verification_key_hash
                         .iter()
-                        .map(hex::decode)
-                        .collect::<Result<_, _>>()?;
+                        .map(|hash| {
+                            let option = "--remove-cc-cold-verification-key-hash";
+                            key_file::parse_hash28(hash, None, option)
+                        })
+                        .collect::<Result<_>>()?;
                     removals.sort();
                     removals.dedup();
                     enc.tag(minicbor::data::Tag::new(258))?;
@@ -1257,7 +1273,9 @@ impl GovernanceCmd {
                                 "Invalid add member format: '{entry}'. Expected key_hash,expiry_epoch"
                             );
                         }
-                        additions.insert(hex::decode(parts[0])?, parts[1].parse()?);
+                        let option = "--add-cc-cold-verification-key-hash";
+                        let hash = key_file::parse_hash28(parts[0], None, option)?;
+                        additions.insert(hash, parts[1].parse()?);
                     }
                     enc.map(additions.len() as u64)?;
                     for (hash_bytes, expiry) in &additions {
@@ -1297,23 +1315,11 @@ impl GovernanceCmd {
                     out_file,
                 } => {
                     let anchor_hash = hex::decode(&anchor_data_hash)?;
-                    let (_, return_addr_bytes) = bech32::decode(&return_addr)?;
+                    let return_addr_bytes = StakeAddress::parse(&return_addr)?.to_bytes();
 
                     // Load the funds-receiving stake verification key and build reward address
-                    let stake_vkey_json: serde_json::Value = serde_json::from_str(
-                        &std::fs::read_to_string(&funds_receiving_stake_verification_key_file)?,
-                    )?;
-                    let stake_vkey_hex = stake_vkey_json["cborHex"]
-                        .as_str()
-                        .ok_or_else(|| anyhow::anyhow!("missing cborHex in stake vkey file"))?;
-                    let stake_vkey_cbor = hex::decode(stake_vkey_hex)?;
-                    // Strip CBOR wrapper (2 bytes for 32-byte key)
-                    let stake_vkey_raw = if stake_vkey_cbor.len() > 32 {
-                        &stake_vkey_cbor[stake_vkey_cbor.len() - 32..]
-                    } else {
-                        &stake_vkey_cbor
-                    };
-                    let stake_hash = dugite_primitives::hash::blake2b_224(stake_vkey_raw);
+                    let stake_hash =
+                        key_file::STAKE.read_hash(&funds_receiving_stake_verification_key_file)?;
                     // Reward address: 0xe0 (testnet) or 0xe1 (mainnet) + 28-byte key hash
                     // Use testnet by default (matches return_addr network)
                     let network_byte = if return_addr_bytes.first().is_some_and(|b| b & 0x01 == 1) {
@@ -1713,7 +1719,7 @@ impl GovernanceCmd {
                         "description": "Constitutional Committee Cold Verification Key",
                         "cborHex": hex::encode(simple_cbor_wrap(&vk.to_bytes()))
                     });
-                    std::fs::write(
+                    super::secret_file::write_key(
                         &cold_signing_key_file,
                         serde_json::to_string_pretty(&sk_env)?,
                     )?;
@@ -1741,7 +1747,10 @@ impl GovernanceCmd {
                         "description": "Constitutional Committee Hot Verification Key",
                         "cborHex": hex::encode(simple_cbor_wrap(&vk.to_bytes()))
                     });
-                    std::fs::write(&signing_key_file, serde_json::to_string_pretty(&sk_env)?)?;
+                    super::secret_file::write_key(
+                        &signing_key_file,
+                        serde_json::to_string_pretty(&sk_env)?,
+                    )?;
                     std::fs::write(
                         &verification_key_file,
                         serde_json::to_string_pretty(&vk_env)?,
@@ -1754,15 +1763,15 @@ impl GovernanceCmd {
                     verification_key_file,
                 } => {
                     let hash = if let Some(vk) = verification_key {
-                        crate::commands::credential::vkey_string_to_hash(&vk)?
+                        key_file::COMMITTEE.parse_hash(&vk)?
                     } else if let Some(path) = verification_key_file {
-                        crate::commands::credential::load_vkey_hash_from_envelope(&path)?
+                        key_file::COMMITTEE.read_hash(&path)?
                     } else {
                         anyhow::bail!(
                             "missing selector: pass --verification-key or --verification-key-file"
                         );
                     };
-                    println!("{}", hex::encode(&hash));
+                    println!("{}", hex::encode(hash));
                     Ok(())
                 }
             },
@@ -1940,23 +1949,6 @@ fn encode_protocol_param_update(json: &serde_json::Value) -> Result<Vec<u8>> {
     }
 
     Ok(buf)
-}
-
-/// Load a verification key file and return the blake2b-224 hash
-fn load_key_hash(path: &PathBuf) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex)?;
-    let key_bytes = if cbor_bytes.len() > 2 {
-        &cbor_bytes[2..]
-    } else {
-        &cbor_bytes
-    };
-    let hash = dugite_primitives::hash::blake2b_224(key_bytes);
-    Ok(hash.as_bytes().to_vec())
 }
 
 #[cfg(test)]

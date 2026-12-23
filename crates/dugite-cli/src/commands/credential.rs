@@ -10,85 +10,10 @@
 //! governance committee certs, MIR certs) decodes these the same way instead
 //! of re-deriving five ad-hoc branches per command.
 
+use super::key_file::{self, parse_hash28, KeyKind};
 use anyhow::Result;
 use clap::Args;
 use std::path::{Path, PathBuf};
-
-/// Decode `s` as hex if every character is a hex digit and the length is
-/// even; otherwise fall back to bech32. Mirrors the `starts_with("pool")`
-/// heuristic already used ad hoc in `stake_address.rs`/`query.rs`, made
-/// general: cardano-cli documents most of these `STRING` selectors as
-/// "Bech32 or hex-encoded".
-pub(crate) fn decode_hex_or_bech32(s: &str) -> Result<Vec<u8>> {
-    let s = s.trim();
-    let looks_hex =
-        !s.is_empty() && s.len().is_multiple_of(2) && s.bytes().all(|b| b.is_ascii_hexdigit());
-    if looks_hex {
-        if let Ok(bytes) = hex::decode(s) {
-            return Ok(bytes);
-        }
-    }
-    let (_, bytes) =
-        bech32::decode(s).map_err(|e| anyhow::anyhow!("'{s}' is neither hex nor bech32: {e}"))?;
-    Ok(bytes)
-}
-
-/// Strip a CBOR bytestring header (`0x58 <len>` or short-form `0x4N`) off a
-/// text-envelope `cborHex` payload, returning the raw key bytes.
-fn strip_cbor_bstr_header(cbor_bytes: &[u8]) -> &[u8] {
-    if cbor_bytes.len() > 2 && cbor_bytes[0] == 0x58 {
-        &cbor_bytes[2..]
-    } else if cbor_bytes.len() > 1 && (cbor_bytes[0] & 0xe0) == 0x40 {
-        &cbor_bytes[1..]
-    } else {
-        cbor_bytes
-    }
-}
-
-/// Load the raw verification-key bytes out of a text-envelope JSON file.
-pub(crate) fn load_vkey_bytes_from_envelope(path: &Path) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", path.display()))?;
-    let env: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("'{}' is not valid JSON: {e}", path.display()))?;
-    let cbor_hex = env
-        .get("cborHex")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing cborHex in {}", path.display()))?;
-    let cbor_bytes = hex::decode(cbor_hex.trim())
-        .map_err(|e| anyhow::anyhow!("bad cborHex in {}: {e}", path.display()))?;
-    Ok(strip_cbor_bstr_header(&cbor_bytes).to_vec())
-}
-
-/// Blake2b-224 hash of a verification key loaded from a text-envelope file.
-/// If the envelope carries an extended key (64 bytes: 32-byte pubkey +
-/// 32-byte chain code), only the leading 32-byte pubkey is hashed.
-pub(crate) fn load_vkey_hash_from_envelope(path: &Path) -> Result<Vec<u8>> {
-    let bytes = load_vkey_bytes_from_envelope(path)?;
-    Ok(vkey_bytes_to_hash(&bytes))
-}
-
-/// Blake2b-224 hash of raw verification-key bytes. A 64-byte extended key
-/// (32-byte pubkey || 32-byte chain code) is truncated to its pubkey half
-/// first — matches cardano-api's `Api.Key.verificationKeyHash` for extended
-/// keys, which always hashes the non-extended 32-byte public key.
-pub(crate) fn vkey_bytes_to_hash(bytes: &[u8]) -> Vec<u8> {
-    let key = if bytes.len() == 64 {
-        &bytes[..32]
-    } else {
-        bytes
-    };
-    dugite_primitives::hash::blake2b_224(key)
-        .as_bytes()
-        .to_vec()
-}
-
-/// Resolve a `STRING` verification-key argument (bech32 or hex) to its
-/// Blake2b-224 hash, truncating a 64-byte extended key to its pubkey half.
-pub(crate) fn vkey_string_to_hash(s: &str) -> Result<Vec<u8>> {
-    let bytes = decode_hex_or_bech32(s)?;
-    Ok(vkey_bytes_to_hash(&bytes))
-}
 
 /// A resolved credential: key-hash or script-hash, 28 bytes either way.
 /// `cred_type` follows the Shelley/Conway `stake_credential` discriminator:
@@ -99,38 +24,13 @@ pub(crate) struct ResolvedCredential {
 }
 
 /// Resolve the common 5-way selector: `--*-verification-key STRING`,
-/// `--*-verification-key-file FILEPATH`, a key-hash flag (name given by
-/// `key_hash_flag`, since cardano-cli spells it `--*-key-hash` in some
-/// families and `--*-verification-key-hash` in others), `--*-script-hash
-/// HASH`, `--*-script-file FILEPATH`. Exactly one of the five `Option`s must
-/// be `Some`; `label` names the flag family in the remaining error messages
-/// (e.g. `"--stake-"`, `"--cold-"`).
+/// `--*-verification-key-file FILEPATH`, a key-hash flag (`key_hash_flag`: cardano-cli spells it
+/// `--*-key-hash` in some families and `--*-verification-key-hash` in others), `--*-script-hash
+/// HASH`, `--*-script-file FILEPATH`. Exactly one of the five `Option`s must be `Some`; `kind` is
+/// the kind of key that the family takes, `label` names it in error messages (`"--stake-"`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_credential_5way(
-    verification_key: Option<&str>,
-    verification_key_file: Option<&Path>,
-    key_hash: Option<&str>,
-    script_hash: Option<&str>,
-    script_file: Option<&Path>,
-    label: &str,
-) -> Result<ResolvedCredential> {
-    resolve_credential_5way_named(
-        verification_key,
-        verification_key_file,
-        key_hash,
-        script_hash,
-        script_file,
-        label,
-        &format!("{label}key-hash"),
-    )
-}
-
-/// As [`resolve_credential_5way`], but with an explicit flag name for the
-/// key-hash branch's error text (cardano-cli spells this `--*-key-hash` for
-/// stake/DRep credentials and `--*-verification-key-hash` for Constitutional
-/// Committee cold/hot credentials — see `CcColdArgs`/`CcHotArgs`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn resolve_credential_5way_named(
+    kind: &KeyKind,
     verification_key: Option<&str>,
     verification_key_file: Option<&Path>,
     key_hash: Option<&str>,
@@ -139,67 +39,31 @@ pub(crate) fn resolve_credential_5way_named(
     label: &str,
     key_hash_flag: &str,
 ) -> Result<ResolvedCredential> {
-    if let Some(vk) = verification_key {
-        return Ok(ResolvedCredential {
-            cred_type: 0,
-            hash: vkey_string_to_hash(vk)?,
-        });
-    }
-    if let Some(path) = verification_key_file {
-        return Ok(ResolvedCredential {
-            cred_type: 0,
-            hash: load_vkey_hash_from_envelope(path)?,
-        });
-    }
-    if let Some(h) = key_hash {
-        let bytes = decode_hex_or_bech32(h)?;
-        if bytes.len() != 28 {
-            anyhow::bail!("{key_hash_flag} must be 28 bytes, got {}", bytes.len());
-        }
-        return Ok(ResolvedCredential {
-            cred_type: 0,
-            hash: bytes,
-        });
-    }
-    if let Some(h) = script_hash {
-        let bytes = decode_hex_or_bech32(h)?;
-        if bytes.len() != 28 {
-            anyhow::bail!("{label}script-hash must be 28 bytes, got {}", bytes.len());
-        }
-        return Ok(ResolvedCredential {
-            cred_type: 1,
-            hash: bytes,
-        });
-    }
-    if let Some(path) = script_file {
-        let hash = crate::commands::hash::hash_script_file(path)?;
-        return Ok(ResolvedCredential {
-            cred_type: 1,
-            hash: hash.as_bytes().to_vec(),
-        });
-    }
-    anyhow::bail!(
-        "missing selector: pass one of {label}verification-key, {label}verification-key-file, \
-         {key_hash_flag}, {label}script-hash, or {label}script-file"
-    );
+    let (cred_type, hash) = if let Some(vk) = verification_key {
+        (0, kind.parse_hash(vk)?.to_vec())
+    } else if let Some(path) = verification_key_file {
+        (0, kind.read_hash(path)?.to_vec())
+    } else if let Some(hash) = key_hash {
+        (0, parse_hash28(hash, None, key_hash_flag)?)
+    } else if let Some(hash) = script_hash {
+        (1, parse_hash28(hash, None, &format!("{label}script-hash"))?)
+    } else if let Some(path) = script_file {
+        (1, crate::commands::hash::hash_script_file(path)?.to_vec())
+    } else {
+        anyhow::bail!(
+            "missing selector: pass one of {label}verification-key, {label}verification-key-file, \
+             {key_hash_flag}, {label}script-hash, or {label}script-file"
+        );
+    };
+    Ok(ResolvedCredential { cred_type, hash })
 }
 
-/// Extract `(cred_type, hash28)` from a bech32 stake (reward) address.
-/// Header byte bit 4 (`0x10`) selects key (0) vs script (1) credential —
-/// same convention as `dugite-ledger`'s `reward_account_to_hash`.
+/// The credential of a stake address, and of no other address.
 pub(crate) fn stake_address_to_credential(addr: &str) -> Result<ResolvedCredential> {
-    let (_, bytes) =
-        bech32::decode(addr).map_err(|e| anyhow::anyhow!("invalid bech32 address: {e}"))?;
-    if bytes.len() != 29 {
-        anyhow::bail!(
-            "'{addr}' is not a 29-byte stake address ({} bytes)",
-            bytes.len()
-        );
-    }
-    let cred_type = if bytes[0] & 0x10 != 0 { 1 } else { 0 };
+    let address = super::stake_address_info::StakeAddress::parse(addr)?;
     Ok(ResolvedCredential {
-        cred_type,
-        hash: bytes[1..].to_vec(),
+        cred_type: address.is_script.into(),
+        hash: address.hash.to_vec(),
     })
 }
 
@@ -214,26 +78,27 @@ pub(crate) fn resolve_pool_id(
     stake_pool_id: Option<&str>,
 ) -> Result<Vec<u8>> {
     if let Some(vk) = verification_key {
-        return vkey_string_to_hash(vk);
+        return Ok(key_file::POOL.parse_hash(vk)?.to_vec());
     }
     if let Some(vk) = verification_extended_key {
-        return vkey_string_to_hash(vk);
+        return Ok(key_file::POOL_EXTENDED.parse_hash(vk)?.to_vec());
     }
     if let Some(path) = cold_verification_key_file {
-        return load_vkey_hash_from_envelope(path);
+        return Ok(key_file::POOL.read_hash(path)?.to_vec());
     }
     if let Some(id) = stake_pool_id {
-        let bytes = decode_hex_or_bech32(id)?;
-        if bytes.len() != 28 {
-            anyhow::bail!("--stake-pool-id must be 28 bytes, got {}", bytes.len());
-        }
-        return Ok(bytes);
+        return parse_pool_id(id);
     }
     anyhow::bail!(
         "missing selector: pass one of --stake-pool-verification-key, \
          --stake-pool-verification-extended-key, --cold-verification-key-file, \
          or --stake-pool-id"
     );
+}
+
+/// `--stake-pool-id`: bech32 `pool1...` or hex.
+pub(crate) fn parse_pool_id(id: &str) -> Result<Vec<u8>> {
+    parse_hash28(id, Some("pool"), "--stake-pool-id")
 }
 
 /// A resolved DRep target for a vote-delegation/vote-cert CBOR `drep` arm.
@@ -291,30 +156,31 @@ pub(crate) fn resolve_drep_selector(
         return Ok(DRepSelector::AlwaysNoConfidence);
     }
     if let Some(h) = drep_script_hash {
-        let bytes = decode_hex_or_bech32(h)?;
-        if bytes.len() != 28 {
-            anyhow::bail!("--drep-script-hash must be 28 bytes, got {}", bytes.len());
-        }
-        return Ok(DRepSelector::Script(bytes));
+        return Ok(DRepSelector::Script(parse_hash28(
+            h,
+            None,
+            "--drep-script-hash",
+        )?));
     }
     if let Some(vk) = drep_verification_key {
-        return Ok(DRepSelector::Key(vkey_string_to_hash(vk)?));
+        return Ok(DRepSelector::Key(key_file::DREP.parse_hash(vk)?.to_vec()));
     }
     if let Some(path) = drep_verification_key_file {
-        return Ok(DRepSelector::Key(load_vkey_hash_from_envelope(path)?));
+        return Ok(DRepSelector::Key(key_file::DREP.read_hash(path)?.to_vec()));
     }
     if let Some(h) = drep_key_hash {
-        let bytes = decode_hex_or_bech32(h)?;
-        if bytes.len() != 28 {
-            anyhow::bail!("--drep-key-hash must be 28 bytes, got {}", bytes.len());
-        }
-        return Ok(DRepSelector::Key(bytes));
+        return Ok(DRepSelector::Key(parse_drep_key_hash(h)?));
     }
     anyhow::bail!(
         "missing DRep selector: pass --drep-script-hash, --drep-verification-key, \
          --drep-verification-key-file, --drep-key-hash, --always-abstain, \
          or --always-no-confidence"
     );
+}
+
+/// `--drep-key-hash`: bech32 `drep1...` of the bare 28 bytes, or hex.
+pub(crate) fn parse_drep_key_hash(hash: &str) -> Result<Vec<u8>> {
+    parse_hash28(hash, Some("drep"), "--drep-key-hash")
 }
 
 /// The 5-way Constitutional Committee COLD credential selector cardano-cli
@@ -337,7 +203,8 @@ pub(crate) struct CcColdArgs {
 
 impl CcColdArgs {
     pub(crate) fn resolve(&self) -> Result<ResolvedCredential> {
-        resolve_credential_5way_named(
+        resolve_credential_5way(
+            &key_file::CC_COLD,
             self.cold_verification_key.as_deref(),
             self.cold_verification_key_file.as_deref(),
             self.cold_verification_key_hash.as_deref(),
@@ -367,7 +234,8 @@ pub(crate) struct CcHotArgs {
 
 impl CcHotArgs {
     pub(crate) fn resolve(&self) -> Result<ResolvedCredential> {
-        resolve_credential_5way_named(
+        resolve_credential_5way(
+            &key_file::CC_HOT,
             self.hot_verification_key.as_deref(),
             self.hot_verification_key_file.as_deref(),
             self.hot_verification_key_hash.as_deref(),
@@ -382,29 +250,6 @@ impl CcHotArgs {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_decode_hex_or_bech32_hex() {
-        let bytes = decode_hex_or_bech32("deadbeef").unwrap();
-        assert_eq!(bytes, vec![0xde, 0xad, 0xbe, 0xef]);
-    }
-
-    #[test]
-    fn test_decode_hex_or_bech32_bech32() {
-        let hrp = bech32::Hrp::parse("pool").unwrap();
-        let encoded = bech32::encode::<bech32::Bech32>(hrp, &[0xab; 28]).unwrap();
-        let bytes = decode_hex_or_bech32(&encoded).unwrap();
-        assert_eq!(bytes, vec![0xab; 28]);
-    }
-
-    #[test]
-    fn test_vkey_bytes_to_hash_truncates_extended_key() {
-        let mut extended = vec![0xcdu8; 32];
-        extended.extend_from_slice(&[0xefu8; 32]);
-        let truncated_hash = vkey_bytes_to_hash(&extended);
-        let plain_hash = vkey_bytes_to_hash(&[0xcdu8; 32]);
-        assert_eq!(truncated_hash, plain_hash);
-    }
 
     #[test]
     fn test_stake_address_to_credential_key_vs_script() {

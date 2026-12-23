@@ -111,14 +111,14 @@ dugite-cli stake-pool registration-certificate \
 | `--vrf-verification-key-file` | Yes | Path to the VRF verification key |
 | `--pledge` | Yes | Pledge amount in lovelace |
 | `--cost` | Yes | Fixed cost per epoch in lovelace |
-| `--margin` | Yes | Pool margin (0.0 to 1.0) |
+| `--margin` | Yes | Pool margin from 0 to 1, kept as an exact fraction: `0.02`, `2e-2` or `1/50` |
 | `--reward-account-verification-key-file` | Yes | Stake key for the reward account |
-| `--pool-owner-verification-key-file` | No | Pool owner stake key (can be repeated) |
-| `--pool-relay-ipv4` | No | Relay IP address with port (e.g., `1.2.3.4:3001`) |
-| `--single-host-pool-relay` | No | Relay DNS hostname with port (e.g., `relay.example.com:3001`) |
+| `--pool-owner-verification-key-file` | Yes | Pool owner stake key (can be repeated) |
+| `--pool-relay-ipv4` | No | Relay IPv4 address and port (e.g., `1.2.3.4:3001`; the port has no default) |
+| `--single-host-pool-relay` | No | Relay DNS hostname and port (e.g., `relay.example.com:3001`; the port has no default) |
 | `--multi-host-pool-relay` | No | Relay DNS SRV record (e.g., `_cardano._tcp.example.com`) |
-| `--metadata-url` | No | URL to pool metadata JSON |
-| `--metadata-hash` | No | Blake2b-256 hash of the metadata file (hex) |
+| `--metadata-url` | With `--metadata-hash` | URL to pool metadata JSON, at most 128 bytes |
+| `--metadata-hash` | With `--metadata-url` | Blake2b-256 hash of the metadata file (64 hex digits) |
 | `--testnet` | No | Use testnet network ID for the reward account |
 | `--out-file` | Yes | Output path for the certificate |
 

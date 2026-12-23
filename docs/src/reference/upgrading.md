@@ -153,6 +153,47 @@ also halts when one of its own long-running tasks fails, where it used to run on
 without it. Let your supervisor restart the node after exit code 1. See
 [Troubleshooting](./troubleshooting.md#a-task-of-the-node-panicked-or-ended).
 
+**Check every script that calls `dugite-cli transaction build` or `build-raw` before you use it with
+this release.** Two things have another meaning now. The old command line still exits with 0 and
+builds a **different transaction**:
+
+- `--tx-out-inline-datum-value` takes JSON without a schema, as in cardano-cli. `'{"int":42}'` was
+  the number 42 and is now a map with the key "int" (CBOR `a143696e74182a`). Write `42`, or use
+  `--tx-out-inline-datum-file`, which still takes `{"int":42}` as the number.
+- `--tx-out-inline-datum-value`, `--tx-out-inline-datum-file` and `--tx-out-reference-script-file`
+  belong to the `--tx-out` before them. Without `INDEX:` they went to the first output, wherever
+  they stood. For the two `-file` options, command lines with `INDEX:`, or with one output and
+  the option after it, mean the same as before. `--tx-out-inline-datum-value` changes in every
+  case, also with `INDEX:`.
+
+Funds are at risk: an output at a PlutusV1 or V2 script address that has no datum, or not the one
+that the script expects, is **locked for good**. Look at the outputs with `dugite-cli debug
+transaction view --tx-body-file` before you sign.
+
+**dugite-cli refuses key files that it took before.** This stops a script with an error and changes
+nothing silently:
+
+- `genesis create-staked` of earlier releases wrote stake keys with the types
+  `StakeSigningKey_ed25519` and `StakeVerificationKey_ed25519`. Change `type` in these files to
+  `StakeSigningKeyShelley_ed25519` and `StakeVerificationKeyShelley_ed25519`.
+- `cborHex` must be the key as a CBOR byte string (`5820` and the 32 bytes of a normal key). A raw
+  key without that header is refused; put `5820` in front of it.
+- A key of another kind than the option takes is refused, and so is a file without `type` or
+  `description`.
+
+**dugite-cli writes datums in the same bytes as cardano-cli.** An output that was
+locked with the hash of the old bytes (lists and fields with their length in
+front) can no longer be spent with `--tx-in-datum-file`; inline datums are not
+affected. Put the old CBOR into a file, check it with `dugite-cli transaction
+hash-script-data --script-data-cbor-file`, and spend the output with
+`cardano-cli transaction build --tx-in-datum-cbor-file`.
+
+**Do not use a hash that `dugite-cli transaction hash-script-data` printed before this release.** It
+is not the hash of the datum: with a datum in the detailed schema, `--script-data-file` printed
+`11b84c131ccb5b447f33e1f6e37fa56a9f1211aa6a479e9a51d2ea12d99ac10b` whatever the datum was. An output at
+a Plutus script address with such a hash as its datum hash **cannot be spent**, with the old datum
+bytes neither, because no datum has that hash.
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no
