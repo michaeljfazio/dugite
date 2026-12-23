@@ -1,7 +1,8 @@
-//! A SIGHUP to the real binary before it has read its configuration does not
-//! end it. The configuration is a FIFO, so the process waits at that point for
-//! as long as the test needs; it is then given an invalid one, so it exits
-//! there and never becomes a running node.
+//! Signals to the real binary before it has read its configuration. A SIGHUP does
+//! not end it; a SIGTERM or SIGINT ends it with exit code 0. The configuration is
+//! a FIFO, so the process waits at that point for as long as the test needs. After
+//! a SIGHUP it is given an invalid one, so it exits there and never becomes a
+//! running node.
 #![cfg(unix)]
 
 use std::io::Write;
@@ -51,8 +52,9 @@ fn within<T>(limit: Duration, what: &str, mut step: impl FnMut() -> Option<T>) -
     }
 }
 
-#[test]
-fn a_sighup_before_the_configuration_is_read_does_not_end_the_process() {
+/// The binary, waiting for its configuration: the directory it runs in, the process, and the
+/// FIFO's writing end. As long as that is open, the process waits for what is written to it.
+fn waiting_for_its_configuration() -> (tempfile::TempDir, Process, std::fs::File) {
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("config.json");
     let path = std::ffi::CString::new(config.as_os_str().as_bytes()).unwrap();
@@ -86,14 +88,37 @@ fn a_sighup_before_the_configuration_is_read_does_not_end_the_process() {
             .expect("the node binary"),
     );
 
-    let first = within(LIMIT, "the process opens its configuration", || {
+    let writer = within(LIMIT, "the process opens its configuration", || {
         let ended = node.0.try_wait().unwrap();
         assert_eq!(ended, None, "ended before it read its configuration");
         open_for_a_reader(&config)
     });
+    (dir, node, writer)
+}
+
+fn send(node: &Process, signal: libc::c_int) {
     let pid = libc::pid_t::try_from(node.0.id()).unwrap();
-    // SAFETY: kill(2) on the child started above, which has not been waited for.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    // SAFETY: kill(2) on a child that has not been waited for.
+    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+}
+
+/// Process 1 of a container gets no signal that it does not listen for, so the default
+/// action, which is what a missing handler shows here, would there be no action at all.
+#[test]
+fn a_stop_before_the_configuration_is_read_ends_the_process_cleanly() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let (_dir, mut node, _writer) = waiting_for_its_configuration();
+        send(&node, signal);
+        let status = within(LIMIT, "the process ends", || node.0.try_wait().unwrap());
+        assert_eq!(status.code(), Some(0), "signal {signal}: {status}");
+    }
+}
+
+#[test]
+fn a_sighup_before_the_configuration_is_read_does_not_end_the_process() {
+    let (dir, mut node, first) = waiting_for_its_configuration();
+    let config = dir.path().join("config.json");
+    send(&node, libc::SIGHUP);
     drop(first);
 
     // The signal can interrupt the process while it is still opening the FIFO.
