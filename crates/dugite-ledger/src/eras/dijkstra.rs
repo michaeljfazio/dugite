@@ -181,39 +181,22 @@ impl EraRules for DijkstraRules {
         gov: &mut GovSubState,
         epochs: &mut EpochSubState,
     ) -> Result<UtxoDiff, LedgerError> {
-        // 0) UTXO predicate `AccountBalanceOutOfRange` (issue #475 Phase 3.3).
+        // 0) ENTITIES, body key 27 — `starting_account_balance_intervals`.
         //
-        //    Dijkstra TxBody key 26 — `account_balance_intervals` — declares
-        //    a `lower..upper` interval over the reward-account balance of one
-        //    or more stake credentials. The tx is rejected if, at the point
-        //    UTXO validation runs, any declared account's balance falls
-        //    outside its interval (`lower` inclusive, `upper` exclusive). See
-        //    `Cardano.Ledger.Dijkstra.Rules.Utxo` (`AccountBalanceOutOfRange`)
-        //    and `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceInterval`.
-        //
-        //    The check runs BEFORE any state mutation — a single failure here
-        //    aborts the whole tx without touching the UTxO set. An account on
-        //    another network or one that is not registered is a failure of its
-        //    own (see `check_account_balance_intervals`).
-        check_account_balance_intervals(
-            &tx.body.account_balance_intervals,
-            certs,
-            ctx.node_network,
-            "",
-            "",
-        )?;
-        //    Body key 27, `starting_account_balance_intervals`: the same test against the
-        //    accounts as they were before this transaction and its sub-transactions
-        //    (`validateStartingAccountBalanceIntervals network originalAccounts`,
-        //    `Rules/Entities.hs` L288, L502-517). Nothing has been applied yet at this point,
-        //    so `certs` is that state.
-        check_account_balance_intervals(
+        //    The starting intervals are held against the accounts as they were before this
+        //    transaction and its sub-transactions: `originalAccounts`, taken from the ledger
+        //    state before SUBLEDGERS runs (`Rules/Ledger.hs` L401) and handed to
+        //    `validateStartingAccountBalanceIntervals` (`Rules/Entities.hs` L288, L502-517).
+        //    Nothing has been applied yet at this point, so `certs` is that state. The test
+        //    is run here and its outcome is kept: ENTITIES reports it after the one for
+        //    body key 26, which needs the sub-transactions applied first (step 1a).
+        let starting_intervals = check_account_balance_intervals(
             &tx.body.starting_account_balance_intervals,
             certs,
             ctx.node_network,
             "",
             "Starting",
-        )?;
+        );
 
         // 0a) Dijkstra witness predicate `MissingGuardWitness`
         //     (issue #475 Phase 3.5).
@@ -315,6 +298,42 @@ impl EraRules for DijkstraRules {
         } else {
             None
         };
+
+        // 1a) ENTITIES, body key 26 — `account_balance_intervals`.
+        //
+        //     Each declared account's balance must lie in its interval (`lower` inclusive,
+        //     `upper` exclusive, or exactly a coin). The balances are those of the accounts
+        //     AFTER the sub-transactions: LEDGER runs SUBLEDGERS first and hands ENTITIES
+        //     `certStateAfterSubLedgers` (cardano-ledger `8af7a3a915`, `Rules/Ledger.hs`
+        //     L404-417, L431-442), and ENTITIES reads `accounts = certState ^. certDStateL .
+        //     accountsL` for `validateAccountBalanceIntervals` (`Rules/Entities.hs` L279,
+        //     L287) before it applies the transaction's own withdrawals. A withdrawal or a
+        //     direct deposit of a sub-transaction is therefore seen here, and one of the
+        //     transaction itself is not.
+        //
+        //     An account on another network or one that is not registered is a failure of
+        //     its own (see `check_account_balance_intervals`). Both tests are `runTest`s of
+        //     one rule, so both are reported when both fail, key 26 first.
+        let current_intervals = check_account_balance_intervals(
+            &tx.body.account_balance_intervals,
+            certs,
+            ctx.node_network,
+            "",
+            "",
+        );
+        match (current_intervals, starting_intervals) {
+            (Ok(()), Ok(())) => {}
+            (Err(e), Ok(())) | (Ok(()), Err(e)) => return Err(e),
+            (
+                Err(LedgerError::InvalidTransaction(current)),
+                Err(LedgerError::InvalidTransaction(starting)),
+            ) => {
+                return Err(LedgerError::InvalidTransaction(format!(
+                    "{current}; {starting}"
+                )))
+            }
+            (Err(e), Err(_)) => return Err(e),
+        }
 
         // 2) Run the parent (top-level) Conway pipeline. Only reached once
         //    every sub-tx has validated AND committed for real (step 1's
@@ -4414,7 +4433,9 @@ mod tests {
             // "pool already registered", "stake key already registered").
             // Returns the apply result plus the (possibly mutated, if the
             // call succeeded) certs/gov for post-hoc assertions.
-            let run = |sub: SubTransaction, seed: &dyn Fn(&mut CertSubState, &mut GovSubState)| {
+            let run_with = |sub: SubTransaction,
+                            seed: &dyn Fn(&mut CertSubState, &mut GovSubState),
+                            edit_parent: &dyn Fn(&mut Transaction)| {
                 let spend_in = sub.inputs[0].clone();
                 let mut utxo_set = UtxoSet::new();
                 utxo_set.insert(spend_in, make_output(addr.clone(), 10_000_000));
@@ -4428,7 +4449,7 @@ mod tests {
                 let mut gov = super::make_gov_sub();
                 let mut epochs = super::make_epoch_sub();
                 seed(&mut certs, &mut gov);
-                let parent = Transaction {
+                let mut parent = Transaction {
                     era: Era::Dijkstra,
                     hash: Hash32::from_bytes([0xDE; 32]),
                     body: TransactionBody {
@@ -4466,6 +4487,7 @@ mod tests {
                     raw_body_cbor: None,
                     raw_witness_cbor: None,
                 };
+                edit_parent(&mut parent);
                 let rules = DijkstraRules::new();
                 let result = rules.apply_valid_tx(
                     &parent,
@@ -4477,6 +4499,9 @@ mod tests {
                     &mut epochs,
                 );
                 (result, certs, gov)
+            };
+            let run = |sub: SubTransaction, seed: &dyn Fn(&mut CertSubState, &mut GovSubState)| {
+                run_with(sub, seed, &|_| {})
             };
 
             let witness_for = |tx_id: Hash32| VKeyWitness {
@@ -4743,7 +4768,7 @@ mod tests {
                     .reward_accounts
                     .insert(withdrawal_key, Lovelace(7_000_000));
             };
-            let (result, certs_after, _) = run(wd_sub, &seed_registered_account);
+            let (result, certs_after, _) = run(wd_sub.clone(), &seed_registered_account);
             result.expect(
                 "a withdrawal from a REGISTERED reward account must succeed (registration \
                  existence is the only SUBENTITIES predicate dugite models — see the doc \
@@ -4802,6 +4827,76 @@ mod tests {
             result.expect(
                 "a sub-tx whose declared interval CONTAINS the actual balance must succeed",
             );
+
+            // ================================================================
+            // E2) The top-level intervals and a sub-tx that moves the balance
+            // ================================================================
+            //
+            // `wd_sub` withdraws the whole 7_000_000 of its account. Body key 26 of the
+            // parent is held against the accounts after the sub-transactions (ENTITIES gets
+            // `certStateAfterSubLedgers`), body key 27 against the accounts before them
+            // (`originalAccounts`): `Rules/Ledger.hs` L401-442.
+            //
+            // (parent key, the exact balance it declares, the parent applies)
+            use dugite_primitives::transaction::AccountBalanceInterval;
+            for (key, declared, applies) in [
+                (26u8, 0u64, true),
+                (26, 7_000_000, false),
+                (27, 7_000_000, true),
+                (27, 0, false),
+            ] {
+                let account = withdrawal_account.clone();
+                let edit = move |parent: &mut Transaction| {
+                    let intervals = vec![(
+                        account.clone(),
+                        AccountBalanceInterval::exactly(Lovelace(declared)),
+                    )];
+                    if key == 26 {
+                        parent.body.account_balance_intervals = intervals;
+                    } else {
+                        parent.body.starting_account_balance_intervals = intervals;
+                    }
+                };
+                let (result, _, _) = run_with(wd_sub.clone(), &seed_registered_account, &edit);
+                match result {
+                    Ok(_) => assert!(
+                        applies,
+                        "key {key} exactly {declared}: applied, the balance is 7_000_000 \
+                         before the sub-tx and 0 after it"
+                    ),
+                    Err(err) => {
+                        assert!(!applies, "key {key} exactly {declared}: refused: {err}");
+                        let name = if key == 26 {
+                            "BalancesOutsideAccountBalanceIntervals"
+                        } else {
+                            "BalancesOutsideStartingAccountBalanceIntervals"
+                        };
+                        assert!(format!("{err}").contains(name), "key {key}: {err}");
+                    }
+                }
+            }
+            // Both fail: both are named, key 26 first.
+            {
+                let account = withdrawal_account.clone();
+                let edit = move |parent: &mut Transaction| {
+                    parent.body.account_balance_intervals = vec![(
+                        account.clone(),
+                        AccountBalanceInterval::exactly(Lovelace(7_000_000)),
+                    )];
+                    parent.body.starting_account_balance_intervals = vec![(
+                        account.clone(),
+                        AccountBalanceInterval::exactly(Lovelace(0)),
+                    )];
+                };
+                let (result, _, _) = run_with(wd_sub.clone(), &seed_registered_account, &edit);
+                let msg = format!("{}", result.expect_err("both intervals are missed"));
+                let current = msg.find("BalancesOutsideAccountBalanceIntervals");
+                let starting = msg.find("BalancesOutsideStartingAccountBalanceIntervals");
+                assert!(
+                    matches!((current, starting), (Some(c), Some(s)) if c < s),
+                    "{msg}"
+                );
+            }
 
             // ================================================================
             // F) SUBUTXOW — SubInvalidWitnessesUTXOW (real crypto, #1011)
