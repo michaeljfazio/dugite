@@ -3,9 +3,13 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Check if a node is running and responsive on the given socket.
+/// Check if a node is running and responsive on the given socket. `CARDANO_NODE_NETWORK_ID` names
+/// its network. dugite-cli's error is printed: no answer does not mean that no node runs.
 pub fn is_node_running(socket: &str) -> bool {
     let result = run_cli(&["query", "tip", "--socket-path", socket]);
+    if !result.success() {
+        eprintln!("query tip on {socket} failed: {}", result.stderr.trim());
+    }
     result.success()
 }
 
@@ -56,17 +60,19 @@ impl Drop for NodeHandle {
     }
 }
 
-/// Wait for the node to become ready (query tip succeeds).
+/// Wait for the node to become ready (query tip succeeds). `CARDANO_NODE_NETWORK_ID` names its
+/// network.
 pub fn wait_for_ready(socket: &str, timeout_secs: u64) {
     let start = Instant::now();
     let timeout = Duration::from_secs(timeout_secs);
     let cli = cli_path();
+    let mut last_error = String::new();
 
     loop {
         if start.elapsed() > timeout {
             panic!(
-                "Node at socket {} did not become ready within {}s",
-                socket, timeout_secs
+                "Node at socket {} did not become ready within {}s: {}",
+                socket, timeout_secs, last_error
             );
         }
 
@@ -78,6 +84,7 @@ pub fn wait_for_ready(socket: &str, timeout_secs: u64) {
             if out.status.success() {
                 return;
             }
+            last_error = String::from_utf8_lossy(&out.stderr).trim().to_string();
         }
 
         thread::sleep(Duration::from_secs(2));
