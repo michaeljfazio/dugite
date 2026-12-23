@@ -53,7 +53,13 @@ pub(crate) enum Unreadable {
 impl WireHeader {
     /// `byron_epoch_length`: 0 for mainnet's.
     pub(crate) fn read(wrapped: &[u8], byron_epoch_length: u64) -> Result<Self, Unreadable> {
-        if let Some((kind, header)) = unwrap_byron_n2n_header(wrapped) {
+        if is_byron(wrapped) {
+            let Some((kind, header)) = unwrap_byron_n2n_header(wrapped) else {
+                return Err(match dugite_serialization::unwrap_wire_header(wrapped) {
+                    Ok(_) => Unreadable::OldByronForm,
+                    Err(_) => Unreadable::Byron,
+                });
+            };
             let facts = byron_facts(kind, header, byron_epoch_length).ok_or(Unreadable::Byron)?;
             return Ok(Self {
                 facts,
@@ -63,9 +69,6 @@ impl WireHeader {
             });
         }
         let (index, inner) = dugite_serialization::unwrap_wire_header(wrapped)?;
-        if index == 0 {
-            return Err(Unreadable::OldByronForm);
-        }
         let era = u16::try_from(index)
             .ok()
             .and_then(Era::from_era_index)
@@ -102,164 +105,69 @@ impl WireHeader {
 }
 
 fn byron_facts(kind: u8, header: &[u8], epoch_length: u64) -> Option<HeaderFacts> {
-    let (slot, block_no) = decode_byron_header_slot_difficulty(header, kind, epoch_length)?;
+    let fields = dugite_serialization::decode_byron_header(header, kind == 0).ok()?;
+    let epoch_length = match epoch_length {
+        0 => MAINNET_BYRON_SLOTS_PER_EPOCH,
+        n => n,
+    };
     // The hash covers `[kind, header]`.
     let mut hashed = Vec::with_capacity(2 + header.len());
     hashed.extend([0x82, kind]);
     hashed.extend_from_slice(header);
     Some(HeaderFacts {
-        slot,
+        slot: fields
+            .epoch
+            .checked_mul(epoch_length)?
+            .checked_add(fields.rel_slot)?,
         hash: *blake2b_256(&hashed).as_bytes(),
-        prev_hash: byron_header_prev_hash(header)?,
-        block_no,
+        prev_hash: *fields.prev_hash.as_bytes(),
+        block_no: fields.difficulty,
         byron: true,
         byron_ebb: kind == 0,
     })
 }
 
-/// `prev_hash` of a Byron header: field 1 of `[magic, prev_hash, ...]`.
-fn byron_header_prev_hash(byron_header: &[u8]) -> Option<[u8; 32]> {
-    let mut dec = minicbor::Decoder::new(byron_header);
-    dec.array().ok()?;
-    dec.u64().ok()?; // protocol magic
-    dec.bytes().ok()?.try_into().ok()
+/// Whether the envelope is of the first era: `[0, ..]`.
+fn is_byron(wrapped: &[u8]) -> bool {
+    let mut dec = minicbor::Decoder::new(wrapped);
+    matches!(dec.array(), Ok(Some(2))) && matches!(dec.u64(), Ok(0))
 }
 
-/// Unwrap a Byron N2N header from its HFC + `ABoundaryOrRegular` wrappers.
+/// The kind of block (0 a boundary block, 1 a main one) and the header in Byron's envelope
+/// `[0, [[kind, size], #6.24(header)]]`, and nothing after it.
 ///
-/// The Byron N2N wire form sent by `cardano-node` is:
+/// ouroboros-consensus 5.5.0.0, `Byron/Node/Serialisation.hs` L244-253, under the
+/// `enforceSize "DecodeDisk GenDepPair" 2` of `Storage/Serialisation.hs` L206-211:
 ///
-/// ```text
-///   array(2)
-///     uint(0)                                 // HFC era index for Byron
-///     array(2)
-///       array(2) [ uint(isEbb), uint(size) ]  // ABoundaryOrRegular tag + ann. size
-///       tag(24)(bytes(byron_header_cbor))
+/// ```haskell
+/// decodeDiskDepIx _ccfg = do
+///   enforceSize "decodeDiskDepIx ByronBlock" 2
+///   CBOR.decodeWord8 >>= \case
+///     0 -> SomeSecond . NestedCtxt . CtxtByronBoundary . SizeInBytes <$> CBOR.decodeWord32
+///     1 -> SomeSecond . NestedCtxt . CtxtByronRegular . SizeInBytes <$> CBOR.decodeWord32
+///     t -> cborError $ DecoderErrorUnknownTag "decodeDiskDepIx ByronBlock" ..
 /// ```
 ///
-/// Returns `Some((isEbb, byron_header_bytes))` on success.  Both EBB
-/// (`isEbb == 0`) and main-block (`isEbb == 1`) headers are accepted.
-pub(super) fn unwrap_byron_n2n_header(header_cbor: &[u8]) -> Option<(u8, &[u8])> {
-    use minicbor::Decoder;
-    let mut dec = Decoder::new(header_cbor);
-
-    // Outer: array(2) [era_id=0, payload]
-    if dec.array().ok()? != Some(2) {
+/// The size is the block's and only a hint: cardano-node does not compare it either. That
+/// the header fills its byte string is `fromSerialised`'s check (ouroboros-network 2.1.1.0
+/// `Ouroboros/Network/Block.hs` L477-486, `"trailing bytes in CBOR-in-CBOR"`), done here by
+/// [`dugite_serialization::decode_byron_header`].
+pub(super) fn unwrap_byron_n2n_header(wrapped: &[u8]) -> Option<(u8, &[u8])> {
+    let mut dec = minicbor::Decoder::new(wrapped);
+    let pair = |dec: &mut minicbor::Decoder<'_>| (dec.array().ok()? == Some(2)).then_some(());
+    pair(&mut dec)?;
+    if dec.u64().ok()? != 0 {
         return None;
     }
-    // era_id must be uint(0) (Byron). Reject any other type so we never
-    // mistake a Shelley+ wrap for a Byron one.
-    if !matches!(
-        dec.datatype().ok()?,
-        minicbor::data::Type::U8
-            | minicbor::data::Type::U16
-            | minicbor::data::Type::U32
-            | minicbor::data::Type::U64
-    ) {
+    pair(&mut dec)?;
+    pair(&mut dec)?;
+    let kind = u8::try_from(dec.u64().ok()?).ok().filter(|k| *k <= 1)?;
+    u32::try_from(dec.u64().ok()?).ok()?;
+    if dec.tag().ok()? != minicbor::data::Tag::new(24) {
         return None;
     }
-    let era_id = dec.u64().ok()?;
-    if era_id != 0 {
-        return None;
-    }
-
-    // Payload: array(2) [ [isEbb, size], tag24(bytes(...)) ]
-    if dec.array().ok()? != Some(2) {
-        return None;
-    }
-    // [isEbb, size]
-    if dec.array().ok()? != Some(2) {
-        return None;
-    }
-    let is_ebb_u64 = dec.u64().ok()?;
-    if is_ebb_u64 > 1 {
-        return None;
-    }
-    let _size = dec.u64().ok()?; // annotation-size hint; not load-bearing
-                                 // tag24(bytes(byron_header_cbor))
-    let tag = dec.tag().ok()?;
-    if tag != minicbor::data::Tag::new(24) {
-        return None;
-    }
-    let inner = dec.bytes().ok()?;
-    Some((is_ebb_u64 as u8, inner))
-}
-
-/// Slot and number (`difficulty`) of a raw Byron header.
-///
-/// `byron_header_cbor` is the array(5) header
-/// `[protocol_magic, prev_hash, body_proof, consensus_data, extra_data]`
-/// extracted from the Byron HFC + `ABoundaryOrRegular` wrappers.
-///
-/// * EBB (`is_ebb == 0`): `consensus_data = [uint(epoch), array(1)[difficulty]]`
-///   (matching Haskell `ABoundaryConsensusData`), slot = `epoch * epoch_length`.
-/// * Main block (`is_ebb == 1`):
-///   `consensus_data = [array(2)[epoch, rel_slot], issuer, array(1)[difficulty], block_sig]`,
-///   slot = `epoch * epoch_length + rel_slot`.
-///
-/// `byron_epoch_length == 0` selects the mainnet formula
-/// (`epoch * 21_600 + rel_slot`, derived from `(epoch * 432_000) / 20`).
-fn decode_byron_header_slot_difficulty(
-    byron_header_cbor: &[u8],
-    is_ebb: u8,
-    byron_epoch_length: u64,
-) -> Option<(u64, u64)> {
-    use minicbor::Decoder;
-
-    let mut dec = Decoder::new(byron_header_cbor);
-    // header = array(5) [protocol_magic, prev_hash, body_proof, consensus_data, extra_data]
-    if dec.array().ok()? != Some(5) {
-        return None;
-    }
-    let _protocol_magic = dec.u64().ok()?;
-    dec.skip().ok()?; // prev_hash
-    dec.skip().ok()?; // body_proof
-
-    // consensus_data
-    let (epoch, rel_slot, difficulty) = match is_ebb {
-        0 => {
-            // EBB: consensus_data = [uint(epoch), array(1)[difficulty]]
-            if dec.array().ok()? != Some(2) {
-                return None;
-            }
-            let epoch = dec.u64().ok()?;
-            if dec.array().ok()? != Some(1) {
-                return None;
-            }
-            let difficulty = dec.u64().ok()?;
-            (epoch, 0u64, difficulty)
-        }
-        1 => {
-            // Main: consensus_data =
-            //   [array(2)[epoch, rel_slot], issuer, array(1)[difficulty], block_sig]
-            if dec.array().ok()? != Some(4) {
-                return None;
-            }
-            if dec.array().ok()? != Some(2) {
-                return None;
-            }
-            let epoch = dec.u64().ok()?;
-            let rel_slot = dec.u64().ok()?;
-            dec.skip().ok()?; // issuer
-            if dec.array().ok()? != Some(1) {
-                return None;
-            }
-            let difficulty = dec.u64().ok()?;
-            (epoch, rel_slot, difficulty)
-        }
-        _ => return None,
-    };
-
-    let slot = if byron_epoch_length > 0 {
-        epoch
-            .checked_mul(byron_epoch_length)?
-            .checked_add(rel_slot)?
-    } else {
-        epoch
-            .checked_mul(MAINNET_BYRON_SLOTS_PER_EPOCH)?
-            .checked_add(rel_slot)?
-    };
-    Some((slot, difficulty))
+    let header = dec.bytes().ok()?;
+    (dec.position() == wrapped.len()).then_some((kind, header))
 }
 
 /// Mainnet Byron epoch length in slots used when `byron_epoch_length == 0`.
