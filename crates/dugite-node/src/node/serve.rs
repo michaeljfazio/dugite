@@ -302,23 +302,6 @@ impl LedgerUtxoProvider {
         Some(after)
     }
 
-    /// How long a query waits for the ledger and the `LedgerSeq` to be at the same block
-    /// before it is refused.
-    ///
-    /// The gap of a block apply, a forged block or a fork switch is the time it takes to
-    /// get the `LedgerSeq`'s lock: far below a millisecond. One path is long. A rollback
-    /// below the in-memory window restores a ledger snapshot and re-applies stored
-    /// blocks up to the target (`bridge_ledger_to_point`); the blocks it does not
-    /// validate push no delta and the ledger lock is released between them, so the
-    /// ledger runs ahead of the deltas until the window is re-anchored at the end.
-    /// That can take seconds. cardano-node answers a local client through it, so the
-    /// query waits rather than close the client's connection.
-    const COHERENCE_WAIT: std::time::Duration = if cfg!(test) {
-        std::time::Duration::from_millis(150)
-    } else {
-        std::time::Duration::from_secs(30)
-    };
-
     /// Run `f` under both read locks (ledger, then `LedgerSeq`: the documented order) at
     /// a moment where the two are at the same block.
     ///
@@ -329,7 +312,7 @@ impl LedgerUtxoProvider {
     /// it would undo nothing and answer with the set of N+1. So the two tips are
     /// compared under the locks, and if they differ the locks are released and taken
     /// again: every 2 ms at first, every 50 ms after 100 ms. `None`, a refusal, if they
-    /// still differ after [`Self::COHERENCE_WAIT`]: never an answer from a ledger and
+    /// still differ after [`COHERENCE_WAIT`]: never an answer from a ledger and
     /// deltas that do not belong together.
     /// `None` at once, too, when the query is abandoned while it waits.
     ///
@@ -361,7 +344,7 @@ impl LedgerUtxoProvider {
                 return None;
             }
             let waited = started.elapsed();
-            if waited >= Self::COHERENCE_WAIT {
+            if waited >= COHERENCE_WAIT {
                 break;
             }
             if !said && waited >= std::time::Duration::from_secs(1) {
@@ -378,7 +361,7 @@ impl LedgerUtxoProvider {
             });
         }
         tracing::warn!(
-            waited_s = Self::COHERENCE_WAIT.as_secs(),
+            waited_s = COHERENCE_WAIT.as_secs(),
             "UTxO query: the ledger and its volatile deltas stayed at different blocks; \
              refusing to answer from a state that is not one block's"
         );
@@ -386,9 +369,29 @@ impl LedgerUtxoProvider {
     }
 }
 
+/// How long a query waits for the ledger and the `LedgerSeq` to be at the same block
+/// before it is refused.
+///
+/// The gap of a block apply, a forged block or a fork switch is the time it takes to
+/// get the `LedgerSeq`'s lock: far below a millisecond. One path is long. A rollback
+/// below the in-memory window restores a ledger snapshot and re-applies stored
+/// blocks up to the target (`bridge_ledger_to_point`); the blocks it does not
+/// validate push no delta and the ledger lock is released between them, so the
+/// ledger runs ahead of the deltas until the window is re-anchored at the end.
+/// That can take seconds. cardano-node answers a local client through it, so the
+/// query waits rather than close the client's connection.
+pub(super) const COHERENCE_WAIT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(150)
+} else {
+    std::time::Duration::from_secs(30)
+};
+
 /// Whether two points are the same block. `Origin` has two spellings
 /// (`Point::denotes_origin`), and both are the same point.
-fn same_block(a: &dugite_primitives::block::Point, b: &dugite_primitives::block::Point) -> bool {
+pub(super) fn same_block(
+    a: &dugite_primitives::block::Point,
+    b: &dugite_primitives::block::Point,
+) -> bool {
     (a.denotes_origin() && b.denotes_origin()) || a == b
 }
 
@@ -2615,19 +2618,19 @@ mod tests {
         // Somebody waits: the query waits the whole time, then is refused.
         let (refused, took) = timed(of_the_query.as_ref());
         assert!(refused);
-        assert!(took >= LedgerUtxoProvider::COHERENCE_WAIT, "{took:?}");
+        assert!(took >= COHERENCE_WAIT, "{took:?}");
 
         // Nobody waits: refused without waiting. (A timing assertion: only a stall of
         // the whole wait on this thread could fail it without a defect.)
         abandoned.store(true, Ordering::Relaxed);
         let (refused, took) = timed(of_the_query.as_ref());
         assert!(refused);
-        assert!(took < LedgerUtxoProvider::COHERENCE_WAIT, "{took:?}");
+        assert!(took < COHERENCE_WAIT, "{took:?}");
 
         // The flag is that query's: the provider it was made from still waits.
         let (refused, took) = timed(&shared);
         assert!(refused);
-        assert!(took >= LedgerUtxoProvider::COHERENCE_WAIT, "{took:?}");
+        assert!(took >= COHERENCE_WAIT, "{took:?}");
     }
 
     /// Block apply changes the ledger and pushes the block's delta to the `LedgerSeq`

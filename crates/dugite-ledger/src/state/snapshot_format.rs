@@ -1407,6 +1407,18 @@ mod tests {
     use super::*;
     use crate::LedgerState;
 
+    /// `clone_for_queries` leaves out two transient fields and no other: what a ledger snapshot
+    /// holds of it is what it holds of a whole copy.
+    #[test]
+    fn a_copy_for_queries_lacks_no_field_of_the_snapshot() {
+        let state = crate::state::test_fixtures::populated_ledger_state();
+        let bytes = |s: &LedgerState| bincode::serialize(&LedgerStateSnapshot::from(s)).unwrap();
+        assert_eq!(
+            bytes(&state.clone_for_queries()),
+            bytes(&state.clone_without_utxos())
+        );
+    }
+
     /// Every field the snapshot serializes must be non-trivial in the shared
     /// fixture (#967).
     ///

@@ -668,9 +668,9 @@ fn the_kind_of_a_local_close_is_the_errors_variant() {
 // ── A local query does not hold the shared handler's lock ───────────────────────
 
 /// While a query of a local client runs (here: stuck in the UTxO provider), the shared
-/// query handler can be locked for writing, which is what `update_query_state` does on
-/// the task that applies blocks. Held under the read guard, the query made that wait
-/// until it was done.
+/// query handler can be locked for writing, which is what a new state for another client
+/// (`LocalStates`) needs. Held under the read guard, the query made that wait until it was
+/// done.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_running_local_query_does_not_hold_the_query_handlers_lock() {
     use crate::node::n2c_query::types::{NodeStateSnapshot, UtxoQueryProvider, UtxoSnapshot};
@@ -713,7 +713,7 @@ async fn a_running_local_query_does_not_hold_the_query_handlers_lock() {
     }));
     let shared = Arc::new(tokio::sync::RwLock::new(handler));
 
-    let per_query = super::PerQueryHandler(shared.clone());
+    let per_query = super::PerQueryHandler::fixed(shared.clone());
     let query = tokio::task::spawn_blocking(move || {
         let acquired = Arc::new(NodeStateSnapshot::default());
         // GetUTxOWhole is block query 7 and has no argument.

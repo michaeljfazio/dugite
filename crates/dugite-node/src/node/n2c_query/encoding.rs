@@ -4655,7 +4655,7 @@ mod tests {
             }),
             // This test's focus is the OTHER arities; the `Complete` arm gets
             // its own dedicated test (`complete_reward_update_matches_the_pinned_shape`).
-            possible_reward_update: Box::new(
+            possible_reward_update: std::sync::Arc::new(
                 crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::default(),
             ),
         };
@@ -6042,7 +6042,7 @@ mod tests {
             committee: Box::new(CommitteeSnapshot::default()),
             gen_delegs: vec![],
             non_myopic: Box::new(crate::node::n2c_query::types::NonMyopicSnapshot::default()),
-            possible_reward_update: Box::new(
+            possible_reward_update: std::sync::Arc::new(
                 crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::default(),
             ),
         };
@@ -6107,7 +6107,7 @@ mod tests {
                 likelihoods: vec![(vec![0xAAu8; 28], vec![-1.5f32; 100])],
                 reward_pot: 14_031_561_968_424,
             }),
-            possible_reward_update: Box::new(
+            possible_reward_update: std::sync::Arc::new(
                 crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::default(),
             ),
         };

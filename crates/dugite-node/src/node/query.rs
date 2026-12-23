@@ -1,10 +1,14 @@
 //! N2C LocalStateQuery response building.
 //!
-//! Contains `Node::update_query_state()` which assembles the `NodeStateSnapshot`
-//! pushed into the `QueryHandler` on every block or periodically at tip, as well
-//! as `build_era_summaries_with()` for `GetEraHistory` responses.
+//! Contains `QueryConstants::state_of()`, which assembles the `NodeStateSnapshot` a local
+//! client acquires (`super::local_state` says when it is built), as well as
+//! `build_era_summaries_with()` for `GetEraHistory` responses.
 
-use super::Node;
+use std::sync::{Arc, OnceLock};
+
+use dugite_ledger::state::RewardUpdateInputs;
+
+use super::n2c_query::types::PossibleRewardUpdateSnapshot;
 
 // ─── Arithmetic helpers ───────────────────────────────────────────────────────
 
@@ -756,34 +760,33 @@ fn non_myopic_snapshot(
 /// `deltaR` and `deltaF` are wire values (`EncCBOR RewardUpdate` writes `invert dr` and
 /// `invert df`); see [`crate::node::n2c_query::types::CompletedRewardUpdateSnapshot`].
 fn build_completed_reward_update(
-    ls: &dugite_ledger::LedgerState,
+    inputs: &RewardUpdateInputs,
     s: &dugite_ledger::state::reward_pulser::RewardSnapShot,
 ) -> crate::node::n2c_query::types::CompletedRewardUpdateSnapshot {
-    let reward_accounts_std: std::collections::HashMap<_, _> = ls
-        .certs
+    let reward_accounts_std: std::collections::HashMap<_, _> = inputs
         .reward_accounts
         .iter()
         .map(|(k, v)| (*k, *v))
         .collect();
     let rupd = dugite_ledger::compute_reward_update(
-        &ls.epochs.prev_protocol_params,
-        &ls.epochs.prev_d,
-        ls.epochs.prev_protocol_version_major,
-        ls.epochs.snapshots.go.as_ref(),
-        &ls.epochs.snapshots.bprev_blocks_by_pool,
-        ls.epochs.snapshots.ss_fee,
-        ls.epochs.reserves,
-        ls.epochs.treasury,
+        &inputs.epochs.prev_protocol_params,
+        &inputs.epochs.prev_d,
+        inputs.epochs.prev_protocol_version_major,
+        inputs.epochs.snapshots.go.as_ref(),
+        &inputs.epochs.snapshots.bprev_blocks_by_pool,
+        inputs.epochs.snapshots.ss_fee,
+        inputs.epochs.reserves,
+        inputs.epochs.treasury,
         &reward_accounts_std,
-        ls.epochs.rupd_addrs_rew.as_deref(),
-        ls.epoch_length,
-        ls.shelley_transition_epoch,
-        ls.max_lovelace_supply,
-        &ls.epochs.non_myopic,
+        inputs.epochs.rupd_addrs_rew.as_deref(),
+        inputs.epoch_length,
+        inputs.shelley_transition_epoch,
+        inputs.max_lovelace_supply,
+        &inputs.epochs.non_myopic,
         Some(s.monetary_step()),
         // The REAL boundary consumes this via `.take()`;
         // cloning here leaves it untouched for that consumer.
-        ls.epochs.rupd_fold.fold.clone(),
+        inputs.epochs.rupd_fold.fold.clone(),
     );
 
     let mut rs: Vec<(Vec<u8>, Vec<crate::node::n2c_query::types::RewardWireEntry>)> = rupd
@@ -843,22 +846,22 @@ fn build_completed_reward_update(
 /// later computes. `compute_reward_update` is the ONE implementation of this arithmetic —
 /// reusing it here rather than re-deriving deltaT/deltaR/rs is what keeps this query from
 /// becoming a second, driftable copy (the #932/#938/#985 shape).
-pub(crate) fn build_possible_reward_update(
-    ls: &dugite_ledger::LedgerState,
+fn build_possible_reward_update(
+    inputs: &RewardUpdateInputs,
     snap_go: &crate::node::n2c_query::SnapshotStakeData,
     security_param: u64,
 ) -> crate::node::n2c_query::types::PossibleRewardUpdateSnapshot {
-    match &ls.epochs.rupd_snapshot {
+    match &inputs.epochs.rupd_snapshot {
         Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Complete(s)) => {
             crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::Complete(Box::new(
-                build_completed_reward_update(ls, s),
+                build_completed_reward_update(inputs, s),
             ))
         }
         // The pulser mid-fold. `None` (no pulser yet) is `SNothing`, and
         // so is a `Pulsing` whose inputs are missing
         // (`build_pulsing_reward_update` says when).
         Some(dugite_ledger::state::reward_pulser::PulsingRewUpdate::Pulsing(_)) => {
-            build_pulsing_reward_update(ls, snap_go, security_param).unwrap_or_default()
+            build_pulsing_reward_update(inputs, snap_go, security_param).unwrap_or_default()
         }
         None => crate::node::n2c_query::types::PossibleRewardUpdateSnapshot::SNothing,
     }
@@ -878,7 +881,7 @@ pub(crate) fn build_possible_reward_update(
 /// `poolPs` is the pool's `StakePoolSnapShot` in the `go` snapshot, which is the record
 /// `snap_go` already carries for `SnapShots`.
 fn build_pulsing_reward_update(
-    ls: &dugite_ledger::LedgerState,
+    inputs: &RewardUpdateInputs,
     snap_go: &crate::node::n2c_query::SnapshotStakeData,
     security_param: u64,
 ) -> Option<crate::node::n2c_query::types::PossibleRewardUpdateSnapshot> {
@@ -888,10 +891,11 @@ fn build_pulsing_reward_update(
     };
     use dugite_ledger::state::reward_pulser::PulsingRewUpdate;
 
-    let Some(PulsingRewUpdate::Pulsing(snap)) = ls.epochs.rupd_snapshot.as_ref() else {
+    let Some(PulsingRewUpdate::Pulsing(snap)) = inputs.epochs.rupd_snapshot.as_ref() else {
         return None;
     };
-    let view = dugite_ledger::pulsing_wire_view(&ls.epochs, &ls.epochs.prev_d, security_param)?;
+    let view =
+        dugite_ledger::pulsing_wire_view(&inputs.epochs, &inputs.epochs.prev_d, security_param)?;
     let addrs = snap.free_vars.addrs_rew.as_ref()?;
 
     let entry = |e: &dugite_ledger::state::reward_pulser::RewardEntry| RewardWireEntry {
@@ -981,6 +985,66 @@ fn build_pulsing_reward_update(
             recent,
         },
     )))
+}
+
+/// `nesRu` of one state for local clients, computed by the first query that asks for it.
+///
+/// From the 4k/f mark to the end of the epoch it is the whole reward calculation over again,
+/// and one query reports it (`DebugNewEpochState`). So a state holds what it is computed from,
+/// and every other query is spared it.
+#[derive(Clone, Default)]
+pub struct LazyRewardUpdate(Arc<RewardUpdateOnce>);
+
+#[derive(Default)]
+struct RewardUpdateOnce {
+    /// `None` without a pulser: `nesRu` is `SNothing`.
+    inputs: Option<RewardUpdateInputs>,
+    security_param: u64,
+    /// Filled once for all holders of the state. Those that ask meanwhile wait for it, and
+    /// if it panics the next one computes it.
+    computed: OnceLock<Arc<PossibleRewardUpdateSnapshot>>,
+}
+
+impl LazyRewardUpdate {
+    fn of(ls: &dugite_ledger::LedgerState, security_param: u64) -> Self {
+        LazyRewardUpdate(Arc::new(RewardUpdateOnce {
+            inputs: ls.reward_update_inputs(),
+            security_param,
+            computed: OnceLock::new(),
+        }))
+    }
+
+    /// `snap_go` is the go snapshot of the same state, which the reply reports as well.
+    pub(crate) fn get(
+        &self,
+        snap_go: &crate::node::n2c_query::SnapshotStakeData,
+    ) -> Arc<PossibleRewardUpdateSnapshot> {
+        let RewardUpdateOnce {
+            inputs,
+            security_param,
+            computed,
+        } = &*self.0;
+        let compute = || match inputs {
+            Some(inputs) => build_possible_reward_update(inputs, snap_go, *security_param),
+            None => PossibleRewardUpdateSnapshot::SNothing,
+        };
+        computed.get_or_init(|| Arc::new(compute())).clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn already(update: PossibleRewardUpdateSnapshot) -> Self {
+        let once = RewardUpdateOnce::default();
+        let _ = once.computed.set(Arc::new(update));
+        LazyRewardUpdate(Arc::new(once))
+    }
+}
+
+impl std::fmt::Debug for LazyRewardUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("LazyRewardUpdate")
+            .field(&self.0.computed.get())
+            .finish()
+    }
 }
 
 /// `GetFilteredDelegationsAndRewardAccounts` rows: one per registered account,
@@ -1289,26 +1353,71 @@ pub(crate) fn build_committee_snapshot(
     }
 }
 
-// ─── Node impl: query state ───────────────────────────────────────────────────
+// ─── The state a local client acquires ────────────────────────────────────────
 
-impl Node {
-    /// Update the query handler with the current ledger state.
+/// What a query answers from the genesis and the configuration, which never change while
+/// the node runs.
+pub(crate) struct QueryConstants {
+    system_start: String,
+    network_magic: u32,
+    security_param: u64,
+    slot_length_micros: u64,
+    active_slots_coeff: (u64, u64),
+    slots_per_kes_period: u64,
+    max_kes_evolutions: u64,
+    update_quorum: u64,
+    max_lovelace_supply: u64,
+    genesis_config: Option<super::n2c_query::GenesisConfigSnapshot>,
+}
+
+impl QueryConstants {
+    /// `default_system_start` is the network's, for a node without a Shelley genesis.
+    pub(crate) fn new(
+        genesis: Option<&crate::genesis::ShelleyGenesis>,
+        default_system_start: String,
+        network_magic: u64,
+        security_param: u64,
+    ) -> Self {
+        QueryConstants {
+            system_start: genesis.map_or(default_system_start, |g| g.system_start.clone()),
+            network_magic: network_magic as u32,
+            security_param,
+            slot_length_micros: genesis.map_or(1_000_000, |g| g.slot_length.as_micros()),
+            active_slots_coeff: genesis.map_or((1, 20), |g| {
+                (
+                    g.active_slots_coeff.numerator(),
+                    g.active_slots_coeff.denominator(),
+                )
+            }),
+            slots_per_kes_period: genesis.map_or(129600, |g| g.slots_per_k_e_s_period),
+            max_kes_evolutions: genesis.map_or(62, |g| g.max_k_e_s_evolutions),
+            update_quorum: genesis.map_or(5, |g| g.update_quorum),
+            max_lovelace_supply: genesis.map_or(45_000_000_000_000_000, |g| g.max_lovelace_supply),
+            genesis_config: genesis.map(genesis_config_snapshot),
+        }
+    }
+
+    /// The state that queries are answered from, for the ledger `ls` and the era history of
+    /// the same moment.
     ///
-    /// Called whenever a block is applied at tip and periodically during sync
-    /// (every 30 seconds) so that N2C `LocalStateQuery` requests reflect recent
-    /// on-chain state.
-    pub async fn update_query_state(&self) {
+    /// It walks every account, delegation, pool and DRep: about 1.4 s on mainnet's ledger at
+    /// epoch 334. So `ls` is a copy ([`LedgerState::clone_for_queries`]) and no lock is held;
+    /// `utxo_count` is passed because the copy has no UTxO set. The result has data of its
+    /// own. It keeps of `ls` only what [`LazyRewardUpdate`] is computed from.
+    ///
+    /// [`LedgerState::clone_for_queries`]: dugite_ledger::LedgerState::clone_for_queries
+    pub(crate) fn state_of(
+        &self,
+        ls: &dugite_ledger::LedgerState,
+        utxo_count: usize,
+        eh: &dugite_consensus::era_history::EraHistory,
+    ) -> super::n2c_query::NodeStateSnapshot {
         use super::n2c_query::{
             PoolParamsSnapshot, PoolStakeSnapshotEntry, ProposalSnapshot, StakePoolSnapshot,
             StakeSnapshotsResult,
         };
 
-        // Decided BEFORE the ledger guard below: counting the blocks takes the ChainDB lock,
-        // and the documented order is ChainDB, then ledger.
-        let known_fork_epoch = self.known_hard_fork_epoch().await;
-
-        let ls = self.ledger_state.read().await;
-        let eh = self.era_history.read().await;
+        let known_fork_epoch = ls.known_hard_fork();
 
         // Build per-pool stake map from delegations for accurate reporting.
         // Per Cardano spec, total stake = UTxO-delegated stake + reward account balance.
@@ -1387,7 +1496,7 @@ impl Node {
             }
         };
 
-        let drep_entries = build_drep_snapshots(&ls);
+        let drep_entries = build_drep_snapshots(ls);
 
         // Build governance proposal snapshots — LIVE view (`GetGovState`'s
         // embedded `ConwayGovState.cgsProposals`, tag 24).
@@ -1430,18 +1539,18 @@ impl Node {
         // share one source of truth for "what did the pulser last freeze".
         //
         // Without a pulser the answer is empty, as `DRComplete def` is.
-        let governance_proposals_frozen = build_frozen_proposals(&ls);
+        let governance_proposals_frozen = build_frozen_proposals(ls);
 
         // Build committee snapshot.
         // Iterate committee_expiration (the canonical member list) rather than
         // committee_hot_keys, so that members without hot key authorization
         // (MemberNotAuthorized) are included in the response.
-        let committee = build_committee_snapshot(&ls);
+        let committee = build_committee_snapshot(ls);
 
         // Build stake address snapshots (delegations + rewards).
         // `cred_hash` is a Hash32 padded from a 28-byte stake key hash; truncate to 28 bytes.
         // `pool_id` from `delegations` is a Hash28, already the right size.
-        let stake_addresses = build_stake_addresses(&ls);
+        let stake_addresses = build_stake_addresses(ls);
 
         // Build stake snapshots (mark/set/go)
         let stake_snapshots = {
@@ -1570,10 +1679,10 @@ impl Node {
             .certs
             .pool_params
             .keys()
-            .map(|pool_id| (pool_id.as_ref().to_vec(), pool_own_deposit(&ls, pool_id)))
+            .map(|pool_id| (pool_id.as_ref().to_vec(), pool_own_deposit(ls, pool_id)))
             .collect();
 
-        let ledger_detail = std::sync::Arc::new(build_ledger_state_detail(&ls));
+        let ledger_detail = std::sync::Arc::new(build_ledger_state_detail(ls));
 
         // Build protocol params snapshot for CBOR encoding
         let mut protocol_params = protocol_params_snapshot(&ls.epochs.protocol_params);
@@ -1604,7 +1713,7 @@ impl Node {
         // Build stake delegation deposits (registered stake credentials → per-credential deposit).
         // Uses the stored deposit paid at registration time (`account_own_deposit`), which is
         // what Haskell's account holds when key_deposit has since changed.
-        let stake_deleg_deposits = build_stake_deleg_deposits(&ls);
+        let stake_deleg_deposits = build_stake_deleg_deposits(ls);
 
         // Build DRep stake distribution (DRep -> total delegated stake).
         //
@@ -1632,13 +1741,13 @@ impl Node {
         // dugite's `psDRepDistr`; they already sum
         // `InstantStake + ProposalDeposits + AccountBalance` per credential
         // (the deposit term was added in #949).
-        let drep_stake_distr = build_drep_stake_distr(&ls);
+        let drep_stake_distr = build_drep_stake_distr(ls);
 
         // Build vote delegatee entries.
         // `stake_cred` is a Hash32 padded from a 28-byte stake key hash; truncate to 28 bytes.
         // DRep::KeyHash contains a Hash32 padded from a 28-byte DRep key hash; also truncate.
         // DRep::ScriptHash contains a Hash28 (ScriptHash); already correct size.
-        let vote_delegatees = build_vote_delegatees(&ls);
+        let vote_delegatees = build_vote_delegatees(ls);
 
         // Build DRep delegation groups for GetDRepDelegations (tag 39, V23+).
         //
@@ -1648,7 +1757,7 @@ impl Node {
         // and produce one DRepDelegationGroup per DRep that has at least one
         // delegator.  Per-DRep credential lists are deterministically sorted
         // (type, hash) for canonical CBOR.
-        let drep_delegations = build_drep_delegations(&ls);
+        let drep_delegations = build_drep_delegations(ls);
 
         // `GetRatifyState` (tag 32) answers with the FROZEN PULSER RESULT — the
         // ratification that WILL be applied at the next boundary — not with
@@ -1666,19 +1775,15 @@ impl Node {
         // empty: the translation into Conway sets `DRComplete def` over a
         // `RatifyState` with nothing enacted or expired.
         let pulsed = ls.gov.governance.ratify_plan();
-        let ratify_enacted = build_ratify_enacted(&ls);
+        let ratify_enacted = build_ratify_enacted(ls);
 
-        let snapshot = super::n2c_query::NodeStateSnapshot {
+        super::n2c_query::NodeStateSnapshot {
             tip: ls.tip.clone(),
             epoch: ls.epoch,
             era: ls.era.to_era_index(),
             block_number: ls.current_block_number(),
-            system_start: self
-                .shelley_genesis
-                .as_ref()
-                .map(|g| g.system_start.clone())
-                .unwrap_or_else(|| self.config.network.system_start().to_string()),
-            utxo_count: ls.utxo.utxo_set.len(),
+            system_start: self.system_start.clone(),
+            utxo_count,
             delegations_count: ls.certs.delegations.len(),
             pool_count: ls.certs.pool_params.len(),
             treasury: ls.epochs.treasury.0,
@@ -1694,8 +1799,8 @@ impl Node {
             ratify_cur_protocol_params,
             stake_pools,
             drep_entries,
-            pulser_drep_state: build_pulser_drep_state(&ls),
-            enact_state: build_enact_state(&ls),
+            pulser_drep_state: build_pulser_drep_state(ls),
+            enact_state: build_enact_state(ls),
             governance_proposals,
             governance_proposals_frozen,
             enacted_pparam_update: ls
@@ -1762,11 +1867,7 @@ impl Node {
                 }
             },
             // `NewEpochState[4]` — nesRu (#1071).
-            possible_reward_update: build_possible_reward_update(
-                &ls,
-                &snap_go,
-                self.consensus.security_param,
-            ),
+            possible_reward_update: LazyRewardUpdate::of(ls, self.security_param),
             constitution_url: ls
                 .gov
                 .governance
@@ -1791,8 +1892,8 @@ impl Node {
             stake_snapshots,
             pool_distr,
             pool_distr_total_active_stake,
-            ledger_pools: crate::ledger_peers::ledger_pools(&ls),
-            spo_voting_stake: build_spo_voting_stake(&ls),
+            ledger_pools: crate::ledger_peers::ledger_pools(ls),
+            spo_voting_stake: build_spo_voting_stake(ls),
             snap_mark,
             snap_set,
             snap_go,
@@ -1810,41 +1911,23 @@ impl Node {
                 .collect(),
             pool_deposit: ls.epochs.protocol_params.pool_deposit.0,
             epoch_length: ls.epoch_length,
-            slot_length_micros: self
-                .shelley_genesis
-                .as_ref()
-                .map_or(1_000_000, |g| g.slot_length.as_micros()),
-            network_magic: self.network_magic as u32,
-            security_param: self.consensus.security_param,
+            slot_length_micros: self.slot_length_micros,
+            network_magic: self.network_magic,
+            security_param: self.security_param,
             stake_deleg_deposits,
             drep_stake_distr,
             vote_delegatees,
             ledger_detail,
             drep_delegations,
-            era_summaries: self.build_era_summaries_with(&ls, &eh, known_fork_epoch),
-            known_era_transition: known_era_transition(&eh)
-                .or_else(|| known_fork_epoch.and_then(|e| known_era_end_bound(&eh, e))),
-            active_slots_coeff_num: self
-                .shelley_genesis
-                .as_ref()
-                .map_or(1, |g| g.active_slots_coeff.numerator()),
-            active_slots_coeff_den: self
-                .shelley_genesis
-                .as_ref()
-                .map_or(20, |g| g.active_slots_coeff.denominator()),
-            slots_per_kes_period: self
-                .shelley_genesis
-                .as_ref()
-                .map_or(129600, |g| g.slots_per_k_e_s_period),
-            max_kes_evolutions: self
-                .shelley_genesis
-                .as_ref()
-                .map_or(62, |g| g.max_k_e_s_evolutions),
-            update_quorum: self.shelley_genesis.as_ref().map_or(5, |g| g.update_quorum),
-            max_lovelace_supply: self
-                .shelley_genesis
-                .as_ref()
-                .map_or(45_000_000_000_000_000, |g| g.max_lovelace_supply),
+            era_summaries: build_era_summaries_with(ls, eh, known_fork_epoch),
+            known_era_transition: known_era_transition(eh)
+                .or_else(|| known_fork_epoch.and_then(|e| known_era_end_bound(eh, e))),
+            active_slots_coeff_num: self.active_slots_coeff.0,
+            active_slots_coeff_den: self.active_slots_coeff.1,
+            slots_per_kes_period: self.slots_per_kes_period,
+            max_kes_evolutions: self.max_kes_evolutions,
+            update_quorum: self.update_quorum,
+            max_lovelace_supply: self.max_lovelace_supply,
             ratify_enacted,
             // Same source as `ratify_enacted`: the frozen pulser, not the last
             // applied result (#988).
@@ -1904,49 +1987,34 @@ impl Node {
             active_delegations: ls.certs.delegations.len() as u64,
             protocol_version_major: ls.epochs.protocol_params.protocol_version_major,
             protocol_version_minor: ls.epochs.protocol_params.protocol_version_minor,
-            genesis_config: self.shelley_genesis.as_ref().map(genesis_config_snapshot),
-        };
-
-        // Drop the ledger read lock before acquiring the query handler write lock
-        drop(ls);
-
-        let mut handler = self.query_handler.write().await;
-        handler.update_state(snapshot);
-    }
-
-    /// Build era summaries for GetEraHistory responses.
-    ///
-    /// Converts the HFC `EraHistory` state machine entries into the N2C wire
-    /// format `EraSummary` types for the `GetInterpreter` query response.
-    ///
-    /// `known_fork_epoch` is the epoch the ledger's next hard fork starts in when that is KNOWN
-    /// (`TransitionKnown`, see [`Self::known_hard_fork_epoch`]); `None` otherwise.
-    pub fn build_era_summaries_with(
-        &self,
-        ls: &dugite_ledger::LedgerState,
-        eh: &dugite_consensus::era_history::EraHistory,
-        known_fork_epoch: Option<u64>,
-    ) -> Vec<super::n2c_query::EraSummary> {
-        let tip_slot = match &ls.tip.point {
-            dugite_primitives::block::Point::Origin => None,
-            dugite_primitives::block::Point::Specific(slot, _) => Some(slot.0),
-        };
-        let summaries = era_history_summaries(eh);
-        // The era after the ledger's: where a known fork leads. Only Dijkstra has Peras.
-        let next_peras_round_length =
-            (ls.era == dugite_primitives::era::Era::Conway).then_some(DIJKSTRA_PERAS_ROUND_LENGTH);
-        match known_fork_epoch {
-            Some(epoch) => {
-                with_known_transition(summaries, epoch, tip_slot, next_peras_round_length)
-            }
-            None => with_final_era_horizon(summaries, tip_slot),
+            genesis_config: self.genesis_config.clone(),
         }
     }
+}
 
-    /// The epoch the ledger's next hard fork starts in, once it is KNOWN (`TransitionKnown`);
-    /// see [`dugite_ledger::LedgerState::known_hard_fork`].
-    pub(crate) async fn known_hard_fork_epoch(&self) -> Option<u64> {
-        self.ledger_state.read().await.known_hard_fork()
+/// Build era summaries for GetEraHistory responses.
+///
+/// Converts the HFC `EraHistory` state machine entries into the N2C wire
+/// format `EraSummary` types for the `GetInterpreter` query response.
+///
+/// `known_fork_epoch` is the epoch the ledger's next hard fork starts in when that is KNOWN
+/// (`TransitionKnown`, see [`dugite_ledger::LedgerState::known_hard_fork`]); `None` otherwise.
+pub(crate) fn build_era_summaries_with(
+    ls: &dugite_ledger::LedgerState,
+    eh: &dugite_consensus::era_history::EraHistory,
+    known_fork_epoch: Option<u64>,
+) -> Vec<super::n2c_query::EraSummary> {
+    let tip_slot = match &ls.tip.point {
+        dugite_primitives::block::Point::Origin => None,
+        dugite_primitives::block::Point::Specific(slot, _) => Some(slot.0),
+    };
+    let summaries = era_history_summaries(eh);
+    // The era after the ledger's: where a known fork leads. Only Dijkstra has Peras.
+    let next_peras_round_length =
+        (ls.era == dugite_primitives::era::Era::Conway).then_some(DIJKSTRA_PERAS_ROUND_LENGTH);
+    match known_fork_epoch {
+        Some(epoch) => with_known_transition(summaries, epoch, tip_slot, next_peras_round_length),
+        None => with_final_era_horizon(summaries, tip_slot),
     }
 }
 
@@ -2120,7 +2188,7 @@ pub(crate) fn with_final_era_horizon(
 
 /// The end of the CURRENT era when its transition is KNOWN, from the era history itself.
 ///
-/// Read from the raw exports, NOT from [`Node::build_era_summaries_with`]: the `GetInterpreter`
+/// Read from the raw exports, NOT from [`build_era_summaries_with`]: the `GetInterpreter`
 /// summaries give the final era a safe-zone horizon as its end (`with_final_era_horizon`),
 /// which is not a transition. `GetEraStart` for the next era answers `Nothing` unless a
 /// transition is known (consensus `SituatedNext`).
@@ -3990,6 +4058,10 @@ mod tests {
         );
     }
 
+    fn inputs(ls: &LedgerState) -> RewardUpdateInputs {
+        ls.reward_update_inputs().expect("a pulser")
+    }
+
     /// A ledger holding a pulser frozen at the mark, with `go` carrying one pool and three
     /// delegators and the fold built from it.
     fn pulsing_ledger() -> LedgerState {
@@ -4068,7 +4140,7 @@ mod tests {
     #[test]
     fn pulsing_reward_update_is_read_from_the_ledgers_pulser() {
         use crate::node::n2c_query::types::PossibleRewardUpdateSnapshot;
-        let ls = pulsing_ledger();
+        let mut ls = pulsing_ledger();
         let pool_id = vec![0x60u8; 28];
         let snap_go = crate::node::n2c_query::SnapshotStakeData {
             stake_entries: vec![],
@@ -4085,7 +4157,7 @@ mod tests {
             }],
         };
         let Some(PossibleRewardUpdateSnapshot::Pulsing(p)) =
-            build_pulsing_reward_update(&ls, &snap_go, 1)
+            build_pulsing_reward_update(&inputs(&ls), &snap_go, 1)
         else {
             panic!("a pulser this process froze is reported as Pulsing");
         };
@@ -4115,7 +4187,7 @@ mod tests {
         let mut restored = pulsing_ledger();
         restored.epochs.rupd_fold = Default::default();
         let wire = |ls: &LedgerState| {
-            let ru = build_pulsing_reward_update(ls, &snap_go, 1).expect("reported");
+            let ru = build_pulsing_reward_update(&inputs(ls), &snap_go, 1).expect("reported");
             let mut buf = Vec::new();
             crate::node::n2c_query::encoding::encode_possible_reward_update(
                 &mut minicbor::Encoder::new(&mut buf),
@@ -4124,9 +4196,75 @@ mod tests {
             buf
         };
         assert_eq!(wire(&restored), wire(&ls));
+        // So is that of the copy queries are answered from, which has no fold.
+        assert_eq!(wire(&ls.clone_for_queries()), wire(&ls));
+        ls.epochs.rupd_pulses = 1;
+        let mut pulsed = ls.clone_for_queries();
+        assert_ne!(wire(&pulsed), wire(&ls), "control: the position matters");
+        pulsed.epochs.rupd_pulses = 0;
+        assert_eq!(wire(&pulsed), wire(&ls));
         // Nor is a pool the go snapshot does not carry: the record would have to be invented.
         let empty_go = crate::node::n2c_query::SnapshotStakeData::default();
-        assert_eq!(build_pulsing_reward_update(&ls, &empty_go, 1), None);
+        assert_eq!(
+            build_pulsing_reward_update(&inputs(&ls), &empty_go, 1),
+            None
+        );
+    }
+
+    /// Making a state does not compute the reward update; the first query that reports it
+    /// does, once for all holders of the state. Until then the state shares with the ledger
+    /// only what is frozen.
+    #[test]
+    fn the_reward_update_is_computed_by_the_first_query_that_asks() {
+        use crate::node::n2c_query::protocol::handle_debug_new_epoch_state;
+        use crate::node::n2c_query::types::QueryResult;
+        use crate::node::n2c_query::NodeStateSnapshot;
+        let ls = pulsing_ledger();
+        let holders = |ls: &LedgerState| {
+            let go = ls.epochs.snapshots.go.as_ref().unwrap();
+            [
+                Arc::strong_count(&go.delegations),
+                Arc::strong_count(&go.stake_distribution),
+                Arc::strong_count(ls.epochs.rupd_addrs_rew.as_ref().unwrap()),
+            ]
+        };
+        let live = |ls: &LedgerState| {
+            [
+                Arc::strong_count(&ls.gov.governance),
+                Arc::strong_count(&ls.certs.pool_params),
+                Arc::strong_count(&ls.consensus.epoch_blocks_by_pool),
+            ]
+        };
+        let (frozen_before, live_before) = (holders(&ls), live(&ls));
+        let params = dugite_consensus::era_history::EraParams {
+            epoch_size: 432_000,
+            slot_length_ms: 1_000,
+            safe_zone: 129_600,
+            genesis_window: 129_600,
+        };
+        let eras = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+        let constants = QueryConstants::new(None, String::new(), 2, 1);
+        let copy = ls.clone_for_queries();
+        let state = constants.state_of(&copy, 0, &eras);
+        drop(copy);
+        assert!(state.possible_reward_update.0.computed.get().is_none());
+        assert_eq!(holders(&ls), frozen_before.map(|n| n + 1), "shared");
+        assert_eq!(live(&ls), live_before, "not held");
+
+        let ask = |state: &NodeStateSnapshot| match handle_debug_new_epoch_state(state) {
+            QueryResult::DebugNewEpochState {
+                possible_reward_update,
+                ..
+            } => possible_reward_update,
+            other => panic!("{other:?}"),
+        };
+        let first = ask(&state);
+        let snap_go = &state.snap_go;
+        let direct = build_possible_reward_update(&inputs(&ls), snap_go, 1);
+        assert!(matches!(direct, PossibleRewardUpdateSnapshot::Pulsing(_)));
+        assert_eq!(*first, direct);
+        let of_another_holder = ask(&state.clone());
+        assert!(Arc::ptr_eq(&first, &of_another_holder), "computed twice");
     }
 
     /// An empty Conway block at `slot`, chained to `prev`.
@@ -4171,7 +4309,7 @@ mod tests {
     }
 
     /// The `nesRu` bytes `DebugNewEpochState` carries for `ls`: built by the query layer's
-    /// own `build_possible_reward_update` from the go snapshot the reply reports, and
+    /// own `LazyRewardUpdate` from the go snapshot the reply reports, and
     /// encoded by the reply's own `NewEpochState[4]` encoder.
     fn nes_ru_bytes(ls: &LedgerState) -> String {
         let snap_go = ls
@@ -4181,7 +4319,7 @@ mod tests {
             .as_ref()
             .map(build_snapshot_stake_data)
             .unwrap_or_default();
-        let ru = build_possible_reward_update(ls, &snap_go, ls.security_param);
+        let ru = LazyRewardUpdate::of(ls, ls.security_param).get(&snap_go);
         let mut buf = Vec::new();
         crate::node::n2c_query::encoding::encode_possible_reward_update(
             &mut minicbor::Encoder::new(&mut buf),
@@ -4376,7 +4514,11 @@ mod tests {
         let Some(PulsingRewUpdate::Complete(s)) = ls.epochs.rupd_snapshot.as_ref() else {
             unreachable!()
         };
-        let complete = build_completed_reward_update(&ls, s);
+        let complete = build_completed_reward_update(&inputs(&ls), s);
+        // The same from the copy queries are answered from, which has no fold.
+        assert!(ls.epochs.rupd_fold.fold.is_some());
+        let of_the_copy = build_completed_reward_update(&inputs(&ls.clone_for_queries()), s);
+        assert_eq!(format!("{of_the_copy:?}"), format!("{complete:?}"));
         let ru = PossibleRewardUpdateSnapshot::Complete(Box::new(complete));
 
         let mut buf = Vec::new();

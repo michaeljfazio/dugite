@@ -517,3 +517,148 @@ fn parent_state_cost_on_a_mainnet_sized_ledger() {
         );
     }
 }
+
+/// What a local client's acquisition costs, and for how long it keeps block apply and the
+/// leadership check from the ledger. Before: the walk under the ledger's read lock, after
+/// every block. Now: the copy under the lock, when a client asks, and the walk without it.
+///
+/// In both parts of an epoch: before the 4k/f mark, and after it, with the reward pulser half
+/// way. There the first query for `nesRu` computes the reward update, which the build leaves
+/// out. And with 1.4 M and 4 M credentials that hold stake (`stake_map` is copied whole, and
+/// has entries for credentials that are not registered).
+#[test]
+#[ignore = "a measurement on 1.4M accounts, meaningful in release only"]
+fn acquire_cost_on_a_mainnet_sized_ledger() {
+    use dugite_ledger::state::reward_pulser::{
+        FreeVars, PulsingRewUpdate, RewardEntry, RewardFold, RewardSnapShot,
+    };
+    use dugite_ledger::state::{PendingRewardUpdate, StakeSnapshot};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    const K: u64 = 2160;
+    let mut ls = mainnet_sized_ledger();
+    with_tip_in_epoch_4(&mut ls);
+    let delegations: HashMap<Hash32, Hash28> =
+        ls.certs.delegations.iter().map(|(c, p)| (*c, *p)).collect();
+    let stake: HashMap<Hash32, Lovelace> =
+        delegations.keys().map(|c| (*c, Lovelace(FUND))).collect();
+    let mut pool_stake: HashMap<Hash28, Lovelace> = HashMap::new();
+    for pool in delegations.values() {
+        *pool_stake.entry(*pool).or_insert(Lovelace(0)) += Lovelace(FUND);
+    }
+    let blocks: HashMap<Hash28, u64> = pool_stake.keys().map(|p| (*p, 7)).collect();
+    let snapshot = StakeSnapshot {
+        delegations: Arc::new(delegations.clone()),
+        pool_stake,
+        pool_params: ls.certs.pool_params.clone(),
+        stake_distribution: Arc::new(stake),
+        ..StakeSnapshot::empty(EpochNo(2))
+    };
+    ls.epochs.snapshots.mark = Some(snapshot.clone());
+    ls.epochs.snapshots.set = Some(snapshot.clone());
+    ls.epochs.snapshots.go = Some(snapshot);
+    ls.epochs.snapshots.bprev_blocks_by_pool = Arc::new(blocks);
+    ls.epochs.prev_protocol_params = ls.epochs.protocol_params.clone();
+    ls.epochs.prev_protocol_version_major = 11;
+    let accounts: Vec<Hash32> = ls.certs.reward_accounts.keys().copied().collect();
+    let pulser = PulsingRewUpdate::Pulsing(Box::new(RewardSnapShot {
+        fees: Lovelace(7),
+        protocol_version: (11, 0),
+        non_myopic: Default::default(),
+        delta_r1: Lovelace(0),
+        r: Lovelace(10_000_000_000_000),
+        delta_t1: Lovelace(0),
+        likelihoods: HashMap::new(),
+        leaders: HashMap::new(),
+        free_vars: FreeVars {
+            addrs_rew: Some(Arc::new(accounts.iter().copied().collect())),
+            total_stake: 30_000_000_000_000_000,
+            prot_ver: (11, 0),
+        },
+    }));
+    ls.epochs.rupd_monetary = Some(pulser.snapshot().monetary_step());
+    ls.epochs.rupd_snapshot = Some(pulser);
+    ls.epochs.rupd_pulses = 2 * K;
+    ls.epochs.rupd_fold.exact_from_mark = true;
+    ls.epochs.rupd_fold.fold = Some(RewardFold::new(&delegations));
+    let entry = RewardEntry {
+        is_member: true,
+        pool_id: hash28(0, 0x90),
+        amount: 1,
+    };
+    ls.epochs.last_applied_rupd = Some(PendingRewardUpdate {
+        rewards: accounts.iter().map(|a| (*a, Lovelace(1))).collect(),
+        raw_rewards: accounts.iter().map(|a| (*a, vec![entry.clone()])).collect(),
+        ..Default::default()
+    });
+    let scripts = accounts.iter().take(accounts.len() / 10).copied();
+    ls.certs.script_stake_credentials.extend(scripts);
+
+    let constants = super::query::QueryConstants::new(None, String::new(), 2, K);
+    let params = dugite_consensus::era_history::EraParams {
+        epoch_size: 432_000,
+        slot_length_ms: 1_000,
+        safe_zone: 129_600,
+        genesis_window: 129_600,
+    };
+    let eras = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+    let holders = &mut ls.certs.stake_distribution.stake_map;
+    holders.extend(accounts.iter().map(|a| (*a, Lovelace(FUND))));
+    for total in [ACCOUNTS, 4_000_000] {
+        let more = ACCOUNTS..total;
+        let holders = &mut ls.certs.stake_distribution.stake_map;
+        holders.extend(more.map(|i| (hash28(i, 0xEE).to_hash32_padded(), Lovelace(FUND))));
+        for pulsing in [false, true] {
+            let after_mark = (ls.epochs.rupd_snapshot.take(), ls.epochs.rupd_fold.clone());
+            if pulsing {
+                ls.epochs.rupd_snapshot = after_mark.0.clone();
+            } else {
+                ls.epochs.rupd_fold = Default::default();
+            }
+            let [mut whole, mut locked, mut walk, mut first, mut again] =
+                [(); 5].map(|()| Vec::new());
+            for _ in 0..5 {
+                let start = Instant::now();
+                let copy = std::hint::black_box(ls.clone_without_utxos());
+                whole.push(start.elapsed());
+                drop(copy);
+
+                let start = Instant::now();
+                let copy = ls.clone_for_queries();
+                locked.push(start.elapsed());
+                let start = Instant::now();
+                let state = std::hint::black_box(constants.state_of(&copy, 0, &eras));
+                drop(copy);
+                walk.push(start.elapsed());
+
+                for took in [&mut first, &mut again] {
+                    let start = Instant::now();
+                    let update = state.possible_reward_update.get(&state.snap_go);
+                    took.push(start.elapsed());
+                    let some = !matches!(
+                        *update,
+                        super::n2c_query::types::PossibleRewardUpdateSnapshot::SNothing
+                    );
+                    assert_eq!(some, pulsing, "control: nesRu");
+                }
+            }
+            println!(
+                "COST acquire, {total} stake holders, {}: under the ledger lock {:.1} ms (a whole \
+                 copy would be {:.1} ms); walk without the lock {:.1} ms; first nesRu query \
+                 {:.1} ms, second {:.3} ms",
+                if pulsing {
+                    "after the mark"
+                } else {
+                    "before the mark"
+                },
+                median(locked),
+                median(whole),
+                median(walk),
+                median(first),
+                median(again)
+            );
+            (ls.epochs.rupd_snapshot, ls.epochs.rupd_fold) = after_mark;
+        }
+    }
+}

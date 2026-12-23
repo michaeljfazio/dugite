@@ -614,6 +614,8 @@ impl Node {
         let mut ls = self.ledger_state.write().await;
         let mut eh = self.era_history.write().await;
         super::epoch::reconcile_era_history(&mut eh, self.network_magic, &mut ls);
+        // Under the ledger's lock: a state built from here on has the new history.
+        self.local_states.forget().await;
     }
 
     /// The same for a caller that holds the ledger and has just applied blocks to it.

@@ -1343,6 +1343,22 @@ pub struct EpochSnapshots {
     pub rupd_ready: bool,
 }
 
+/// What `nesRu` is computed from, taken out of a [`LedgerState`] so that it can be computed
+/// later, or never ([`LedgerState::reward_update_inputs`]).
+///
+/// Cheap to make and to keep: every map over all accounts in it is shared with the ledger,
+/// and is one the ledger does not change (the frozen ones) or changes without copying it
+/// whole (`reward_accounts`, a persistent map).
+#[derive(Clone)]
+pub struct RewardUpdateInputs {
+    /// Only the fields that the reward update is computed from.
+    pub epochs: EpochSubState,
+    pub reward_accounts: ImblHashMap<Hash32, Lovelace>,
+    pub epoch_length: u64,
+    pub shelley_transition_epoch: u64,
+    pub max_lovelace_supply: u64,
+}
+
 impl Default for EpochSnapshots {
     fn default() -> Self {
         EpochSnapshots {
@@ -2495,6 +2511,34 @@ impl LedgerState {
     /// empty DiffSeq. All non-UTxO state (delegations, pools, rewards,
     /// governance, epochs, consensus) is cloned normally.
     pub fn clone_without_utxos(&self) -> Self {
+        self.clone_with_epochs(self.epochs.clone())
+    }
+
+    /// A copy to answer local queries from, made under the ledger's lock: without the UTxO
+    /// set, and without the parts of the reward calculation that no query reads as they are
+    /// (`EpochSubState::clone_for_queries`).
+    ///
+    /// Everything of the size of the chain in it is shared with the original, except
+    /// `stake_map` and `script_stake_credentials`, which are copied. The original pays for
+    /// what is shared when it changes it while the copy lives, so drop the copy soon.
+    pub fn clone_for_queries(&self) -> Self {
+        self.clone_with_epochs(self.epochs.clone_for_queries())
+    }
+
+    /// What `nesRu` is computed from, or `None` while there is no pulser.
+    pub fn reward_update_inputs(&self) -> Option<RewardUpdateInputs> {
+        self.epochs.rupd_snapshot.as_ref()?;
+        Some(RewardUpdateInputs {
+            epochs: self.epochs.for_reward_update(),
+            reward_accounts: self.certs.reward_accounts.clone(),
+            epoch_length: self.epoch_length,
+            shelley_transition_epoch: self.shelley_transition_epoch,
+            max_lovelace_supply: self.max_lovelace_supply,
+        })
+    }
+
+    /// The state without its UTxO set, with `epochs` as its epoch part.
+    fn clone_with_epochs(&self, epochs: EpochSubState) -> Self {
         LedgerState {
             utxo: UtxoSubState {
                 utxo_set: UtxoSet::absent(),
@@ -2505,7 +2549,7 @@ impl LedgerState {
             certs: self.certs.clone(),
             gov: self.gov.clone(),
             consensus: self.consensus.clone(),
-            epochs: self.epochs.clone(),
+            epochs,
             header_history: self.header_history.clone(),
             tip: self.tip.clone(),
             era: self.era,

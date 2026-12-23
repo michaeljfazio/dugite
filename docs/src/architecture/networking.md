@@ -137,6 +137,8 @@ Supports all 39 Shelley BlockQuery tags (0-38) plus cross-era queries, providing
 2. `MsgQuery` — Execute queries against the locked state
 3. `MsgRelease` — Release the lock
 
+A client may have to wait for `MsgAcquired`. The state is built when a client asks for it, and only between two blocks: at an epoch boundary the client waits until the boundary's block is applied, which takes several seconds on mainnet, and during a fork switch until the ledger is on the new chain. A client that has waited 30 seconds for the ledger to arrive at a block is refused: the node closes its connection, and it can connect and try again.
+
 All BlockQuery messages are wrapped in the Hard Fork Combinator (HFC) envelope. Results from era-specific `BlockQuery` tags are returned inside an `array(1)` success wrapper, while `QueryAnytime` and `QueryHardFork` results are returned unwrapped.
 
 #### Shelley BlockQuery Tags 0-38
