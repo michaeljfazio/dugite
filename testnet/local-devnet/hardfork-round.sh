@@ -374,7 +374,9 @@ run_ledger_state_parity() {
     local sid="$1" min="$2" dir="$EVID/$1" row keys
     mkdir -p "$dir"
     rm -f "$dir/cli-parity.csv"
-    PARITY_CSV="$dir/cli-parity.csv" ./tx-zoo/09-cli-parity/09w-ledger-state.sh >"$dir/09w.log" 2>&1
+    # Blocks keep coming mid-round, so give the pinned tip more tries than 09w's 20.
+    PARITY_TIP_RETRIES=60 PARITY_CSV="$dir/cli-parity.csv" \
+        ./tx-zoo/09-cli-parity/09w-ledger-state.sh >"$dir/09w.log" 2>&1
     row=$(grep ',ledger-state,' "$dir/cli-parity.csv" 2>/dev/null | tail -n 1)
     keys=$(printf '%s' "$row" | sed -n 's/.*"vrfKeyHashes":\([0-9][0-9]*\).*/\1/p')
     case "$row" in
