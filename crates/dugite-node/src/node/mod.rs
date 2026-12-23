@@ -280,8 +280,8 @@ fn apply_stall_detected(
 /// stretch (an idle node at tip), and the first tick that saw a just-arrived
 /// block ahead of the ledger (it is the ChainDB tip before the apply takes the
 /// ledger lock) would halt a healthy node; so would a tick after a process
-/// freeze or after a Genesis LoE lifts. Counting consecutive ticks needs the
-/// bad state to be observed `timeout / interval` times running.
+/// freeze. Counting consecutive ticks needs the bad state to be observed
+/// `timeout / interval` times running.
 const LEDGER_BEHIND_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Consecutive-tick state of the "ledger behind the ChainDB" watchdog (pure).
@@ -292,10 +292,10 @@ struct LedgerBehindTicks {
 }
 
 impl LedgerBehindTicks {
-    /// Observe one tick. `behind` is "ChainDB tip slot > ledger tip slot and no
-    /// Genesis LoE". Returns the number of consecutive ticks on which the ledger
-    /// was behind AND its tip point equalled the previous tick's. Anything else
-    /// (not behind, an LoE, a changed point, the first observation) resets it.
+    /// Observe one tick. `behind` is "ChainDB tip slot > ledger tip slot".
+    /// Returns the number of consecutive ticks on which the ledger was behind AND
+    /// its tip point equalled the previous tick's. Anything else (not behind, a
+    /// changed point, the first observation) resets it.
     fn observe(&mut self, point: &Point, behind: bool) -> u32 {
         if behind && self.last_point.as_ref() == Some(point) {
             self.ticks = self.ticks.saturating_add(1);
@@ -8405,9 +8405,13 @@ impl Node {
     /// the per-block apply cost grows with the VolatileDB. Rather than let it
     /// grow, the node stops with an error that says what is wrong. Counting
     /// consecutive ticks (see `LEDGER_BEHIND_STALL_TIMEOUT`) means a quiet node,
-    /// a just-arrived block, a lifted Genesis LoE or a frozen process never
-    /// trips it. Not active under a Genesis limit on eagerness, which holds the
-    /// ledger back on purpose.
+    /// a just-arrived block or a frozen process never trips it.
+    ///
+    /// The same under a Genesis limit on eagerness: it holds back the SELECTION,
+    /// not the ledger. Haskell cuts a candidate to the limit before it selects it
+    /// (`trimToLoE`, `ChainSel.hs`) and `switchTo` moves the chain and the ledger in
+    /// one transaction. Here a block beyond the limit is stored and the ChainDB tip
+    /// stays, so a selection ahead of the ledger is a stall under the limit too.
     pub(crate) fn spawn_ledger_behind_watchdog(
         &self,
         interval: Duration,
@@ -8417,7 +8421,6 @@ impl Node {
         let chain_db = self.chain_db.clone();
         let ledger = self.ledger_state.clone();
         let halt = self.ledger_halt.clone();
-        let gsm = self.gsm_snapshot_rx.clone();
         let fragment = self.chain_fragment.clone();
         let reselect = self.reselect.clone();
         let needed = ledger_behind_ticks_needed(interval, timeout);
@@ -8441,8 +8444,7 @@ impl Node {
                             .unwrap_or(0);
                         let ledger_point = ledger.read().await.tip.point.clone();
                         let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
-                        let loe_active = gsm.borrow().loe_slot.is_some();
-                        let behind = chaindb_slot > ledger_slot && !loe_active;
+                        let behind = chaindb_slot > ledger_slot;
                         let stuck_ticks = state.observe(&ledger_point, behind);
                         if recovered_at.as_ref().is_some_and(|p| *p != ledger_point) {
                             // The ledger advanced since the last cut: the next stall is a
