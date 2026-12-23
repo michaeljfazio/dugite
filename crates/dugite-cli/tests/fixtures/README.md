@@ -16,6 +16,10 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 | `addresses/cardano-cli-11.7.json` | `addresses.rs` |
 | `hash_strings/anchors-cardano-cli-11.7.json` | `hash_strings.rs` |
 
+## Upstream goldens
+
+`n2c_committee_state/golden/` is cardano-ledger's, rev 8af7a3a915, `libs/cardano-ledger-api/golden/conway/`: `cbor.hex` is `cbor/queryCommitteeMembersState.cbor` in hex, and `empty.json` and `members.json` are the two elements of `json/queryCommitteeMembersState.json`, dedented by one level. `query_n2c_commands.rs` uses them.
+
 ## The two query files
 
 No node ran. The replies are made by hand from the ledger's encodings (`GenesisConfig`, `PraosState`, the era history, the delegation maps, `GovActionState`), and a small responder served them to cardano-cli over a Unix socket. It speaks three of the node-to-client protocols:
