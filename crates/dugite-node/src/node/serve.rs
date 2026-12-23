@@ -1214,7 +1214,14 @@ pub(crate) fn admit_n2c_tx_stamped(
     charge: MempoolCharge,
     stamp: Option<u64>,
 ) -> Result<dugite_primitives::hash::Hash32, dugite_network::AdmitError> {
-    let ledger_era = validator.ledger_era_id().unwrap_or(tagged_era);
+    // The era of the judgement, not one read now: a block that crosses a hard fork can be
+    // applied between the judgement and this insert (the pool's state keeps the pool's sync
+    // out, not block application, and the Phase-2 stamp moves only in that sync), and the pool
+    // must get the object that was judged. The sync that follows judges it again.
+    let ledger_era = charge
+        .judged_era
+        .or_else(|| validator.ledger_era_id())
+        .unwrap_or(tagged_era);
     let (_, tx) = match_tx(tagged_era, ledger_era, tx_bytes).map_err(|e| {
         dugite_network::AdmitError::Other(Box::new(TxValidationError::Other(format!("{e:?}"))))
     })?;
@@ -1336,7 +1343,11 @@ pub(crate) async fn validate_then_admit(
         era_id,
         tx_bytes,
         |charge, stamp| {
-            let ledger_era = validator.ledger_era_id().unwrap_or(era_id);
+            // The era of the judgement, not one read now (see `admit_n2c_tx_stamped`).
+            let ledger_era = charge
+                .judged_era
+                .or_else(|| validator.ledger_era_id())
+                .unwrap_or(era_id);
             let tx = match first.take() {
                 Some(tx) if ledger_era == era_id => tx,
                 _ => match match_tx(era_id, ledger_era, tx_bytes) {
@@ -1486,6 +1497,9 @@ struct ValidationStart {
     start: Option<std::time::Duration>,
     end: Option<std::time::Duration>,
     tx_id: Option<[u8; 32]>,
+    /// The era this validation read as the ledger's, in which it decoded and judged the tx:
+    /// the era a rejection names. Unset when the validation ended before it read one.
+    judged_era: Option<u16>,
 }
 
 impl TxValidator for LedgerTxValidator {
@@ -1546,7 +1560,11 @@ impl TxValidator for LedgerTxValidator {
             }),
             _ => None,
         };
-        dugite_network::TimedJudgement { verdict, timing }
+        dugite_network::TimedJudgement {
+            verdict,
+            timing,
+            judged_era: started.judged_era,
+        }
     }
 
     fn admission_turn(
@@ -1665,6 +1683,32 @@ impl LedgerTxValidator {
         for_mempool: bool,
         started: &mut ValidationStart,
     ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
+        self.validate_in_era(era_id, tx_bytes, for_mempool, started, None)
+    }
+
+    /// The era of `ledger`, read under its guard: its own, or the era history's for a ledger
+    /// without a tip, whose era field is a placeholder (lock order: the ledger, then the era
+    /// history).
+    fn era_of(&self, ledger: &LedgerState) -> dugite_primitives::era::Era {
+        if ledger.tip.point.denotes_origin() {
+            tokio::task::block_in_place(|| self.era_history.blocking_read().current_era())
+        } else {
+            ledger.era
+        }
+    }
+
+    /// [`Self::validate_inner`]. `era_of_the_ledger` is the era of the ledger the tx will be
+    /// judged on when a first pass has found it out (see where the ledger is acquired); `None`
+    /// reads the era history.
+    #[allow(clippy::result_large_err)]
+    fn validate_in_era(
+        &self,
+        era_id: u16,
+        tx_bytes: &[u8],
+        for_mempool: bool,
+        started: &mut ValidationStart,
+        era_of_the_ledger: Option<dugite_primitives::era::Era>,
+    ) -> Result<MempoolCharge, dugite_network::AdmissionBlock> {
         // `matchTx` (ouroboros-consensus release-5.4.0.1 `HardFork/Combinator/Mempool.hs`
         // L497 `applyHelper`, `InjectTxs.hs` L215-247): the `GenTx` is first decoded by the era
         // its `[era, tag24(tx)]` envelope names (`dispatchDecoder`; a failure there, an unknown
@@ -1684,8 +1728,12 @@ impl LedgerTxValidator {
         // an `era_history` read/write (sync.rs:1629, "Lock order ls->era_history"), so holding
         // this guard across a blocking `ledger` acquire would invert that order and create a
         // real AB-BA deadlock against the apply path. See the design doc for #1090.
-        let ledger_era =
-            tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
+        let ledger_era = era_of_the_ledger.unwrap_or_else(|| {
+            tokio::task::block_in_place(|| self.era_history.blocking_read().current_era())
+        });
+        // The era of this judgement, for the reply: the tx is matched to it and judged by its
+        // rules below, and a hard fork after this read does not change what was judged.
+        started.judged_era = u16::try_from(ledger_era.to_era_index()).ok();
         #[cfg(test)]
         trace::note("era_history_read");
         let matched = if era_id == 0 && ledger_era.to_era_index() != 0 {
@@ -1693,6 +1741,24 @@ impl LedgerTxValidator {
         } else {
             match_tx(era_id, ledger_era.to_era_index() as u16, tx_bytes)
         };
+        // A tx that does not match the era read from the history is not refused on that alone:
+        // the history may be ahead of the ledger (see where the ledger is acquired, below). The
+        // ledger's own era is looked up, and the tx is matched again if it is another.
+        if matched.is_err() && era_of_the_ledger.is_none() {
+            let era_of_this_ledger = {
+                let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
+                self.era_of(&ledger)
+            };
+            if era_of_this_ledger != ledger_era {
+                return self.validate_in_era(
+                    era_id,
+                    tx_bytes,
+                    for_mempool,
+                    started,
+                    Some(era_of_this_ledger),
+                );
+            }
+        }
         let (_, tx) = match matched {
             Ok(matched) => matched,
             Err(MatchTxError::Codec(reason)) => {
@@ -1738,6 +1804,29 @@ impl LedgerTxValidator {
         let ledger = tokio::task::block_in_place(|| self.ledger.blocking_read());
         #[cfg(test)]
         trace::note("ledger_acquired");
+        // The era the tx was matched in must be that of the ledger it is judged on: consensus
+        // matches the tx against the very state it applies it to (`applyHelper`,
+        // ouroboros-consensus 5.5.0.0 `HardFork/Combinator/Mempool.hs` L493-497). The era above
+        // was read before the ledger was waited for, and the ledger may be another one by now: a
+        // block that crosses a hard fork has been applied, or a rollback has taken the ledger
+        // back over one. The ledger's own era decides, not a second look at the era history:
+        // the history is brought up to the ledger under the ledger's write guard, but it is
+        // never taken back, so after a rollback over a fork it names the later era. A ledger
+        // without a tip has no era of its own (its field is a placeholder); for it the history
+        // is read again, under this guard (lock order: the ledger, then the era history).
+        // If the era differs, the tx is matched and judged anew in the ledger's era, as one
+        // that arrived after the change.
+        let era_of_this_ledger = self.era_of(&ledger);
+        if era_of_this_ledger != ledger_era {
+            drop(ledger);
+            return self.validate_in_era(
+                era_id,
+                tx_bytes,
+                for_mempool,
+                started,
+                Some(era_of_this_ledger),
+            );
+        }
         let tx_size = tx_bytes.len() as u64;
         let mempool_slot = super::forge_snapshot::mempool_slot(&ledger.tip.point);
 
@@ -1828,8 +1917,9 @@ impl LedgerTxValidator {
             // This function is a pure reader: it writes nothing shared and advances no
             // generation. (The insert's side of the argument is on
             // `Mempool::add_tx_measured_judged`.)
-            let snapshot_era =
-                tokio::task::block_in_place(|| self.era_history.blocking_read().current_era());
+            // The era of this ledger, in which the tx was matched; not the era history read
+            // again, which a rollback replay leaves behind the ledger.
+            let snapshot_era = ledger_era;
             let (params, snapshot_era) =
                 super::forge_snapshot::mempool_params(&ledger, snapshot_era);
             let pp = &params;

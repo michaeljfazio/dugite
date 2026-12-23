@@ -577,3 +577,154 @@ async fn the_waits_and_the_work_before_the_timed_span_are_not_charged() {
         ]
     );
 }
+
+/// A tx is matched to, and answered under, the era of the ledger it is judged on, as consensus
+/// matches it against the very state it applies it to (`applyHelper`, ouroboros-consensus
+/// 5.5.0.0 `HardFork/Combinator/Mempool.hs` L493-497). The validator reads the era and then
+/// waits for the ledger, and the ledger it gets may be in another era: after the block that
+/// crosses a hard fork (the history follows), or after a rollback over one (the history stays
+/// where it was, it is never taken back). The ledger's own era decides in both, and the rules
+/// run once at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tx_is_judged_in_the_era_of_the_ledger_it_waited_for() {
+    use dugite_primitives::era::Era;
+    use dugite_primitives::hash::Hash32;
+
+    // (the history when the tx comes, the ledger's era and the history when it is judged)
+    for (before, ledger_era, history_moves) in [
+        // A block crosses the fork while the tx waits.
+        (Era::Conway, Era::Dijkstra, true),
+        // A rollback over the fork while the tx waits: the history still says Dijkstra.
+        (Era::Dijkstra, Era::Conway, false),
+        // The ledger is in the new era and the history has not followed yet.
+        (Era::Conway, Era::Dijkstra, false),
+    ] {
+        let case = format!("{before} then a ledger in {ledger_era}");
+        let p = params();
+        let f = Arc::new(fixture(ledger_with_funds(8, 0, 0, &p)));
+        if before == Era::Dijkstra {
+            let mut history = f.validator.era_history.write().await;
+            history
+                .record_era_transition(Era::Dijkstra, 2)
+                .expect("valid transition");
+        }
+        let events: super::serve::trace::Sink = Arc::default();
+
+        // The ledger is being changed.
+        let mut changing = f.validator.ledger.write().await;
+        let job = {
+            let (f, t, sink) = (f.clone(), tx(0), events.clone());
+            tokio::spawn(async move {
+                super::serve::trace::begin(sink);
+                let judged = f.validator.judge_for_admission(CONWAY, &t);
+                super::serve::trace::end();
+                judged
+            })
+        };
+        // The validator has read the era and waits for the ledger. A hang guard only.
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !events.lock().unwrap().contains(&"era_history_read") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the validator reads the era");
+        // A ledger with a tip has an era of its own.
+        changing.tip.point = super::body_binding_tests::point((1, Hash32::from_bytes([1; 32])));
+        changing.era = ledger_era;
+        if history_moves {
+            // Lock order as in block application: the ledger, then the era history.
+            let mut history = f.validator.era_history.write().await;
+            history
+                .record_era_transition(ledger_era, 2)
+                .expect("valid transition");
+        }
+        drop(changing);
+
+        let judged = tokio::time::timeout(Duration::from_secs(60), job)
+            .await
+            .expect("the validation finishes")
+            .unwrap();
+        assert_eq!(
+            judged.judged_era,
+            u16::try_from(ledger_era.to_era_index()).ok(),
+            "{case}: the era of the ledger the tx was judged on"
+        );
+        let events = events.lock().unwrap();
+        let count = |event| events.iter().filter(|e| **e == event).count();
+        assert_eq!(
+            count("era_history_read"),
+            2,
+            "{case}: matched again in the ledger's era: {events:?}"
+        );
+        assert!(
+            count("ledger_rules_run") <= 1,
+            "{case}: one judgement: {events:?}"
+        );
+    }
+}
+
+/// The insert puts into the pool the tx as it was judged: decoded in the era of the judgement,
+/// which the charge carries, also when the era history has moved on in between (a block that
+/// crosses a hard fork can be applied between the judgement and the insert).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_insert_decodes_in_the_era_of_the_judgement_across_a_fork() {
+    use dugite_network::TxValidator;
+    use dugite_primitives::era::Era;
+
+    /// A validator whose era has moved to one in which no tx of this test decodes. The insert
+    /// asks a validator for nothing else.
+    struct Moved;
+    impl TxValidator for Moved {
+        fn validate_tx(
+            &self,
+            _era_id: u16,
+            _tx_bytes: &[u8],
+        ) -> Result<(), dugite_network::TxValidationError> {
+            Ok(())
+        }
+        fn ledger_era_id(&self) -> Option<u16> {
+            Some(u16::MAX)
+        }
+        // Not over the pool: the insert below is given the pool itself.
+        fn admission_turn(
+            &self,
+            _: bool,
+        ) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionTurn> {
+            Box::pin(std::future::ready(Default::default()))
+        }
+        fn admission_state(&self) -> dugite_network::BoxFuture<'_, dugite_network::AdmissionState> {
+            Box::pin(std::future::ready(Default::default()))
+        }
+        fn room_version(&self) -> u64 {
+            0
+        }
+        fn room_size(&self) -> (usize, usize) {
+            (0, 0)
+        }
+        fn room_changed(&self, _: u64) -> dugite_network::BoxFuture<'_, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    let p = params();
+    let f = fixture(ledger_with_funds(8, 0, 0, &p));
+    let conway = u16::try_from(Era::Conway.to_era_index()).unwrap();
+    let bytes = tx(0);
+    let judged = f.validator.judge_for_admission(CONWAY, &bytes);
+    assert_eq!(judged.judged_era, Some(conway));
+    let mut charge = judged.verdict.expect("a valid tx");
+
+    // Without the era of the judgement the insert reads the era anew and cannot decode.
+    assert!(
+        super::serve::admit_n2c_tx_stamped(&Moved, &f.mempool, CONWAY, &bytes, charge, None)
+            .is_err(),
+        "the fixture's moved era decodes nothing"
+    );
+    // With it the insert does not look at the era now.
+    charge.judged_era = judged.judged_era;
+    let id = super::serve::admit_n2c_tx_stamped(&Moved, &f.mempool, CONWAY, &bytes, charge, None)
+        .unwrap_or_else(|_| panic!("inserted in the era of the judgement"));
+    assert_eq!(id, id_of(&bytes));
+    assert!(f.mempool.contains(&id));
+}

@@ -72,6 +72,7 @@ impl TxValidator for Stub {
                 elapsed,
                 tx_id: TX_ID,
             }),
+            judged_era: None,
         }
     }
     fn admission_turn(&self, _: bool) -> BoxFuture<'_, AdmissionTurn> {
