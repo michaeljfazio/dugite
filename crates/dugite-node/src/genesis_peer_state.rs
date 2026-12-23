@@ -35,8 +35,10 @@
 //!   `MsgRollForward` AND `MsgRollBackward` (Haskell calls `idlingStop` in
 //!   both receive arms — audit finding lop-historicity-03).
 //!
-//! The governor side (GSM actor) prunes fragments behind the advancing
-//! immutable tip via `reanchor_to_immutable_tip`.
+//! While `Syncing` the governor side (GSM actor) prunes fragments behind the
+//! advancing immutable tip via `reanchor_to_immutable_tip`; in the other states the
+//! ChainSync client drops what is before our last k blocks
+//! (`node/current_chain.rs`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -146,15 +148,17 @@ impl CandidateFragment {
                 return true;
             }
         }
+        self.position(slot, hash).is_some()
+    }
+
+    /// The index of the entry `(slot, hash)`.
+    pub fn position(&self, slot: u64, hash: &[u8; 32]) -> Option<usize> {
         // Entries are slot-sorted: binary search the first entry at `slot`.
         // Same-slot entries cannot occur post-Byron (and Byron EBB/main pairs
         // share a slot only at era boundaries) — scan the narrow window.
-        let idx = lower_bound(&self.entries, slot);
-        self.entries
-            .iter()
-            .skip(idx)
-            .take_while(|e| e.slot == slot)
-            .any(|e| e.hash == *hash)
+        (lower_bound(&self.entries, slot)..self.entries.len())
+            .take_while(|i| self.entries[*i].slot == slot)
+            .find(|i| self.entries[*i].hash == *hash)
     }
 
     /// Truncate the fragment so its head becomes `(slot, hash)`.
@@ -216,11 +220,31 @@ impl PeerChainState {
         }
     }
 
-    /// Re-anchor the fragment at the negotiated intersection (called once
-    /// after `MsgIntersectFound`, before any headers arrive).
+    /// Start the fragment at an intersection, or at a rollback point before it. Its
+    /// slot is the latest one then (`ChainSync/Client.hs` L1156), whatever headers came
+    /// before: the governor must not see the slot of a header that is gone next to an
+    /// empty fragment ([`Self::for_the_governor`]).
     pub fn set_anchor(&self, anchor: FragAnchor) {
-        let mut frag = self.fragment.lock().expect("peer fragment lock");
-        *frag = CandidateFragment::new(anchor);
+        self.replace_fragment(CandidateFragment::new(anchor));
+    }
+
+    /// The fragment, whether the peer is idle, and its latest slot, as one state
+    /// (`ChainSyncState`). The flag is read first: every header that came before a
+    /// `MsgAwaitReply` is in the fragment then.
+    pub fn for_the_governor(&self) -> (CandidateFragment, bool, Option<WithOrigin>) {
+        let idling = self.is_idling();
+        let latest_slot = self.latest_slot.lock().expect("latest_slot lock");
+        let fragment = self.fragment_snapshot();
+        (fragment, idling, *latest_slot)
+    }
+
+    /// A header has arrived (`idlingStop`, `setLatestSlot`, `ChainSync/Client.hs` L1455,
+    /// L1503). It joins the fragment only once it has passed its checks
+    /// ([`Self::on_roll_forward`]), which can take until our ledger has caught up; the
+    /// density rule must know meanwhile how far the peer has gone.
+    pub fn on_header_arrival(&self, slot: u64) {
+        *self.latest_slot.lock().expect("latest_slot lock") = Some(WithOrigin::At(slot));
+        self.idling.store(false, Ordering::Release);
     }
 
     /// Record a validated RollForward header.
@@ -294,7 +318,8 @@ impl PeerChainState {
     /// (Haskell `updateChainSyncState`: a jumper that accepts a jump takes
     /// the dynamo's fragment so the GDD sees it).
     pub fn replace_fragment(&self, fragment: CandidateFragment) {
-        *self.latest_slot.lock().expect("latest_slot lock") = Some(fragment.head_slot());
+        let mut latest_slot = self.latest_slot.lock().expect("latest_slot lock");
+        *latest_slot = Some(fragment.head_slot());
         *self.fragment.lock().expect("peer fragment lock") = fragment;
     }
 
@@ -310,27 +335,25 @@ impl PeerChainState {
     ///   returns `false`; the caller treats the candidate as empty-at-tip
     ///   for LoE purposes but keeps the state for GDD signals.
     pub fn reanchor_to_immutable_tip(&self, imm_slot: u64, imm_hash: &[u8; 32]) -> bool {
+        self.reanchor_to(imm_slot, imm_hash)
+    }
+
+    /// Drop the fragment's entries up to the point, which becomes its anchor.
+    /// `false`, with nothing changed, when the point is not on the fragment.
+    pub fn reanchor_to(&self, slot: u64, hash: &[u8; 32]) -> bool {
         let mut frag = self.fragment.lock().expect("peer fragment lock");
         if let FragAnchor::Point(a_slot, a_hash) = frag.anchor {
-            if a_slot == imm_slot && a_hash == *imm_hash {
+            if a_slot == slot && a_hash == *hash {
                 return true;
             }
         }
-        let idx = lower_bound(&frag.entries, imm_slot);
-        for i in idx..frag.entries.len() {
-            let e = frag.entries[i];
-            if e.slot != imm_slot {
-                break;
-            }
-            if e.hash == *imm_hash {
-                // Keep entries strictly after the immutable tip.
-                let kept = frag.entries.skip(i + 1);
-                frag.entries = kept;
-                frag.anchor = FragAnchor::Point(imm_slot, *imm_hash);
-                return true;
-            }
-        }
-        false
+        let Some(i) = frag.position(slot, hash) else {
+            return false;
+        };
+        let kept = frag.entries.skip(i + 1);
+        frag.entries = kept;
+        frag.anchor = FragAnchor::Point(slot, *hash);
+        true
     }
 }
 

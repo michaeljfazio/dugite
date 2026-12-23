@@ -23,7 +23,7 @@ use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::{ClientProtocolOutcome, PeerConnection};
 use super::sync::ChainSyncClientResult;
 use crate::csj::CsjRegistry;
-use crate::genesis_peer_state::{CandidateFragment, FragAnchor, WithOrigin};
+use crate::genesis_peer_state::{CandidateFragment, FragAnchor, PeerStateRegistry, WithOrigin};
 use crate::gsm::GenesisSyncState;
 use dugite_network::codec::Point as Wire;
 use dugite_network::mux::Direction;
@@ -44,10 +44,10 @@ use tokio::task::JoinError;
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
-const K: u64 = 40;
+pub(super) const K: u64 = 40;
 
 /// The hash of block `n` of chain `chain`; ours is chain 0.
-fn hash(chain: u8, n: u64) -> Hash32 {
+pub(super) fn hash(chain: u8, n: u64) -> Hash32 {
     let mut b = [0x5a; 32];
     b[0] = chain;
     b[24..].copy_from_slice(&n.to_be_bytes());
@@ -55,7 +55,7 @@ fn hash(chain: u8, n: u64) -> Hash32 {
 }
 
 /// Block `n` of our chain, in slot `n`. 0 is genesis.
-fn ours(n: u64) -> Wire {
+pub(super) fn ours(n: u64) -> Wire {
     match n {
         0 => Wire::Origin,
         _ => Wire::Specific(n, *hash(0, n).as_bytes()),
@@ -63,17 +63,18 @@ fn ours(n: u64) -> Wire {
 }
 
 /// How a client ended: cleanly, or with the error that ends the connection too.
-type End = Result<ChainSyncClientResult, String>;
+pub(super) type End = Result<ChainSyncClientResult, String>;
 
 /// Our node: blocks `1..=len`, the first `immutable` of them in the
 /// ImmutableDB, and the ledger at the point `ledger`.
-struct Us {
-    lc: ConnectionLifecycleManager,
+pub(super) struct Us {
+    pub(super) lc: ConnectionLifecycleManager,
     failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     /// What the tasks of the clients return.
     outcomes: mpsc::UnboundedReceiver<Result<ClientProtocolOutcome, JoinError>>,
     outcomes_tx: mpsc::UnboundedSender<Result<ClientProtocolOutcome, JoinError>>,
-    db: Arc<RwLock<ChainDB>>,
+    pub(super) db: Arc<RwLock<ChainDB>>,
+    pub(super) registry: Arc<PeerStateRegistry>,
     _dir: tempfile::TempDir,
 }
 
@@ -92,7 +93,17 @@ fn states() -> [(&'static str, u64, u64, (u64, Hash32)); 6] {
 }
 
 impl Us {
-    fn new(len: u64, immutable: u64, ledger_tip: (u64, Hash32)) -> Self {
+    pub(super) fn new(len: u64, immutable: u64, ledger_tip: (u64, Hash32)) -> Self {
+        Self::with_forecast_range(len, immutable, ledger_tip, 129_600)
+    }
+
+    /// As [`Self::new`], with a stability window (3k/f) of `range` slots.
+    pub(super) fn with_forecast_range(
+        len: u64,
+        immutable: u64,
+        ledger_tip: (u64, Hash32),
+        range: u64,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
         let hashes: Vec<_> = (1..=immutable).map(|n| (n, hash(0, n))).collect();
@@ -109,6 +120,7 @@ impl Us {
         let mut ledger = dugite_ledger::LedgerState::new(
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
+        ledger.stability_window_3kf = range;
         if ledger_tip.0 > 0 {
             ledger.tip = Tip {
                 point: Point::Specific(SlotNo(ledger_tip.0), ledger_tip.1),
@@ -116,10 +128,11 @@ impl Us {
             };
         }
         let db = Arc::new(RwLock::new(db));
+        let registry = PeerStateRegistry::new();
         let (lc, failures) = lifecycle_on(
             db.clone(),
             Arc::new(RwLock::new(ledger)),
-            crate::genesis_peer_state::PeerStateRegistry::new(),
+            registry.clone(),
             K,
         );
         let (outcomes_tx, outcomes) = mpsc::unbounded_channel();
@@ -129,16 +142,17 @@ impl Us {
             outcomes,
             outcomes_tx,
             db,
+            registry,
             _dir: dir,
         }
     }
 
     /// Start our client for a peer played by the test.
-    fn follow(&mut self) -> Peer {
+    pub(super) fn follow(&mut self) -> Peer {
         self.follow_at(peer_addr())
     }
 
-    fn follow_at(&mut self, addr: SocketAddr) -> Peer {
+    pub(super) fn follow_at(&mut self, addr: SocketAddr) -> Peer {
         // Room for all pipelined requests (300): the test does not read them.
         let (egress_tx, egress) = mpsc::channel(1_000);
         let (ingress, ingress_rx) = mpsc::channel(64);
@@ -164,6 +178,7 @@ impl Us {
             _cancel: cancel.drop_guard(),
             egress,
             ingress,
+            tip: 1_000,
             asked: 0,
             answered: 0,
         }
@@ -177,13 +192,13 @@ impl Us {
     }
 
     /// How the client ended.
-    async fn ended(&mut self) -> End {
+    pub(super) async fn ended(&mut self) -> End {
         let end = tokio::time::timeout(Duration::from_secs(5), self.next_end());
         end.await.expect("the client ends")
     }
 
     /// Whether the client goes on for a while.
-    async fn goes_on(&mut self) -> bool {
+    pub(super) async fn goes_on(&mut self) -> bool {
         let end = tokio::time::timeout(Duration::from_millis(300), self.next_end());
         end.await.is_err()
     }
@@ -208,47 +223,61 @@ impl Us {
     }
 }
 
-fn peer_addr() -> SocketAddr {
+pub(super) fn peer_addr() -> SocketAddr {
     "192.0.2.17:3001".parse().unwrap()
 }
 
 /// The server's end of a ChainSync session.
-struct Peer {
+pub(super) struct Peer {
     /// The first field, to be dropped before the channels are.
     _cancel: tokio_util::sync::DropGuard,
     egress: mpsc::Receiver<(u16, Direction, Bytes)>,
     ingress: mpsc::Sender<Bytes>,
+    /// The slot and number of the tip it reports.
+    pub(super) tip: u64,
     /// Requests for a header that were read, and replies to them.
     asked: usize,
     answered: usize,
 }
 
 impl Peer {
-    async fn next(&mut self) -> ChainSyncMessage {
+    pub(super) async fn next(&mut self) -> ChainSyncMessage {
         let message = tokio::time::timeout(Duration::from_secs(5), self.egress.recv()).await;
         self.read(&message.expect("a message").expect("the client is up").2)
     }
 
     /// Whether the client sends nothing for a while.
-    async fn is_silent(&mut self) -> bool {
+    pub(super) async fn is_silent(&mut self) -> bool {
         let message = tokio::time::timeout(Duration::from_millis(300), self.egress.recv()).await;
         message.is_err()
     }
 
-    async fn offer(&mut self) -> Vec<Wire> {
+    pub(super) async fn offer(&mut self) -> Vec<Wire> {
         match self.next().await {
             ChainSyncMessage::MsgFindIntersect(points) => points,
             other => panic!("expected MsgFindIntersect, got {other:?}"),
         }
     }
 
-    async fn requested(&mut self) {
+    /// As [`Self::offer`]. Waits for ever if the client has ended without one: its
+    /// channel is closed a moment before [`Us::ended`] hears of the end.
+    pub(super) async fn offer_unless_gone(&mut self) -> Vec<Wire> {
+        match self.egress.recv().await {
+            Some(message) => match self.read(&message.2) {
+                ChainSyncMessage::MsgFindIntersect(points) => points,
+                other => panic!("expected MsgFindIntersect, got {other:?}"),
+            },
+            None => std::future::pending().await,
+        }
+    }
+
+    pub(super) async fn requested(&mut self) {
         let msg = self.next().await;
         assert!(matches!(msg, ChainSyncMessage::MsgRequestNext), "{msg:?}");
     }
 
     /// The client may be gone already.
-    async fn send(&mut self, msg: ChainSyncMessage) {
+    pub(super) async fn send(&mut self, msg: ChainSyncMessage) {
         self.answered += usize::from(matches!(
             msg,
             ChainSyncMessage::MsgRollForward { .. } | ChainSyncMessage::MsgRollBackward { .. }
@@ -257,7 +286,7 @@ impl Peer {
     }
 
     /// `MsgIntersectFound`, from a peer whose tip is `tip`.
-    async fn found(&mut self, point: Wire, tip: Wire) {
+    pub(super) async fn found(&mut self, point: Wire, tip: Wire) {
         let (tip_slot, tip_hash) = slot_and_hash(&tip);
         self.send(ChainSyncMessage::MsgIntersectFound {
             point,
@@ -269,7 +298,7 @@ impl Peer {
     }
 
     /// The honest answer of a peer whose chain is ours up to block `len`.
-    async fn answer(&mut self, offer: &[Wire], len: u64) -> Option<Wire> {
+    pub(super) async fn answer(&mut self, offer: &[Wire], len: u64) -> Option<Wire> {
         let has = |p: &&Wire| slot_and_hash(p).0 <= len;
         let tip = ours(len);
         match offer.iter().find(has) {
@@ -317,28 +346,33 @@ impl Peer {
         message
     }
 
-    async fn roll_back(&mut self, point: Wire) {
+    pub(super) async fn roll_back(&mut self, point: Wire) {
         self.send(ChainSyncMessage::MsgRollBackward {
             point,
-            tip_slot: 1_000,
+            tip_slot: self.tip,
             tip_hash: [0x77; 32],
-            tip_block_number: 1_000,
+            tip_block_number: self.tip,
         })
         .await;
     }
 
     /// Send the header of block `n` in slot `n`; returns its hash.
-    async fn header(&mut self, n: u64, parent: Option<[u8; 32]>) -> [u8; 32] {
+    pub(super) async fn header(&mut self, n: u64, parent: Option<[u8; 32]>) -> [u8; 32] {
         self.header_in_slot(n, n, parent).await
     }
 
-    async fn header_in_slot(&mut self, n: u64, slot: u64, parent: Option<[u8; 32]>) -> [u8; 32] {
+    pub(super) async fn header_in_slot(
+        &mut self,
+        n: u64,
+        slot: u64,
+        parent: Option<[u8; 32]>,
+    ) -> [u8; 32] {
         let (header, hash) = header_at(n, slot, parent);
         self.send(ChainSyncMessage::MsgRollForward {
             header,
-            tip_slot: 1_000,
+            tip_slot: self.tip,
             tip_hash: [0x77; 32],
-            tip_block_number: 1_000,
+            tip_block_number: self.tip,
         })
         .await;
         hash
@@ -680,12 +714,26 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     assert_eq!((us.ended().await, done), (none, true));
     assert_eq!(lines_of(addr(11), 90, 1_000), [0, 0]);
 
+    // The first rollback goes further back than the intersection, which is allowed, but
+    // to a block that our immutable tip has passed.
+    let mut peer = us.follow_at(addr(15));
+    peer.offer().await;
+    peer.found(ours(95), Wire::Specific(1_000, [0x77; 32]))
+        .await;
+    peer.requested().await;
+    us.make_immutable(93).await;
+    peer.roll_back(ours(92)).await;
+    let done = peer.answer_all(ours(92)).await;
+    let past = Ok(ChainSyncClientResult::RolledBackPastIntersection);
+    assert_eq!((us.ended().await, done), (past, true));
+    assert_eq!(lines_of(addr(15), 93, 1_000), [1, 0]);
+
     let metrics = metrics_of(&us.lc).to_prometheus();
     for (reason, count) in [
         ("asked_to_terminate", 0),
         ("fork_too_deep", 4),
         ("no_more_intersection", 1),
-        ("rolled_back_past_intersection", 6),
+        ("rolled_back_past_intersection", 7),
     ] {
         let line =
             format!("dugite_chainsync_sessions_ended_total{{reason=\"{reason}\"}} {count}\n");

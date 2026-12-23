@@ -239,8 +239,9 @@ async fn an_undecodable_peer_sharing_reply_ends_the_connection() {
     }
 }
 
+/// What this thread logs.
 #[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -254,14 +255,18 @@ impl std::io::Write for Log {
 
 impl Log {
     fn errors(&self) -> Vec<String> {
+        self.lines_with("ERROR")
+    }
+
+    pub(super) fn lines_with(&self, part: &str) -> Vec<String> {
         let log = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
         log.lines()
-            .filter(|line| line.contains("ERROR"))
+            .filter(|line| line.contains(part))
             .map(str::to_owned)
             .collect()
     }
 
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
+    pub(super) fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
         let log = Self::default();
         let to = log.clone();
         let guard = tracing::subscriber::set_default(
