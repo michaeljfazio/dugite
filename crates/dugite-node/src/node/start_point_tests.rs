@@ -215,6 +215,38 @@ async fn a_snapshot_that_is_not_k_deep_is_passed_over_with_its_reason() {
     assert_eq!(not_a_start_point(Depth::Immutable, false), None);
 }
 
+/// The pruner keeps a snapshot at or below the ImmutableDB tip. Which ones are is read
+/// from the database: the one at the tip itself is, the next one is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_up_to_the_immutable_tip_is_known_as_immutable() {
+    let mut c = Chain::new(&in_memory(), 2, 2).await;
+    c.h.node.snapshot_policy.max_snapshots = 100;
+    let mut slots = vec![c.snapshot().await.0];
+    for _ in 0..7 {
+        c.grow(1, true).await;
+        slots.push(c.snapshot().await.0);
+    }
+    let db = c.h.node.chain_db.read().await;
+    let tip = db.get_immutable_tip_point().and_then(|p| p.slot());
+    let tip = tip.expect("control: blocks are immutable").0;
+    let mut found: Vec<(u64, bool)> = super::start_point::candidates(
+        &c.h.node.database_path,
+        &db,
+        2,
+        &super::start_point::StorePairing::NotNeeded,
+        &mut |_| None,
+    )
+    .into_iter()
+    .map(|c| (c.slot, c.immutable))
+    .collect();
+    found.sort_unstable();
+    found.dedup();
+    let expected: Vec<(u64, bool)> = slots.iter().map(|&s| (s, s <= tip)).collect();
+    assert_eq!(found, expected);
+    let at = slots.binary_search(&tip).expect("control: one at the tip");
+    assert!(at > 0 && at + 1 < slots.len(), "control: some on each side");
+}
+
 /// The VolatileDB is short of k blocks above the ImmutableDB tip (after a
 /// Mithril import, or with the VolatileDB lost), so no snapshot can be k
 /// deep: the newest one on the ImmutableDB is the start point. The node

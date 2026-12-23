@@ -101,6 +101,8 @@ pub(crate) struct Candidate {
     /// exactly this point; check it with [`Candidate::matches`].
     pub hash: Hash32,
     pub depth: Depth,
+    /// At or below the ImmutableDB tip: on every chain the node can still select.
+    pub immutable: bool,
 }
 
 impl Candidate {
@@ -232,7 +234,8 @@ pub(crate) fn candidates_and_passed_over(
     };
     let tip_block_no = chain_db.get_tip().block_number.0;
     let immutable_tip_block_no = chain_db.get_immutable_tip().block_number.0;
-    let has_immutable = chain_db.get_immutable_tip_point().is_some();
+    let immutable_tip_slot = chain_db.get_immutable_tip_point().and_then(|p| p.slot());
+    let has_immutable = immutable_tip_slot.is_some();
     let mut out = Vec::new();
     for file in ledger_snapshot_files(database_path) {
         let Some(slot) = file.slot else { continue };
@@ -292,6 +295,7 @@ pub(crate) fn candidates_and_passed_over(
             slot,
             hash,
             depth,
+            immutable: immutable_tip_slot.is_some_and(|tip| slot <= tip.0),
         });
     }
     out
@@ -315,22 +319,58 @@ pub(crate) fn start_points(candidates: &[Candidate]) -> Vec<Candidate> {
     out
 }
 
-/// The slot of the start point the next restart would use: every snapshot
-/// below it may be pruned, and it and everything newer must be kept.
-pub(crate) fn prune_floor(candidates: &[Candidate]) -> Option<u64> {
-    start_points(candidates).first().map(|c| c.slot)
+/// What the pruner keeps, besides the newest `--snapshot-max-retained`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Keep {
+    /// The slot of the start point the next restart would use: it and everything
+    /// newer stay.
+    pub floor: u64,
+    /// The slots of the snapshots a chain switch at the start may need: the newest one
+    /// at or below the ImmutableDB tip, and the oldest one above it. Every stored chain
+    /// connects at or above that tip, so the first is below any branch point, as in
+    /// cardano-node, whose ledger never starts above the immutable tip
+    /// (`snapshotTooRecent`, ouroboros-consensus 5.5.0.0 `LedgerDB/API.hs`). The
+    /// second takes its place once the tip has passed it. Without it every snapshot
+    /// would be pruned before the ImmutableDB tip, which trails the start point,
+    /// reached it, and the first would stay where it is for good.
+    pub at_the_immutable_tip: Vec<u64>,
 }
 
-/// [`prune_floor`] for the database as it is now, without loading any
-/// snapshot (a file whose tip hash is unknown is ignored).
-pub(crate) fn current_prune_floor(
+impl Keep {
+    fn keeps(&self, slot: u64) -> bool {
+        slot >= self.floor || self.at_the_immutable_tip.contains(&slot)
+    }
+}
+
+/// `None` without a start point: nothing may be pruned then.
+pub(crate) fn keep(candidates: &[Candidate]) -> Option<Keep> {
+    let floor = start_points(candidates).first()?.slot;
+    let slots = |immutable: bool| {
+        candidates
+            .iter()
+            .filter(move |c| c.immutable == immutable)
+            .map(|c| c.slot)
+    };
+    Some(Keep {
+        floor,
+        at_the_immutable_tip: slots(true)
+            .max()
+            .into_iter()
+            .chain(slots(false).min())
+            .collect(),
+    })
+}
+
+/// [`keep`] for the database as it is now, without loading any snapshot (a file
+/// whose tip hash is unknown is ignored).
+pub(crate) fn current_keep(
     database_path: &Path,
     chain_db: &dugite_storage::ChainDB,
     k: u64,
     lsm: bool,
-) -> Option<u64> {
+) -> Option<Keep> {
     let pairing = StorePairing::for_backend(lsm, &database_path.join("utxo-store"));
-    prune_floor(&candidates(
+    keep(&candidates(
         database_path,
         chain_db,
         k,
@@ -339,10 +379,9 @@ pub(crate) fn current_prune_floor(
     ))
 }
 
-/// Remove the ledger snapshots, and the UTxO store snapshots, whose tip is
-/// below `floor` (the slot of the start point a restart would use; see
-/// [`prune_floor`]), except the `keep_newest` newest ledger snapshots and
-/// their store snapshots. Nothing is removed without a floor: until a
+/// Remove the ledger snapshots, and the UTxO store snapshots, that `keep` does not
+/// name (see [`Keep`]), except the `keep_newest` newest ledger snapshots and
+/// their store snapshots. Nothing is removed without a start point: until a
 /// snapshot is final enough to start from, every newer one may become it.
 ///
 /// `keep_newest` is therefore a minimum, not a cap: every snapshot at or
@@ -355,7 +394,8 @@ pub(crate) fn current_prune_floor(
 /// keeping only the floor and the newest N is not such a policy: it deletes
 /// each snapshot before it gets k deep, so the start point never advances.)
 /// The file count at nominal density is about `slot-length / (2 f) + 1`
-/// (mainnet: about 11), each with its UTxO store snapshot. Restarts,
+/// (mainnet: about 11), and up to two at the ImmutableDB tip, each with its UTxO
+/// store snapshot. Restarts,
 /// epoch-boundary and shutdown snapshots, and a chain below nominal density
 /// all add to it; k + 1 is the only hard bound.
 ///
@@ -363,13 +403,13 @@ pub(crate) fn current_prune_floor(
 /// leaves at most a store snapshot without its ledger file, which is not a
 /// start point and is removed by the next prune. `ledger-snapshot.bin`
 /// links to the newest file and is never removed.
-pub(crate) fn prune_snapshots(database_path: &Path, floor: Option<u64>, keep_newest: usize) {
-    let Some(floor) = floor else {
+pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_newest: usize) {
+    let Some(keep) = keep else {
         return;
     };
     let mut kept_slots: Vec<u64> = Vec::new();
     for (i, file) in ledger_snapshot_files(database_path).into_iter().enumerate() {
-        if i < keep_newest || file.slot.is_some_and(|s| s >= floor) {
+        if i < keep_newest || file.slot.is_some_and(|s| keep.keeps(s)) {
             kept_slots.extend(file.slot);
             continue;
         }
@@ -402,7 +442,7 @@ pub(crate) fn prune_snapshots(database_path: &Path, floor: Option<u64>, keep_new
             .or_else(|| name.strip_suffix(dugite_ledger::state::UTXO_SNAPSHOT_STAGING_SUFFIX))
             .unwrap_or(&name);
         let stale = match dugite_ledger::state::parse_utxo_store_snapshot_name(base) {
-            Some(slot) => slot < floor && !kept_slots.contains(&slot),
+            Some(slot) => !keep.keeps(slot) && !kept_slots.contains(&slot),
             // The fixed-name snapshots of an earlier build: a start point
             // with its own store snapshot exists now, so they pair with
             // nothing anyone will use.
@@ -814,6 +854,7 @@ mod tests {
             slot,
             hash: Hash32::from_bytes([slot as u8; 32]),
             depth,
+            immutable: depth == Depth::Immutable,
         }
     }
 
@@ -830,8 +871,8 @@ mod tests {
         ];
         let order: Vec<u64> = start_points(&all).iter().map(|c| c.slot).collect();
         assert_eq!(order, vec![30, 10, 40, 20]);
-        assert_eq!(prune_floor(&all), Some(30));
-        assert_eq!(prune_floor(&[cand(50, Depth::Shallow)]), None);
+        assert_eq!(keep(&all).map(|k| k.floor), Some(30));
+        assert_eq!(keep(&[cand(50, Depth::Shallow)]), None);
         assert!(start_points(&[cand(50, Depth::Shallow)]).is_empty());
     }
 
@@ -846,7 +887,7 @@ mod tests {
     /// at the price of more files), and `keep_newest` only adds
     /// to that.
     ///
-    /// This drives the real `prune_snapshots` / `prune_floor` over a long
+    /// This drives the real `prune_snapshots` / `keep` over a long
     /// timeline (a snapshot every `CADENCE` slots, k-deep meaning `DEPTH`
     /// slots below the tip) with the default `keep_newest = 2`, and checks the
     /// three things that follow: the start point always exists, it keeps
@@ -881,8 +922,9 @@ mod tests {
                         )
                     })
                     .collect();
-                let floor = prune_floor(&cands);
-                prune_snapshots(dir, floor, keep_newest);
+                let keep = keep(&cands);
+                prune_snapshots(dir, keep.as_ref(), keep_newest);
+                let floor = keep.map(|k| k.floor);
                 let files = ledger_snapshot_files(dir);
                 max_files = max_files.max(files.len());
                 if let Some(floor) = floor {
@@ -896,11 +938,60 @@ mod tests {
                     );
                 }
             }
-            let bound = (DEPTH / CADENCE) as usize + 1 + keep_newest;
+            // One more for the oldest snapshot above the ImmutableDB tip, which stands
+            // still here (see [`Keep::at_the_immutable_tip`]).
+            let bound = (DEPTH / CADENCE) as usize + 1 + 1 + keep_newest;
             assert!(
                 max_files <= bound,
                 "keep_newest={keep_newest}: {max_files} files exceed the k-derived bound {bound}"
             );
+        }
+    }
+
+    /// The ImmutableDB tip trails the start point. At every moment there is a snapshot
+    /// at or below it, and that one follows it, for at most two more files.
+    #[test]
+    fn pruning_keeps_a_snapshot_at_or_below_the_immutable_tip() {
+        const CADENCE: u64 = 100;
+        const DEPTH: u64 = 300;
+        const LAG: u64 = 1_050;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        for n in 1..=200u64 {
+            let tip = n * CADENCE;
+            std::fs::write(ledger_snapshot_path(dir, n / 10, tip), b"x").unwrap();
+            let immutable_tip = tip.saturating_sub(LAG);
+            let cands: Vec<Candidate> = ledger_snapshot_files(dir)
+                .into_iter()
+                .map(|f| {
+                    let slot = f.slot.unwrap();
+                    let depth = if tip - slot >= DEPTH {
+                        Depth::KDeep
+                    } else {
+                        Depth::Shallow
+                    };
+                    let immutable = slot <= immutable_tip;
+                    Candidate {
+                        immutable,
+                        ..cand(slot, depth)
+                    }
+                })
+                .collect();
+            prune_snapshots(dir, keep(&cands).as_ref(), 0);
+            let files = ledger_snapshot_files(dir);
+            if immutable_tip >= CADENCE {
+                let below = files
+                    .iter()
+                    .filter_map(|f| f.slot)
+                    .find(|slot| *slot <= immutable_tip)
+                    .unwrap_or_else(|| panic!("tip {tip}: none at or below {immutable_tip}"));
+                assert!(
+                    immutable_tip - below <= LAG,
+                    "tip {tip}: {below} does not follow {immutable_tip}"
+                );
+            }
+            let bound = (DEPTH / CADENCE) as usize + 1 + 2;
+            assert!(files.len() <= bound, "tip {tip}: {files:?}");
         }
     }
 }
