@@ -282,7 +282,8 @@ impl PartialOrd for FeeDensityKey {
 /// Transaction entry in the mempool
 #[derive(Debug, Clone)]
 struct MempoolEntry {
-    tx: Transaction,
+    /// Shared with the snapshots taken while the tx was pooled ([`MempoolSnapshot::txs`]).
+    tx: Arc<Transaction>,
     tx_hash: TransactionHash,
     size_bytes: usize,
     /// The byte dimension of the tx's measure, `txInBlockSize` = `sizeTxF + 4`
@@ -1394,7 +1395,7 @@ impl Mempool {
             order
         };
         for hash in &before {
-            // Cloned so no map shard stays locked while the check runs.
+            // Shared so no map shard stays locked while the check runs.
             let Some(tx) = self.txs.get(hash).map(|entry| entry.tx.clone()) else {
                 continue; // removed already, as the descendant of an invalid tx
             };
@@ -1595,7 +1596,7 @@ impl Mempool {
         // `FiniteDiffTimeMeasure dur` (`Update.hs` L304).
         let validation_nanos = u64::try_from(validation_time.as_nanos()).unwrap_or(u64::MAX);
         let entry = MempoolEntry {
-            tx: tx.clone(),
+            tx: Arc::new(tx.clone()),
             tx_hash,
             size_bytes,
             measure_bytes,
@@ -1756,7 +1757,7 @@ impl Mempool {
     /// more specific reason (`Mined` for block sweep, `Evicted` for
     /// involuntary removal). Cascaded descendant removals always publish
     /// `Evicted` regardless of the direct removal's reason.
-    pub fn remove_tx(&self, tx_hash: &TransactionHash) -> Option<Transaction> {
+    pub fn remove_tx(&self, tx_hash: &TransactionHash) -> Option<Arc<Transaction>> {
         self.remove_tx_inner(tx_hash, true, MempoolRemoveReason::Manual, &mut Vec::new())
     }
 
@@ -1766,7 +1767,7 @@ impl Mempool {
         &self,
         tx_hash: &TransactionHash,
         reason: MempoolRemoveReason,
-    ) -> Option<Transaction> {
+    ) -> Option<Arc<Transaction>> {
         self.remove_tx_inner(tx_hash, true, reason, &mut Vec::new())
     }
 
@@ -1786,7 +1787,7 @@ impl Mempool {
         cascade: bool,
         reason: MempoolRemoveReason,
         left: &mut Vec<TransactionHash>,
-    ) -> Option<Transaction> {
+    ) -> Option<Arc<Transaction>> {
         let (_, entry) = match self.txs.remove(tx_hash) {
             Some(pair) => pair,
             None => {
@@ -2024,7 +2025,7 @@ impl Mempool {
 
     /// Get a transaction by hash
     pub fn get_tx(&self, tx_hash: &TransactionHash) -> Option<Transaction> {
-        self.txs.get(tx_hash).map(|r| r.tx.clone())
+        self.txs.get(tx_hash).map(|r| Transaction::clone(&r.tx))
     }
 
     /// The hashes, oldest first, of the pooled txs whose stored era is not `era`: reads the era
@@ -2043,7 +2044,7 @@ impl Mempool {
     pub fn replace_tx_object(&self, tx: Transaction) -> bool {
         match self.txs.get_mut(&tx.hash) {
             Some(mut entry) if entry.tx.body.inputs == tx.body.inputs => {
-                entry.tx = tx;
+                entry.tx = Arc::new(tx);
                 true
             }
             _ => false,
@@ -2273,7 +2274,7 @@ impl Mempool {
                     break;
                 }
 
-                result.push(entry.tx.clone());
+                result.push(Transaction::clone(&entry.tx));
                 total_ref_scripts = total_ref_scripts.saturating_add(ref_scripts);
                 total_size += entry.measure_bytes;
                 total_ex_mem = total_ex_mem.saturating_add(tx_mem);
@@ -2444,6 +2445,7 @@ impl Mempool {
     fn read_snapshot(&self) -> MempoolSnapshot {
         let ordered = self.tx_hashes_ordered();
         let mut tx_hashes = Vec::with_capacity(ordered.len());
+        let mut txs = Vec::with_capacity(ordered.len());
         let mut total_bytes = 0usize;
         let mut charged_bytes = 0usize;
         for hash in ordered {
@@ -2451,6 +2453,7 @@ impl Mempool {
                 total_bytes = total_bytes.saturating_add(entry.size_bytes);
                 charged_bytes = charged_bytes.saturating_add(entry.measure_bytes);
                 tx_hashes.push(hash);
+                txs.push(Arc::clone(&entry.tx));
             }
         }
         MempoolSnapshot {
@@ -2460,6 +2463,7 @@ impl Mempool {
             capacity_bytes: usize::try_from(self.capacity_measure().bytes).unwrap_or(usize::MAX),
             slot: self.slot.load(Ordering::SeqCst),
             tx_hashes,
+            txs,
         }
     }
 
@@ -2552,7 +2556,7 @@ impl Mempool {
                 if total_size + entry.size_bytes > max_size {
                     continue; // Skip oversized, try smaller txs
                 }
-                result.push(entry.tx.clone());
+                result.push(Transaction::clone(&entry.tx));
                 total_size += entry.size_bytes;
             }
         }
@@ -2642,7 +2646,7 @@ impl Mempool {
         self.order_tombstones.write().clear();
         for hash in &order {
             if let Some((_, entry)) = self.txs.remove(hash) {
-                txs.push(entry.tx);
+                txs.push(Arc::unwrap_or_clone(entry.tx));
                 // Issue #672 M0.2: each drained tx is involuntarily removed
                 // (rollback handling); subscribers see Evicted. Callers that
                 // re-admit the drained txs will subsequently observe Added.
@@ -2765,6 +2769,8 @@ pub struct MempoolSnapshot {
     /// Haskell's `snapshotSlotNo`: the slot the pool judged its txs at.
     pub slot: u64,
     pub tx_hashes: Vec<TransactionHash>,
+    /// The transactions of `tx_hashes`, in the same order, shared with the pool.
+    pub txs: Vec<Arc<Transaction>>,
 }
 
 /// Implement `MempoolProvider` from `dugite-primitives` for the concrete `Mempool`.
@@ -2858,6 +2864,7 @@ impl dugite_primitives::mempool::MempoolProvider for Mempool {
             capacity_bytes: snap.capacity_bytes,
             slot: snap.slot,
             tx_hashes: snap.tx_hashes,
+            txs: snap.txs,
         }
     }
 }

@@ -198,3 +198,51 @@ async fn a_waiting_client_gets_one_answer_per_sync_when_the_sync_ends() {
     }
     client.monitor_done().await.unwrap();
 }
+
+/// `MsgNextTx` walks the acquired snapshot: a tx that has been mined, dropped with its parent or
+/// decoded again for a new era since is served as it was, in order, and the client's snapshot is
+/// all that keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn next_tx_serves_the_txs_that_left_the_pool_after_the_acquire() {
+    let mempool = Arc::new(Mempool::new(MempoolConfig::default()));
+    let mut sent = Vec::new();
+    for id in 1..=3 {
+        let (hash, mut tx) = tx(id, 30, 10);
+        tx.era = Era::Babbage;
+        tx.raw_cbor = Some(vec![id; 40]);
+        sent.push((hash, tx.raw_cbor.clone().unwrap()));
+        mempool
+            .add_tx_measured(hash, tx, 200, 0, TxOrigin::Local)
+            .unwrap();
+    }
+    let (mut client, _dir) = start(Arc::clone(&mempool)).await;
+    client.monitor_acquire().await.unwrap();
+
+    let gone = mempool.remove_tx(&sent[0].0).expect("pooled");
+    mempool.remove_tx(&sent[1].0).expect("pooled");
+    let mut decoded_again = mempool.get_tx(&sent[2].0).expect("pooled");
+    decoded_again.era = Era::Conway;
+    decoded_again.raw_cbor = Some(vec![9; 40]);
+    assert!(mempool.replace_tx_object(decoded_again));
+    assert_eq!(mempool.len(), 1);
+    assert_eq!(Arc::strong_count(&gone), 2, "this test and the snapshot");
+
+    for (hash, cbor) in &sent {
+        assert!(client.monitor_has_tx(hash.as_bytes()).await.unwrap());
+        let (_, served) = client.monitor_next_tx().await.unwrap().expect("a tx");
+        assert_eq!(&served, cbor);
+    }
+    assert!(client.monitor_next_tx().await.unwrap().is_none());
+    assert!(
+        client.monitor_next_tx().await.unwrap().is_none(),
+        "stays at the end"
+    );
+
+    client.monitor_release().await.unwrap();
+    client.monitor_acquire().await.unwrap();
+    assert_eq!(Arc::strong_count(&gone), 1, "nobody keeps the old snapshot");
+    let (_, served) = client.monitor_next_tx().await.unwrap().expect("a tx");
+    assert_eq!(served, [9; 40], "the pool's present object");
+    assert!(client.monitor_next_tx().await.unwrap().is_none());
+    client.monitor_done().await.unwrap();
+}
