@@ -12,11 +12,9 @@
 # reviewed diff, not an inline regex edit.
 #
 # What counts as an "error-class line" comes from the SHARED
-# LOG_ERROR_PATTERN in .claude/skills/devnet-validate/scripts/lib/
-# log-level-counts.sh — level-token matching, never the substring "error"
-# (the #916 rule). Sourcing the same file analyze-evidence.sh and
-# generate-release-report.sh use means the three can never disagree on the
-# classification; test-expect-log-errors.sh pins that agreement.
+# LOG_ERROR_PATTERN in lib/log-level-counts.sh — level-token matching, never the
+# substring "error" (the #916 rule). test-expect-log-errors.sh pins that this
+# pattern and the devnet-validate skill's copy agree.
 #
 # Windows are LINE MARKS, not timestamps: dugite and cardano-node stamp log
 # lines in different formats, so "since" is expressed as "lines appended
@@ -38,8 +36,8 @@
 #       the wrong thing; either way, loudly.
 
 _ELE_LIB_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# shellcheck source=../../../.claude/skills/devnet-validate/scripts/lib/log-level-counts.sh
-. "$_ELE_LIB_DIR/../../../.claude/skills/devnet-validate/scripts/lib/log-level-counts.sh"
+# shellcheck source=log-level-counts.sh
+. "$_ELE_LIB_DIR/log-level-counts.sh"
 
 log_mark() {
     local log="$1"

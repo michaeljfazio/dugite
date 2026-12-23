@@ -40,3 +40,7 @@ def test_fork_depth_verdict() -> None:
 
 def test_tx_load_verdict() -> None:
     assert run_self_test("test-tx-load.sh").count("ALL PASS") == 1
+
+
+def test_expect_log_errors_and_sourced_files() -> None:
+    assert run_self_test("test-expect-log-errors.sh").count("PASS: expect-log-errors") == 1
