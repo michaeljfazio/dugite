@@ -180,6 +180,13 @@ fn unpinnable(query: &str, at: &UtxoViewPoint) -> QueryResult {
 /// forging. The cap rejects queries that would exceed this limit, matching the
 /// defensive behaviour of Haskell cardano-node which gates access by permissions.
 ///
+/// cardano-node has no such limit and answers the whole set, so this is a deliberate
+/// difference. LocalStateQuery has no message for a refusal: the error below ends the
+/// query server, the local connection closes, and the client (cardano-cli) reports only
+/// `BearerClosed`. The node logs the reason as a warning when it closes the connection.
+/// The count is known only after the whole set has been collected, so a refusal takes
+/// as long as the collection (seconds on a set of millions).
+///
 /// 500,000 entries × ~200 bytes CBOR ≈ 100 MB — large but bounded.
 /// Operators running indexers that need the full UTxO should use a dedicated
 /// db-sync instance or the Mithril snapshot protocol instead.
