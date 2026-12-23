@@ -190,6 +190,15 @@ impl<'a> Gen<'a> {
         n.min(cap)
     }
 
+    pub fn nonce(&mut self) -> dugite_primitives::nonce::Nonce {
+        use dugite_primitives::nonce::Nonce;
+        match self.choice(4) {
+            0 => Nonce::Neutral,
+            1 => Nonce::Hash(Hash32::ZERO),
+            _ => Nonce::Hash(self.hash32()),
+        }
+    }
+
     pub fn hash32(&mut self) -> Hash32 {
         let mut bytes = [0u8; 32];
         for b in bytes.iter_mut() {
@@ -592,7 +601,7 @@ impl<'a> Gen<'a> {
             d: has_d_entropy
                 .then(|| opt!(self, self.unit_interval()))
                 .flatten(),
-            extra_entropy: has_d_entropy.then(|| opt!(self, self.hash32())).flatten(),
+            extra_entropy: has_d_entropy.then(|| opt!(self, self.nonce())).flatten(),
             // protocol_version is ONE wire key carrying [major, minor], so the
             // two halves must be present or absent together — a lone major
             // cannot be represented and would be a false positive.

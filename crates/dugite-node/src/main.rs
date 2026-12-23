@@ -3378,7 +3378,10 @@ mod dump_snapshot_ledger_tests {
         let node_config = devnet_config(dir.path());
         let DumpLedger { ledger, .. } = dump_snapshot_ledger(&node_config, dir.path()).unwrap();
 
-        assert_eq!(ledger.consensus.extra_entropy.to_hex(), NONCE);
+        assert_eq!(
+            ledger.consensus.extra_entropy.hash().map(|h| h.to_hex()),
+            Some(NONCE.to_string())
+        );
         assert_eq!(ledger.certs.pool_params.len(), 2, "genesis pools");
         assert_eq!(ledger.certs.delegations.len(), 20, "genesis delegations");
         assert_eq!(

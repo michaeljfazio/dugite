@@ -117,15 +117,15 @@ fn ppu_entries(ppu: &ProtocolParamUpdate, key_set: PpuKeySet) -> Vec<(u64, Vec<u
         }
         if let Some(ref v) = ppu.extra_entropy {
             // Shelley `Nonce`: [0] = NeutralNonce, [1, bstr32] = Nonce(h).
-            // `Some(ZERO)` is the explicit neutral nonce, not "absent".
+            // `Some(Neutral)` is the explicit neutral nonce, not "absent".
             let mut buf = Vec::new();
-            if *v == dugite_primitives::hash::Hash32::ZERO {
-                buf.extend(encode_array_header(1));
-                buf.extend(encode_uint(0));
-            } else {
+            if let Some(hash) = v.hash() {
                 buf.extend(encode_array_header(2));
                 buf.extend(encode_uint(1));
-                buf.extend(encode_bytes(v.as_bytes()));
+                buf.extend(encode_bytes(hash.as_bytes()));
+            } else {
+                buf.extend(encode_array_header(1));
+                buf.extend(encode_uint(0));
             }
             entries.push((13, buf));
         }
@@ -1051,7 +1051,9 @@ mod tests {
             rho: Some(rat(3, 1000)),
             tau: Some(rat(1, 5)),
             d: Some(rat(1, 2)),
-            extra_entropy: Some(dugite_primitives::hash::Hash::from_bytes([0x5a; 32])),
+            extra_entropy: Some(dugite_primitives::nonce::Nonce::Hash(
+                dugite_primitives::hash::Hash::from_bytes([0x5a; 32]),
+            )),
             protocol_version_major: Some(8),
             protocol_version_minor: Some(1),
             min_utxo_value: Some(Lovelace(1_000_000)),
@@ -1103,7 +1105,9 @@ mod tests {
             rho: Some(rat(3, 1000)),
             tau: Some(rat(1, 5)),
             d: Some(rat(1, 2)),
-            extra_entropy: Some(dugite_primitives::hash::Hash::from_bytes([0x5a; 32])),
+            extra_entropy: Some(dugite_primitives::nonce::Nonce::Hash(
+                dugite_primitives::hash::Hash::from_bytes([0x5a; 32]),
+            )),
             protocol_version_major: Some(8),
             protocol_version_minor: Some(1),
             min_pool_cost: Some(Lovelace(170_000_000)),

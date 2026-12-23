@@ -204,10 +204,10 @@ pub struct LedgerStateSnapshot {
     pub lab_nonce: Hash32,
     /// Snapshot of lab_nonce at epoch boundary.
     pub last_epoch_block_nonce: Hash32,
-    /// Active extra entropy (Shelley `ppExtraEntropy`); ZERO = NeutralNonce.
+    /// Active extra entropy (Shelley `ppExtraEntropy`).
     /// New field — SNAPSHOT_VERSION bumped so pre-existing snapshots are
     /// rejected (bincode is positional; old data cannot supply this field).
-    pub extra_entropy: Hash32,
+    pub extra_entropy: dugite_primitives::nonce::Nonce,
     /// Randomness stabilisation window: ceiling(4k/f).
     pub randomness_stabilisation_window: u64,
     /// Stability window: ceiling(3k/f).
@@ -1883,9 +1883,13 @@ mod tests {
             previous_epoch_nonce, "previous_epoch_nonce";
             lab_nonce, "lab_nonce";
             last_epoch_block_nonce, "last_epoch_block_nonce";
-            extra_entropy, "extra_entropy";
             genesis_hash, "genesis_hash";
             rolling_nonce, "rolling_nonce";
+        );
+        assert_ne!(
+            *extra_entropy,
+            Default::default(),
+            "extra_entropy is neutral"
         );
         assert!(*ptr_stake_excluded, "ptr_stake_excluded is at its default");
 

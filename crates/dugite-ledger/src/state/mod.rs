@@ -1710,7 +1710,7 @@ impl LedgerState {
                 previous_epoch_nonce: Hash32::ZERO,
                 lab_nonce: Hash32::ZERO,
                 last_epoch_block_nonce: Hash32::ZERO,
-                extra_entropy: Hash32::ZERO,
+                extra_entropy: dugite_primitives::nonce::Nonce::Neutral,
                 rolling_nonce: Hash32::ZERO,
                 first_block_hash_of_epoch: None,
                 prev_epoch_first_block_hash: None,
@@ -2316,7 +2316,7 @@ impl LedgerState {
                 last_epoch_block_nonce: hs.praos_state.last_epoch_block_nonce,
                 // Haskell snapshots are imported for current-era (Conway) state
                 // where ppExtraEntropy was removed → always NeutralNonce.
-                extra_entropy: Hash32::ZERO,
+                extra_entropy: dugite_primitives::nonce::Nonce::Neutral,
                 rolling_nonce: Hash32::ZERO,
                 first_block_hash_of_epoch: None,
                 prev_epoch_first_block_hash: None,
@@ -3358,7 +3358,10 @@ impl LedgerState {
     /// [`crate::validation::ppup::voted_future_pparams`], issue #784, sticky)
     /// without mutating state. Returns the current (sticky) value for the
     /// same epoch, anything further out, or when no proposal changes it.
-    pub fn forecast_extra_entropy_for_epoch(&self, target_epoch: u64) -> Hash32 {
+    pub fn forecast_extra_entropy_for_epoch(
+        &self,
+        target_epoch: u64,
+    ) -> dugite_primitives::nonce::Nonce {
         let current = self.consensus.extra_entropy;
         if target_epoch != self.epoch.0.saturating_add(1) {
             return current;

@@ -11,6 +11,7 @@ pub mod mempool;
 mod nested;
 pub use nested::grow;
 pub mod network;
+pub mod nonce;
 pub mod protocol_params;
 pub mod redeemer_order;
 pub mod stake;

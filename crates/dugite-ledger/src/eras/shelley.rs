@@ -872,7 +872,7 @@ impl EraRules for ShelleyRules {
                 // ppExtraEntropy is consumed only by the epoch-nonce TICKN, so
                 // it lives in the consensus sub-state rather than
                 // ProtocolParameters. Sticky: only an update that carries the
-                // field changes it (Some(ZERO) explicitly resets to neutral).
+                // field changes it (`Some(Neutral)` explicitly resets it).
                 if let Some(extra) = winner.extra_entropy {
                     consensus.extra_entropy = extra;
                 }
@@ -959,7 +959,7 @@ impl EraRules for ShelleyRules {
             ),
             evolving = %consensus.evolving_nonce.to_hex(),
             frozen = %(consensus.candidate_nonce != consensus.evolving_nonce),
-            extra_entropy = %consensus.extra_entropy.to_hex(),
+            extra_entropy = ?consensus.extra_entropy,
             "TICKN epoch nonce computed"
         );
 
@@ -1461,7 +1461,7 @@ mod tests {
             previous_epoch_nonce: Hash32::ZERO,
             lab_nonce: Hash32::ZERO,
             last_epoch_block_nonce: Hash32::ZERO,
-            extra_entropy: Hash32::ZERO,
+            extra_entropy: dugite_primitives::nonce::Nonce::Neutral,
             rolling_nonce: Hash32::ZERO,
             first_block_hash_of_epoch: None,
             prev_epoch_first_block_hash: None,
