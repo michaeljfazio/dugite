@@ -142,13 +142,15 @@ pub(crate) fn handle_drep_state(
 ) -> QueryResult {
     debug!("Query: GetDRepState");
     // `queryDRepState nes creds | null creds = <every DRep>` — explicit guard,
-    // so an empty set means everything.
-    let filter_creds = match filter_arg(
+    // so an empty set means everything. The set is read with `fromCBOR`
+    // (ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L861).
+    let filter_creds = match filter::filter_arg_binary(
         decoder,
         "GetDRepState",
         SetArgShape::Required,
         OnEmptySet::AllItems,
         read_credential,
+        super::encoding::cmp_ledger_credential,
     ) {
         Ok(f) => f,
         Err(e) => return *e,
@@ -231,6 +233,7 @@ pub(crate) fn handle_committee_state(
         filter::filter_arg_binary(
             decoder,
             name,
+            SetArgShape::Required,
             OnEmptySet::AllItems,
             read_credential,
             |a, b| super::encoding::cmp_ledger_credential_parts(a.0, &a.1, b.0, &b.1),
