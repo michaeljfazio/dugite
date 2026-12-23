@@ -75,7 +75,8 @@ Design spec: `docs/superpowers/specs/2026-05-16-local-testnet-design.md`
 
 This round runs one oracle only, the cardano-node 11.2.4 release copy in
 `LD_GENESIS_ORACLE_DIR` (default `$HOME/.cache/dugite-oracle/cardano-node-11.2.4`,
-with `SHA256-ALL.txt` and `bin/`). The script pins the manifest's SHA-256. Set
+with `SHA256-ALL.txt` and `bin/`). The script pins the manifest's SHA-256. The pinned hash is that of the macOS arm64
+(Apple silicon) copy. Set
 the devnet up with the same binaries:
 
 ```bash
