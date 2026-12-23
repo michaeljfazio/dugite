@@ -1,5 +1,7 @@
 //! Tier 1: Query tests — requires a running synced node.
-//! Run with: DUGITE_INTEGRATION_SOCKET=./node.sock cargo test -p dugite-integration-tests -- tier1
+//! Run with (2 is the magic of the node's network, here preview):
+//!   DUGITE_INTEGRATION_SOCKET=./node.sock CARDANO_NODE_NETWORK_ID=2 \
+//!   cargo test -p dugite-integration-tests -- tier1
 
 use dugite_integration_tests::helpers::cli::{integration_socket, run_cli, run_cli_ok};
 use serde_json::Value;

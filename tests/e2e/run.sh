@@ -62,6 +62,8 @@ fi
 # Step 3: Check/configure node socket
 SOCKET="${DUGITE_INTEGRATION_SOCKET:-$PROJECT_ROOT/node.sock}"
 export DUGITE_INTEGRATION_SOCKET="$SOCKET"
+# The network of that node, for every dugite-cli call: preview, as the default config below.
+export CARDANO_NODE_NETWORK_ID="${CARDANO_NODE_NETWORK_ID:-2}"
 
 NODE_PID=""
 if ! "$DUGITE_CLI_PATH" query tip --socket-path "$SOCKET" &>/dev/null; then

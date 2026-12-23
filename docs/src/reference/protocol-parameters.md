@@ -14,6 +14,7 @@ always query a node for truth.
 ```bash
 dugite-cli query protocol-parameters \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --out-file protocol-params.json
 ```
 
