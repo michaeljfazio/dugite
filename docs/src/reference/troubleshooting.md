@@ -407,6 +407,48 @@ Related messages that do **not** quarantine (delete the snapshot by hand if they
 recur): `Snapshot is missing the DUGT framing header`, `Snapshot checksum
 mismatch — file may be corrupted`.
 
+### Ledger replayed from genesis on startup
+
+**Log:**
+
+```
+The ledger is replayed from genesis over the stored blocks: … Not used: <file> (<reason>); …
+```
+
+No ledger snapshot on disk can be used. The line names each one with its reason,
+most often `it has no UTxO store snapshot saved at its tip`: what the UTxO store
+holds cannot be placed on the chain then, so the store is wiped and computed again.
+Those ledger snapshots are renamed to `<name>.bin.v<NN>-unreadable`, not deleted.
+Blocks are not lost, and nothing is downloaded again.
+
+**What to do:** nothing, but it can take long. A replay that is interrupted goes on
+from the snapshots it saves. `dugite-node mithril-import` is faster.
+
+**Removing the store by hand:** in this version it is safe to remove the whole
+`utxo-store/` alone. A ledger snapshot that needs it is set aside; one that
+carries its own UTxOs is used, and the store is rebuilt from it. In **v2.8.0** it is not
+safe: that release can use an old ledger snapshot over an empty or half-filled store
+and end with a wrong UTxO set. There, always move `utxo-store/` and every
+`ledger-snapshot*` file away together. That is right in every version; it costs
+a replay from genesis.
+
+### The start stops: a file or folder of the database cannot be read
+
+**Log:**
+
+```
+The start stops: cannot read <file>: … The UTxO store was not wiped, and no ledger snapshot was set aside.
+```
+
+The path is the database folder, or the file that says at which block a snapshot
+of the UTxO store was saved. If it cannot be read, the node does not know which
+ledger snapshot to start from. It does not guess, because the way on would be to
+wipe the store.
+
+**What to do:** check the disk and the permissions of that path, or raise the limit
+on open files (`ulimit -n`) if the message says so, and restart. Do not delete the
+store.
+
 ### Database corruption (last resort)
 
 If none of the targeted recoveries above apply, delete the database and resync:

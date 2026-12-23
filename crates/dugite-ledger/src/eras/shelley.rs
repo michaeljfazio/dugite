@@ -162,8 +162,9 @@ fn recompute_shelley_initial_reserves(
         "Byron->Shelley reserves init: sumCoinUTxO(liveByronUTxO)={utxo_sum} exceeds \
          maxLovelaceSupply={max_lovelace_supply} (redeem_sum={redeem_sum} redeem_count={redeem_count} \
          scan_count={scan_count}). The UTxO set is corrupt — a from-genesis replay almost certainly \
-         ran on top of a stale on-disk UTxO store. Wipe `<database-path>/utxo-store` (or the whole \
-         database) and restart so the replay rebuilds the UTxO set from an empty store.",
+         ran on top of a stale on-disk UTxO store. Stop the node, move `utxo-store` and every \
+         `ledger-snapshot*` file out of the database directory, all of them together, and \
+         restart: the ledger is then computed again from the stored blocks.",
     );
     let new_reserves = max_lovelace_supply.saturating_sub(utxo_sum);
     let old_reserves = epochs.reserves.0;

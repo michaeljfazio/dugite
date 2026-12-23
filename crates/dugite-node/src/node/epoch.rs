@@ -467,8 +467,9 @@ pub(crate) fn link_latest_snapshot(
 /// `ledger-snapshot.bin` at it. Synchronous: for the replay paths, which
 /// hold the ledger and have no snapshot worker. Nothing is pruned.
 ///
-/// When the store snapshot fails, nothing is written, and the store's failure
-/// has stopped the node (see [`Node::halt_on_store_failure`]).
+/// When the store snapshot fails, nothing is written, and a failure of the
+/// store has stopped the node (see [`Node::halt_on_store_failure`]). A store
+/// that is not paired is refused without stopping it.
 pub(crate) fn save_snapshot_files(
     ls: &mut dugite_ledger::LedgerState,
     database_path: &std::path::Path,
@@ -677,7 +678,7 @@ impl Node {
             // apply_block_with_delta.
             if let Err(e) = tokio::task::block_in_place(|| ls.save_utxo_snapshot()) {
                 // No ledger snapshot without the store snapshot it pairs
-                // with. The store's failure has already halted the node.
+                // with. A failure of the store has already halted the node.
                 error!("No ledger snapshot saved: {e}");
                 self.metrics.inc_utxo_flush_failed();
                 return SnapshotEnqueue::Closed;

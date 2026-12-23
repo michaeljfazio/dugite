@@ -1056,10 +1056,12 @@ impl LedgerState {
     /// slot replaces the old one atomically. Requires mutable access because
     /// `LsmTree::save_snapshot` is `&mut self`.
     ///
-    /// Nothing is saved while the store is not known to be at the ledger tip
-    /// (see [`crate::utxo::UtxoSet::store_is_paired`]): a label is a claim
-    /// that the store holds the UTxO set at that tip, and a later start or
-    /// rollback trusts it.
+    /// A store that is not known to be at the ledger tip (see
+    /// [`crate::utxo::UtxoSet::store_is_paired`]) is an error, and nothing is
+    /// saved: a label is a claim that the store holds the UTxO set at that
+    /// tip, and a later start or rollback trusts it. The node pairs the store
+    /// before it applies or saves anything, so no regular save meets this.
+    /// The store itself has not failed and stays usable.
     ///
     /// On an error no ledger snapshot may be written either, and the store
     /// takes no further use (see [`crate::utxo_store::UtxoStore`]).
@@ -1074,14 +1076,10 @@ impl LedgerState {
             LedgerError::EpochTransition(format!("Failed to save UTxO store snapshot: {e}"))
         };
         if !paired {
-            // Still make the store durable: callers rely on this flush.
-            store.flush().map_err(err)?;
-            info!(
-                ledger_tip = %label,
-                "UTxO store flushed but no snapshot saved: the store is not known to \
-                 hold the UTxO set at the ledger tip"
-            );
-            return Ok(());
+            return Err(LedgerError::EpochTransition(format!(
+                "Failed to save UTxO store snapshot: the store is not known to hold the UTxO \
+                 set at the ledger tip ({label})"
+            )));
         }
         store.save_snapshot_labeled(&name, &label).map_err(err)?;
         debug!("UTxO store snapshot {name} saved ({} entries)", store.len());
@@ -1094,8 +1092,8 @@ impl LedgerState {
     /// The live store is never at the loaded ledger snapshot after a crash
     /// (SIGKILL, OOM, power loss, a fatal-exit path). Its WAL is replayed on
     /// open, and memtable flushes land between snapshots, so it holds every
-    /// block applied up to the crash. `ApplyOnly` tolerates that. A
-    /// validating replay does not: the inputs a replayed block spends are
+    /// block applied up to the crash. A validating replay does not
+    /// tolerate that: the inputs a replayed block spends are
     /// already gone, so an honest block fails `BadInputsUTxO`. Haskell's
     /// LedgerDB never reads live tables at startup; it restores them from the
     /// snapshot that pairs with the ledger state.
@@ -1103,7 +1101,7 @@ impl LedgerState {
     /// On `Restored` the store is marked paired and its address index is
     /// rebuilt (the restore empties it). On `DrainedAtTip` it keeps the paired
     /// mark the drain gave it. Otherwise the store is left alone, marked
-    /// unpaired, and the caller must not validate against it.
+    /// unpaired, and must not be used under this ledger.
     pub fn restore_utxo_store_to_ledger_snapshot(
         &mut self,
     ) -> Result<UtxoStoreRestore, LedgerError> {
@@ -1232,8 +1230,9 @@ impl LedgerState {
             return Err(LedgerError::UtxoError(format!(
                 "refusing to drain {} inline UTxOs into a UTxO store that already holds \
                  entries: the two sets would be merged and the store's stale entries would \
-                 become phantom outputs. The store must be empty: delete `utxo-store`, or \
-                 delete the database and re-import via `dugite-node mithril-import`",
+                 become phantom outputs. The store must be empty: move the whole `utxo-store` \
+                 directory away and restart. Leave the ledger snapshots: the one in use \
+                 holds its own UTxOs, and the store is rebuilt from it",
                 self.utxo.utxo_set.len()
             )));
         }
@@ -1968,44 +1967,63 @@ pub fn parse_utxo_snapshot_label(
     Some(Some((slot, hash)))
 }
 
-/// The tip of the store snapshot named for `slot`, when it exists and its
-/// label names a tip at that slot. Read from the snapshot metadata on disk,
-/// so it works before the store is opened. `store_dir` is the store's
-/// directory (`utxo-store`).
+/// The metadata of a UTxO store snapshot could not be read. Whether the
+/// snapshot exists is unknown, so this is not "there is none".
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("cannot read {}: {error}", path.display())]
+pub struct UnreadableStoreSnapshot {
+    pub path: std::path::PathBuf,
+    pub error: String,
+    /// No file handle was left.
+    pub out_of_file_handles: bool,
+}
+
+/// The tip of the store snapshot named for `slot`; `None` when it does not
+/// exist or its label names no tip at that slot. Read from the snapshot
+/// metadata on disk, so it works before the store is opened. `store_dir` is
+/// the store's directory (`utxo-store`).
 pub fn utxo_store_snapshot_tip(
     store_dir: &std::path::Path,
     slot: u64,
-) -> Option<(u64, dugite_primitives::hash::Hash32)> {
-    let label = dugite_lsm::read_snapshot_label(store_dir, &utxo_store_snapshot_name(slot)).ok()?;
-    parse_utxo_snapshot_label(&label)
-        .flatten()
-        .filter(|(s, _)| *s == slot)
+) -> Result<Option<(u64, dugite_primitives::hash::Hash32)>, UnreadableStoreSnapshot> {
+    let label = utxo_store_snapshot_label(store_dir, &utxo_store_snapshot_name(slot))?;
+    Ok(label
+        .and_then(|label| parse_utxo_snapshot_label(&label).flatten())
+        .filter(|(s, _)| *s == slot))
 }
 
 /// The label of the store snapshot `name`, read from its metadata on disk
 /// without opening the store. `None` when there is no such complete
 /// snapshot. `store_dir` is the store's directory (`utxo-store`).
-pub fn utxo_store_snapshot_label(store_dir: &std::path::Path, name: &str) -> Option<String> {
-    dugite_lsm::read_snapshot_label(store_dir, name).ok()
+pub fn utxo_store_snapshot_label(
+    store_dir: &std::path::Path,
+    name: &str,
+) -> Result<Option<String>, UnreadableStoreSnapshot> {
+    dugite_lsm::find_snapshot_label(store_dir, name).map_err(|e| UnreadableStoreSnapshot {
+        path: dugite_lsm::snapshot_metadata_path(store_dir, name),
+        error: e.to_string(),
+        out_of_file_handles: dugite_lsm::is_out_of_file_handles(&e),
+    })
 }
 
 /// The tips of every store snapshot named by slot that carries one, newest
-/// first. `store_dir` is the store's directory (`utxo-store`).
+/// first. `store_dir` is the store's directory (`utxo-store`). What cannot be
+/// read is left out: decide nothing destructive on this list.
 pub fn utxo_store_pair_tips(
     store_dir: &std::path::Path,
 ) -> Vec<(u64, dugite_primitives::hash::Hash32)> {
     let mut tips: Vec<_> = dugite_lsm::list_snapshots(store_dir)
         .iter()
         .filter_map(|name| parse_utxo_store_snapshot_name(name))
-        .filter_map(|slot| utxo_store_snapshot_tip(store_dir, slot))
+        .filter_map(|slot| utxo_store_snapshot_tip(store_dir, slot).ok().flatten())
         .collect();
     tips.sort_by_key(|t| std::cmp::Reverse(t.0));
     tips
 }
 
 /// Whether the store at `store_dir` has any snapshot labelled with the
-/// ledger tip it was saved at. A store without one (written before labels
-/// existed, or deleted) cannot pair with a ledger snapshot.
+/// ledger tip it was saved at. A store without one cannot pair with a ledger
+/// snapshot. See [`utxo_store_pair_tips`] for what cannot be read.
 pub fn utxo_store_has_labelled_snapshot(store_dir: &std::path::Path) -> bool {
     !utxo_store_pair_tips(store_dir).is_empty()
 }
@@ -2014,23 +2032,36 @@ pub fn utxo_store_has_labelled_snapshot(store_dir: &std::path::Path) -> bool {
 /// names ([`LEGACY_UTXO_SNAPSHOT`], [`LEGACY_UTXO_SNAPSHOT_PREV`]) to the
 /// name for their tip's slot, so they pair with their ledger snapshots. An
 /// unlabelled one is left alone. Returns how many were renamed. Safe to
-/// repeat after a crash: each rename is whole.
+/// repeat after a crash: each rename is whole. When a label cannot be read
+/// nothing is renamed.
 pub fn migrate_legacy_utxo_store_snapshots(
     store_dir: &std::path::Path,
-) -> Result<usize, dugite_lsm::Error> {
-    let mut renamed = 0;
+) -> Result<usize, LegacySnapshotError> {
+    let mut renames = Vec::new();
     // The older one first, so the newer one wins if both name one slot.
     for legacy in [LEGACY_UTXO_SNAPSHOT_PREV, LEGACY_UTXO_SNAPSHOT] {
-        let Ok(label) = dugite_lsm::read_snapshot_label(store_dir, legacy) else {
+        let Some(label) = utxo_store_snapshot_label(store_dir, legacy)? else {
             continue;
         };
         let Some(Some((slot, _))) = parse_utxo_snapshot_label(&label) else {
             continue;
         };
-        dugite_lsm::rename_snapshot(store_dir, legacy, &utxo_store_snapshot_name(slot))?;
-        renamed += 1;
+        renames.push((legacy, utxo_store_snapshot_name(slot)));
     }
-    Ok(renamed)
+    for (legacy, name) in &renames {
+        dugite_lsm::rename_snapshot(store_dir, legacy, name)?;
+    }
+    Ok(renames.len())
+}
+
+/// Why [`migrate_legacy_utxo_store_snapshots`] failed.
+#[derive(Debug, thiserror::Error)]
+pub enum LegacySnapshotError {
+    /// A label could not be read. Nothing was renamed.
+    #[error(transparent)]
+    Unreadable(#[from] UnreadableStoreSnapshot),
+    #[error(transparent)]
+    Rename(#[from] dugite_lsm::Error),
 }
 
 impl crate::utxo_store::UtxoStore {
@@ -2040,8 +2071,7 @@ impl crate::utxo_store::UtxoStore {
         utxo_store_pair_tips(self.path())
     }
 
-    /// Whether any snapshot of this store carries a tip label. A store
-    /// without one was written before labels existed.
+    /// Whether any snapshot of this store carries a tip label.
     pub fn has_labelled_snapshot(&self) -> bool {
         utxo_store_has_labelled_snapshot(self.path())
     }
