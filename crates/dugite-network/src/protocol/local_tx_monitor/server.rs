@@ -23,6 +23,9 @@ const TAG_REPLY_HAS_TX: u64 = 8;
 const TAG_GET_SIZES: u64 = 9;
 const TAG_REPLY_GET_SIZES: u64 = 10;
 
+/// How often a client's `MsgAwaitAcquire` looks for a change of the mempool.
+const AWAIT_POLL: Duration = Duration::from_millis(50);
+
 /// Snapshot of mempool state at a point in time.
 struct MonitorSnapshot {
     /// Transaction hashes in the snapshot.
@@ -38,9 +41,7 @@ struct MonitorSnapshot {
     capacity_bytes: usize,
     /// Index of next tx to yield for MsgNextTx.
     next_tx_index: usize,
-    /// Slot number when snapshot was taken.
-    /// Slot when snapshot was taken (used in MsgAcquired response).
-    #[allow(dead_code)]
+    /// The slot of the snapshot, as `MsgAcquired` gave it.
     slot: u64,
 }
 
@@ -76,25 +77,34 @@ impl LocalTxMonitorServer {
                     return Ok(());
                 }
                 TAG_ACQUIRE => {
-                    // TAG_ACQUIRE serves two purposes depending on state:
-                    //   StIdle    → MsgAcquire: capture a new snapshot immediately.
-                    //   StAcquired → MsgAwaitAcquire (C6 fix): Haskell blocks until the
-                    //     mempool changes (new tx added / tx removed). Without this guard,
-                    //     a malicious client can spam MsgAwaitAcquire in a tight loop,
-                    //     calling mempool.snapshot() at mux speed and driving lock contention.
-                    //
-                    // Because MempoolProvider does not expose a generation counter or an
-                    // async notification channel, we apply a minimum rate-limit sleep of 50 ms
-                    // when in StAcquired state before capturing the new snapshot. This caps
-                    // the rate at 20 snapshots/second per connection — adequate for honest
-                    // monitoring clients and safe against adversarial busy-polling.
-                    if snapshot.is_some() {
-                        // StAcquired → MsgAwaitAcquire: rate-limit before re-snapshot.
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-
-                    let snap = mempool.snapshot();
-                    let slot = current_slot();
+                    // The same tag is MsgAcquire in StIdle and MsgAwaitAcquire in
+                    // StAcquired. The second is answered only once the mempool is
+                    // no longer the one the client has: `check (not (snapshot
+                    // `isSameSnapshot` snapshot'))`, the same txs and the same
+                    // slot (ouroboros-consensus 5.5.0.0
+                    // `MiniProtocol/LocalTxMonitor/Server.hs` L89-98, L104-110).
+                    // The mempool has no way to wait for a change, so look for one
+                    // every `AWAIT_POLL`. If the client goes, the connection ends
+                    // this task.
+                    let (snap, slot) = loop {
+                        if snapshot.is_some() {
+                            tokio::time::sleep(AWAIT_POLL).await;
+                        }
+                        let slot = current_slot();
+                        let snap = mempool.snapshot();
+                        let same = snapshot.as_ref().is_some_and(|had: &MonitorSnapshot| {
+                            had.slot == slot
+                                && had.tx_hashes.len() == snap.tx_hashes.len()
+                                && had
+                                    .tx_hashes
+                                    .iter()
+                                    .zip(&snap.tx_hashes)
+                                    .all(|(had, now)| had.as_slice() == now.as_ref() as &[u8])
+                        });
+                        if !same {
+                            break (snap, slot);
+                        }
+                    };
 
                     // Convert tx hashes to [u8; 32] arrays
                     let tx_hashes: Vec<[u8; 32]> = snap
@@ -328,10 +338,12 @@ mod tests {
     const MOCK_BYTES_PER_CAP_UNIT: usize = 1000;
     const MOCK_CAP_BYTES_EXTRA: usize = 7;
 
+    type MockTxs = Arc<std::sync::Mutex<HashMap<[u8; 32], (Vec<u8>, usize)>>>;
+
     /// Mock mempool for testing. Stores tx hashes, CBOR bytes, and sizes.
     struct MockMempool {
         /// Transaction data: hash → (cbor_bytes, size).
-        txs: HashMap<[u8; 32], (Vec<u8>, usize)>,
+        txs: MockTxs,
         /// Capacity in transactions.
         cap: usize,
     }
@@ -339,7 +351,7 @@ mod tests {
     impl MockMempool {
         fn new(cap: usize) -> Self {
             Self {
-                txs: HashMap::new(),
+                txs: MockTxs::default(),
                 cap,
             }
         }
@@ -350,7 +362,10 @@ mod tests {
                 let size = cbor.len();
                 map.insert(hash, (cbor, size));
             }
-            Self { txs: map, cap }
+            Self {
+                txs: Arc::new(std::sync::Mutex::new(map)),
+                cap,
+            }
         }
     }
 
@@ -373,38 +388,49 @@ mod tests {
             Ok(MempoolAddResult::Added)
         }
         fn contains(&self, tx_hash: &Hash<32>) -> bool {
-            self.txs.contains_key(&tx_hash.0)
+            self.txs.lock().unwrap().contains_key(&tx_hash.0)
         }
         fn get_tx(&self, tx_hash: &Hash<32>) -> Option<Transaction> {
             // #874: the monitor server now needs the tx era to emit the
             // era-tagged GenTx. The mock stores Conway-era txs; return a
             // minimal Transaction carrying the era so the encoder can index it.
-            self.txs.get(&tx_hash.0).map(|_| {
+            self.txs.lock().unwrap().get(&tx_hash.0).map(|_| {
                 let mut tx = Transaction::empty_with_hash(*tx_hash);
                 tx.era = dugite_primitives::era::Era::Conway;
                 tx
             })
         }
         fn get_tx_size(&self, tx_hash: &Hash<32>) -> Option<usize> {
-            self.txs.get(&tx_hash.0).map(|(_, s)| *s)
+            self.txs.lock().unwrap().get(&tx_hash.0).map(|(_, s)| *s)
         }
         fn get_tx_cbor(&self, tx_hash: &Hash<32>) -> Option<Vec<u8>> {
-            self.txs.get(&tx_hash.0).map(|(cbor, _)| cbor.clone())
+            self.txs
+                .lock()
+                .unwrap()
+                .get(&tx_hash.0)
+                .map(|(cbor, _)| cbor.clone())
         }
         fn tx_hashes_ordered(&self) -> Vec<Hash<32>> {
-            self.txs.keys().map(|k| Hash::from_bytes(*k)).collect()
+            self.txs
+                .lock()
+                .unwrap()
+                .keys()
+                .map(|k| Hash::from_bytes(*k))
+                .collect()
         }
         fn len(&self) -> usize {
-            self.txs.len()
+            self.txs.lock().unwrap().len()
         }
         fn total_bytes(&self) -> usize {
-            self.txs.values().map(|(_, s)| s).sum()
+            self.txs.lock().unwrap().values().map(|(_, s)| s).sum()
         }
         fn capacity(&self) -> usize {
             self.cap
         }
         fn charged_bytes(&self) -> usize {
             self.txs
+                .lock()
+                .unwrap()
                 .values()
                 .map(|(_, s)| s + MOCK_TX_CHARGE_EXTRA)
                 .sum()
@@ -414,11 +440,17 @@ mod tests {
         }
         fn snapshot(&self) -> MempoolSnapshot {
             MempoolSnapshot {
-                tx_count: self.txs.len(),
+                tx_count: self.txs.lock().unwrap().len(),
                 total_bytes: self.total_bytes(),
                 charged_bytes: self.charged_bytes(),
                 capacity_bytes: self.capacity_bytes(),
-                tx_hashes: self.txs.keys().map(|k| Hash::from_bytes(*k)).collect(),
+                tx_hashes: self
+                    .txs
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|k| Hash::from_bytes(*k))
+                    .collect(),
             }
         }
     }
@@ -530,6 +562,56 @@ mod tests {
         assert_eq!(slot, 42);
 
         // Send MsgDone.
+        send_raw(&ingress_tx, encode_tag_only(TAG_DONE)).await;
+        handle.await.unwrap().unwrap();
+    }
+
+    // ─── MsgAwaitAcquire tests ───────────────────────────────────────────────
+
+    /// A client that has the mempool's present state is not answered until the
+    /// state changes: by its txs, or by its slot alone (`isSameSnapshot`).
+    #[tokio::test(start_paused = true)]
+    async fn await_acquire_waits_for_another_snapshot() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let mempool = MockMempool::with_txs(vec![([1; 32], vec![0xAA])], 100);
+        let txs = mempool.txs.clone();
+        let slot = Arc::new(AtomicU64::new(10));
+        let slot_now = slot.clone();
+        let handle = tokio::spawn(async move {
+            let slot = || slot_now.load(Ordering::SeqCst);
+            LocalTxMonitorServer::run(&mut channel, &mempool, slot).await
+        });
+        let acquired = |slot: u8| vec![0x82, 0x02, slot];
+        send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
+        assert_eq!(recv_raw(&mut egress_rx).await, acquired(10));
+
+        let changes: [(&str, u8, &dyn Fn()); 4] = [
+            ("a new tx", 10, &|| {
+                txs.lock().unwrap().insert([2; 32], (vec![0xBB], 1));
+            }),
+            ("a tx in the place of another", 10, &|| {
+                let mut txs = txs.lock().unwrap();
+                txs.remove(&[2; 32]);
+                txs.insert([3; 32], (vec![0xCC], 1));
+            }),
+            ("the slot", 11, &|| slot.store(11, Ordering::SeqCst)),
+            ("an empty mempool", 11, &|| txs.lock().unwrap().clear()),
+        ];
+        for (what, slot, change) in changes {
+            send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
+            let early =
+                tokio::time::timeout(Duration::from_secs(600), recv_raw(&mut egress_rx)).await;
+            assert!(early.is_err(), "answered before {what}: {early:?}");
+            change();
+            let reply = tokio::time::timeout(Duration::from_secs(1), recv_raw(&mut egress_rx));
+            assert_eq!(reply.await.expect(what), acquired(slot), "{what}");
+        }
+
+        // A released client asks anew, and is answered at once.
+        send_raw(&ingress_tx, encode_tag_only(TAG_RELEASE)).await;
+        send_raw(&ingress_tx, encode_tag_only(TAG_ACQUIRE)).await;
+        assert_eq!(recv_raw(&mut egress_rx).await, acquired(11));
         send_raw(&ingress_tx, encode_tag_only(TAG_DONE)).await;
         handle.await.unwrap().unwrap();
     }
