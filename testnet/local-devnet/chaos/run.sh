@@ -103,6 +103,8 @@ if [ -f "$DENOM_FILE" ] && [ "$CHAOS_SET" = "extended" ]; then
         exit 1
     fi
     log_info "  denominator: $TOTAL/$EXPECTED ✓"
+elif [ "$CHAOS_SET" = "extended" ]; then
+    log_warn "denominator manifest not found ($DENOM_FILE) — event count is self-reported"
 fi
 
 if [ "$ENVSKIP" -gt 0 ]; then
