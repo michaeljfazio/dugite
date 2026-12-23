@@ -266,14 +266,14 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_fetched_blocks_not_connecting_total` | Fetched blocks that did not connect to the current chain |
 | `dugite_header_full_validations_total` | Headers that went through full crypto validation |
 | `dugite_header_validation_failures_total` | Headers that failed validation |
-| `dugite_header_check_received_total` | ChainSync headers handed to the full header check, which runs beside the enforced one and does not decide yet. Headers for which the session ends earlier (wrong block number, checkpoint mismatch) are not among them. Equals the sum of the accepted, refused, repeated, out-of-place and unmeasured counters, but for the checks in the queue |
+| `dugite_header_check_received_total` | ChainSync headers handed to the full header check, which runs beside the enforced one and does not decide yet. Headers for which the session ends earlier (wrong block number, checkpoint mismatch) are not among them. Equals the sum of the accepted, refused, repeated, out-of-place and unmeasured counters, but for the checks that still run |
 | `dugite_header_check_accepted_total` | Headers the full check accepts |
 | `dugite_header_check_refused_total` | Headers the full check would refuse |
-| `dugite_header_check_repeated_total` | Headers the full check already knew, mostly from another peer; not judged again |
+| `dugite_header_check_repeated_total` | Headers the full check had already accepted, mostly from another peer, and accepts again. Their signatures and VRF proof are not verified a second time |
 | `dugite_header_check_out_of_place_total` | Headers that do not follow the one the peer sent before them. Enforcing would end the session; the header itself is not judged |
 | `dugite_header_check_unmeasured_no_state_total` | Headers not judged because the header state before them is not known |
 | `dugite_header_check_unmeasured_wait_total` | Headers not judged, then or later, because they would have to wait for our own chain |
-| `dugite_header_check_unmeasured_queue_full_total` | Headers not judged because the queue of checks was full |
+| `dugite_header_check_unmeasured_unfinished_total` | Headers whose check did not come to an end: it failed, it found no room for 300 s, or the session was over. Each ended its session, without blaming the peer |
 | `dugite_header_check_unmeasured_byron_total` | Byron headers on Byron slots, which the full check does not judge |
 | `dugite_header_check_unmeasured_older_era_total` | Headers of the eras from Shelley to Alonzo: the full check looks at their number, slot, predecessor and era, not at their signatures |
 | `dugite_header_check_unmeasured_undecodable_total` | Headers not judged because they do not decode |

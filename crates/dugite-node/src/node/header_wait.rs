@@ -157,6 +157,15 @@ pub(crate) async fn wait_for_header(
                         ("the slot is past the forecast range", true)
                     }
                     Err(Wait::BeyondIntersection) => ("the slot is two epochs on", false),
+                    Err(Wait::UnknownVotes(tip)) => {
+                        if peer.shadow().count_votes(tip).await {
+                            continue;
+                        }
+                        (
+                            "the blocks after the voting deadline cannot be counted",
+                            false,
+                        )
+                    }
                     Err(Wait::NoView) => ("there is no view for the slot's epoch", false),
                 }
             }
