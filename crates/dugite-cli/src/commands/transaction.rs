@@ -5,7 +5,7 @@ use super::min_fee::{elements, entries, pairs, Measured, Parameters};
 use super::query::connect_and_acquire;
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
-use super::tx_file::{read_signature, write_envelope, Envelope, TxFile};
+use super::tx_file::{write_envelope, Envelope, TxFile, WITNESS_TYPE};
 use super::tx_outs::{Datum, TxOut, TxOuts};
 use super::{cost_models, key_file, script_data, tx_ins, vote_files};
 use anyhow::{bail, Context, Result};
@@ -1398,14 +1398,11 @@ fn describe_output(output: &[u8]) -> Result<String> {
     ))
 }
 
-/// Load certificate CBOR from a text envelope file
-fn load_certificate_cbor(path: &PathBuf) -> Result<Vec<u8>> {
-    let content = std::fs::read_to_string(path)?;
-    let env: serde_json::Value = serde_json::from_str(&content)?;
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing cborHex in {}", path.display()))?;
-    Ok(hex::decode(cbor_hex)?)
+/// The certificate in a text envelope file: one list, with nothing after it.
+fn load_certificate_cbor(path: &std::path::Path) -> Result<Vec<u8>> {
+    let cbor = super::cert_view::read_certificate_envelope(path)?;
+    elements(&cbor).with_context(|| format!("no certificate in {}", path.display()))?;
+    Ok(cbor)
 }
 
 /// Parse a withdrawal string "stake_address+amount"
@@ -1655,7 +1652,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
 
     let certificates: Vec<Vec<u8>> = certificate_file
         .iter()
-        .map(load_certificate_cbor)
+        .map(|file| load_certificate_cbor(file))
         .collect::<Result<_>>()?;
 
     let withdrawals: Vec<(Vec<u8>, u64)> = withdrawal
@@ -1937,7 +1934,7 @@ impl TransactionCmd {
 
                 write_envelope(
                     &out_file,
-                    "TxWitness ConwayEra",
+                    WITNESS_TYPE,
                     "Key Witness ShelleyEra",
                     &witness_cbor,
                 )?;
@@ -1951,14 +1948,7 @@ impl TransactionCmd {
             } => {
                 let mut tx = TxFile::read(&tx_body_file)?;
                 for path in &witness_file {
-                    let content = std::fs::read_to_string(path)?;
-                    let envelope: serde_json::Value = serde_json::from_str(&content)?;
-                    let cbor = envelope["cborHex"]
-                        .as_str()
-                        .context("Missing cborHex in witness")?;
-                    let signature = read_signature(&hex::decode(cbor)?)
-                        .with_context(|| format!("no key witness in {}", path.display()))?;
-                    tx.signatures.push(signature);
+                    tx.signatures.push(Envelope::read(path)?.signature()?);
                 }
                 tx.write(&out_file)?;
 

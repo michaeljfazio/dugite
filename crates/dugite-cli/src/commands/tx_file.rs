@@ -13,6 +13,9 @@ use std::path::Path;
 const NONE: [u8; 1] = [0xf6];
 const EMPTY: &str = "the witness set has an empty list of signatures or scripts";
 
+/// The type of a file with one signature
+pub(super) const WITNESS_TYPE: &str = "TxWitness ConwayEra";
+
 /// The parts of a text envelope.
 pub(super) struct Envelope {
     file: String,
@@ -64,6 +67,34 @@ impl Envelope {
         }
         ensure!(parts.len() == 4, "a transaction has four parts");
         Ok([&[0x84][..], &parts.concat()].concat())
+    }
+
+    /// The signature in it. cardano-cli 11.7 takes this type only for a Conway transaction, and
+    /// `[0, witness]` as well as the witness alone; `[1, ..]` is of a Byron address.
+    pub fn signature(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let parse = || -> Result<_> {
+            ensure!(
+                self.kind != "TxWitness ShelleyEra",
+                "the type is \"{}\", not \"{WITNESS_TYPE}\": dugite-cli 2.8 and earlier wrote it, \
+                 make the file again with `transaction witness`",
+                self.kind
+            );
+            ensure!(
+                self.kind == WITNESS_TYPE,
+                "the type is \"{}\", not \"{WITNESS_TYPE}\"",
+                self.kind
+            );
+            let [tag, witness] = elements(&self.cbor)?[..] else {
+                bail!("a key witness has two parts");
+            };
+            match Decoder::new(tag).u64() {
+                Ok(0) => read_signature(witness),
+                Ok(1) => bail!("the witness of a Byron address is not supported"),
+                Ok(other) => bail!("{other} is no kind of witness"),
+                Err(_) => read_signature(&self.cbor),
+            }
+        };
+        parse().with_context(|| format!("no key witness in {}", self.file))
     }
 
     fn parse_transaction(&self) -> Result<TxFile> {
@@ -176,7 +207,7 @@ impl TxFile {
 }
 
 /// `[verification key, signature]`, as in a witness set and in a witness file.
-pub(super) fn read_signature(cbor: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+fn read_signature(cbor: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     let [key, signature] = elements(cbor)?[..] else {
         bail!("a key witness has two parts");
     };

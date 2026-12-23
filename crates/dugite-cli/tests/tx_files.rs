@@ -441,3 +441,91 @@ fn debug_view_shows_conway_and_dijkstra_only() {
         assert!(error.contains("no longer supported"), "{kind}: {error}");
     }
 }
+
+/// cardano-cli 11.7.0.0 `transaction assemble` takes and refuses the same files.
+#[test]
+fn only_a_conway_witness_is_a_witness() {
+    let (dir, recorded) = recorded();
+    build(dir.path(), &recorded);
+    let args = json!(["--tx-body-file", "tx-plain", "--signing-key-file", "key1"]);
+    let witness = run(dir.path(), "witness", &args, "w").unwrap();
+    let witness = witness["cborHex"].as_str().unwrap();
+    let assemble = |kind: &str, cbor: &str| {
+        write_file(dir.path(), kind, cbor);
+        let args = json!(["--tx-body-file", "tx-plain", "--witness-file", "x"]);
+        run(dir.path(), "assemble", &args, "assembled")
+    };
+    let conway = "TxWitness ConwayEra";
+    let assembled = assemble(conway, witness).unwrap();
+    std::fs::remove_file(dir.path().join("assembled")).unwrap();
+    let with_its_kind = assemble(conway, &format!("8200{witness}")).unwrap();
+    assert_eq!(assembled, with_its_kind);
+    std::fs::remove_file(dir.path().join("assembled")).unwrap();
+    for (kind, cbor) in [
+        ("TxWitness ShelleyEra", witness),
+        ("TxWitness BabbageEra", witness),
+        ("TxWitness DijkstraEra", witness),
+        ("TxWitnessShelley", witness),
+        ("Tx ConwayEra", witness),
+        ("", witness),
+        (conway, format!("{witness}00").as_str()),
+        (conway, format!("8202{witness}").as_str()),
+        (conway, ""),
+    ] {
+        let error = assemble(kind, cbor).unwrap_err();
+        assert!(error.contains("no key witness in x"), "{kind}: {error}");
+        let earlier = kind == "TxWitness ShelleyEra";
+        assert_eq!(error.contains("make the file again"), earlier, "{error}");
+    }
+    // cardano-cli takes the witness of a Byron address. dugite-cli never did.
+    let error = assemble(conway, &format!("8201{witness}")).unwrap_err();
+    assert!(error.contains("not supported"), "{error}");
+
+    let untyped = json!({"description": "", "cborHex": witness}).to_string();
+    std::fs::write(dir.path().join("x"), untyped).unwrap();
+    let args = json!(["--tx-body-file", "tx-plain", "--witness-file", "x"]);
+    run(dir.path(), "assemble", &args, "assembled").unwrap_err();
+}
+
+/// cardano-cli 11.7.0.0 takes and refuses the same files in `build-raw` and in
+/// `debug certificate view`.
+#[test]
+fn a_certificate_file_has_the_type_of_one() {
+    let (dir, recorded) = recorded();
+    // The registration, with a deposit, of a stake key
+    let certificate = format!("83078200581c{}1a001e8480", "41".repeat(28));
+    let build = |kind: &str, cbor: &str| {
+        write_file(dir.path(), kind, cbor);
+        let mut args = recorded["builds"][0]["args"].as_array().unwrap().clone();
+        args.extend([json!("--certificate-file"), json!("x")]);
+        run(dir.path(), "build-raw", &json!(args), "built")
+    };
+    let view = || {
+        let line = ["debug", "certificate", "view", "--certificate-file", "x"];
+        dugite(dir.path(), &line).status.success()
+    };
+    for kind in ["Certificate", "CertificateConway", "CertificateShelley"] {
+        let built = build(kind, &certificate).unwrap();
+        assert!(
+            built["cborHex"].as_str().unwrap().contains(&certificate),
+            "{kind}"
+        );
+        assert!(view(), "{kind}");
+        std::fs::remove_file(dir.path().join("built")).unwrap();
+    }
+    for (kind, cbor) in [
+        ("CertificateBabbage", certificate.clone()),
+        ("CertificateDijkstra", certificate.clone()),
+        ("Certificate ConwayEra", certificate.clone()),
+        ("Tx ConwayEra", certificate.clone()),
+        ("", certificate.clone()),
+        ("Certificate", format!("{certificate}00")),
+        ("Certificate", String::new()),
+    ] {
+        build(kind, &cbor).expect_err(kind);
+        assert!(!view(), "{kind}: {cbor}");
+    }
+    let untyped = json!({"description": "", "cborHex": certificate}).to_string();
+    std::fs::write(dir.path().join("x"), untyped).unwrap();
+    assert!(!view());
+}
