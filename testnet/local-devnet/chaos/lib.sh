@@ -6,6 +6,7 @@ set -euo pipefail
 _CHAOS_SELF="${BASH_SOURCE[0]:-$0}"
 CHAOS_DIR="$(cd "$(dirname "$_CHAOS_SELF")" && pwd)"
 . "$CHAOS_DIR/../lib/common.sh"
+. "$CHAOS_DIR/../lib/chaos-checks.sh"
 
 EVIDENCE_DIR="${EVIDENCE_DIR:-$LD_EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ)}"
 mkdir -p "$EVIDENCE_DIR"
@@ -68,6 +69,13 @@ chaos_verify_chaindb() {
     fi
     log_info "chaindb-verify OK: tip_block=$tip"
     return 0
+}
+
+# The block number of a node's tip, or nothing when the node does not give one.
+chaos_tip_block() {
+    cardano-cli query tip \
+        --testnet-magic "$LD_MAGIC" \
+        --socket-path   "$1" 2>/dev/null | jq -r '.block // empty' 2>/dev/null || true
 }
 
 # Wait for dugite-bp socket to be responsive, up to $2 seconds
