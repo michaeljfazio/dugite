@@ -93,6 +93,7 @@ fn an_ebb_as_the_tip_of_an_import_has_its_predecessors_number() {
         10,
         BYRON_EPOCH_LENGTH,
         &[],
+        super::stored_body_bound_to_header,
     )
     .unwrap();
     let [last, ebb] = [&blocks[0], &blocks[1]].map(|raw| decode(raw));

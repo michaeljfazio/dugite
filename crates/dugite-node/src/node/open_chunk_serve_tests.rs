@@ -523,6 +523,88 @@ async fn the_first_reason_to_halt_is_kept() {
     }
 }
 
+/// Close the node's ChainDB and open it again as `Node::new` does.
+async fn restart_chain_db(h: &Harness, n: usize) {
+    let path = h.dir.path().join("chain-db-open-chunk");
+    let config = dugite_storage::StorageConfig::default().immutable;
+    let mut db = h.node.chain_db.write().await;
+    // The directory is locked while it is open.
+    let elsewhere = h.dir.path().join(format!("elsewhere-{n}"));
+    *db = ChainDB::open_with_config(&elsewhere, &config, 2).expect("open ChainDB");
+    *db = ChainDB::open_with_genesis_parents(
+        &path,
+        &config,
+        2,
+        dugite_storage::chain_db::immutable_chunk_size(2),
+        &[],
+        super::stored_body_bound_to_header,
+    )
+    .expect("open ChainDB again");
+}
+
+/// A peer reads a damaged block of an older chunk. The node halts and moves
+/// nothing more to the ImmutableDB. The next start cuts the chain there, the
+/// blocks come back (from the VolatileDB's log if they are still in it, from a
+/// peer if not), and the peer that asks again is served all of them. Two more
+/// restarts change nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_halt_the_next_start_repairs_the_chain_and_serves_the_block() {
+    for still_in_the_log in [true, false] {
+        let (mut h, mut chain) = node_with_a_chain(2, 5).await;
+        // Blocks that the shutdown flush would move.
+        h.node.volatile_retain_override = Some(1_000);
+        for n in LEN + 1..=LEN + 4 {
+            let (slot, prev, _) = chain[chain.len() - 1];
+            let (slot, hash) = super::startup_replay_tests::extend(&mut h, slot + 5, n, prev).await;
+            let cbor = h.node.chain_db.read().await.get_block(&hash).unwrap();
+            chain.push((slot, hash, cbor.expect("a stored block")));
+        }
+        if !still_in_the_log {
+            h.node.chain_db.write().await.compact_volatile_wal();
+        }
+        let (chunk, first) = damage_a_block(&h, &chain).await;
+        h.node.halt_on_storage_failure().await;
+        let stored = |h: &Harness| {
+            let db = h.node.chain_db.clone();
+            async move { db.read().await.get_immutable_tip_point() }
+        };
+        let tip = stored(&h).await;
+        let last = chain.len() - 1;
+        fetch(h.node.chain_db.clone(), &chain[0], &chain[last]).await;
+        assert_halts_on(&h, chunk, chain[first].0).await;
+        h.node.flush_chain_db_for_shutdown().await;
+        assert_eq!(stored(&h).await, tip, "nothing is moved after the failure");
+        assert_eq!(h.node.chain_db.read().await.volatile_block_count(), 6);
+
+        restart_chain_db(&h, 0).await;
+        if !still_in_the_log {
+            let mut db = h.node.chain_db.write().await;
+            assert_eq!(
+                db.get_immutable_tip_point().and_then(|p| p.hash().copied()),
+                Some(chain[first - 1].1),
+                "the chain ends before the damage"
+            );
+            for (n, (slot, hash, cbor)) in chain.iter().enumerate().skip(first) {
+                let (no, prev) = (n as u64 + 1, chain[n - 1].1);
+                let no = dugite_primitives::time::BlockNo(no);
+                db.add_block(*hash, SlotNo(*slot), no, prev, cbor.clone())
+                    .expect("a peer's copy is taken");
+            }
+        }
+        for restart in 1..=3 {
+            let db = h.node.chain_db.clone();
+            let (blocks, ended) = fetch(db, &chain[0], &chain[last]).await;
+            assert!(ended.is_none(), "restart {restart}: {ended:?}");
+            let expected: Vec<_> = chain.iter().map(|b| b.2.clone()).collect();
+            assert!(blocks == expected, "restart {restart}: every block");
+            let db = h.node.chain_db.read().await;
+            assert!(db.storage_failure().borrow().is_none());
+            drop(db);
+            restart_chain_db(&h, restart).await;
+        }
+    }
+}
+
 /// A flush that fails part-way has still moved blocks: the chain fragment must
 /// start at the new ImmutableDB tip.
 #[tokio::test(flavor = "multi_thread")]

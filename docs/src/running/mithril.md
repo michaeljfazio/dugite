@@ -93,7 +93,8 @@ everything. There is no partial-download resume.
 Re-running the import is also **destructive to the target database**: before
 moving the new chunk files into place, `mithril-import` deletes any existing
 `<database-path>/immutable/` directory, plus the Haskell `ledger/` directory and
-stale ledger snapshots. It does not take the database lock while doing so.
+stale ledger snapshots. It is refused while a node
+runs on the directory.
 
 > **Stop the node before importing.** `mithril-import` writes to the database
 > directory with plain filesystem operations and does not acquire the

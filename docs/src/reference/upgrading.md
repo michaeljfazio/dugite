@@ -37,6 +37,12 @@ the stale store is wiped, and the new store is filled from the snapshot without
 a replay. A directory left holding only `UTXO_SCHEMA_VERSION.tmp` (a crash
 while the marker was being written, before anything else) opens as a new store.
 
+The replay takes hours on mainnet and saves no snapshot before its end. Do not let
+a supervisor end it: the next start begins it again. `/live` stays 200 while the
+replay applies blocks. In versions up to v2.8.0 it turns 503 after
+`--liveness-threshold-secs` (600), so set the Helm value `livenessThresholdSecs: 0`
+if you start a replay with one of those.
+
 A version mismatch is never destructive. The unreadable snapshot is *renamed*,
 not deleted — to `<name>.bin.v<NN>-unreadable` — and the node logs:
 
@@ -68,6 +74,24 @@ cannot be repaired in place, so on first start the node quarantines
 `ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
 bytes from the Haskell snapshot.
+
+**The first start checks every stored block, once.** Versions up to v2.8.0 left the
+first blocks after a Mithril import out of the stored chain, one on preprod and more
+than a hundred on mainnet, without an error. So the first start reads the whole database
+before the replay. That took 5.4 s on preprod (9.3 GiB, fast SSD). For mainnet it is
+estimated, not measured: 3 to 10 minutes on an SSD, about half an hour on a hard disk.
+`/live` stays 200 meanwhile, and `/ready` and `/health` are 503 until the database is
+open, so a `helm upgrade --wait` can run into its timeout. A start that is stopped
+during the check begins it again and loses nothing else.
+
+If the check finds such a gap, it logs `STORED CHAIN DAMAGED` with `there is a gap` and
+the number and slots of the blocks after it. It removes these, and the node fetches them
+from its peers again. If they are more than an epoch, a new `mithril-import` is faster,
+and the message says so.
+
+**Databases synced from genesis by a version before v2.0.1: import again.** These can
+lack the Byron epoch boundary blocks. cardano-node cannot use such a database, and the
+check cuts it at the first missing block, so almost the whole chain goes.
 
 **`--skip-eagerly-validated-header-crypto` will be removed.** The option never had
 an effect: the only code that read it was never called. A node started with it
@@ -351,8 +375,7 @@ Never delete `immutable/` for this.
 ## Re-import (only when the matrix says so)
 
 ```bash
-# Stop the node FIRST — mithril-import does not take the DB lock and will
-# happily delete the immutable directory out from under a running node.
+# Stop the node FIRST: mithril-import is refused while it runs.
 kill $(pidof dugite-node)
 
 dugite-node mithril-import --network-magic 1 --database-path ./db-preprod
