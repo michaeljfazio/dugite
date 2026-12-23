@@ -75,12 +75,35 @@ fn c1_crash_input_through_the_target_prologue() {
     );
 }
 
+/// Judges the addresses of at least `MIN_SEEDS` transactions, and goes on until every form was
+/// seen. The rarest ones (a pointer in at most five bytes, then a pointer address of one network
+/// and credential kind) are in 3 to 5 % of the transactions up to Conway, but in 0.2 to 0.3 % of
+/// Dijkstra's: its sub-transactions are drawn first, and what is left of the entropy seldom
+/// reaches many outputs. (Counted over 20,000 seeds an era.) 600 seeds miss a form of 0.25 % more
+/// than one time in five; `MAX_SEEDS` miss one of 0.2 % with a probability of 1e-17, so a form
+/// that is missing there is one the generator no longer makes.
 #[test]
 fn c1_every_valid_output_address_form_in_every_era_and_no_reward() {
+    const MIN_SEEDS: usize = 600;
+    const MAX_SEEDS: u64 = 20_000;
     for (era, _) in ENCODABLE_ERAS {
         // (kind, network, payment credential is a script)
         let mut seen: BTreeSet<(&'static str, bool, bool)> = BTreeSet::new();
-        for tx in txs(era, 300) {
+        // (the type is a redeem address, it names a network magic)
+        let mut byron: BTreeSet<(bool, bool)> = BTreeSet::new();
+        let mut pointer_bytes: BTreeSet<usize> = BTreeSet::new();
+        // The shortest pointer is three bytes (1 + 1 + 1), the longest eleven (5 + 3 + 3).
+        let short = |bytes: &BTreeSet<usize>| bytes.iter().any(|n| *n <= 5);
+        let long = |bytes: &BTreeSet<usize>| bytes.iter().any(|n| *n >= 7);
+        for (done, tx) in txs(era, MAX_SEEDS).enumerate() {
+            if done >= MIN_SEEDS
+                && seen.len() == 12
+                && byron.len() == 4
+                && short(&pointer_bytes)
+                && long(&pointer_bytes)
+            {
+                break;
+            }
             for out in outputs(&tx) {
                 match &out.address {
                     Address::Base(a) => {
@@ -97,14 +120,46 @@ fn c1_every_valid_output_address_form_in_every_era_and_no_reward() {
                             matches!(a.payment, Credential::Script(_)),
                         ));
                     }
+                    // `StakeRefPtr`: a `Word32` slot and two `Word16` indices, never wider.
+                    Address::Pointer(a) => {
+                        assert!(a.pointer.slot <= u64::from(u32::MAX), "{era:?}: {a:?}");
+                        assert!(a.pointer.tx_index <= u64::from(u16::MAX), "{era:?}: {a:?}");
+                        assert!(
+                            a.pointer.cert_index <= u64::from(u16::MAX),
+                            "{era:?}: {a:?}"
+                        );
+                        // header, 28-byte credential, then the three variable-length numbers
+                        pointer_bytes.insert(out.address.to_bytes().len() - 29);
+                        seen.insert((
+                            "pointer",
+                            a.network == NetworkId::Mainnet,
+                            matches!(a.payment, Credential::Script(_)),
+                        ));
+                    }
+                    // `AddrBootstrap`: the bytes are an address cardano-ledger decodes.
+                    Address::Byron(a) => {
+                        let payload = a
+                            .decode()
+                            .unwrap_or_else(|| panic!("{era:?}: not a Byron address: {a:?}"));
+                        byron.insert((a.is_redeem(), payload.network_magic() != Some(None)));
+                    }
                     other => panic!("{era:?}: output address {other:?} is not an Addr"),
                 }
             }
         }
         assert_eq!(
             seen.len(),
-            8,
+            12,
             "{era:?}: output address forms reached: {seen:?}"
+        );
+        assert_eq!(byron.len(), 4, "{era:?}: Byron address forms: {byron:?}");
+        assert!(
+            short(&pointer_bytes),
+            "{era:?}: no short pointer: {pointer_bytes:?}"
+        );
+        assert!(
+            long(&pointer_bytes),
+            "{era:?}: no long pointer: {pointer_bytes:?}"
         );
     }
 }
