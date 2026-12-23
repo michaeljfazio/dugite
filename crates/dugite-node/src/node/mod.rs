@@ -1676,9 +1676,8 @@ pub struct Node {
     pub(crate) metrics_port: u16,
     /// Make a metrics bind failure fatal (see `--require-metrics`)
     pub(crate) require_metrics: bool,
-    /// Expected Blake2b-256 hash of the Byron genesis block (from config or computed from file)
-    pub(crate) expected_byron_genesis_hash: Option<dugite_primitives::hash::Hash32>,
     /// Expected Blake2b-256 hash of the Shelley genesis block (from config or computed from file)
+    #[allow(dead_code)] // read by the config-envelope startup tests
     pub(crate) expected_shelley_genesis_hash: Option<dugite_primitives::hash::Hash32>,
     /// Whether genesis block validation has been performed (only need to validate once)
     pub(crate) genesis_validated: bool,
@@ -4183,7 +4182,6 @@ impl Node {
             metrics_host: args.metrics_host,
             metrics_port: args.metrics_port,
             require_metrics: args.require_metrics,
-            expected_byron_genesis_hash,
             expected_shelley_genesis_hash,
             genesis_validated: false,
             consensus_mode: args.consensus_mode,
@@ -15695,9 +15693,6 @@ mod tests {
         assert_eq!(bare.certs.pool_deposits.get(&genesis_pool), Some(&0));
     }
 
-    use dugite_primitives::block::{
-        Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput,
-    };
     use dugite_primitives::era::Era;
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
@@ -16161,7 +16156,6 @@ mod tests {
     }
 
     use super::serve::ChainDBBlockProvider;
-    use super::sync::validate_genesis_blocks;
     use super::{
         next_forged_block_number, resolve_inmemory_tables_path, resolve_snapshot_txix_endianness,
         ForgeMode, Point,
@@ -16255,189 +16249,6 @@ mod tests {
             500,
             "set_slot must persist for Prometheus + N2C tip queries"
         );
-    }
-
-    /// Helper to create a minimal test block with the given era, block number, hash, and prev_hash.
-    fn make_test_block(
-        era: Era,
-        block_no: u64,
-        slot: u64,
-        hash: Hash32,
-        prev_hash: Hash32,
-    ) -> Block {
-        Block {
-            header: BlockHeader {
-                header_hash: hash,
-                prev_hash,
-                issuer_vkey: vec![],
-                vrf_vkey: vec![],
-                vrf_result: VrfOutput {
-                    output: vec![],
-                    proof: vec![],
-                },
-                nonce_vrf_output: vec![],
-                nonce_vrf_proof: vec![],
-                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-                prev_nonce: None,
-                block_number: BlockNo(block_no),
-                slot: SlotNo(slot),
-                epoch_nonce: Hash32::ZERO,
-                body_size: 0,
-                body_hash: Hash32::ZERO,
-                operational_cert: OperationalCert {
-                    hot_vkey: vec![],
-                    sequence_number: 0,
-                    kes_period: 0,
-                    sigma: vec![],
-                },
-                protocol_version: ProtocolVersion { major: 0, minor: 0 },
-                kes_signature: vec![],
-            },
-            transactions: vec![],
-            era,
-            raw_cbor: None,
-            byron: None,
-        }
-    }
-
-    #[test]
-    fn test_validate_genesis_empty_blocks() {
-        // Empty block list should pass validation
-        let result = validate_genesis_blocks(&[], None, None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_genesis_skips_non_genesis_block() {
-        // Block with block_number > 0 should skip validation
-        let block = make_test_block(
-            Era::Byron,
-            42,
-            100,
-            Hash32::from_bytes([1u8; 32]),
-            Hash32::from_bytes([2u8; 32]),
-        );
-        let result = validate_genesis_blocks(&[block], None, None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_byron_genesis_hash_match() {
-        let expected_hash = Hash32::from_bytes([0xAA; 32]);
-        let block = make_test_block(Era::Byron, 0, 0, expected_hash, Hash32::ZERO);
-        let result = validate_genesis_blocks(&[block], Some(&expected_hash), None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_byron_genesis_hash_mismatch() {
-        let expected_hash = Hash32::from_bytes([0xAA; 32]);
-        let wrong_hash = Hash32::from_bytes([0xBB; 32]);
-        let block = make_test_block(Era::Byron, 0, 0, wrong_hash, Hash32::ZERO);
-        let result = validate_genesis_blocks(&[block], Some(&expected_hash), None);
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("Byron genesis block hash mismatch"));
-        assert!(err.contains(&expected_hash.to_hex()));
-        assert!(err.contains(&wrong_hash.to_hex()));
-    }
-
-    #[test]
-    fn test_validate_byron_genesis_no_expected_hash() {
-        // When no expected hash is configured, validation should pass (with warning)
-        let block = make_test_block(
-            Era::Byron,
-            0,
-            0,
-            Hash32::from_bytes([0xCC; 32]),
-            Hash32::ZERO,
-        );
-        let result = validate_genesis_blocks(&[block], None, None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_shelley_genesis_prev_hash_match() {
-        // For Shelley-first chains, prev_hash of block 0 is the genesis hash
-        let genesis_hash = Hash32::from_bytes([0xDD; 32]);
-        let block = make_test_block(
-            Era::Shelley,
-            0,
-            0,
-            Hash32::from_bytes([0x11; 32]),
-            genesis_hash,
-        );
-        let result = validate_genesis_blocks(&[block], None, Some(&genesis_hash));
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_shelley_genesis_prev_hash_mismatch() {
-        let expected_genesis = Hash32::from_bytes([0xDD; 32]);
-        let wrong_prev = Hash32::from_bytes([0xEE; 32]);
-        let block = make_test_block(
-            Era::Shelley,
-            0,
-            0,
-            Hash32::from_bytes([0x11; 32]),
-            wrong_prev,
-        );
-        let result = validate_genesis_blocks(&[block], None, Some(&expected_genesis));
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("Shelley genesis hash mismatch"));
-        assert!(err.contains(&expected_genesis.to_hex()));
-        assert!(err.contains(&wrong_prev.to_hex()));
-    }
-
-    #[test]
-    fn test_validate_shelley_genesis_no_expected_hash() {
-        // When no expected Shelley hash is configured, validation should pass
-        let block = make_test_block(
-            Era::Shelley,
-            0,
-            0,
-            Hash32::from_bytes([0x11; 32]),
-            Hash32::from_bytes([0x22; 32]),
-        );
-        let result = validate_genesis_blocks(&[block], None, None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_byron_and_shelley_batch() {
-        // A batch starting with Byron genesis block 0 followed by more blocks
-        let byron_hash = Hash32::from_bytes([0xAA; 32]);
-        let b0 = make_test_block(Era::Byron, 0, 0, byron_hash, Hash32::ZERO);
-        let b1 = make_test_block(Era::Byron, 1, 1, Hash32::from_bytes([0xBB; 32]), byron_hash);
-
-        let result = validate_genesis_blocks(&[b0, b1], Some(&byron_hash), None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_conway_genesis_prev_hash() {
-        // Conway era block at genesis (block 0) — still Shelley-based
-        let genesis_hash = Hash32::from_bytes([0xFF; 32]);
-        let block = make_test_block(
-            Era::Conway,
-            0,
-            0,
-            Hash32::from_bytes([0x33; 32]),
-            genesis_hash,
-        );
-        // Conway is Shelley-based, so Shelley genesis hash should be validated
-        let result = validate_genesis_blocks(&[block], None, Some(&genesis_hash));
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_conway_genesis_prev_hash_mismatch() {
-        let expected = Hash32::from_bytes([0xFF; 32]);
-        let wrong = Hash32::from_bytes([0x00; 32]);
-        let block = make_test_block(Era::Conway, 0, 0, Hash32::from_bytes([0x33; 32]), wrong);
-        let result = validate_genesis_blocks(&[block], None, Some(&expected));
-        assert!(result.is_err());
     }
 
     #[test]

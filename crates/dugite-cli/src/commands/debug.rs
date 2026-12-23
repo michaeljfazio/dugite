@@ -37,6 +37,7 @@
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
+use dugite_serialization::byron_genesis::byron_genesis_hash;
 use std::path::PathBuf;
 
 #[derive(Args, Debug)]
@@ -152,15 +153,8 @@ impl DebugCmd {
 /// false PASS on a genesis mismatch, which is this command's actual job.
 ///
 /// Byron hashes a CANONICAL-JSON re-serialisation of the genesis file, not
-/// its raw bytes — confirmed by running this exact check against dugite's
-/// own `config/preprod/config.json`: the raw-bytes hash it initially
-/// computed (`559db4de…`) did NOT match the declared `ByronGenesisHash`
-/// (`d4b8de7a…`), while `dugite-node`'s own `config::byron_genesis_hash`
-/// (pinned against three real `cardano-cli byron genesis
-/// print-genesis-hash` vectors, `dugite-node/src/config.rs`) computes
-/// exactly `d4b8de7a…` for that same file. `write_canonical_json` below is
-/// that same algorithm, copied rather than imported because dugite-cli does
-/// not depend on dugite-node.
+/// its raw bytes, so it goes through `byron_genesis_hash`, the function
+/// dugite-node's startup check uses too.
 fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
     let content = std::fs::read_to_string(config_path)
         .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", config_path.display()))?;
@@ -214,7 +208,7 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
             }
         };
         let actual_hash = if era_name == "Byron" {
-            match byron_genesis_hash(&genesis_bytes) {
+            match byron_genesis_hash(&genesis_bytes).map(|h| h.to_hex()) {
                 Ok(h) => h,
                 Err(e) => {
                     any_failed = true;
@@ -252,50 +246,6 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
         bail!("one or more genesis file checks failed — see output above");
     }
     Ok(())
-}
-
-/// Hash a Byron genesis file the way `cardano-cli byron genesis
-/// print-genesis-hash` (and `dugite-node`'s own `config::byron_genesis_hash`)
-/// does: a canonical-JSON re-serialisation (keys sorted, no whitespace), NOT
-/// the raw file bytes. See `cmd_check_node_configuration`'s doc for how this
-/// was confirmed against a real dugite config file.
-fn byron_genesis_hash(bytes: &[u8]) -> Result<String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut canonical = String::new();
-    write_canonical_json(&value, &mut canonical);
-    Ok(blake2b_256(canonical.as_bytes()).to_hex())
-}
-
-fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, k) in keys.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::Value::String((*k).clone()).to_string());
-                out.push(':');
-                write_canonical_json(&map[*k], out);
-            }
-            out.push('}');
-        }
-        serde_json::Value::Array(items) => {
-            out.push('[');
-            for (i, v) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                write_canonical_json(v, out);
-            }
-            out.push(']');
-        }
-        // Scalars: serde_json's own compact rendering is already canonical.
-        other => out.push_str(&other.to_string()),
-    }
 }
 
 /// Map an envelope `type` string's era name substring to the HFC era_id
@@ -547,25 +497,6 @@ mod tests {
                 "case {i}: {body}"
             );
         }
-    }
-
-    #[test]
-    fn byron_genesis_hash_matches_real_cardano_cli_vector() {
-        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("crate is two levels below the repo root");
-        let genesis_path = repo_root.join("config/preprod/byron-genesis.json");
-        if !genesis_path.exists() {
-            return;
-        }
-        let bytes = std::fs::read(&genesis_path).unwrap();
-        let hash = byron_genesis_hash(&bytes).unwrap();
-        assert_eq!(
-            hash, "d4b8de7a11d929a323373cbab6c1a9bdc931beffff11db111cf9d57356ee1937",
-            "must match a real `cardano-cli byron genesis print-genesis-hash` capture, \
-             NOT blake2b256 of the raw file bytes"
-        );
     }
 
     #[test]

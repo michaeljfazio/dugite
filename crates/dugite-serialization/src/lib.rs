@@ -1,3 +1,4 @@
+pub mod byron_genesis;
 pub mod cbor;
 pub mod decode;
 pub mod decode_bounded;
