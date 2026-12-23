@@ -25,6 +25,23 @@ Dugite Node deployed as {{ .Values.role }} on {{ .Values.network.name }}!
         trustable: true
         valency: 1
 
+  The producer itself should connect to your relays only:
+    topology.bootstrapPeers: false
+    topology.useLedgerAfterSlot: -1
+    topology.localRoots: your relays, with trustable: true
+  {{- if and (eq (.Values.consensusMode | default "") "praos") (not (kindIs "bool" .Values.topology.bootstrapPeers)) }}
+  {{- range .Values.topology.localRoots }}
+  {{- if and .accessPoints (not .trustable) }}
+
+  WARNING: topology.localRoots has a group without trustable: true, and bootstrap peers
+  are in use. While its chain is too old, the producer does not connect to:
+  {{- range .accessPoints }}
+    {{ .address }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+  {{- end }}
+
 {{- end }}
 
   Get the node status:

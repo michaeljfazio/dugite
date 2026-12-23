@@ -171,13 +171,13 @@ This is passed via `--liveness-threshold-secs`. Set to 0 to make `/live` always 
 
 ```yaml
 topology:
-  bootstrapPeers: null           # null = the release's value for network.name
+  bootstrapPeers: null           # null = the release's value for network.name; false = none
   localRoots: null
   publicRoots: null
   useLedgerAfterSlot: null       # release: mainnet=200620811, preview=125712163, preprod=136598413
 ```
 
-The base is cardano-node 11.2.4's topology for the network, with its `peer-snapshot.json` mounted beside it (the topology's `peerSnapshotFile` names it). A key you set replaces that key; the rest stays the release's.
+The base is cardano-node 11.2.4's topology for the network, with its `peer-snapshot.json` mounted beside it (the topology's `peerSnapshotFile` names it). A key you set replaces that key; the rest stays the release's. A producer behind your relays needs `bootstrapPeers: false` and its relays as `localRoots` with `trustable: true`, as [below](#producer--relay-architecture).
 
 ### Peer targets and governor tuning
 
@@ -450,7 +450,7 @@ network:
   peerSharing: false
 
 topology:
-  bootstrapPeers: []
+  bootstrapPeers: false          # none; null would be the release's list
   localRoots:
     - accessPoints:
         - address: dugite-relay-dugite-node.default.svc.cluster.local

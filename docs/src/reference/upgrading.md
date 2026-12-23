@@ -153,6 +153,33 @@ files, which v2.8.0 took:
 the node. It does not find missing `Test...HardForkAtEpoch` lines: only the node compares
 them with the chain.
 
+**Before you upgrade a node in Praos mode: check `trustable` in its topology.** A node
+with `bootstrapPeers` now follows cardano-node's rule: while its chain is too old it
+connects only to the bootstrap peers and to local roots with `trustable: true`. That is
+so at the first start of this release, and whenever the node falls behind. **A block
+producer whose relays are not `trustable` loses them then, and if it reaches no bootstrap
+peer either it is alone and does not catch up.** A relay whose block producer is not
+`trustable` stops connecting to it for that time too.
+
+- *Who is affected:* nodes in Praos mode with a `bootstrapPeers` list and a local root
+  group without `"trustable": true`. In Genesis mode `bootstrapPeers` is not used, and
+  with `"bootstrapPeers": null` nothing changes. This prints `true` for a topology that
+  has to be changed:
+
+  ```bash
+  jq '.bootstrapPeers != null and any(.localRoots[]?; .trustable != true and .accessPoints != [])' topology.json
+  ```
+
+- *How to see it:* a block producer logs a WARN at the start and at each SIGHUP, `This
+  block producer will not connect to these local roots while its chain is too old`, with
+  their addresses. When the rule applies, every node logs `The chain is too old: only
+  bootstrap peers and trustable local roots are used`.
+- *What to set:* `"trustable": true` on the group with your own relays, or your own
+  block producer. For a producer that connects to your relays only, also
+  `"bootstrapPeers": null` and `"useLedgerAfterSlot": -1`. In the Helm chart that is
+  `topology.bootstrapPeers: false`, since null stands for the release's list there. A
+  SIGHUP applies a changed topology.
+
 **Before you upgrade a block producer: check the VRF key file's permissions.** The node
 does not start if users other than the owner and the group have any permission on it
 (for example mode `0644`). Run `chmod 600 vrf.skey`; in your own Kubernetes manifests
@@ -266,7 +293,8 @@ Byron, or restored with `mithril-import`, are not affected.
 - **`bootstrapPeers` is `[]` and no local root group with an address is
   `trustable`.** This can stop a block producer, also one installed with the Helm
   chart, where `trustable` is `false` unless you set it. Set `trustable: true` on the
-  group with your relays. Without the chart, `"bootstrapPeers": null` works too.
+  group with your relays. `"bootstrapPeers": null` works too, in the
+  chart `topology.bootstrapPeers: false`.
 
 If the old list stands beside `localRoots` and `publicRoots`, the node starts but
 **no longer connects to the peers in it**, and logs a warning. On SIGHUP the same
