@@ -26,6 +26,17 @@
 //!   `TraceSystemClockMovedBack prevTime newTime` and KEEPS the previous slot
 //!   ("the current slot never decreases, we just wait a bit longer in the same
 //!   slot", HF L62-64); beyond it `throwIO (SystemClockMovedBack m n)`.
+//! - A wake BEFORE the boundary is that same case, `m >= n` with `n == m` (HF
+//!   L142-149: "We could have @n == m@ or @n < m@ only if the user's system clock
+//!   was adjusted (say by an NTP process)"). The delay is slept on the monotonic
+//!   clock and the slot is read from the wall clock; when the wall clock runs
+//!   behind the monotonic one, by a step or by a slew, the reading after a full
+//!   `timeLeft` is still in the old slot. Haskell then traces the Warning, keeps
+//!   the slot, and sleeps the new, short `timeLeft` (HF L114-119); the slot
+//!   variable does not change, so the forging thread does not run. So does this
+//!   clock: the old slot is not checked again and the new one is checked once,
+//!   at or after its start. The Warning in that case is cardano-node's own.
+//!   (HF L104-176 read at 5.5.0.0 as well: the same text.)
 //! - `systemTimeWait` (`WallClock/Default.hs` L23-34): before the system start,
 //!   `TraceStartTimeInTheFuture` and wait for it.
 //! - The forging thread is `knownSlotWatcher` (`BlockchainTime/API.hs` L57-77,
