@@ -39,7 +39,7 @@ use dugite_consensus::SelectView;
 use dugite_primitives::hash::{BlockHeaderHash, Hash32};
 use dugite_primitives::time::{BlockNo, SlotNo};
 
-use crate::chain_db::ChainDB;
+use crate::chain_db::{ChainDB, ChangingChainDb};
 
 // ---------------------------------------------------------------------------
 // Public message types
@@ -404,7 +404,7 @@ async fn run_selection_pass(
     ledger_can_reach_origin: &Arc<std::sync::atomic::AtomicBool>,
     incumbent: Option<BlockHeaderHash>,
 ) -> Option<AddBlockResult> {
-    let mut db = chain_db.write().await;
+    let mut db = ChangingChainDb::lock(chain_db).await;
 
     let current_tip_info = db.get_tip_info();
     let current_tip_block_no: u64 = current_tip_info
@@ -678,7 +678,7 @@ async fn process_add_block(
     // --- Step 3: Write to VolatileDB ---------------------------------------
     let extended_tip;
     {
-        let mut db = chain_db.write().await;
+        let mut db = ChangingChainDb::lock(chain_db).await;
         let add_result = match view {
             Some(v) => {
                 db.add_block_with_view(hash.to_owned(), slot, block_no, prev_hash, cbor, v.clone())

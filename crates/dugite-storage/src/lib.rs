@@ -13,7 +13,7 @@ mod praos_fixtures;
 mod tip_era_tests;
 pub mod volatile_db;
 
-pub use chain_db::ChainDB;
+pub use chain_db::{ChainDB, ChangingChainDb};
 pub use chain_sel_queue::{AddBlockResult, ChainSelHandle, ChainSelMessage, InvalidBlockCache};
 pub use config::{
     BlockIndexType, ImmutableConfig, StorageConfig, StorageConfigJson, StorageProfile, UtxoBackend,

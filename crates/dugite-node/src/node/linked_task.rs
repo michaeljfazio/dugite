@@ -8,10 +8,12 @@
 //! in one of them ends the node.
 //!
 //! A task of one connection is not started here: its panic ends the connection.
+//! Nor is the UTxO RPC server ([`run_rpc_part`]).
 
 use std::any::Any;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+#[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -21,12 +23,15 @@ use tokio::task::JoinHandle;
 use tracing::{error, warn};
 
 use super::halt_node;
+use crate::metrics::NodeMetrics;
 
 /// Starts tasks whose end halts the node.
 #[derive(Clone)]
 pub(crate) struct LinkedTasks {
     halt: watch::Sender<Option<String>>,
-    panicked: Arc<AtomicBool>,
+    /// The names of all that were started.
+    #[cfg(test)]
+    pub(crate) started: Arc<std::sync::Mutex<std::collections::BTreeSet<&'static str>>>,
 }
 
 impl LinkedTasks {
@@ -35,14 +40,9 @@ impl LinkedTasks {
     pub(crate) fn new(halt: watch::Sender<Option<String>>) -> Self {
         Self {
             halt,
-            panicked: Arc::default(),
+            #[cfg(test)]
+            started: Arc::default(),
         }
-    }
-
-    /// Whether one of the tasks panicked. What it was changing may be half
-    /// changed.
-    pub(crate) fn panicked(&self) -> bool {
-        self.panicked.load(Ordering::Acquire)
     }
 
     /// Start a task that runs until `shutdown` is set. The node halts when it
@@ -71,22 +71,52 @@ impl LinkedTasks {
         shutdown: Option<watch::Receiver<bool>>,
         task: impl Future<Output = ()>,
     ) {
-        let reason = match AssertUnwindSafe(task).catch_unwind().await {
-            Err(panic) => {
-                self.panicked.store(true, Ordering::Release);
-                format!("the task '{name}' panicked: {}", message(panic.as_ref()))
-            }
-            // A sender that is gone means that the node itself is.
-            Ok(()) if shutdown.is_none_or(|stop| *stop.borrow() || stop.has_changed().is_err()) => {
-                return
-            }
-            Ok(()) => format!("the task '{name}' ended while the node was running"),
+        #[cfg(test)]
+        self.started.lock().unwrap().insert(name);
+        let Some(reason) = unexpected_end(name, shutdown, task).await else {
+            return;
         };
         if halt_node(&self.halt, reason.clone()) {
             error!("TASK HALT: {reason}. The node cannot run without it. Shutting down.");
         } else {
             warn!("{reason}. The node was already halted.");
         }
+    }
+}
+
+/// Run a part of the UTxO RPC server. The node goes on without it, as
+/// cardano-node does without its own: `Cardano/Node/Run.hs` (11.2.4) L495 starts
+/// the server with `withAsync` and does not link it, and after a failure turns it
+/// off (L812-817).
+pub(crate) async fn run_rpc_part(
+    name: &'static str,
+    shutdown: watch::Receiver<bool>,
+    metrics: Arc<NodeMetrics>,
+    task: impl Future<Output = ()>,
+) {
+    if let Some(reason) = unexpected_end(name, Some(shutdown), task).await {
+        metrics.inc_rpc_server_failed();
+        error!("{reason}. The node goes on without it: UTxO RPC is back after a restart.");
+    }
+}
+
+/// Run `task`. Returns what went wrong if it panicked, or ended before `shutdown`
+/// was set. Without a `shutdown` it may end.
+async fn unexpected_end(
+    name: &'static str,
+    shutdown: Option<watch::Receiver<bool>>,
+    task: impl Future<Output = ()>,
+) -> Option<String> {
+    match AssertUnwindSafe(task).catch_unwind().await {
+        Err(panic) => Some(format!(
+            "the task '{name}' panicked: {}",
+            message(panic.as_ref())
+        )),
+        // A sender that is gone means that the node itself is.
+        Ok(()) if shutdown.is_none_or(|stop| *stop.borrow() || stop.has_changed().is_err()) => None,
+        Ok(()) => Some(format!(
+            "the task '{name}' ended while the node was running"
+        )),
     }
 }
 
@@ -119,10 +149,18 @@ pub(crate) struct PanicForTest {
     pub(crate) block_runner: tokio::sync::Notify,
     /// The next connection that is accepted, of either kind.
     pub(crate) next_connection: AtomicBool,
+    /// The task that waits for the UTxO RPC server.
+    pub(crate) rpc_server: AtomicBool,
 }
 
 #[cfg(test)]
 impl PanicForTest {
+    pub(crate) fn in_rpc_server(&self) {
+        if self.rpc_server.load(Ordering::SeqCst) {
+            panic!("test: the UTxO RPC server");
+        }
+    }
+
     pub(crate) fn in_connection(&self) {
         if self.next_connection.swap(false, Ordering::SeqCst) {
             panic!("test: a connection task");

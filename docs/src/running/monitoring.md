@@ -301,6 +301,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_snapshot_skipped_busy_total` | Snapshots skipped because the worker was busy |
 | `dugite_snapshot_failed_total` | Snapshot attempts that failed |
 | `dugite_utxo_flush_failed_total` | UTxO store snapshots that failed in a periodic save or at shutdown. Every failure of the store stops the node, also one this does not count |
+| `dugite_rpc_server_failed_total` | Times the UTxO RPC server, or its feed of new blocks, stopped while the node ran on. Above 0, UTxO RPC needs a restart of the node |
 | `dugite_validation_errors_total{error="..."}` | Transaction validation errors, broken down by error type |
 | `dugite_protocol_errors_total{error="..."}` | Protocol-level errors by type (e.g. handshake failures, connection errors) |
 | `dugite_config_reload_total{result="..."}` | SIGHUP-triggered config reloads by result |

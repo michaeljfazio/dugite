@@ -2057,7 +2057,8 @@ mod tests {
         );
     }
 
-    /// A panic in the task of a responder closes the connection; an end does not.
+    /// A panic in the task of a responder closes the connection, for the peer too.
+    /// Its end does not.
     #[tokio::test]
     async fn a_responder_task_that_panics_closes_the_connection() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2069,21 +2070,34 @@ mod tests {
                 PeerConnection::accept(stream, peer, MAGIC, false, false).await
             }
         );
-        let (_peer, conn) = (peer.unwrap(), conn.unwrap());
-        for panics in [false, true] {
-            let guard = CloseOnPanic {
-                cancel: conn.cancel.clone(),
-                mux_abort: conn.mux_handle.abort_handle(),
-            };
-            let task = tokio::spawn(async move {
-                let _guard = guard;
-                assert!(!panics, "test: a responder's task");
-            });
-            assert_eq!(task.await.is_err(), panics);
-            settle().await;
-            assert_eq!(conn.is_alive(), !panics);
-            assert_eq!(conn.cancel.is_cancelled(), panics);
-        }
+        let (peer, mut conn) = (peer.unwrap(), conn.unwrap());
+        let ends: ServerProtocolTaskFn = Arc::new(|mut channel: MuxChannel, _| {
+            Box::pin(async move {
+                channel.recv().await.unwrap();
+                ServerProtocolOutcome::ClientDone
+            })
+        });
+        let panics: ServerProtocolTaskFn = Arc::new(|_, _| panic!("test: a responder's task"));
+        let waits = counting_responder(&Arc::default());
+        conn.start_server_protocols(ends, panics, waits.clone(), waits.clone(), waits)
+            .unwrap();
+
+        let chainsync = peer.chainsync_client_channel.as_ref().unwrap();
+        chainsync.send(vec![0x81, 0x00]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        settle().await;
+        assert!(conn.is_alive() && !conn.cancel.is_cancelled());
+
+        let blockfetch = peer.blockfetch_client_channel.as_ref().unwrap();
+        blockfetch.send(vec![0x81, 0x00]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while conn.is_alive() || peer.is_alive() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the connection stays open");
+        assert!(conn.cancel.is_cancelled());
     }
 
     /// #924: a failed inbound handshake must CLOSE the socket.

@@ -74,7 +74,7 @@ use dugite_primitives::block::Point;
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_storage::background::SnapshotScheduler;
 use dugite_storage::chain_db::ChainDBError;
-use dugite_storage::{ChainDB, ChainSelHandle, StorageFailure};
+use dugite_storage::{ChainDB, ChainSelHandle, ChangingChainDb, StorageFailure};
 
 use crate::config::NodeConfig;
 use crate::genesis::{
@@ -3941,7 +3941,7 @@ impl Node {
                 tokio::select! {
                     () = chain_sel_runner => {}
                     () = panics.block_runner.notified() => {
-                        let _db = chain_db.write().await;
+                        let _db = ChangingChainDb::lock(&chain_db).await;
                         panic!("test: the block runner");
                     }
                 }
@@ -4745,7 +4745,8 @@ impl Node {
         let loop_broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let _run_ended = SetOnDrop(loop_broken.clone());
         // #760: whatever starts the shutdown, a signal or a halt, the run loop
-        // has to break within the deadline.
+        // has to break within the deadline. Not a linked task: it only waits for
+        // that, and is the last resort when a halt does not work.
         let shutdown_deadline = std::env::var("DUGITE_SHUTDOWN_DEADLINE_SECS")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
@@ -6032,9 +6033,14 @@ impl Node {
                 tip_publisher,
                 shutdown_rx.clone(),
             );
-            tasks.spawn("gRPC tip feed", &shutdown_rx, async move {
-                linked_task::joined(tip_forwarder).await;
-            });
+            tokio::spawn(linked_task::run_rpc_part(
+                "gRPC tip feed",
+                shutdown_rx.clone(),
+                self.metrics.clone(),
+                async move {
+                    linked_task::joined(tip_forwarder).await;
+                },
+            ));
             let mempool_feed = dugite_rpc::MempoolFeed::new(self.mempool.tx_events());
             let rpc_shutdown_rx = shutdown_rx.clone();
             let rpc_cfg_arc = Arc::new(rpc_cfg);
@@ -6055,11 +6061,20 @@ impl Node {
                     );
                     // The server shuts down when shutdown_rx fires; nothing
                     // here waits for that.
-                    tasks.spawn("gRPC server", &shutdown_rx, async move {
-                        if let Some(Err(e)) = linked_task::joined(handle.join).await {
-                            error!("gRPC server failed: {e}");
-                        }
-                    });
+                    #[cfg(test)]
+                    let panics = self.panic_for_test.clone();
+                    tokio::spawn(linked_task::run_rpc_part(
+                        "gRPC server",
+                        shutdown_rx.clone(),
+                        self.metrics.clone(),
+                        async move {
+                            #[cfg(test)]
+                            panics.in_rpc_server();
+                            if let Some(Err(e)) = linked_task::joined(handle.join).await {
+                                error!("gRPC server failed: {e}");
+                            }
+                        },
+                    ));
                 }
                 Err(e) => {
                     error!(
@@ -8278,7 +8293,7 @@ impl Node {
                                 Halt { on_chain: bool },
                             }
                             let cut = {
-                                let mut db = chain_db.write().await;
+                                let mut db = ChangingChainDb::lock(&chain_db).await;
                                 match (ledger.try_read(), fragment.try_write()) {
                                     (Ok(ls), Ok(mut frag)) => {
                                         let tip = ls.tip.point.clone();
@@ -8391,13 +8406,6 @@ impl Node {
     pub(crate) async fn flush_chain_db_for_shutdown(&self) {
         let retain = self.flush_lag_retain().await;
         let mut db = self.chain_db.write().await;
-        // The task may have been changing the ChainDB. Nothing is written from it,
-        // and without the clean marker the next start checks what is on disk, as
-        // after a crash.
-        if self.linked_tasks.panicked() {
-            warn!("Not flushing the ChainDB: a task of the node panicked");
-            return;
-        }
         // `flush_k_deep_on_shutdown` is the k-deep flush from the ChainDB tip, on
         // the ChainDB's k, which is consensus's k (see `Node::new`); the retain
         // form keeps k blocks under the ledger tip instead.

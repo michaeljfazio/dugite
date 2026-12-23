@@ -31,7 +31,6 @@ async fn a_panic_halts_the_node_and_names_the_task() {
     let end = tasks.spawn("a", &running, async { panic!("cause {}", 1) });
     end.await.unwrap();
     assert_eq!(reason(&halt), "the task 'a' panicked: cause 1");
-    assert!(tasks.panicked());
 }
 
 #[tokio::test]
@@ -64,7 +63,6 @@ async fn an_end_halts_the_node_unless_it_is_stopping() {
         reason(&halt),
         "the task 'c' ended while the node was running"
     );
-    assert!(!tasks.panicked());
 }
 
 /// A failure that has halted the node and then panics is reported as itself.
@@ -78,7 +76,6 @@ async fn the_first_cause_is_kept() {
     });
     end.await.unwrap();
     assert_eq!(reason(&halt), "the disk is full");
-    assert!(tasks.panicked());
 }
 
 #[tokio::test]
@@ -215,5 +212,113 @@ fn a_panic_in_a_connection_task_ends_only_the_connection() {
             r = h.node.run() => panic!("Node::run returned: {r:?}"),
             () = peers => {}
         }
+    });
+}
+
+/// What the node cannot run without is started as such. A new task belongs in
+/// this list, or its start says why not.
+#[test]
+fn the_long_running_tasks_are_linked() {
+    with_hang_guard("linked_tasks", || async {
+        let (mut h, target) = node_without_peers(|_| {}).await;
+        h.node.metrics_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|l| l.local_addr())
+            .unwrap()
+            .port();
+        let started = h.node.linked_tasks.started.clone();
+        let mut expected = vec![
+            "DNS re-resolution",
+            "GSM",
+            "apply watchdog",
+            "block runner",
+            "disk monitor",
+            "freeze watchdog",
+            "ledger peer discovery",
+            "ledger watchdog",
+            "metrics server",
+            "node-to-client server",
+            "node-to-node server",
+            "signal handler",
+            "snapshot worker",
+            "storage watchdog",
+            "sync status",
+        ];
+        if cfg!(unix) {
+            expected.push("SIGHUP handler");
+        }
+        expected.sort_unstable();
+        let all = async {
+            once_up(|| TcpStream::connect(target.n2n)).await;
+            let wait = tokio::time::timeout(Duration::from_secs(60), async {
+                while started.lock().unwrap().len() < expected.len() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            });
+            let _ = wait.await;
+            let started: Vec<_> = started.lock().unwrap().iter().copied().collect();
+            assert_eq!(started, expected);
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = all => {}
+        }
+    });
+}
+
+/// The node goes on without its UTxO RPC server, and counts it.
+#[test]
+fn a_panic_in_the_rpc_server_does_not_stop_the_node() {
+    with_hang_guard("rpc_server_panics", || async {
+        let (mut h, target) = node_without_peers(|_| {}).await;
+        h.node.rpc_config = Some(dugite_rpc::RpcConfig {
+            port: 0,
+            ..Default::default()
+        });
+        let panics = &h.node.panic_for_test;
+        panics.rpc_server.store(true, Ordering::SeqCst);
+        let (metrics, halt) = (h.node.metrics.clone(), h.node.ledger_halt.clone());
+        let magic = target.magic as u32;
+        let goes_on = async {
+            let failed = || metrics.rpc_server_failed_total.load(Ordering::Relaxed);
+            while failed() == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let hello = proposal(&[(23 | 0x8000, n2c_data(magic, false))]);
+            let mut client = once_up(|| UnixStream::connect(&target.socket)).await;
+            send(&mut client, HANDSHAKE, &hello).await;
+            assert_reply(receive(&mut client).await, ACCEPT);
+            assert_eq!(failed(), 1);
+            assert!(halt.borrow().is_none());
+        };
+        tokio::select! {
+            biased;
+            r = h.node.run() => panic!("Node::run returned: {r:?}"),
+            () = goes_on => {}
+        }
+    });
+}
+
+/// A node-to-client connection whose task is gone before the handshake is done,
+/// here because the node stops, does not leave the socket open.
+#[test]
+fn a_client_connection_that_ends_in_its_handshake_is_closed() {
+    with_hang_guard("n2c_handshake_dropped", || async {
+        let (mut h, target) = node_without_peers(|_| {}).await;
+        let halt = h.node.ledger_halt.clone();
+        let active = h.node.metrics.clone();
+        let (ended, mut client) = tokio::join!(h.node.run(), async {
+            let client = once_up(|| UnixStream::connect(&target.socket)).await;
+            while active.n2c_connections_active.load(Ordering::Relaxed) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The connection's task waits for the proposal by now.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            halt_node(&halt, "a test".into());
+            client
+        });
+        assert_eq!(ended.unwrap_err().to_string(), "a test");
+        let closed = tokio::time::timeout(Duration::from_secs(5), receive(&mut client)).await;
+        assert!(closed.expect("the socket is still open").is_err());
     });
 }

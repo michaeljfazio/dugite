@@ -555,44 +555,51 @@ async fn a_kill_after_a_block_with_a_large_output_does_not_stop_the_start() {
 const STUCK_CHILD: &str = "DUGITE_TEST_STUCK_CHILD";
 
 /// A halt ends the process also when the run loop never gets to see it, as a
-/// signal does. The node runs in a child process, which must exit by itself.
+/// signal does: a halt that is set, and one by a task that dies. The node runs in
+/// a child process, which must exit by itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_halt_ends_a_node_whose_run_loop_is_stuck() {
-    if std::env::var_os(STUCK_CHILD).is_some() {
+    if let Ok(halted_by) = std::env::var(STUCK_CHILD) {
         let mut h = Harness::new_with(PV, 40, lsm()).await;
         h.bootstrap(Era::Conway, PV).await;
-        let halt = h.node.ledger_halt.clone();
+        let (halt, panics) = (h.node.ledger_halt.clone(), h.node.panic_for_test.clone());
         h.node.in_run_for_test = Some(Box::new(move || {
-            super::halt_node(&halt, "a test".into());
+            if halted_by == "dead task" {
+                panics.block_runner.notify_one();
+            } else {
+                super::halt_node(&halt, "a test".into());
+            }
             std::thread::sleep(Duration::from_secs(600));
         }));
         let _ = h.node.run().await;
         return;
     }
     let name = "node::store_failure_tests::a_halt_ends_a_node_whose_run_loop_is_stuck";
-    let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
-        .args([name, "--exact", "--test-threads=1", "--nocapture"])
-        .env(STUCK_CHILD, "1")
-        .env("DUGITE_SHUTDOWN_DEADLINE_SECS", "1")
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("start the child test process");
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait") {
-            break Some(status);
-        }
-        if started.elapsed() > Duration::from_secs(60) {
-            child.kill().expect("kill");
-            child.wait().expect("wait");
-            break None;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    let status = status.expect("the child was still running after 60 s");
-    let mut out = String::new();
-    let mut pipe = child.stdout.take().expect("piped");
-    std::io::Read::read_to_string(&mut pipe, &mut out).expect("output");
-    assert_eq!(status.code(), Some(1), "{out}");
-    assert!(out.contains("run loop did not break"), "{out}");
+    for halted_by in ["a halt", "dead task"] {
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env(STUCK_CHILD, halted_by)
+            .env("DUGITE_SHUTDOWN_DEADLINE_SECS", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start the child test process");
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("wait") {
+                break Some(status);
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                child.kill().expect("kill");
+                child.wait().expect("wait");
+                break None;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let status = status.expect("the child was still running after 60 s");
+        let mut out = String::new();
+        let mut pipe = child.stdout.take().expect("piped");
+        std::io::Read::read_to_string(&mut pipe, &mut out).expect("output");
+        assert_eq!(status.code(), Some(1), "{halted_by}: {out}");
+        assert!(out.contains("run loop did not break"), "{halted_by}: {out}");
+    }
 }

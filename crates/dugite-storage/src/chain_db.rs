@@ -45,6 +45,9 @@ pub enum ChainDBError {
         hash: String,
         tip: String,
     },
+    /// See [`ChangingChainDb`].
+    #[error("a task panicked while it changed the ChainDB, so nothing more is flushed from it")]
+    HalfChanged,
     /// A flush moved `moved` blocks to the ImmutableDB and then failed.
     #[error("{source} (after {moved} blocks were moved to the ImmutableDB)")]
     PartlyFlushed {
@@ -242,10 +245,48 @@ pub struct ChainDB {
     loe_view: Option<crate::loe_trim::LoeView>,
     /// What the open-time crash-recovery prune removed from the VolatileDB.
     open_prune: UnreachablePrune,
+    /// A task panicked while it changed this ChainDB (see [`ChangingChainDb`]).
+    half_changed: bool,
     /// Exclusive advisory lock on the database directory (issue #929).
     /// Held for the lifetime of this ChainDB; released on drop / process
     /// death. Prevents a second dugite process from interleaving writes.
     _dir_lock: crate::db_lock::DbDirLock,
+}
+
+/// The write lock for a task whose panic does not end the process at once.
+///
+/// tokio's lock is not poisoned by a panic. This guard marks the ChainDB instead,
+/// before it releases the lock: whoever waits for it finds the mark, and no flush
+/// makes permanent what the panic left half changed.
+pub struct ChangingChainDb<'a>(tokio::sync::RwLockWriteGuard<'a, ChainDB>);
+
+impl<'a> ChangingChainDb<'a> {
+    /// No `.await` while the guard is held: a task that is cancelled there drops it
+    /// without a panic, and a half change would stay unmarked.
+    pub async fn lock(chain_db: &'a tokio::sync::RwLock<ChainDB>) -> Self {
+        Self(chain_db.write().await)
+    }
+}
+
+impl std::ops::Deref for ChangingChainDb<'_> {
+    type Target = ChainDB;
+    fn deref(&self) -> &ChainDB {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ChangingChainDb<'_> {
+    fn deref_mut(&mut self) -> &mut ChainDB {
+        &mut self.0
+    }
+}
+
+impl Drop for ChangingChainDb<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.half_changed = true;
+        }
+    }
 }
 
 impl ChainDB {
@@ -310,6 +351,7 @@ impl ChainDB {
             loe_handle: None,
             loe_view: None,
             open_prune: UnreachablePrune::default(),
+            half_changed: false,
             _dir_lock: dir_lock,
         })
     }
@@ -476,6 +518,7 @@ impl ChainDB {
             loe_handle: None,
             loe_view: None,
             open_prune,
+            half_changed: false,
             _dir_lock: dir_lock,
         })
     }
@@ -1575,6 +1618,7 @@ impl ChainDB {
         &mut self,
         blocks: &[(u64, Hash32, u64, Vec<u8>)],
     ) -> Result<u64, ChainDBError> {
+        self.refuse_if_half_changed()?;
         let mut moved = Vec::with_capacity(blocks.len());
         let mut result = Ok(());
         for (slot, hash, block_no, cbor) in blocks {
@@ -1739,9 +1783,19 @@ impl ChainDB {
         self.immutable.get_historical_points(max_count)
     }
 
+    /// Every flush and the clean marker go through this. Without the marker the
+    /// next start checks what is on disk, as after a crash.
+    fn refuse_if_half_changed(&self) -> Result<(), ChainDBError> {
+        if self.half_changed {
+            return Err(ChainDBError::HalfChanged);
+        }
+        Ok(())
+    }
+
     /// Persist ImmutableDB to disk (flush active chunk's secondary index).
     /// Call this on shutdown.
     pub fn persist(&mut self) -> Result<(), ChainDBError> {
+        self.refuse_if_half_changed()?;
         debug!("ChainDB: persisting immutable state");
         self.immutable.flush()?;
         debug!("ChainDB: persist complete");
@@ -3967,6 +4021,62 @@ mod tests {
         }
         assert_eq!(db.flush_to_immutable().unwrap(), 7);
         db
+    }
+
+    /// A task that panics while it changes the ChainDB: whoever waits for the lock
+    /// gets it with the mark set, and nothing is flushed from it any more.
+    #[tokio::test]
+    async fn a_half_changed_chain_db_is_not_flushed() {
+        for panics in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db =
+                ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 3).unwrap();
+            for i in 1..=10u64 {
+                let cbor = format!("block-{i}").into_bytes();
+                let (hash, prev) = (crash_hash(i), crash_hash(i - 1));
+                db.add_block(hash, SlotNo(i * 10), BlockNo(i), prev, cbor)
+                    .unwrap();
+            }
+            let marker = db.immutable_dir().unwrap().join("clean");
+            let db = std::sync::Arc::new(tokio::sync::RwLock::new(db));
+
+            let (locked, is_locked) = tokio::sync::oneshot::channel();
+            let (go, may_go) = tokio::sync::oneshot::channel::<()>();
+            let changing = db.clone();
+            let task = tokio::spawn(async move {
+                let _db = ChangingChainDb::lock(&changing).await;
+                locked.send(()).unwrap();
+                may_go.await.unwrap();
+                assert!(!panics, "test: while it changes the ChainDB");
+            });
+            is_locked.await.unwrap();
+            // Queued behind the task before it ends.
+            let flush = async {
+                let mut db = db.write().await;
+                let batch = db.flush_to_immutable_batch_retain(8, 50);
+                (batch, db.flush_k_deep_on_shutdown(), db.persist())
+            };
+            let ((batch, k_deep, persisted), _) = tokio::join!(biased; flush, async {
+                go.send(()).unwrap();
+            });
+            assert_eq!(task.await.is_err(), panics);
+
+            if panics {
+                assert!(matches!(batch, Err(ChainDBError::HalfChanged)), "{batch:?}");
+                assert!(
+                    matches!(k_deep, Err(ChainDBError::HalfChanged)),
+                    "{k_deep:?}"
+                );
+                assert!(
+                    matches!(persisted, Err(ChainDBError::HalfChanged)),
+                    "{persisted:?}"
+                );
+            } else {
+                assert_eq!((batch.unwrap(), k_deep.unwrap()), (2, 5));
+                persisted.unwrap();
+            }
+            assert_eq!(marker.exists(), !panics);
+        }
     }
 
     /// The open-time prune durably rewrites the WAL, dropping the stale
