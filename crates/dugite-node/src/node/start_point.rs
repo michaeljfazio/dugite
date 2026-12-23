@@ -593,6 +593,12 @@ pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_ne
             kept_slots.extend(file.slot);
             continue;
         }
+        #[cfg(test)]
+        {
+            if tests_killed_prune::now() {
+                return;
+            }
+        }
         match std::fs::remove_file(&file.path) {
             Ok(()) => debug!(snapshot = %file.path.display(), "Pruned old ledger snapshot"),
             Err(e) => {
@@ -601,6 +607,12 @@ pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_ne
             }
         }
         let meta = dugite_ledger::SnapshotMeta::sidecar_path(&file.path);
+        #[cfg(test)]
+        {
+            if tests_killed_prune::now() {
+                return;
+            }
+        }
         match std::fs::remove_file(&meta) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -634,10 +646,74 @@ pub(crate) fn prune_snapshots(database_path: &Path, keep: Option<&Keep>, keep_ne
         if !stale {
             continue;
         }
+        #[cfg(test)]
+        {
+            if tests_killed_prune::in_folder(&entry.path()) {
+                return;
+            }
+        }
         match std::fs::remove_dir_all(entry.path()) {
             Ok(()) => debug!(snapshot = %name, "Pruned old UTxO store snapshot"),
             Err(e) => warn!(snapshot = %name, "Failed to remove old UTxO store snapshot: {e}"),
         }
+    }
+}
+
+/// Ends [`prune_snapshots`] before one of its removals, as a kill does. Per thread.
+#[cfg(test)]
+pub(crate) mod tests_killed_prune {
+    use std::path::Path;
+
+    #[derive(Clone, Copy)]
+    struct Kill {
+        /// The removals that are still made.
+        left: usize,
+        /// Each file of a folder is a removal of its own, and then the folder.
+        in_folders: bool,
+        met: bool,
+    }
+
+    thread_local! {
+        static KILL: std::cell::Cell<Option<Kill>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn arm(left: usize, in_folders: bool) {
+        KILL.set(Some(Kill {
+            left,
+            in_folders,
+            met: false,
+        }));
+    }
+
+    /// Whether the kill was met. Disarms it.
+    pub(crate) fn disarm() -> bool {
+        KILL.take().is_some_and(|kill| kill.met)
+    }
+
+    pub(super) fn now() -> bool {
+        let Some(mut kill) = KILL.get() else {
+            return false;
+        };
+        match kill.left.checked_sub(1) {
+            Some(left) => kill.left = left,
+            None => kill.met = true,
+        }
+        KILL.set(Some(kill));
+        kill.met
+    }
+
+    /// `remove_dir_all` of `folder` begins: it empties it file by file.
+    pub(super) fn in_folder(folder: &Path) -> bool {
+        if KILL.get().is_some_and(|kill| kill.in_folders) {
+            for file in std::fs::read_dir(folder).expect("read").flatten() {
+                assert!(file.file_type().expect("type").is_file(), "a flat folder");
+                if now() {
+                    return true;
+                }
+                std::fs::remove_file(file.path()).expect("remove");
+            }
+        }
+        now()
     }
 }
 
