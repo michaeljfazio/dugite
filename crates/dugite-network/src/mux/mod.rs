@@ -438,7 +438,6 @@ impl<B: Bearer> Mux<B> {
             }
         }
         let mut writer_handle = writer_handle;
-        let mut reader_handle = reader_handle;
         let mut egress_handle = egress_handle;
         let mut ingress_handle = ingress_handle;
         let _abort_guard = AbortOnDrop(vec![
@@ -469,10 +468,18 @@ impl<B: Bearer> Mux<B> {
                     Err(_join_err) => (Err(MuxError::ChannelClosed), false),
                 }
             }
-            // The bearer I/O halves live in these tasks; if either exits (socket
-            // closed, write error) the mux is done — return and let the guard
-            // abort the rest.
-            _ = &mut reader_handle => (Ok(()), true),
+            // The write half lives in this task; if it exits (write error) the
+            // mux is done: return and let the guard abort the rest.
+            //
+            // The reader task has no arm. It ends by itself in two ways only:
+            // after it has handed its read error to the ingress task, or
+            // because the ingress task has ended and dropped the channel it
+            // reads requests from. In both the ingress task's own end is the
+            // reason, and an arm for the reader was ready with it: `select!`
+            // then took either, and an ingress queue overrun, a read error or
+            // an SDU timeout was reported as a clean end half of the time. A
+            // reader that panics drops the reply, which the ingress task reads
+            // as the end of the stream. The guard still aborts the reader.
             _ = &mut writer_handle => (Ok(()), false),
             // A peer that stops reading must not hold a closed connection open.
             () = async {
@@ -548,6 +555,45 @@ mod tests {
         // Verify the channel properties
         assert_eq!(ch.protocol_id(), 2);
         assert_eq!(ch.direction(), Direction::InitiatorDir);
+    }
+
+    /// The mux ends with the ingress task's error, every time: the reader task
+    /// ends right after it, and its end must not be taken for the reason.
+    #[tokio::test]
+    async fn an_ingress_error_is_the_result_of_the_run_every_time() {
+        use tokio::io::AsyncWriteExt;
+        // Without the fix each round reports `Ok(())` with probability 1/2.
+        for round in 0..40 {
+            let (ours, mut peer) = tokio::net::UnixStream::pair().unwrap();
+            let mut mux = Mux::new(crate::bearer::unix::UnixBearer::new(ours), true);
+            let limit = 2 * (HEADER_SIZE + 4);
+            let _unread = mux.subscribe(2, Direction::InitiatorDir, limit);
+            let run = tokio::spawn(mux.run());
+            let header = SduHeader {
+                timestamp: 0,
+                protocol_id: 2,
+                direction: Direction::ResponderDir,
+                payload_length: 4,
+            };
+            let sdu = [&encode_header(&header)[..], &[0u8; 4]].concat();
+            // Two SDUs fill the queue to the limit, header and payload; the third overruns it.
+            for _ in 0..3 {
+                peer.write_all(&sdu).await.unwrap();
+            }
+            // As a peer that closes right after its last byte.
+            if round % 2 == 0 {
+                let _ = peer.shutdown().await;
+            }
+            let ended = tokio::time::timeout(Duration::from_secs(20), run).await;
+            match ended.expect("the mux ends").unwrap() {
+                Err(MuxError::IngressQueueOverrun {
+                    protocol_id: 2,
+                    bytes,
+                    limit: l,
+                }) => assert_eq!((bytes, l), (3 * (HEADER_SIZE + 4), limit), "round {round}"),
+                other => panic!("round {round}: {other:?}"),
+            }
+        }
     }
 
     /// A closed mux ends within [`CLOSE_GRACE`] even when the peer has stopped
