@@ -197,7 +197,8 @@ pub async fn run_n2n_handshake_server(
                 });
             } else {
                 // Magic mismatch — use Refused (tag 2) with the matched version and a reason string
-                let msg = encode_refuse_with_reason(2, our_version, "network magic mismatch");
+                let reason = version_data_mismatch(our_data, their_data);
+                let msg = encode_refuse_with_reason(2, our_version, &reason);
                 channel.send(msg).await.map_err(HandshakeError::from)?;
                 return Err(HandshakeError::NetworkMagicMismatch {
                     ours: our_data.network_magic,
@@ -302,7 +303,7 @@ pub async fn run_n2c_handshake_server(
                 let msg = encode_refuse_with_reason(
                     2,
                     n2c::encode_n2c_version(our_version),
-                    "network magic mismatch",
+                    &version_data_mismatch(our_data, their_data),
                 );
                 channel.send(msg).await.map_err(HandshakeError::from)?;
                 return Err(HandshakeError::NetworkMagicMismatch {
@@ -553,6 +554,12 @@ fn encode_refuse_with_reason(tag: u8, version: u16, reason: &str) -> Vec<u8> {
     enc.u16(version).expect("infallible");
     enc.str(reason).expect("infallible");
     buf
+}
+
+/// The reason `acceptableVersion` refuses another network's version data with (ouroboros-network
+/// f4bf3dd066 `NodeToNode/Version.hs` L146-148, `NodeToClient/Version.hs` L130-132).
+fn version_data_mismatch<T: std::fmt::Display>(ours: &T, theirs: &T) -> String {
+    format!("version data mismatch: {ours} /= {theirs}")
 }
 
 // ─── Decoding helpers ───
@@ -1204,6 +1211,102 @@ mod tests {
         for &v in n2c::N2C_VERSIONS {
             assert!(seen.contains(&v), "query reply missing version {v}");
         }
+    }
+
+    /// The answer of our server, `n2n` or `n2c`, of magic 42, to `proposal`.
+    async fn answer_of_magic_42(n2n: bool, proposal: Vec<u8>) -> Vec<u8> {
+        let (egress_tx, mut egress_rx) = tokio::sync::mpsc::channel(8);
+        let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(8);
+        let mut channel = MuxChannel::new(
+            PROTOCOL_HANDSHAKE,
+            crate::mux::Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            65536,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        ingress_tx
+            .send(bytes::Bytes::from(proposal))
+            .await
+            .expect("open");
+        let result = if n2n {
+            run_n2n_handshake_server(&mut channel, &N2NVersionData::new(42, false, false)).await
+        } else {
+            run_n2c_handshake_server(&mut channel, &N2CVersionData::new(42)).await
+        };
+        assert!(
+            matches!(
+                result,
+                Err(HandshakeError::NetworkMagicMismatch {
+                    ours: 42,
+                    theirs: 43
+                })
+            ),
+            "{result:?}"
+        );
+        egress_rx.recv().await.expect("an answer").2.to_vec()
+    }
+
+    /// The whole answer of cardano-node 11.2.4 (magic 42, no peer sharing) to the same proposal
+    /// of magic 43, measured for versions 14 and 15.
+    #[tokio::test]
+    async fn a_peer_of_another_network_is_told_both_version_data() {
+        let text = "version data mismatch: \
+            NodeToNodeVersionData {networkMagic = NetworkMagic 42, \
+            diffusionMode = InitiatorAndResponderDiffusionMode, \
+            peerSharing = PeerSharingDisabled, query = False, perasSupport = PerasUnsupported} /= \
+            NodeToNodeVersionData {networkMagic = NetworkMagic 43, \
+            diffusionMode = InitiatorAndResponderDiffusionMode, \
+            peerSharing = PeerSharingDisabled, query = False, perasSupport = PerasUnsupported}";
+        for version in [14, 15] {
+            // `[0, {version: [43, false, 0, false]}]`
+            let proposal = vec![
+                0x82, 0x00, 0xa1, version, 0x84, 0x18, 0x2b, 0xf4, 0x00, 0xf4,
+            ];
+            let mut expected = vec![0x82, 0x02, 0x83, 0x02, version, 0x79, 0x01, 0x95];
+            expected.extend_from_slice(text.as_bytes());
+            assert_eq!(
+                hex::encode(answer_of_magic_42(true, proposal).await),
+                hex::encode(expected),
+                "version {version}"
+            );
+        }
+    }
+
+    /// The text cardano-node 11.2.4 gives a local client of another network, measured.
+    #[tokio::test]
+    async fn a_client_of_another_network_is_told_both_version_data() {
+        let proposal = encode_propose_versions_n2c(&[n2c::N2C_V23], &N2CVersionData::new(43));
+        let expected = encode_refuse_with_reason(
+            2,
+            0x8017,
+            "version data mismatch: \
+             NodeToClientVersionData {networkMagic = NetworkMagic 42, query = False} /= \
+             NodeToClientVersionData {networkMagic = NetworkMagic 43, query = False}",
+        );
+        assert_eq!(
+            hex::encode(answer_of_magic_42(false, proposal).await),
+            hex::encode(expected)
+        );
+    }
+
+    /// The other values of the fields, as Haskell's derived `Show` writes them.
+    #[test]
+    fn version_data_is_shown_as_haskell_shows_it() {
+        let mut n2n = N2NVersionData::new(1, true, true);
+        n2n.query = true;
+        assert_eq!(
+            n2n.to_string(),
+            "NodeToNodeVersionData {networkMagic = NetworkMagic 1, \
+             diffusionMode = InitiatorOnlyDiffusionMode, peerSharing = PeerSharingEnabled, \
+             query = True, perasSupport = PerasUnsupported}"
+        );
+        let mut n2c = N2CVersionData::new(1);
+        n2c.query = true;
+        assert_eq!(
+            n2c.to_string(),
+            "NodeToClientVersionData {networkMagic = NetworkMagic 1, query = True}"
+        );
     }
 
     /// #1104: `run_n2n_handshake_server` computed the negotiated
