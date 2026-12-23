@@ -27,9 +27,9 @@ use crate::chain_db::ChainDBError;
 
 /// An exclusive advisory lock on a database directory.
 ///
-/// Held for the lifetime of the owning `ChainDB`. Dropping it closes the
-/// file descriptor, which releases the `flock`, allowing another process
-/// (or a later open in this process) to acquire the database.
+/// Held for the lifetime of the owning `ChainDB`. Dropping it releases the
+/// `flock`, allowing another process (or a later open in this process) to
+/// acquire the database.
 pub struct DbDirLock {
     _file: std::fs::File,
     path: PathBuf,
@@ -88,9 +88,19 @@ impl DbDirLock {
     }
 }
 
-// The flock is released when `_file` is closed on drop. The lock file itself
-// is deliberately left in place — unlinking it would open an acquire/unlink
-// race between two contenders.
+impl Drop for DbDirLock {
+    /// Unlock before the file is closed. The `flock` belongs to the open file,
+    /// not to our descriptor: a child process that another thread has just
+    /// forked holds a copy of the descriptor until its `exec` closes it, and
+    /// closing ours alone would leave the database locked until then.
+    fn drop(&mut self) {
+        // Should this fail, the close that follows releases the lock.
+        let _ = FileExt::unlock(&self._file);
+    }
+}
+
+// The lock file itself is deliberately left in place — unlinking it would open
+// an acquire/unlink race between two contenders.
 
 #[cfg(test)]
 mod tests {
@@ -117,6 +127,17 @@ mod tests {
         {
             let _lock = DbDirLock::acquire(dir.path()).unwrap();
         }
+        let _lock2 = DbDirLock::acquire(dir.path()).expect("reacquire after drop");
+    }
+
+    /// A second descriptor of the same open file is what a forked child has.
+    #[test]
+    fn released_on_drop_though_a_child_has_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock = DbDirLock::acquire(dir.path()).unwrap();
+        let _in_the_child = lock._file.try_clone().unwrap();
+        assert!(DbDirLock::acquire(dir.path()).is_err(), "control: held");
+        drop(lock);
         let _lock2 = DbDirLock::acquire(dir.path()).expect("reacquire after drop");
     }
 }

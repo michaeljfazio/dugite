@@ -194,6 +194,42 @@ pub(super) fn build_node(dir: &std::path::Path, storage: dugite_storage::Storage
     try_build_node(dir, storage).expect("Node::new on a temp database")
 }
 
+/// Drop `node` and wait until nothing holds its database, for a test that opens
+/// the same directory again. The chain-selection task has a share of the
+/// `ChainDB` and lets go of it only when it runs next, after the drop. (A real
+/// restart is a new process.)
+pub(super) async fn close_node(node: Node) {
+    let db = node.database_path.clone();
+    let chain_db = Arc::downgrade(&node.chain_db);
+    let ledger = Arc::downgrade(&node.ledger_state);
+    drop(node);
+    let limit = std::time::Duration::from_secs(10);
+    let start = std::time::Instant::now();
+    loop {
+        // The count is zero before the database itself is dropped, so ask the
+        // locks too.
+        let holders = (chain_db.strong_count(), ledger.strong_count());
+        let locks = if holders == (0, 0) {
+            let chain = dugite_storage::db_lock::DbDirLock::acquire(&db).map(drop);
+            let store = dugite_lsm::check_unlocked(&db.join("utxo-store"));
+            if chain.is_ok() && store.is_ok() {
+                return;
+            }
+            format!("{chain:?}, {store:?}")
+        } else {
+            "not asked".into()
+        };
+        assert!(
+            start.elapsed() < limit,
+            "a task still holds the database {limit:?} after the node was dropped: \
+             {} on the ChainDB, {} on the ledger; locks: {locks}",
+            holders.0,
+            holders.1,
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
 /// As [`build_node`], returning `Node::new`'s error.
 pub(super) fn try_build_node(
     dir: &std::path::Path,

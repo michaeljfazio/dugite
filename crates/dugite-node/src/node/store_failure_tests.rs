@@ -9,7 +9,7 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::transaction::TransactionInput;
 
 use super::empty_topology_tests::{counted_clock, with_hang_guard};
-use super::era_tag_tests::{build_node, Harness};
+use super::era_tag_tests::{build_node, close_node, Harness};
 use super::utxo_pairing_tests::{
     assert_recovered, crash_n_ahead, crash_n_ahead_with, deliver_tx, key, lsm, out,
     restart_and_replay, sorted_utxo, spend, Variant,
@@ -170,7 +170,7 @@ async fn a_start_after_a_failed_flush_has_the_whole_utxo_set() {
     node.replay_ledger_from_storage(rx).await;
     let reason = node.ledger_halted().expect("halted");
     assert!(reason.contains("UTxO store snapshot failed"), "{reason}");
-    drop(node);
+    close_node(node).await;
     for path in blocked {
         std::fs::remove_dir(path).expect("rmdir");
     }
