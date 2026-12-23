@@ -52,6 +52,13 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "the CLI's size display, only when raw_cbor is None",
     ),
     (
+        "dugite-cli/src/commands/utxo_output.rs",
+        1,
+        "the `cborHex` that `query utxo` prints, not a size or a hash: cardano-cli 11.7.0.0 \
+         writes the script anew there, also if the reply has other bytes (the last two cases of \
+         dugite-cli's n2c_utxo_queries.json)",
+    ),
+    (
         "dugite-cli/src/commands/script_file.rs",
         3,
         "the import; the writer of a script that the CLI parsed from JSON; and the check that a \
