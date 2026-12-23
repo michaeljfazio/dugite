@@ -189,14 +189,10 @@ dugite-cli address build \
   --mainnet
 ```
 
-dugite additionally accepts a `--network mainnet|testnet` flag (its own
-extension, predating `--mainnet`/`--testnet-magic`) and, when none of
-`--mainnet`, `--testnet-magic`, or `--network` is given, falls back to the
+The network is required: `--mainnet`, `--testnet-magic` or the
 `CARDANO_NODE_NETWORK_ID` environment variable (`mainnet` or a magic number),
-matching cardano-cli. Resolution order: explicit flags, then `--network`,
-then `CARDANO_NODE_NETWORK_ID`, then mainnet. An unrecognized value from any
-of these sources is a hard error naming the accepted forms — it never falls
-back to testnet silently.
+as in cardano-cli. An option overrides the variable. There is no default, so
+an address of the wrong network cannot come from a forgotten option.
 
 ## Key File Format
 

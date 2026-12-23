@@ -1,3 +1,4 @@
+use super::envelope::AddressNetwork;
 use super::key_file;
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -22,9 +23,8 @@ enum StakeAddressSubcommand {
     Build {
         #[arg(long)]
         stake_verification_key_file: PathBuf,
-        /// Network: mainnet or testnet
-        #[arg(long, default_value = "mainnet")]
-        network: String,
+        #[command(flatten)]
+        network: AddressNetwork,
         #[arg(long)]
         out_file: Option<PathBuf>,
     },
@@ -311,22 +311,18 @@ impl StakeAddressCmd {
                 network,
                 out_file,
             } => {
+                let network_id = network.id()?;
                 let key_hash = key_file::STAKE
                     .read_hash(&stake_verification_key_file)?
                     .to_vec();
 
                 // Reward address: header byte + key hash
                 // Header: 0xe0 (testnet) or 0xe1 (mainnet) for stake key hash
-                let header = if network == "mainnet" { 0xe1u8 } else { 0xe0u8 };
-                let mut addr_bytes = vec![header];
+                let mut addr_bytes = vec![0xe0 | network_id.to_u8()];
                 addr_bytes.extend_from_slice(&key_hash);
 
-                let hrp = if network == "mainnet" {
-                    "stake"
-                } else {
-                    "stake_test"
-                };
-                let addr = bech32::encode::<bech32::Bech32>(bech32::Hrp::parse(hrp)?, &addr_bytes)?;
+                let hrp = bech32::Hrp::parse(network_id.bech32_hrp_stake())?;
+                let addr = bech32::encode::<bech32::Bech32>(hrp, &addr_bytes)?;
 
                 if let Some(ref path) = out_file {
                     std::fs::write(path, &addr)?;

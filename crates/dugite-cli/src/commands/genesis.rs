@@ -1,3 +1,4 @@
+use super::envelope::NodeNetwork;
 use super::key_file;
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -47,10 +48,8 @@ enum GenesisSubcommand {
     InitialTxIn {
         #[arg(long = "verification-key-file", alias = "genesis-utxo-verify-key-file")]
         verification_key_file: PathBuf,
-        #[arg(long)]
-        mainnet: bool,
-        #[arg(long, conflicts_with = "mainnet")]
-        testnet_magic: Option<u32>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Write the input to a file and not to stdout
         #[arg(long)]
         out_file: Option<PathBuf>,
@@ -597,17 +596,10 @@ impl GenesisCmd {
             }
             GenesisSubcommand::InitialTxIn {
                 verification_key_file,
-                mainnet,
-                testnet_magic,
+                network,
                 out_file,
             } => {
-                if !mainnet
-                    && testnet_magic.is_none()
-                    && std::env::var_os("CARDANO_NODE_NETWORK_ID").is_none()
-                {
-                    anyhow::bail!("give the network: --mainnet or --testnet-magic");
-                }
-                let network = super::envelope::resolve_network(mainnet, testnet_magic, None)?;
+                let network = network.id()?;
                 let key_hash = key_file::GENESIS_UTXO.read_hash(&verification_key_file)?;
 
                 // `initialFundsPseudoTxIn`: the "transaction" of an initial output is the hash of

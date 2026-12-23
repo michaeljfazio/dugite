@@ -10,6 +10,7 @@ fn golden() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/cli-11.7")
 }
 
+/// With the network, which every certificate needs: mainnet unless `more` has `--testnet`.
 fn register(out_file: &Path, pledge: &str, cost: &str, margin: &str, more: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
         .current_dir(golden())
@@ -19,6 +20,11 @@ fn register(out_file: &Path, pledge: &str, cost: &str, margin: &str, more: &[&st
         .args(["--reward-account-verification-key-file", "keys/stake.vkey"])
         .args(["--pledge", pledge, "--cost", cost, "--margin", margin])
         .args(more)
+        .args(
+            ["--mainnet"]
+                .iter()
+                .filter(|_| !more.contains(&"--testnet")),
+        )
         .arg("--out-file")
         .arg(out_file)
         .output()
