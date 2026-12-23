@@ -538,6 +538,17 @@ ls_snap_stake() {
         ".stateBefore.esSnapshots[\$f] | $LS_ACTIVE_STAKE_PATH[\$h].swdStake // empty" 2>/dev/null
 }
 
+# epoch_or_fail — the current epoch. A tip query that gives none is asked again.
+epoch_or_fail() {
+    local e
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        e=$(cur_epoch)
+        [[ "$e" =~ ^[0-9]+$ ]] && { echo "$e"; return 0; }
+        sleep 3
+    done
+    return 1
+}
+
 # wait_until_epoch <target-epoch> [budget-seconds] — no-op if already there.
 wait_until_epoch() {
     local target="$1" budget="${2:-1200}" deadline e
@@ -719,8 +730,11 @@ tracker_checkpoint() {
 step "8. submit all early certs (epoch E_START)"
 # ═══════════════════════════════════════════════════════════════════════════
 # From the start of an epoch, so that all of them fit into it.
-wait_until_epoch "$(( $(cur_epoch) + 1 ))"
-E_START=$(cur_epoch)
+if ! E_NOW=$(epoch_or_fail) || ! wait_until_epoch "$(( E_NOW + 1 ))" \
+   || ! E_START=$(epoch_or_fail); then
+    bad "phase 2 cannot start: no epoch from the tip query, or no epoch change"
+    exit "$FAILURES"
+fi
 seg_note setup epoch "phase-2 begins at epoch $E_START"
 R_POOL2=$(( E_START + 2 ))
 F_RET=$(( E_START + 2 ))

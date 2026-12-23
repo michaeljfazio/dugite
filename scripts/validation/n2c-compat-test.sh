@@ -46,7 +46,9 @@
 # EXIT CODES
 #   0 — every query that ran matched (and both sides succeeded)
 #   1 — at least one query diverged, errored, timed out or gave an empty reply;
-#       or no query was compared; or, with --require-all, one was skipped
+#       or no query was compared; or, with --require-all, one was skipped or both
+#       replies were {}, [] or null
+#   2 — nothing was run: a wrong argument, a missing tool or an unusable socket
 #
 # FILING FAILURES AS ISSUES
 #   report.md lists each failing query with a link to its .diff file. The
@@ -66,7 +68,7 @@ DUGITE_SOCKET="${DUGITE_SOCKET:-./node.sock}"
 HASKELL_SOCKET="${HASKELL_SOCKET:-./cardano-node.sock}"
 NETWORK_MAGIC="${NETWORK_MAGIC:-2}"
 OUT_DIR="${OUT_DIR:-}"
-POOL_ID="${POOL_ID:-da71550ba75cbd51635ac8a30fb960aef9b6ffc4193fd3764da1b88e}"
+POOL_ID="${POOL_ID:-}"
 STAKE_ADDR="${STAKE_ADDR:-}"
 TX_IN="${TX_IN:-}"
 ADDRESS="${ADDRESS:-}"
@@ -93,14 +95,16 @@ FLAGS
     --network-magic  <int>    Network magic (2=preview)         [default: 2]
     --out-dir        <path>   Output directory (timestamped if omitted)
     --pool-id        <hex>    Pool ID for pool-state/params/stake-snapshot
-                              [default: SAND preview pool]
+                              [default: on preview the SAND pool; elsewhere
+                              none, and these queries are skipped]
     --stake-addr     <bech>   Stake address for stake-address-info
     --tx-in          <txin>   tx-hash#ix for `utxo --tx-in`
     --address        <addr>   Address for `utxo --address`
-    --only           <name>   Run only this query (repeatable is not supported;
-                              pass comma-separated names if multiple)
+    --only           <name>   Run only this one query (one name, not a list)
     --skip           <name>   Skip this query (may be repeated)
-    --require-all             A skipped query is a failure
+    --require-all             A skipped query is a failure, and so are two equal
+                              replies without content ({}, [] or null). Always
+                              fails together with --only
     --timeout        <secs>   Per-query timeout                 [default: 60]
     -h, --help                Show this help and exit
 
@@ -123,7 +127,9 @@ EXAMPLES
 EXIT CODES
     0  every query that ran matched
     1  any query diverged, errored, timed out or gave an empty reply; or no
-       query was compared; or, with --require-all, one was skipped
+       query was compared; or, with --require-all, one was skipped or both
+       replies were {}, [] or null
+    2  nothing was run: a wrong argument, a missing tool or an unusable socket
 EOF
 }
 
@@ -172,6 +178,15 @@ fi
 if [[ ! -S "$HASKELL_SOCKET" ]]; then
     die "haskell cardano-node socket not found or not a socket: $HASKELL_SOCKET
     (is cardano-node running? pass --haskell-socket or set HASKELL_SOCKET)"
+fi
+
+# Two names of one socket compare a node with itself.
+[[ "$DUGITE_SOCKET" -ef "$HASKELL_SOCKET" ]] \
+    && die "both sockets are the same: $DUGITE_SOCKET and $HASKELL_SOCKET"
+
+# A pool that exists on preview only.
+if [[ -z "$POOL_ID" && "$NETWORK_MAGIC" == "2" ]]; then
+    POOL_ID=da71550ba75cbd51635ac8a30fb960aef9b6ffc4193fd3764da1b88e
 fi
 
 # Derive TESTNET_ARG from magic (mainnet uses --mainnet)
@@ -388,8 +403,8 @@ build_query_cmd() {
             printf '%s\n' query kes-period-info "${TESTNET_ARG[@]}" --op-cert-file "$OPCERT" --output-json
             ;;
         leadership-schedule-current)
-            if [[ -z "${VRF_SKEY:-}" || -z "${POOL_VRF_VKEY:-}" || -z "${GENESIS_FILE:-}" ]]; then
-                echo "SKIP: VRF_SKEY/POOL_VRF_VKEY/GENESIS_FILE env vars not set"
+            if [[ -z "$POOL_ID" || -z "${VRF_SKEY:-}" || -z "${POOL_VRF_VKEY:-}" || -z "${GENESIS_FILE:-}" ]]; then
+                echo "SKIP: --pool-id or VRF_SKEY/POOL_VRF_VKEY/GENESIS_FILE env vars not set"
                 return 1
             fi
             printf '%s\n' query leadership-schedule "${TESTNET_ARG[@]}" \
@@ -399,8 +414,8 @@ build_query_cmd() {
                 --current --output-json
             ;;
         leadership-schedule-next)
-            if [[ -z "${VRF_SKEY:-}" || -z "${POOL_VRF_VKEY:-}" || -z "${GENESIS_FILE:-}" ]]; then
-                echo "SKIP: VRF_SKEY/POOL_VRF_VKEY/GENESIS_FILE env vars not set"
+            if [[ -z "$POOL_ID" || -z "${VRF_SKEY:-}" || -z "${POOL_VRF_VKEY:-}" || -z "${GENESIS_FILE:-}" ]]; then
+                echo "SKIP: --pool-id or VRF_SKEY/POOL_VRF_VKEY/GENESIS_FILE env vars not set"
                 return 1
             fi
             printf '%s\n' query leadership-schedule "${TESTNET_ARG[@]}" \
@@ -501,9 +516,11 @@ normalize_and_diff() {
         : # both are valid JSON, compare normalized
     else
         # Fall back to trimmed textual compare
-        sed -e 's/[[:space:]]*$//' "$dugite_json"  > "$dugite_norm"
-        sed -e 's/[[:space:]]*$//' "$haskell_json" > "$haskell_norm"
+        sed -e 's/[[:space:]]*$//' "$dugite_json"  > "$dugite_norm"  || return 1
+        sed -e 's/[[:space:]]*$//' "$haskell_json" > "$haskell_norm" || return 1
     fi
+    # No reply is empty here. An empty copy was not written, for example on a full disk.
+    [[ -s "$dugite_norm" && -s "$haskell_norm" ]] || return 1
 
     if diff -u "$haskell_norm" "$dugite_norm" > "$diff_out" 2>&1; then
         rm -f "$diff_out"
@@ -520,6 +537,7 @@ RESULT_STATUS=()
 RESULT_DUGITE_EXIT=()
 RESULT_HASKELL_EXIT=()
 RESULT_DIFF=()
+RESULT_NO_CONTENT=()  # 1: equal, and both replies are {}, [] or null
 
 should_skip() {
     local name="$1"
@@ -583,8 +601,11 @@ drive_query() {
     done
 
     if normalize_and_diff "$name"; then
-        log "      PASS"
         RESULT_STATUS[idx]="pass"
+        case "$(cat "$OUT_DIR/diffs/${name}.dugite.norm")" in
+            '{}'|'[]'|null) RESULT_NO_CONTENT[idx]=1; log "      PASS (empty result)" ;;
+            *)              log "      PASS" ;;
+        esac
         return 0
     else
         log "      DIFF (see diffs/${name}.diff)"
@@ -601,13 +622,14 @@ write_reports() {
     local report_md="$OUT_DIR/report.md"
     local report_json="$OUT_DIR/report.json"
     local total=${#QUERY_NAMES[@]}
-    local pass=0 fail=0 skipped=0 errored=0
+    local pass=0 fail=0 skipped=0 errored=0 no_content=0
     local i status
 
     for i in "${!QUERY_NAMES[@]}"; do
         status="${RESULT_STATUS[$i]:-unknown}"
         case "$status" in
-            pass)    pass=$((pass + 1)) ;;
+            pass)    pass=$((pass + 1))
+                     no_content=$((no_content + ${RESULT_NO_CONTENT[$i]:-0})) ;;
             diff)    fail=$((fail + 1)) ;;
             error)   errored=$((errored + 1)) ;;
             skipped) skipped=$((skipped + 1)) ;;
@@ -630,6 +652,8 @@ write_reports() {
         echo "|-------|------|------|-------|---------|"
         echo "| $total | $pass | $fail | $errored | $skipped |"
         echo ""
+        echo "$no_content of the $pass passed with an empty result on both sides."
+        echo ""
         echo "## Per-query results"
         echo ""
         echo "| query | dugite exit | haskell exit | status | diff |"
@@ -639,6 +663,7 @@ write_reports() {
             local de="${RESULT_DUGITE_EXIT[$i]:--}"
             local he="${RESULT_HASKELL_EXIT[$i]:--}"
             local st="${RESULT_STATUS[$i]:-unknown}"
+            [[ "${RESULT_NO_CONTENT[$i]:-0}" == 1 ]] && st="pass (empty result)"
             local diff_link="${RESULT_DIFF[$i]:-}"
             local diff_cell="—"
             if [[ -n "$diff_link" ]]; then
@@ -672,8 +697,8 @@ write_reports() {
         printf '  "haskell_socket": "%s",\n' "$HASKELL_SOCKET"
         printf '  "network_magic": %s,\n' "$NETWORK_MAGIC"
         printf '  "out_dir": "%s",\n' "$OUT_DIR"
-        printf '  "summary": { "total": %d, "pass": %d, "diff": %d, "error": %d, "skipped": %d },\n' \
-            "$total" "$pass" "$fail" "$errored" "$skipped"
+        printf '  "summary": { "total": %d, "pass": %d, "diff": %d, "error": %d, "skipped": %d, "pass_empty_result": %d },\n' \
+            "$total" "$pass" "$fail" "$errored" "$skipped" "$no_content"
         printf '  "queries": [\n'
         local first=1
         for i in "${!QUERY_NAMES[@]}"; do
@@ -705,9 +730,9 @@ write_reports() {
     log_section "REPORT"
     log "Wrote $report_md"
     log "Wrote $report_json"
-    log "Summary: total=$total pass=$pass diff=$fail error=$errored skipped=$skipped"
+    log "Summary: total=$total pass=$pass diff=$fail error=$errored skipped=$skipped pass_empty_result=$no_content"
 
-    RESULT_LINE="$pass passed, $((fail + errored)) failed, $skipped of $total skipped"
+    RESULT_LINE="$pass passed ($no_content of them with an empty result), $((fail + errored)) failed, $skipped of $total skipped"
     if (( fail > 0 || errored > 0 )); then
         RESULT_LINE="$RESULT_LINE — see $OUT_DIR/report.md"
         return 1
@@ -717,7 +742,11 @@ write_reports() {
         return 1
     fi
     if (( REQUIRE_ALL == 1 && skipped > 0 )); then
-        RESULT_LINE="$RESULT_LINE — --require-all allows none"
+        RESULT_LINE="$RESULT_LINE — --require-all allows no skip"
+        return 1
+    fi
+    if (( REQUIRE_ALL == 1 && no_content > 0 )); then
+        RESULT_LINE="$RESULT_LINE — --require-all allows no empty result"
         return 1
     fi
     return 0
@@ -730,7 +759,7 @@ main() {
     log "haskell socket: $HASKELL_SOCKET"
     log "network magic:  $NETWORK_MAGIC"
     log "out dir:        $OUT_DIR"
-    log "pool id:        $POOL_ID"
+    log "pool id:        ${POOL_ID:-none}"
     [[ -n "$STAKE_ADDR" ]] && log "stake addr:     $STAKE_ADDR"
     [[ -n "$TX_IN"      ]] && log "tx in:          $TX_IN"
     [[ -n "$ADDRESS"    ]] && log "address:        $ADDRESS"
