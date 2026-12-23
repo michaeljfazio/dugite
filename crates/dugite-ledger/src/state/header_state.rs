@@ -933,6 +933,14 @@ pub struct HeaderViews {
     /// The hard forks that come at an epoch, see [`next_fork`].
     triggers: BTreeMap<Era, u64>,
     shelley_transition_epoch: u64,
+    /// The eras our own chain is known to have crossed into, read from the ledger
+    /// ([`LedgerState::eras_of_own_epochs`]): `(first_epoch, era)`, ascending.
+    /// [`Self::era_from`] needs the era of the intersection's epoch, and after a restart
+    /// there is a view only of the tip's epoch and the next. Epochs before the first
+    /// entry have no era here.
+    own_eras: Vec<(EpochNo, Era)>,
+    /// The epochs `own_eras` answers for: the immutable tip's to the ledger tip's.
+    own_epochs: Option<(EpochNo, EpochNo)>,
     /// The ledger tip's epoch and snapshots when the pool distributions were last
     /// built.
     built_from: Option<(EpochNo, SnapshotIdentity)>,
@@ -987,7 +995,28 @@ impl HeaderViews {
             self.triggers.clone_from(&ledger.hard_fork_triggers);
         }
         self.shelley_transition_epoch = ledger.shelley_transition_epoch;
+        let own_eras = ledger.eras_of_own_epochs();
+        if self.own_eras != own_eras {
+            self.own_eras = own_eras;
+        }
+        self.own_epochs = Some((oldest.min(tip_epoch), tip_epoch));
         self.built_from = Some((tip_epoch, snapshots));
+    }
+
+    /// The era our chain had in `epoch`, for an epoch from the immutable tip's to the
+    /// ledger tip's (every intersection is in one of them) that is not before the first
+    /// era the ledger recorded a crossing into. `None` otherwise: the caller then answers
+    /// as it does without this record.
+    fn own_era(&self, epoch: EpochNo) -> Option<Era> {
+        let (oldest, tip) = self.own_epochs?;
+        if epoch < oldest || epoch > tip {
+            return None;
+        }
+        self.own_eras
+            .iter()
+            .rev()
+            .find(|(first, _)| *first <= epoch)
+            .map(|(_, era)| *era)
     }
 
     /// The stake distributions of the ledger's snapshots were changed in place:
@@ -1006,6 +1035,16 @@ impl HeaderViews {
     /// the ledger takes, [`next_fork`]. That our chain adopted a version for the epoch
     /// after the intersection's is read from its two views; whether it was known at the
     /// intersection depends on the k blocks there.
+    ///
+    /// An epoch of our chain that has no view any more (after a restart only the tip's
+    /// epoch and the next have one) still has its era where the ledger's record of the
+    /// eras it crossed into reaches it. Without it the answer for an intersection in such
+    /// an epoch is the era our own chain has in the header's epoch, with no regard to the
+    /// k blocks: a fork our chain took counts as known on a chain that left ours before it
+    /// could be. That is still the answer for an epoch before the first recorded crossing
+    /// (a ledger imported from another node's snapshot records only what it crosses
+    /// itself): it can take a header of the new era that cardano-node holds to the old
+    /// one, and it refuses no header of our own chain's era.
     pub fn era_from(
         &self,
         intersection_epoch: EpochNo,
@@ -1013,7 +1052,10 @@ impl HeaderViews {
         security_param: u64,
         header_epoch: EpochNo,
     ) -> Result<Option<Era>, HeaderTip> {
-        let era = |epoch| self.views.get(&epoch).and_then(|v| v.era);
+        let era = |epoch| {
+            let view = self.views.get(&epoch).and_then(|v| v.era);
+            view.or_else(|| self.own_era(epoch))
+        };
         let Some(own) = era(intersection_epoch) else {
             return Ok(era(header_epoch));
         };
