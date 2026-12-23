@@ -10264,6 +10264,12 @@ impl Node {
             WallClockSlot::NoSystemStart => true,
         };
         let at_tip = own_tip_current;
+        // Haskell asks its GSM alone (`delaySnapshotsOnceCaughtUp`, `Node.hs` L885-907,
+        // ouroboros-consensus 5.5.0.0). Ours is in `CaughtUp` from the start in Praos
+        // mode, so the wall clock has to agree.
+        if at_tip && self.gsm_snapshot_rx.borrow().state == crate::gsm::GenesisSyncState::CaughtUp {
+            self.bg_snapshot_scheduler.note_caught_up();
+        }
         let prev_at_tip = self
             .volatile_wal_sync_at_tip
             .load(std::sync::atomic::Ordering::Relaxed);
