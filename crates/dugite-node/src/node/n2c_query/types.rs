@@ -1594,7 +1594,7 @@ pub struct NodeStateSnapshot {
     /// Neither `stake_pools` (live) nor `pool_distr` (the set snapshot) is a
     /// substitute.
     pub spo_voting_stake: Vec<(Vec<u8>, u64)>,
-    /// DRep registration data
+    /// DRep registration data, with the stored expiry (`vsDReps`)
     pub drep_entries: Vec<DRepSnapshot>,
     /// `psDRepState`: the DReps frozen in the pulser, with their stored expiry.
     pub pulser_drep_state: Vec<DRepSnapshot>,

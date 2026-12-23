@@ -149,18 +149,22 @@ pub(crate) fn handle_drep_state(
         Ok(f) => f,
         Err(e) => return *e,
     };
-    match filter_creds {
-        None => QueryResult::DRepState(state.drep_entries.clone()),
-        Some(creds) => {
-            // `Map.restrictKeys` on `Credential DRepRole`: type AND hash.
-            let filtered = restrict_keys(
-                &state.drep_entries,
-                creds.iter().map(|(t, h)| (*t, h.as_slice())),
-                |d| (d.credential_type, d.credential_hash.as_slice()),
-            );
-            QueryResult::DRepState(filtered)
-        }
+    let mut dreps = match filter_creds {
+        None => state.drep_entries.clone(),
+        // `Map.restrictKeys` on `Credential DRepRole`: type AND hash.
+        Some(creds) => restrict_keys(
+            &state.drep_entries,
+            creds.iter().map(|(t, h)| (*t, h.as_slice())),
+            |d| (d.credential_type, d.credential_hash.as_slice()),
+        ),
+    };
+    // `queryDRepState` alone adds the dormant epochs to the stored expiry.
+    let dormant = state.ledger_detail.num_dormant_epochs;
+    for drep in &mut dreps {
+        drep.expiry_epoch =
+            crate::node::query::query_drep_expiry(drep.expiry_epoch, dormant, state.epoch);
     }
+    QueryResult::DRepState(dreps)
 }
 
 /// Handle GetDRepStakeDistr (tag 26).
@@ -686,6 +690,52 @@ mod tests {
         match handle_drep_state(&state, &mut dec) {
             QueryResult::DRepState(dreps) => dreps.len(),
             other => panic!("Expected DRepState, got {other:?}"),
+        }
+    }
+
+    /// `updateDormantDRepExpiry` belongs to `queryDRepState`; `DebugNewEpochState` and
+    /// `DebugEpochState` have the expiry as the ledger holds it.
+    #[test]
+    fn only_the_drep_state_query_adds_the_dormant_epochs() {
+        use crate::node::n2c_query::types::{DRepSnapshot, LedgerStateDetail};
+        let drep = |expiry_epoch| DRepSnapshot {
+            credential_hash: vec![0x6d; 28],
+            credential_type: 0,
+            deposit: 0,
+            anchor_url: None,
+            anchor_hash: None,
+            expiry_epoch,
+            delegators: vec![],
+        };
+        let state = NodeStateSnapshot {
+            epoch: dugite_primitives::EpochNo(20),
+            drep_entries: vec![drep(1000), drep(5)],
+            ledger_detail: std::sync::Arc::new(LedgerStateDetail {
+                num_dormant_epochs: 5,
+                ..Default::default()
+            }),
+            ..NodeStateSnapshot::default()
+        };
+        let expiries = |dreps: &[DRepSnapshot]| -> Vec<u64> {
+            dreps.iter().map(|drep| drep.expiry_epoch).collect()
+        };
+        // tag(258) []: every DRep. One that stays expired gets no epochs back.
+        let mut every = minicbor::Decoder::new(&[0xd9, 0x01, 0x02, 0x80]);
+        match handle_drep_state(&state, &mut every) {
+            QueryResult::DRepState(dreps) => assert_eq!(expiries(&dreps), [1005, 5]),
+            other => panic!("Expected DRepState, got {other:?}"),
+        }
+        match crate::node::n2c_query::protocol::handle_debug_new_epoch_state(&state) {
+            QueryResult::DebugNewEpochState { dreps, .. } => {
+                assert_eq!(expiries(&dreps), [1000, 5]);
+            }
+            other => panic!("Expected DebugNewEpochState, got {other:?}"),
+        }
+        match crate::node::n2c_query::protocol::handle_debug_epoch_state(&state) {
+            QueryResult::DebugEpochState { dreps, .. } => {
+                assert_eq!(expiries(&dreps), [1000, 5]);
+            }
+            other => panic!("Expected DebugEpochState, got {other:?}"),
         }
     }
 
