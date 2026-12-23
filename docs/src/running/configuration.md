@@ -155,10 +155,9 @@ lets it use ledger peers), as cardano-node does: a pool is picked by the square 
 of its stake. Big ledger peers count as root peers. Connections to local roots
 follow `hotValency` / `warmValency` of the topology instead.
 
-One of these is advisory in Dugite: `TargetNumberOfKnownBigLedgerPeers` is not
-enforced as a separate cap, because the known set as a whole is bounded by
-`TargetNumberOfKnownPeers` and selectively forgetting scarce big ledger peers
-would hurt Genesis sync.
+Likewise the node asks for big ledger peers while it knows fewer than
+`TargetNumberOfKnownBigLedgerPeers`, and forgets cold ones (never one that it is
+connected to) while it knows more.
 
 #### Genesis-mode sync targets
 

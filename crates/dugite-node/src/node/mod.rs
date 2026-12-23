@@ -7384,24 +7384,25 @@ impl Node {
                         )
                         .await;
                         // Root peers: request up to the target (RootPeers.belowTarget).
-                        // While only trusted peers are allowed, those are the bootstrap
-                        // peers, which the topology has given.
-                        if big_ledger_peer_requests_enabled {
-                            let target = root_peer_target(
-                                sync_targets_applied,
-                                &self.config,
-                                &runtime_config_rx.borrow(),
-                            );
-                            let _ = public_root_peer_step(
-                                &peer_manager,
-                                &ledger_peers_worker,
-                                &self.ledger_seq,
-                                std::time::Instant::now(),
-                                target,
-                                public_roots,
-                            )
-                            .await;
-                        }
+                        // As there, no gate for the time that only trusted peers are
+                        // allowed. cardano-node answers with the bootstrap peers then
+                        // (cardano-diffusion `PeerSelectionActions.hs` L71-79). dugite is
+                        // never in that state here: its ledger is only judged too old in
+                        // Genesis mode, which has no bootstrap peers.
+                        let target = root_peer_target(
+                            sync_targets_applied,
+                            &self.config,
+                            &runtime_config_rx.borrow(),
+                        );
+                        let _ = public_root_peer_step(
+                            &peer_manager,
+                            &ledger_peers_worker,
+                            &self.ledger_seq,
+                            std::time::Instant::now(),
+                            target,
+                            public_roots,
+                        )
+                        .await;
                     }
                     if genesis_enabled {
                         check_peer_snapshot_against_chain(

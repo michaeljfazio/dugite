@@ -127,6 +127,11 @@ pub struct LedgerPool {
 /// left out. `getPeers` maps each relay, drops pools with no usable relay, and
 /// sorts by stake descending, stable over `Map.toList` (pool key hash
 /// ascending).
+///
+/// Without a SET snapshot there are none, though a MARK may exist: `nesPd` is the
+/// mark from BEFORE the last boundary (`Conway/Rules/NewEpoch.hs` L178-187), so in
+/// the first epoch after a Byron era, or after a genesis without stake, it is empty
+/// too. A genesis with stake and a Mithril snapshot have a SET from the start.
 pub fn ledger_pools(ls: &LedgerState) -> Vec<LedgerPool> {
     let Some(set) = ls.epochs.snapshots.set.as_ref() else {
         return Vec::new();
