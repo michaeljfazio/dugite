@@ -660,6 +660,25 @@ dugite-node run --log-output file --log-dir /var/log/dugite ...
 
 Log files are rotated daily by default. See [Logging](../running/logging.md) for rotation options and multi-target output.
 
+### Keep blocks that the node refuses
+
+To report a block that dugite refuses and other nodes accept, set
+`DUGITE_DECODE_FAIL_DUMP` to a folder and restart the node. It writes there
+
+- `decode_fail_<hash of the bytes>.cbor`: a block from a peer that cannot be decoded
+- `body_mismatch_<block hash>.cbor`: a block whose body is not the one its header names.
+  A Byron block that fails this check is not kept
+
+The bytes come from peers, so the folder takes at most 16 files of each kind, also over
+several runs, and none is larger than 2.5 MB: 82.5 MB in all, with the one file being
+written. When there are 16, no further block of that kind is kept until you remove files;
+the log says so once per run. If the folder has more files from an older version, they
+stay, and nothing is added. Give each node a folder of its own.
+
+A dump that fails does not affect the node, nor does a disk that hangs. One dump is
+written at a time, and a block that is refused meanwhile is not kept. The log says each of
+these once per run, also when it happens again.
+
 ## SIGHUP: Topology Reload and Log Verbosity
 
 Sending `SIGHUP` to the node reloads the topology file and the hot-reloadable

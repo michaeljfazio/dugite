@@ -21,6 +21,7 @@
 pub(crate) mod connection_lifecycle;
 mod current_chain;
 pub(crate) mod epoch;
+pub(crate) mod failure_dump;
 mod fetched_hashes;
 pub(crate) mod forge_clock;
 pub(crate) mod forge_snapshot;
@@ -921,77 +922,7 @@ impl BodyMismatchDiag {
             components,
         }
     }
-
-    /// Write the rejected bytes to `$DUGITE_DECODE_FAIL_DUMP` (the existing
-    /// failure-dump directory) when it is set. Diagnostic only: a failure to
-    /// write is logged and otherwise ignored.
-    ///
-    /// The bytes come from a peer, so the disk this can use is bounded: at most
-    /// [`BODY_MISMATCH_MAX_DUMPS`] files per process, each at most
-    /// [`BODY_MISMATCH_MAX_DUMP_BYTES`] (the BlockFetch per-message limit, which
-    /// the wire already enforces), and a repeat of the same block hash
-    /// overwrites its file rather than adding one.
-    pub(crate) fn dump_if_requested(raw: &[u8], hash: &dugite_primitives::hash::Hash32) {
-        let Ok(dir) = std::env::var("DUGITE_DECODE_FAIL_DUMP") else {
-            return;
-        };
-        static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        Self::dump_bounded(std::path::Path::new(&dir), raw, hash, &WRITTEN);
-    }
-
-    /// The bounded write behind [`Self::dump_if_requested`]; `written` counts
-    /// the dumps this process has already taken. Returns the path written.
-    pub(crate) fn dump_bounded(
-        dir: &std::path::Path,
-        raw: &[u8],
-        hash: &dugite_primitives::hash::Hash32,
-        written: &std::sync::atomic::AtomicUsize,
-    ) -> Option<PathBuf> {
-        use std::sync::atomic::Ordering;
-        if raw.len() > BODY_MISMATCH_MAX_DUMP_BYTES {
-            warn!(
-                bytes = raw.len(),
-                limit = BODY_MISMATCH_MAX_DUMP_BYTES,
-                "not dumping block with mismatched body: larger than the dump size limit"
-            );
-            return None;
-        }
-        let path = dir.join(format!("body_mismatch_{}.cbor", hash.to_hex()));
-        // A rewrite of an existing dump does not take a new slot.
-        if !path.exists() {
-            let taken = written.fetch_add(1, Ordering::Relaxed);
-            if taken >= BODY_MISMATCH_MAX_DUMPS {
-                written.store(BODY_MISMATCH_MAX_DUMPS, Ordering::Relaxed);
-                warn!(
-                    limit = BODY_MISMATCH_MAX_DUMPS,
-                    "not dumping block with mismatched body: dump count limit reached"
-                );
-                return None;
-            }
-        }
-        let _ = std::fs::create_dir_all(dir);
-        match std::fs::write(&path, raw) {
-            Ok(()) => {
-                warn!(path = %path.display(), bytes = raw.len(), "dumped block with mismatched body");
-                Some(path)
-            }
-            Err(e) => {
-                warn!(error = %e, "failed to dump block with mismatched body");
-                None
-            }
-        }
-    }
 }
-
-/// At most this many rejected-body dumps per process, so a peer that keeps
-/// sending mismatched bodies cannot fill the disk of an operator who opted in
-/// to failure dumps (worst case `16 * 2.5 MB = 40 MB`).
-pub(crate) const BODY_MISMATCH_MAX_DUMPS: usize = 16;
-
-/// The largest rejected body that is dumped: the BlockFetch per-message limit
-/// (`MsgBlock`), which a peer cannot exceed on the wire anyway.
-pub(crate) const BODY_MISMATCH_MAX_DUMP_BYTES: usize =
-    dugite_network::protocol::blockfetch::client::MAX_MSG_BLOCK_BYTES;
 
 /// The Byron header <-> body binding for a Byron MAIN block:
 /// `Cardano.Chain.Block.Validation::validateHeaderMatchesBody`, as
@@ -10449,7 +10380,11 @@ impl Node {
                     // compared with the honest copy, and keep the bytes when
                     // the operator opted in to failure dumps.
                     let diag = BodyMismatchDiag::capture(raw_cbor);
-                    BodyMismatchDiag::dump_if_requested(raw_cbor, &block_hash);
+                    failure_dump::dump_if_requested(
+                        failure_dump::Refused::BodyMismatch,
+                        block_hash,
+                        raw_cbor,
+                    );
                     warn!(
                         peer = %fetched.peer,
                         slot = block_slot.0,
@@ -15432,6 +15367,8 @@ mod era_history_startup_tests;
 mod era_shape_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod failure_dump_tests;
 #[cfg(test)]
 mod fetch_better_chain_tests;
 #[cfg(test)]

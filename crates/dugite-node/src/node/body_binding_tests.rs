@@ -204,35 +204,30 @@ async fn body_mismatch_diagnostic_distinguishes_honest_and_substituted_bytes() {
     );
 }
 
-/// The rejected-body dump is fed by peers, so its disk use is bounded: a
-/// repeat of one block hash rewrites its file, at most
-/// `BODY_MISMATCH_MAX_DUMPS` distinct files are written, and a body over
-/// `BODY_MISMATCH_MAX_DUMP_BYTES` is not written at all.
+/// The dumps are fed by peers, so their disk use is bounded: a repeat of one hash
+/// rewrites its file, at most `MAX_DUMPS` distinct files of a kind are written, and a
+/// block over `MAX_DUMP_BYTES` is not written at all.
 #[test]
 fn body_mismatch_dump_is_bounded_in_count_and_size() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use super::failure_dump::{dump, Refused, MAX_DUMPS, MAX_DUMP_BYTES};
     let dir = tempfile::tempdir().unwrap();
-    let written = AtomicUsize::new(0);
-    let max = super::BODY_MISMATCH_MAX_DUMPS;
+    let max = MAX_DUMPS;
     let hash_of = |i: usize| {
         let mut b = [0u8; 32];
         b[..8].copy_from_slice(&(i as u64).to_be_bytes());
         Hash32::from_bytes(b)
     };
-    let dump = |i: usize, raw: &[u8]| {
-        super::BodyMismatchDiag::dump_bounded(dir.path(), raw, &hash_of(i), &written)
-    };
+    let dump = |i: usize, raw: &[u8]| dump(dir.path(), Refused::BodyMismatch, &hash_of(i), raw);
     let files = || std::fs::read_dir(dir.path()).unwrap().count();
 
     // A body over the size limit is refused and takes no slot.
-    let too_big = vec![0u8; super::BODY_MISMATCH_MAX_DUMP_BYTES + 1];
-    assert!(dump(0, &too_big).is_none());
+    let too_big = vec![0u8; MAX_DUMP_BYTES + 1];
+    assert!(dump(0, &too_big).is_err());
     assert_eq!(files(), 0);
-    assert_eq!(written.load(Ordering::Relaxed), 0);
 
     // The first block hash, written twice, is one file and one slot.
-    assert!(dump(0, &[1, 2, 3]).is_some());
-    assert!(dump(0, &[4, 5, 6]).is_some());
+    assert!(dump(0, &[1, 2, 3]).is_ok());
+    assert!(dump(0, &[4, 5, 6]).is_ok());
     assert_eq!(files(), 1);
     assert_eq!(
         std::fs::read(
@@ -245,20 +240,18 @@ fn body_mismatch_dump_is_bounded_in_count_and_size() {
 
     // Distinct hashes fill the remaining slots, then every further one is refused.
     for i in 1..max {
-        assert!(dump(i, &[0xab]).is_some(), "dump {i} of {max} refused");
+        assert!(dump(i, &[0xab]).is_ok(), "dump {i} of {max} refused");
     }
     assert_eq!(files(), max);
     for i in max..max + 100 {
         assert!(
-            dump(i, &[0xab]).is_none(),
+            dump(i, &[0xab]).is_err(),
             "dump {i} past the limit {max} written"
         );
     }
     assert_eq!(files(), max);
-    // The counter stays pinned at the limit, so it cannot wrap.
-    assert_eq!(written.load(Ordering::Relaxed), max);
     // An already-dumped hash can still be refreshed after the limit is reached.
-    assert!(dump(0, &[7]).is_some());
+    assert!(dump(0, &[7]).is_ok());
     assert_eq!(files(), max);
 }
 
