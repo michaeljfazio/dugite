@@ -611,7 +611,8 @@ pub struct NodeMetrics {
     /// From the beginning of a slot to its leadership check.
     pub forge_check_delay_ms: Histogram,
     pub forge_check_delay: LastAndMax,
-    /// Slots between two leadership checks that had none, though one was due.
+    /// Slots between two leadership checks that had none, though one was due, and slots given up
+    /// because the ledger was not on the tip of the selected chain.
     pub forge_slots_missed_total: AtomicU64,
     pub forge_failures: AtomicU64,
     pub blocks_announced: AtomicU64,
@@ -782,10 +783,6 @@ pub struct NodeMetrics {
     /// Exposed as `dugite_is_block_producer` gauge so the TUI can show the
     /// correct role label without inspecting CLI arguments directly.
     pub is_block_producer: AtomicU64,
-    /// 1 once the forge has stopped (until restart) after a chain-selection
-    /// outcome it has no handling for, else 0. A dugite addition: Haskell's
-    /// forge has no such state.
-    pub forging_stopped: AtomicU64,
     /// Hex-encoded pool ID (28-byte Blake2b-224 of the cold verification key).
     ///
     /// Empty string when running as a relay.  Emitted as a Prometheus info metric
@@ -1070,7 +1067,6 @@ impl NodeMetrics {
             active_slots_coeff_x1000: AtomicU64::new(0),
             liveness_threshold_secs: AtomicU64::new(600),
             is_block_producer: AtomicU64::new(0),
-            forging_stopped: AtomicU64::new(0),
             pool_id_hex: std::sync::Mutex::new(String::new()),
             utxo_backend: std::sync::Mutex::new(String::new()),
             compat_metrics: std::sync::atomic::AtomicBool::new(false),
@@ -2068,7 +2064,7 @@ impl NodeMetrics {
             ),
             (
                 "dugite_forge_failures_total",
-                "Block forge attempts that failed",
+                "Blocks that could not be made, or were made and refused or dropped by this node",
                 &self.forge_failures,
             ),
             (
@@ -2649,12 +2645,6 @@ impl NodeMetrics {
                 "dugite_is_block_producer",
                 "1 when running as a block producer (forge credentials loaded), 0 for relay",
                 &self.is_block_producer,
-            ),
-            (
-                "dugite_forging_stopped",
-                "1 when forging has stopped until restart after an unhandled \
-                 chain-selection outcome for a forged block, else 0",
-                &self.forging_stopped,
             ),
             (
                 "dugite_diffusion_mode",

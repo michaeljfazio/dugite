@@ -510,6 +510,33 @@ async fn no_block_without_the_parents_state() {
     assert!(LedgerView::parent(&ls, &stale).is_none());
 }
 
+/// The higher counter wins the tie, but a certificate two ahead of the parent's is invalid: the
+/// node is back on the competing block, whose counter still counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_certificate_two_ahead_wins_no_slot_battle() {
+    let mut b = Battle::new(2).await;
+    let competing = b.compete(vec![]).await;
+    let pool = b.h.creds.pool_id;
+    let ledger = b.h.node.ledger_state.clone();
+    let counter = async || {
+        let ls = ledger.read().await;
+        ls.consensus.opcert_counters.get(&pool).copied()
+    };
+    let before = counter().await;
+    b.h.node.consensus.set_strict_verification(true);
+
+    b.h.node.try_forge_block_at(competing.slot()).await;
+
+    let metrics = &b.h.node.metrics;
+    assert_eq!(metrics.forge_slot_battles_total.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.forge_failures.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.blocks_forged.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.forge_race_lost.load(Ordering::Relaxed), 0);
+    assert_eq!(b.tip().await, *competing.hash());
+    assert_eq!(b.h.chain_db_tip_point().await, b.h.ledger_tip_point().await);
+    assert_eq!(counter().await, before);
+}
+
 /// Our block loses the tie: it is stored, the competing block stays, and nothing leaves the pool.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_slot_battle_keeps_the_pool() {

@@ -3382,7 +3382,7 @@ impl LedgerState {
         // Block is more than one epoch ahead.  The current nonce is NOT the block's
         // (Haskell ticks once, however many epochs lie between): a header that is
         // checked against it can be judged wrongly, either way.  The caller must
-        // refuse such a block (dugite-node `judge_peer_header` does).
+        // refuse such a block (dugite-node `judge_header` does).
         self.consensus.epoch_nonce
     }
 

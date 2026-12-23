@@ -738,67 +738,41 @@ async fn a_forged_block_the_switch_replay_refuses_has_its_transactions_evicted()
     assert!(matches!(next, Forged::Adopted { .. }), "{next:?}");
 }
 
-/// A chain-selection outcome the forge has no handling for (here: no answer,
-/// the selection runner is gone) leaves the ledger's position against the
-/// ChainDB unknown. The forge reports it and forges nothing more, even once
-/// selection works again.
+/// Chain selection does not answer (its runner is gone). The slot is lost with an error, and
+/// the producer forges in the next one that it leads, once selection works again. cardano-node
+/// has no state in which forging has stopped.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_forge_outcome_with_no_handling_stops_forging() {
+async fn no_answer_from_chain_selection_costs_the_slot_only() {
     let (mut h, tip) = producer().await;
     let live = h.node.chain_sel_handle.take();
     let (dead, runner) = dugite_storage::ChainSelHandle::new(Arc::clone(&h.node.chain_db));
     drop(runner);
     h.node.chain_sel_handle = Some(dead);
     let before = h.ledger_tip_point().await;
-    assert_eq!(counter(&h.node.metrics.forging_stopped), 0);
-    let elected = |h: &Harness| {
-        counter(&h.node.metrics.leader_checks_total)
-            - counter(&h.node.metrics.leader_checks_not_elected)
-    };
-    // Up to the first slot the pool leads: the forge forges, gets no answer.
-    let elected_before = elected(&h);
     let mut slot = tip + 1;
-    while elected(&h) == elected_before {
+    while counter(&h.node.metrics.forge_failures) == 0 {
         assert!(
-            slot < tip + 6 * K - 1,
+            slot < tip + 3 * K,
             "the pool leads a slot early in the window"
         );
         h.node.try_forge_block_at(SlotNo(slot)).await;
         slot += 1;
     }
     assert_eq!(h.ledger_tip_point().await, before);
-    assert_eq!(
-        counter(&h.node.metrics.forging_stopped),
-        1,
-        "dugite_forging_stopped reports the stop"
-    );
-
-    // The rest of the forecast window (3k/f = 6k slots past the tip), with
-    // selection working again: no slot is even checked for leadership.
-    h.node.chain_sel_handle = live;
-    let checks = counter(&h.node.metrics.leader_checks_total);
-    for s in slot..tip + 6 * K {
-        h.node.try_forge_block_at(SlotNo(s)).await;
-    }
-    assert_eq!(
-        counter(&h.node.metrics.leader_checks_total),
-        checks,
-        "no leadership check after an unhandled outcome"
-    );
-    assert_eq!(
-        h.ledger_tip_point().await,
-        before,
-        "nothing is forged after an unhandled outcome"
-    );
     assert_eq!(h.chain_db_tip_point().await, before);
-    assert_eq!(counter(&h.node.metrics.is_block_producer), 0);
+    assert_eq!(counter(&h.node.metrics.is_block_producer), 1);
+
+    h.node.chain_sel_handle = live;
+    let next = forge_next(&mut h, slot, tip + 6 * K).await;
+    assert!(matches!(next, Some(Forged::Adopted { .. })), "{next:?}");
 }
 
 /// The fork-switch verdict when the replay left the ledger off the ChainDB
-/// tip: forging stops. (The ChainDB is put back under the ledger here, as an
-/// aborted replay can leave it.)
+/// tip: an error and a failure in the count, and forging goes on. (The ChainDB
+/// is put back under the ledger here, as an aborted replay can leave it.) The
+/// next block's selection brings the two together.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_fork_switch_that_leaves_the_ledger_off_the_chain_db_tip_stops_forging() {
+async fn a_fork_switch_that_leaves_the_ledger_off_the_chain_db_tip_does_not_stop_forging() {
     let (mut h, tip) = producer().await;
     let a1 = Point::Specific(SlotNo(tip), tip_hash(&h.ledger_tip_point().await));
     let Some(Forged::Adopted {
@@ -827,18 +801,11 @@ async fn a_fork_switch_that_leaves_the_ledger_off_the_chain_db_tip_stops_forging
     h.node
         .settle_forge_fork_switch(&a2_block, SlotNo(a2_slot))
         .await;
-    assert_eq!(
-        counter(&h.node.metrics.forging_stopped),
-        1,
-        "dugite_forging_stopped reports the stop"
-    );
+    assert_eq!(counter(&h.node.metrics.forge_failures), 1);
+    assert_eq!(h.chain_db_tip_point().await, a1);
 
-    let ledger = h.ledger_tip_point().await;
-    for slot in a2_slot + 1..a2_slot + 1 + 6 * K {
-        h.node.try_forge_block_at(SlotNo(slot)).await;
-    }
-    assert_eq!(h.ledger_tip_point().await, ledger, "nothing is forged");
-    assert_eq!(h.chain_db_tip_point().await, a1, "nothing is stored");
+    let next = forge_next(&mut h, a2_slot + 1, a2_slot + 1 + 6 * K).await;
+    assert!(matches!(next, Some(Forged::Adopted { .. })), "{next:?}");
 }
 
 // ── The LoE the real GSM actor publishes ────────────────────────────────────

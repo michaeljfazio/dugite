@@ -157,7 +157,7 @@ As in cardano-node, every `SIGHUP` re-reads the three credential files from the 
 
 To demote a producer, move, rename or delete one of the files, send `SIGHUP`, and wait for `block forging is disabled` in the log. From that line on the node runs no leadership check and forges no block, one in progress included. To promote a standby, put the files in place and send `SIGHUP`. A rotated KES key and certificate are picked up the same way.
 
-`dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. If `dugite_forging_stopped` is 1, the node stopped forging after a chain-selection outcome it cannot handle; a `SIGHUP` does not resume it and logs an error saying so. Restart the node.
+`dugite_is_block_producer` is 1 while forging is enabled and 0 otherwise. A block of its own that the node refuses, or cannot store, is an `ERROR` in the log and counts in `dugite_forge_failures_total`; the node goes on with the next slot.
 
 An optional fourth flag, `--shelley-cold-key <FILE>`, points at the cold *signing* key and is used only to derive the pool ID for logging and the `dugite_pool_id_info` metric. It is not required for forging — and on a properly secured setup the cold key lives on an air-gapped machine, so most operators leave it unset.
 

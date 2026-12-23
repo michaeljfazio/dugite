@@ -426,13 +426,10 @@ impl LeadershipChecks {
         // Haskell: if immutableTipSlot == currentSlot → TraceSlotIsImmutable (Error) + exitEarly.
         // Forging at the immutable tip slot would attempt to extend an already-
         // finalized chain point, which every peer would reject.
-        let immutable_tip_slot = {
+        let (immutable_tip_slot, chain_tip) = {
             let db = ctx.chain_db.read().await;
-            db.get_immutable_tip()
-                .point
-                .slot()
-                .map(|s| s.0)
-                .unwrap_or(0)
+            let immutable_tip = db.get_immutable_tip().point.slot();
+            (immutable_tip.map(|s| s.0).unwrap_or(0), db.get_tip())
         };
         if immutable_tip_slot == current_slot {
             error!(
@@ -447,8 +444,26 @@ impl LeadershipChecks {
         // ── Step 4: TraceBlockContext / TraceNoLedgerState ───────────────────
         // Haskell: `ChainDB.withReadOnlyForkerAtPoint bcPrevPoint`:
         // if prev-point is no longer on the selected chain → TraceNoLedgerState (Error) + exitEarly.
-        // We check the ledger state is non-empty (prev_point is available) as a
-        // proxy — detailed forker-at-point semantics are handled in the apply path.
+        // cardano-node builds on the tip of the SELECTED chain (`mkCurrentBlockContext`,
+        // NodeKernel/Forge.hs L212-258, ouroboros-consensus 5.5.0.0). Our state is the ledger's,
+        // which follows the selection inside the run loop, so the two agree here unless a
+        // selected block could not be applied. A block on the ledger's tip would then lose to
+        // the chain we have. (A ledger past the selection does no harm: selecting our block
+        // brings the ledger's blocks with it.)
+        if chain_tip.point != facts.tip && chain_tip.block_number >= facts.block_number {
+            ctx.metrics
+                .forge_slots_missed_total
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            error!(
+                target: "forge",
+                current_slot,
+                chain_tip = %chain_tip.point,
+                ledger_tip = %facts.tip,
+                "TraceNoLedgerState: the ledger is not at the tip of the selected chain — \
+                 skipping forge",
+            );
+            return None;
+        }
         debug!(
             target: "forge",
             current_slot,

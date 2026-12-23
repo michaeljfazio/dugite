@@ -1379,6 +1379,52 @@ impl From<SocketAddr> for BlockSource {
     }
 }
 
+/// Where a block that is to be stored and applied comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockOrigin {
+    Peer(BlockSource),
+    /// This node forged it. No peer is at fault for it: Haskell adds it with
+    /// `noPunishment` (`NodeKernel/Forge.hs` L275, ouroboros-consensus 5.5.0.0).
+    Own,
+}
+
+impl BlockOrigin {
+    fn peer(self) -> Option<BlockSource> {
+        match self {
+            Self::Peer(source) => Some(source),
+            Self::Own => None,
+        }
+    }
+}
+
+/// What became of a block given to [`Node::store_and_apply_block`].
+#[derive(Debug)]
+enum BlockOutcome {
+    /// It is the tip of the ChainDB and of the ledger, and is announced. The Phase-2
+    /// work that was deferred, with the ledger tip the block was applied on.
+    Adopted {
+        deferred: Option<(Point, Vec<dugite_ledger::plutus::Phase2WorkItem>)>,
+    },
+    /// It is stored, now or before, or too old to be, and the selection did not change.
+    NotSelected,
+    /// Chain selection switched forks and the switch was replayed. The block is not
+    /// necessarily on the new chain.
+    Switched,
+    /// The ChainDB selected it, and the ledger is not at its parent.
+    NotConnecting,
+    /// Chain selection did not take it: it is known to be invalid.
+    KnownInvalid(String),
+    /// A check refused it. It is not on the chain.
+    Refused {
+        why: String,
+        blames_transactions: bool,
+    },
+    /// It was not looked at, or could not be stored. Nothing is known against it.
+    NotStored(String),
+    /// As [`Self::NotStored`], because the disk is nearly full.
+    IngestionPaused,
+}
+
 /// Which peer served the exact bytes stored under a block hash, so a block that
 /// is rejected LATER (fork replay) can still be traced to its server.
 ///
@@ -1903,17 +1949,6 @@ struct ForkReplay {
     last: Option<dugite_primitives::block::Block>,
     /// The transactions of the replayed blocks, `last` included.
     confirmed: Vec<dugite_primitives::hash::TransactionHash>,
-}
-
-/// Outcome of a `TriggeredFork` switch-plan execution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ForkSwitchOutcome {
-    /// The fork was adopted (possibly partially — an invalid block mid-fork
-    /// aborts the replay loop but keeps the applied prefix).
-    Replayed,
-    /// The switch could not proceed (rollback failed / fork abandoned);
-    /// the caller must not continue its own apply path.
-    Aborted,
 }
 
 /// Age in seconds of a selection whose tip is at `tip_slot` (`None` = Origin),
@@ -8902,7 +8937,9 @@ impl Node {
         &mut self,
         block: &dugite_primitives::block::Block,
     ) -> Result<(), dugite_consensus::ConsensusError> {
-        let verdict = self.judge_peer_header(block).await;
+        // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
+        let wall_clock_slot = self.wall_clock_slot_for_header_arrival().await;
+        let verdict = self.judge_header(block, wall_clock_slot).await;
         if let Err(e) = &verdict {
             self.header_shadow
                 .refused_by_ledger(*block.hash(), block.era, e);
@@ -8910,22 +8947,20 @@ impl Node {
         verdict
     }
 
-    async fn judge_peer_header(
+    /// `now` is the slot the block may not be ahead of (beyond the clock skew).
+    async fn judge_header(
         &mut self,
         block: &dugite_primitives::block::Block,
+        now: Option<dugite_primitives::time::SlotNo>,
     ) -> Result<(), dugite_consensus::ConsensusError> {
         // Whether the tip block is a Byron EBB, needed only when `block` is one
         // too; looked up before the ledger lock is taken (never ChainDB under it).
         let tip_is_byron_ebb = self.tip_is_byron_ebb_for(block).await;
-        // Haskell `getCurrentSlot` (wall clock) for the future-block guard.
-        let wall_clock_slot = self.wall_clock_slot_for_header_arrival().await;
         let ls = self.ledger_state.read().await;
         let Some(inputs) = self.header_check_inputs(&ls, block, tip_is_byron_ebb)? else {
             return Ok(());
         };
-        let current_slot_for_check = wall_clock_slot
-            .or_else(|| ls.tip.point.slot())
-            .unwrap_or(block.slot());
+        let current_slot_for_check = now.or_else(|| ls.tip.point.slot()).unwrap_or(block.slot());
         // `ls` is the state at the block's parent, and Haskell's chain selection
         // ticks that state to the block's slot, however far that is
         // (`applyChainTick`, then `validateHeader` in `applyHelper`,
@@ -9236,9 +9271,14 @@ impl Node {
                 apply_count = apply.len(),
                 "Reprocessing the stored blocks selected a better chain — switching"
             );
-            let _ = self
-                .apply_fork_switch_plan(None, intersection_hash, intersection_slot, rollback, apply)
-                .await;
+            self.apply_fork_switch_plan(
+                None,
+                intersection_hash,
+                intersection_slot,
+                rollback,
+                apply,
+            )
+            .await;
             // A start goes through every stored chain here, and may halt on a later one.
             // Not while the node runs: the removal rewrites the whole log and halts if
             // it cannot, and peers decide how often a block is refused. There a refused
@@ -9292,7 +9332,7 @@ impl Node {
         intersection_slot: dugite_primitives::time::SlotNo,
         rollback: Vec<dugite_primitives::hash::Hash32>,
         apply: Vec<dugite_primitives::hash::Hash32>,
-    ) -> ForkSwitchOutcome {
+    ) {
         // `rollback` is newest first: its head is the tip selected before the
         // switch.
         let mut failed = dugite_storage::FailedSwitch {
@@ -9304,7 +9344,7 @@ impl Node {
         // Cleared below: nothing returns from this function in between.
         self.switching_fork
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let (mut outcome, mut abandoned) = self
+        let mut abandoned = self
             .apply_fork_switch_plan_once(
                 intersection_hash,
                 intersection_slot,
@@ -9348,7 +9388,7 @@ impl Node {
                 "Failed fork replay: re-selected a chain from the stored candidates"
             );
             failed.tried.push(apply.clone());
-            (outcome, abandoned) = self
+            abandoned = self
                 .apply_fork_switch_plan_once(
                     intersection_hash,
                     intersection_slot,
@@ -9370,7 +9410,6 @@ impl Node {
         if let Some(replay) = replay {
             self.follow_fork_switch(replay).await;
         }
-        outcome
     }
 
     /// Put the selected chain and the ledger on one chain again after a rollback to
@@ -9439,7 +9478,7 @@ impl Node {
         wait
     }
 
-    /// One replay of a switch plan. The flag is true when the replay was
+    /// One replay of a switch plan. True when the replay was
     /// abandoned because a block of the fork was rejected (and so put in the
     /// invalid set or discarded), which makes a fresh selection pass worth
     /// running. `replay` is set once the ledger has left its chain, for
@@ -9452,13 +9491,13 @@ impl Node {
         apply: Vec<dugite_primitives::hash::Hash32>,
         added: Option<AddedBlock>,
         replay: &mut Option<ForkReplay>,
-    ) -> (ForkSwitchOutcome, bool) {
+    ) -> bool {
         // Set where a rejected block abandons the replay.
         let mut abandoned = false;
         // A halted ledger takes no further switch, from either caller (an
         // arriving block, or `reprocess_stored_blocks`), while the node shuts down.
         if self.ledger_halted().is_some() {
-            return (ForkSwitchOutcome::Aborted, false);
+            return false;
         }
         // ── Phase-2 deferral safety: flush BEFORE the ledger rolls back ──────
         //
@@ -9502,7 +9541,7 @@ impl Node {
         {
             // The ledger has gone back: its followers go with it.
             replay.get_or_insert_with(ForkReplay::default);
-            return (ForkSwitchOutcome::Aborted, false);
+            return false;
         }
 
         // Chain selection determined a competing fork is strictly
@@ -9544,7 +9583,7 @@ impl Node {
             // The ledger may have moved: its followers catch up with it.
             replay.get_or_insert_with(ForkReplay::default);
             let settled = self.settle_after_a_failed_rollback(&rollback_point).await;
-            return (ForkSwitchOutcome::Aborted, settled);
+            return settled;
         }
 
         // Replay the new fork's blocks from VolatileDB onto the ledger,
@@ -9828,7 +9867,7 @@ impl Node {
                                             )
                                             .await;
                                         }
-                                        return (ForkSwitchOutcome::Aborted, true);
+                                        return true;
                                     }
                                 }
                             };
@@ -9953,7 +9992,7 @@ impl Node {
                 }
             }
         }
-        (ForkSwitchOutcome::Replayed, abandoned)
+        abandoned
     }
 
     /// The end of a fork switch, whatever way its replays went, and of a deferred
@@ -10002,20 +10041,58 @@ impl Node {
         self.sync_mempool_with_ledger(&confirmed).await;
     }
 
+    /// Store and apply a block that a peer served, see [`Self::store_and_apply_block`].
     async fn apply_fetched_block(&mut self, fetched: FetchedBlock) {
         let source = BlockSource::from(&fetched);
         let block = fetched.block;
+        match self
+            .store_and_apply_block(&block, BlockOrigin::Peer(source))
+            .await
+        {
+            BlockOutcome::IngestionPaused => fetched.on_its_way.put_off(),
+            // Cross-block Phase-2 pooling: stash this block + its deferred Plutus
+            // work items for the run loop's pooled flush.
+            BlockOutcome::Adopted {
+                deferred: Some((parent, items)),
+            } => {
+                // Track the running redeemer count so the run loop flushes by
+                // work-item count (memory) before the block window fills.
+                self.pending_phase2_items += items.len();
+                self.pending_phase2.push(PendingPhase2 {
+                    block: Box::new(block),
+                    items,
+                    parent,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// The one way of a block into the chain, whoever made it: the checks before
+    /// storage, chain selection, the checks against the ledger at its parent, the
+    /// ledger apply, and what follows an adopted block.
+    ///
+    /// Haskell adds its own block like a peer's (`addBlockToChainDB`,
+    /// `NodeKernel/Forge.hs` L274-284, ouroboros-consensus 5.5.0.0), and chain
+    /// selection validates it in full, header included (`applyHelper`,
+    /// `Ledger/Extended.hs` L296-302). `origin` decides only who is held to a
+    /// refusal, and what is counted and logged.
+    async fn store_and_apply_block(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+        origin: BlockOrigin,
+    ) -> BlockOutcome {
         let block_slot = block.slot();
         let block_number = block.block_number();
         let block_hash = *block.hash();
 
         trace!(
-            peer = %fetched.peer,
+            ?origin,
             slot = block_slot.0,
             block = block_number.0,
             hash = %block_hash.to_hex(),
             prev = %block.prev_hash().to_hex(),
-            "Applying fetched block",
+            "Applying block",
         );
 
         // A halted ledger is not at a state any block can be checked
@@ -10025,9 +10102,9 @@ impl Node {
             debug!(
                 slot = block_slot.0,
                 hash = %block_hash.to_hex(),
-                "Ledger halted; fetched block dropped"
+                "Ledger halted; block dropped"
             );
-            return;
+            return BlockOutcome::NotStored("the ledger is halted".into());
         }
 
         // Disk-space back-pressure guard (issue #610).
@@ -10047,8 +10124,7 @@ impl Node {
                 slot = block_slot.0,
                 "Disk ingestion paused — dropping block (disk space critically low)"
             );
-            fetched.on_its_way.put_off();
-            return;
+            return BlockOutcome::IngestionPaused;
         }
 
         // Auto-switch VolatileDB WAL durability mode based on at-tip state.
@@ -10072,7 +10148,11 @@ impl Node {
             self.consensus.security_param,
             self.consensus.active_slot_coeff_rational,
         );
-        let wall_clock_slot = self.wall_clock_slot_for_tip_judgement().await;
+        // The slot of our own block was the wall-clock slot when it was forged.
+        let wall_clock_slot = match origin {
+            BlockOrigin::Peer(_) => self.wall_clock_slot_for_tip_judgement().await,
+            BlockOrigin::Own => WallClockSlot::At(local_tip),
+        };
         let own_tip_current = match wall_clock_slot {
             WallClockSlot::At(wall) => own_tip_is_current(local_tip, Some(wall), stability_window),
             WallClockSlot::PastHorizon => own_tip_is_current(local_tip, None, stability_window),
@@ -10094,7 +10174,7 @@ impl Node {
             if let Err(e) = db.sync_volatile_wal() {
                 warn!(error = %e, "VolatileDB WAL pre-transition fsync failed");
                 self.halt_if_storage_stopped(&db);
-                return;
+                return BlockOutcome::NotStored(e.to_string());
             }
             db.set_volatile_wal_sync_per_write(at_tip);
             drop(db);
@@ -10150,7 +10230,7 @@ impl Node {
             if let Err(e) = db.sync_volatile_wal() {
                 warn!(error = %e, "VolatileDB WAL periodic fsync failed");
                 self.halt_if_storage_stopped(&db);
-                return;
+                return BlockOutcome::NotStored(e.to_string());
             }
             self.last_volatile_wal_sync = std::time::Instant::now();
         }
@@ -10177,7 +10257,7 @@ impl Node {
             // in which a re-tagged non-connecting copy is stored and the honest
             // copy later answered `AlreadyKnown`.
             let rejection = if connects {
-                ls.check_block_era(&block).err().map(|e| e.to_string())
+                ls.check_block_era(block).err().map(|e| e.to_string())
             } else if ls.tip.point != Point::Origin
                 && ls.epoch_of_slot(block_slot.0) == ls.epoch.0
                 && block.era != ls.era
@@ -10197,8 +10277,15 @@ impl Node {
             };
             if let Some(e) = rejection {
                 drop(ls);
+                let BlockOrigin::Peer(source) = origin else {
+                    // The tag, not a transaction in the block (#1240).
+                    return BlockOutcome::Refused {
+                        why: e,
+                        blames_transactions: false,
+                    };
+                };
                 warn!(
-                    peer = %fetched.peer,
+                    peer = %source.peer,
                     slot = block_slot.0,
                     block = block_number.0,
                     hash = %block_hash.to_hex(),
@@ -10214,7 +10301,10 @@ impl Node {
                     .header_validation_failures_total
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.report_peer_fault(source);
-                return;
+                return BlockOutcome::Refused {
+                    why: "wrong era".into(),
+                    blames_transactions: false,
+                };
             }
         }
         // Issue #545 E5 (#550): verify that the block body delivered by
@@ -10260,8 +10350,15 @@ impl Node {
                         block_hash,
                         raw_cbor,
                     );
+                    let refused = BlockOutcome::Refused {
+                        why: e.to_string(),
+                        blames_transactions: true,
+                    };
+                    let BlockOrigin::Peer(source) = origin else {
+                        return refused;
+                    };
                     warn!(
-                        peer = %fetched.peer,
+                        peer = %source.peer,
                         slot = block_slot.0,
                         block = block_number.0,
                         hash = %block_hash.to_hex(),
@@ -10277,7 +10374,7 @@ impl Node {
                     // A protocol violation by the peer; the header may be
                     // honest, so its hash stays adoptable.
                     self.report_peer_fault(source);
-                    return;
+                    return refused;
                 }
                 body_bound_to_header = true;
             }
@@ -10287,10 +10384,17 @@ impl Node {
         // for a main block, and `True` for an EBB (no body proof exists).
         // Same placement and consequence as the Shelley check above: before
         // storage, the hash stays adoptable, the peer is faulted.
-        match byron_body_proof_check(&block) {
+        match byron_body_proof_check(block) {
             Some(Err(e)) => {
+                let refused = BlockOutcome::Refused {
+                    why: e.to_string(),
+                    blames_transactions: true,
+                };
+                let BlockOrigin::Peer(source) = origin else {
+                    return refused;
+                };
                 warn!(
-                    peer = %fetched.peer,
+                    peer = %source.peer,
                     slot = block_slot.0,
                     block = block_number.0,
                     hash = %block_hash.to_hex(),
@@ -10300,31 +10404,50 @@ impl Node {
                      marked invalid"
                 );
                 self.report_peer_fault(source);
-                return;
+                return refused;
             }
             Some(Ok(())) => body_bound_to_header = true,
             None => {}
         }
 
-        // Store in ChainDB via ChainSelQueue.
-        // `fork_replayed` is set to true when the TriggeredFork path has already
-        // applied all fork blocks to the ledger; in that case the single-block
-        // apply path below is skipped.
-        let mut fork_replayed = false;
-        let storage_succeeded = if let Some(ref handle) = self.chain_sel_handle {
-            let cbor = block.raw_cbor.clone().unwrap_or_default();
-            let result = handle
+        // Store in ChainDB via ChainSelQueue, which runs chain selection.
+        let cbor = block.raw_cbor.clone().unwrap_or_default();
+        let result = if let Some(ref handle) = self.chain_sel_handle {
+            handle
                 .submit_block_with_view(
                     block_hash,
                     block_slot,
                     block_number,
                     *block.prev_hash(),
                     cbor,
-                    dugite_consensus::SelectView::of_block(&block),
+                    dugite_consensus::SelectView::of_block(block),
                 )
-                .await;
-            // Record the server only when THESE bytes were actually stored
-            // (never for `AlreadyKnown` / `Invalid`).
+                .await
+        } else {
+            // Fallback: direct ChainDB write.
+            let mut db = self.chain_db.write().await;
+            let stored = db.add_block(
+                block_hash,
+                block_slot,
+                block_number,
+                *block.prev_hash(),
+                cbor,
+            );
+            Some(match (stored, db.get_tip_info()) {
+                (Ok(true), Some((tip_slot, tip_hash, tip_block_no))) => {
+                    dugite_storage::AddBlockResult::AddedAsTip {
+                        tip_hash,
+                        tip_slot,
+                        tip_block_no,
+                    }
+                }
+                (Ok(_), _) => dugite_storage::AddBlockResult::StoredAsFork,
+                (Err(e), _) => dugite_storage::AddBlockResult::StorageFailed(e.to_string()),
+            })
+        };
+        // Record the server only when THESE bytes were actually stored
+        // (never for `AlreadyKnown` / `Invalid`).
+        if let Some(source) = origin.peer() {
             if matches!(
                 result,
                 Some(dugite_storage::AddBlockResult::AddedAsTip { .. })
@@ -10337,93 +10460,112 @@ impl Node {
                     source,
                 );
             }
-            match result {
-                Some(dugite_storage::AddBlockResult::AddedAsTip { .. }) => true,
-                Some(dugite_storage::AddBlockResult::StoredAsFork) => {
-                    // The block did NOT extend `selected_chain` — it sits in
-                    // VolatileDB as a side-fork tip (or as an out-of-order
-                    // gap on the canonical chain) and is waiting for the
-                    // intervening blocks to arrive so a future
-                    // `switch_to_fork` can succeed.  Applying it to the
-                    // ledger now would diverge `ledger.tip` from
-                    // `VolatileDB.selected_chain.tip`, which is exactly the
-                    // catch-up stall pattern observed under concurrent
-                    // BlockFetch from multiple peers: every subsequent
-                    // block sees a "stale" selected_chain tip, marks itself
-                    // `StoredAsFork`, the divergence cascades, and the
-                    // forecast-horizon disconnect terminates sync.
-                    //
-                    // The block is durable in VolatileDB.  When a missing
-                    // ancestor arrives, that ancestor's own selection follows
-                    // its stored successors to this block, and the
-                    // `TriggeredFork` arm below rolls the ledger forward
-                    // through them in one batch.  Any other chain it is on is
-                    // looked at again when a block is added to it, or by
-                    // `reprocess_stored_blocks`.
-                    trace!(
+        }
+        match result {
+            // Our own block is applied and announced only if it is the tip itself.
+            Some(dugite_storage::AddBlockResult::AddedAsTip { tip_hash, .. })
+                if origin == BlockOrigin::Own && tip_hash != block_hash =>
+            {
+                error!(
+                    target: "forge",
+                    forged = %block_hash.to_hex(),
+                    tip = %tip_hash.to_hex(),
+                    "Chain selection put another block on top for the forged one",
+                );
+                return BlockOutcome::NotSelected;
+            }
+            Some(dugite_storage::AddBlockResult::AddedAsTip { .. }) => {}
+            Some(dugite_storage::AddBlockResult::StoredAsFork) => {
+                // The block did NOT extend `selected_chain` — it sits in
+                // VolatileDB as a side-fork tip (or as an out-of-order
+                // gap on the canonical chain) and is waiting for the
+                // intervening blocks to arrive so a future
+                // `switch_to_fork` can succeed.  Applying it to the
+                // ledger now would diverge `ledger.tip` from
+                // `VolatileDB.selected_chain.tip`, which is exactly the
+                // catch-up stall pattern observed under concurrent
+                // BlockFetch from multiple peers: every subsequent
+                // block sees a "stale" selected_chain tip, marks itself
+                // `StoredAsFork`, the divergence cascades, and the
+                // forecast-horizon disconnect terminates sync.
+                //
+                // The block is durable in VolatileDB.  When a missing
+                // ancestor arrives, that ancestor's own selection follows
+                // its stored successors to this block, and the
+                // `TriggeredFork` arm below rolls the ledger forward
+                // through them in one batch.  Any other chain it is on is
+                // looked at again when a block is added to it, or by
+                // `reprocess_stored_blocks`.
+                trace!(
+                    slot = block_slot.0,
+                    block = block_number.0,
+                    hash = %block_hash.to_hex(),
+                    "StoredAsFork — block on side fork / out-of-order; skipping ledger apply"
+                );
+                return BlockOutcome::NotSelected;
+            }
+            Some(dugite_storage::AddBlockResult::AlreadyKnown) => {
+                // The block is already in VolatileDB or ImmutableDB and
+                // was either applied previously (canonical) or rejected
+                // as a stale fork.  Re-applying would either no-op or
+                // diverge; either way the caller's apply path is the
+                // wrong place to handle it.
+                trace!(
+                    slot = block_slot.0,
+                    block = block_number.0,
+                    hash = %block_hash.to_hex(),
+                    "AlreadyKnown — block already in ChainDB; skipping ledger apply"
+                );
+                return BlockOutcome::NotSelected;
+            }
+            Some(dugite_storage::AddBlockResult::OlderThanImmutableTip) => {
+                // The immutable tip passed the block between the request
+                // and its arrival, or the peer follows a fork that branched
+                // off before it. Not stored, and no fault of the peer.
+                trace!(
+                    slot = block_slot.0,
+                    block = block_number.0,
+                    hash = %block_hash.to_hex(),
+                    "Ignoring a block at or below the immutable tip"
+                );
+                return BlockOutcome::NotSelected;
+            }
+            Some(dugite_storage::AddBlockResult::TriggeredFork {
+                intersection_hash,
+                intersection_slot,
+                rollback,
+                apply,
+            }) => {
+                if origin == BlockOrigin::Own {
+                    info!(
+                        target: "forge",
                         slot = block_slot.0,
-                        block = block_number.0,
-                        hash = %block_hash.to_hex(),
-                        "StoredAsFork — block on side fork / out-of-order; skipping ledger apply"
+                        forged = %block_hash.to_hex(),
+                        forged_in_switch = apply.contains(&block_hash),
+                        intersection_slot = intersection_slot.0,
+                        apply_count = apply.len(),
+                        "Forge: chain selection switched forks; replaying the switch",
                     );
-                    return;
                 }
-                Some(dugite_storage::AddBlockResult::AlreadyKnown) => {
-                    // The block is already in VolatileDB or ImmutableDB and
-                    // was either applied previously (canonical) or rejected
-                    // as a stale fork.  Re-applying would either no-op or
-                    // diverge; either way the caller's apply path is the
-                    // wrong place to handle it.
-                    trace!(
-                        slot = block_slot.0,
-                        block = block_number.0,
-                        hash = %block_hash.to_hex(),
-                        "AlreadyKnown — block already in ChainDB; skipping ledger apply"
-                    );
-                    return;
-                }
-                Some(dugite_storage::AddBlockResult::OlderThanImmutableTip) => {
-                    // The immutable tip passed the block between the request
-                    // and its arrival, or the peer follows a fork that branched
-                    // off before it. Not stored, and no fault of the peer.
-                    trace!(
-                        slot = block_slot.0,
-                        block = block_number.0,
-                        hash = %block_hash.to_hex(),
-                        "Ignoring a block at or below the immutable tip"
-                    );
-                    return;
-                }
-                Some(dugite_storage::AddBlockResult::TriggeredFork {
+                // The replay applies the block too, if it is on the new chain.
+                self.apply_fork_switch_plan(
+                    Some(AddedBlock {
+                        hash: block_hash,
+                        sender: origin.peer(),
+                    }),
                     intersection_hash,
                     intersection_slot,
                     rollback,
                     apply,
-                }) => {
-                    match self
-                        .apply_fork_switch_plan(
-                            Some(AddedBlock {
-                                hash: block_hash,
-                                sender: Some(source),
-                            }),
-                            intersection_hash,
-                            intersection_slot,
-                            rollback,
-                            apply,
-                        )
-                        .await
-                    {
-                        ForkSwitchOutcome::Replayed => {
-                            fork_replayed = true;
-                            true
-                        }
-                        ForkSwitchOutcome::Aborted => return,
-                    }
-                }
-                Some(dugite_storage::AddBlockResult::Invalid(reason)) => {
-                    // The peer is asked for it again every minute, so it is not held to
-                    // this. Haskell does so (`ChainSel.hs` L437-448) and never asks for
-                    // a block again that is in the VolatileDB (`getIsFetched`).
+                )
+                .await;
+                return BlockOutcome::Switched;
+            }
+            Some(dugite_storage::AddBlockResult::Invalid(reason)) => {
+                // The peer is asked for it again every minute, so it is not held to
+                // this. Haskell does so (`ChainSel.hs` L437-448) and never asks for
+                // a block again that is in the VolatileDB (`getIsFetched`).
+                if let Some(source) = origin.peer() {
                     if self.rejected_blocks.is_new(source.peer, block_hash) {
                         warn!(
                             peer = %source.peer,
@@ -10434,46 +10576,21 @@ impl Node {
                             "Fetched block is known to be invalid: not stored"
                         );
                     }
-                    return;
                 }
-                Some(dugite_storage::AddBlockResult::StorageFailed(_)) => {
-                    self.halt_if_storage_stopped(&*self.chain_db.read().await);
-                    false
-                }
-                None => {
-                    error!("ChainSelQueue runner exited — block not stored");
-                    return;
-                }
+                return BlockOutcome::KnownInvalid(reason);
             }
-        } else {
-            // Fallback: direct ChainDB write.
-            let cbor = block.raw_cbor.clone().unwrap_or_default();
-            let mut db = self.chain_db.write().await;
-            let stored = db
-                .add_block(
-                    block_hash,
-                    block_slot,
-                    block_number,
-                    *block.prev_hash(),
-                    cbor,
-                )
-                .is_ok();
-            self.halt_if_storage_stopped(&db);
-            stored
-        };
-
-        if !storage_succeeded {
-            warn!(
-                slot = block_slot.0,
-                "Failed to store fetched block — skipping ledger apply"
-            );
-            return;
-        }
-
-        // When TriggeredFork already replayed all fork blocks (including the
-        // incoming block) onto the ledger, skip the single-block apply path.
-        if fork_replayed {
-            return;
+            Some(dugite_storage::AddBlockResult::StorageFailed(reason)) => {
+                self.halt_if_storage_stopped(&*self.chain_db.read().await);
+                warn!(
+                    slot = block_slot.0,
+                    reason, "Failed to store a block — skipping ledger apply"
+                );
+                return BlockOutcome::NotStored(reason);
+            }
+            None => {
+                error!("ChainSelQueue runner exited — block not stored");
+                return BlockOutcome::NotStored("chain selection gave no answer".into());
+            }
         }
 
         // Check if this block connects to the current ledger tip.
@@ -10502,7 +10619,7 @@ impl Node {
                 block = block_number.0,
                 "Block stored in ChainDB but skipping ledger apply (out of order)"
             );
-            return;
+            return BlockOutcome::NotConnecting;
         }
 
         // Full Praos header validation (cardano-node `updateChainDepState`
@@ -10515,8 +10632,34 @@ impl Node {
         // block's parent, which the ledger is on only now. A block fetched ahead
         // of its parent waits in the ChainDB until the chain reaches it. From the
         // parent's state a slot in the same or the next epoch can always be judged,
-        // so there is no forecast range for it here (see `judge_peer_header`).
-        if let Err(reason) = self.validate_peer_header_full(&block).await {
+        // so there is no forecast range for it here (see `judge_header`).
+        //
+        // Our own block passes the same check, but for the clock: Haskell looks at that
+        // in the ChainSync client only (`InFutureCheck`), not when a block is added.
+        let verdict = match origin {
+            BlockOrigin::Peer(_) => self.validate_peer_header_full(block).await,
+            BlockOrigin::Own => self.judge_header(block, Some(block_slot)).await,
+        };
+        if let Err(reason) = verdict {
+            let wrong_era = matches!(reason, dugite_consensus::ConsensusError::WrongEra(_));
+            let refused = BlockOutcome::Refused {
+                why: reason.to_string(),
+                blames_transactions: !wrong_era,
+            };
+            let BlockOrigin::Peer(source) = origin else {
+                self.metrics
+                    .header_validation_failures_total
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let parent = self.ledger_state.read().await.tip.point.clone();
+                self.remove_own_refused_block(
+                    block,
+                    &parent,
+                    "forged block: header refused",
+                    invalid_blocks::cause_of_header(&reason),
+                )
+                .await;
+                return refused;
+            };
             // ── FutureBlock is a TRANSIENT condition, not a permanent failure ──
             //
             // Haskell cardano-node handles blocks from the future entirely in
@@ -10545,9 +10688,9 @@ impl Node {
             // out of chain selection until its slot comes: the stored blocks are
             // then looked at again (`release_early_blocks`).  A re-offered copy
             // is AlreadyKnown and would not select it.
-            if matches!(reason, dugite_consensus::ConsensusError::WrongEra(_)) {
+            if wrong_era {
                 warn!(
-                    peer = %fetched.peer,
+                    peer = %source.peer,
                     slot = block_slot.0,
                     block = block_number.0,
                     hash = %block_hash.to_hex(),
@@ -10568,11 +10711,11 @@ impl Node {
                     WrongEraCulprit::Peer(source),
                 )
                 .await;
-                return;
+                return refused;
             }
             if matches!(reason, dugite_consensus::ConsensusError::FutureBlock { .. }) {
                 warn!(
-                    peer = %fetched.peer,
+                    peer = %source.peer,
                     slot = block_slot.0,
                     block = block_number.0,
                     hash = %block_hash.to_hex(),
@@ -10588,11 +10731,11 @@ impl Node {
                 };
                 self.hold_early_block(block_hash, block_slot, &parent_point)
                     .await;
-                return;
+                return refused;
             }
 
             warn!(
-                peer = %fetched.peer,
+                peer = %source.peer,
                 slot = block_slot.0,
                 block = block_number.0,
                 hash = %block_hash.to_hex(),
@@ -10631,7 +10774,7 @@ impl Node {
             )
             .await;
             self.report_peer_fault(source);
-            return;
+            return refused;
         }
 
         // Determine validation mode.
@@ -10667,7 +10810,9 @@ impl Node {
         // `DUGITE_TRUSTED_CATCHUP=1` opts OUT into the old fast (UNSAFE) reapply
         // behaviour for dev/profiling throughput runs only — it trusts peers and
         // skips Plutus, ~25x faster at Babbage+ but NOT cardano-node-equivalent.
-        let trusted_catchup = trusted_catchup_enabled();
+        //
+        // A block of our own is validated in full whatever that says.
+        let trusted_catchup = origin != BlockOrigin::Own && trusted_catchup_enabled();
         let validation_mode = if trusted_catchup {
             BlockValidationMode::ApplyOnly
         } else {
@@ -10761,10 +10906,10 @@ impl Node {
             // now and yields no items. Both produce a byte-identical delta.
             let apply_result = if should_defer_phase2 {
                 tokio::task::block_in_place(|| {
-                    ls.apply_block_with_delta_defer(&block, validation_mode)
+                    ls.apply_block_with_delta_defer(block, validation_mode)
                 })
             } else {
-                tokio::task::block_in_place(|| ls.apply_block_with_delta(&block, validation_mode))
+                tokio::task::block_in_place(|| ls.apply_block_with_delta(block, validation_mode))
                     .map(|delta| (delta, Vec::new()))
             };
             match apply_result {
@@ -10867,7 +11012,33 @@ impl Node {
                     }
                     (delta, items)
                 }
-                Err(dugite_ledger::state::LedgerError::WrongBlockEra { .. }) => {
+                Err(e) if origin == BlockOrigin::Own => {
+                    // Undo the partial apply before anything else sees it.
+                    {
+                        let seq = self.ledger_seq.read().await;
+                        undo_failed_block_apply(&mut ls, &seq, block_slot, &block_hash);
+                    }
+                    let parent = ls.tip.point.clone();
+                    // The ledger is free before the caller waits for the mempool. Lock
+                    // order: the mempool's state, then the ledger. A submitter holds the
+                    // state while it waits for the ledger read of its judgement.
+                    drop(ls);
+                    self.metrics
+                        .block_apply_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.remove_own_refused_block(
+                        block,
+                        &parent,
+                        "forged block refused by the ledger",
+                        invalid_blocks::cause_of_ledger(&e),
+                    )
+                    .await;
+                    return BlockOutcome::Refused {
+                        why: e.to_string(),
+                        blames_transactions: own_block_failure_blames_transactions(&e),
+                    };
+                }
+                Err(e @ dugite_ledger::state::LedgerError::WrongBlockEra { .. }) => {
                     // Defence in depth: header validation rejects this first.
                     // Same handling: discard the copy, keep its hash usable.
                     drop(ls);
@@ -10875,13 +11046,16 @@ impl Node {
                         .header_validation_failures_total
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let parent_point = self.ledger_state.read().await.tip.point.clone();
-                    self.discard_wrong_era_block(
-                        block_hash,
-                        &parent_point,
-                        WrongEraCulprit::Peer(source),
-                    )
-                    .await;
-                    return;
+                    let culprit = match origin.peer() {
+                        Some(source) => WrongEraCulprit::Peer(source),
+                        None => WrongEraCulprit::Reported,
+                    };
+                    self.discard_wrong_era_block(block_hash, &parent_point, culprit)
+                        .await;
+                    return BlockOutcome::Refused {
+                        why: e.to_string(),
+                        blames_transactions: false,
+                    };
                 }
                 Err(e) => {
                     // The block reached here as `AddedAsTip`: ChainDB's selected
@@ -10911,7 +11085,7 @@ impl Node {
                     // or a dugite validation bug — the operator must be able to
                     // tell from the error which one.
                     error!(
-                        peer = %fetched.peer,
+                        ?origin,
                         slot = block_slot.0,
                         block = block_number.0,
                         hash = %block_hash.to_hex(),
@@ -10928,12 +11102,17 @@ impl Node {
                         invalid_blocks::cause_of_ledger(&e),
                     )
                     .await;
-                    if body_bound_to_header {
-                        self.punish_for_the_block(source, &block, &e).await;
-                    } else {
-                        self.report_peer_fault(source);
+                    if let Some(source) = origin.peer() {
+                        if body_bound_to_header {
+                            self.punish_for_the_block(source, block, &e).await;
+                        } else {
+                            self.report_peer_fault(source);
+                        }
                     }
-                    return;
+                    return BlockOutcome::Refused {
+                        why: e.to_string(),
+                        blames_transactions: true,
+                    };
                 }
             }
         };
@@ -10958,8 +11137,8 @@ impl Node {
         // That turns a missed re-anchor site from "degraded for the process
         // lifetime" into "degraded for one block", which is the property that
         // would have kept #985 from being a permanent wedge. The other push
-        // sites (fork replay, forge) need no copy of this: any of them is
-        // followed by live applies through here.
+        // site (fork replay) needs no copy of this: it is followed by live
+        // applies through here.
         //
         // WARN not ERROR — the condition is already handled; the log exists to
         // get the missing re-anchor site found and fixed.
@@ -10984,28 +11163,29 @@ impl Node {
         // Update consensus tip.
         self.consensus.update_tip(block.tip());
 
-        // Log the new block at INFO level so operators can see chain advancement
-        let hash_hex = block.header.header_hash.to_hex();
-        info!(
-            era = %block.era,
-            slot = block_slot.0,
-            block = block_number.0,
-            txs = block.transactions.len(),
-            hash = %hash_hex,
-            "Chain extended",
-        );
+        match origin {
+            BlockOrigin::Peer(_) => {
+                // At INFO level so operators can see chain advancement.
+                info!(
+                    era = %block.era,
+                    slot = block_slot.0,
+                    block = block_number.0,
+                    txs = block.transactions.len(),
+                    hash = %block_hash.to_hex(),
+                    "Chain extended",
+                );
+                self.metrics.record_block_received();
+                self.metrics
+                    .blocks_received
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.metrics
+                    .blocks_applied
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            BlockOrigin::Own => self.record_adopted_forged_block(block),
+        }
 
-        // Update metrics.
-        self.metrics.record_block_received();
-        self.metrics
-            .blocks_received
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.metrics
-            .blocks_applied
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // Tip-query staleness fix (2026-05-16): shared post-apply housekeeping
-        // also used by try_forge_block_at.  Replaces the previous inline
-        // metric/mempool/snapshot updates.
+        // Tip-query staleness fix (2026-05-16): shared post-apply housekeeping.
         self.post_block_apply_updates(block.era, block_slot, block_number)
             .await;
 
@@ -11016,7 +11196,7 @@ impl Node {
             let mut hash_bytes = [0u8; 32];
             hash_bytes.copy_from_slice(block.header.header_hash.as_ref());
             let subscribers = tx.receiver_count();
-            let _ = tx.send(dugite_network::BlockAnnouncement {
+            let delivered = tx.send(dugite_network::BlockAnnouncement {
                 slot: block_slot.0,
                 hash: hash_bytes,
                 block_number: block_number.0,
@@ -11029,15 +11209,47 @@ impl Node {
                     era: block.era,
                 });
             }
-            debug!(
-                slot = block_slot.0,
-                block = block_number.0,
-                subscribers,
-                "live-tip: announced block to peers"
-            );
+            match origin {
+                BlockOrigin::Peer(_) => debug!(
+                    slot = block_slot.0,
+                    block = block_number.0,
+                    subscribers,
+                    "live-tip: announced block to peers"
+                ),
+                BlockOrigin::Own if subscribers == 0 => {
+                    warn!(
+                        target: "forge",
+                        slot = block_slot.0,
+                        block_no = block_number.0,
+                        block_hash = %block_hash.to_hex(),
+                        "Forged block announced but NO peers are subscribed — \
+                         block will NOT propagate and will be orphaned. \
+                         Check that at least one N2N peer is connected and in hot state."
+                    );
+                    self.metrics
+                        .forge_announce_no_subscribers
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                BlockOrigin::Own => info!(
+                    target: "forge",
+                    slot = block_slot.0,
+                    block_no = block_number.0,
+                    block_hash = %block_hash.to_hex(),
+                    subscribers,
+                    delivered = delivered.unwrap_or(0),
+                    "Announced forged block to peers"
+                ),
+            }
             self.metrics
                 .blocks_announced
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if origin == BlockOrigin::Own {
+            warn!(
+                target: "forge",
+                slot = block_slot.0,
+                block_no = block_number.0,
+                "Forged block has no announcement channel — block will NOT propagate"
+            );
         }
 
         // The mempool's sync with the new ledger: after the block is announced, as Haskell's
@@ -11053,18 +11265,8 @@ impl Node {
         // per-block O(k) WAL rewrite.  Batching it on the 250 ms ticker keeps
         // WAL rewrites to ~4/s while still bounding VolatileDB to the k window.
 
-        // Cross-block Phase-2 pooling: stash this block + its deferred Plutus
-        // work items for the run loop's pooled flush. `block` is moved here
-        // after its last borrow (the announce above), so no clone is needed.
-        if let Some(parent) = deferred_parent {
-            // Track the running redeemer count so the run loop flushes by
-            // work-item count (memory) before the block window fills.
-            self.pending_phase2_items += deferred_items.len();
-            self.pending_phase2.push(PendingPhase2 {
-                block: Box::new(block),
-                items: deferred_items,
-                parent,
-            });
+        BlockOutcome::Adopted {
+            deferred: deferred_parent.map(|parent| (parent, deferred_items)),
         }
     }
 
@@ -11391,10 +11593,8 @@ impl Node {
     /// Nor does it build the state for local queries: a client that acquires one does
     /// ([`local_state`]).
     ///
-    /// Both `apply_fetched_block` and `try_forge_block_at` MUST call this
-    /// after a successful block adopt.  Before this helper existed the forge
-    /// path skipped every one of these updates, leaving Prometheus stale on
-    /// every own-forged block.
+    /// Every path that adopts a block MUST call this: `store_and_apply_block`
+    /// and `follow_fork_switch`.
     async fn post_block_apply_updates(
         &mut self,
         block_era: dugite_primitives::era::Era,
@@ -13687,20 +13887,6 @@ impl Node {
         }
     }
 
-    /// Stop forging for the rest of this process: the forge met a
-    /// chain-selection outcome it has no handling for, so where the ledger
-    /// stands against the ChainDB selection is not known, and a block forged
-    /// on that ledger could extend a chain the node is not on.
-    fn stop_forging(&self, reason: &str) {
-        error!(
-            target: "forge",
-            reason,
-            "Forging stopped: unhandled chain-selection outcome for a forged block. \
-             Restart the node to resume forging",
-        );
-        self.forging.stop_until_restart(reason);
-    }
-
     /// Haskell `getIsInvalidBlock` for a forged block: chain selection put it
     /// in the invalid set.
     async fn forged_block_marked_invalid(&self, block: &dugite_primitives::block::Block) -> bool {
@@ -13713,6 +13899,142 @@ impl Node {
                 .is_some(),
             None => false,
         }
+    }
+
+    /// Mark our own block, refused after it was stored, invalid and take it off the chain.
+    /// The ledger is at `parent`.
+    ///
+    /// We made the bytes, so no honest copy exists under that hash, and it is marked for a
+    /// wrong era too, as Haskell marks every block it refuses (`validateCandidate`,
+    /// `ChainSel.hs`).
+    async fn remove_own_refused_block(
+        &self,
+        block: &dugite_primitives::block::Block,
+        parent: &Point,
+        reason: &str,
+        cause: InvalidCause,
+    ) {
+        self.mark_block_invalid((block.slot(), *block.hash()), reason, cause)
+            .await;
+        self.unstore_block(*block.hash(), parent).await;
+    }
+
+    /// Haskell `TraceAdoptedBlock` (Info).
+    fn record_adopted_forged_block(&self, block: &dugite_primitives::block::Block) {
+        self.metrics
+            .blocks_forged
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        info!(
+            target: "forge",
+            block_no = block.block_number().0,
+            slot = block.slot().0,
+            block_hash = %block.hash().to_hex(),
+            txs = block.transactions.len(),
+            "TraceAdoptedBlock",
+        );
+    }
+
+    /// The forge's verdict on its block. Haskell `addBlockToChainDB`
+    /// (`NodeKernel/Forge.hs` L286-323, ouroboros-consensus 5.5.0.0) asks one question
+    /// once the block is processed: is the new tip our block? If not, the block is either
+    /// invalid (`TraceForgedInvalidBlock`, and its transactions leave the mempool) or not
+    /// adopted (`TraceDidntAdoptBlock`).
+    ///
+    /// Every forged block counts in one of `dugite_blocks_forged_total` (adopted),
+    /// `dugite_forge_race_lost_total` or `dugite_forge_deferred_total` (stored, not
+    /// selected), and `dugite_forge_failures_total` (the rest).
+    ///
+    /// Whatever the outcome, the next slot is checked, as in Haskell. A halted ledger ends
+    /// forging, and one that is not on the selected chain's tip suspends it
+    /// ([`forge_check::LeadershipChecks::check`]).
+    async fn settle_forged_block(
+        &mut self,
+        block: &dugite_primitives::block::Block,
+        outcome: BlockOutcome,
+    ) {
+        let slot = block.slot();
+        let (why, blames_transactions) = match outcome {
+            BlockOutcome::Adopted { .. } => return,
+            BlockOutcome::NotSelected => return self.forged_block_not_adopted(block, slot).await,
+            BlockOutcome::Switched => return self.settle_forge_fork_switch(block, slot).await,
+            BlockOutcome::Refused {
+                why,
+                blames_transactions,
+            } => (why, blames_transactions),
+            BlockOutcome::KnownInvalid(why) if self.forged_block_marked_invalid(block).await => {
+                (why, true)
+            }
+            BlockOutcome::KnownInvalid(why) | BlockOutcome::NotStored(why) => {
+                return self.forged_block_not_stored(block, &why)
+            }
+            BlockOutcome::IngestionPaused => {
+                return self.forged_block_not_stored(block, "the disk is nearly full");
+            }
+            BlockOutcome::NotConnecting => return self.withdraw_forged_block(block).await,
+        };
+        self.count_forge_failure();
+        error!(
+            target: "forge",
+            slot = slot.0,
+            block_no = block.block_number().0,
+            block_hash = %block.hash().to_hex(),
+            "TraceForgedInvalidBlock: forged block refused — NOT announced: {why}",
+        );
+        // A wrong era tag is not the fault of the transactions (#1240): evicting them
+        // would drop every valid one the producer tried to include, on every attempt.
+        if blames_transactions {
+            let tx_hashes: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
+            self.evict_forged_block_txs(&tx_hashes).await;
+        }
+    }
+
+    fn count_forge_failure(&self) {
+        self.metrics
+            .forge_failures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Our block was selected while the ledger is not at its parent, so nothing can judge it.
+    ///
+    /// It is taken off the chain again, unmarked: left there, the ledger could not follow the
+    /// chain, and the blocks of peers would not connect either. Forging goes on: the next slot
+    /// starts from where the ledger is then, and a ledger that does not come back to the chain
+    /// is the apply-stall watchdog's to end the node for.
+    async fn withdraw_forged_block(&self, block: &dugite_primitives::block::Block) {
+        self.count_forge_failure();
+        let prev = *block.prev_hash();
+        let parent = {
+            let db = self.chain_db.read().await;
+            match db.get_volatile_block_meta(&prev) {
+                Some((slot, _)) => Point::Specific(slot, prev),
+                // It was selected on top of a chain with no volatile block.
+                None => db.get_immutable_tip_point().unwrap_or(Point::Origin),
+            }
+        };
+        let ledger_tip = self.ledger_state.read().await.tip.point.clone();
+        error!(
+            target: "forge",
+            slot = block.slot().0,
+            block_no = block.block_number().0,
+            block_hash = %block.hash().to_hex(),
+            %parent,
+            %ledger_tip,
+            "Forged block dropped — NOT announced: the ledger is not at its parent",
+        );
+        self.unstore_block(*block.hash(), &parent).await;
+    }
+
+    /// Nothing is known against the block or its transactions.
+    fn forged_block_not_stored(&self, block: &dugite_primitives::block::Block, reason: &str) {
+        self.count_forge_failure();
+        error!(
+            target: "forge",
+            slot = block.slot().0,
+            block_no = block.block_number().0,
+            block_hash = %block.hash().to_hex(),
+            reason,
+            "Forged block could not be stored — NOT announced",
+        );
     }
 
     /// Haskell `TraceDidntAdoptBlock` (Error): the forged block is stored and
@@ -13766,8 +14088,7 @@ impl Node {
     /// forks and `apply_fork_switch_plan` replayed the switch: Haskell's
     /// `addBlockToChainDB` checks after `blockProcessed` (NodeKernel/Forge.hs
     /// L286-323). The block was adopted if it is the tip; if it is not, it was
-    /// refused (`getIsInvalidBlock`) or not selected. A ledger that the replay
-    /// left off the ChainDB tip is an outcome with no handling: forging stops.
+    /// refused (`getIsInvalidBlock`) or not selected.
     async fn settle_forge_fork_switch(
         &mut self,
         block: &dugite_primitives::block::Block,
@@ -13781,11 +14102,9 @@ impl Node {
             // transactions leave the mempool. The replay put the block in the
             // invalid set. A wrong era tag never gets here: the replay discards
             // such a stored copy without marking its hash, because a peer's copy
-            // can be the honest block re-tagged. (The forge's own apply, below in
-            // `try_forge_block_at`, does mark its block for a wrong era, as
-            // Haskell marks every block it refuses: we made the bytes, so no
-            // honest copy exists under that hash. It keeps the transactions, see
-            // `own_block_failure_blames_transactions`.)
+            // can be the honest block re-tagged. (Outside a switch our own
+            // block is marked for a wrong era: `remove_own_refused_block`.)
+            self.count_forge_failure();
             error!(
                 target: "forge",
                 slot = slot.0,
@@ -13797,10 +14116,17 @@ impl Node {
             self.evict_forged_block_txs(&tx_hashes).await;
         }
         if ledger_tip != chain_tip {
-            self.stop_forging(&format!(
-                "after the fork switch the ledger tip is {ledger_tip:?} and the ChainDB tip \
-                 is {chain_tip:?}"
-            ));
+            if !refused {
+                self.count_forge_failure();
+            }
+            error!(
+                target: "forge",
+                slot = slot.0,
+                block_hash = %block.hash().to_hex(),
+                %ledger_tip,
+                %chain_tip,
+                "The fork switch for the forged block left the ledger off the selected chain's tip",
+            );
             return;
         }
         if refused {
@@ -13809,17 +14135,7 @@ impl Node {
         if ledger_tip.hash() == Some(block.hash()) {
             // The replay applied, announced and published the block like every
             // block of the switch; what is left is the forge's own record.
-            self.metrics
-                .blocks_forged
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            info!(
-                target: "forge",
-                block_no = block.block_number().0,
-                slot = slot.0,
-                block_hash = %block.hash().to_hex(),
-                txs = block.transactions.len(),
-                "TraceAdoptedBlock",
-            );
+            self.record_adopted_forged_block(block);
         } else {
             self.forged_block_not_adopted(block, slot).await;
         }
@@ -13870,7 +14186,7 @@ impl Node {
         let forging = self.forging.clone();
         let Some(session) = forging.begin().await else {
             self.leadership.times.not_due();
-            return; // forging disabled, stopped until restart, or relay-only mode
+            return; // forging disabled, or relay-only mode
         };
         let creds = session.credentials();
         // A halted ledger is on a tip the chain has left: forging on it
@@ -14019,7 +14335,7 @@ impl Node {
             &epoch_nonce,
             transactions,
         ) {
-            Ok((block, cbor)) => {
+            Ok((block, _)) => {
                 // Haskell: TraceForgedBlock (Info) — block has been constructed and signed.
                 info!(
                     target: "forge",
@@ -14030,452 +14346,13 @@ impl Node {
                     "TraceForgedBlock",
                 );
 
-                // ── Phase 2: Submit forged block via ChainSelQueue ────────────
-                //
-                // Per the Haskell architecture, all blocks — including locally
-                // forged ones — enter the node via the same `addBlock` path
-                // (`addBlockToChainDB` -> `ChainDB.addBlockAsync`, NodeKernel/
-                // Forge.hs, ouroboros-consensus 5.5.0.0), with no exemption
-                // from the Limit on Eagerness: in Genesis mode a forged block
-                // the LoE does not reach is stored and not selected, and this
-                // forge reports TraceDidntAdoptBlock.
-                // The ChainSelQueue receives the forged block, writes it to
-                // VolatileDB, and runs chain selection. The queue returns one
-                // of: AddedAsTip { tip_hash, tip_slot, tip_block_no } /
-                // StoredAsFork / AlreadyKnown / TriggeredFork / Invalid.
-                //
-                // The `AddedAsTip.tip_hash == block.hash()` check is now O(1)
-                // and unambiguous: if the forged block's hash matches the
-                // returned tip_hash it was adopted as the new chain tip
-                // (normal forge case); if not, an upstream block raced ahead
-                // and became tip between forge start and chain-sel processing.
-                // Relying on the enum variant alone is not enough — we must
-                // verify the forged block actually sits at the selected_chain
-                // tip before applying it to the ledger or announcing it to peers.
-                //
-                // If no handle is available (should not happen after Node::new),
-                // fall back to the direct ChainDB write path for correctness.
-                let chain_sel_verdict = if let Some(ref handle) = self.chain_sel_handle {
-                    handle
-                        .submit_block_with_view(
-                            *block.hash(),
-                            block.slot(),
-                            block.block_number(),
-                            *block.prev_hash(),
-                            cbor,
-                            dugite_consensus::SelectView::of_block(&block),
-                        )
-                        .await
-                } else {
-                    warn!("No ChainSelHandle available — storing forged block directly (fallback)");
-                    let mut db = self.chain_db.write().await;
-                    match db.add_block(
-                        *block.hash(),
-                        block.slot(),
-                        block.block_number(),
-                        *block.prev_hash(),
-                        cbor,
-                    ) {
-                        Ok(true) => {
-                            // Extended the selected chain — synthesise AddedAsTip.
-                            if let Some((tip_slot, tip_hash, tip_block_no)) = db.get_tip_info() {
-                                Some(dugite_storage::AddBlockResult::AddedAsTip {
-                                    tip_hash,
-                                    tip_slot,
-                                    tip_block_no,
-                                })
-                            } else {
-                                Some(dugite_storage::AddBlockResult::StoredAsFork)
-                            }
-                        }
-                        Ok(false) => Some(dugite_storage::AddBlockResult::StoredAsFork),
-                        Err(e) => {
-                            Some(dugite_storage::AddBlockResult::StorageFailed(e.to_string()))
-                        }
-                    }
-                };
-
-                // ── What chain selection did with the block ─────────────────
-                //
-                // Haskell `addBlockToChainDB` (NodeKernel/Forge.hs L274-323,
-                // ouroboros-consensus 5.5.0.0) asks one question once the block
-                // is processed: is the new tip our block? If not, the block is
-                // either invalid (`TraceForgedInvalidBlock`, and its transactions
-                // leave the mempool) or not adopted (`TraceDidntAdoptBlock`).
-                // Whatever the ChainDB selected meanwhile, the ledger follows.
-                //
-                // A `TriggeredFork` is a switch the ChainDB has already committed,
-                // whether or not it ends in our block: a moved Limit on Eagerness
-                // can let a stored fork win the pass this block started. It runs
-                // through `apply_fork_switch_plan`, the handler a fetched block's
-                // switch goes through, so the ledger moves with the ChainDB. An
-                // outcome with no handling here leaves the ledger's position
-                // against the ChainDB unknown, and forging stops.
-                let fork_plan = match chain_sel_verdict {
-                    Some(dugite_storage::AddBlockResult::AddedAsTip { tip_hash, .. })
-                        if tip_hash == *block.hash() =>
-                    {
-                        None
-                    }
-                    Some(dugite_storage::AddBlockResult::StoredAsFork)
-                    | Some(dugite_storage::AddBlockResult::AlreadyKnown)
-                    | Some(dugite_storage::AddBlockResult::OlderThanImmutableTip) => {
-                        // Stored and not selected: another block got there first,
-                        // or (Genesis mode) the Limit on Eagerness does not reach
-                        // this one. The selection did not change.
-                        self.forged_block_not_adopted(&block, next_slot).await;
-                        return;
-                    }
-                    Some(dugite_storage::AddBlockResult::TriggeredFork {
-                        intersection_hash,
-                        intersection_slot,
-                        rollback,
-                        apply,
-                    }) => Some((intersection_hash, intersection_slot, rollback, apply)),
-                    Some(dugite_storage::AddBlockResult::Invalid(reason)) => {
-                        // Not adopted. Haskell asks `getIsInvalidBlock`
-                        // (NodeKernel/Forge.hs L289-309): a block chain
-                        // selection put in the invalid set is
-                        // TraceForgedInvalidBlock, and its transactions leave
-                        // the mempool (`removeTxsEvenIfValid`).
-                        if self.forged_block_marked_invalid(&block).await {
-                            error!(
-                                target: "forge",
-                                slot = next_slot.0,
-                                block_no = block_number.0,
-                                reason,
-                                "TraceForgedInvalidBlock: forged block rejected by chain selection — NOT announced",
-                            );
-                            let tx_hashes: Vec<_> =
-                                block.transactions.iter().map(|tx| tx.hash).collect();
-                            self.evict_forged_block_txs(&tx_hashes).await;
-                        } else {
-                            error!(
-                                target: "forge",
-                                slot = next_slot.0,
-                                block_no = block_number.0,
-                                reason,
-                                "Forged block not stored by chain selection — NOT announced",
-                            );
-                        }
-                        return;
-                    }
-                    Some(dugite_storage::AddBlockResult::StorageFailed(reason)) => {
-                        // Nothing is known against the block or its transactions.
-                        error!(
-                            target: "forge",
-                            slot = next_slot.0,
-                            block_no = block_number.0,
-                            reason,
-                            "Forged block could not be stored — NOT announced",
-                        );
-                        self.halt_if_storage_stopped(&*self.chain_db.read().await);
-                        return;
-                    }
-                    other => {
-                        self.stop_forging(&format!(
-                            "chain selection answered {other:?} for the forged block {}",
-                            block.hash().to_hex()
-                        ));
-                        return;
-                    }
-                };
-
-                if let Some((intersection_hash, intersection_slot, rollback, apply)) = fork_plan {
-                    info!(
-                        target: "forge",
-                        slot = next_slot.0,
-                        forged = %block.hash().to_hex(),
-                        forged_in_switch = apply.contains(block.hash()),
-                        intersection_slot = intersection_slot.0,
-                        apply_count = apply.len(),
-                        "Forge: chain selection switched forks; replaying the switch",
-                    );
-                    self.apply_fork_switch_plan(
-                        Some(AddedBlock {
-                            hash: *block.hash(),
-                            sender: None,
-                        }),
-                        intersection_hash,
-                        intersection_slot,
-                        rollback,
-                        apply,
-                    )
-                    .await;
-                    self.settle_forge_fork_switch(&block, next_slot).await;
-                    return;
-                }
-
-                // A forged block is held to the checkpoints like any other:
-                // Haskell adds it with `addBlockAsync`, and chain selection runs
-                // `validateHeader` on it (`applyHelper`, Ledger/Extended.hs
-                // L296-302, ouroboros-consensus 5.5.0.0). The block goes in the
-                // invalid set, the chain stays at its parent, and its
-                // transactions leave the mempool, as for any
-                // TraceForgedInvalidBlock.
-                if let Err(e) = self
-                    .consensus
-                    .validate_if_checkpoint(block_number.0, block.hash())
-                {
-                    error!(
-                        target: "forge",
-                        slot = next_slot.0,
-                        block_no = block_number.0,
-                        block_hash = %block.hash().to_hex(),
-                        "TraceForgedInvalidBlock: forged block failed header validation — NOT announcing: {e}",
-                    );
-                    let parent_point = self.ledger_state.read().await.tip.point.clone();
-                    self.abandon_failed_fork(
-                        (block.slot(), *block.hash()),
-                        "forged block: checkpoint mismatch",
-                        &parent_point,
-                        InvalidCause::Block,
-                    )
-                    .await;
-                    let tx_hashes: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
-                    self.evict_forged_block_txs(&tx_hashes).await;
-                    return;
-                }
-
-                // Apply to ledger with full validation.
-                // Re-validate our own forged block before announcing it to peers,
-                // matching Haskell cardano-node behavior. This prevents producing
-                // and propagating blocks that contain invalid transactions.
-                // Fix A (forge path): collect delta so LedgerSeq tracks own-
-                // forged blocks too, enabling seq-based rollback on the next fork.
-                let forged_delta = {
-                    let mut ls = self.ledger_state.write().await;
-                    // #733: per-block apply horizon snapshot at the pre-block
-                    // ledger tip (one-shot). Our own forged block must pass
-                    // the same horizon fatality every honest node applies.
-                    ls.phase2_apply_horizon = if block.era >= dugite_primitives::era::Era::Babbage {
-                        let pre_tip = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
-                        self.era_history
-                            .read()
-                            .await
-                            .phase2_apply_horizon_slot(dugite_primitives::time::SlotNo(pre_tip))
-                    } else {
-                        None
-                    };
-                    // Issue #653 — relief-worker scheduling.
-                    self.ensure_failed_apply_is_undoable(&ls).await;
-                    let parent = ls.tip.point.clone();
-                    let apply_result = tokio::task::block_in_place(|| {
-                        ls.apply_block_with_delta(&block, BlockValidationMode::ValidateAll)
-                    });
-                    match apply_result {
-                        Ok(delta) => {
-                            // An era transition enacted by this block is
-                            // recorded here, as every other apply path does
-                            // (#1240): left pending, a block producer that
-                            // forges the boundary block itself would keep
-                            // answering slot/epoch queries from the old era
-                            // history until a peer block happened to apply.
-                            self.record_era_transition(&mut ls).await;
-                            // Publish view post-apply (#651 P2 / #652 P0).
-                            self.publish_ledger_view(&ls);
-                            // Refresh governance gauges (incl. treasury /
-                            // reserves) so Prometheus reflects the
-                            // post-boundary ledger state immediately. The
-                            // bulk-sync apply path does this at sync.rs:1818;
-                            // the forge path must do the same or the
-                            // dugite_treasury_lovelace / dugite_reserves_lovelace
-                            // atomics stay stale across every epoch boundary
-                            // crossed by a locally-forged block (the BP
-                            // typically forges the boundary block itself in
-                            // single-BP devnets, so this metric path is the
-                            // ONLY one that ever updates the gauge in that
-                            // topology).
-                            self.metrics
-                                .set_governance_snapshot(&governance_snapshot_from_ledger(&ls));
-                            delta
-                        }
-                        Err(e) => {
-                            // Undo the partial apply before anything else sees it.
-                            {
-                                let seq = self.ledger_seq.read().await;
-                                undo_failed_block_apply(
-                                    &mut ls,
-                                    &seq,
-                                    next_slot,
-                                    &block.header.header_hash,
-                                );
-                            }
-                            // Haskell: TraceForgedInvalidBlock (Error) — own block failed validation.
-                            error!(
-                                target: "forge",
-                                slot = next_slot.0,
-                                block_no = block_number.0,
-                                block_hash = %block.header.header_hash.to_hex(),
-                                "TraceForgedInvalidBlock: forged block failed ledger validation — NOT announcing: {e}",
-                            );
-
-                            // Defence-in-depth recovery (#522):
-                            //
-                            // The most likely cause is a tag-mismatched tx (is_valid=false
-                            // but scripts evaluate to True) that slipped into the mempool
-                            // before the Phase-2 admission check was tightened.  Even with
-                            // the admission fix, this path can fire for edge cases (e.g. a
-                            // tx whose scripts pass at admission time but fail at block-apply
-                            // time due to ledger-state differences).
-                            //
-                            // Recovery: remove the bad block from the VolatileDB so it does
-                            // not occupy the current height and block future forges at the same
-                            // slot, then evict all txs in the bad block from the mempool (in a
-                            // sync window) so the next forge attempt does not re-include them.
-                            //
-                            // A `WrongBlockEra` failure is the block's TAG, not
-                            // its transactions (#1240): nothing in the mempool
-                            // is at fault, so it is kept. Evicting here would
-                            // drop every valid transaction the producer tried
-                            // to include, on every attempt, for as long as the
-                            // tag stayed wrong.
-                            let bad_tx_hashes: Vec<_> = if own_block_failure_blames_transactions(&e)
-                            {
-                                block.transactions.iter().map(|tx| tx.hash).collect()
-                            } else {
-                                Vec::new()
-                            };
-                            // The ledger is restored (above): release the write guard BEFORE the
-                            // eviction, which is a change to the pool and so a sync step that
-                            // runs inside a window, like every other. Lock order: the mempool's
-                            // state, then the ledger (a submitter holds the state while it
-                            // waits for the ledger read of its judgement). Awaiting the state
-                            // while holding the ledger WRITE guard would invert that order and
-                            // deadlock against the submitter that holds the state and waits for
-                            // the ledger.
-                            drop(ls);
-                            // The refused block leaves the chain store BEFORE the window wait:
-                            // the eviction does not depend on it, and until it is gone the
-                            // ledger reads at the parent while the store still holds the
-                            // refused block. As in Haskell, it is recorded as invalid and the
-                            // selected chain is the parent's again (`ChainSel.hs`,
-                            // `validateCandidate`).
-                            self.mark_block_invalid(
-                                (block.slot(), block.header.header_hash),
-                                "forged block refused by the ledger",
-                                invalid_blocks::cause_of_ledger(&e),
-                            )
-                            .await;
-                            self.unstore_block(block.header.header_hash, &parent).await;
-                            self.evict_forged_block_txs(&bad_tx_hashes).await;
-
-                            return;
-                        }
-                    }
-                };
-                {
-                    let mut seq = self.ledger_seq.write().await;
-                    seq.push(forged_delta);
-                }
-
-                // Update chain fragment with the new forged block header.
-                // This keeps the fragment in sync with the selected chain so
-                // ChainSync servers can find intersects correctly.
-                {
-                    let mut fragment = self.chain_fragment.write().await;
-                    fragment.push(block.header.clone());
-                }
-
-                // Update consensus tip
-                self.consensus.update_tip(block.tip());
-
-                self.metrics
-                    .blocks_forged
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-                // Haskell: TraceAdoptedBlock (Info) — block was adopted as the new chain tip.
-                info!(
-                    target: "forge",
-                    block_no = block_number.0,
-                    slot = next_slot.0,
-                    block_hash = %block.header.header_hash.to_hex(),
-                    txs = block.transactions.len(),
-                    "TraceAdoptedBlock",
-                );
-
-                // Tip-query staleness fix (2026-05-16): own-forged blocks must
-                // also refresh the Prometheus gauges and the N2C
-                // NodeStateSnapshot.  Without this, `cardano-cli query tip`
-                // and `dugite_block_number` lag the chain by every own-forge.
-                self.post_block_apply_updates(block.era, next_slot, block_number)
-                    .await;
-
-                // Announce the new block to all connected peers.
-                //
-                // This is the critical propagation edge for issue #439: the
-                // broadcast wakes ChainSync server tasks that are parked on
-                // `announcement_rx.recv()` for every connected N2N peer, so
-                // each peer's next MsgRollForward carries our forged block.
-                //
-                // `receiver_count()` is checked explicitly so that a zero-
-                // subscriber broadcast (which would silently orphan the
-                // block) is loudly visible in both logs and metrics.
-                if let Some(ref tx) = self.block_announcement_tx {
-                    let mut hash_bytes = [0u8; 32];
-                    hash_bytes.copy_from_slice(block.header.header_hash.as_ref());
-                    let subscribers = tx.receiver_count();
-                    let send_result = tx.send(dugite_network::BlockAnnouncement {
-                        slot: next_slot.0,
-                        hash: hash_bytes,
-                        block_number: block_number.0,
-                    });
-                    if let Some(ref tb) = self.tip_broadcaster {
-                        tb.announce_apply(tip_broadcast::TipApply {
-                            slot: next_slot.0,
-                            hash: hash_bytes,
-                            block_number: block_number.0,
-                            era: block.era,
-                        });
-                    }
-
-                    if subscribers == 0 {
-                        warn!(
-                            target: "forge",
-                            slot = next_slot.0,
-                            block_no = block_number.0,
-                            block_hash = %block.header.header_hash.to_hex(),
-                            "Forged block announced but NO peers are subscribed — \
-                             block will NOT propagate and will be orphaned. \
-                             Check that at least one N2N peer is connected and in hot state."
-                        );
-                        self.metrics
-                            .forge_announce_no_subscribers
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    } else {
-                        info!(
-                            target: "forge",
-                            slot = next_slot.0,
-                            block_no = block_number.0,
-                            block_hash = %block.header.header_hash.to_hex(),
-                            subscribers,
-                            delivered = send_result.as_ref().map(|n| *n).unwrap_or(0),
-                            "Announced forged block to peers"
-                        );
-                    }
-                    self.metrics
-                        .blocks_announced
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                } else {
-                    warn!(
-                        target: "forge",
-                        slot = next_slot.0,
-                        block_no = block_number.0,
-                        "Forged block has no announcement channel — block will NOT propagate"
-                    );
-                }
-
-                // The mempool's sync with the new ledger runs after the announcement (and only
-                // for a block that was adopted: a forged block the ledger refused returned
-                // above), as Haskell's mempool sync is its own thread (see
-                // `sync_mempool_with_ledger`).
-                let confirmed: Vec<_> = block.transactions.iter().map(|tx| tx.hash).collect();
-                self.sync_mempool_with_ledger(&confirmed).await;
+                // No exemption from the Limit on Eagerness: in Genesis mode a forged
+                // block the LoE does not reach is stored and not selected.
+                let outcome = self.store_and_apply_block(&block, BlockOrigin::Own).await;
+                self.settle_forged_block(&block, outcome).await;
             }
             Err(e) => {
-                self.metrics
-                    .forge_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                self.count_forge_failure();
                 // Haskell: TraceForgeStateUpdateError (Critical) for KES key errors,
                 // or general forge failure.
                 error!(
@@ -15177,6 +15054,8 @@ mod network_marker_tests;
 mod opcert_startup_tests;
 #[cfg(test)]
 mod open_chunk_serve_tests;
+#[cfg(test)]
+mod own_block_tests;
 #[cfg(test)]
 mod peersharing_client_tests;
 #[cfg(test)]
