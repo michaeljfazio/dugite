@@ -414,3 +414,30 @@ async fn no_leadership_check_across_more_than_one_hard_fork() {
     // One hard fork: the view is of the slot's era.
     assert!(checks_across(Era::Babbage, &from_byron[5..]).await > 0);
 }
+
+/// A devnet has every hard fork at epoch 0. They are behind an empty chain, not ahead of it: it
+/// starts in Conway (`injectInitialExtLedgerState`), so its producers forge from the first slots
+/// on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chain_with_every_hard_fork_at_epoch_0_checks_leadership_from_its_start() {
+    let config = crate::config::NodeConfig {
+        shelley_genesis_file: Some("shelley-genesis.json".into()),
+        network_magic: Some(42),
+        test_shelley_hard_fork_at_epoch: Some(0),
+        test_allegra_hard_fork_at_epoch: Some(0),
+        test_mary_hard_fork_at_epoch: Some(0),
+        test_alonzo_hard_fork_at_epoch: Some(0),
+        test_babbage_hard_fork_at_epoch: Some(0),
+        test_conway_hard_fork_at_epoch: Some(0),
+        ..Default::default()
+    };
+    let storage = dugite_storage::StorageConfig::default();
+    let mut h = Harness::new_with_config(PV, 40, storage, |g| g, |_| config).await;
+    h.enable_forging().await;
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+    assert_eq!(h.ledger_era().await, Era::Conway);
+    for slot in 1..=5 {
+        h.node.try_forge_block_at(SlotNo(slot)).await;
+    }
+    assert!(leader_checks(&h) > 0, "no leadership check ran");
+}
