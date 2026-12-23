@@ -564,6 +564,14 @@ async fn the_replies_on_their_way_are_collected_first() {
 /// peer cannot hold its candidate where it is by answering slowly. `MsgAwaitReply`
 /// stops it until the client goes on from the new intersection, and counts as at any
 /// other time: the peer is idle, and refused if our chain is old.
+///
+/// The bucket runs in real time from the peer's first header on, so a case that expects
+/// the peer to stay must not have its own set-up inside that time: on a loaded machine
+/// the nine requests, our chain's growth and the second header took more than the one
+/// and a half seconds, and the session ended, rightly, before `MsgAwaitReply` arrived.
+/// That case is `Syncing` only once the peer is idle. The bucket is then full and
+/// stopped, and the test's speed decides nothing: without the stop it would run dry
+/// during the replies that follow.
 #[tokio::test(flavor = "multi_thread")]
 async fn slow_replies_on_their_way_use_up_the_patience() {
     use GenesisSyncState::{CaughtUp, PreSyncing, Syncing};
@@ -577,8 +585,10 @@ async fn slow_replies_on_their_way_use_up_the_patience() {
     ] {
         let case = format!("{before:?} {then:?} {awaits}");
         let mut us = Us::at(100);
+        let syncing_once_idle = awaits && before == Syncing;
+        let first = if syncing_once_idle { CaughtUp } else { before };
         // One and a half seconds.
-        let states = in_genesis_state(&mut us.lc, before, Some((3, 2)));
+        let states = in_genesis_state(&mut us.lc, first, Some((3, 2)));
         if then == PreSyncing {
             set_historicity_cutoff(&mut us.lc, 100);
         }
@@ -591,9 +601,25 @@ async fn slow_replies_on_their_way_use_up_the_patience() {
         us.grow(100, 91 + K).await;
         last = Some(peer.header(92, last).await);
         tokio::time::sleep(Duration::from_millis(100)).await;
-        states.send_modify(|now| now.state = then);
+        if !syncing_once_idle {
+            states.send_modify(|now| now.state = then);
+        }
         if awaits {
             peer.send(ChainSyncMessage::MsgAwaitReply).await;
+        }
+        if syncing_once_idle {
+            // The client marks the peer idle and stops the bucket in one step, and
+            // looks at the state again only when it waits for the next reply.
+            let state = us.registry.get(&peer_addr()).unwrap();
+            let idle = async {
+                while !state.is_idling() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            // Only so that a client that never gets there fails the test.
+            let idle = tokio::time::timeout(Duration::from_secs(60), idle).await;
+            assert!(idle.is_ok(), "{case}: the peer is not idle");
+            states.send_modify(|now| now.state = then);
         }
         let trickle = async {
             for n in 93..=91 + DEPTH {
