@@ -90,6 +90,11 @@ async fn serve(listener: tokio::net::UnixListener, script: Script) -> Vec<String
                     Some((q, reply)) => {
                         asked.push(format!("query {}", hex::encode(q)));
                         sq.send(reply.clone()).await.unwrap();
+                        // Half a message: the client waits for the rest as long as the
+                        // connection is open, as cardano-cli does. So the node ends it.
+                        if minicbor::Decoder::new(reply).skip().is_err() {
+                            break;
+                        }
                     }
                     None => {
                         asked.push(format!("UNEXPECTED {}", hex::encode(&msg)));
@@ -301,6 +306,72 @@ fn stake_distribution_refuses_a_reply_that_is_not_a_pool_distr() {
             stdout(&output)
         );
     }
+}
+
+/// `GetCurrentEra` answered with `era`, and `GetCurrentPParams` in that era with `reply`.
+fn protocol_parameters(era: u8, reply: Vec<u8>) -> (std::process::Output, Vec<String>) {
+    let query = vec![0x82, 0x03, 0x82, 0x00, 0x82, 0x00, 0x82, era, 0x81, 0x03];
+    run(
+        &["protocol-parameters"],
+        Script(vec![
+            (query_bytes("era"), vec![0x82, 0x04, era]),
+            (query, reply),
+        ]),
+    )
+}
+
+/// The `.json` files are what cardano-cli 11.7.0.0 (`latest query protocol-parameters`)
+/// printed for the `.hex` replies, one for each shape of `PParams` up to Conway. The Conway
+/// reply holds a ratio without a finite decimal (1/3) and a cost model of an unknown language.
+#[test]
+fn protocol_parameters_are_what_cardano_cli_prints() {
+    for (name, era) in [("shelley", 1), ("alonzo", 4), ("babbage", 5), ("conway", 6)] {
+        let (output, asked) = protocol_parameters(era, fixture("n2c_pparams_replies", "", name));
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{name}: {stderr} ({asked:?})");
+        let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/n2c_pparams_replies")
+            .join(format!("{name}.json"));
+        assert_eq!(
+            stdout(&output),
+            std::fs::read_to_string(expected).unwrap(),
+            "{name}"
+        );
+    }
+}
+
+/// cardano-cli exits 1 for each of these. They used to print mainnet's parameters, or zeros,
+/// with exit code 0.
+#[test]
+fn protocol_parameters_that_cannot_be_read_are_an_error() {
+    let good = fixture("n2c_pparams_replies", "", "conway");
+    // `[4, [array(31), 44, ..]]`: the fee per byte becomes a text of one character.
+    assert_eq!(good[3..7], [0x98, 0x1f, 0x18, 0x2c]);
+    let mut a_text = good.clone();
+    a_text[5] = 0x61;
+    let mut one_too_few = good.clone();
+    one_too_few[4] = 0x1e;
+    let cases = [
+        ("the fee is a text", a_text),
+        ("30 fields", one_too_few),
+        ("the reply ends early", good[..good.len() - 1].to_vec()),
+        ("not a list", vec![0x82, 0x04, 0x81, 0x61, 0x78]),
+        ("empty list", vec![0x82, 0x04, 0x81, 0x80]),
+    ];
+    for (name, reply) in cases {
+        let (output, _) = protocol_parameters(6, reply);
+        assert_eq!(output.status.code(), Some(1), "{name}");
+        assert_eq!(stdout(&output), "", "{name}");
+    }
+    // The node ends the connection instead of answering.
+    let script = Script(vec![(query_bytes("era"), tip_fixture("era"))]);
+    let (output, asked) = run(&["protocol-parameters"], script);
+    assert!(
+        asked.iter().any(|a| a.starts_with("UNEXPECTED")),
+        "{asked:?}"
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(stdout(&output), "");
 }
 
 /// cardano-cli writes `textEnvelopeToJSON Nothing eraHistory`; its `cborHex` is the node's

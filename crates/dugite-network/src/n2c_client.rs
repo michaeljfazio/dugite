@@ -383,7 +383,7 @@ impl N2CClient {
 
     /// Query protocol parameters (`GetCurrentPParams` -- Shelley query tag 3).
     ///
-    /// Returns a JSON string matching `cardano-cli 10.x` output format.
+    /// Returns the JSON that cardano-cli 11.7 prints. A reply that does not decode is an error.
     pub async fn query_protocol_params(&mut self) -> Result<String, NetworkError> {
         let result = self.send_shelley_query(3).await?;
         parse_protocol_params_cbor(&result)
@@ -1349,22 +1349,6 @@ fn protocol_err_for(protocol: &'static str, reason: String) -> NetworkError {
     NetworkError::Protocol(crate::error::ProtocolError::CborDecode { protocol, reason })
 }
 
-/// Clamp a CBOR array/map length header against the bytes still available in
-/// the decoder input.
-///
-/// Every CBOR data item occupies at least one byte, so a well-formed container
-/// can never declare more elements than there are remaining bytes. A malicious
-/// or buggy N2C server can otherwise send a tiny (~9-byte) header declaring a
-/// length near `2^64` and drive the client to allocate billions of elements
-/// (OOM) or spin near-forever pushing default values (#873). Clamping the loop
-/// bound to `total_len - decoder.position()` makes every such loop bounded by
-/// the actual input length. `total_len` is the length of the slice the decoder
-/// was constructed over.
-fn bounded_cbor_len(declared: u64, total_len: usize, decoder: &minicbor::Decoder<'_>) -> usize {
-    let remaining = total_len.saturating_sub(decoder.position());
-    declared.min(remaining as u64) as usize
-}
-
 /// Encode a QueryHardFork query: `MsgQuery [3, [0, [2, [sub_tag]]]]`.
 ///
 /// Sub-tags: 0=GetInterpreter (EraHistory), 1=GetCurrentEra.
@@ -1687,359 +1671,12 @@ fn utctime_to_iso8601(year: u32, day_of_year: u32, pico_of_day: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hours:02}:{minutes:02}:{seconds:02}Z")
 }
 
-/// Format a tagged rational `(num, den)` as a cardano-cli compatible decimal.
-fn format_rational_decimal(num: u64, den: u64) -> String {
-    if den == 0 {
-        return "0.0".to_string();
-    }
-    let int_part = num / den;
-    let remainder = num % den;
-    if remainder == 0 {
-        return format!("{int_part}.0");
-    }
-    let mut frac_digits = String::new();
-    let mut rem = remainder;
-    for _ in 0..12 {
-        rem *= 10;
-        frac_digits.push(char::from_digit((rem / den) as u32, 10).unwrap_or('0'));
-        rem %= den;
-        if rem == 0 {
-            break;
-        }
-    }
-    let trimmed = frac_digits.trim_end_matches('0');
-    let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
-    format!("{int_part}.{trimmed}")
-}
-
-/// Decode one `costModels` map entry (`language => [cost, ...]`) and push its
-/// rendered JSON fragment onto `cm_entries`. Split out of
-/// `parse_protocol_params_cbor` so both the definite- and indefinite-length
-/// map arms can share it without duplicating the (already-fiddly)
-/// definite/indefinite handling for the nested cost array.
-fn decode_one_cost_model_entry(
-    decoder: &mut minicbor::Decoder<'_>,
-    payload: &[u8],
-    cm_entries: &mut Vec<String>,
-) {
-    let lang = decoder.u32().unwrap_or(0);
-    let lang_name = match lang {
-        0 => "PlutusV1",
-        1 => "PlutusV2",
-        2 => "PlutusV3",
-        _ => "Unknown",
-    };
-    let mut costs = Vec::new();
-    match decoder.array() {
-        Ok(Some(cost_len)) => {
-            // #873: a ~9-byte header must not push billions of zeros —
-            // bound against remaining input.
-            let cost_len = bounded_cbor_len(cost_len, payload.len(), decoder);
-            for _ in 0..cost_len {
-                // Stop on the first malformed cost entry instead of
-                // silently pushing 0 forever.
-                match decoder.i64() {
-                    Ok(c) => costs.push(c),
-                    Err(_) => break,
-                }
-            }
-        }
-        Ok(None) => loop {
-            match decoder.datatype() {
-                Ok(minicbor::data::Type::Break) => {
-                    let _ = decoder.skip();
-                    break;
-                }
-                Ok(_) => match decoder.i64() {
-                    Ok(c) => costs.push(c),
-                    Err(_) => break,
-                },
-                Err(_) => break,
-            }
-        },
-        Err(_) => {}
-    }
-    let costs_str: Vec<String> = costs.iter().map(|c| c.to_string()).collect();
-    cm_entries.push(format!("    \"{lang_name}\": [{}]", costs_str.join(", ")));
-}
-
-/// Parse protocol params from MsgResult CBOR into a JSON string matching
-/// `cardano-cli 10.x` output format.
-#[allow(clippy::too_many_lines)]
+/// The parameters of a `GetCurrentPParams` MsgResult as the JSON cardano-cli prints.
 fn parse_protocol_params_cbor(payload: &[u8]) -> Result<String, NetworkError> {
     let mut decoder = minicbor::Decoder::new(payload);
     strip_msg_result(&mut decoder)?;
     strip_hfc_wrapper(&mut decoder)?;
-
-    match decoder.datatype() {
-        Ok(minicbor::data::Type::Array) => {
-            let arr_len_declared = decoder
-                .array()
-                .map_err(|e| protocol_err(format!("bad array: {e}")))?
-                .unwrap_or(0);
-            // #873: never trust the declared count — bound it to the input.
-            let arr_len = bounded_cbor_len(arr_len_declared, payload.len(), &decoder) as u64;
-
-            let field_names: &[&str] = &[
-                "txFeePerByte",
-                "txFeeFixed",
-                "maxBlockBodySize",
-                "maxTxSize",
-                "maxBlockHeaderSize",
-                "stakeAddressDeposit",
-                "stakePoolDeposit",
-                "poolRetireMaxEpoch",
-                "stakePoolTargetNum",
-            ];
-
-            let rational_fields: &[&str] =
-                &["poolPledgeInfluence", "monetaryExpansion", "treasuryCut"];
-
-            let mut entries = Vec::new();
-
-            for i in 0..arr_len {
-                match i {
-                    0..=8 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        if let Some(name) = field_names.get(i as usize) {
-                            entries.push(format!("  \"{name}\": {val}"));
-                        }
-                    }
-                    9..=11 => {
-                        let _ = decoder.tag();
-                        let _ = decoder.array();
-                        let num = decoder.u64().unwrap_or(0);
-                        let den = decoder.u64().unwrap_or(1);
-                        if let Some(name) = rational_fields.get((i - 9) as usize) {
-                            let decimal = format_rational_decimal(num, den);
-                            entries.push(format!("  \"{name}\": {decimal}"));
-                        }
-                    }
-                    12 => {
-                        let _ = decoder.array();
-                        let major = decoder.u64().unwrap_or(0);
-                        let minor = decoder.u64().unwrap_or(0);
-                        entries.push(format!(
-                            "  \"protocolVersion\": {{\n    \"major\": {major},\n    \"minor\": {minor}\n  }}"
-                        ));
-                    }
-                    13 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"minPoolCost\": {val}"));
-                    }
-                    14 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"utxoCostPerByte\": {val}"));
-                    }
-                    15 => {
-                        let mut cm_entries = Vec::new();
-                        // Real cost models are always encoded indefinite-length —
-                        // 166+ params comfortably exceeds the threshold-23 rule
-                        // (#938's class) that switches CBOR to indefinite framing
-                        // — so `decoder.map()`/`.array()` returning `None` here is
-                        // the COMMON case on real data, not an edge case. `None`
-                        // still consumes the container's header; the elements must
-                        // then be read in a loop terminated by an explicit `Break`
-                        // marker (which itself must be consumed via `.skip()`), or
-                        // the decoder cursor desyncs for every subsequent field —
-                        // this was previously unhandled and broke every real
-                        // `query protocol-parameters` call.
-                        match decoder.map() {
-                            Ok(Some(map_len)) => {
-                                // #873: bound the language-count against the input.
-                                let map_len = bounded_cbor_len(map_len, payload.len(), &decoder);
-                                for _ in 0..map_len {
-                                    decode_one_cost_model_entry(
-                                        &mut decoder,
-                                        payload,
-                                        &mut cm_entries,
-                                    );
-                                }
-                            }
-                            Ok(None) => loop {
-                                match decoder.datatype() {
-                                    Ok(minicbor::data::Type::Break) => {
-                                        let _ = decoder.skip();
-                                        break;
-                                    }
-                                    Ok(_) => decode_one_cost_model_entry(
-                                        &mut decoder,
-                                        payload,
-                                        &mut cm_entries,
-                                    ),
-                                    Err(_) => break,
-                                }
-                            },
-                            Err(_) => {
-                                let _ = decoder.skip();
-                            }
-                        }
-                        entries.push(format!(
-                            "  \"costModels\": {{\n{}\n  }}",
-                            cm_entries.join(",\n")
-                        ));
-                    }
-                    16 => {
-                        let _ = decoder.array();
-                        let _ = decoder.tag();
-                        let _ = decoder.array();
-                        let mem_num = decoder.u64().unwrap_or(0);
-                        let mem_den = decoder.u64().unwrap_or(1);
-                        let _ = decoder.tag();
-                        let _ = decoder.array();
-                        let step_num = decoder.u64().unwrap_or(0);
-                        let step_den = decoder.u64().unwrap_or(1);
-                        let mem_decimal = format_rational_decimal(mem_num, mem_den);
-                        let step_decimal = format_rational_decimal(step_num, step_den);
-                        entries.push(format!(
-                            "  \"executionUnitPrices\": {{\n    \"priceMemory\": {mem_decimal},\n    \"priceSteps\": {step_decimal}\n  }}"
-                        ));
-                    }
-                    17 => {
-                        let _ = decoder.array();
-                        let mem = decoder.u64().unwrap_or(0);
-                        let steps = decoder.u64().unwrap_or(0);
-                        entries.push(format!(
-                            "  \"maxTxExecutionUnits\": {{\n    \"memory\": {mem},\n    \"steps\": {steps}\n  }}"
-                        ));
-                    }
-                    18 => {
-                        let _ = decoder.array();
-                        let mem = decoder.u64().unwrap_or(0);
-                        let steps = decoder.u64().unwrap_or(0);
-                        entries.push(format!(
-                            "  \"maxBlockExecutionUnits\": {{\n    \"memory\": {mem},\n    \"steps\": {steps}\n  }}"
-                        ));
-                    }
-                    19 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"maxValueSize\": {val}"));
-                    }
-                    20 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"collateralPercentage\": {val}"));
-                    }
-                    21 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"maxCollateralInputs\": {val}"));
-                    }
-                    22 => {
-                        let pvt_names = [
-                            "pvtMotionNoConfidence",
-                            "pvtCommitteeNormal",
-                            "pvtCommitteeNoConfidence",
-                            "pvtHardForkInitiation",
-                            "pvtPPSecurityGroup",
-                        ];
-                        let _ = decoder.array();
-                        let mut pvt_entries = Vec::new();
-                        for name in &pvt_names {
-                            let _ = decoder.tag();
-                            let _ = decoder.array();
-                            let num = decoder.u64().unwrap_or(0);
-                            let den = decoder.u64().unwrap_or(1);
-                            let decimal = format_rational_decimal(num, den);
-                            pvt_entries.push(format!("    \"{name}\": {decimal}"));
-                        }
-                        entries.push(format!(
-                            "  \"poolVotingThresholds\": {{\n{}\n  }}",
-                            pvt_entries.join(",\n")
-                        ));
-                    }
-                    23 => {
-                        let dvt_names = [
-                            "dvtMotionNoConfidence",
-                            "dvtCommitteeNormal",
-                            "dvtCommitteeNoConfidence",
-                            "dvtUpdateToConstitution",
-                            "dvtHardForkInitiation",
-                            "dvtPPNetworkGroup",
-                            "dvtPPEconomicGroup",
-                            "dvtPPTechnicalGroup",
-                            "dvtPPGovGroup",
-                            "dvtTreasuryWithdrawal",
-                        ];
-                        let _ = decoder.array();
-                        let mut dvt_entries = Vec::new();
-                        for name in &dvt_names {
-                            let _ = decoder.tag();
-                            let _ = decoder.array();
-                            let num = decoder.u64().unwrap_or(0);
-                            let den = decoder.u64().unwrap_or(1);
-                            let decimal = format_rational_decimal(num, den);
-                            dvt_entries.push(format!("    \"{name}\": {decimal}"));
-                        }
-                        entries.push(format!(
-                            "  \"drepVotingThresholds\": {{\n{}\n  }}",
-                            dvt_entries.join(",\n")
-                        ));
-                    }
-                    24 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"committeeMinSize\": {val}"));
-                    }
-                    25 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"committeeMaxTermLength\": {val}"));
-                    }
-                    26 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"govActionLifetime\": {val}"));
-                    }
-                    27 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"govActionDeposit\": {val}"));
-                    }
-                    28 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"dRepDeposit\": {val}"));
-                    }
-                    29 => {
-                        let val = decoder.u64().unwrap_or(0);
-                        entries.push(format!("  \"dRepActivity\": {val}"));
-                    }
-                    30 => {
-                        let _ = decoder.tag();
-                        let _ = decoder.array();
-                        let num = decoder.u64().unwrap_or(0);
-                        let den = decoder.u64().unwrap_or(1);
-                        let decimal = format_rational_decimal(num, den);
-                        entries.push(format!("  \"minFeeRefScriptCostPerByte\": {decimal}"));
-                    }
-                    _ => {
-                        let _ = decoder.skip();
-                    }
-                }
-            }
-            Ok(format!("{{\n{}\n}}", entries.join(",\n")))
-        }
-        Ok(minicbor::data::Type::Map) => {
-            let map_len_declared = decoder
-                .map()
-                .map_err(|e| protocol_err(format!("bad map: {e}")))?
-                .unwrap_or(0);
-            // #873: this branch skip()s each value and swallows decode errors, so
-            // an unbounded declared count would spin — bound it to the input.
-            let map_len = bounded_cbor_len(map_len_declared, payload.len(), &decoder);
-            let mut entries = Vec::new();
-            for _ in 0..map_len {
-                let key = decoder.u32().unwrap_or(999);
-                if decoder.skip().is_err() {
-                    break;
-                }
-                entries.push(format!("  \"key_{key}\": \"skipped\""));
-            }
-            Ok(format!("{{\n{}\n}}", entries.join(",\n")))
-        }
-        Ok(minicbor::data::Type::String) => decoder
-            .str()
-            .map(|s| s.to_string())
-            .map_err(|e| protocol_err(format!("bad string: {e}"))),
-        Ok(dt) => Err(protocol_err(format!(
-            "unexpected CBOR type for protocol params: {dt:?}"
-        ))),
-        Err(e) => Err(protocol_err(format!("decode error: {e}"))),
-    }
+    crate::pparams_json::pparams_json(&mut decoder).map_err(|e| protocol_err(e.to_string()))
 }
 
 // ── Transaction rejection decoding ───────────────────────────────────────
@@ -2821,166 +2458,67 @@ mod tests {
         assert!(era_mismatch_error(&[0x82, 0x04, 0x06]).is_none());
     }
 
-    /// #873: a declared CBOR length must be clamped to the bytes actually
-    /// available, so a tiny crafted header cannot drive a billions-iteration
-    /// loop. `bounded_cbor_len` clamps to `total_len - position`.
-    #[test]
-    fn bounded_cbor_len_clamps_to_remaining_input() {
-        // A ~9-byte header declaring u64::MAX with only 3 bytes of body left.
-        let payload = [0x00u8; 12];
-        let mut dec = minicbor::Decoder::new(&payload);
-        // Advance the decoder position to simulate 9 header bytes consumed.
-        dec.set_position(9);
-        let clamped = bounded_cbor_len(u64::MAX, payload.len(), &dec);
-        assert_eq!(
-            clamped, 3,
-            "must clamp to remaining bytes, not the wire value"
-        );
-
-        // A small honest length passes through unchanged.
-        let mut dec2 = minicbor::Decoder::new(&payload);
-        dec2.set_position(2);
-        assert_eq!(bounded_cbor_len(4, payload.len(), &dec2), 4);
-
-        // Position at or past the end clamps to zero (no underflow).
-        let mut dec3 = minicbor::Decoder::new(&payload);
-        dec3.set_position(payload.len());
-        assert_eq!(bounded_cbor_len(1000, payload.len(), &dec3), 0);
+    /// The `PParams` that cardano-cli 11.7.0.0 decoded and printed as `conway.json`.
+    fn conway_pparams_reply() -> Vec<u8> {
+        let text = include_str!("../../dugite-cli/tests/fixtures/n2c_pparams_replies/conway.hex");
+        hex::decode(text.trim()).unwrap()
     }
 
-    /// #873: a malicious `GetCurrentPParams` reply whose top-level array header
-    /// declares a length far larger than the payload must not hang/OOM — the
-    /// parser returns bounded output quickly.
+    /// #873: a `GetCurrentPParams` reply whose array header declares far more fields than the
+    /// reply holds is refused at once, without a loop or an allocation of that size.
     #[test]
     fn parse_protocol_params_rejects_oversized_array_header() {
-        // MsgResult [4, <hfc [era, payload]>] where payload is an array header
-        // 0x9b declaring 0xFFFFFFFFFFFFFFFF elements but with no elements.
-        // strip_msg_result expects [4, inner]; strip_hfc_wrapper expects [era, x].
-        let mut buf = Vec::new();
-        // outer: array(2) [4, inner]
-        buf.extend_from_slice(&[0x82, 0x04]);
-        // inner hfc: array(2) [6 (era), payload]
-        buf.extend_from_slice(&[0x82, 0x06]);
-        // payload: array header 0x9b + u64::MAX, then EOF (no elements).
-        buf.push(0x9b);
+        // `[4, [<array header 0x9b with u64::MAX>]]`, and nothing after it.
+        let mut buf = vec![0x82, 0x04, 0x81, 0x9b];
         buf.extend_from_slice(&u64::MAX.to_be_bytes());
-        // Must return promptly (bounded loop), not hang. Result content is
-        // best-effort; we only assert it terminates without panic.
-        let _ = parse_protocol_params_cbor(&buf);
+        assert!(parse_protocol_params_cbor(&buf).is_err());
     }
 
-    #[test]
-    fn test_format_rational_decimal_basic() {
-        assert_eq!(format_rational_decimal(3, 10), "0.3");
-        assert_eq!(format_rational_decimal(3, 1000), "0.003");
-        assert_eq!(format_rational_decimal(1, 20), "0.05");
-        assert_eq!(format_rational_decimal(2, 10), "0.2");
-    }
-
-    /// Phase 4.3 (#462) parity: a synthetic `GetCurrentPParams` MsgResult
-    /// CBOR payload whose PParams array starts with a single `uint`
-    /// (`txFeePerByte` = 44) must render in JSON under the modern Haskell
-    /// PParam name `txFeePerByte` — NOT the legacy `minFeeA`. The Dijkstra
-    /// rename and `CoinPerByte` typing are upstream-deserialization-only;
-    /// over the wire and in JSON the byte shape is unchanged.
+    /// #462: the fee per byte is `txFeePerByte`, not the older `minFeeA`.
     #[test]
     fn protocol_params_renders_tx_fee_per_byte_phase_4_3() {
-        // Build minimal MsgResult: [4, [pparams_array_of_1]]
-        //   0x82          array(2) — outer MsgResult [tag, payload]
-        //   0x04          u8(4)    — MsgResult tag
-        //   0x81          array(1) — HFC success wrapper
-        //   0x81          array(1) — pparams positional array (len 1)
-        //   0x18 0x2c     u8(44)   — txFeePerByte = 44
-        let payload = vec![0x82, 0x04, 0x81, 0x81, 0x18, 0x2c];
-
-        let json = parse_protocol_params_cbor(&payload).expect("parse should succeed");
-        assert!(
-            json.contains("\"txFeePerByte\": 44"),
-            "expected modern Haskell PParam name `txFeePerByte` (Phase 4.3); \
-             rendered output was: {json}"
-        );
-        assert!(
-            !json.contains("\"minFeeA\""),
-            "rendered JSON must NOT use the legacy `minFeeA` key — Dijkstra `txFeePerByte` \
-             is the canonical N2C name; cardano-cli 10.x outputs `txFeePerByte`. \
-             Rendered: {json}"
-        );
+        let json = parse_protocol_params_cbor(&conway_pparams_reply()).unwrap();
+        assert!(json.contains("\"txFeePerByte\": 44"), "{json}");
+        assert!(!json.contains("\"minFeeA\""), "{json}");
     }
 
-    /// A real cost model (166+ params) is always ABOVE the threshold-23 CBOR
-    /// framing rule (#938's class), so cardano-node always encodes
-    /// `costModels` (field 15) as an INDEFINITE-length map of INDEFINITE-
-    /// length arrays — never the definite form. This must decode correctly
-    /// AND leave the cursor positioned exactly where the next field
-    /// (`executionUnitPrices`, field 16) begins, or every field after
-    /// `costModels` reads garbage. Proven RED against the pre-fix code: the
-    /// old `if let Ok(Some(map_len)) = decoder.map()` / `if let Ok(Some(cost_len))
-    /// = decoder.array()` silently fell through to their `else` arms on this
-    /// exact indefinite-length input, leaving `costModels` empty and
-    /// desyncing `executionUnitPrices` to garbage — reproducing the bug found
-    /// live against real preprod protocol-parameters data.
+    /// cardano-node writes a cost model as an indefinite list. The fields after it must be
+    /// read from where it ends.
     #[test]
     fn protocol_params_decodes_indefinite_length_cost_models_without_desync() {
-        // pparams array(17): fields 0-8 (u64, zeroed), 9-11 (tagged
-        // rationals, zeroed), 12 (protocolVersion major=11 minor=0), 13-14
-        // (u64, zeroed), 15 (costModels, INDEFINITE map of INDEFINITE
-        // arrays — the real-world shape), 16 (executionUnitPrices, with
-        // DISTINCTIVE non-zero values so the assertion can only pass if the
-        // decoder actually reached this field correctly rather than by
-        // accident).
-        let mut pparams: Vec<u8> = vec![0x91]; // array(17)
-        pparams.extend([0x00; 9]); // fields 0-8: plain u64 zero
-        for _ in 0..3 {
-            // fields 9-11: tag(30) + array(2)[0, 1]
-            pparams.extend([0xd8, 0x1e, 0x82, 0x00, 0x01]);
+        let reply = conway_pparams_reply();
+        // The PlutusV1 model of the fixture: language 0, then 1, 2, 3, ..
+        assert!(reply
+            .windows(5)
+            .any(|w| w == [0x00, 0x9f, 0x01, 0x02, 0x03]));
+        let json = parse_protocol_params_cbor(&reply).unwrap();
+        let compact: String = json.split_whitespace().collect();
+        assert!(compact.contains("\"PlutusV1\":[1,2,3,"), "{json}");
+        assert!(
+            compact.contains("\"priceMemory\":5.77e-2,\"priceSteps\":7.21e-5"),
+            "{json}"
+        );
+    }
+
+    /// Any reply that ends early, and any field of another type, is an error: never a 0.
+    #[test]
+    fn protocol_params_that_do_not_decode_are_an_error() {
+        let reply = conway_pparams_reply();
+        for len in 0..reply.len() {
+            assert!(
+                parse_protocol_params_cbor(&reply[..len]).is_err(),
+                "accepted the first {len} of {} bytes",
+                reply.len()
+            );
         }
-        pparams.extend([0x82, 0x0b, 0x00]); // field 12: protocolVersion [11, 0]
-        pparams.extend([0x00, 0x00]); // fields 13-14: minPoolCost, utxoCostPerByte
-                                      // field 15: costModels — indefinite map, one language (PlutusV1=0),
-                                      // indefinite inner array [1, 2, 3].
-        pparams.extend([0xbf, 0x00, 0x9f, 0x01, 0x02, 0x03, 0xff, 0xff]);
-        // field 16: executionUnitPrices — priceMemory = 7/1, priceSteps = 11/1.
-        pparams.extend([
-            0x82, 0xd8, 0x1e, 0x82, 0x07, 0x01, 0xd8, 0x1e, 0x82, 0x0b, 0x01,
-        ]);
-
-        // MsgResult wrapper: [4, [<pparams>]] (matches the existing minimal
-        // fixture's shape in `protocol_params_renders_tx_fee_per_byte_phase_4_3`).
-        let mut payload = vec![0x82, 0x04, 0x81];
-        payload.extend(pparams);
-
-        let json = parse_protocol_params_cbor(&payload).expect("parse should succeed");
-        assert!(
-            json.contains("\"PlutusV1\": [1, 2, 3]"),
-            "indefinite-length costModels must decode its actual values, not an \
-             empty fallback. Rendered: {json}"
-        );
-        assert!(
-            json.contains("\"priceMemory\": 7.0") && json.contains("\"priceSteps\": 11.0"),
-            "executionUnitPrices (field 16) must decode correctly AFTER an \
-             indefinite-length costModels — a cursor desync would make these \
-             read as 0.0 (the `unwrap_or` defaults) instead. Rendered: {json}"
-        );
-    }
-
-    #[test]
-    fn test_format_rational_decimal_integers() {
-        assert_eq!(format_rational_decimal(15, 1), "15.0");
-        assert_eq!(format_rational_decimal(0, 1), "0.0");
-    }
-
-    #[test]
-    fn test_format_rational_decimal_execution_unit_prices() {
-        assert_eq!(format_rational_decimal(577, 10000), "0.0577");
-        assert_eq!(format_rational_decimal(721, 10_000_000), "0.0000721");
-    }
-
-    #[test]
-    fn test_format_rational_decimal_voting_thresholds() {
-        assert_eq!(format_rational_decimal(51, 100), "0.51");
-        assert_eq!(format_rational_decimal(67, 100), "0.67");
-        assert_eq!(format_rational_decimal(60, 100), "0.6");
-        assert_eq!(format_rational_decimal(75, 100), "0.75");
+        let mut trailing = reply.clone();
+        trailing.push(0x00);
+        assert!(parse_protocol_params_cbor(&trailing).is_err());
+        // `82 04 81 98 1f` is followed by the fee per byte, `18 2c`.
+        assert_eq!(reply[5..7], [0x18, 0x2c]);
+        let mut a_text = reply;
+        a_text[5] = 0x61;
+        assert!(parse_protocol_params_cbor(&a_text).is_err());
     }
 
     /// GetLedgerTip bare-Point golden vector (issue #407).

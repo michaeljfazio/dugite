@@ -82,7 +82,9 @@ dugite-cli query protocol-parameters \
   --out-file protocol-params.json
 ```
 
-The output is a JSON object containing all active protocol parameters, including fee settings, execution unit limits, and governance thresholds.
+The output is the JSON object that cardano-cli 11.7 prints: the same names, order and number
+format, for the parameters of the era the node is in. If the query fails or the reply cannot be
+read, the command prints an error and exits with code 1.
 
 ## Stake Distribution
 

@@ -255,7 +255,7 @@ fn tier1_query_protocol_parameters_content() {
     // Verify Conway-specific governance parameters are present
     let conway_keys = [
         "poolVotingThresholds",
-        "drepVotingThresholds",
+        "dRepVotingThresholds",
         "committeeMinSize",
         "committeeMaxTermLength",
         "govActionLifetime",

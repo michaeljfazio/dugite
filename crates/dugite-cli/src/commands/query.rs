@@ -2487,15 +2487,10 @@ impl QueryCmd {
             } => {
                 let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
 
-                let json = match client.query_protocol_params().await {
-                    Ok(params_json) if !params_json.is_empty() => params_json,
-                    _ => {
-                        // Fall back to defaults if node doesn't have params
-                        let params =
-                            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
-                        serde_json::to_string_pretty(&params)?
-                    }
-                };
+                let json = client
+                    .query_protocol_params()
+                    .await
+                    .map_err(|e| anyhow::anyhow!("Failed to query protocol parameters: {e}"))?;
 
                 release_and_done(&mut client).await;
 
@@ -2503,7 +2498,8 @@ impl QueryCmd {
                     std::fs::write(&out, &json)?;
                     println!("Protocol parameters written to: {}", out.display());
                 } else {
-                    println!("{json}");
+                    // cardano-cli writes no line end after the object.
+                    print!("{json}");
                 }
                 Ok(())
             }
