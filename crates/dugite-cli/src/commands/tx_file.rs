@@ -1,5 +1,5 @@
-//! The files that `transaction build`, `build-raw`, `sign`, `witness` and `assemble` exchange: a
-//! whole Conway transaction in a text envelope, as cardano-cli 11.7 writes it, signed or not.
+//! The files that the `transaction` commands exchange: a whole Conway transaction in a text
+//! envelope, as cardano-cli 11.7 writes it, signed or not.
 
 use super::min_fee::{check_type, elements, entries};
 use super::transaction::{write_tagged_set, write_vkey_witness_set};
@@ -12,6 +12,90 @@ use std::path::Path;
 /// `null`: no auxiliary data
 const NONE: [u8; 1] = [0xf6];
 const EMPTY: &str = "the witness set has an empty list of signatures or scripts";
+
+/// The parts of a text envelope.
+pub(super) struct Envelope {
+    file: String,
+    pub kind: String,
+    /// The bytes as they are in the file
+    pub cbor: Vec<u8>,
+    fields: Value,
+}
+
+impl Envelope {
+    pub fn read(path: &Path) -> Result<Self> {
+        let file = path.display().to_string();
+        let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {file}"))?;
+        let parse = || -> Result<Self> {
+            let fields: Value = serde_json::from_str(&text)?;
+            let kind = fields["type"].as_str();
+            let kind = kind.context("the file has no \"type\"")?.to_owned();
+            let cbor = fields["cborHex"].as_str().context("cborHex is missing")?;
+            Ok(Self {
+                file: file.clone(),
+                kind,
+                cbor: hex::decode(cbor)?,
+                fields,
+            })
+        };
+        parse().with_context(|| file.clone())
+    }
+
+    /// Whether the file has only a body, as earlier versions of dugite-cli wrote it, with the
+    /// scripts and the auxiliary data in fields of their own.
+    pub fn is_body(&self) -> bool {
+        self.kind == "TxBodyConway"
+    }
+
+    /// The Conway transaction in it.
+    pub fn transaction(&self) -> Result<TxFile> {
+        self.parse_transaction()
+            .with_context(|| format!("no transaction in {}", self.file))
+    }
+
+    /// The whole transaction as a node takes it, its parts byte for byte. The form without the
+    /// validity flag gets it, true: cardano-ledger reads that form in a file (rev 95b369053fd3,
+    /// `Alonzo/Tx.hs` L592-604) but always writes four parts (L540-556), and a Conway node takes
+    /// no other.
+    pub fn submission(&self) -> Result<Vec<u8>> {
+        let mut parts = elements(&self.cbor)?;
+        if parts.len() == 3 {
+            parts.insert(2, &[0xf5]);
+        }
+        ensure!(parts.len() == 4, "a transaction has four parts");
+        Ok([&[0x84][..], &parts.concat()].concat())
+    }
+
+    fn parse_transaction(&self) -> Result<TxFile> {
+        check_type(Some(&self.kind))?;
+        if self.is_body() {
+            let field = |name: &str| self.fields[name].as_str().map(hex::decode).transpose();
+            ensure!(
+                Decoder::new(&self.cbor).map().is_ok(),
+                "a transaction body is a map"
+            );
+            let witnesses = field("plutusWitnessesCborHex")?;
+            let witnesses = witnesses.filter(|witnesses| !witnesses.is_empty());
+            return TxFile::new(
+                self.cbor.clone(),
+                witnesses.as_deref().unwrap_or(&[0xa0]),
+                field("auxiliaryDataCborHex")?,
+            );
+        }
+        let (body, witnesses, valid, auxiliary_data) = match elements(&self.cbor)?[..] {
+            [body, witnesses, valid, auxiliary_data] => {
+                let valid = Decoder::new(valid).bool()?;
+                (body, witnesses, valid, auxiliary_data)
+            }
+            // The form without the flag, which is then true
+            [body, witnesses, auxiliary_data] => (body, witnesses, true, auxiliary_data),
+            _ => bail!("a transaction has four parts"),
+        };
+        let mut file = TxFile::new(body.to_vec(), witnesses, Some(auxiliary_data.to_vec()))?;
+        file.valid = valid;
+        Ok(file)
+    }
+}
 
 pub(super) struct TxFile {
     /// The bytes of the body, which the transaction id and the signatures are over
@@ -52,44 +136,8 @@ impl TxFile {
         Ok(file)
     }
 
-    /// Also reads the files of earlier versions of dugite-cli: only the body, with the scripts and
-    /// the auxiliary data in fields of their own.
     pub fn read(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
-        Self::parse(&text).with_context(|| format!("no transaction in {}", path.display()))
-    }
-
-    fn parse(text: &str) -> Result<Self> {
-        let envelope: Value = serde_json::from_str(text)?;
-        check_type(envelope["type"].as_str())?;
-        let field = |name: &str| envelope[name].as_str().map(hex::decode).transpose();
-        let cbor = field("cborHex")?.context("cborHex is missing")?;
-        if envelope["type"] == "TxBodyConway" {
-            ensure!(
-                Decoder::new(&cbor).map().is_ok(),
-                "a transaction body is a map"
-            );
-            let witnesses = field("plutusWitnessesCborHex")?;
-            let witnesses = witnesses.filter(|witnesses| !witnesses.is_empty());
-            return Self::new(
-                cbor,
-                witnesses.as_deref().unwrap_or(&[0xa0]),
-                field("auxiliaryDataCborHex")?,
-            );
-        }
-        let (body, witnesses, valid, auxiliary_data) = match elements(&cbor)?[..] {
-            [body, witnesses, valid, auxiliary_data] => {
-                let valid = Decoder::new(valid).bool()?;
-                (body, witnesses, valid, auxiliary_data)
-            }
-            // The form without the flag, which is then true
-            [body, witnesses, auxiliary_data] => (body, witnesses, true, auxiliary_data),
-            _ => bail!("a transaction has four parts"),
-        };
-        let mut file = Self::new(body.to_vec(), witnesses, Some(auxiliary_data.to_vec()))?;
-        file.valid = valid;
-        Ok(file)
+        Envelope::read(path)?.transaction()
     }
 
     /// The whole transaction: `[body, witness set, valid, auxiliary data]`.
@@ -209,4 +257,30 @@ pub(super) fn write_envelope(
     });
     std::fs::write(path, serde_json::to_string_pretty(&envelope)?)
         .with_context(|| format!("cannot write {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// cardano-cli 11.7.0.0 makes the same four parts of the three.
+    #[test]
+    fn a_transaction_is_submitted_with_its_validity_flag() {
+        let envelope = |cbor: &str| Envelope {
+            file: "x".into(),
+            kind: "Tx ConwayEra".into(),
+            cbor: hex::decode(cbor).unwrap(),
+            fields: Value::Null,
+        };
+        // A fee of 5 that takes more bytes than it needs: the transaction id is over these bytes.
+        let body = "a1021805";
+        for (file, sent) in [
+            (format!("83{body}a0f6"), format!("84{body}a0f5f6")),
+            (format!("84{body}a0f5f6"), format!("84{body}a0f5f6")),
+            (format!("84{body}a0f4f6"), format!("84{body}a0f4f6")),
+        ] {
+            assert_eq!(hex::encode(envelope(&file).submission().unwrap()), sent);
+        }
+        envelope(&format!("82{body}a0")).submission().unwrap_err();
+    }
 }

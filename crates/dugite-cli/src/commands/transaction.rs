@@ -1,11 +1,11 @@
 use super::address_text::{payment_address, shelley_payment_address};
 use super::balance::{self, Unbalanced};
 use super::envelope::NodeNetwork;
-use super::min_fee::{Measured, Parameters};
+use super::min_fee::{elements, entries, pairs, Measured, Parameters};
 use super::query::connect_and_acquire;
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
-use super::tx_file::{read_signature, write_envelope, TxFile};
+use super::tx_file::{read_signature, write_envelope, Envelope, TxFile};
 use super::tx_outs::{Datum, TxOut, TxOuts};
 use super::{cost_models, key_file, script_data, tx_ins, vote_files};
 use anyhow::{bail, Context, Result};
@@ -14,6 +14,7 @@ use dugite_primitives::credentials::Credential;
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::transaction::{ExUnits, PlutusData};
 use dugite_primitives::value::{AssetName, Value};
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use super::tx_metadata::{self, Json};
@@ -1283,76 +1284,118 @@ pub(crate) fn build_plutus_witness_set_cbor(witnesses: &[ScriptWitness]) -> Vec<
     buf
 }
 
-/// Decode and print a summary of a transaction output from CBOR.
-/// Handles both legacy array format and post-Alonzo map format.
-fn decode_output_summary(decoder: &mut minicbor::Decoder<'_>) {
-    let pos = decoder.position();
-    // Try map format first (post-Alonzo: {0: addr, 1: value, ...})
-    if let Ok(Some(_map_len)) = decoder.map() {
-        let mut addr_hex = String::new();
-        let mut lovelace = 0u64;
-        let mut has_tokens = false;
-        loop {
-            let Ok(key) = decoder.u32() else { break };
-            match key {
-                0 => {
-                    addr_hex = decoder.bytes().map(hex::encode).unwrap_or_default();
-                }
-                1 => {
-                    // Value: either uint (pure ADA) or [uint, multiasset_map]
-                    if let Ok(coin) = decoder.u64() {
-                        lovelace = coin;
-                    } else {
-                        // Array: [coin, multiasset]
-                        decoder.set_position(decoder.position());
-                        if decoder.array().is_ok() {
-                            lovelace = decoder.u64().unwrap_or(0);
-                            has_tokens = true;
-                            decoder.skip().ok(); // skip multiasset
-                        }
-                    }
-                }
-                _ => {
-                    decoder.skip().ok();
+/// With all six decimals. Not by way of a float, which has not the digits for every amount.
+fn ada(lovelace: u64) -> String {
+    format!("{}.{:06}", lovelace / 1_000_000, lovelace % 1_000_000)
+}
+
+/// What `transaction view` prints of a transaction body.
+fn describe_body(body: &[u8]) -> Result<String> {
+    let mut text = String::new();
+    for (key, value) in entries(body)? {
+        let mut decoder = minicbor::Decoder::new(value);
+        match key {
+            0 => describe_inputs(&mut text, "Inputs", value)?,
+            1 => {
+                let outputs = elements(value)?;
+                writeln!(text, "Outputs ({}):", outputs.len())?;
+                for (index, output) in outputs.into_iter().enumerate() {
+                    writeln!(text, "  [{index}] {}", describe_output(output)?)?;
                 }
             }
+            2 => {
+                let fee = decoder.u64()?;
+                writeln!(text, "Fee: {fee} lovelace ({} ADA)", ada(fee))?;
+            }
+            3 => writeln!(text, "TTL: slot {}", decoder.u64()?)?,
+            4 => writeln!(text, "Certificates: {}", elements(value)?.len())?,
+            5 => writeln!(text, "Withdrawals: {}", pairs(value)?.len())?,
+            7 => writeln!(
+                text,
+                "Auxiliary data hash: {}",
+                hex::encode(decoder.bytes()?)
+            )?,
+            8 => writeln!(text, "Valid from: slot {}", decoder.u64()?)?,
+            9 => {
+                let policies = pairs(value)?;
+                writeln!(text, "Mint ({} policies):", policies.len())?;
+                for (policy, assets) in policies {
+                    let policy = hex::encode(minicbor::Decoder::new(policy).bytes()?);
+                    for (name, quantity) in pairs(assets)? {
+                        let name = hex::encode(minicbor::Decoder::new(name).bytes()?);
+                        let quantity = minicbor::Decoder::new(quantity).i64()?;
+                        writeln!(text, "  {policy}.{name} {quantity:+}")?;
+                    }
+                }
+            }
+            11 => writeln!(text, "Script data hash: {}", hex::encode(decoder.bytes()?))?,
+            13 => describe_inputs(&mut text, "Collateral inputs", value)?,
+            14 => {
+                let signers = elements(value)?;
+                writeln!(text, "Required signers ({}):", signers.len())?;
+                for signer in signers {
+                    let signer = minicbor::Decoder::new(signer).bytes()?;
+                    writeln!(text, "  {}", hex::encode(signer))?;
+                }
+            }
+            16 => writeln!(text, "Collateral return: {}", describe_output(value)?)?,
+            17 => writeln!(text, "Total collateral: {} lovelace", decoder.u64()?)?,
+            18 => describe_inputs(&mut text, "Reference inputs", value)?,
+            _ => writeln!(text, "Field {key}: <present>")?,
         }
-        let ada = lovelace as f64 / 1_000_000.0;
-        let token_info = if has_tokens { " + tokens" } else { "" };
-        println!("{lovelace} lovelace ({ada:.6} ADA){token_info}");
-        if !addr_hex.is_empty() {
-            println!(
-                "      addr: {}",
-                &addr_hex[..std::cmp::min(40, addr_hex.len())]
-            );
-        }
-        return;
     }
+    Ok(text)
+}
 
-    // Fallback: try array format [addr, value, ...]
-    decoder.set_position(pos);
-    if let Ok(Some(_arr_len)) = decoder.array() {
-        let addr_hex = decoder.bytes().map(hex::encode).unwrap_or_default();
-        let lovelace = decoder.u64().unwrap_or(0);
-        let ada = lovelace as f64 / 1_000_000.0;
-        println!("{lovelace} lovelace ({ada:.6} ADA)");
-        if !addr_hex.is_empty() {
-            println!(
-                "      addr: {}",
-                &addr_hex[..std::cmp::min(40, addr_hex.len())]
-            );
-        }
-        // Skip remaining elements (datum, script_ref)
-        for _ in 2.._arr_len {
-            decoder.skip().ok();
-        }
-        return;
+fn describe_inputs(text: &mut String, title: &str, inputs: &[u8]) -> Result<()> {
+    let inputs = elements(inputs)?;
+    writeln!(text, "{title} ({}):", inputs.len())?;
+    for input in inputs {
+        let [hash, index] = elements(input)?[..] else {
+            bail!("an input has two parts");
+        };
+        let hash = hex::encode(minicbor::Decoder::new(hash).bytes()?);
+        writeln!(text, "  {hash}#{}", minicbor::Decoder::new(index).u64()?)?;
     }
+    Ok(())
+}
 
-    // Can't decode — skip
-    decoder.set_position(pos);
-    decoder.skip().ok();
-    println!("<unable to decode>");
+/// `{0: address, 1: value, ..}`, or `[address, value, ..]` as before Babbage.
+fn describe_output(output: &[u8]) -> Result<String> {
+    use minicbor::data::Type;
+    let is_list = |value: &[u8]| -> Result<bool> {
+        let kind = minicbor::Decoder::new(value).datatype()?;
+        Ok(matches!(kind, Type::Array | Type::ArrayIndef))
+    };
+    let (address, value) = if is_list(output)? {
+        let parts = elements(output)?;
+        (parts.first().copied(), parts.get(1).copied())
+    } else {
+        let parts = entries(output)?;
+        let part = |key| {
+            parts
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, value)| *value)
+        };
+        (part(0), part(1))
+    };
+    let address = address.context("an output has no address")?;
+    let value = value.context("an output has no value")?;
+    // `lovelace`, or `[lovelace, assets]`
+    let (coin, tokens) = if is_list(value)? {
+        let coin = elements(value)?.first().copied();
+        (coin.context("a value has no lovelace")?, " + tokens")
+    } else {
+        (value, "")
+    };
+    let lovelace = minicbor::Decoder::new(coin).u64()?;
+    let address = hex::encode(minicbor::Decoder::new(address).bytes()?);
+    Ok(format!(
+        "{lovelace} lovelace ({} ADA){tokens}\n      addr: {}",
+        ada(lovelace),
+        &address[..address.len().min(40)]
+    ))
 }
 
 /// Load certificate CBOR from a text envelope file
@@ -1759,17 +1802,15 @@ impl TransactionCmd {
                 socket_path,
                 network,
             } => {
-                // Read signed transaction
-                let content = std::fs::read_to_string(&tx_file)?;
-                let envelope: serde_json::Value = serde_json::from_str(&content)?;
-                let cbor_hex = envelope["cborHex"]
-                    .as_str()
-                    .ok_or_else(|| anyhow::anyhow!("Missing cborHex in tx file"))?;
-                let tx_cbor = hex::decode(cbor_hex)?;
-
-                // Compute the transaction ID for display
-                let body_cbor = extract_tx_body(&tx_cbor)?;
-                let tx_hash = dugite_crypto::signing::hash_transaction(&body_cbor);
+                let file = Envelope::read(&tx_file)?;
+                let tx_hash = dugite_crypto::signing::hash_transaction(&file.transaction()?.body);
+                if file.is_body() {
+                    bail!(
+                        "{} has only the body of a transaction: sign it first",
+                        tx_file.display()
+                    );
+                }
+                let tx_cbor = file.submission()?;
 
                 // Submit via N2C socket
                 let rt = tokio::runtime::Runtime::new()?;
@@ -1860,191 +1901,17 @@ impl TransactionCmd {
                 Ok(())
             }
             TxSubcommand::View { tx_file } => {
-                let content = std::fs::read_to_string(&tx_file)?;
-                let envelope: serde_json::Value = serde_json::from_str(&content)?;
-                let tx_type = envelope["type"].as_str().unwrap_or("unknown");
-                let cbor_hex = envelope["cborHex"].as_str().unwrap_or("");
-
-                println!("Type: {tx_type}");
-                println!("CBOR size: {} bytes", cbor_hex.len() / 2);
-
-                let cbor_bytes = hex::decode(cbor_hex)?;
-                let body_cbor = if tx_type.contains("Tx ") || tx_type.contains("Signed") {
-                    extract_tx_body(&cbor_bytes)?
-                } else {
-                    cbor_bytes.clone()
-                };
-
-                let hash = dugite_crypto::signing::hash_transaction(&body_cbor);
-                println!("Transaction hash: {hash}");
-
-                // Decode and display transaction body fields
-                let mut decoder = minicbor::Decoder::new(&body_cbor);
-                if let Ok(Some(map_len)) = decoder.map() {
-                    for _ in 0..map_len {
-                        if let Ok(key) = decoder.u32() {
-                            match key {
-                                0 => {
-                                    // Inputs: array of [tx_hash, index]
-                                    if let Ok(Some(arr_len)) = decoder.array() {
-                                        println!("Inputs ({arr_len}):");
-                                        for _ in 0..arr_len {
-                                            if decoder.array().is_ok() {
-                                                let tx_hash = decoder
-                                                    .bytes()
-                                                    .map(hex::encode)
-                                                    .unwrap_or_default();
-                                                let idx = decoder.u32().unwrap_or(0);
-                                                println!("  {tx_hash}#{idx}");
-                                            }
-                                        }
-                                    }
-                                }
-                                1 => {
-                                    // Outputs
-                                    if let Ok(Some(arr_len)) = decoder.array() {
-                                        println!("Outputs ({arr_len}):");
-                                        for i in 0..arr_len {
-                                            print!("  [{i}] ");
-                                            decode_output_summary(&mut decoder);
-                                        }
-                                    }
-                                }
-                                2 => {
-                                    if let Ok(fee) = decoder.u64() {
-                                        let ada = fee as f64 / 1_000_000.0;
-                                        println!("Fee: {fee} lovelace ({ada:.6} ADA)");
-                                    }
-                                }
-                                3 => {
-                                    if let Ok(ttl) = decoder.u64() {
-                                        println!("TTL: slot {ttl}");
-                                    }
-                                }
-                                4 => {
-                                    // Certificates
-                                    if let Ok(Some(arr_len)) = decoder.array() {
-                                        println!("Certificates: {arr_len}");
-                                        for _ in 0..arr_len {
-                                            decoder.skip().ok();
-                                        }
-                                    }
-                                }
-                                5 => {
-                                    // Withdrawals
-                                    if let Ok(Some(map_len)) = decoder.map() {
-                                        println!("Withdrawals: {map_len}");
-                                        for _ in 0..map_len {
-                                            decoder.skip().ok();
-                                            decoder.skip().ok();
-                                        }
-                                    }
-                                }
-                                7 => {
-                                    // Auxiliary data hash
-                                    if let Ok(h) = decoder.bytes() {
-                                        println!("Auxiliary data hash: {}", hex::encode(h));
-                                    }
-                                }
-                                8 => {
-                                    // Validity interval start
-                                    if let Ok(slot) = decoder.u64() {
-                                        println!("Valid from: slot {slot}");
-                                    }
-                                }
-                                9 => {
-                                    // Mint
-                                    if let Ok(Some(policy_count)) = decoder.map() {
-                                        println!("Mint ({policy_count} policies):");
-                                        for _ in 0..policy_count {
-                                            let pid = decoder
-                                                .bytes()
-                                                .map(hex::encode)
-                                                .unwrap_or_default();
-                                            if let Ok(Some(asset_count)) = decoder.map() {
-                                                for _ in 0..asset_count {
-                                                    let name = decoder
-                                                        .bytes()
-                                                        .map(hex::encode)
-                                                        .unwrap_or_default();
-                                                    // Could be positive or negative
-                                                    let qty = decoder.i64().unwrap_or(0);
-                                                    let sign = if qty >= 0 { "+" } else { "" };
-                                                    println!("  {pid}.{name} {sign}{qty}");
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                11 => {
-                                    // Script data hash
-                                    if let Ok(h) = decoder.bytes() {
-                                        println!("Script data hash: {}", hex::encode(h));
-                                    }
-                                }
-                                13 => {
-                                    // Collateral inputs
-                                    if let Ok(Some(arr_len)) = decoder.array() {
-                                        println!("Collateral inputs ({arr_len}):");
-                                        for _ in 0..arr_len {
-                                            if decoder.array().is_ok() {
-                                                let tx_hash = decoder
-                                                    .bytes()
-                                                    .map(hex::encode)
-                                                    .unwrap_or_default();
-                                                let idx = decoder.u32().unwrap_or(0);
-                                                println!("  {tx_hash}#{idx}");
-                                            }
-                                        }
-                                    }
-                                }
-                                14 => {
-                                    // Required signers
-                                    if let Ok(Some(arr_len)) = decoder.array() {
-                                        println!("Required signers ({arr_len}):");
-                                        for _ in 0..arr_len {
-                                            if let Ok(h) = decoder.bytes() {
-                                                println!("  {}", hex::encode(h));
-                                            }
-                                        }
-                                    }
-                                }
-                                16 => {
-                                    // Collateral return
-                                    print!("Collateral return: ");
-                                    decode_output_summary(&mut decoder);
-                                }
-                                17 => {
-                                    // Total collateral
-                                    if let Ok(c) = decoder.u64() {
-                                        println!("Total collateral: {c} lovelace");
-                                    }
-                                }
-                                18 => {
-                                    // Reference inputs
-                                    if let Ok(Some(arr_len)) = decoder.array() {
-                                        println!("Reference inputs ({arr_len}):");
-                                        for _ in 0..arr_len {
-                                            if decoder.array().is_ok() {
-                                                let tx_hash = decoder
-                                                    .bytes()
-                                                    .map(hex::encode)
-                                                    .unwrap_or_default();
-                                                let idx = decoder.u32().unwrap_or(0);
-                                                println!("  {tx_hash}#{idx}");
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {
-                                    println!("Field {key}: <present>");
-                                    decoder.skip().ok();
-                                }
-                            }
-                        }
-                    }
-                }
-
+                let file = Envelope::read(&tx_file)?;
+                let body = file.transaction()?.body;
+                let description = describe_body(&body)
+                    .with_context(|| format!("no transaction in {}", tx_file.display()))?;
+                println!("Type: {}", file.kind);
+                println!("CBOR size: {} bytes", file.cbor.len());
+                println!(
+                    "Transaction hash: {}",
+                    dugite_crypto::signing::hash_transaction(&body)
+                );
+                print!("{description}");
                 Ok(())
             }
             TxSubcommand::Witness {
@@ -2121,24 +1988,6 @@ impl TransactionCmd {
             }
         }
     }
-}
-
-/// Extract the transaction body CBOR from a signed transaction
-/// Signed tx is: [body, witnesses, valid, aux] - we need the body element
-fn extract_tx_body(cbor: &[u8]) -> Result<Vec<u8>> {
-    let mut decoder = minicbor::Decoder::new(cbor);
-    let _ = decoder
-        .array()
-        .map_err(|e| anyhow::anyhow!("Invalid signed tx CBOR: {e}"))?;
-
-    // Record position before the body
-    let body_start = decoder.position();
-    decoder
-        .skip()
-        .map_err(|e| anyhow::anyhow!("Cannot skip tx body: {e}"))?;
-    let body_end = decoder.position();
-
-    Ok(cbor[body_start..body_end].to_vec())
 }
 
 #[cfg(test)]
@@ -2353,22 +2202,6 @@ mod tests {
     #[test]
     fn test_parse_withdrawal_invalid() {
         assert!(parse_withdrawal("no_plus").is_err());
-    }
-
-    #[test]
-    fn test_extract_tx_body() {
-        // Build a simple array: [map{}, map{}, true, null]
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.array(4).unwrap();
-        enc.map(0).unwrap(); // body
-        enc.map(0).unwrap(); // witnesses
-        enc.bool(true).unwrap();
-        enc.null().unwrap();
-
-        let body = extract_tx_body(&buf).unwrap();
-        // Body should be the CBOR for map(0) = 0xa0
-        assert_eq!(body, vec![0xa0]);
     }
 
     #[test]

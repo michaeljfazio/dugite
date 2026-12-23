@@ -19,15 +19,9 @@
 //! the JSON dump is a direct `serde_json::to_value`, not a second hand-built
 //! schema.
 //!
-//! `--tx-body-file` input may be a body-only envelope (no witnesses), as earlier versions of
-//! `transaction build` wrote: rather than
-//! adding a second body-only decode entry point to `dugite-serialization`,
-//! the raw body CBOR bytes are wrapped in a SYNTHETIC standalone-tx array —
-//! `[body, {} (empty witness map), true, null]` (or `[body, {}, null]` for
-//! Dijkstra, which drops `is_valid` per CIP-0167) — before being handed to
-//! the same standalone decoder `--tx-file` uses. The body bytes are decoded
-//! by the exact same body-parsing code either way; only the witness set
-//! comes back empty, which is correct for a body-only view.
+//! The file is read by the reader of all `transaction` commands (`tx_file.rs`), which also takes
+//! the body files of earlier versions. As cardano-cli 11.7 it also shows Dijkstra transactions,
+//! and none of an era before Conway.
 //!
 //! `--output-yaml` is NOT implemented (bails clearly) — no YAML serializer
 //! is a dependency anywhere in this workspace, and pulling one in for a
@@ -35,7 +29,9 @@
 //! this session's scope. `--output-json` (the documented DEFAULT) is fully
 //! implemented.
 
-use anyhow::{bail, Result};
+use super::min_fee::elements;
+use super::tx_file::Envelope;
+use anyhow::{bail, Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
 use dugite_serialization::byron_genesis::byron_genesis_hash;
@@ -249,50 +245,9 @@ fn cmd_check_node_configuration(config_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Map an envelope `type` string's era name substring to the HFC era_id
-/// `dugite_serialization::decode::decode_transaction` expects. Defaults to
-/// Conway (6) when no era name is found, matching
-/// `dugite_primitives::transaction::default_era()`'s own fallback.
-fn era_id_from_envelope_type(type_str: &str) -> u16 {
-    if type_str.contains("Dijkstra") {
-        7
-    } else if type_str.contains("Conway") {
-        6
-    } else if type_str.contains("Babbage") {
-        5
-    } else if type_str.contains("Alonzo") {
-        4
-    } else if type_str.contains("Mary") {
-        3
-    } else if type_str.contains("Allegra") {
-        2
-    } else if type_str.contains("Shelley") {
-        1
-    } else if type_str.contains("Byron") {
-        0
-    } else {
-        6
-    }
-}
-
-/// Wrap raw tx-body CBOR bytes in a synthetic standalone-tx array so the
-/// same body-parsing code every standalone decoder shares can run on a
-/// body-only (`--tx-body-file`) input — see module doc.
-fn wrap_body_as_standalone_tx(body_cbor: &[u8], era_id: u16) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(body_cbor.len() + 4);
-    if era_id == 7 {
-        buf.push(0x83); // array(3): Dijkstra has no is_valid (CIP-0167)
-    } else {
-        buf.push(0x84); // array(4)
-    }
-    buf.extend_from_slice(body_cbor);
-    buf.push(0xa0); // {} — empty witness-set map
-    if era_id != 7 {
-        buf.push(0xf5); // true — is_valid
-    }
-    buf.push(0xf6); // null — no auxiliary data
-    buf
-}
+/// The ids of the eras as `decode_transaction` takes them
+const CONWAY: u16 = 6;
+const DIJKSTRA: u16 = 7;
 
 fn cmd_view(
     output_yaml: bool,
@@ -304,39 +259,33 @@ fn cmd_view(
         bail!("--output-yaml is not yet supported by dugite-cli; use --output-json (the default)");
     }
 
-    let (path, is_body_only) = match (tx_body_file, tx_file) {
-        (Some(p), None) => (p, true),
-        (None, Some(p)) => (p, false),
-        (None, None) => bail!("pass one of --tx-body-file or --tx-file"),
-        (Some(_), Some(_)) => unreachable!("clap enforces mutual exclusivity"),
+    let Some(path) = tx_body_file.or(tx_file) else {
+        bail!("pass one of --tx-body-file or --tx-file");
     };
-
-    let content = std::fs::read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", path.display()))?;
-    let envelope: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("'{}' is not valid JSON: {e}", path.display()))?;
-    let type_str = envelope.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    let cbor_hex = envelope
-        .get("cborHex")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("missing cborHex in '{}'", path.display()))?;
-    let cbor_bytes =
-        hex::decode(cbor_hex.trim()).map_err(|e| anyhow::anyhow!("invalid cborHex: {e}"))?;
-
-    let era_id = era_id_from_envelope_type(type_str);
-    // `build` and `build-raw` write a whole transaction, also without signatures.
-    let is_map = matches!(
-        minicbor::Decoder::new(&cbor_bytes).datatype(),
-        Ok(minicbor::data::Type::Map | minicbor::data::Type::MapIndef)
-    );
-    let standalone_cbor = if is_body_only && is_map {
-        wrap_body_as_standalone_tx(&cbor_bytes, era_id)
-    } else {
-        cbor_bytes
+    let file = Envelope::read(&path)?;
+    let (era_id, cbor) = match file.kind.as_str() {
+        "Tx DijkstraEra" => {
+            // Also that nothing follows it, which the decoder does not say.
+            elements(&file.cbor)
+                .with_context(|| format!("no transaction in {}", path.display()))?;
+            (DIJKSTRA, file.cbor)
+        }
+        // cardano-cli reads these files and then refuses to show them.
+        "TxSignedShelley" | "Tx AllegraEra" | "Tx MaryEra" | "Tx AlonzoEra" | "Tx BabbageEra" => {
+            bail!(
+                "{}: transactions of an era before Conway are no longer supported (type {:?})",
+                path.display(),
+                file.kind
+            )
+        }
+        _ => {
+            let tx = file.transaction()?;
+            let cbor = if file.is_body() { tx.cbor() } else { file.cbor };
+            (CONWAY, cbor)
+        }
     };
-
-    let tx = dugite_serialization::decode::decode_transaction(era_id, &standalone_cbor)
-        .map_err(|e| anyhow::anyhow!("failed to decode transaction: {e}"))?;
+    let tx = dugite_serialization::decode::decode_transaction(era_id, &cbor)
+        .map_err(|e| anyhow::anyhow!("failed to decode {}: {e}", path.display()))?;
     let json = serde_json::to_string_pretty(&tx)?;
 
     match out_file {
@@ -350,38 +299,6 @@ fn cmd_view(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn era_id_from_envelope_type_detects_each_era() {
-        assert_eq!(era_id_from_envelope_type("Unwitnessed Tx ByronEra"), 0);
-        assert_eq!(era_id_from_envelope_type("Witnessed Tx ShelleyEra"), 1);
-        assert_eq!(era_id_from_envelope_type("Tx AllegraEra"), 2);
-        assert_eq!(era_id_from_envelope_type("Tx MaryEra"), 3);
-        assert_eq!(era_id_from_envelope_type("Tx AlonzoEra"), 4);
-        assert_eq!(era_id_from_envelope_type("Tx BabbageEra"), 5);
-        assert_eq!(era_id_from_envelope_type("Witnessed Tx ConwayEra"), 6);
-        assert_eq!(era_id_from_envelope_type("Tx DijkstraEra"), 7);
-    }
-
-    #[test]
-    fn era_id_from_envelope_type_defaults_to_conway() {
-        assert_eq!(era_id_from_envelope_type(""), 6);
-        assert_eq!(era_id_from_envelope_type("TxBodyConway"), 6);
-    }
-
-    #[test]
-    fn wrap_body_as_standalone_tx_produces_array4_for_conway() {
-        let body = vec![0xa0u8]; // an empty map stands in for a body
-        let wrapped = wrap_body_as_standalone_tx(&body, 6);
-        assert_eq!(wrapped, vec![0x84, 0xa0, 0xa0, 0xf5, 0xf6]);
-    }
-
-    #[test]
-    fn wrap_body_as_standalone_tx_produces_array3_for_dijkstra() {
-        let body = vec![0xa0u8];
-        let wrapped = wrap_body_as_standalone_tx(&body, 7);
-        assert_eq!(wrapped, vec![0x83, 0xa0, 0xa0, 0xf6]);
-    }
 
     fn write_config(dir: &std::path::Path) -> (PathBuf, PathBuf, [u8; 6]) {
         let genesis_bytes = *b"hello!";
@@ -527,8 +444,7 @@ mod tests {
     }
 
     /// End-to-end: decode a real Conway tx-body envelope (the shape that
-    /// `transaction build-raw --out-file` wrote in earlier versions) through the synthetic-
-    /// wrapper path and confirm the real fields (inputs/outputs/fee) come
+    /// `transaction build-raw --out-file` wrote in earlier versions) and confirm the real fields (inputs/outputs/fee) come
     /// back, not a hand-rolled placeholder.
     #[test]
     fn view_decodes_a_real_tx_body_envelope() {
