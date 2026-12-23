@@ -14,15 +14,13 @@ const PARAMS: &str = concat!(
 const TX_OUT: &str = "addr_test1vzpwq95z3xyum8vqndgdd9mdnmafh3djcxnc6jemlgdmswcve6tkw+1000000";
 
 /// What cardano-cli takes and dugite-cli refuses.
-const REFUSED_BY_US: [&str; 5] = [
+const REFUSED_BY_US: [&str; 4] = [
     // cardano-cli gives options without an input to the next --tx-in, as for outputs
     "before",
     "before-two",
     "before-and-after",
     // the transaction has two redeemers for one input, and no node takes it
     "same-input-two-scripts",
-    // a PlutusV3 script without a datum is not supported
-    "v3-no-datum",
 ];
 
 /// cardano-cli counts an input that is given twice in the index of the redeemer, but the body has it
@@ -116,7 +114,7 @@ fn a_script_locks_the_input_that_cardano_cli_gives_it_to() {
             }
         }
     }
-    assert_eq!((same, refused, refused_by_us), (12, 9, REFUSED_BY_US.len()));
+    assert_eq!((same, refused, refused_by_us), (13, 9, REFUSED_BY_US.len()));
 }
 
 #[test]

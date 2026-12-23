@@ -23,10 +23,10 @@ transaction build-raw` work unchanged. It also writes a body without a
 | Argument | Description |
 |----------|-------------|
 | `--tx-in` | Transaction input in `tx_hash#index` format. Can be specified multiple times |
-| `--tx-out` | Transaction output in `address+lovelace` format, with a payment or Byron address. Can be specified multiple times |
+| `--tx-out` | Transaction output in `address+lovelace` format, with a payment or Byron address. Tokens follow as `+3 policy_id.asset_name`. The other forms of cardano-cli, such as `"address 5000000 lovelace"`, are accepted too. Can be specified multiple times |
 | `--change-address` | Payment or Byron address to receive change (required for auto-balance mode) |
 | `--fee` | Fee in lovelace. If omitted and `--socket-path` is set, the fee is computed automatically (auto-balance mode, see below); if omitted without `--socket-path`, defaults to 200000 |
-| `--ttl` | Time-to-live slot number (optional) |
+| `--ttl`, `--invalid-hereafter` | Time-to-live slot number (optional) |
 | `--certificate-file` | Path to a certificate file to include (can be repeated) |
 | `--withdrawal` | Withdrawal in `stake_address+lovelace` format (can be repeated) |
 | `--metadata-json-file` | Path to a JSON metadata file (optional, repeatable). Each top-level key is a metadata label (an unsigned 64-bit integer) |
@@ -39,10 +39,11 @@ transaction build-raw` work unchanged. It also writes a body without a
 
 | Argument | Description |
 |----------|-------------|
-| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) that locks the `--tx-in` before it. The input needs the next three options too |
+| `--tx-in-script-file` | Plutus script (text envelope, `PlutusScriptV1/V2/V3`) that locks the `--tx-in` before it. The input needs its redeemer and execution units too, and its datum: only a PlutusV3 script can do without one |
 | `--tx-in-datum-file` | Datum of the `--tx-in` before it, a JSON file in the detailed schema: `{"int": 42}` |
+| `--tx-in-inline-datum-present` | The output that the `--tx-in` before it spends has its datum inline. Takes the place of `--tx-in-datum-file` |
 | `--tx-in-redeemer-file` | Redeemer of the `--tx-in` before it, a JSON file in the same schema |
-| `--tx-in-execution-units` | Execution units budget of the `--tx-in` before it, format `mem,steps` |
+| `--tx-in-execution-units` | Execution units budget of the `--tx-in` before it, format `mem,steps`, or `(steps,mem)` as in cardano-cli |
 | `--tx-in-collateral` | Collateral input for Plutus scripts, format `tx_hash#index` (can be repeated) |
 | `--required-signer-hash` | Required signer key hash, hex (can be repeated) |
 | `--mint` | Mint/burn tokens, format `policy_id.asset_name+quantity` or `...-quantity` to burn (can be repeated) |
@@ -50,11 +51,11 @@ transaction build-raw` work unchanged. It also writes a body without a
 | `--tx-out-inline-datum-value` | Inline datum (CIP-32) of the `--tx-out` before it, as JSON without a schema: `42` is a number, `{"int": 42}` is a map |
 | `--tx-out-inline-datum-file` | File with the inline datum of the `--tx-out` before it, in the detailed JSON schema: `{"int": 42}` |
 | `--tx-out-reference-script-file` | Reference script (CIP-33), native or Plutus, of the `--tx-out` before it |
-| `--vote-file` | Vote file to include (Conway governance, can be repeated) |
+| `--vote-file` | Vote file of dugite-cli or cardano-cli to include (Conway governance). Can be repeated; two votes of one voter on the same action are refused |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
 
-The four options of a script belong to the `--tx-in` before them, and the three `--tx-out-*` options
+The options of a script belong to the `--tx-in` before them, and the three `--tx-out-*` options
 to the `--tx-out` before them, as in cardano-cli:
 
 ```bash

@@ -14,7 +14,8 @@ struct RawTxIns {
     tx_in: Vec<String>,
     /// Plutus script that locks the --tx-in before it, a text envelope.
     ///
-    /// The input needs its datum, redeemer and execution units too. `INDEX:FILE` names the input,
+    /// The input needs its redeemer and execution units too, and its datum: only a PlutusV3 script
+    /// can do without one. `INDEX:FILE` names the input,
     /// counted from 0 in the order of the command line.
     #[arg(long, value_name = "[INDEX:]FILE")]
     tx_in_script_file: Vec<String>,
@@ -23,12 +24,22 @@ struct RawTxIns {
     /// `INDEX:FILE` names the input.
     #[arg(long, value_name = "[INDEX:]FILE")]
     tx_in_datum_file: Vec<String>,
+    /// The output that the --tx-in before it spends has its datum inline.
+    #[arg(
+        long,
+        num_args = 0,
+        action = clap::ArgAction::Append,
+        default_missing_value = "true",
+        value_name = "PRESENT"
+    )]
+    tx_in_inline_datum_present: Vec<String>,
     /// Redeemer of the --tx-in before it, in the same schema as the datum.
     ///
     /// `INDEX:FILE` names the input.
     #[arg(long, value_name = "[INDEX:]FILE")]
     tx_in_redeemer_file: Vec<String>,
-    /// Execution units budget of the --tx-in before it, `mem,steps` (e.g. `1000000,500000000`).
+    /// Execution units budget of the --tx-in before it, `mem,steps` (e.g. `1000000,500000000`), or
+    /// `(steps,mem)` as in cardano-cli.
     ///
     /// `INDEX:MEM,STEPS` names the input.
     #[arg(long, value_name = "[INDEX:]MEM,STEPS")]
@@ -38,10 +49,18 @@ struct RawTxIns {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ScriptArgs {
     pub script_file: PathBuf,
-    pub datum_file: PathBuf,
+    pub datum: Datum,
     pub redeemer_file: PathBuf,
-    /// `mem,steps`
+    /// `mem,steps` or `(steps,mem)`
     pub execution_units: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Datum {
+    File(PathBuf),
+    /// In the output that is spent
+    Inline,
+    NotGiven,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +97,7 @@ impl FromArgMatches for TxIns {
             places("tx_in_datum_file"),
             places("tx_in_redeemer_file"),
             places("tx_in_execution_units"),
+            places("tx_in_inline_datum_present"),
         ];
         let raw = RawTxIns::from_arg_matches_mut(matches)?;
         let texts = [
@@ -85,12 +105,13 @@ impl FromArgMatches for TxIns {
             raw.tx_in_datum_file,
             raw.tx_in_redeemer_file,
             raw.tx_in_execution_units,
+            raw.tx_in_inline_datum_present,
         ];
         let mut placed = at
             .into_iter()
             .zip(texts)
             .map(|(at, texts)| at.into_iter().zip(texts).collect());
-        let options = [(); 4].map(|()| placed.next().unwrap_or_default());
+        let options = [(); 5].map(|()| placed.next().unwrap_or_default());
         group(raw.tx_in, &inputs, options)
             .map(Self)
             .map_err(|message| {
@@ -104,20 +125,21 @@ impl FromArgMatches for TxIns {
     }
 }
 
-const OPTIONS: [&str; 4] = [
+const OPTIONS: [&str; 5] = [
     "--tx-in-script-file",
     "--tx-in-datum-file",
     "--tx-in-redeemer-file",
     "--tx-in-execution-units",
+    "--tx-in-inline-datum-present",
 ];
 
 /// `options` in the order of [`OPTIONS`].
 fn group(
     tx_ins: Vec<String>,
     places: &[usize],
-    options: [Vec<Placed>; 4],
+    options: [Vec<Placed>; 5],
 ) -> Result<Vec<TxIn>, String> {
-    let mut scripts: Vec<[Option<String>; 4]> = vec![Default::default(); tx_ins.len()];
+    let mut scripts: Vec<[Option<String>; 5]> = vec![Default::default(); tx_ins.len()];
     for (slot, (option, arguments)) in OPTIONS.into_iter().zip(options).enumerate() {
         for argument in arguments {
             let (index, text) = owner(option, argument, ("--tx-in", "input"), places)?;
@@ -131,18 +153,26 @@ fn group(
     let ins = tx_ins.into_iter().zip(scripts).enumerate();
     ins.map(|(index, (text, script))| {
         let script = match script {
-            [None, None, None, None] => None,
-            [Some(script), Some(datum), Some(redeemer), Some(units)] => Some(ScriptArgs {
+            [None, None, None, None, None] => None,
+            [_, Some(_), _, _, Some(_)] => {
+                return Err(format!(
+                    "input {index} ({text}) has --tx-in-datum-file and --tx-in-inline-datum-present"
+                ));
+            }
+            [Some(script), datum, Some(redeemer), Some(units), inline] => Some(ScriptArgs {
                 script_file: script.into(),
-                datum_file: datum.into(),
+                datum: match (datum, inline) {
+                    (Some(file), _) => Datum::File(file.into()),
+                    (None, Some(_)) => Datum::Inline,
+                    (None, None) => Datum::NotGiven,
+                },
                 redeemer_file: redeemer.into(),
                 execution_units: units,
             }),
-            some => {
-                let missing: Vec<&str> = OPTIONS
+            [script, _, redeemer, units, _] => {
+                let missing: Vec<&str> = [(0, script), (2, redeemer), (3, units)]
                     .into_iter()
-                    .zip(&some)
-                    .filter_map(|(option, text)| text.is_none().then_some(option))
+                    .filter_map(|(option, text)| text.is_none().then_some(OPTIONS[option]))
                     .collect();
                 return Err(format!(
                     "input {index} ({text}) needs {} too",
@@ -174,8 +204,10 @@ mod tests {
         for word in line.split_whitespace() {
             match word {
                 "-i" => words.push("--tx-in".into()),
-                "-s" | "-d" | "-r" | "-u" => {
-                    let at = ["-s", "-d", "-r", "-u"].iter().position(|o| *o == word);
+                "-s" | "-d" | "-r" | "-u" | "-p" => {
+                    let at = ["-s", "-d", "-r", "-u", "-p"]
+                        .iter()
+                        .position(|o| *o == word);
                     words.push(OPTIONS[at.unwrap()].into());
                 }
                 word => match word.split_once('w') {
@@ -196,7 +228,11 @@ mod tests {
                 "{} {} {} {} {}",
                 tx_in.text,
                 script.script_file.display(),
-                script.datum_file.display(),
+                match script.datum {
+                    Datum::File(path) => path.display().to_string(),
+                    Datum::Inline => "inline".into(),
+                    Datum::NotGiven => "none".into(),
+                },
                 script.redeemer_file.display(),
                 script.execution_units
             ),
@@ -217,6 +253,11 @@ mod tests {
             (
                 "-i a -u 5 -r r -d d --fee 1 -s s -i b",
                 vec!["a s d r 5", "b"],
+            ),
+            ("-i a -s s -p -r r -u 1 -i b", vec!["a s inline r 1", "b"]),
+            (
+                "-i a -s s -r r -u 1 -i b w2 -i c -s s -r r -u 3 -p",
+                vec!["a s none r 1", "b s2 d2 r2 2", "c s inline r 3"],
             ),
             ("--fee 5", vec![]),
         ] {
@@ -246,7 +287,16 @@ mod tests {
             ("-i a -i b -s s1 -s s2", "input 1 has one already"),
             ("-i a 1:w1", "there is no input 1"),
             ("-i a -s s -i b -d d -r r -u 1", "input 0 (a) needs"),
-            ("-i a -s s -r r -u 1", "(a) needs --tx-in-datum-file too"),
+            (
+                "-i a w1 -p",
+                "(a) has --tx-in-datum-file and --tx-in-inline-datum-present",
+            ),
+            ("-i a -p", "(a) needs --tx-in-script-file, --tx-in-red"),
+            ("-i a -s s -p -p -r r -u 1", "input 0 has one already"),
+            (
+                "-p -i a",
+                "--tx-in-inline-datum-present has no --tx-in before it",
+            ),
             ("-i a -s s -d d -u 1", "(a) needs --tx-in-redeemer-file too"),
             (
                 "-i a -s s -d d -r r",
@@ -255,7 +305,7 @@ mod tests {
             ("-i a -d d -r r -u 1", "(a) needs --tx-in-script-file too"),
             (
                 "-i a -u 1",
-                "file, --tx-in-datum-file, --tx-in-redeemer-file too",
+                "(a) needs --tx-in-script-file, --tx-in-redeemer-file too",
             ),
         ] {
             let error = parse(line).unwrap_err();
