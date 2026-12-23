@@ -21,7 +21,7 @@ use dugite_primitives::time::SlotNo;
 
 use super::announce_order_tests::{fund, input};
 use super::era_tag_tests::{build_node, Harness};
-use super::startup_replay_tests::{copy_crash_image, extend, lsm_storage};
+use super::startup_replay_tests::{copy_crash_image, extend, extend_with_bytes, lsm_storage};
 
 const PV: u64 = 10;
 
@@ -390,6 +390,94 @@ async fn a_cut_below_a_snapshot_starts_from_an_older_one_lsm() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cut_below_a_snapshot_starts_from_an_older_one_in_memory() {
     a_cut_below_a_snapshot(in_memory()).await;
+}
+
+/// Take the block at `position` in the harness chain out of the VolatileDB's log, as a
+/// failed append of an older release left it out.
+fn drop_from_the_log(dir: &std::path::Path, position: u64) {
+    let number = super::era_tag_tests::wire_block_no(position).0;
+    let path = db(dir).join("volatile/volatile-wal.bin");
+    let log = std::fs::read(&path).unwrap();
+    let (mut rest, mut left, mut dropped) = (&log[..], Vec::new(), 0);
+    while !rest.is_empty() {
+        // An 88-byte header, with the block's number and size, the block, its CRC32.
+        let size = u32::from_be_bytes(rest[84..88].try_into().unwrap()) as usize;
+        let (entry, after) = rest.split_at(88 + size + 4);
+        if entry[12..20] == number.to_be_bytes() {
+            dropped += 1;
+        } else {
+            left.extend_from_slice(entry);
+        }
+        rest = after;
+    }
+    assert_eq!(dropped, 1, "control");
+    std::fs::write(&path, left).unwrap();
+}
+
+/// A ledger snapshot newer than the blocks that are left after a gap in the log is no
+/// start point: the node starts from an older one, below the gap. The start keeps the
+/// blocks above the gap and does not select them, with an empty ImmutableDB and with a
+/// filled one, so the missing block alone brings the node back to the old tip.
+async fn a_gap_in_the_log_below_a_snapshot(storage: dugite_storage::StorageConfig) {
+    for (retain, gap) in [(1000, true), (4, true), (1000, false), (4, false)] {
+        let what = format!("{retain} blocks volatile, gap {gap}");
+        let mut c = Chain::new(&storage, 2, retain).await;
+        // Blocks 2 to 8; snapshots at 2 and 6.
+        let mut blocks = Vec::new();
+        for n in 2..=8 {
+            let (slot, hash, cbor) = extend_with_bytes(&mut c.h, c.tip.0 + 1, n, c.tip.1).await;
+            c.tip = (slot, hash);
+            blocks.push((c.tip, cbor));
+            c.h.node.run_background_maintenance().await;
+            if n == 2 || n == 6 {
+                c.snapshot().await;
+            }
+        }
+        let at = |n: usize| point(blocks[n - 2].0);
+        let immutable = c.h.node.chain_db.read().await.get_immutable_tip_point();
+        assert_eq!(immutable, (retain == 4).then(|| at(4)), "{what}: control");
+        let image = c.crash().await;
+        for n in [2, 6] {
+            let slot = blocks[n - 2].0 .0;
+            assert!(!ledger_files_at(image.path(), slot).is_empty(), "control");
+        }
+        if gap {
+            drop_from_the_log(image.path(), 5);
+        }
+
+        let copy = tempfile::tempdir().unwrap();
+        copy_crash_image(image.path(), copy.path());
+        let from = start(copy.path(), &storage).await.0;
+        assert_eq!(from, at(if gap { 2 } else { 6 }), "{what}: the start point");
+
+        let mut h = super::write_failure_tests::started_on(image, storage.clone()).await;
+        let tip = at(if gap { 4 } else { 8 });
+        assert_eq!(h.chain_db_tip_point().await, tip, "{what}");
+        assert_eq!(h.ledger_tip_point().await, tip, "{what}");
+        for ((_, hash), _) in &blocks[4..] {
+            let stored = h.node.chain_db.read().await.has_block(hash);
+            assert!(stored, "{what}: the start keeps blocks 6 to 8");
+        }
+        for (i, (_, cbor)) in blocks[3..].iter().enumerate() {
+            h.deliver(cbor).await;
+            if i == 0 {
+                // Block 5 closes the gap to blocks 6 to 8.
+                assert_eq!(h.chain_db_tip_point().await, at(8), "{what}: after block 5");
+            }
+        }
+        assert_eq!(h.chain_db_tip_point().await, at(8), "{what}");
+        assert_eq!(h.ledger_tip_point().await, at(8), "{what}");
+        assert_eq!(h.node.ledger_halted(), None, "{what}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_in_the_log_below_a_snapshot_starts_from_an_older_one_lsm() {
+    a_gap_in_the_log_below_a_snapshot(lsm_storage()).await;
+}
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_in_the_log_below_a_snapshot_starts_from_an_older_one_in_memory() {
+    a_gap_in_the_log_below_a_snapshot(in_memory()).await;
 }
 
 /// Replays from the chunk files and from the ChainDB with a liveness threshold of

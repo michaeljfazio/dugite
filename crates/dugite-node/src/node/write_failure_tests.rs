@@ -80,8 +80,16 @@ async fn restarted(h: Harness) -> Harness {
     let image = tempfile::tempdir().expect("tempdir");
     copy_image(h.dir.path(), image.path());
     std::fs::remove_dir(blocker(image.path())).expect("rmdir");
-    let node = build_node(image.path(), Default::default());
     drop(h);
+    started_on(image, Default::default()).await
+}
+
+/// A node that has started on the database in `image`, its ledger replayed.
+pub(super) async fn started_on(
+    image: tempfile::TempDir,
+    storage: dugite_storage::StorageConfig,
+) -> Harness {
+    let node = build_node(image.path(), storage);
     started(node, image).await
 }
 
