@@ -8197,6 +8197,10 @@ pub(crate) mod tests {
         lc.ledger_tip_slot_tx = node.ledger_tip_slot_tx.clone();
         lc.consensus_seed = Arc::new(node.consensus.clone());
         lc.header_shadow = node.header_shadow.clone();
+        // As `Node::run` does before it connects to anyone.
+        let ledger = node.ledger_state.try_read().expect("nobody writes it");
+        lc.header_shadow.publish(&ledger);
+        drop(ledger);
         lc.byron_epoch_length = node.byron_epoch_length;
         lc.security_param = node.consensus.security_param;
         lc.active_slots_coeff = (1, 2);
@@ -9604,6 +9608,13 @@ mod forecast_horizon_intake_tests {
             (v.stability_window_3kf, v.randomness_stabilisation_window)
         };
         assert_eq!((sw3, sw4), (129_600, 172_800), "mainnet parameters");
+        // The headers are Babbage's. In Byron's slots, where the default ledger
+        // starts, the range is 2k.
+        let mut ledger = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        ledger.shelley_transition_epoch = 0;
+        lc.header_shadow.publish(&ledger);
         let addr: SocketAddr = "127.0.0.1:39601".parse().unwrap();
 
         let first = highest_accepted_slot(&mut lc, addr).await;
