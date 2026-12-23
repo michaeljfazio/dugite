@@ -329,6 +329,22 @@ addresses, and each must have its full length, a valid bech32 checksum and the p
 Before, `--tx-out` also took a stake address, a pool id or a cut-off address and built an output that
 nobody can spend. Byron addresses (base58) are now accepted where cardano-cli accepts them.
 
+**The `query` commands of dugite-cli print what cardano-cli prints.** A script that reads the old
+output needs a change:
+
+- `utxo` prints JSON. The table needs `--output-text`; its rows still begin with the transaction id,
+  the index and the lovelace, but the columns are at other places and the datum is `NoDatum`,
+  `DatumHash ...` or `Datum ...`. `--address`, `--tx-in` and `--whole-utxo` exclude each other;
+  `--tx-in` won silently before.
+- `tx-mempool` prints JSON. `next-tx` gives the id of the first transaction; before, it printed
+  all of them with their CBOR. `tx-exists` now also works with a cardano-node: it sent the id
+  without the era, which cardano-node cannot read.
+- `gov-state` prints the whole state: `committee`, `constitution`, `currentPParams`, `futurePParams`,
+  `nextRatifyState`, `previousPParams` and `proposals`. Fields of the old summary such as
+  `committeeSize`, `constitutionUrl` and `actionType` are gone.
+- `ratify-state` prints JSON instead of text, and `pool-params` the same JSON as `pool-state`.
+- `proposals` needs `--governance-action-tx-id` and `--governance-action-index` together.
+
 **The `governance` commands refuse hashes of a wrong length**, and half of a pair: an anchor needs its
 URL and its hash, a previous governance action its transaction id and its index. With one of the two
 missing, the other was left out of the certificate, vote or proposal without a message.

@@ -45,7 +45,7 @@ TTL=$((CURRENT_SLOT + 7200))
 emit "slot=$CURRENT_SLOT ttl=$TTL addr=${ADDR:0:24}..."
 
 # UTxO list, sorted by value desc.
-mapfile -t UTXO_LINES < <("$CLI" query utxo \
+mapfile -t UTXO_LINES < <("$CLI" query utxo --output-text \
     --address "$ADDR" \
     --socket-path "$SOCKET" \
     --testnet-magic $MAGIC 2>/dev/null \

@@ -18460,7 +18460,7 @@ mod tests {
         sent!(client.query_stake_distribution());
         sent!(client.query_stake_pools());
         sent!(client.query_pool_params(None));
-        sent!(client.query_drep_state());
+        sent!(client.query_drep_state(&[]));
         sent!(client.query_committee_state());
         sent!(client.query_constitution());
         sent!(client.query_gov_state());

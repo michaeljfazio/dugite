@@ -7,6 +7,7 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use minicbor::data::Type;
 use minicbor::Decoder;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::friendly::json_string;
@@ -46,7 +47,7 @@ fn write(value: &Json, indent: usize, out: &mut String) {
     match value {
         Json::Null => out.push_str("null"),
         Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Json::Number(n) => out.push_str(n),
+        Json::Number(n) => out.push_str(&number_text(n)),
         Json::String(s) => out.push_str(&json_string(s)),
         Json::Array(items) => {
             out.push('[');
@@ -67,6 +68,25 @@ fn write(value: &Json, indent: usize, out: &mut String) {
             end(out, fields.is_empty(), '}');
         }
     }
+}
+
+/// aeson-pretty (`NumberFormat` `Generic`) writes an integer beyond 10^19 with an exponent, and all
+/// of its digits.
+fn number_text(literal: &str) -> Cow<'_, str> {
+    let digits = literal.strip_prefix('-').unwrap_or(literal);
+    if digits.len() < 20
+        || digits == "10000000000000000000"
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return literal.into();
+    }
+    let sign = &literal[..literal.len() - digits.len()];
+    let (first, rest) = digits.split_at(1);
+    let rest = match rest.trim_end_matches('0') {
+        "" => "0",
+        rest => rest,
+    };
+    format!("{sign}{first}.{rest}e{}", digits.len() - 1).into()
 }
 
 /// `read` of all that is left of the reply.

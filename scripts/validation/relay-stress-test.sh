@@ -47,7 +47,7 @@ echo "Tip slot: $TIP_SLOT  TTL: $TTL"
 
 # Fetch UTxOs
 echo "Fetching UTxOs..."
-$CLI query utxo --socket-path "$SOCKET" --testnet-magic $MAGIC --address "$ADDR" \
+$CLI query utxo --output-text --socket-path "$SOCKET" --testnet-magic $MAGIC --address "$ADDR" \
     | tail -n +3 \
     | awk '{print $1, $2, $3}' \
     | sort -k3 -n -r \

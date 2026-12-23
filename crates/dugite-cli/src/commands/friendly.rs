@@ -13,7 +13,9 @@
 //! 4-space indent and NO trailing newline. YAML is libyaml block style via
 //! `Data.Yaml.Pretty`, with a trailing newline.
 
+use super::tx_metadata::Json;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// aeson-pretty's `encodePretty'` with `confCompare = compare`.
 pub fn encode_json(value: &Value) -> String {
@@ -92,10 +94,31 @@ pub(super) fn json_string(s: &str) -> String {
 /// `Data.Yaml.Pretty.encodePretty` with `setConfCompare compare`: libyaml
 /// block style, 2-space indent, sequences inside mappings not indented.
 pub fn encode_yaml(value: &Value) -> String {
+    json_yaml(&json_value(value))
+}
+
+fn json_value(value: &Value) -> Json {
+    match value {
+        Value::Null => Json::Null,
+        Value::Bool(b) => Json::Bool(*b),
+        Value::Number(n) => Json::Number(n.to_string()),
+        Value::String(s) => Json::String(s.clone()),
+        Value::Array(items) => Json::Array(items.iter().map(json_value).collect()),
+        Value::Object(fields) => Json::Object(
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), json_value(value)))
+                .collect(),
+        ),
+    }
+}
+
+/// [`encode_yaml`] for a value whose numbers can be larger than those of `serde_json`.
+pub(super) fn json_yaml(value: &Json) -> String {
     let mut out = String::new();
     match value {
-        Value::Object(m) if !m.is_empty() => write_yaml_map(m, 0, &mut out),
-        Value::Array(a) if !a.is_empty() => write_yaml_seq(a, 0, &mut out),
+        Json::Object(m) if !m.is_empty() => write_yaml_map(m, 0, &mut out),
+        Json::Array(a) if !a.is_empty() => write_yaml_seq(a, 0, &mut out),
         other => {
             out.push_str(&yaml_scalar(other));
             out.push('\n');
@@ -104,18 +127,16 @@ pub fn encode_yaml(value: &Value) -> String {
     out
 }
 
-fn yaml_inline_empty(v: &Value) -> Option<&'static str> {
+fn yaml_inline_empty(v: &Json) -> Option<&'static str> {
     match v {
-        Value::Object(m) if m.is_empty() => Some("{}"),
-        Value::Array(a) if a.is_empty() => Some("[]"),
+        Json::Object(m) if m.is_empty() => Some("{}"),
+        Json::Array(a) if a.is_empty() => Some("[]"),
         _ => None,
     }
 }
 
-fn write_yaml_map(map: &serde_json::Map<String, Value>, indent: usize, out: &mut String) {
-    let mut keys: Vec<&String> = map.keys().collect();
-    keys.sort();
-    for (i, k) in keys.iter().enumerate() {
+fn write_yaml_map(map: &BTreeMap<String, Json>, indent: usize, out: &mut String) {
+    for (i, (k, v)) in map.iter().enumerate() {
         // The first key of a mapping that is a sequence item is written
         // after the "- " by the caller; every other key gets the indent.
         if i > 0 || !out.ends_with("- ") {
@@ -123,11 +144,11 @@ fn write_yaml_map(map: &serde_json::Map<String, Value>, indent: usize, out: &mut
         }
         out.push_str(&yaml_string(k));
         out.push(':');
-        write_yaml_value_after_key(&map[k.as_str()], indent, out);
+        write_yaml_value_after_key(v, indent, out);
     }
 }
 
-fn write_yaml_value_after_key(v: &Value, indent: usize, out: &mut String) {
+fn write_yaml_value_after_key(v: &Json, indent: usize, out: &mut String) {
     if let Some(e) = yaml_inline_empty(v) {
         out.push(' ');
         out.push_str(e);
@@ -135,13 +156,13 @@ fn write_yaml_value_after_key(v: &Value, indent: usize, out: &mut String) {
         return;
     }
     match v {
-        Value::Object(m) => {
+        Json::Object(m) => {
             out.push('\n');
             write_yaml_map(m, indent + 2, out);
         }
         // libyaml writes a sequence that is a mapping value at the
         // mapping's own indent ("indentless" sequence).
-        Value::Array(a) => {
+        Json::Array(a) => {
             out.push('\n');
             write_yaml_seq(a, indent, out);
         }
@@ -153,7 +174,7 @@ fn write_yaml_value_after_key(v: &Value, indent: usize, out: &mut String) {
     }
 }
 
-fn write_yaml_seq(items: &[Value], indent: usize, out: &mut String) {
+fn write_yaml_seq(items: &[Json], indent: usize, out: &mut String) {
     for v in items {
         out.push_str(&" ".repeat(indent));
         out.push_str("- ");
@@ -163,8 +184,8 @@ fn write_yaml_seq(items: &[Value], indent: usize, out: &mut String) {
             continue;
         }
         match v {
-            Value::Object(m) => write_yaml_map(m, indent + 2, out),
-            Value::Array(a) => {
+            Json::Object(m) => write_yaml_map(m, indent + 2, out),
+            Json::Array(a) => {
                 // "- - x": the nested sequence starts on the same line.
                 let mut nested = String::new();
                 write_yaml_seq(a, indent + 2, &mut nested);
@@ -178,12 +199,12 @@ fn write_yaml_seq(items: &[Value], indent: usize, out: &mut String) {
     }
 }
 
-fn yaml_scalar(v: &Value) -> String {
+fn yaml_scalar(v: &Json) -> String {
     match v {
-        Value::Null => "null".to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => n.to_string(),
-        Value::String(s) => yaml_string(s),
+        Json::Null => "null".to_string(),
+        Json::Bool(b) => b.to_string(),
+        Json::Number(n) => n.clone(),
+        Json::String(s) => yaml_string(s),
         _ => unreachable!("containers are handled by the callers"),
     }
 }

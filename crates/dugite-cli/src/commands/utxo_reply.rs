@@ -112,6 +112,18 @@ pub(crate) fn decode_utxo_reply(raw: &[u8], output_era: u16) -> Result<Vec<UtxoE
             .map_err(|e| anyhow!("UTxO reply: bad output for {input}: {e}"))?;
         entries.push(UtxoEntry { input, output });
     }
+    if d.position() != raw.len() {
+        bail!("UTxO reply: bytes after its end");
+    }
+    // A `Map` is in the order of its keys, whatever the order in the reply; the ledger's decoder
+    // refuses a key that is there twice.
+    entries.sort_by(|a, b| a.input.cmp(&b.input));
+    if let Some(twice) = entries
+        .windows(2)
+        .find(|pair| pair[0].input == pair[1].input)
+    {
+        bail!("UTxO reply: {} is there twice", twice[0].input);
+    }
     Ok(entries)
 }
 
