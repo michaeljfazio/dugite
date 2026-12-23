@@ -106,6 +106,8 @@ dugite-cli transaction build \
 | `--mainnet` | Use mainnet (network magic 764824073) |
 | `--testnet-magic` | Testnet network magic (e.g. 2 for preview, 1 for preprod) |
 
+A command that asks the node needs one of the two, or the environment variable `CARDANO_NODE_NETWORK_ID` (`mainnet` or a magic number); so does `transaction submit`.
+
 ### Example: Simple ADA Transfer
 
 ```bash
@@ -212,7 +214,8 @@ dugite-cli transaction sign \
 ```bash
 dugite-cli transaction submit \
   --tx-file tx.signed \
-  --socket-path ./node.sock
+  --socket-path ./node.sock \
+  --testnet-magic 2
 ```
 
 The node validates the transaction (Phase-1 and Phase-2 for Plutus transactions) and, if valid, adds it to the mempool for propagation.
@@ -271,6 +274,7 @@ To get the current protocol parameters:
 ```bash
 dugite-cli query protocol-parameters \
   --socket-path ./node.sock \
+  --testnet-magic 2 \
   --out-file protocol-params.json
 ```
 
@@ -393,5 +397,6 @@ dugite-cli transaction sign \
 # 7. Submit
 dugite-cli transaction submit \
   --tx-file tx.signed \
-  --socket-path ./node.sock
+  --socket-path ./node.sock \
+  --testnet-magic 2
 ```

@@ -1,4 +1,5 @@
 use super::address_text::{payment_address, shelley_payment_address};
+use super::envelope::NodeNetwork;
 use super::min_fee::{Measured, Parameters};
 use super::script_file::Script;
 use super::stake_address_info::StakeAddress;
@@ -129,12 +130,8 @@ struct BuildArgs {
     /// automatic fee computation and change calculation (auto-balance mode).
     #[arg(long)]
     socket_path: Option<PathBuf>,
-    /// Use mainnet (network magic 764824073)
-    #[arg(long)]
-    mainnet: bool,
-    /// Testnet network magic (e.g. 2 for preview, 1 for preprod)
-    #[arg(long)]
-    testnet_magic: Option<u64>,
+    #[command(flatten)]
+    network: NodeNetwork,
     /// Not supported yet, refused before any file is written. The costs are computed by the
     /// program that builds the transaction, not by the node; `cardano-cli conway transaction
     /// calculate-plutus-script-cost` computes them for a transaction file.
@@ -172,12 +169,8 @@ enum TxSubcommand {
         /// Node socket path
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        /// Use mainnet (default)
-        #[arg(long)]
-        mainnet: bool,
-        /// Testnet network magic
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Calculate transaction hash
     #[command(name = "txid")]
@@ -1761,8 +1754,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         protocol_params_file,
         out_file,
         socket_path,
-        mainnet,
-        testnet_magic,
+        network,
         certificate,
         calculate_plutus_script_cost,
     } = args;
@@ -1867,11 +1859,6 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
     // This is None when no script witnesses are present. The cost models come
     // from `--protocol-params-file`, else from the node; cardano-cli refuses
     // to build a Plutus transaction with neither.
-    let magic = if mainnet {
-        764824073u64
-    } else {
-        testnet_magic.unwrap_or(764824073)
-    };
     let script_data_hash = if script_witnesses.is_empty() {
         None
     } else {
@@ -1886,7 +1873,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
                 anyhow::anyhow!("Invalid --protocol-params-file '{}': {e}", file.display())
             })?
         } else if let Some(sock) = &socket_path {
-            fetch_protocol_params_json(sock, magic).await?
+            fetch_protocol_params_json(sock, network.magic()?).await?
         } else {
             bail!(
                 "Transaction uses Plutus scripts but no protocol parameters were provided. \
@@ -1950,7 +1937,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         })?;
 
         // Connect to the node.
-        let mut client = dugite_network::N2CClient::connect(sock, magic)
+        let mut client = dugite_network::N2CClient::connect(sock, network.magic()?)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("Cannot connect to node socket '{}': {e}", sock.display())
@@ -2262,8 +2249,7 @@ impl TransactionCmd {
             TxSubcommand::Submit {
                 tx_file,
                 socket_path,
-                testnet_magic,
-                ..
+                network,
             } => {
                 // Read signed transaction
                 let content = std::fs::read_to_string(&tx_file)?;
@@ -2280,7 +2266,7 @@ impl TransactionCmd {
                 // Submit via N2C socket
                 let rt = tokio::runtime::Runtime::new()?;
                 rt.block_on(async {
-                    let magic = testnet_magic.unwrap_or(764824073);
+                    let magic = network.magic()?;
                     let mut client = dugite_network::N2CClient::connect(&socket_path, magic)
                         .await
                         .map_err(|e| anyhow::anyhow!("Cannot connect to node socket: {e}"))?;

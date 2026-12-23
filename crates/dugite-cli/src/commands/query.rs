@@ -2,6 +2,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
+use super::envelope::NodeNetwork;
 use super::{
     address_text, committee_state, credential, haskell_json, kes_period_info, key_file, leadership,
     stake_address_info,
@@ -19,8 +20,8 @@ enum QuerySubcommand {
     Tip {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Query UTxOs at an address or by specific transaction input(s).
     ///
@@ -39,8 +40,8 @@ enum QuerySubcommand {
         whole: bool,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Query protocol parameters
     ProtocolParameters {
@@ -48,15 +49,15 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         out_file: Option<PathBuf>,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Query stake distribution
     StakeDistribution {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Format output as JSON (default; matches cardano-cli)
         #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
         output_json: bool,
@@ -77,8 +78,8 @@ enum QuerySubcommand {
         address: String,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Output as JSON (the default)
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
@@ -93,8 +94,8 @@ enum QuerySubcommand {
     GovState {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Format output as JSON (default; matches cardano-cli)
         #[arg(long)]
         output_json: bool,
@@ -152,8 +153,8 @@ enum QuerySubcommand {
         include_stake: bool,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Format output as JSON (the cardano-cli default).
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
@@ -168,8 +169,8 @@ enum QuerySubcommand {
     CommitteeState {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Output as JSON (the default)
         #[arg(long)]
         output_json: bool,
@@ -189,8 +190,8 @@ enum QuerySubcommand {
         /// Transaction ID (for tx-exists)
         #[arg(long)]
         tx_id: Option<String>,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Query registered stake pools.
     ///
@@ -200,8 +201,8 @@ enum QuerySubcommand {
     StakePools {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Format output as JSON (the cardano-cli default).
         #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
         output_json: bool,
@@ -225,8 +226,8 @@ enum QuerySubcommand {
     NonMyopicMemberRewards {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// One or more hypothetical delegator stake values, in lovelace.
         /// May be repeated.  Defaults to 1 ADA (1_000_000_000_000 lovelace)
         /// when no value is supplied — matches the server-side default and
@@ -238,8 +239,8 @@ enum QuerySubcommand {
     StakeSnapshot {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Every pool
         #[arg(long, conflicts_with = "stake_pool_id")]
         all_stake_pools: bool,
@@ -251,8 +252,8 @@ enum QuerySubcommand {
     PoolParams {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Every pool
         #[arg(long, conflicts_with = "stake_pool_id")]
         all_stake_pools: bool,
@@ -264,8 +265,8 @@ enum QuerySubcommand {
     Treasury {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Format output as JSON (the cardano-cli default).
         #[arg(long)]
         output_json: bool,
@@ -280,15 +281,15 @@ enum QuerySubcommand {
     Constitution {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Query ratification state (enacted/expired proposals, delayed flag)
     RatifyState {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Get the slots the node is expected to mint a block in
     #[command(
@@ -299,12 +300,8 @@ enum QuerySubcommand {
         /// Path to the node socket. Overrides CARDANO_NODE_SOCKET_PATH env.
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        /// Use the mainnet magic id
-        #[arg(long, group = "network")]
-        mainnet: bool,
-        /// Specify a testnet magic id
-        #[arg(long, group = "network")]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Shelley genesis filepath
         #[arg(long)]
         genesis: PathBuf,
@@ -359,8 +356,8 @@ enum QuerySubcommand {
         utc_time: String,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Show KES key period information for an operational certificate.
     ///
@@ -375,8 +372,8 @@ enum QuerySubcommand {
         op_cert_file: PathBuf,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Format output as JSON (default)
         #[arg(long, group = "kes_period_info_format")]
         output_json: bool,
@@ -394,8 +391,8 @@ enum QuerySubcommand {
     Proposals {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Return all proposals (default)
         #[arg(long)]
         all_proposals: bool,
@@ -415,8 +412,8 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         out_file: Option<PathBuf>,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
     },
     /// Query the protocol state: the epoch's nonces and the operational certificate counters.
     ///
@@ -426,8 +423,8 @@ enum QuerySubcommand {
         socket_path: PathBuf,
         #[arg(long)]
         out_file: Option<PathBuf>,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         /// Format output as JSON (default)
         #[arg(long, group = "protocol_state_format")]
         output_json: bool,
@@ -482,8 +479,8 @@ enum QuerySubcommand {
         ds_drep_verification_key_file: Option<PathBuf>,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -499,8 +496,8 @@ enum QuerySubcommand {
     EraHistory {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, value_name = "FILEPATH")]
         out_file: Option<PathBuf>,
     },
@@ -512,8 +509,8 @@ enum QuerySubcommand {
     FuturePparams {
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -531,8 +528,8 @@ enum QuerySubcommand {
         all_ledger_peers: bool,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -551,8 +548,8 @@ enum QuerySubcommand {
         ps_stake_pool_id: Vec<String>,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -571,8 +568,8 @@ enum QuerySubcommand {
         tx_ins: Vec<String>,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, conflicts_with_all = ["output_text", "output_yaml"])]
         output_json: bool,
         #[arg(long, conflicts_with = "output_yaml")]
@@ -600,8 +597,8 @@ enum QuerySubcommand {
         spo_key_hash: Option<String>,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -621,8 +618,8 @@ enum QuerySubcommand {
         spo_key_hash: Option<String>,
         #[arg(long, default_value = "node.sock")]
         socket_path: PathBuf,
-        #[arg(long)]
-        testnet_magic: Option<u64>,
+        #[command(flatten)]
+        network: NodeNetwork,
         #[arg(long, conflicts_with = "output_yaml")]
         output_json: bool,
         #[arg(long)]
@@ -1309,9 +1306,9 @@ fn era_name(era: u32) -> &'static str {
 /// Connect to the node, perform handshake, and acquire state
 async fn connect_and_handshake(
     socket_path: &std::path::Path,
-    testnet_magic: Option<u64>,
+    network: &NodeNetwork,
 ) -> Result<dugite_network::N2CClient> {
-    let magic = testnet_magic.unwrap_or(764824073);
+    let magic = network.magic()?;
 
     let client = dugite_network::N2CClient::connect(socket_path, magic)
         .await
@@ -1327,9 +1324,9 @@ async fn connect_and_handshake(
 
 async fn connect_and_acquire(
     socket_path: &std::path::Path,
-    testnet_magic: Option<u64>,
+    network: &NodeNetwork,
 ) -> Result<dugite_network::N2CClient> {
-    let mut client = connect_and_handshake(socket_path, testnet_magic).await?;
+    let mut client = connect_and_handshake(socket_path, network).await?;
 
     client
         .acquire()
@@ -2378,9 +2375,9 @@ impl QueryCmd {
         match self.command {
             QuerySubcommand::Tip {
                 socket_path,
-                testnet_magic,
+                network,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let tip = client
                     .query_tip()
@@ -2485,7 +2482,7 @@ impl QueryCmd {
                 tx_in,
                 whole,
                 socket_path,
-                testnet_magic,
+                network,
             } => {
                 // Validate: must have at least --address, --tx-in, or --whole
                 if address.is_none() && tx_in.is_empty() && !whole {
@@ -2501,7 +2498,7 @@ impl QueryCmd {
                     .map(|text| address_text::payment_address("--address", &text))
                     .transpose()?;
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 // The reply is `UTxO era` of the node's current era, as cardano-cli reads it.
                 let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
 
@@ -2556,9 +2553,9 @@ impl QueryCmd {
             QuerySubcommand::ProtocolParameters {
                 socket_path,
                 out_file,
-                testnet_magic,
+                network,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let json = client
                     .query_protocol_params()
@@ -2578,13 +2575,13 @@ impl QueryCmd {
             }
             QuerySubcommand::StakeDistribution {
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_text,
                 output_yaml,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_stake_distribution()
@@ -2618,16 +2615,16 @@ impl QueryCmd {
             QuerySubcommand::StakeAddressInfo {
                 address,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
             } => {
                 let address = stake_address_info::StakeAddress::parse(&address)?;
-                address.check_network(testnet_magic)?;
+                address.check_network(network.testnet_magic()?)?;
                 let (is_script, hash) = (address.is_script, &address.hash);
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let delegation = client
                     .query_stake_address_info(is_script, hash)
@@ -2678,12 +2675,12 @@ impl QueryCmd {
             }
             QuerySubcommand::GovState {
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_text,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_gov_state()
@@ -2902,7 +2899,7 @@ impl QueryCmd {
                 drep_verification_key_file,
                 include_stake,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _output_json,
                 output_yaml,
                 out_file,
@@ -2925,7 +2922,7 @@ impl QueryCmd {
                     anyhow::bail!("--output-yaml is not yet supported (JSON only)");
                 }
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw_state = client
                     .query_drep_state()
@@ -3022,11 +3019,11 @@ impl QueryCmd {
             }
             QuerySubcommand::CommitteeState {
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_committee_state()
@@ -3050,9 +3047,9 @@ impl QueryCmd {
                 socket_path,
                 subcmd,
                 tx_id,
-                testnet_magic,
+                network,
             } => {
-                let mut client = connect_and_handshake(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_handshake(&socket_path, &network).await?;
 
                 match subcmd.as_str() {
                     "info" => {
@@ -3140,7 +3137,7 @@ impl QueryCmd {
             }
             QuerySubcommand::StakePools {
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _output_json,
                 output_text,
                 output_yaml,
@@ -3152,7 +3149,7 @@ impl QueryCmd {
                     );
                 }
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let raw = client
                     .query_stake_pools()
                     .await
@@ -3211,10 +3208,10 @@ impl QueryCmd {
             }
             QuerySubcommand::NonMyopicMemberRewards {
                 socket_path,
-                testnet_magic,
+                network,
                 stakes,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let stake_amounts = if stakes.is_empty() {
                     // Default matches the server-side default (1 ADA in lovelace,
@@ -3310,12 +3307,12 @@ impl QueryCmd {
             }
             QuerySubcommand::StakeSnapshot {
                 socket_path,
-                testnet_magic,
+                network,
                 all_stake_pools,
                 stake_pool_id,
             } => {
                 let wanted = selected_pools(all_stake_pools, &stake_pool_id)?.unwrap_or_default();
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let result = client
                     .query_stake_snapshots_for_pools(&wanted)
@@ -3332,14 +3329,14 @@ impl QueryCmd {
             }
             QuerySubcommand::PoolParams {
                 socket_path,
-                testnet_magic,
+                network,
                 all_stake_pools,
                 stake_pool_id,
             } => {
                 // Asks for the selected pools only (a request for every pool is a set of every
                 // pool id, ~30 bytes each).
                 let wanted = selected_pools(all_stake_pools, &stake_pool_id)?;
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let result = client
                     .query_pool_params(wanted.as_deref())
@@ -3505,12 +3502,12 @@ impl QueryCmd {
             }
             QuerySubcommand::Treasury {
                 socket_path,
-                testnet_magic,
+                network,
                 output_json,
                 output_text,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_account_state()
@@ -3545,9 +3542,9 @@ impl QueryCmd {
             }
             QuerySubcommand::Constitution {
                 socket_path,
-                testnet_magic,
+                network,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_constitution()
@@ -3564,9 +3561,9 @@ impl QueryCmd {
             }
             QuerySubcommand::RatifyState {
                 socket_path,
-                testnet_magic,
+                network,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_ratify_state()
@@ -3595,8 +3592,7 @@ impl QueryCmd {
             }
             QuerySubcommand::LeadershipSchedule {
                 socket_path,
-                mainnet,
-                testnet_magic,
+                network,
                 genesis,
                 stake_pool_id,
                 stake_pool_verification_key,
@@ -3610,13 +3606,6 @@ impl QueryCmd {
                 output_yaml,
                 out_file,
             } => {
-                // Resolve network magic: --mainnet wins, otherwise use --testnet-magic.
-                let testnet_magic = if mainnet {
-                    Some(764_824_073)
-                } else {
-                    testnet_magic
-                };
-
                 // Allow CARDANO_NODE_SOCKET_PATH to override the default socket path.
                 let socket_path = if socket_path == std::path::Path::new("node.sock") {
                     if let Ok(env_sock) = std::env::var("CARDANO_NODE_SOCKET_PATH") {
@@ -3639,7 +3628,7 @@ impl QueryCmd {
                 let vrf_skey = read_vrf_signing_key(&vrf_signing_key_file)?;
                 let gp = read_shelley_genesis(&genesis)?;
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let nonces = parse_protocol_state_nonces(
                     &client
@@ -3724,7 +3713,7 @@ impl QueryCmd {
             QuerySubcommand::SlotNumber {
                 utc_time,
                 socket_path,
-                testnet_magic,
+                network,
             } => {
                 // Parse the caller-supplied UTC timestamp to a Unix timestamp
                 // (seconds since 1970-01-01T00:00:00Z).
@@ -3739,7 +3728,7 @@ impl QueryCmd {
                 // `executeLocalStateQueryExpr`: acquire, then `GetInterpreter` and
                 // `GetSystemStart`. A `MsgQuery` sent from `StIdle` is a protocol
                 // violation that a node answers by closing the bearer.
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_era_history()
@@ -3773,14 +3762,14 @@ impl QueryCmd {
             QuerySubcommand::KesPeriodInfo {
                 op_cert_file,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
             } => {
                 let cert = kes_period_info::read_op_cert(&op_cert_file)?;
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let genesis = client
                     .query_genesis_config()
@@ -3822,9 +3811,9 @@ impl QueryCmd {
             QuerySubcommand::LedgerState {
                 socket_path,
                 out_file,
-                testnet_magic,
+                network,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 // Shelley tag 12 (`DebugNewEpochState`) — the query that
                 // carries `NewEpochState`, and the one `cardano-cli query
@@ -3850,13 +3839,13 @@ impl QueryCmd {
             QuerySubcommand::ProtocolState {
                 socket_path,
                 out_file,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 output_cbor_hex,
                 output_cbor_bin,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 require_supported_era(&mut client).await?;
                 let raw = client
                     .query_chain_dep_state()
@@ -3893,13 +3882,13 @@ impl QueryCmd {
             }
             QuerySubcommand::Proposals {
                 socket_path,
-                testnet_magic,
+                network,
                 all_proposals: _,
                 governance_action_tx_id,
                 governance_action_index,
                 out_file,
             } => {
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
 
                 let raw = client
                     .query_gov_state()
@@ -4055,7 +4044,7 @@ impl QueryCmd {
                 ds_drep_verification_key,
                 ds_drep_verification_key_file,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
@@ -4075,7 +4064,7 @@ impl QueryCmd {
                     vec![(kind, Some(hash))]
                 };
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let raw = client
                     .query_drep_stake_distr(&filter)
                     .await
@@ -4103,12 +4092,12 @@ impl QueryCmd {
             }
             QuerySubcommand::EraHistory {
                 socket_path,
-                testnet_magic,
+                network,
                 out_file,
             } => {
                 // `executeLocalStateQueryExpr` acquires before it queries; a `MsgQuery`
                 // sent from `StIdle` makes the node close the bearer.
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let raw = client
                     .query_era_history()
                     .await
@@ -4138,7 +4127,7 @@ impl QueryCmd {
             }
             QuerySubcommand::FuturePparams {
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
@@ -4146,7 +4135,7 @@ impl QueryCmd {
                 if output_yaml {
                     anyhow::bail!("--output-yaml is not yet supported (JSON only)");
                 }
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let result = client.query_future_pparams().await.map_err(|e| {
                     anyhow::anyhow!("Failed to query future protocol parameters: {e}")
                 })?;
@@ -4162,7 +4151,7 @@ impl QueryCmd {
             QuerySubcommand::LedgerPeerSnapshot {
                 all_ledger_peers,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
@@ -4170,7 +4159,7 @@ impl QueryCmd {
                 if output_yaml {
                     anyhow::bail!("--output-yaml is not yet supported (JSON only)");
                 }
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 // V23+ shape: peerKind Some(false)=All, Some(true)=Big-only.
                 // A pre-V23 peer only ever understands the legacy no-peerKind
                 // request; negotiate on the client's own version so this
@@ -4203,7 +4192,7 @@ impl QueryCmd {
                 all_stake_pools,
                 ps_stake_pool_id,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
@@ -4213,7 +4202,7 @@ impl QueryCmd {
                 }
                 let wanted = selected_pools(all_stake_pools, &ps_stake_pool_id)?;
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let raw = client
                     .query_pool_state(wanted.as_deref())
                     .await
@@ -4230,7 +4219,7 @@ impl QueryCmd {
             QuerySubcommand::RefScriptSize {
                 tx_ins,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_text,
                 output_yaml,
@@ -4256,7 +4245,7 @@ impl QueryCmd {
                     inputs.push((hash, index));
                 }
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let output_era = super::utxo_reply::query_reply_output_era(&mut client).await?;
                 let raw = client
                     .query_utxo_by_txin(&inputs)
@@ -4285,7 +4274,7 @@ impl QueryCmd {
                 spo_verification_key_file,
                 spo_key_hash,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
@@ -4303,7 +4292,7 @@ impl QueryCmd {
                     )?]
                 };
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let raw = client
                     .query_spo_stake_distr(&pool_ids)
                     .await
@@ -4331,7 +4320,7 @@ impl QueryCmd {
                 spo_verification_key_file,
                 spo_key_hash,
                 socket_path,
-                testnet_magic,
+                network,
                 output_json: _,
                 output_yaml,
                 out_file,
@@ -4345,7 +4334,7 @@ impl QueryCmd {
                     spo_key_hash.as_deref(),
                 )?;
 
-                let mut client = connect_and_acquire(&socket_path, testnet_magic).await?;
+                let mut client = connect_and_acquire(&socket_path, &network).await?;
                 let raw = client
                     .query_stake_pool_default_vote(&pool_id)
                     .await

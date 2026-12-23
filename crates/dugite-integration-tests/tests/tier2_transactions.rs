@@ -1,6 +1,7 @@
 //! Tier 2: Transaction tests — requires a running node and funded wallet.
 //! Run with:
 //!   DUGITE_INTEGRATION_SOCKET=./node.sock \
+//!   CARDANO_NODE_NETWORK_ID=2 \
 //!   DUGITE_TEST_KEYS=keys/preview-test \
 //!   cargo test -p dugite-integration-tests -- tier2
 

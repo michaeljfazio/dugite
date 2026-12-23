@@ -428,7 +428,7 @@ Confirm the node resumed from the right place:
 
 ```bash
 dugite-node --version
-dugite-cli query tip --socket-path ./node.sock
+dugite-cli query tip --socket-path ./node.sock --testnet-magic 2
 ```
 
 ### 4. Watch the first minute of logs
