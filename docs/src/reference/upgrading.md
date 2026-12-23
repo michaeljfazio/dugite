@@ -183,6 +183,11 @@ needs `--fee`; `calculate-min-required-utxo` prints `Coin N`;
 `--calculate-plutus-script-cost` is refused. The `governance action create-*` commands
 take a stake address for `--return-addr`, and no payment address.
 
+**Upgrade `dugite-cli` together with the node.** The node now refuses requests that
+cardano-node refuses, and it closes the connection. The `dugite-cli` of v2.8.0
+sends such requests for `query stake-snapshot`, `leadership-schedule`, `pool-params` and
+`drep-state`, so these commands fail with a closed connection until you upgrade it.
+
 **The first start checks every stored block, once.** Versions up to v2.8.0 left the
 first blocks after a Mithril import out of the stored chain on mainnet, more than a
 hundred of them, without an error (preprod and preview lose none). So the first start reads the whole database
