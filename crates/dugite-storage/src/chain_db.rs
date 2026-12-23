@@ -17,6 +17,7 @@ use tracing::{debug, trace, warn};
 
 use crate::config::ImmutableConfig;
 use crate::immutable_db::{ImmutableDB, ImmutableDBError, StorageFailure};
+use crate::immutable_validation::{shelley_body_check, BodyCheck};
 use crate::volatile_db::{Durability, UnreachablePrune, VolatileDB};
 
 // ---------------------------------------------------------------------------
@@ -369,20 +370,22 @@ impl ChainDB {
         k: usize,
         chunk_size: u64,
     ) -> Result<Self, ChainDBError> {
-        Self::open_with_genesis_parents(db_path, config, k, chunk_size, &[])
+        Self::open_with_genesis_parents(db_path, config, k, chunk_size, &[], shelley_body_check)
     }
 
     /// As [`Self::open_with_chunk_size`], naming the parent hashes (besides the
     /// Shelley null prev hash, `Hash32::ZERO`) that mean "follows genesis": the
     /// Byron genesis hash a Byron chain's epoch-0 EBB carries. With an empty
     /// ImmutableDB, only blocks descending from a genesis parent are candidates
-    /// of the restart selection.
+    /// of the restart selection. `body_check` is Haskell's `checkIntegrity`, for
+    /// the validation of the stored blocks after an unclean stop.
     pub fn open_with_genesis_parents(
         db_path: &Path,
         config: &ImmutableConfig,
         k: usize,
         chunk_size: u64,
         genesis_parents: &[Hash32],
+        body_check: BodyCheck,
     ) -> Result<Self, ChainDBError> {
         debug!(path = %db_path.display(), k, index_type = ?config.index_type, "Opening ChainDB");
         std::fs::create_dir_all(db_path)?;
@@ -395,8 +398,13 @@ impl ChainDB {
         let immutable_dir = db_path.join("immutable");
         std::fs::create_dir_all(&immutable_dir)?;
 
-        let immutable =
-            ImmutableDB::open_for_writing_with_config(&immutable_dir, config, chunk_size)?;
+        let immutable = ImmutableDB::open_for_writing_checked(
+            &immutable_dir,
+            config,
+            chunk_size,
+            genesis_parents,
+            body_check,
+        )?;
 
         let immutable_tip = if immutable.total_blocks() > 0 {
             Some((
@@ -418,16 +426,12 @@ impl ChainDB {
 
         // Open VolatileDB with WAL for crash recovery
         let volatile_dir = db_path.join("volatile");
-        let mut volatile = match VolatileDB::open(
+        // An error ends the start, as in cardano-node. Going on without the log
+        // would lose every block that is not immutable at the next stop.
+        let mut volatile = VolatileDB::open(
             &volatile_dir,
             Durability::Store(immutable.durability_handle()),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                warn!(error = %e, "Failed to open VolatileDB with WAL, falling back to in-memory");
-                VolatileDB::new(Durability::Store(immutable.durability_handle()))
-            }
-        };
+        )?;
 
         // Crash-recovery validation (Haskell: VolatileDB open-time
         // validation): drop any persisted volatile block not reachable from
@@ -2435,6 +2439,7 @@ mod tests {
             2,
             immutable_chunk_size(2),
             &[make_hash(0xAA)],
+            shelley_body_check,
         )
         .unwrap();
 
@@ -3932,6 +3937,7 @@ mod tests {
             10,
             immutable_chunk_size(10),
             &[genesis],
+            shelley_body_check,
         )
         .unwrap();
         let (tip_hash, _) = *links.last().unwrap();
@@ -4052,20 +4058,12 @@ mod tests {
     /// ImmutableDB as (chunks before the tip's, number, is an EBB), then the real
     /// block number 3 as the tip, and `meta` as the number in `tip.meta`. An EBB
     /// opens its chunk, a block is one slot later. The tip names the last of
-    /// `before` as its parent, or with `gap` a block that is not there. Blocks 4
-    /// to 10 arrive, two stay volatile, and 4 to 8 must be copied.
-    fn assert_the_copy_goes_on_after_the_tip(
-        before: &[(u64, u64, bool)],
-        gap: bool,
-        meta: Option<u64>,
-    ) {
+    /// `before` as its parent. Blocks 4 to 10 arrive, two stay volatile, and 4 to 8
+    /// must be copied.
+    fn assert_the_copy_goes_on_after_the_tip(before: &[(u64, u64, bool)], meta: Option<u64>) {
         let dir = tempfile::tempdir().unwrap();
         let config = ImmutableConfig::default();
-        let parent = if gap {
-            make_hash(99)
-        } else {
-            make_hash(199 + before.len() as u8)
-        };
+        let parent = make_hash(199 + before.len() as u8);
         let tip = crate::praos_fixtures::numbered_after(3, parent);
         {
             let mut db = ChainDB::open_with_config(dir.path(), &config, 2).unwrap();
@@ -4119,25 +4117,21 @@ mod tests {
     /// number of their own, it is too high, and the copy started above the tip.
     #[test]
     fn after_an_import_with_ebbs_the_copy_goes_on_right_after_the_tip() {
-        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, None);
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, None);
     }
 
     /// Without EBBs the number of stored blocks is one too high, for the first
     /// block has number 0.
     #[test]
     fn after_an_import_without_ebbs_the_copy_goes_on_right_after_the_tip() {
-        assert_the_copy_goes_on_after_the_tip(
-            &[(3, 0, false), (2, 1, false), (1, 2, false)],
-            false,
-            None,
-        );
+        assert_the_copy_goes_on_after_the_tip(&[(3, 0, false), (2, 1, false), (1, 2, false)], None);
     }
 
     /// A number in `tip.meta` that is not the tip block's own, too high or too low.
     #[test]
     fn a_wrong_number_in_tip_meta_leaves_no_block_out() {
-        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(6));
-        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, false, Some(0));
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, Some(6));
+        assert_the_copy_goes_on_after_the_tip(&WITH_EBBS, Some(0));
     }
 
     /// The wrong number is reported once, with both numbers, and corrected.
@@ -4166,12 +4160,40 @@ mod tests {
         }
     }
 
-    /// Blocks an earlier version left out are not found here, but no further
-    /// ones are lost. The gap is inside a chunk: one between two chunks is found
-    /// when the ImmutableDB is opened.
+    /// A gap inside the last chunk, as an earlier version left it, with a clean stop
+    /// after it: the opening ends the chain before the gap. The blocks after the old
+    /// tip do not follow the new one, so none is copied and there is no second gap.
     #[test]
     fn a_database_with_a_gap_gets_no_second_one() {
-        assert_the_copy_goes_on_after_the_tip(&[(2, 0, false), (0, 1, false)], true, None);
+        let dir = tempfile::tempdir().unwrap();
+        let open = || ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), 2);
+        let tip = crate::praos_fixtures::numbered_after(3, make_hash(99));
+        let before = make_hash(200);
+        let slot = SlotNo(tip.slot / immutable_chunk_size(2) * immutable_chunk_size(2) + 1);
+        let mut db = open().unwrap();
+        db.put_blocks_batch(&[
+            (slot, &before, BlockNo(1), &[0x82, 0x01, 0x00], false),
+            (SlotNo(tip.slot), &tip.hash, BlockNo(3), &tip.cbor, false),
+        ])
+        .unwrap();
+        db.persist().unwrap();
+        drop(db);
+
+        let mut db = open().unwrap();
+        let end = Point::Specific(slot, before);
+        assert_eq!(db.get_immutable_tip().point, end, "cut at the gap");
+        let mut prev = tip.hash;
+        for n in 4..=10u8 {
+            let slot = SlotNo(tip.slot + u64::from(n));
+            db.add_block(make_hash(n), slot, BlockNo(n.into()), prev, vec![0x55, n])
+                .unwrap();
+            prev = make_hash(n);
+        }
+        while db.flush_to_immutable_batch_retain(2, 2).unwrap() > 0 {}
+        assert_eq!(db.get_immutable_tip().point, end, "nothing was copied");
+        for n in 4..=10 {
+            assert!(!db.immutable.has_block(&make_hash(n)), "block {n}");
+        }
     }
 
     fn blocks_in(db: &ChainDB) -> (Tip, usize) {
@@ -4198,6 +4220,7 @@ mod tests {
                     2,
                     immutable_chunk_size(2),
                     &[make_hash(77)],
+                    shelley_body_check,
                 )
                 .unwrap();
                 if stored {

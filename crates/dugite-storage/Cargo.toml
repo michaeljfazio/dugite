@@ -27,6 +27,7 @@ serde_json = { workspace = true }
 crc32fast = { workspace = true }
 fs2 = { workspace = true }
 memmap2 = { workspace = true }
+minicbor = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]

@@ -225,7 +225,7 @@ For Kubernetes liveness probes — this is the one that should restart a wedged 
 GET http://localhost:12796/live
 ```
 
-Returns **200 OK** when a block has been applied within `--liveness-threshold-secs` (default 600), or when no block has arrived yet but the node has been up for less than that window (warm-up grace). Otherwise **503**:
+Returns **200 OK** when a block has been applied within `--liveness-threshold-secs` (default 600), or when no block has arrived yet but the node has been up for less than that window (warm-up grace). At startup, each piece of work counts as well: a chunk of the database checked, a block replayed. So a long check or ledger replay stays alive, and one that is stuck does not. Otherwise **503**:
 
 ```json
 {"alive": true, "threshold_secs": 600}
@@ -234,6 +234,8 @@ Returns **200 OK** when a block has been applied within `--liveness-threshold-se
 ```json
 {"alive": false, "threshold_secs": 600, "last_block_received_at": "2026-03-14T12:34:56.789Z"}
 ```
+
+The port answers from before the database is opened. Until the node has opened it, every other path of the port returns **503** with `"status": "starting"`.
 
 Set `--liveness-threshold-secs 0` to make `/live` always return 200.
 

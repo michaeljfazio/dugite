@@ -69,10 +69,12 @@ v2.4.0 (#926-#929):
 - **`tip.meta` clamping** — the cached tip metadata is only trusted when it matches the last
   indexed entry's `(slot, hash)`; otherwise it is clamped to the true indexed tip (recovering the
   correct block number by decoding the tip block) and rewritten.
-- **`immutable/clean` marker** — a zero-byte `clean` marker file is written by the shutdown flush
-  and removed the moment the DB re-enters write mode. Its presence gates whether the
+- **`immutable/clean` marker** — a small `clean` marker file is written by the shutdown flush
+  and removed, durably, before the first change to the stored blocks after that. Its presence gates whether the
   memory-mapped `hash_index.dat` can be reused as-is; its absence (an unclean stop) forces a
   rebuild, since mmap pages may have reached disk in an order that leaves stale offsets behind.
+  An empty marker is one of v2.8.0 or older. Those versions could leave blocks out of the stored chain,
+  so it does not vouch for the blocks: the first start checks every one of them.
 - **Exclusive directory lock** — `ChainDB::open` takes an advisory `flock(2)` on `<database-path>/lock`
   before touching any other file (the dugite equivalent of Haskell's `withLockDB`). A second
   process opening the same `--database-path` fails fast, naming the holder's pid, instead of both

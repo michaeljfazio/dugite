@@ -30,6 +30,10 @@
 use crate::block_index::{BlockIndex, BlockLocation, InMemoryBlockIndex};
 use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
+use crate::immutable_validation::{
+    change, last_chunk_is_intact, read_file, remove_if_there, shelley_body_check, validate,
+    BodyCheck,
+};
 use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -37,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::watch;
-use tracing::{debug, warn};
+use tracing::{debug, error, info, warn};
 
 /// Read a CRC32 checksum from bytes 12..16 of a secondary index entry.
 ///
@@ -51,7 +55,7 @@ fn read_crc32_from_entry(data: &[u8]) -> u32 {
 }
 
 /// Secondary index entry size in bytes.
-const SECONDARY_ENTRY_SIZE: usize = 56;
+pub(crate) const SECONDARY_ENTRY_SIZE: usize = 56;
 
 #[derive(Error, Debug)]
 pub enum ImmutableDBError {
@@ -59,13 +63,30 @@ pub enum ImmutableDBError {
     Io(#[from] std::io::Error),
     #[error("Malformed secondary index entry in chunk {chunk}: {reason}")]
     MalformedSecondaryEntry { chunk: u64, reason: String },
+    // Issues #926 and #928.
     #[error(
         "inconsistent chunk {chunk:05} in ImmutableDB: {reason}. Refusing to \
-         open with a hole below the tip (issues #926/#928) — restore the \
+         open with a hole below the tip — restore the \
          damaged chunk (e.g. `dugite-node mithril-import`) or remove the \
          damaged chunk files manually"
     )]
     InconsistentChunk { chunk: u64, reason: String },
+    /// The stored blocks are intact but are not this node's chain. Nothing is cut.
+    #[error("the ImmutableDB cannot be used, see chunk {chunk:05}: {reason}")]
+    NotThisChain { chunk: u64, reason: String },
+    /// A file could not be read while the stored blocks were checked at startup.
+    /// That says nothing about the blocks, so nothing is cut.
+    #[error(
+        "cannot check chunk {chunk:05} of the ImmutableDB: {file}: {source}. This is no proof \
+         of damage, so no stored block was removed. Out of file descriptors: raise the limit \
+         on open files (`ulimit -n`). Permission denied: give the node's user access. \
+         Input/output error: check the disk"
+    )]
+    CannotCheck {
+        chunk: u64,
+        file: String,
+        source: std::io::Error,
+    },
     /// A chunk of the open database cannot be read. The lookup has no answer:
     /// leaving the chunk out would return a chain with a hole in it.
     #[error("{0}")]
@@ -119,11 +140,67 @@ impl StorageFailure {
 /// Clean-shutdown marker file name (issue #928).
 ///
 /// Present iff the last write session ended with a graceful [`ImmutableDB::flush`].
-/// Removed when the DB is opened for writing (entering write mode means the
-/// on-disk state is no longer known-clean until the next flush). Its absence
-/// at open forces a rebuild of the persistent mmap hash index, whose entries
-/// can otherwise reflect torn OS page writeback from a killed process.
-const CLEAN_MARKER: &str = "clean";
+/// Removed before the first change to the stored blocks, be it an append or a
+/// repair ([`remove_clean_marker`]), and at the first [`StorageFailure`]. Without
+/// it the next start checks every stored block ([`crate::immutable_validation`])
+/// and rebuilds the persistent mmap hash index, whose entries can otherwise
+/// reflect torn OS page writeback from a killed process.
+///
+/// It is cardano-node's `cleanShutdownMarkerFile` (`Node/Recovery.hs`), which
+/// `runWithCheckedDB` removes once the start has finished, so that a start that is
+/// interrupted, in the ledger replay for example, leaves it. dugite's stays until
+/// something is written, so it also outlives a kill after the start: until then
+/// the files are the ones of the last clean stop.
+pub(crate) const CLEAN_MARKER: &str = "clean";
+
+/// What the [`CLEAN_MARKER`] holds. Up to v2.8.0 it was empty and said only that the
+/// hash index was written in order. Those versions could leave blocks out of the chain
+/// they stored, and nothing looked for that, so an empty marker does not vouch for the
+/// blocks: the first start after the upgrade checks them all. So does one that finds any
+/// other content. Count up if an error is found that lets this version vouch wrongly.
+const CLEAN_MARKER_CONTENT: &[u8] = b"2";
+
+/// Whether the last stop was clean and by a version whose marker vouches for the
+/// stored blocks.
+fn has_clean_marker(dir: &Path) -> std::io::Result<bool> {
+    let marker = read_file(&dir.join(CLEAN_MARKER))?;
+    if marker.as_deref().is_some_and(|m| m != CLEAN_MARKER_CONTENT) {
+        info!(
+            "ImmutableDB: the last clean stop was by another version of dugite, whose clean \
+             marker does not vouch for the stored blocks. They are all checked once now"
+        );
+    }
+    Ok(marker.as_deref() == Some(CLEAN_MARKER_CONTENT))
+}
+
+/// Mark the ImmutableDB in `dir` as clean after an import that verified every one
+/// of its files, so that the first start does not check them all again.
+///
+/// The files are made durable first: after a power cut the marker must not stand
+/// over files that never reached the disk.
+pub fn mark_verified_import(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_file() {
+            fs::File::open(&path)?.sync_all()?;
+        }
+    }
+    sync_dir(dir)?;
+    let marker = dir.join(CLEAN_MARKER);
+    fs::write(&marker, CLEAN_MARKER_CONTENT)?;
+    fs::File::open(&marker)?.sync_all()?;
+    sync_dir(dir)
+}
+
+/// Remove the [`CLEAN_MARKER`], before the files change. Durable on return: after
+/// a power cut the marker must not stand over files that were being written.
+pub fn remove_clean_marker(dir: &Path) -> std::io::Result<()> {
+    match fs::remove_file(dir.join(CLEAN_MARKER)) {
+        Ok(()) => sync_dir(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 /// Records the slots-per-chunk this database was laid out with.
 ///
@@ -484,27 +561,27 @@ impl DurabilityHandle {
 
 /// A buffered secondary index entry (written on finalize or flush).
 #[derive(Clone)]
-struct SecondaryEntry {
-    block_offset: u64,
-    header_hash: [u8; 32],
+pub(crate) struct SecondaryEntry {
+    pub(crate) block_offset: u64,
+    pub(crate) header_hash: [u8; 32],
     /// The block's absolute slot, ALWAYS — including for an EBB.
     ///
     /// The on-disk `blockOrEBB` field is a union and holds the EPOCH NUMBER
     /// for an EBB; [`Self::encode`] performs that substitution. Keeping the
     /// real slot in memory means slot-ordered reads and chunk slot ranges do
     /// not have to know which entries are boundary blocks.
-    slot: u64,
+    pub(crate) slot: u64,
     /// CRC32 checksum of the block CBOR data (0 for legacy entries).
-    checksum: u32,
+    pub(crate) checksum: u32,
     /// Byte offset from the start of the block CBOR to the header element.
     /// Used by db-sync for efficient header extraction. 0 if unknown.
-    header_offset: u16,
+    pub(crate) header_offset: u16,
     /// Byte size of the header CBOR element.
     /// Used by db-sync for efficient header extraction. 0 if unknown.
-    header_size: u16,
+    pub(crate) header_size: u16,
     /// True if this is a Byron Epoch Boundary Block.
     /// Not serialized to disk — used for primary index generation.
-    is_ebb: bool,
+    pub(crate) is_ebb: bool,
 }
 
 impl SecondaryEntry {
@@ -516,7 +593,7 @@ impl SecondaryEntry {
     /// length). Writing the EBB's slot instead is what put
     /// `…, 21600, 21600, …` in a dugite mainnet index, which cardano-node
     /// rejects as non-increasing (issue #1081).
-    fn encode(&self, chunk_num: u64) -> [u8; SECONDARY_ENTRY_SIZE] {
+    pub(crate) fn encode(&self, chunk_num: u64) -> [u8; SECONDARY_ENTRY_SIZE] {
         let block_or_ebb = if self.is_ebb { chunk_num } else { self.slot };
         let mut entry = [0u8; SECONDARY_ENTRY_SIZE];
         entry[0..8].copy_from_slice(&self.block_offset.to_be_bytes());
@@ -541,7 +618,7 @@ impl SecondaryEntry {
 /// inner layout; we still extract the first element of the inner structure.
 ///
 /// Returns `(header_offset, header_size)` or `(0, 0)` if the header cannot be measured.
-fn extract_header_bounds(cbor: &[u8]) -> (u16, u16) {
+pub(crate) fn extract_header_bounds(cbor: &[u8]) -> (u16, u16) {
     // The header is measured by `block_header_span`, not by a structural walk: a break-first
     // `RecD` (`9f ff <fields>`) ends a structural walk early, which would record a truncated
     // header size in the index.
@@ -605,6 +682,8 @@ pub struct ImmutableDB {
     last_chunk_on_disk: Option<u64>,
     /// CRC32 checksums for blocks (hash -> checksum). Zero means no checksum (legacy).
     checksums: HashMap<Hash32, u32>,
+    /// The [`CLEAN_MARKER`] may be there: it goes before the next append.
+    may_have_clean_marker: bool,
 }
 
 impl ImmutableDB {
@@ -688,6 +767,7 @@ impl ImmutableDB {
                 chunk_size: None,
                 last_chunk_on_disk: None,
                 checksums: HashMap::new(),
+                may_have_clean_marker: true,
                 #[cfg(test)]
                 fail_secondary_write_for_test: false,
                 failure: watch::channel(None).0,
@@ -709,7 +789,7 @@ impl ImmutableDB {
             let secondary_path = dir.join(format!("{chunk_num:05}.secondary"));
             let chunk_path = dir.join(format!("{chunk_num:05}.chunk"));
 
-            if !secondary_path.exists() || !chunk_path.exists() {
+            if !secondary_path.try_exists()? || !chunk_path.try_exists()? {
                 continue;
             }
 
@@ -831,6 +911,7 @@ impl ImmutableDB {
             });
             total_blocks += entry_count as u64;
             total_entry_count += entry_count;
+            crate::progress::mark();
         }
 
         // Build the block index from collected entries
@@ -840,6 +921,7 @@ impl ImmutableDB {
                 for (hash, loc) in &all_entries {
                     idx.insert(*hash, *loc);
                 }
+                crate::progress::mark();
                 BlockIndex::InMemory(idx)
             }
             crate::config::BlockIndexType::Mmap => {
@@ -862,7 +944,7 @@ impl ImmutableDB {
                     warn!(
                         "ImmutableDB: unclean shutdown detected (no clean \
                          marker) — rebuilding mmap block index from secondary \
-                         entries (#928)"
+                         entries"
                     );
                     None
                 } else if mmap_path.exists() {
@@ -926,6 +1008,7 @@ impl ImmutableDB {
         // 1 and counts the Byron EBBs, which have no number of their own.
         let recovered = (total_blocks > 0)
             .then(|| block_index.lookup(&tip_hash))
+            .transpose()?
             .flatten()
             .and_then(|loc| {
                 Self::read_range_std(dir, loc.chunk_num, loc.block_offset, loc.block_end)
@@ -957,6 +1040,7 @@ impl ImmutableDB {
             }
             Some((meta_slot, meta_hash, meta_bn)) if total_blocks > 0 => {
                 let clamped_bn = recovered.unwrap_or(total_blocks);
+                // #928.
                 warn!(
                     meta_slot,
                     meta_hash = %meta_hash.to_hex(),
@@ -966,7 +1050,7 @@ impl ImmutableDB {
                     clamped_block_no = clamped_bn,
                     block_no_recovered_by_decode = recovered.is_some(),
                     "ImmutableDB: tip.meta disagrees with the indexed chain — \
-                     preferring the indexed chain and rewriting tip.meta (#928)"
+                     preferring the indexed chain and rewriting tip.meta"
                 );
                 if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, clamped_bn) {
                     warn!(error = %e, "ImmutableDB: failed to rewrite clamped tip.meta");
@@ -974,11 +1058,11 @@ impl ImmutableDB {
                 clamped_bn
             }
             Some(_) => {
-                // Stale tip.meta over an empty DB (everything reconciled
+                // #928: stale tip.meta over an empty DB (everything reconciled
                 // away): drop it so nothing downstream trusts it.
                 warn!(
                     "ImmutableDB: removing stale tip.meta over an empty \
-                     database (#928)"
+                     database"
                 );
                 let _ = fs::remove_file(dir.join("tip.meta"));
                 0
@@ -1017,6 +1101,7 @@ impl ImmutableDB {
             // absent from `chunks`.
             last_chunk_on_disk: chunk_nums.last().copied(),
             checksums,
+            may_have_clean_marker: true,
         })
     }
 
@@ -1117,9 +1202,10 @@ impl ImmutableDB {
     ///   above a hole — quarantine it (bounded loss; the tip falls back to
     ///   the previous chunk and sync re-fetches forward). This automates the
     ///   2026-07-28 incident recovery.
-    /// - Mismatch deeper in the chain: hard error. Auto-truncating from a
-    ///   deep break would discard an unbounded amount of chain; the operator
-    ///   chooses (usually `mithril-import`).
+    /// - Mismatch deeper in the chain: an error, which
+    ///   [`Self::open_for_writing_checked`] settles by the full check: it cuts the
+    ///   chain there. Without a clean marker that check has run before this one.
+    ///   Only a read-only open ends with the error.
     /// - A first block the decoder cannot read (e.g. an era gap) skips the
     ///   check with a warning — never destroy data on a decoder limitation.
     ///
@@ -1137,7 +1223,7 @@ impl ImmutableDB {
             let name_str = name.to_string_lossy();
             if let Some(num_str) = name_str.strip_suffix(".chunk") {
                 if let Ok(num) = num_str.parse::<u64>() {
-                    if dir.join(format!("{num:05}.secondary")).exists() {
+                    if dir.join(format!("{num:05}.secondary")).try_exists()? {
                         nums.push(num);
                     }
                 }
@@ -1216,13 +1302,15 @@ impl ImmutableDB {
                         .metadata()
                         .map(|m| m.len())
                         .unwrap_or(0);
+                    // #926.
                     warn!(
                         prev_chunk = prev,
                         prev_tip_hash = %Hash32::from_bytes(prev_tip_hash).to_hex(),
                         first_block_prev_hash = %Hash32::from_bytes(prev_hash).to_hex(),
                         "ImmutableDB: tail chunk does not chain onto the previous \
-                         chunk — quarantining the orphan island above the hole (#926)"
+                         chunk — quarantining the orphan island above the hole"
                     );
+                    Self::remove_empty_chunks(dir, prev + 1..next)?;
                     Self::quarantine_tail_chunk(
                         dir,
                         next,
@@ -1275,7 +1363,7 @@ impl ImmutableDB {
             // Empty artifact from a prior `open_for_writing` — harmless.
             return Ok(());
         }
-        if !secondary_path.exists() {
+        if !secondary_path.try_exists()? {
             return Err(ImmutableDBError::InconsistentChunk {
                 chunk: num,
                 reason: format!(
@@ -1325,10 +1413,11 @@ impl ImmutableDB {
         let primary_path = dir.join(format!("{num:05}.primary"));
         let chunk_len = chunk_path.metadata()?.len();
 
-        let secondary_data = if secondary_path.exists() {
-            fs::read(&secondary_path)?
-        } else {
-            Vec::new()
+        // An error is not a missing index: the chunk would be quarantined for it.
+        let secondary_data = match fs::read(&secondary_path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e.into()),
         };
 
         // No usable index at all.
@@ -1336,9 +1425,7 @@ impl ImmutableDB {
             if chunk_len == 0 {
                 // Fresh artifact of a previous open — remove quietly so the
                 // chunk number is legitimately reusable.
-                let _ = fs::remove_file(&chunk_path);
-                let _ = fs::remove_file(&secondary_path);
-                let _ = fs::remove_file(&primary_path);
+                Self::remove_tail_chunk(dir, num)?;
                 return Ok(true);
             }
             Self::quarantine_tail_chunk(dir, num, chunk_len, "no secondary index")?;
@@ -1398,13 +1485,19 @@ impl ImmutableDB {
 
         if valid == 0 {
             if chunk_len == 0 {
-                let _ = fs::remove_file(&chunk_path);
-                let _ = fs::remove_file(&secondary_path);
-                let _ = fs::remove_file(&primary_path);
-                warn!(
+                let first = &secondary_data[..SECONDARY_ENTRY_SIZE];
+                error!(
                     chunk = num,
-                    "ImmutableDB: removed empty tail chunk with unverifiable index"
+                    blocks_lost = entries.len(),
+                    first_hash = %Hash32::from_bytes(
+                        first[16..48].try_into().expect("32 bytes")
+                    ),
+                    from_slot = read_be_u64(&first[48..56]),
+                    "ImmutableDB: STORED BLOCKS LOST. The data file of the last chunk is \
+                     empty, but its index names blocks. The chunk is removed, and the node \
+                     fetches the blocks from its peers again. Check the disk"
                 );
+                Self::remove_tail_chunk(dir, num)?;
                 return Ok(true);
             }
             Self::quarantine_tail_chunk(
@@ -1429,9 +1522,10 @@ impl ImmutableDB {
             chunk_len,
             truncated_tail_bytes = chunk_len.saturating_sub(data_end),
             "ImmutableDB: reconciling tail chunk — truncating to the verified \
-             prefix; dropped blocks will be re-fetched from peers (#926)"
+             prefix; dropped blocks will be re-fetched from peers"
         );
 
+        remove_clean_marker(dir)?;
         // Truncate index first (a shorter index over longer data is the
         // recoverable direction), then the data file.
         let file = std::fs::OpenOptions::new()
@@ -1445,11 +1539,11 @@ impl ImmutableDB {
         // The primary index no longer matches; remove it (rebuilt on the
         // next finalize/flush for the active chunk; historical interop
         // consumers reconstruct from the secondary).
-        let _ = fs::remove_file(&primary_path);
+        remove_if_there(&primary_path)?;
         Ok(false)
     }
 
-    /// Quarantine a tail chunk whose data cannot be served: rename the data
+    /// #926: quarantine a tail chunk whose data cannot be served: rename the data
     /// file out of the writer's namespace and drop its indexes.
     fn quarantine_tail_chunk(
         dir: &Path,
@@ -1465,11 +1559,58 @@ impl ImmutableDB {
             reason,
             orphan = %orphan_path.display(),
             "ImmutableDB: quarantining unservable tail chunk — data preserved, \
-             blocks will be re-fetched from peers (#926)"
+             blocks will be re-fetched from peers"
         );
+        remove_clean_marker(dir)?;
+        // The data goes last: while it is there, the next start finishes this.
+        remove_if_there(&dir.join(format!("{num:05}.secondary")))?;
+        remove_if_there(&dir.join(format!("{num:05}.primary")))?;
+        change()?;
         fs::rename(&chunk_path, &orphan_path)?;
-        let _ = fs::remove_file(dir.join(format!("{num:05}.secondary")));
-        let _ = fs::remove_file(dir.join(format!("{num:05}.primary")));
+        Ok(())
+    }
+
+    /// Remove the chunks `range` between the last block and a tail that is about to be set
+    /// aside: until the next start, a block that belongs below them could not be stored.
+    /// The last one goes first and the tail after them. If this is interrupted, there is no clean marker
+    /// any more, the tail still shows the gap, and the full check cuts there.
+    ///
+    /// Nothing is removed unless all of them have been read and hold neither data nor
+    /// an index entry. That refusal is only a safeguard: the checks before this one
+    /// already stop at such a chunk, so no test reaches it.
+    fn remove_empty_chunks(
+        dir: &Path,
+        range: std::ops::Range<u64>,
+    ) -> Result<(), ImmutableDBError> {
+        let mut empty = Vec::new();
+        for chunk in range {
+            let Some(data) = read_file(&dir.join(format!("{chunk:05}.chunk")))? else {
+                continue;
+            };
+            let index = read_file(&dir.join(format!("{chunk:05}.secondary")))?;
+            if !data.is_empty() || index.is_some_and(|i| i.len() >= SECONDARY_ENTRY_SIZE) {
+                return Err(ImmutableDBError::InconsistentChunk {
+                    chunk,
+                    reason: "it holds data or index entries, but no block before the last \
+                             chunk, which does not follow the chain"
+                        .into(),
+                });
+            }
+            empty.push(chunk);
+        }
+        for &chunk in empty.iter().rev() {
+            Self::remove_tail_chunk(dir, chunk)?;
+        }
+        Ok(())
+    }
+
+    /// Remove a chunk at the end of the chain, whose data file is empty. That file goes
+    /// last: while it is there, the next start finishes this.
+    fn remove_tail_chunk(dir: &Path, num: u64) -> Result<(), ImmutableDBError> {
+        remove_clean_marker(dir)?;
+        for extension in ["secondary", "primary", "chunk"] {
+            remove_if_there(&dir.join(format!("{num:05}.{extension}")))?;
+        }
         Ok(())
     }
 
@@ -1523,10 +1664,24 @@ impl ImmutableDB {
         if let Some(cbor) = self.pending_block(hash) {
             return Ok(Some(cbor.clone()));
         }
-        match self.block_index.lookup(hash) {
+        match self.location(hash)? {
             Some(loc) => self.read_block_at(hash, &loc).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Where the block index has `hash`.
+    fn location(&self, hash: &Hash32) -> Result<Option<BlockLocation>, ImmutableDBError> {
+        self.block_index.lookup(hash).map_err(|e| {
+            // Not damage to one chunk: no block can be found by its hash.
+            ImmutableDBError::UnreadableChunk(StorageFailure {
+                chunk: self.chunks.last().map_or(0, |c| c.chunk_num),
+                first_slot: self.chunks.first().map_or(0, |c| c.first_slot),
+                last_slot: self.tip_slot,
+                reason: format!("the index of all blocks, hash_index.dat: {e}"),
+                os_error: e.raw_os_error(),
+            })
+        })
     }
 
     fn not_newer_than_tip(&self, slot: u64, hash: &Hash32) -> ImmutableDBError {
@@ -1540,6 +1695,16 @@ impl ImmutableDB {
 
     fn pending_block(&self, hash: &Hash32) -> Option<&Vec<u8>> {
         self.active_chunk.as_ref()?.pending_blocks.get(hash)
+    }
+
+    /// Leave `bytes` at the end of the open chunk, as a failed write does that
+    /// cannot be taken back.
+    #[cfg(test)]
+    pub(crate) fn tear_open_chunk_for_test(&mut self, bytes: &[u8]) {
+        use std::io::Write;
+        let active = self.active_chunk.as_mut().expect("an open chunk");
+        (&*active.chunk_file).write_all(bytes).unwrap();
+        active.torn = true;
     }
 
     /// The first [`StorageFailure`] that a lookup met.
@@ -1558,6 +1723,7 @@ impl ImmutableDB {
                 if first {
                     warn!("{failure}");
                     *noted = Some(failure.clone());
+                    self.remove_marker_after_failure();
                 }
                 first
             });
@@ -1565,9 +1731,26 @@ impl ImmutableDB {
         found
     }
 
-    /// Check if a block exists by header hash.
+    /// Also if nothing was written: the next start has to look for the damage.
+    fn remove_marker_after_failure(&self) {
+        // A read-only database is somebody else's.
+        if !self.is_writable() {
+            return;
+        }
+        if let Err(e) = remove_clean_marker(&self.dir) {
+            error!(
+                "ImmutableDB: the clean marker cannot be removed ({e}). Delete {} by hand, so \
+                 that the next start checks every stored block",
+                self.dir.join(CLEAN_MARKER).display()
+            );
+        }
+    }
+
+    /// Check if a block exists by header hash. A block index that cannot be read
+    /// is a [`StorageFailure`].
     pub fn has_block(&self, hash: &Hash32) -> bool {
-        self.block_index.contains(hash)
+        self.noting_failure(self.location(hash))
+            .is_ok_and(|found| found.is_some())
     }
 
     /// Check that a block exists AND its bytes actually verify (issue #928).
@@ -1607,10 +1790,10 @@ impl ImmutableDB {
     /// A Byron EBB is a point like any other: its slot is the first of its epoch,
     /// though the secondary index holds the epoch number (see [`Self::entry_slot`]).
     pub fn slot_of(&self, hash: &Hash32) -> Result<Option<u64>, ImmutableDBError> {
-        let Some(loc) = self.block_index.lookup(hash) else {
-            return Ok(None);
-        };
-        self.noting_failure(self.indexed_slot(hash, &loc).map(Some))
+        self.noting_failure(
+            self.location(hash)
+                .and_then(|found| found.map(|loc| self.indexed_slot(hash, &loc)).transpose()),
+        )
     }
 
     /// The slot of the block that the block index has at `loc`.
@@ -1985,18 +2168,33 @@ impl ImmutableDB {
         config: &ImmutableConfig,
         chunk_size: u64,
     ) -> Result<Self, ImmutableDBError> {
+        Self::open_for_writing_checked(dir, config, chunk_size, &[], shelley_body_check)
+    }
+
+    /// [`Self::open_for_writing_with_config`] with the body check that the
+    /// validation of the stored blocks uses.
+    ///
+    /// Without the clean marker every stored block is checked first, as
+    /// cardano-node does (`Node.hs` L516-522), and the chain is cut at the first
+    /// damaged one. With it, only the blocks of the last chunk are, and their index
+    /// entries are compared with them; of the others the
+    /// indexes are looked over and that each chunk follows the one before. What that
+    /// finds is then settled by the full check.
+    ///
+    /// `genesis_parents`: what the first block of the chain may name as its parent,
+    /// see [`validate`].
+    pub fn open_for_writing_checked(
+        dir: &Path,
+        config: &ImmutableConfig,
+        chunk_size: u64,
+        genesis_parents: &[Hash32],
+        body_check: BodyCheck,
+    ) -> Result<Self, ImmutableDBError> {
         if chunk_size == 0 {
             return Err(ImmutableDBError::Io(std::io::Error::other(
                 "ImmutableDB chunk_size must be non-zero",
             )));
         }
-
-        let mut db = Self::scan(dir, config, Some(chunk_size))?;
-
-        // Entering write mode: the on-disk state is no longer known-clean
-        // until the next graceful flush() (issue #928).
-        let _ = fs::remove_file(dir.join(CLEAN_MARKER));
-
         // The chunk size decides the on-disk layout, so it must be the same on
         // every open of the same database. It is derived from the Byron
         // genesis `k`, and dugite falls back to a DEFAULT k when that file
@@ -2023,6 +2221,31 @@ impl ImmutableDB {
             }
             Some(_) => {}
             None => fs::write(&recorded_path, chunk_size.to_string())?,
+        }
+
+        let clean = has_clean_marker(dir)?;
+        if !clean {
+            validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
+        }
+        let mut db = match Self::scan(dir, config, Some(chunk_size)) {
+            Err(ImmutableDBError::InconsistentChunk { chunk, reason }) if clean => {
+                warn!(
+                    chunk,
+                    reason, "ImmutableDB: this chunk is not as it should be"
+                );
+                validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
+                Self::scan(dir, config, Some(chunk_size))?
+            }
+            opened => opened?,
+        };
+        // After `scan`, which cuts off what one append leaves that did not finish.
+        if clean && !last_chunk_is_intact(dir, chunk_size, body_check)? {
+            warn!(
+                "ImmutableDB: the index of the last chunk is not the one its blocks give, or \
+                 they do not follow each other"
+            );
+            validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
+            db = Self::scan(dir, config, Some(chunk_size))?;
         }
 
         db.chunk_size = Some(chunk_size);
@@ -2212,11 +2435,12 @@ impl ImmutableDB {
         let chunk_path = self.dir.join(format!("{chunk_num:05}.chunk"));
         let secondary_path = self.dir.join(format!("{chunk_num:05}.secondary"));
 
-        let current_offset = chunk_path.metadata().map(|m| m.len()).unwrap_or(0);
+        // The chunk is on disk (`last_chunk_on_disk`).
+        let current_offset = chunk_path.metadata()?.len();
 
         // Reconciliation at open already truncated both files to a mutually
         // consistent prefix (#926), so what is here is what we continue from.
-        let secondary_data = fs::read(&secondary_path).unwrap_or_default();
+        let secondary_data = read_file(&secondary_path)?.unwrap_or_default();
         let mut secondary_entries = Vec::with_capacity(secondary_data.len() / SECONDARY_ENTRY_SIZE);
         for (i, raw) in secondary_data
             .chunks_exact(SECONDARY_ENTRY_SIZE)
@@ -2239,7 +2463,7 @@ impl ImmutableDB {
             // `0x82 0x01`.
             let is_ebb = i == 0
                 && block_or_ebb == chunk_num
-                && Self::first_block_is_ebb_envelope(&chunk_path);
+                && Self::first_block_is_ebb_envelope(&chunk_path)?;
             secondary_entries.push(SecondaryEntry {
                 block_offset,
                 header_hash,
@@ -2293,13 +2517,13 @@ impl ImmutableDB {
     /// Shelley+ block carries its own era tag. Cheap — two bytes, once per
     /// chunk reopen — and it is the only way to separate chunk 0's EBB from
     /// chunk 0's slot-0 block, which are indistinguishable in the index.
-    fn first_block_is_ebb_envelope(chunk_path: &Path) -> bool {
+    fn first_block_is_ebb_envelope(chunk_path: &Path) -> std::io::Result<bool> {
         use std::io::Read;
-        let mut buf = [0u8; 2];
-        std::fs::File::open(chunk_path)
-            .and_then(|mut f| f.read_exact(&mut buf))
-            .is_ok()
-            && buf == [0x82, 0x00]
+        let mut envelope = Vec::with_capacity(2);
+        std::fs::File::open(chunk_path)?
+            .take(2)
+            .read_to_end(&mut envelope)?;
+        Ok(envelope == [0x82, 0x00])
     }
 
     /// Write the three files for a chunk that contains no blocks.
@@ -2419,6 +2643,13 @@ impl ImmutableDB {
             ImmutableDBError::Io(std::io::Error::other("ImmutableDB not opened for writing"))
         })?;
 
+        // Closed for writing at the first failure, as `withOpenState` closes the
+        // database "to prevent further appending to a database in a potentially
+        // inconsistent state" (`ImmutableDB/Impl/State.hs`). What is appended after
+        // the damage would only be cut off again at the next start.
+        if let Some(failure) = self.failure.borrow().as_ref() {
+            return Err(ImmutableDBError::UnreadableChunk(failure.clone()));
+        }
         // The chunk is a function of the block, not of when the DB was opened.
         let target = slot / chunk_size;
         // cardano-node compares the slot, then "an EBB comes before the block of
@@ -2426,6 +2657,10 @@ impl ImmutableDB {
         // (`appendBlockImpl`). The slot lookups binary-search on that order.
         if self.total_blocks > 0 && slot < self.tip_slot {
             return Err(self.not_newer_than_tip(slot, hash));
+        }
+        if self.may_have_clean_marker {
+            remove_clean_marker(&self.dir)?;
+            self.may_have_clean_marker = false;
         }
         self.roll_to_chunk(target, chunk_size)?;
 
@@ -2541,10 +2776,15 @@ impl ImmutableDB {
     /// orderly stop. If a periodic flush is ever introduced, it must NOT
     /// write the marker (see [`CLEAN_MARKER`]).
     ///
-    /// After a [`StorageFailure`] there is no marker, as in cardano-node, whose
-    /// next start then validates the whole database (`Node/Recovery.hs`).
+    /// After a [`StorageFailure`] nothing is written, no marker either: as in
+    /// cardano-node, the database is closed at the failure and the next start
+    /// validates all of it (`ImmutableDB/Impl/State.hs`, `Node/Recovery.hs`).
     pub fn flush(&mut self) -> Result<(), ImmutableDBError> {
-        let clean = self.failure.borrow().is_none();
+        if self.failure.borrow().is_some() {
+            // It is gone, unless the first try failed.
+            self.remove_marker_after_failure();
+            return Ok(());
+        }
 
         // Read before the mutable borrow of `active_chunk` below.
         let Some(chunk_size) = self.chunk_size else {
@@ -2562,9 +2802,8 @@ impl ImmutableDB {
                 // an open/close with no writes would force the next open to
                 // rebuild the hash index for nothing (#928).
                 self.block_index.persist()?;
-                if clean {
-                    fs::write(self.dir.join(CLEAN_MARKER), b"")?;
-                }
+                self.may_have_clean_marker = true;
+                fs::write(self.dir.join(CLEAN_MARKER), CLEAN_MARKER_CONTENT)?;
                 return Ok(());
             }
         };
@@ -2596,9 +2835,8 @@ impl ImmutableDB {
         self.block_index.persist()?;
 
         // Everything durable — stamp the clean-shutdown marker (#928).
-        if clean {
-            fs::write(self.dir.join(CLEAN_MARKER), b"")?;
-        }
+        self.may_have_clean_marker = true;
+        fs::write(self.dir.join(CLEAN_MARKER), CLEAN_MARKER_CONTENT)?;
 
         debug!(
             chunk = active.chunk_num,
@@ -2658,7 +2896,7 @@ impl ImmutableDB {
     /// ## Slot lookup
     /// To check if slot `r` has a block: `offset[r+1] > offset[r]`
     /// The secondary entry is at byte `offset[r]` in the `.secondary` file.
-    fn write_primary_index(
+    pub(crate) fn write_primary_index(
         dir: &Path,
         chunk_num: u64,
         chunk_size: u64,
@@ -2799,7 +3037,7 @@ impl ImmutableDB {
     /// Returns the raw value when the chunk size is unknown (a read-only open),
     /// which is what every reader did unconditionally before #1081 — including
     /// for the cardano-node-written Byron chunks a Mithril bootstrap installs.
-    fn entry_slot(
+    pub(crate) fn entry_slot(
         chunk_size: Option<u64>,
         chunk_num: u64,
         block_or_ebb: u64,
@@ -3754,9 +3992,8 @@ mod tests {
         );
     }
 
-    /// #928: clean-shutdown marker lifecycle — created by flush(), removed
-    /// when the DB is opened for writing (entering write mode means the
-    /// on-disk state is no longer known-clean until the next flush).
+    /// #928: clean-shutdown marker lifecycle: created by flush(), kept when the DB
+    /// is opened again, removed by the first append.
     #[test]
     fn clean_marker_lifecycle() {
         let dir = tempfile::tempdir().unwrap();
@@ -3780,10 +4017,22 @@ mod tests {
         );
         drop(db);
 
-        let db2 = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        let mut db2 = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        assert!(
+            dir.path().join("clean").exists(),
+            "opening for writing changes nothing yet"
+        );
+        db2.append_block(
+            200,
+            2,
+            &Hash32::from_bytes([2u8; 32]),
+            &envelope_payload(2, 64),
+            false,
+        )
+        .unwrap();
         assert!(
             !dir.path().join("clean").exists(),
-            "opening for writing removes the marker"
+            "the first append removes the marker"
         );
         drop(db2);
     }
@@ -4481,10 +4730,43 @@ mod tests {
         assert_eq!(db.tip_slot(), 0);
     }
 
+    /// The only chunk goes because its first block is damaged: the index of its
+    /// blocks must not be loaded again, or the store claims to have them.
+    #[test]
+    fn a_cut_that_leaves_no_block_leaves_no_index_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ImmutableConfig {
+            index_type: crate::config::BlockIndexType::Mmap,
+            ..ImmutableConfig::default()
+        };
+        let open = || ImmutableDB::open_for_writing_with_config(dir.path(), &config, 432_000);
+        let hashes = [Hash32::from_bytes([1; 32]), Hash32::from_bytes([2; 32])];
+        let mut db = open().unwrap();
+        for (n, hash) in (1u64..).zip(&hashes) {
+            db.append_block(n * 10, n, hash, b"a block", false).unwrap();
+        }
+        drop(db);
+        let _ = std::fs::remove_file(dir.path().join(CLEAN_MARKER));
+        let chunk = dir.path().join("00000.chunk");
+        let mut data = std::fs::read(&chunk).unwrap();
+        data[0] ^= 1;
+        std::fs::write(&chunk, data).unwrap();
+
+        let db = open().unwrap();
+        assert_eq!(db.total_blocks(), 0, "control: nothing is left");
+        for hash in &hashes {
+            assert!(!db.has_block(hash));
+        }
+    }
+
     #[test]
     fn test_open_for_writing_with_mmap_config() {
         let dir = tempfile::tempdir().unwrap();
-        create_test_chunk(dir.path(), 0, &[(b"b1", [1u8; 32], 10)]);
+        let (hash, cbor) = numbered_block(1);
+        let mut db = ImmutableDB::open_for_writing(dir.path(), 432_000).unwrap();
+        db.append_block(10, 1, &hash, &cbor, false).unwrap();
+        db.flush().unwrap();
+        drop(db);
 
         let config = ImmutableConfig {
             index_type: crate::config::BlockIndexType::Mmap,
@@ -5136,6 +5418,76 @@ mod tests {
                 }
                 assert!(db.storage_failure().borrow().is_none(), "{what}");
             }
+        }
+    }
+
+    /// An index of all blocks that cannot be read is a failed read, not an answer
+    /// that a stored block does not exist, and the next start builds it again.
+    #[test]
+    fn an_unreadable_block_index_is_not_an_answer() {
+        type Ask = fn(&ImmutableDB, &Hash32) -> bool;
+        let questions: [(&str, Ask); 4] = [
+            ("has_block", |db, h| db.has_block(h)),
+            ("get_block", |db, h| db.get_block(h).is_some()),
+            ("slot_of", |db, h| db.slot_of(h).is_ok_and(|s| s.is_some())),
+            ("has_verified_block", |db, h| {
+                db.has_verified_block(h).is_ok_and(|b| b)
+            }),
+        ];
+        let [_, mmap] = index_configs();
+        for (what, ask) in questions {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || ImmutableDB::open_for_writing_with_config(dir.path(), &mmap, 10).unwrap();
+            let mut db = open();
+            (1..=9).for_each(|n| append_numbered(&mut db, n).unwrap());
+            db.flush().unwrap();
+            drop(db);
+            let marker = dir.path().join(CLEAN_MARKER);
+            let mut db = open();
+            let hash = numbered_block(2).0;
+            assert!(ask(&db, &hash), "{what}: control");
+            assert!(marker.exists(), "{what}: control");
+
+            db.block_index.make_unreadable_for_test();
+            assert!(!ask(&db, &hash), "{what}");
+            let failure = db.storage_failure().borrow().clone().expect(what);
+            assert!(failure.reason.contains("hash_index.dat"), "{failure}");
+            assert_eq!((failure.first_slot, failure.last_slot), (5, 45), "{what}");
+            assert!(db.slot_of(&hash).is_err(), "{what}: an error, not None");
+            assert!(!marker.exists(), "{what}: the next start checks");
+            drop(db);
+
+            let db = open();
+            assert!(ask(&db, &hash), "{what}: after the next start");
+            assert!(db.storage_failure().borrow().is_none(), "{what}");
+        }
+    }
+
+    /// A block written before the database was opened again is found in the chunk
+    /// that is open, by its slot as by its hash, also once that chunk has grown.
+    #[test]
+    fn an_old_block_of_a_continued_chunk_is_found_by_its_slot() {
+        for config in index_configs() {
+            let dir = tempfile::tempdir().unwrap();
+            let open = || ImmutableDB::open_for_writing_with_config(dir.path(), &config, 100);
+            let mut db = open().unwrap();
+            (1..=3).for_each(|n| append_numbered(&mut db, n).unwrap());
+            db.flush().unwrap();
+            drop(db);
+            let mut db = open().unwrap();
+            (4..=5).for_each(|n| append_numbered(&mut db, n).unwrap());
+            for n in 1..=5 {
+                let (hash, cbor) = numbered_block(n);
+                let block = Some((n * 5, hash, cbor));
+                assert_eq!(db.get_block_at_or_after_slot(n * 5).unwrap(), block, "{n}");
+                assert_eq!(
+                    db.get_next_block_after_slot(n * 5 - 1).unwrap(),
+                    block,
+                    "{n}"
+                );
+                assert_eq!(db.slot_of(&hash).unwrap(), Some(n * 5), "{n}");
+            }
+            assert!(db.storage_failure().borrow().is_none());
         }
     }
 
