@@ -291,6 +291,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
 | `dugite_leader_checks_total` | Total VRF leader checks performed |
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |
+| `dugite_forge_slots_missed_total` | Slots that went by without a leadership check while this node was forging, because it was busy (an epoch boundary, for example) or suspended. Slots in which no check was due, because forging was off or the chain too far behind, are not counted. cardano-node's `slotsMissed` counts one more for each such gap |
 | `dugite_forge_failures_total` | Block forge attempts that failed |
 | `dugite_blocks_announced_total` | Blocks successfully announced to peers |
 | `dugite_forge_race_lost_total` | Forged blocks that lost the race to another pool |
@@ -348,6 +349,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_utxo_store_flush_last_us` | Most recent LSM flush of the UTxO store, microseconds |
 | `dugite_utxo_store_compaction_max_us` | Longest single LSM compaction of the UTxO store since start, microseconds |
 | `dugite_utxo_store_compaction_last_us` | Most recent LSM compaction of the UTxO store, microseconds |
+| `dugite_forge_check_delay_last_ms` / `dugite_forge_check_delay_max_ms` | Time from the beginning of the slot to the last leadership check, and the longest since the node started |
 | `dugite_query_state_build_last_ms` / `dugite_query_state_build_max_ms` | Duration of the last, and of the longest, build of a ledger state for local clients since the node started |
 | `dugite_query_state_locked_last_ms` / `dugite_query_state_locked_max_ms` | The part of a build in which the ledger is locked and a block has to wait |
 | `dugite_ledger_replay_duration_seconds` | Duration of last ledger replay in seconds |
@@ -428,6 +430,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 
 | Metric | Buckets (ms) | Description |
 |--------|-------------|-------------|
+| `dugite_forge_check_delay_ms` | (same as below) | Time from the beginning of a slot to its leadership check |
 | `dugite_peer_handshake_rtt_ms` | 1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000 | Peer N2N handshake round-trip time |
 | `dugite_peer_block_fetch_range_ms` | (same) | BlockFetch range request latency |
 

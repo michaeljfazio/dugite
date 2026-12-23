@@ -1834,6 +1834,8 @@ pub struct Node {
     /// same slot dozens of times and sign several distinct blocks for it with
     /// one key.
     last_leadership_slot: Option<u64>,
+    /// How late the checks are. Measured, never read for a decision.
+    check_times: forge_clock::CheckTimes,
     /// Whether the forge has said that our chain is too far behind the clock for a
     /// ledger view. Cleared once our tip is back in range.
     no_ledger_view_reported: bool,
@@ -4283,6 +4285,7 @@ impl Node {
             switching_fork,
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
+            check_times: forge_clock::CheckTimes::default(),
             no_ledger_view_reported: false,
             no_forge_era_logged: None,
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -7877,6 +7880,9 @@ impl Node {
             return Some(forge_clock::ClockStop::TaskDied);
         }
         let signal = slot_clock.slot_rx.borrow_and_update().clone();
+        if let forge_clock::SlotSignal::Slot(slot, began) = &signal {
+            self.check_times.slot_began(*slot, *began);
+        }
         let wake = signal.as_wake()?;
         self.on_clock_wake(wake)
             .await
@@ -13940,12 +13946,14 @@ impl Node {
         // is not acknowledged while this check or its block is in progress.
         let forging = self.forging.clone();
         let Some(session) = forging.begin().await else {
+            self.check_times.not_due();
             return; // forging disabled, stopped until restart, or relay-only mode
         };
         let creds = session.credentials();
         // A halted ledger is on a tip the chain has left: forging on it
         // would extend a dead fork.
         if self.ledger_halted().is_some() {
+            self.check_times.not_due();
             return;
         }
 
@@ -13977,6 +13985,7 @@ impl Node {
         let own_tip_slot = ls.tip.point.slot().map(|s| s.0);
         if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
             drop(ls);
+            self.check_times.not_due();
             if !std::mem::replace(&mut self.no_ledger_view_reported, true) {
                 error!(
                     target: "forge",
@@ -14022,6 +14031,7 @@ impl Node {
         let era = ls.era_at_slot_after_tick(current_slot);
         if era < dugite_primitives::era::Era::Babbage {
             drop(ls);
+            self.check_times.not_due();
             if self.no_forge_era_logged.replace(era) != Some(era) {
                 warn!(
                     target: "forge",
@@ -14043,6 +14053,7 @@ impl Node {
         if era.to_era_index() > ls.era.to_era_index() + 1 {
             let tip_era = ls.era;
             drop(ls);
+            self.check_times.not_due();
             if self.no_forge_era_logged.replace(tip_era) != Some(tip_era) {
                 warn!(
                     target: "forge",
@@ -14056,6 +14067,17 @@ impl Node {
             return;
         }
         let previous_leadership_slot = self.last_leadership_slot.replace(current_slot);
+        let check_time = self.check_times.check_begins(current_slot);
+        self.metrics
+            .record_leadership_check(check_time.delay, check_time.missed);
+        if check_time.missed > 0 {
+            info!(
+                target: "forge",
+                current_slot,
+                missed = check_time.missed,
+                "Slots went by without a leadership check: the node was busy",
+            );
+        }
 
         // ── Step 1: TraceStartLeadershipCheck ────────────────────────────────
         // Haskell emits this Info trace at the start of every slot tick,
@@ -14065,6 +14087,7 @@ impl Node {
             target: "forge",
             current_slot,
             pool_id = %creds.pool_id,
+            delay_ms = check_time.delay.map(|d| d.as_millis() as u64),
             "TraceStartLeadershipCheck",
         );
 
