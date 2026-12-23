@@ -1095,8 +1095,6 @@ pub(crate) struct HeaderCheckInputs {
     overlay_ctx: Option<dugite_consensus::overlay::OverlayContext>,
     /// The protocol major `ObsoleteNode` is judged against.
     pv_major: u64,
-    /// The ledger tip's slot, the forecast base for the live path.
-    tip_slot: Option<dugite_primitives::time::SlotNo>,
 }
 
 /// Flatten a `LedgerState` into the primitive [`GovernanceSnapshot`] consumed
@@ -1824,6 +1822,9 @@ pub struct Node {
     /// same slot dozens of times and sign several distinct blocks for it with
     /// one key.
     last_leadership_slot: Option<u64>,
+    /// Whether the forge has said that our chain is too far behind the clock for a
+    /// ledger view. Cleared once our tip is back in range.
+    no_ledger_view_reported: bool,
     /// The era before Babbage for which the forge has said that it makes no blocks.
     no_forge_era_logged: Option<dugite_primitives::era::Era>,
 
@@ -4249,6 +4250,7 @@ impl Node {
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
+            no_ledger_view_reported: false,
             no_forge_era_logged: None,
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -9107,6 +9109,25 @@ impl Node {
         let current_slot_for_check = wall_clock_slot
             .or_else(|| ls.tip.point.slot())
             .unwrap_or(block.slot());
+        // `ls` is the state at the block's parent, and Haskell's chain selection
+        // ticks that state to the block's slot, however far that is
+        // (`applyChainTick`, then `validateHeader` in `applyHelper`,
+        // ouroboros-consensus 5.5.0.0 `Ledger/Extended.hs`). `OutsideForecastRange`
+        // exists for a header whose parent state is not known yet: ChainSync waits
+        // then (`header_wait`), and the forge makes no block. As a verdict on a
+        // block it would condemn a valid one, so there is no forecast check here.
+        //
+        // Except for a block two or more epochs after its parent. Our nonce for it is
+        // the parent's, not the one cardano-node has
+        // (`LedgerState::epoch_nonce_for_slot_in`), so we cannot judge it, and must
+        // not adopt one that was made with that nonce. It is past the forecast range
+        // wherever an epoch has at least 3k/f slots, as on every public network.
+        let nonce_is_known = ls.epoch_of_slot(block.slot().0) <= ls.epoch.0.saturating_add(1);
+        let forecast_from = if nonce_is_known {
+            None
+        } else {
+            ls.tip.point.slot()
+        };
         // The opcert counters are the PARENT STATE's, as in Haskell (`csCounters`
         // is in the chain-dependent state that is rolled back with the ledger,
         // `Protocol/Praos.hs` L272, L489, L522-523): the engine's own map misses
@@ -9120,7 +9141,7 @@ impl Node {
             inputs.overlay_ctx.as_ref(),
             self.consensus.strict_verification(),
             Some(inputs.pv_major),
-            inputs.tip_slot,
+            forecast_from,
         ) {
             Ok(()) => {
                 self.metrics
@@ -9340,13 +9361,11 @@ impl Node {
         // and the ticked ledger view's in Praos eras; see
         // `LedgerState::envelope_protocol_major` (#1331).
         let pv_major = ls.envelope_protocol_major(&block.header);
-        let tip_slot = ls.tip.point.slot();
         Ok(Some(HeaderCheckInputs {
             header: header_with_nonce,
             issuer_info,
             overlay_ctx,
             pv_major,
-            tip_slot,
         }))
     }
 
@@ -10640,15 +10659,11 @@ impl Node {
         // applied to the ledger. Byron (BFT) headers have no Praos crypto.
         //
         // This runs HERE — after the `connects_to_tip` gate — rather than at
-        // fetch time, because header validation requires a leader-schedule
-        // forecast and the forecast horizon is only ~one stability window ahead
-        // of the ledger tip. A block that extends the tip has its predecessor as
-        // the forecast anchor (one slot back), always in range; a far-ahead
-        // pipelined block fetched out of order is NOT forecastable from the tip
-        // (OutsideForecastRange) and must wait until the chain catches up to it.
-        // Validating in-order at apply time gives correct anchoring and matches
-        // Haskell, where the header is checked against the predecessor's
-        // forecast as the chain is extended.
+        // fetch time, because it judges the header against the state at the
+        // block's parent, which the ledger is on only now. A block fetched ahead
+        // of its parent waits in the ChainDB until the chain reaches it. From the
+        // parent's state a slot in the same or the next epoch can always be judged,
+        // so there is no forecast range for it here (see `judge_peer_header`).
         if let Err(reason) = self.validate_peer_header_full(&block).await {
             // ── FutureBlock is a TRANSIENT condition, not a permanent failure ──
             //
@@ -13840,14 +13855,15 @@ impl Node {
         let tip_slot = ls.tip.point.slot().map(|s| s.0).unwrap_or(0);
         let prev_point = ls.tip.point.clone();
 
-        // ── Catch-up gate (silent) ────────────────────────────────────────────
+        // ── Catch-up gate ─────────────────────────────────────────────────────
         // Skip the leadership check entirely while the wall-clock slot is
         // outside the forecast range of our OWN tip. Haskell's forge loop leaves
         // at `TraceNoLedgerView` there (step 5 below); logging
         // TraceStartLeadershipCheck + TraceNoLedgerView every second during a
         // multi-day bulk sync is noise. No peer-reported tip takes part: a
         // peer's ChainSync `Tip` is unvalidated, and Haskell's forge loop reads
-        // none (see `should_skip_forge_for_catch_up`).
+        // none (see `should_skip_forge_for_catch_up`). The first such slot says
+        // why no block is made, once until our tip is back in range.
         let stability_window = dugite_consensus::stability_window_slots(
             self.consensus.security_param,
             self.consensus.active_slot_coeff_rational,
@@ -13855,8 +13871,20 @@ impl Node {
         let own_tip_slot = ls.tip.point.slot().map(|s| s.0);
         if should_skip_forge_for_catch_up(own_tip_slot, current_slot, stability_window) {
             drop(ls);
+            if !std::mem::replace(&mut self.no_ledger_view_reported, true) {
+                error!(
+                    target: "forge",
+                    current_slot,
+                    tip_slot,
+                    lag_slots = current_slot.saturating_sub(tip_slot),
+                    stability_window,
+                    "TraceNoLedgerView: our chain is too far behind the clock to forecast a \
+                     ledger view, so no block is forged until it catches up",
+                );
+            }
             return;
         }
+        self.no_ledger_view_reported = false;
 
         // ── Once per slot ────────────────────────────────────────────────────
         // Every forge entry passes here. Haskell runs the forge once per slot
@@ -15477,6 +15505,8 @@ mod fetch_better_chain_tests;
 mod fetch_test_net;
 #[cfg(test)]
 mod fetched_block_check_tests;
+#[cfg(test)]
+mod forecast_gap_tests;
 #[cfg(test)]
 mod forge_clock_tests;
 #[cfg(test)]

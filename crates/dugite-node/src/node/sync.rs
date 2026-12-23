@@ -3556,7 +3556,7 @@ fn classify_eager_validation_result(
         // stalls. `forecast_park_or_disconnect` has ALREADY gated this header against
         // the FRESH tip watch (`tip_rx`) at the call site, so a stale view that cannot
         // yet forecast the slot is a FALSE negative — defer to the authoritative body
-        // apply (which forecasts against the live ledger state), never disconnect.
+        // apply (which judges against the state at the parent), never disconnect.
         // Without this, a throttled view freezing ~a stability window behind the
         // applied tip eager-rejects every in-range header and disconnects all peers →
         // permanent wedge (observed live at the mainnet Babbage→Conway boundary,

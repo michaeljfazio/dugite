@@ -83,7 +83,7 @@ async fn a_peer_tip_far_ahead_does_not_stop_forging() {
 }
 
 /// A genuinely stale own tip does not forge, with no peer input at all: past
-/// the tip's forecast range Haskell leaves at `TraceNoLedgerView`. The silent
+/// the tip's forecast range Haskell leaves at `TraceNoLedgerView`. The
 /// catch-up gate stops it before the leadership check.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_own_tip_does_not_forge() {
@@ -96,6 +96,7 @@ async fn a_stale_own_tip_does_not_forge() {
 
     assert_eq!(forged, None, "no block on a stale own tip");
     assert_eq!(h.ledger_tip_point().await, before);
+    assert!(h.node.no_ledger_view_reported, "it says why, once");
     assert_eq!(
         leader_checks(&h),
         0,
@@ -110,6 +111,10 @@ async fn a_stale_own_tip_does_not_forge() {
         leader_checks(&h),
         1,
         "tip + 3k/f is inside the forecast range"
+    );
+    assert!(
+        !h.node.no_ledger_view_reported,
+        "the next time it says so again"
     );
 }
 

@@ -3325,10 +3325,10 @@ impl LedgerState {
                 extra,
             );
         }
-        // Block is more than one epoch ahead.  We cannot pre-compute the nonce
-        // because the intermediate epochs' VRF contributions are unknown.
-        // Return the current nonce; validation will fail non-fatally (or produce
-        // an informative error), and the node will retry after catching up.
+        // Block is more than one epoch ahead.  The current nonce is NOT the block's
+        // (Haskell ticks once, however many epochs lie between): a header that is
+        // checked against it can be judged wrongly, either way.  The caller must
+        // refuse such a block (dugite-node `judge_peer_header` does).
         self.consensus.epoch_nonce
     }
 
