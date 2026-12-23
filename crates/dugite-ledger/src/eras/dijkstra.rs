@@ -131,6 +131,7 @@ use super::{EraRules, RuleContext};
 use crate::state::substates::*;
 use crate::state::{BlockValidationMode, LedgerError};
 use crate::utxo_diff::UtxoDiff;
+use crate::validation::withdrawals::hex_encode;
 
 /// Stateless Dijkstra era rule strategy.
 ///
@@ -191,10 +192,10 @@ impl EraRules for DijkstraRules {
         //    and `Cardano.Ledger.Dijkstra.Scripts.AccountBalanceInterval`.
         //
         //    The check runs BEFORE any state mutation — a single failure here
-        //    aborts the whole tx without touching the UTxO set, mirroring the
-        //    Haskell `UTXO` rule's predicate-failure semantics. Unregistered
-        //    accounts are treated as having a balance of 0, matching upstream.
-        check_account_balance_intervals(tx, certs)?;
+        //    aborts the whole tx without touching the UTxO set. An account on
+        //    another network or one that is not registered is a failure of its
+        //    own (see `check_account_balance_intervals`).
+        check_account_balance_intervals(tx, certs, ctx.node_network, "")?;
 
         // 0a) Dijkstra witness predicate `MissingGuardWitness`
         //     (issue #475 Phase 3.5).
@@ -1000,7 +1001,9 @@ fn apply_sub_transactions(
             raw_witness_cbor: None,
         };
 
-        check_account_balance_intervals(&envelope, &working_certs)?;
+        // SUBENTITIES runs the same test and names its failures `Sub...`
+        // (`Rules/SubEntities.hs` L260, L328-330).
+        check_account_balance_intervals(&envelope, &working_certs, ctx.node_network, "Sub")?;
 
         // SubInvalidWitnessesUTXOW: cryptographic signature verification.
         for w in &sub.witness_set.vkey_witnesses {
@@ -2198,74 +2201,131 @@ fn check_guard_witnesses(
 }
 
 // ---------------------------------------------------------------------------
-// AccountBalanceOutOfRange predicate (Phase 3.3)
+// Account balance intervals: the ENTITIES / SUBENTITIES test
 // ---------------------------------------------------------------------------
 
-/// Verify every declared `account_balance_intervals` entry holds against the
-/// current reward-account balance state (`CertSubState::reward_accounts`).
+/// The account balance intervals of a transaction body (key 26), against the accounts as they
+/// are when the rule runs.
 ///
-/// Mirrors the Dijkstra UTXO rule predicate `AccountBalanceOutOfRange` in
-/// `Cardano.Ledger.Dijkstra.Rules.Utxo`:
+/// cardano-ledger `8af7a3a915`, `Dijkstra/Rules/Entities.hs`: ENTITIES runs
+/// `validateAccountBalanceIntervals network accounts (tx ^. bodyTxL)` (L287), and SUBENTITIES
+/// the same for a sub-transaction (`Rules/SubEntities.hs` L260). `categorizeAccountBalanceIntervals`
+/// (L462-483) puts each entry into at most ONE of three groups, asked in this order:
 ///
-///   - **Lookup**: each entry is keyed by an `AccountAddress` (raw bytes). The current
-///     account balance is read from `CertSubState::reward_accounts`, which
-///     is keyed by the typed `Hash32` form (`Credential::to_typed_hash32`).
-///     Unregistered accounts (no entry in `reward_accounts`) are treated as
-///     having a balance of 0 — matches Haskell's `validateBatchWithdrawals`
-///     handling.
+/// 1. `aaNetworkId acct /= network`: the account is on another network;
+/// 2. `lookupAccountState` finds nothing: the account is not registered;
+/// 3. the account is registered and `accountBalanceIntervalContains balance interval`
+///    (L455-460) is false: the balance is outside the interval.
 ///
-///   - **Predicate**: `lower <= balance && balance < upper`, where either
-///     bound may be absent (the absent half is unconstrained). At least one
-///     bound must be present — the decoder rejects `[null, null]` so this
-///     invariant is guaranteed when the tx came from the wire; in-memory
-///     constructions can call `AccountBalanceInterval::is_degenerate()` to
-///     pre-validate.
+/// `validateAccountBalanceIntervals` (L485-500) then fails for each group that is not empty,
+/// in the same order: `WrongNetworkInAccountBalanceIntervals`,
+/// `MissingAccountsInAccountBalanceIntervals`, `BalancesOutsideAccountBalanceIntervals`. An
+/// account that is not registered is therefore never read as a balance of 0: an interval that
+/// holds 0 does not let it pass.
 ///
-///   - **Failure mode**: returns `LedgerError::InvalidTransaction` containing
-///     the credential, observed balance and offending interval bound, so the
-///     calling block-application path can surface it through the usual
-///     `BlockTxValidationFailed` envelope.
+/// All groups are reported in one error, in that order, each with its accounts in the order of
+/// `Ord AccountAddress` (network, then script before key, then hash). `prefix` is `"Sub"` for a
+/// sub-transaction, whose failures carry that name (`SubEntities.hs` L328-330).
+///
+/// `node_network` is `None` where the caller has no network (as for the other wrong-network
+/// rules, see `RuleContext::node_network`): the network of an account is then not checked.
+///
+/// The key is the raw `AccountAddress`, which the decoder only admits well-formed (29 bytes,
+/// header `E0`/`E1`/`F0`/`F1`). A key that is not one is an in-memory construction Haskell
+/// cannot represent, and is refused first.
 fn check_account_balance_intervals(
     tx: &Transaction,
     certs: &CertSubState,
+    node_network: Option<dugite_primitives::network::NetworkId>,
+    prefix: &str,
 ) -> Result<(), LedgerError> {
-    use dugite_primitives::value::Lovelace;
+    // `Ord AccountAddress`: network, then the credential, a script before a key.
+    fn ledger_order(acct: &[u8]) -> (u8, u8, &[u8]) {
+        let header = acct[0];
+        (
+            header & 0x01,
+            if header & 0x10 != 0 { 0 } else { 1 },
+            &acct[1..],
+        )
+    }
+
+    let mut wrong_network: Vec<&[u8]> = Vec::new();
+    let mut missing: Vec<&[u8]> = Vec::new();
+    let mut outside: Vec<(
+        &[u8],
+        u64,
+        &dugite_primitives::transaction::AccountBalanceInterval,
+    )> = Vec::new();
 
     for (acct, interval) in &tx.body.account_balance_intervals {
-        // The key is the raw `AccountAddress` bytes, parsed by the one Dijkstra
-        // account reader (exactly 29 bytes, header E0/E1/F0/F1) like withdrawals
-        // and direct deposits. The decoder only admits such keys, so a failure
-        // here means an in-memory construction that Haskell cannot represent.
         let key = reward_account_bytes_to_typed_hash32(acct).ok_or_else(|| {
             LedgerError::InvalidTransaction(format!(
                 "account_balance_intervals: key is not an account address ({} bytes)",
                 acct.len()
             ))
         })?;
-        // Unregistered accounts == 0 balance, mirroring upstream's
-        // `validateBatchWithdrawals` ("Unregistered accounts are treated
-        // as having 0 balance").
-        let balance = certs
-            .reward_accounts
-            .get(&key)
-            .copied()
-            .unwrap_or(Lovelace(0));
-
-        if !interval.contains(balance) {
-            // Format the failure to make the offending pair clear at trace
-            // time. Avoid panic — UTXO predicate failures surface as
-            // ordinary `InvalidTransaction` errors per Haskell.
-            return Err(LedgerError::InvalidTransaction(format!(
-                "AccountBalanceOutOfRange: credential {} balance {} \
-                 not in interval [{:?}, {:?})",
-                key.to_hex(),
-                balance.0,
-                interval.lower.map(|c| c.0),
-                interval.upper.map(|c| c.0),
-            )));
+        // Bit 0 of the header is the network: 0 testnet, 1 mainnet.
+        if node_network.is_some_and(|network| acct[0] & 0x01 != network.to_u8()) {
+            wrong_network.push(acct);
+            continue;
+        }
+        match certs.reward_accounts.get(&key) {
+            None => missing.push(acct),
+            Some(balance) if !interval.contains(*balance) => {
+                outside.push((acct, balance.0, interval));
+            }
+            Some(_) => {}
         }
     }
-    Ok(())
+
+    if wrong_network.is_empty() && missing.is_empty() && outside.is_empty() {
+        return Ok(());
+    }
+    wrong_network.sort_by_key(|acct| ledger_order(acct));
+    missing.sort_by_key(|acct| ledger_order(acct));
+    outside.sort_by_key(|(acct, _, _)| ledger_order(acct));
+    let listed = |accounts: &[&[u8]]| {
+        accounts
+            .iter()
+            .map(|acct| hex_encode(acct))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let mut failures: Vec<String> = Vec::new();
+    if let Some(network) = node_network.filter(|_| !wrong_network.is_empty()) {
+        failures.push(format!(
+            "{prefix}WrongNetworkInAccountBalanceIntervals: expected network {}, accounts [{}]",
+            network.to_u8(),
+            listed(&wrong_network)
+        ));
+    }
+    if !missing.is_empty() {
+        failures.push(format!(
+            "{prefix}MissingAccountsInAccountBalanceIntervals: accounts [{}] are not registered",
+            listed(&missing)
+        ));
+    }
+    if !outside.is_empty() {
+        let each = outside
+            .iter()
+            .map(|(acct, balance, interval)| {
+                format!(
+                    "account {} balance {} not in interval [{:?}, {:?})",
+                    hex_encode(acct),
+                    balance,
+                    interval.lower.map(|c| c.0),
+                    interval.upper.map(|c| c.0),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        // `AccountBalanceOutOfRange` is the name this failure had before the ENTITIES rule.
+        failures.push(format!(
+            "{prefix}BalancesOutsideAccountBalanceIntervals (AccountBalanceOutOfRange): {each}"
+        ));
+    }
+    Err(LedgerError::InvalidTransaction(failures.join("; ")))
 }
 
 // ---------------------------------------------------------------------------
@@ -5059,10 +5119,10 @@ mod tests {
         /// 2. **Out-of-range balance**: same interval, balance is `250` —
         ///    `apply_valid_tx` returns `LedgerError::InvalidTransaction`
         ///    (`AccountBalanceOutOfRange`) and no UTxO state has changed.
-        /// 3. **Unregistered account**: declared interval `[1, ∞)` against a
-        ///    credential that is NOT in `reward_accounts` — treated as
-        ///    balance 0, predicate fails, tx rejected. Mirrors Haskell's
-        ///    "Unregistered accounts are treated as having 0 balance".
+        /// 3. **Unregistered account**: a credential that is NOT in
+        ///    `reward_accounts` is refused as missing, whatever the interval.
+        /// 4. **Another network**, 5. **all three failures in the reference's
+        ///    order**, 6. **registered with balance 0**.
         #[test]
         fn account_balance_intervals_predicate() {
             use super::super::*;
@@ -5351,17 +5411,24 @@ mod tests {
                 );
             }
 
-            // ── Case 3: unregistered account → treated as 0, fails ─────
-            // cred_b is NOT in reward_accounts; the interval `at_least(1)`
-            // requires >= 1, so a 0 balance triggers rejection. This pins
-            // the unregistered-account-=-balance-0 semantics.
-            {
+            // ── Case 3: an account that is not registered is MISSING ───
+            // cred_b is not in reward_accounts. The reference does not read it as a
+            // balance of 0 (`categorizeAccountBalanceIntervals`, `Rules/Entities.hs`
+            // L462-483): an interval that 0 is outside of, and one that holds 0, are both
+            // refused, as `MissingAccountsInAccountBalanceIntervals`.
+            let account_b = {
+                let mut a = vec![0xE0u8];
+                a.extend_from_slice(&[0xB2; 28]);
+                hex::encode(a)
+            };
+            for interval in [
+                AccountBalanceInterval::at_least(Lovelace(1)),
+                AccountBalanceInterval::below(Lovelace(10)),
+                AccountBalanceInterval::closed_open(Lovelace(0), Lovelace(1)),
+            ] {
                 let (mut utxo, mut certs, mut gov, mut epochs) =
                     build_state(Some(Lovelace(150)), false);
-                let parent_tx = make_parent_tx(vec![(
-                    cred_b.clone(),
-                    AccountBalanceInterval::at_least(Lovelace(1)),
-                )]);
+                let parent_tx = make_parent_tx(vec![(cred_b.clone(), interval.clone())]);
                 let err = rules
                     .apply_valid_tx(
                         &parent_tx,
@@ -5372,12 +5439,131 @@ mod tests {
                         &mut gov,
                         &mut epochs,
                     )
-                    .expect_err("unregistered cred_b is treated as 0; interval [1, ∞) excludes it");
+                    .expect_err("an account that is not registered is refused");
                 let msg = format!("{err:?}");
                 assert!(
-                    msg.contains("AccountBalanceOutOfRange"),
-                    "unregistered case: error must still surface AccountBalanceOutOfRange, got: {msg}"
+                    msg.contains("MissingAccountsInAccountBalanceIntervals")
+                        && msg.contains(&account_b),
+                    "{interval:?}: {msg}"
                 );
+                assert!(
+                    !msg.contains("BalancesOutsideAccountBalanceIntervals"),
+                    "{interval:?}: a missing account has no balance to be outside: {msg}"
+                );
+                assert!(
+                    utxo.utxo_set.lookup(&parent_in).is_some(),
+                    "{interval:?}: nothing is changed"
+                );
+            }
+
+            // ── Case 4: an account on another network ──────────────────
+            // The node is on testnet. A mainnet account (header bit 0 set) is refused as
+            // `WrongNetworkInAccountBalanceIntervals` whether or not its credential is
+            // registered and whatever its balance: the network is asked first
+            // (`aaNetworkId acct /= network`, L475).
+            let on_mainnet = |tx: &mut Transaction, index: usize| {
+                tx.body.account_balance_intervals[index].0[0] |= 0x01;
+            };
+            for (register_b, interval) in [
+                (true, AccountBalanceInterval::at_least(Lovelace(1))),
+                (true, AccountBalanceInterval::at_least(Lovelace(100))),
+                (false, AccountBalanceInterval::at_least(Lovelace(1))),
+            ] {
+                let (mut utxo, mut certs, mut gov, mut epochs) =
+                    build_state(Some(Lovelace(150)), register_b);
+                let mut parent_tx = make_parent_tx(vec![(cred_b.clone(), interval.clone())]);
+                on_mainnet(&mut parent_tx, 0);
+                let mut ctx = make_ctx();
+                ctx.node_network = Some(dugite_primitives::network::NetworkId::Testnet);
+                let err = rules
+                    .apply_valid_tx(
+                        &parent_tx,
+                        BlockValidationMode::ApplyOnly,
+                        &ctx,
+                        &mut utxo,
+                        &mut certs,
+                        &mut gov,
+                        &mut epochs,
+                    )
+                    .expect_err("an account on another network is refused");
+                let msg = format!("{err:?}");
+                assert!(
+                    msg.contains("WrongNetworkInAccountBalanceIntervals: expected network 0"),
+                    "registered {register_b}, {interval:?}: {msg}"
+                );
+                assert!(
+                    !msg.contains("MissingAccounts") && !msg.contains("BalancesOutside"),
+                    "registered {register_b}, {interval:?}: the entry is in one group only: {msg}"
+                );
+                assert!(utxo.utxo_set.lookup(&parent_in).is_some());
+            }
+
+            // ── Case 5: every group at once, in the reference's order ──
+            // Three entries: cred_a registered with 150 but the interval wants 1000 (outside),
+            // cred_b not registered (missing), a third account on mainnet (wrong network).
+            // `validateAccountBalanceIntervals` (L485-500) fails for the wrong network, then
+            // the missing accounts, then the balances.
+            {
+                let (mut utxo, mut certs, mut gov, mut epochs) =
+                    build_state(Some(Lovelace(150)), false);
+                let cred_c = Credential::VerificationKey(Hash28::from_bytes([0xC3; 28]));
+                let mut parent_tx = make_parent_tx(vec![
+                    (
+                        cred_a.clone(),
+                        AccountBalanceInterval::at_least(Lovelace(1000)),
+                    ),
+                    (
+                        cred_b.clone(),
+                        AccountBalanceInterval::at_least(Lovelace(1)),
+                    ),
+                    (cred_c, AccountBalanceInterval::at_least(Lovelace(1))),
+                ]);
+                on_mainnet(&mut parent_tx, 2);
+                let mut ctx = make_ctx();
+                ctx.node_network = Some(dugite_primitives::network::NetworkId::Testnet);
+                let err = rules
+                    .apply_valid_tx(
+                        &parent_tx,
+                        BlockValidationMode::ApplyOnly,
+                        &ctx,
+                        &mut utxo,
+                        &mut certs,
+                        &mut gov,
+                        &mut epochs,
+                    )
+                    .expect_err("all three failures");
+                let msg = format!("{err:?}");
+                let at = |name: &str| {
+                    msg.find(name)
+                        .unwrap_or_else(|| panic!("{name} is missing: {msg}"))
+                };
+                let wrong = at("WrongNetworkInAccountBalanceIntervals");
+                let missing = at("MissingAccountsInAccountBalanceIntervals");
+                let outside = at("BalancesOutsideAccountBalanceIntervals");
+                assert!(wrong < missing && missing < outside, "{msg}");
+                assert!(utxo.utxo_set.lookup(&parent_in).is_some());
+            }
+
+            // ── Case 6: a registered account with balance 0 is NOT missing ─
+            // Registered and empty is a balance of 0, which an interval may hold.
+            {
+                let (mut utxo, mut certs, mut gov, mut epochs) =
+                    build_state(Some(Lovelace(0)), false);
+                let parent_tx = make_parent_tx(vec![(
+                    cred_a.clone(),
+                    AccountBalanceInterval::below(Lovelace(1)),
+                )]);
+                rules
+                    .apply_valid_tx(
+                        &parent_tx,
+                        BlockValidationMode::ApplyOnly,
+                        &make_ctx(),
+                        &mut utxo,
+                        &mut certs,
+                        &mut gov,
+                        &mut epochs,
+                    )
+                    .expect("a registered account with nothing in it has a balance of 0");
             }
 
             // ── Bonus: multi-entry all-pass case ──────────────────────
