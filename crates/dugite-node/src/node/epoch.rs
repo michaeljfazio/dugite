@@ -54,6 +54,33 @@ pub fn first_shelley_epoch(
         })
 }
 
+/// Refuse an epoch of the Shelley hard fork whose Byron era does not fit in the slot and
+/// time arithmetic. The epoch comes from the configuration, so it can be any number.
+/// `byron_epoch_length` is 0 without a Byron genesis: then mainnet's counts.
+pub fn check_byron_span(
+    first_shelley_epoch: u64,
+    byron_epoch_length: u64,
+    byron_slot_duration_ms: u64,
+) -> anyhow::Result<()> {
+    let epoch_length = match byron_epoch_length {
+        0 => 21_600,
+        length => length,
+    };
+    first_shelley_epoch
+        .checked_mul(epoch_length)
+        .and_then(|slots| slots.checked_mul(byron_slot_duration_ms.max(1)))
+        .filter(|ms| i64::try_from(*ms).is_ok())
+        .map(|_| ())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "\"TestShelleyHardForkAtEpoch\" is {first_shelley_epoch} in the node \
+                 configuration, which is too large: with Byron epochs of {epoch_length} slots \
+                 the start of the Shelley era cannot be represented. Set it to the epoch in \
+                 which the network left Byron, or to 0 if it has no Byron era."
+            )
+        })
+}
+
 // ─── Per-network HFC era transition table ────────────────────────────────────
 
 /// Placeholder transition epoch for the preview Dijkstra HFI (PV 12).
@@ -786,6 +813,42 @@ mod tests {
                 .to_string();
             assert!(
                 error.contains("magic 999999") && error.contains("TestShelleyHardForkAtEpoch"),
+                "{error}"
+            );
+        }
+    }
+
+    /// An epoch whose Byron era does not fit is an error, and one that passes does not
+    /// overflow in the era history.
+    #[test]
+    fn a_shelley_epoch_that_is_too_large_is_an_error() {
+        use dugite_consensus::era_history::{EraHistory, EraParams};
+        for (epoch, length, slot_ms) in [(208, 21_600, 20_000), (0, 0, 20_000), (208, 0, 20_000)] {
+            check_byron_span(epoch, length, slot_ms).unwrap();
+        }
+        let largest = i64::MAX as u64 / 20_000 / 4_320;
+        check_byron_span(largest, 4_320, 20_000).unwrap();
+        let params = |epoch_size, slot_length_ms| EraParams {
+            epoch_size,
+            slot_length_ms,
+            safe_zone: 864,
+            genesis_window: 864,
+        };
+        let history =
+            EraHistory::from_genesis(params(4_320, 20_000), params(86_400, 1_000), largest);
+        assert_eq!(history.entries()[1].start.slot, largest * 4_320);
+        for (epoch, length) in [
+            (largest + 1, 4_320),
+            (u64::MAX, 4_320),
+            (u64::MAX, 0),
+            // Wraps to 0 slots without the check.
+            (1 << 63, 4_320),
+        ] {
+            let error = check_byron_span(epoch, length, 20_000)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("\"TestShelleyHardForkAtEpoch\" is {epoch}")),
                 "{error}"
             );
         }

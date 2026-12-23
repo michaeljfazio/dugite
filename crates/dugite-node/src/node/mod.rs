@@ -2500,6 +2500,24 @@ impl Node {
                     return Err(unknown);
                 }
             };
+        epoch::check_byron_span(
+            shelley_transition_epoch,
+            byron_epoch_length,
+            byron_slot_duration_ms,
+        )?;
+        if let Some((network, right)) =
+            start_era::other_epoch_than_the_network(shelley_genesis_hash, shelley_transition_epoch)
+        {
+            warn!(
+                configured = shelley_transition_epoch,
+                right,
+                "\"TestShelleyHardForkAtEpoch\" is {shelley_transition_epoch} in the node \
+                 configuration, but {network}'s Shelley era starts at epoch {right}. The node \
+                 follows the setting, as cardano-node does: epoch numbers and slot times will \
+                 be wrong and {network}'s blocks will be refused. Remove the setting or set it \
+                 to {right}."
+            );
+        }
         if let Some(ref sg) = shelley_genesis {
             refuse_injection_on_mainnet(
                 sg,
@@ -2862,6 +2880,8 @@ impl Node {
                     Err(e) if is_failed_read(&e) => {
                         return Err(refuse_import(format!("{e:#}")));
                     }
+                    // A replay from genesis would run into the same setting.
+                    Err(e) if e.is::<start_era::OtherEpochNumbers>() => return Err(e),
                     Err(e) => {
                         warn!(
                             "Failed to import Haskell ledger snapshot: {e:#}. \
@@ -3154,6 +3174,14 @@ impl Node {
                 configured_backend,
             ) {
                 Ok(state) if candidate.matches(&state.tip.point) => {
+                    // Neither used nor passed over: without it the node might replay from
+                    // genesis, and the setting may be the wrong one of the two.
+                    start_era::check_snapshot(
+                        &candidate.path,
+                        state.shelley_transition_epoch,
+                        shelley_transition_epoch,
+                        shelley_genesis_hash,
+                    )?;
                     // With the store wiped, the snapshot must bring its UTxOs.
                     let Ok(mut state) = Self::kept_snapshot_carries_utxos(
                         &candidate.path,
@@ -12450,6 +12478,19 @@ impl Node {
 
         let mut state =
             Self::ledger_state_from_decoded_haskell_snapshot(&hs, protocol_params, genesis_config)?;
+        // The epoch in it is the chain's own. Another one by the configuration means that
+        // the Shelley era does not start where the configuration says.
+        let configured = state.epoch_of_slot(hs.tip_slot.0);
+        if configured != hs.epoch.0 {
+            return Err(start_era::OtherEpochNumbers {
+                snapshot: snapshot_dir.to_path_buf(),
+                slot: hs.tip_slot.0,
+                epoch: hs.epoch.0,
+                configured,
+                first_shelley_epoch: genesis_config.shelley_transition_epoch,
+            }
+            .into());
+        }
         dugite_storage::progress::mark();
 
         // ── Load UTxOs from MemPack tables blob ──────────────────────────

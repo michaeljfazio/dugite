@@ -130,3 +130,83 @@ pub(crate) fn check(
          \"Testing\" in it.) If the database is of another network, correct its path instead."
     )
 }
+
+/// The public network of this Shelley genesis and the epoch its Shelley era starts in. By
+/// the genesis and not by the magic, which a private network may share.
+fn public_network(shelley_genesis: Option<Hash32>) -> Option<(&'static str, u64)> {
+    let hash = shelley_genesis?.to_hex();
+    let (name, _, _) = PUBLIC_NETWORKS.iter().find(|(_, h, _)| *h == hash)?;
+    let magic = match *name {
+        "mainnet" => 764_824_073,
+        "preprod" => 1,
+        _ => 2,
+    };
+    let right = super::epoch::shelley_transition_epoch_for_magic(magic)?;
+    Some((*name, right))
+}
+
+/// The public network of this Shelley genesis and the epoch its Shelley era starts in, if
+/// that is not `configured`.
+pub(crate) fn other_epoch_than_the_network(
+    shelley_genesis: Option<Hash32>,
+    configured: u64,
+) -> Option<(&'static str, u64)> {
+    public_network(shelley_genesis).filter(|(_, right)| *right != configured)
+}
+
+/// Refuse a ledger snapshot that was made with the Shelley era starting in another epoch
+/// (`stored`) than the configuration gives. Its epoch number could be corrected, but not its
+/// stake snapshots, nonces, rewards and era starts, which are those of the old numbering.
+/// Which of the two is right is said for a public network only.
+pub(crate) fn check_snapshot(
+    snapshot: &Path,
+    stored: u64,
+    configured: u64,
+    shelley_genesis: Option<Hash32>,
+) -> anyhow::Result<()> {
+    if stored == configured {
+        return Ok(());
+    }
+    let correct = format!(
+        "correct \"TestShelleyHardForkAtEpoch\" in the node configuration to {stored} and \
+         start again"
+    );
+    let replay = "move every file whose name starts with `ledger-snapshot` out of the database \
+                  folder and start again: the ledger is then replayed from genesis over the \
+                  stored blocks, and nothing is downloaded again";
+    let known = public_network(shelley_genesis).map(|(_, right)| right);
+    let advice = if known == Some(stored) {
+        format!("{stored} is right for this network: {correct} (or remove the setting).")
+    } else if known == Some(configured) {
+        format!("{configured} is right for this network: {replay}.")
+    } else {
+        format!("If {stored} is right, {correct}. If {configured} is right, {replay}.")
+    };
+    bail!(
+        "The start stops: the ledger snapshot {} was made with the Shelley era starting at \
+         epoch {stored}, and by the node configuration it starts at epoch {configured}. All \
+         epoch numbers in the snapshot follow from that, so it is not used. The UTxO store was \
+         not wiped. {advice}",
+        snapshot.display()
+    )
+}
+
+/// The ledger state of a Mithril import is in another epoch than the configuration gives
+/// its tip.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "The start stops: the ledger state of the Mithril import in {} is in epoch {epoch} at slot \
+     {slot}, and by the node configuration that slot is in epoch {configured}. The Shelley era \
+     does not start at epoch {first_shelley_epoch} on this chain, or the Byron and Shelley \
+     genesis files are not those of this chain. Correct \"TestShelleyHardForkAtEpoch\" in the \
+     node configuration (mainnet and preprod need none) and start again. The UTxO store was \
+     not wiped.",
+    .snapshot.display()
+)]
+pub(crate) struct OtherEpochNumbers {
+    pub(crate) snapshot: std::path::PathBuf,
+    pub(crate) slot: u64,
+    pub(crate) epoch: u64,
+    pub(crate) configured: u64,
+    pub(crate) first_shelley_epoch: u64,
+}

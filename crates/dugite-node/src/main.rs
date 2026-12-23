@@ -753,6 +753,11 @@ fn dump_snapshot_ledger(
     // As `Node::new`, here and below: no dump of a ledger that no node builds.
     let shelley_transition_epoch =
         node::epoch::first_shelley_epoch(network_magic, &node_config.hard_fork_triggers())?;
+    node::epoch::check_byron_span(
+        shelley_transition_epoch,
+        byron_epoch_length,
+        byron_slot_duration_ms,
+    )?;
     if let Some(sg) = shelley_genesis_opt.as_ref() {
         node::refuse_injection_on_mainnet(
             sg,
