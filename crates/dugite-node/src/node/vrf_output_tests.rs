@@ -117,9 +117,8 @@ pub(super) async fn signed_block(
     edit(&mut header);
 
     let body = dugite_serialization::encode_header_body_for_kes(&header);
-    let (signature, period) =
-        dugite_crypto::kes::kes_sign_bytes(&h.creds.kes_skey, &body).expect("kes");
-    assert_eq!(period, 0, "the harness slots are all in KES period 0");
+    // The harness slots are all in KES period 0.
+    let signature = h.creds.kes_skey.sign(0, &body).expect("kes");
 
     let mut out = vec![0x82, tag, 0x81 + segments.len() as u8, 0x82];
     out.extend(body);

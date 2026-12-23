@@ -55,7 +55,7 @@ fn synthetic_credentials() -> BlockProducerCredentials {
         vrf_skey: *vrf_kp.secret_key(),
         vrf_vkey: vrf_kp.public_key,
         cold_vkey,
-        kes_skey: kes_sk,
+        kes_skey: dugite_crypto::kes::KesHotKey::new(kes_sk),
         kes_vkey: kes_pk.to_vec(),
         opcert_sequence: 0,
         opcert_kes_period: 0,
