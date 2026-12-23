@@ -1019,7 +1019,7 @@ async fn a_peer_whose_chain_ends_long_ago_is_not_synced_from() {
         (Some(age + 3_600), false),
         (Some(3_600), true),
     ] {
-        let (mut lc, mut failures) = manager(&h, tip.0).await;
+        let mut lc = manager(&h, tip.0).await;
         lc.historicity_cutoff_secs = cutoff;
         let genesis = start_governor(&h, &mut lc).await;
         let addr: SocketAddr = "127.0.0.1:39851".parse().unwrap();
@@ -1032,50 +1032,74 @@ async fn a_peer_whose_chain_ends_long_ago_is_not_synced_from() {
         })
         .await;
         assert_eq!(task.is_finished(), ends, "cutoff {cutoff:?}");
-        assert_eq!(failures.try_recv().is_ok(), ends, "cutoff {cutoff:?}");
         cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let outcome = outcome.expect("it ends when asked").expect("no panic");
+        let failed = matches!(outcome, ClientProtocolOutcome::Failed(_));
+        assert_eq!(failed, ends, "cutoff {cutoff:?}: {outcome:?}");
         server.abort();
         genesis.task.abort();
     }
 }
 
-/// A peer can roll back to any slot, also one whose time no clock can show, and say
-/// then that it has no more. That does not make our task panic.
+/// A peer can roll back to any slot, also one whose time no clock can show. That is no
+/// point of its chain, which ends the session (`RolledBackPastIntersection`) before the
+/// age of any header is asked for (`attemptRollback` comes first, `Client.hs`
+/// L1549-1591). On its chain the rewound header is too old here.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rollback_to_a_slot_without_a_time_does_not_panic() {
+async fn a_rollback_off_the_chain_is_refused_before_its_age_is_judged() {
     let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
     let tip = late_tip(&mut h).await;
+    let (_, _, header) = honest_chain(&h, tip).await.0.remove(0);
+    let (intersection, tip_hash) = (*tip.1.as_bytes(), *tip.1.as_bytes());
     let back_to = |slot: u64, hash: [u8; 32]| ChainSyncMessage::MsgRollBackward {
         point: dugite_network::codec::Point::Specific(slot, hash),
         tip_slot: tip.0,
-        tip_hash: *tip.1.as_bytes(),
+        tip_hash,
         tip_block_number: 1,
     };
-    for slot in [10_000_000_000_000, u64::MAX] {
-        let (mut lc, mut failures) = manager(&h, tip.0).await;
+    let past = super::super::sync::ChainSyncClientResult::RolledBackPastIntersection;
+    for (slot, hash, off_chain) in [
+        (10_000_000_000_000, [7; 32], true),
+        (u64::MAX, [7; 32], true),
+        (tip.0, [7; 32], true),
+        (tip.0, intersection, false),
+    ] {
+        let mut lc = manager(&h, tip.0).await;
         lc.historicity_cutoff_secs = Some(3_600);
         let genesis = start_governor(&h, &mut lc).await;
         let addr: SocketAddr = "127.0.0.1:39881".parse().unwrap();
-        let registry = lc.peer_registry.clone();
-        let replies = vec![
-            back_to(tip.0, *tip.1.as_bytes()),
-            back_to(slot, [7; 32]),
+        let mut replies = vec![
+            back_to(tip.0, intersection),
+            ChainSyncMessage::MsgRollForward {
+                header: header.clone(),
+                tip_slot: tip.0,
+                tip_hash,
+                tip_block_number: 1,
+            },
+            back_to(slot, hash),
             ChainSyncMessage::MsgAwaitReply,
         ];
-        let (server, task, cancel) = connect(&mut lc, addr, |egress, ingress| {
+        // For the requests that are out when the session ends.
+        replies.extend((0..1_000).map(|_| back_to(tip.0, intersection)));
+        let (server, task, _cancel) = connect(&mut lc, addr, |egress, ingress| {
             answer(egress, ingress, tip, replies)
         });
-        let mut state = None;
-        eventually("the answer to the last request", || {
-            state = registry.get(&addr).or(state.take());
-            task.is_finished() || state.as_ref().is_some_and(|p| p.is_idling())
-        })
-        .await;
-        assert!(!task.is_finished(), "slot {slot}: {:?}", task.await);
-        assert!(failures.try_recv().is_err(), "slot {slot}");
-        cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(20), task).await;
+        let outcome = outcome.expect("the session ends").expect("no panic");
+        let case = format!("slot {slot}: {outcome:?}");
+        assert_eq!(
+            lc.metrics.chainsync_sessions_ended(past),
+            u64::from(off_chain),
+            "{case}"
+        );
+        match outcome {
+            ClientProtocolOutcome::Ended => assert!(off_chain, "{case}"),
+            ClientProtocolOutcome::Failed(why) => assert!(
+                !off_chain && why.contains("historical MsgRollBackward"),
+                "{case}"
+            ),
+        }
         server.abort();
         genesis.task.abort();
     }
@@ -1103,7 +1127,7 @@ fn a_header_nobody_could_check_does_not_go_on() {
 }
 
 async fn nobody_could_check(h: &Harness, tip: (u64, Hash32), headers: Served) {
-    let (mut lc, mut failures) = manager(h, tip.0).await;
+    let mut lc = manager(h, tip.0).await;
     let permits = h.node.header_shadow.permits();
     let all = u32::try_from(permits.available_permits()).unwrap();
     let _held = permits.acquire_many_owned(all).await.unwrap();
@@ -1111,14 +1135,14 @@ async fn nobody_could_check(h: &Harness, tip: (u64, Hash32), headers: Served) {
     let addr: SocketAddr = "127.0.0.1:39861".parse().unwrap();
     let start_at = tokio::time::Instant::now();
     let (server, task, _cancel) = start(&mut lc, addr, tip, headers);
-    task.await.unwrap();
+    let outcome = task.await.unwrap();
     assert!(start_at.elapsed() >= super::super::header_wait::OWN_CHAIN_STALL);
-    let ended = failures.try_recv().expect("the session ended").1;
-    let stalled = super::super::sync::ChainSyncClientResult::OwnChainStalled;
     assert!(
-        matches!(ended, PeerFailureKind::Ended(r) if r == stalled),
-        "the peer is not blamed: {ended:?}"
+        matches!(outcome, ClientProtocolOutcome::Ended),
+        "the peer is not blamed: {outcome:?}"
     );
+    let stalled = super::super::sync::ChainSyncClientResult::OwnChainStalled;
+    assert_eq!(lc.metrics.chainsync_sessions_ended(stalled), 1);
     let m = &h.node.metrics;
     let read = |n: &std::sync::atomic::AtomicU64| n.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(read(&m.header_check_unmeasured_unfinished_total), 1);
@@ -1140,7 +1164,7 @@ async fn an_honest_peer_outlasts_our_own_epoch_change() {
     let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
     let tip = late_tip(&mut h).await;
     let headers = honest_chain(&h, tip).await.0;
-    let (mut lc, mut failures) = manager(&h, tip.0).await;
+    let mut lc = manager(&h, tip.0).await;
     let genesis = start_governor(&h, &mut lc).await;
     let ledger = h.node.ledger_state.clone().write_owned().await;
     let store = h.node.chain_db.clone().write_owned().await;
@@ -1149,7 +1173,7 @@ async fn an_honest_peer_outlasts_our_own_epoch_change() {
     let registry = lc.peer_registry.clone();
     let (server, task, cancel) = start(&mut lc, addr, tip, headers.clone());
     tokio::time::sleep(Duration::from_secs(5)).await;
-    assert!(!task.is_finished() && failures.try_recv().is_err());
+    assert!(!task.is_finished());
     drop((ledger, store));
     eventually("the whole chain is taken in", || {
         registry
@@ -1157,7 +1181,7 @@ async fn an_honest_peer_outlasts_our_own_epoch_change() {
             .is_some_and(|p| p.fragment_snapshot().len() == headers.len())
     })
     .await;
-    assert!(failures.try_recv().is_err(), "the peer is not blamed");
+    assert!(!task.is_finished(), "the peer is not blamed");
     let refused = &h.node.metrics.header_check_refused_total;
     assert_eq!(refused.load(std::sync::atomic::Ordering::Relaxed), 0);
     cancel.cancel();
