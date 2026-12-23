@@ -4242,7 +4242,7 @@ pub(crate) enum ChainSyncClientResult {
 
 impl ChainSyncClientResult {
     /// Each of them, in the order of the variants, with its `reason` in the metrics.
-    pub(crate) const ALL: [(Self, &'static str); 4] = [
+    pub(crate) const ALL: [(Self, &'static str); 5] = [
         (Self::AskedToTerminate, "asked_to_terminate"),
         (Self::ForkTooDeep, "fork_too_deep"),
         (Self::NoMoreIntersection, "no_more_intersection"),
@@ -4250,6 +4250,7 @@ impl ChainSyncClientResult {
             Self::RolledBackPastIntersection,
             "rolled_back_past_intersection",
         ),
+        (Self::OwnChainStalled, "own_chain_stalled"),
     ];
 
     /// How long the peer is not promoted again: ouroboros-consensus 5.5.0.0
