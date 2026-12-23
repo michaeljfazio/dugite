@@ -11,8 +11,8 @@ use dugite_primitives::transaction::TransactionInput;
 use super::empty_topology_tests::{counted_clock, with_hang_guard};
 use super::era_tag_tests::{build_node, close_node, Harness};
 use super::utxo_pairing_tests::{
-    assert_recovered, crash_n_ahead, crash_n_ahead_with, deliver_tx, key, lsm, out,
-    restart_and_replay, sorted_utxo, spend, Variant,
+    assert_recovered, crash_n_ahead, crash_n_ahead_as, deliver_tx, key, lsm, out,
+    restart_and_replay, sorted_utxo, spend, Kill, Variant,
 };
 
 const PV: u64 = 10;
@@ -487,7 +487,22 @@ async fn a_failure_in_the_size_probe_names_the_remedy() {
 /// not in the way: the node starts at the snapshot and catches up from there.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_a_crash_left_in_the_live_store_does_not_stop_the_start() {
-    let mut crash = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    what_a_crash_left_is_thrown_away(Kill::default(), &[false, true]).await;
+}
+
+/// The same for a store without a log, which can only leave runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_a_crash_left_without_a_log_does_not_stop_the_start() {
+    let kill = Kill {
+        log: false,
+        flushed_after: Some(2),
+    };
+    what_a_crash_left_is_thrown_away(kill, &[true]).await;
+}
+
+async fn what_a_crash_left_is_thrown_away(kill: Kill, in_runs: &[bool]) {
+    let none = dugite_primitives::transaction::OutputDatum::None;
+    let mut crash = crash_n_ahead_as(lsm(), 3, Variant::Paired, none, kill).await;
     let sound = copy_of(crash.image.path());
     let node = build_node(sound.path(), lsm());
     let tip = node.ledger_state.read().await.tip.point.clone();
@@ -498,7 +513,7 @@ async fn what_a_crash_left_in_the_live_store_does_not_stop_the_start() {
 
     let (key, garbage) = undecodable();
     let image = copy_of(crash.image.path());
-    for in_a_run in [false, true] {
+    for &in_a_run in in_runs {
         crash.image = copy_of(image.path());
         {
             let mut tree = store_of(crash.image.path());
@@ -528,11 +543,25 @@ async fn what_a_crash_left_in_the_live_store_does_not_stop_the_start() {
 /// and every later start failed on it.)
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kill_after_a_block_with_a_large_output_does_not_stop_the_start() {
+    a_kill_after_a_large_output(Kill::default()).await;
+}
+
+/// The same for a store without a log, with the output in a run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_after_a_large_output_without_a_log_does_not_stop_the_start() {
+    let kill = Kill {
+        log: false,
+        flushed_after: Some(3),
+    };
+    a_kill_after_a_large_output(kill).await;
+}
+
+async fn a_kill_after_a_large_output(kill: Kill) {
     use dugite_primitives::transaction::{OutputDatum, PlutusData};
     let data = PlutusData::List(vec![PlutusData::List(vec![]); 5_500]);
     let raw_cbor = Some(dugite_serialization::encode_plutus_data(&data));
     let datum = OutputDatum::InlineDatum { data, raw_cbor };
-    let crash = crash_n_ahead_with(lsm(), 3, Variant::Paired, datum.clone()).await;
+    let crash = crash_n_ahead_as(lsm(), 3, Variant::Paired, datum.clone(), kill).await;
     let mut utxo = crash.live_utxo.iter();
     let (created, _) = utxo
         .find(|(_, o)| o.datum == datum)
@@ -543,13 +572,13 @@ async fn a_kill_after_a_block_with_a_large_output_does_not_stop_the_start() {
     let left = store_of(opened.path());
     let mut key = created.transaction_id.as_bytes().to_vec();
     key.extend(created.index.to_be_bytes());
-    let stored = left.get(&key.into()).unwrap().expect("in the log");
+    let stored = left.get(&key.into()).unwrap().expect("in the store");
     drop(left);
 
     let outcome = restart_and_replay(&crash).await;
     assert_recovered(&crash, &outcome);
     println!("the output takes {} bytes in the store", stored.len());
-    assert!(stored.len() >= 65_536, "{} bytes in the log", stored.len());
+    assert!(stored.len() >= 65_536, "{} bytes", stored.len());
 }
 
 const STUCK_CHILD: &str = "DUGITE_TEST_STUCK_CHILD";

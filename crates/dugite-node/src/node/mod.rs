@@ -17414,8 +17414,9 @@ mod tests {
             for (input, output) in &utxos {
                 store.insert(input.clone(), output.clone());
             }
+            store.save_snapshot("import").unwrap();
         }
-        let mut store = UtxoStore::open(&path).unwrap();
+        let mut store = UtxoStore::open_from_snapshot(&path, "import").unwrap();
         store.count_entries();
         let mut on_disk = UtxoSet::new();
         on_disk.attach_store(store);
