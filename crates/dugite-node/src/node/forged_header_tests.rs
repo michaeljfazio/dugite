@@ -219,6 +219,34 @@ async fn serve(
     }
 }
 
+/// A server that finds the intersection at `tip` and then answers one request after
+/// another with `replies`, and the rest with nothing.
+async fn answer(
+    mut egress_rx: mpsc::Receiver<(u16, Direction, Bytes)>,
+    ingress_tx: mpsc::Sender<Bytes>,
+    tip: (u64, Hash32),
+    replies: Vec<ChainSyncMessage>,
+) {
+    let mut replies = replies.into_iter();
+    while let Some((_, _, data)) = egress_rx.recv().await {
+        let reply = match cs_decode(&data) {
+            Ok(ChainSyncMessage::MsgFindIntersect(_)) => {
+                Some(ChainSyncMessage::MsgIntersectFound {
+                    point: dugite_network::codec::Point::Specific(tip.0, *tip.1.as_bytes()),
+                    tip_slot: tip.0,
+                    tip_hash: *tip.1.as_bytes(),
+                    tip_block_number: 1,
+                })
+            }
+            Ok(ChainSyncMessage::MsgRequestNext) => replies.next(),
+            _ => None,
+        };
+        if let Some(reply) = reply {
+            let _ = ingress_tx.send(Bytes::from(cs_encode(&reply))).await;
+        }
+    }
+}
+
 type Session = (
     tokio::task::JoinHandle<()>,
     tokio::task::JoinHandle<ClientProtocolOutcome>,
@@ -243,6 +271,17 @@ fn start_paced(
     headers: Served,
     pace: Arc<tokio::sync::Semaphore>,
 ) -> Session {
+    connect(lc, addr, |egress, ingress| {
+        serve(egress, ingress, tip, headers, pace)
+    })
+}
+
+/// Connect to `server`, which gets what we send and a sender for what it answers.
+fn connect<F: std::future::Future<Output = ()> + Send + 'static>(
+    lc: &mut ConnectionLifecycleManager,
+    addr: SocketAddr,
+    server: impl FnOnce(mpsc::Receiver<(u16, Direction, Bytes)>, mpsc::Sender<Bytes>) -> F,
+) -> Session {
     let (egress_tx, egress_rx) = mpsc::channel(1024);
     let (ingress_tx, ingress_rx) = mpsc::channel(1024);
     let channel = MuxChannel::new(
@@ -253,7 +292,7 @@ fn start_paced(
         64 * 1024,
         Arc::new(AtomicUsize::new(0)),
     );
-    let server = tokio::spawn(serve(egress_rx, ingress_tx, tip, headers, pace));
+    let server = tokio::spawn(server(egress_rx, ingress_tx));
     let cancel = CancellationToken::new();
     let task = tokio::spawn(lc.make_chainsync_task(addr)(channel, cancel.clone()));
     (server, task, cancel)
@@ -994,6 +1033,47 @@ async fn a_peer_whose_chain_ends_long_ago_is_not_synced_from() {
         .await;
         assert_eq!(task.is_finished(), ends, "cutoff {cutoff:?}");
         assert_eq!(failures.try_recv().is_ok(), ends, "cutoff {cutoff:?}");
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        server.abort();
+        genesis.task.abort();
+    }
+}
+
+/// A peer can roll back to any slot, also one whose time no clock can show, and say
+/// then that it has no more. That does not make our task panic.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_to_a_slot_without_a_time_does_not_panic() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    let tip = late_tip(&mut h).await;
+    let back_to = |slot: u64, hash: [u8; 32]| ChainSyncMessage::MsgRollBackward {
+        point: dugite_network::codec::Point::Specific(slot, hash),
+        tip_slot: tip.0,
+        tip_hash: *tip.1.as_bytes(),
+        tip_block_number: 1,
+    };
+    for slot in [10_000_000_000_000, u64::MAX] {
+        let (mut lc, mut failures) = manager(&h, tip.0).await;
+        lc.historicity_cutoff_secs = Some(3_600);
+        let genesis = start_governor(&h, &mut lc).await;
+        let addr: SocketAddr = "127.0.0.1:39881".parse().unwrap();
+        let registry = lc.peer_registry.clone();
+        let replies = vec![
+            back_to(tip.0, *tip.1.as_bytes()),
+            back_to(slot, [7; 32]),
+            ChainSyncMessage::MsgAwaitReply,
+        ];
+        let (server, task, cancel) = connect(&mut lc, addr, |egress, ingress| {
+            answer(egress, ingress, tip, replies)
+        });
+        let mut state = None;
+        eventually("the answer to the last request", || {
+            state = registry.get(&addr).or(state.take());
+            task.is_finished() || state.as_ref().is_some_and(|p| p.is_idling())
+        })
+        .await;
+        assert!(!task.is_finished(), "slot {slot}: {:?}", task.await);
+        assert!(failures.try_recv().is_err(), "slot {slot}");
         cancel.cancel();
         let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
         server.abort();

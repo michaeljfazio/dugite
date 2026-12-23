@@ -133,12 +133,7 @@ impl Summary {
         let into_era = u128::from(slot.0 - entry.start.slot)
             * u128::from(entry.params.slot_length_ms)
             * 1_000_000_000;
-        let nanos = (entry.start.time_pico + into_era) / 1_000;
-        // An unbounded era holds slots whose time no clock can show.
-        let secs = i64::try_from(nanos / 1_000_000_000).map_err(|_| past())?;
-        chrono::Duration::new(secs, (nanos % 1_000_000_000) as u32)
-            .and_then(|d| system_start.utc_time.checked_add_signed(d))
-            .ok_or_else(past)
+        pico_to_utc(entry.start.time_pico + into_era, system_start).ok_or_else(past)
     }
 }
 
@@ -479,8 +474,8 @@ impl EraHistory {
 
     /// Convert an absolute slot number to wall-clock time.
     ///
-    /// Returns the time as picoseconds relative to system start, plus the
-    /// `SystemStart` offset to get the absolute UTC time.
+    /// `Err` for a slot no era holds, and for one whose time no clock can show: the
+    /// last era has no end here.
     pub fn slot_to_wallclock(
         &self,
         slot: SlotNo,
@@ -492,7 +487,9 @@ impl EraHistory {
             slots_into_era as u128 * entry.params.slot_length_ms as u128 * 1_000_000_000;
         let relative_pico = entry.start.time_pico + time_delta_pico;
 
-        Ok(pico_to_utc(relative_pico, system_start))
+        pico_to_utc(relative_pico, system_start).ok_or_else(|| PastHorizonError {
+            msg: format!("the time of slot {} is out of range", slot.0),
+        })
     }
 
     /// Convert a wall-clock time to an absolute slot number.
@@ -836,15 +833,16 @@ pub struct EraBoundExport {
 // Helper: convert picoseconds from system start to UTC time
 // ---------------------------------------------------------------------------
 
-fn pico_to_utc(relative_pico: u128, system_start: &SystemStart) -> chrono::DateTime<chrono::Utc> {
-    // Split into whole seconds + sub-second nanoseconds.
-    let pico_per_sec: u128 = 1_000_000_000_000;
-    let total_secs = (relative_pico / pico_per_sec) as i64;
-    let remaining_pico = relative_pico % pico_per_sec;
-    let remaining_nanos = (remaining_pico / 1_000) as i64; // pico → nano
-    system_start.utc_time
-        + chrono::Duration::seconds(total_secs)
-        + chrono::Duration::nanoseconds(remaining_nanos)
+/// `None` when the time is out of the range of `DateTime`. A slot can come from a
+/// peer, so this must not panic.
+fn pico_to_utc(
+    relative_pico: u128,
+    system_start: &SystemStart,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let nanos = relative_pico / 1_000;
+    let secs = i64::try_from(nanos / 1_000_000_000).ok()?;
+    let since_start = chrono::Duration::new(secs, (nanos % 1_000_000_000) as u32)?;
+    system_start.utc_time.checked_add_signed(since_start)
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,6 +1049,32 @@ mod tests {
         // Slot 0: exactly at system start
         let time = eh.slot_to_wallclock(SlotNo(0), &system_start).unwrap();
         assert_eq!(time, system_start.utc_time);
+    }
+
+    /// The last era has no end, so it holds slots whose time no clock can show. Such a
+    /// slot is an error, not a panic and not a time before the start.
+    #[test]
+    fn a_slot_whose_time_is_out_of_range_has_none() {
+        let params = |slot_length_ms| EraParams {
+            epoch_size: 100,
+            slot_length_ms,
+            safe_zone: 40,
+            genesis_window: 40,
+        };
+        let eh = EraHistory::from_genesis(params(20_000), params(1_000), 1);
+        let start = SystemStart {
+            utc_time: chrono::DateTime::from_timestamp(1_000_000, 0).unwrap(),
+        };
+        // From second 2000 on a slot lasts a second.
+        let last = (chrono::DateTime::<chrono::Utc>::MAX_UTC - start.utc_time).num_seconds();
+        let last = u64::try_from(last).unwrap() - 2_000 + 100;
+        assert!(eh.slot_to_wallclock(SlotNo(last), &start).is_ok());
+        for slot in [last + 1, 10_000_000_000_000, 1 << 63, u64::MAX] {
+            assert!(
+                eh.slot_to_wallclock(SlotNo(slot), &start).is_err(),
+                "slot {slot}"
+            );
+        }
     }
 
     #[test]

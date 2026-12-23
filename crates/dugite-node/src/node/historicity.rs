@@ -55,8 +55,8 @@ impl Check {
 /// `judgeRollback` (L203-223): the age of the header at `judged` when the message
 /// arrived. Origin counts as slot 0 (`HeaderStateWithTime`).
 ///
-/// The slot's time is that of its own era, so a Byron slot counts 20 s. One past the
-/// horizon has no time and is not old.
+/// The slot's time is that of its own era, so a Byron slot counts 20 s. One with a time
+/// that no clock can show is not old: a peer can roll back to any slot it likes.
 pub(crate) async fn judge(
     times: &SlotTimes,
     cutoff: Duration,
@@ -99,6 +99,15 @@ mod tests {
             system_start: SystemStart {
                 utc_time: DateTime::from_timestamp(1_000_000, 0).unwrap(),
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_slot_whose_time_is_out_of_range_is_not_old() {
+        for slot in [10_000_000_000_000, 1 << 63, u64::MAX] {
+            let judged = Point::Specific(SlotNo(slot), Hash32::from_bytes([1; 32]));
+            let verdict = judge(&times(), Duration::zero(), &judged, Utc::now()).await;
+            assert_eq!(verdict, Ok(()), "slot {slot}");
         }
     }
 
