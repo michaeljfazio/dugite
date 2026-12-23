@@ -4183,6 +4183,17 @@ pub(crate) enum ChainSyncClientResult {
 }
 
 impl ChainSyncClientResult {
+    /// Each of them, in the order of the variants, with its `reason` in the metrics.
+    pub(crate) const ALL: [(Self, &'static str); 4] = [
+        (Self::AskedToTerminate, "asked_to_terminate"),
+        (Self::ForkTooDeep, "fork_too_deep"),
+        (Self::NoMoreIntersection, "no_more_intersection"),
+        (
+            Self::RolledBackPastIntersection,
+            "rolled_back_past_intersection",
+        ),
+    ];
+
     /// How long the peer is not promoted again: ouroboros-consensus 5.5.0.0
     /// `Node/ExitPolicy.hs` L25-37.
     pub(crate) fn repromote_delay(self) -> std::time::Duration {
@@ -4356,6 +4367,17 @@ pub(crate) async fn drain_pipeline_and_terminate(
     Ok(discarded)
 }
 
+/// The server's answer to `MsgFindIntersect`.
+#[derive(Debug)]
+pub(crate) enum IntersectReply {
+    Found(CodecPoint),
+    /// With the peer's tip.
+    NotFound {
+        tip_slot: u64,
+        tip_block_number: u64,
+    },
+}
+
 /// Read the reply to a `MsgFindIntersect` we just sent (the server is in
 /// `StIntersect`), tolerating a bounded number of STALE next-phase responses.
 ///
@@ -4377,7 +4399,7 @@ pub(crate) async fn read_intersect_reply(
     peer_addr: SocketAddr,
     max_stale_discard: u32,
     metrics: &crate::metrics::NodeMetrics,
-) -> Result<Option<CodecPoint>, anyhow::Error> {
+) -> Result<IntersectReply, anyhow::Error> {
     let answer = read_intersect_answer(channel, peer_addr, max_stale_discard, metrics);
     within_intersect_limit(peer_addr, answer).await
 }
@@ -4401,7 +4423,7 @@ async fn read_intersect_answer(
     peer_addr: SocketAddr,
     max_stale_discard: u32,
     metrics: &crate::metrics::NodeMetrics,
-) -> Result<Option<CodecPoint>, anyhow::Error> {
+) -> Result<IntersectReply, anyhow::Error> {
     let mut discarded: u32 = 0;
     loop {
         let response = channel
@@ -4439,7 +4461,7 @@ async fn read_intersect_answer(
                     tip_block_number,
                     "ChainSync intersection found",
                 );
-                return Ok(Some(point));
+                return Ok(IntersectReply::Found(point));
             }
             ChainSyncMessage::MsgIntersectNotFound {
                 tip_slot,
@@ -4462,7 +4484,10 @@ async fn read_intersect_answer(
                 );
                 // NotFound carries the peer's tip too (display only).
                 metrics.record_advertised_peer_tip(tip_slot);
-                return Ok(None);
+                return Ok(IntersectReply::NotFound {
+                    tip_slot,
+                    tip_block_number,
+                });
             }
             other => match classify_intersect_response(&other) {
                 IntersectOutcome::StaleNextPhase => {
@@ -4780,6 +4805,28 @@ struct Intersection {
     ours: Vec<CodecPoint>,
 }
 
+/// Tell the operator that we stop following a peer whose chain is not ours. One such
+/// peer means little. If it is all of them, the tips show whether we are ahead of them
+/// or on the wrong chain. The node goes on, as cardano-node does: what a peer sends
+/// proves nothing about our chain.
+fn warn_of_another_chain(
+    peer_addr: SocketAddr,
+    reason: &str,
+    our_immutable_tip: Option<Point>,
+    (peer_tip_slot, peer_tip_block): (u64, u64),
+) {
+    warn!(
+        %peer_addr,
+        reason,
+        our_immutable_tip = %our_immutable_tip.unwrap_or(Point::Origin),
+        peer_tip_slot,
+        peer_tip_block,
+        "ChainSync: no longer following a peer whose chain is not ours. If this happens \
+         with every peer and their tips are ahead of ours, this node may be on the \
+         wrong chain"
+    );
+}
+
 /// Look for the intersection of the peer's chain and ours, as Haskell's client
 /// does (`findIntersectionTop`, `Client.hs` L1056-1099).
 ///
@@ -4812,15 +4859,20 @@ async fn find_intersection(
         .send(cs_encode(&find))
         .await
         .map_err(|e| anyhow::anyhow!("ChainSync MsgFindIntersect send failed: {e}"))?;
-    let reply = read_intersect_reply(channel, peer_addr, max_stale_discard, metrics).await?;
-    let Some(found) = reply else {
-        info!(
-            %peer_addr,
-            oldest = %shown(offer.last()),
-            security_param,
-            "ChainSync: the peer has none of our last k blocks"
-        );
-        return Ok(None);
+    let found = match read_intersect_reply(channel, peer_addr, max_stale_discard, metrics).await? {
+        IntersectReply::Found(point) => point,
+        IntersectReply::NotFound {
+            tip_slot,
+            tip_block_number,
+        } => {
+            warn_of_another_chain(
+                peer_addr,
+                "it has none of our last k blocks",
+                chain_db.read().await.get_immutable_tip_point(),
+                (tip_slot, tip_block_number),
+            );
+            return Ok(None);
+        }
     };
     let point = from_codec_point(&found);
     let Some(at) = window.iter().position(|p| *p == point) else {
@@ -4930,9 +4982,6 @@ pub(crate) async fn chainsync_client_task(
     // GSM event sender — emits PeerRegistered, BlockReceived, PeerTipUpdated,
     // PeerActive, PeerIdling events to the GSM actor. Uses try_send (non-blocking).
     gsm_event_tx: tokio::sync::mpsc::Sender<crate::gsm::GsmEvent>,
-    // Shared peer-manager handle — used by the rollback-below-immutable
-    // guard (#699) to record divergence witnesses.
-    peer_manager: Arc<RwLock<super::networking::NodePeerManager>>,
     // Lossless per-peer Genesis chain state (candidate fragment, idling,
     // csLatestSlot) — the Haskell `ChainSyncState` TVar analogue. Written
     // synchronously at every protocol-message site; the GSM/GDD/LoE read it
@@ -5873,127 +5922,56 @@ pub(crate) async fn chainsync_client_task(
                         // `terminateAfterDrain RolledBackPastIntersection`.
                         let is_initial = initial_rollback;
                         {
+                            let immutable_tip = chain_db.read().await.get_immutable_tip_point();
+                            let immutable_slot = immutable_tip
+                                .as_ref()
+                                .and_then(|p| p.slot().map(|s| s.0))
+                                .unwrap_or(0);
+                            let peer_tip = (tip_slot, tip_block_number);
+
                             // `attemptRollback` (`Client.hs` L1549-1583): only to a
                             // header of the peer or to one of our last k blocks up
                             // to the intersection. The headers after any other
                             // point would extend a chain that we never saw.
-                            // Before the immutable-tip guard: a point that the peer
-                            // made up is no witness of a divergence.
                             if !on_their_chain {
-                                warn!(
-                                    %peer_addr,
-                                    rollback_point = %prim_point,
-                                    is_initial,
-                                    "MsgRollBackward to a point that is neither on the \
-                                     peer's chain nor one of our last k blocks before \
-                                     the intersection; ending ChainSync \
-                                     (RolledBackPastIntersection)"
+                                warn_of_another_chain(
+                                    peer_addr,
+                                    &format!("it rolled back to {prim_point}, not on its chain"),
+                                    immutable_tip,
+                                    peer_tip,
                                 );
                                 return Ok(ChainSyncClientResult::RolledBackPastIntersection
                                     .with_outstanding(outstanding, awaiting_since));
                             }
 
-                            // Immutable-tip guard — applies to BOTH initial and
-                            // subsequent rollbacks.  A rollback to a slot older
-                            // than our ImmutableDB tip is protocol-impossible on
-                            // the canonical chain (Ouroboros k-block finality):
-                            // we have already committed those blocks to disk.
-                            // Such an offer means the peer is on a divergent
-                            // chain (or we are — see the divergence-witness
-                            // tracker in `NodePeerManager`).
-                            //
-                            // Issue #699 — previously the initial-rollback path
-                            // was exempted from this check, so a peer offering
-                            // a rollback to an ancestor far behind our
-                            // immutable tip was silently accepted as the
-                            // post-intersection rollback.  BlockFetch then
-                            // tried to fetch the peer's chain, chain-selection
-                            // refused to roll back (correct), and the node
-                            // stalled with no Chain extended log lines.
-                            let immutable_slot = chain_db
-                                .read()
-                                .await
-                                .get_immutable_tip_point()
-                                .and_then(|p| p.slot().map(|s| s.0))
-                                .unwrap_or(0);
-
-                            // The rollback to the intersection, which opens a
-                            // session, is not below it: we offer nothing older than
-                            // our last k blocks, and no block of those is immutable
-                            // unless our chain grew meanwhile.
-                            if immutable_slot > 0 && rollback_slot < immutable_slot {
-                                // A rollback below our immutable tip is only a
-                                // genuine divergence witness when it is BOTH a
-                                // mid-stream rollback (not the initial
-                                // post-intersection one) AND from a peer whose own
-                                // tip is at or beyond our immutable tip.  Two
-                                // benign cases must NOT be counted (they would
-                                // otherwise trip the multi-peer #699 shutdown):
-                                //
-                                //  1. peer_behind — the peer is still catching up
-                                //     (its tip is below our immutable tip); it
-                                //     simply cannot serve blocks we have finalised.
-                                //
-                                //  2. stale-initial — the peer's INITIAL
-                                //     intersection picked a point that was our tip
-                                //     when it connected, but the background
-                                //     copy-to-immutable maintenance advanced our
-                                //     immutable tip past that point before we
-                                //     processed the reply.  The peer is on the
-                                //     canonical chain (its tip is the network tip);
-                                //     it just needs to re-intersect, which it does
-                                //     on the next connection cycle against our
-                                //     last k blocks of then.
-                                //
-                                // Before catch-up advanced the immutable tip, the
-                                // tip stayed at genesis during sync so neither case
-                                // arose; counting them caused spurious #699
-                                // shutdowns on from-genesis sync.  See the "stale
-                                // chainsync intersection when peer behind" note.
-                                let peer_behind = tip_slot < immutable_slot;
-                                let genuine_divergence = !is_initial && !peer_behind;
-                                warn!(
-                                    %peer_addr,
-                                    rollback_slot,
-                                    immutable_slot,
-                                    peer_tip_slot = tip_slot,
-                                    is_initial,
-                                    peer_behind,
-                                    genuine_divergence,
-                                    "MsgRollBackward to point older than our \
-                                     ImmutableDB tip — ending ChainSync. \
-                                     Counted as a divergence witness only for a \
-                                     mid-stream rollback from an up-to-date peer \
-                                     (#699)."
-                                );
-                                // Record divergence-witness in the peer manager
-                                // so the run-loop can detect a multi-peer
-                                // divergence consensus and surface a clear
-                                // operator error — but ONLY for genuine
-                                // divergences, so behind peers and stale initial
-                                // intersections cannot trigger a false shutdown.
-                                if genuine_divergence {
-                                    let mut pm = peer_manager.write().await;
-                                    pm.record_rollback_below_immutable(
-                                        peer_addr,
-                                        rollback_slot,
+                            // Our immutable tip has passed the point. We could never
+                            // switch to what the peer sends next.
+                            if rollback_slot < immutable_slot {
+                                // The first rollback, to the agreed intersection: only
+                                // our own chain has moved. Haskell's client looks for a
+                                // new intersection (`NoLongerIntersects`); dugite does
+                                // when the peer is promoted again.
+                                if is_initial && point == intersection {
+                                    info!(
+                                        %peer_addr,
+                                        intersection = %prim_point,
                                         immutable_slot,
+                                        "ChainSync: our immutable tip has passed the \
+                                         intersection; a new one is needed"
                                     );
+                                    return Ok(ChainSyncClientResult::NoMoreIntersection
+                                        .with_outstanding(outstanding, awaiting_since));
                                 }
-                                // The rollback to the agreed intersection, which
-                                // our immutable tip has passed: Haskell's client
-                                // looks for a new intersection
-                                // (`NoLongerIntersects`); dugite does when the
-                                // peer is promoted again. Any other point here is
-                                // on the peer's chain, but before all that we can
-                                // roll back to.
-                                let agreed = is_initial && point == intersection;
-                                let result = if agreed {
-                                    ChainSyncClientResult::NoMoreIntersection
-                                } else {
-                                    ChainSyncClientResult::RolledBackPastIntersection
-                                };
-                                return Ok(result.with_outstanding(outstanding, awaiting_since));
+                                warn_of_another_chain(
+                                    peer_addr,
+                                    &format!(
+                                        "it rolled back to {prim_point}, before our immutable tip"
+                                    ),
+                                    immutable_tip,
+                                    peer_tip,
+                                );
+                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
+                                    .with_outstanding(outstanding, awaiting_since));
                             }
 
                             if initial_rollback {
@@ -6025,16 +6003,14 @@ pub(crate) async fn chainsync_client_task(
                                         .saturating_mul(slots_per_block)
                                         .saturating_mul(2);
                                     if depth_slots > threshold_slots {
-                                        warn!(
-                                            %peer_addr,
-                                            depth_slots,
-                                            threshold_slots,
-                                            security_param,
-                                            chain_tip_slot,
-                                            rollback_slot,
-                                            "MsgRollBackward exceeds k-block limit — \
-                                             ending ChainSync \
-                                             (RolledBackPastIntersection)"
+                                        warn_of_another_chain(
+                                            peer_addr,
+                                            &format!(
+                                                "it rolled back {depth_slots} slots, more \
+                                                 than {threshold_slots}"
+                                            ),
+                                            immutable_tip,
+                                            peer_tip,
                                         );
                                         return Ok(
                                             ChainSyncClientResult::RolledBackPastIntersection
@@ -7666,7 +7642,7 @@ mod chainsync_task_tests {
         )
         .await;
         assert!(
-            matches!(res, Ok(Some(_))),
+            matches!(res, Ok(IntersectReply::Found(_))),
             "stale RollForward must be discarded then IntersectFound returned, got {res:?}"
         );
     }
@@ -7692,7 +7668,7 @@ mod chainsync_task_tests {
         let mut ch = preload_chainsync_channel(vec![found]);
         let res = read_intersect_reply(&mut ch, test_addr(), 16, &metrics).await;
         assert!(
-            matches!(res, Ok(Some(_))),
+            matches!(res, Ok(IntersectReply::Found(_))),
             "expected IntersectFound, got {res:?}"
         );
         assert_eq!(
@@ -7711,7 +7687,7 @@ mod chainsync_task_tests {
         let mut ch = preload_chainsync_channel(vec![not_found]);
         assert!(matches!(
             read_intersect_reply(&mut ch, test_addr(), 16, &metrics).await,
-            Ok(None)
+            Ok(IntersectReply::NotFound { .. })
         ));
         assert_eq!(
             metrics.max_advertised_peer_tip_untrusted(),
@@ -7795,7 +7771,7 @@ mod chainsync_task_tests {
                 &crate::metrics::NodeMetrics::new()
             )
             .await,
-            Ok(Some(_))
+            Ok(IntersectReply::Found(_))
         ));
 
         let not_found = enc(&ChainSyncMessage::MsgIntersectNotFound {
@@ -7812,7 +7788,7 @@ mod chainsync_task_tests {
                 &crate::metrics::NodeMetrics::new()
             )
             .await,
-            Ok(None)
+            Ok(IntersectReply::NotFound { .. })
         ));
     }
 
@@ -7841,7 +7817,7 @@ mod chainsync_task_tests {
                 &crate::metrics::NodeMetrics::new()
             )
             .await,
-            Ok(None)
+            Ok(IntersectReply::NotFound { .. })
         ));
     }
 

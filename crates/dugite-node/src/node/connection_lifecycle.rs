@@ -747,7 +747,7 @@ pub(crate) enum PeerFailureKind {
 }
 
 use tokio::sync::{broadcast, mpsc, RwLock};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use dugite_network::peer::governor::GovernorAction;
 use dugite_network::RollbackAnnouncement;
@@ -1628,6 +1628,9 @@ pub struct ConnectionLifecycleManager {
 
     /// Created with each run of the hot protocols, by `make_chainsync_task`.
     clean_ends: HashMap<SocketAddr, CleanEnd>,
+
+    /// See [`Self::notice_if_no_peer_shares_our_chain`].
+    no_shared_chain: super::no_shared_chain::NoSharedChain,
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
     ///
     /// `Some(set)` while the node requires bootstrap peers (Haskell
@@ -1866,6 +1869,7 @@ impl ConnectionLifecycleManager {
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
             clean_ends: HashMap::new(),
+            no_shared_chain: Default::default(),
             sync_trusted_clamp: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             max_fetched_slot: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             blockfetch_max_range,
@@ -2799,6 +2803,33 @@ impl ConnectionLifecycleManager {
         }
     }
 
+    /// Tell the operator when for minutes every peer that we asked has had none of our
+    /// last k blocks. Only a log line: see [`super::no_shared_chain`].
+    pub(crate) async fn notice_if_no_peer_shares_our_chain(&mut self, now: std::time::Instant) {
+        // A peer has a candidate chain from the intersection to the end of the session.
+        let follows_a_peer = !self.candidate_chains.read().await.is_empty();
+        let ended = self
+            .metrics
+            .chainsync_sessions_ended(ChainSyncClientResult::ForkTooDeep);
+        let Some((sessions, time)) = self.no_shared_chain.look(ended, follows_a_peer, now) else {
+            return;
+        };
+        let (tip, immutable_tip) = {
+            let db = self.chain_db.read().await;
+            (db.get_tip().point, db.get_immutable_tip_point())
+        };
+        error!(
+            sessions,
+            minutes = time.as_secs() / 60,
+            our_tip = %tip,
+            our_immutable_tip = %immutable_tip.unwrap_or(dugite_primitives::block::Point::Origin),
+            highest_peer_tip_slot = self.metrics.max_advertised_peer_tip_untrusted(),
+            "No peer has any of our last k blocks: this node follows nobody. Either the \
+             peers are far behind us, or this node or its peers are on the wrong chain. \
+             Compare our immutable tip with a source that you trust"
+        );
+    }
+
     /// Raise [`Self::death_notice`] when `conn`'s mux ends.
     ///
     /// A teardown we chose raises it as well, and changes nothing: those
@@ -3324,7 +3355,6 @@ impl ConnectionLifecycleManager {
         let historicity_cutoff_secs = self.historicity_cutoff_secs;
         let csj = self.csj.clone();
         let peer_failure_tx = self.peer_failure_tx.clone();
-        let peer_manager = self.peer_manager_for_servers.clone();
 
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
@@ -3355,10 +3385,9 @@ impl ConnectionLifecycleManager {
                         byron_epoch_length,
                         security_param,
                         active_slots_coeff,
-                        metrics,
+                        metrics.clone(),
                         clean_end.stop.clone(),
                         gsm_event_tx,
-                        peer_manager,
                         peer_registry,
                         gsm_snapshot_rx,
                         lop_params,
@@ -3391,6 +3420,7 @@ impl ConnectionLifecycleManager {
                 match result {
                     Ok(result) => {
                         info!(%addr, ?result, "chainsync ended");
+                        metrics.record_chainsync_session_ended(result);
                         let _ = clean_end.result.set(result);
                         clean_end.one_is_done();
                         if !clean_end.stop.is_cancelled() {
@@ -8027,6 +8057,10 @@ pub(crate) mod tests {
     ) {
         lc.active_slots_coeff = active_slots_coeff;
         lc.csj = Some(csj);
+    }
+
+    pub(crate) fn metrics_of(lc: &ConnectionLifecycleManager) -> Arc<NodeMetrics> {
+        lc.metrics.clone()
     }
 
     /// The peer manager that the servers of `lc` read.
