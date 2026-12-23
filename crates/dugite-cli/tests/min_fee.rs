@@ -121,6 +121,20 @@ fn only_a_conway_transaction_has_a_fee() {
     assert!(fee(Value::Null).unwrap_err().contains("type"));
 }
 
+/// cardano-cli 11.7.0.0 takes the form without the validity flag, with the same fee.
+#[test]
+fn a_transaction_of_three_parts_costs_the_same() {
+    let (dir, recorded) = files();
+    let mut transaction = recorded["transactions"]["b1"].clone();
+    let cbor = transaction["cborHex"].as_str().unwrap();
+    let parts = cbor.strip_prefix("84").unwrap();
+    let parts = parts.strip_suffix("f5f6").unwrap();
+    transaction["cborHex"] = format!("83{parts}f6").into();
+    std::fs::write(dir.path().join("t"), transaction.to_string()).unwrap();
+    let fee = min_fee(dir.path(), "--tx-body-file t --witness-count 1");
+    assert_eq!(fee.unwrap(), "{\n    \"fee\": 164005\n}\n");
+}
+
 /// A redeemer that cannot be read is an error: it must not cost nothing.
 #[test]
 fn a_redeemer_that_is_not_read_is_an_error() {

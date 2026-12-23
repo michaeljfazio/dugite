@@ -145,10 +145,13 @@ impl Measured {
     pub fn new(body: &[u8], scripts: Option<&[u8]>, auxiliary_data: Option<&[u8]>) -> Result<Self> {
         let (body, witnesses, auxiliary_data) = match Decoder::new(body).datatype()? {
             minicbor::data::Type::Array | minicbor::data::Type::ArrayIndef => {
-                let [body, witnesses, _, auxiliary_data] = elements(body)?[..] else {
-                    bail!("a transaction has four parts");
-                };
-                (body, Some(witnesses), auxiliary_data)
+                match elements(body)?[..] {
+                    // Without the flag it costs the same: cardano-cli puts it in.
+                    [body, witnesses, _, auxiliary_data] | [body, witnesses, auxiliary_data] => {
+                        (body, Some(witnesses), auxiliary_data)
+                    }
+                    _ => bail!("a transaction has four parts"),
+                }
             }
             // `null` without auxiliary data
             _ => (body, scripts, auxiliary_data.unwrap_or(&[0xf6])),

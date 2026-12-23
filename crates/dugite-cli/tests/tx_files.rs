@@ -180,6 +180,25 @@ fn a_built_transaction_can_be_viewed_with_either_option() {
     assert_eq!(view("--tx-body-file"), transaction);
 }
 
+/// `debug transaction view` makes a whole transaction of a body file of an earlier version.
+#[test]
+fn the_body_files_of_earlier_versions_can_be_viewed() {
+    let (dir, recorded) = recorded();
+    let whole = recorded["builds"][0]["file"]["cborHex"].as_str().unwrap();
+    let body = whole[2..].strip_suffix("a0f5f6").unwrap();
+    let view = |kind: &str, cbor: &str| {
+        write_file(dir.path(), kind, cbor);
+        let line = ["debug", "transaction", "view", "--tx-body-file", "x"];
+        let output = dugite(dir.path(), &line);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{kind}: {error}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let transaction = view("TxBodyConway", body);
+    assert_eq!(transaction["era"], "Conway");
+    assert_eq!(transaction, view("Tx ConwayEra", whole));
+}
+
 fn write_file(dir: &Path, kind: &str, cbor: &str) {
     let file = json!({"type": kind, "description": "", "cborHex": cbor});
     std::fs::write(dir.join("x"), file.to_string()).unwrap();
@@ -240,5 +259,185 @@ fn a_transaction_id_is_that_of_cardano_cli_or_an_error() {
             assert_eq!(ours, expected, "{kind} {}", &cbor[..4]);
             assert!(ours.is_some() || printed.is_empty(), "{kind}: {printed}");
         }
+    }
+}
+
+/// All commands that read a transaction take the same files: `submit` used to send what was in
+/// `cborHex`, whatever it was, and `view` to print a hash of it.
+#[test]
+fn a_file_that_is_no_conway_transaction_is_refused_by_every_command() {
+    let (dir, recorded) = recorded();
+    let plain = recorded["builds"][0]["file"]["cborHex"].as_str().unwrap();
+    let file = |kind: Value, cbor: Value| {
+        let mut file = json!({"description": "", "type": kind, "cborHex": cbor});
+        file.as_object_mut()
+            .unwrap()
+            .retain(|_, value| !value.is_null());
+        file
+    };
+    let conway = || json!("Tx ConwayEra");
+    let witness = format!("825820{}5840{}", "11".repeat(32), "22".repeat(64));
+    // cardano-cli 11.7.0.0 refuses each of them.
+    for (name, file) in [
+        ("no type", file(Value::Null, json!(plain))),
+        ("no cborHex", file(conway(), Value::Null)),
+        ("empty", file(conway(), json!(""))),
+        ("trailing", file(conway(), json!(format!("{plain}00")))),
+        (
+            "witness",
+            file(json!("TxWitness ConwayEra"), json!(witness)),
+        ),
+        ("not hex", file(conway(), json!("zz"))),
+        ("Shelley", file(json!("Tx ShelleyEra"), json!(plain))),
+        ("another type", file(json!("Foo"), json!(plain))),
+    ] {
+        std::fs::write(dir.path().join("x"), file.to_string()).unwrap();
+        for line in [
+            &["transaction", "txid", "--tx-file", "x"][..],
+            &["transaction", "view", "--tx-file", "x"],
+            &["debug", "transaction", "view", "--tx-file", "x"],
+            &["debug", "transaction", "view", "--tx-body-file", "x"],
+            &[
+                "transaction",
+                "submit",
+                "--tx-file",
+                "x",
+                "--testnet-magic",
+                "1",
+                "--socket-path",
+                "no-node",
+            ],
+        ] {
+            let output = dugite(dir.path(), line);
+            let error = String::from_utf8(output.stderr).unwrap();
+            assert!(!output.status.success(), "{name}: {line:?}");
+            assert!(output.stdout.is_empty(), "{name}: {line:?}");
+            assert!(!error.contains("Cannot connect"), "{name}: {error}");
+        }
+    }
+}
+
+/// `submit` gets as far as the node with a transaction, and not with only its body.
+#[test]
+fn only_a_whole_transaction_is_submitted() {
+    let (dir, recorded) = recorded();
+    let plain = recorded["builds"][0]["file"]["cborHex"].as_str().unwrap();
+    let body = plain[2..].strip_suffix("a0f5f6").unwrap();
+    for (kind, cbor, expected) in [
+        ("Tx ConwayEra", plain, "Cannot connect to node socket"),
+        (
+            "Witnessed Tx ConwayEra",
+            plain,
+            "Cannot connect to node socket",
+        ),
+        ("TxBodyConway", body, "sign it first"),
+    ] {
+        write_file(dir.path(), kind, cbor);
+        let line = ["transaction", "submit", "--tx-file", "x"];
+        let line = [&line[..], &["--testnet-magic", "1"]].concat();
+        let line = [&line[..], &["--socket-path", "no-node"]].concat();
+        let output = dugite(dir.path(), &line);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success(), "{kind}");
+        assert!(error.contains(expected), "{kind}: {error}");
+    }
+}
+
+/// Nothing but the hash was printed of a transaction whose inputs have the set's tag, as
+/// cardano-cli and dugite-cli write them.
+#[test]
+fn view_prints_what_is_in_the_transaction() {
+    let (dir, recorded) = recorded();
+    build(dir.path(), &recorded);
+    let output = dugite(
+        dir.path(),
+        &["transaction", "view", "--tx-file", "tx-script"],
+    );
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+    let printed = String::from_utf8(output.stdout).unwrap();
+    let txid = dugite(
+        dir.path(),
+        &["transaction", "txid", "--tx-file", "tx-script"],
+    );
+    let txid = String::from_utf8(txid.stdout).unwrap();
+    for line in [
+        "Type: Tx ConwayEra".to_owned(),
+        format!("Transaction hash: {}", txid.trim_end()),
+        format!("Inputs (1):\n  {}#0", "33".repeat(32)),
+        "Outputs (1):\n  [0] 1000000 lovelace (1.000000 ADA)\n      addr: 60".to_owned(),
+        "Fee: 5 lovelace".to_owned(),
+        format!("Collateral inputs (1):\n  {}#0", "44".repeat(32)),
+    ] {
+        assert!(printed.contains(&line), "no {line:?} in\n{printed}");
+    }
+}
+
+/// A float has not the digits for this output and this fee.
+#[test]
+fn view_prints_every_lovelace() {
+    let (dir, _) = recorded();
+    let body = format!(
+        "a30081825820{}00018182581d60{}1b009fdf42f6e48001021b009fdf42f6e48003",
+        "33".repeat(32),
+        "71".repeat(28)
+    );
+    write_file(dir.path(), "Tx ConwayEra", &format!("84{body}a0f5f6"));
+    let output = dugite(dir.path(), &["transaction", "view", "--tx-file", "x"]);
+    let printed = String::from_utf8(output.stdout).unwrap();
+    for line in [
+        "[0] 45000000000000001 lovelace (45000000000.000001 ADA)",
+        "Fee: 45000000000000003 lovelace (45000000000.000003 ADA)",
+    ] {
+        assert!(printed.contains(line), "no {line:?} in\n{printed}");
+    }
+}
+
+/// cardano-cli 11.7.0.0 shows a Dijkstra transaction, and says of the earlier eras that they are no
+/// longer supported.
+#[test]
+fn debug_view_shows_conway_and_dijkstra_only() {
+    let (dir, _) = recorded();
+    // One input, one output of 1000000 to an enterprise address, a fee of 5
+    let body = format!(
+        "a40081825820{}00018182581d60{}1a000f424002050309",
+        "33".repeat(32),
+        "71".repeat(28)
+    );
+    let view = |kind: &str, cbor: &str| {
+        write_file(dir.path(), kind, cbor);
+        dugite(
+            dir.path(),
+            &["debug", "transaction", "view", "--tx-file", "x"],
+        )
+    };
+    let three = format!("83{body}a0f6");
+    let four = format!("84{body}a0f5f6");
+    for (kind, cbor, era) in [
+        ("Tx ConwayEra", &four, "Conway"),
+        ("Tx ConwayEra", &three, "Conway"),
+        ("Tx DijkstraEra", &three, "Dijkstra"),
+    ] {
+        let output = view(kind, cbor);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{kind}: {error}");
+        let tx: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(tx["era"], era);
+        assert_eq!(tx["body"]["fee"], 5, "{kind}");
+        for cbor in [&format!("{cbor}00"), &body] {
+            assert!(!view(kind, cbor).status.success(), "{kind}: {cbor}");
+        }
+    }
+    for (kind, cbor) in [
+        ("TxSignedShelley", &three),
+        ("Tx AllegraEra", &three),
+        ("Tx MaryEra", &three),
+        ("Tx AlonzoEra", &four),
+        ("Tx BabbageEra", &four),
+    ] {
+        let output = view(kind, cbor);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(!output.status.success(), "{kind}");
+        assert!(error.contains("no longer supported"), "{kind}: {error}");
     }
 }

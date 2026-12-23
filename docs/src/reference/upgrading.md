@@ -410,6 +410,12 @@ version built can still be signed.
 **Three things are refused, as in cardano-cli**: spaces around the number of `--fee`, a vote file
 without a `description`, and a `--mint` in which all quantities of a policy are or add up to 0.
 
+**`dugite-cli transaction view`, `transaction submit` and `debug transaction view` check the file**, as
+the other `transaction` commands do: it has to be a Conway transaction with a `type`. `submit` sent
+whatever was in `cborHex`, and `debug transaction view` took a file of unknown type for Conway's. It
+shows Dijkstra transactions too, but no longer those of an era before Conway, as cardano-cli. `submit`
+refuses the unsigned `TxBodyConway` files of earlier versions: sign them first.
+
 **`--change-address` together with `--fee` is refused.** It had no effect: the change was paid to
 nobody, and the node refused the transaction. Give the change as a `--tx-out`.
 
