@@ -93,7 +93,7 @@ The VolatileDB stores recent blocks (the last k=2160 blocks) in an in-memory `Ha
 - **Efficient rollback** — blocks can be removed without touching disk
 - **Simple eviction** — when a block becomes k-deep, it is flushed to the ImmutableDB
 
-The VolatileDB is held in memory and backed by a write-ahead log (`volatile/`). On restart the WAL is replayed, blocks that do not connect to the ImmutableDB tip are dropped, and the selection is rebuilt from what remains, anchored at the ImmutableDB tip, as Haskell's `initialChainSelection` does. The last k blocks are therefore still volatile, and can still be rolled back, after a restart.
+The VolatileDB is held in memory and backed by a write-ahead log (`volatile/`). On restart the WAL is replayed, blocks that do not connect to the ImmutableDB tip stay stored but are not selected, and the selection is rebuilt from what remains, anchored at the ImmutableDB tip, as Haskell's `initialChainSelection` does. The last k blocks are therefore still volatile, and can still be rolled back, after a restart.
 
 ### ChainDB
 

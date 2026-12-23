@@ -1283,6 +1283,74 @@ mod tests {
         }
     }
 
+    /// A crash lost a block in the middle of the volatile chain, or the first one
+    /// after the ImmutableDB's tip. The blocks after it are still stored after the
+    /// start and not selected. When the lost block arrives they are selected with
+    /// it: none of them has to be fetched again.
+    #[tokio::test]
+    async fn the_blocks_after_a_gap_are_selected_when_the_lost_block_arrives() {
+        for lost in [11, 8] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut chain = vec![Hash32::from_bytes([90; 32])];
+            let genesis = [chain[0]];
+            let open = || {
+                ChainDB::open_with_genesis_parents(
+                    dir.path(),
+                    &crate::config::ImmutableConfig::default(),
+                    6,
+                    crate::chain_db::immutable_chunk_size(6),
+                    &genesis,
+                    crate::immutable_validation::shelley_body_check,
+                )
+                .unwrap()
+            };
+            let mut blocks = Vec::new();
+            for n in 1..=13u32 {
+                let b = crate::praos_fixtures::numbered_at(n, n, chain[n as usize - 1]);
+                chain.push(b.hash);
+                blocks.push(b);
+            }
+            let mut db = open();
+            // Blocks 1 to 7 are copied to the ImmutableDB, and then `lost` is missing.
+            for b in &blocks {
+                let (slot, number) = (SlotNo(b.slot), BlockNo(b.block_no));
+                let parent = chain[b.block_no as usize - 1];
+                db.add_block(b.hash, slot, number, parent, b.cbor.clone())
+                    .unwrap();
+            }
+            assert_eq!(db.flush_k_deep_on_shutdown().unwrap(), 7);
+            db.persist().unwrap();
+            db.remove_volatile_blocks_durable(&[chain[lost]]).unwrap();
+            drop(db);
+
+            let db = open();
+            assert_eq!(db.get_immutable_tip().block_number, BlockNo(7), "control");
+            assert_eq!(db.get_tip_info().unwrap().1, chain[lost - 1], "lost {lost}");
+            assert!(!db.has_block(&chain[lost]));
+            let kept = &chain[lost + 1..];
+            assert!(kept.iter().all(|h| db.has_block(h)), "lost {lost}: kept");
+
+            let chain_db = Arc::new(SharedChainDb::new(db));
+            let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+            tokio::spawn(runner);
+            let b = &blocks[lost - 1];
+            let (slot, number) = (SlotNo(b.slot), BlockNo(b.block_no));
+            let result = handle
+                .submit_block(b.hash, slot, number, chain[lost - 1], b.cbor.clone())
+                .await
+                .unwrap();
+            let expected = AddBlockResult::TriggeredFork {
+                intersection_hash: chain[lost - 1],
+                intersection_slot: SlotNo(lost as u64 - 1),
+                rollback: vec![],
+                apply: chain[lost..].to_vec(),
+            };
+            assert_eq!(result, expected, "lost {lost}");
+            let tip = chain_db.read().await.get_tip_info().unwrap();
+            assert_eq!(tip, (SlotNo(13), chain[13], BlockNo(13)));
+        }
+    }
+
     /// After a refused chain the selection goes on with the candidates of the block that
     /// started it: they contain that block, and a stored chain without it is not looked
     /// at (`chainSelectionForBlock` builds its candidates once, `Impl/ChainSel.hs`

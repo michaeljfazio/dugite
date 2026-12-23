@@ -604,23 +604,38 @@ fn replay_wal(path: &Path) -> io::Result<(Vec<WalEntry>, Option<WalDamage>)> {
     Ok((entries, damage))
 }
 
-/// What [`VolatileDB::prune_unreachable_from`] removed, split by slot against
-/// the anchor (the immutable tip).
+/// The blocks [`VolatileDB::prune_unreachable_from`] found that do not descend
+/// from the anchor (the immutable tip), split by their slot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UnreachablePrune {
-    /// Unreachable blocks at or below the anchor's slot: already immutable,
-    /// or forks that can never be adopted. Garbage, not loss.
+    /// At or below the anchor's slot, REMOVED: already immutable, or forks that
+    /// can never be adopted.
     pub at_or_below_anchor: usize,
-    /// Unreachable blocks above the anchor's slot: disconnected from the
-    /// immutable tip, dropped, and to be re-fetched from peers.
+    /// Above the anchor's slot, KEPT: not connected to the immutable tip, so no
+    /// candidate for the selection.
     pub above_anchor: usize,
 }
 
 impl UnreachablePrune {
-    /// Total number of blocks removed.
+    /// How many blocks do not descend from the anchor.
     pub fn total(&self) -> usize {
         self.at_or_below_anchor + self.above_anchor
     }
+}
+
+/// The point every selected chain starts after: the ImmutableDB's tip, or genesis
+/// while that is empty. Only blocks that descend from it are candidates
+/// (`initialChainSelection`: `Paths.maximalCandidates succsOf limit
+/// (AF.anchorToPoint i)` with `i` from `ImmutableDB.getTipAnchor`, `ChainSel.hs`
+/// L155-160, L206 in ouroboros-consensus 5.5.0.0). Any other block stays stored
+/// until it is garbage-collected by slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectionAnchor {
+    /// Not known: a chain may start at any block whose parent is not stored. While
+    /// the log is replayed, and in a VolatileDB without a ChainDB.
+    AnyRoot,
+    Genesis,
+    ImmutableTip(Hash32),
 }
 
 /// A block stored in the volatile DB.
@@ -713,13 +728,8 @@ pub struct VolatileDB {
     /// chain's null prev hash reads as `ZERO`. Set once at open from the node's
     /// configuration; see [`Self::is_genesis_parent`].
     genesis_parents: Vec<Hash32>,
-    /// The ImmutableDB is empty, so Haskell's anchor is genesis and only blocks
-    /// that descend from the genesis point are chain-selection candidates
-    /// (`initialChainSelection`: `Paths.maximalCandidates succsOf .. (anchorToPoint
-    /// i)` with `i = ImmutableDB.getTipAnchor`, `ChainSel.hs` L158-166, L206).
-    /// Nothing is deleted: a block that does not descend from genesis stays
-    /// stored, as Haskell's VolatileDB keeps it until garbage collection by slot.
-    genesis_anchored: bool,
+    /// Where a selection starts, see [`SelectionAnchor`].
+    anchor: SelectionAnchor,
     /// Tip of the selected chain: (slot, hash, block_no).
     tip: Option<(u64, Hash32, u64)>,
     wal: Option<WalWriter>,
@@ -759,7 +769,7 @@ impl VolatileDB {
             leaves: HashSet::new(),
             unknown_prev: HashSet::new(),
             genesis_parents: Vec::new(),
-            genesis_anchored: false,
+            anchor: SelectionAnchor::AnyRoot,
             tip: None,
             wal: None,
             wal_size_floor: 0,
@@ -795,7 +805,7 @@ impl VolatileDB {
             leaves: HashSet::new(),
             unknown_prev: HashSet::new(),
             genesis_parents: Vec::new(),
-            genesis_anchored: false,
+            anchor: SelectionAnchor::AnyRoot,
             tip: None,
             wal: None,
             wal_size_floor: 0,
@@ -1400,37 +1410,19 @@ impl VolatileDB {
         }
     }
 
-    /// Remove every block NOT reachable from `anchor` via prev-hash links.
+    /// Remove the stored blocks at or below the immutable tip `anchor`, and count
+    /// those above it that do not descend from it.
     ///
-    /// Crash-recovery validation (Haskell: VolatileDB open-time validation +
-    /// chain selection from the immutable tip): a crash mid-flush can leave a
-    /// GAP in the persisted volatile chain — blocks above the gap can never
-    /// connect to the canonical chain, the boot ledger replay fails on every
-    /// one of them ("Block does not connect to tip"), and the node enters
-    /// live sync with `ledger_tip` far behind the ChainDB tip. BlockFetch
-    /// then refuses to re-fetch the gap region (`has_block` filter) — a
-    /// permanent wedge (observed live 2026-06-12 after a SIGBUS crash).
-    ///
-    /// Pruning the unreachable suffix at boot restores the invariant that the
-    /// ChainDB tip is always reachable from the immutable tip, so live sync
-    /// simply re-fetches the pruned region from the network.
-    ///
-    /// Every unreachable block is removed. The returned [`UnreachablePrune`]
-    /// splits them by slot against `anchor_slot` (the immutable tip's slot),
-    /// because the two halves mean very different things:
-    ///
-    /// * `at_or_below_anchor` — blocks at or below the immutable tip. These
-    ///   are either already in the ImmutableDB (the volatile→immutable flush
-    ///   defers WAL reclamation, so every clean restart replays the flushed
-    ///   ancestors, the anchor block itself included) or dead forks that can
-    ///   never be adopted because they would roll back past the immutable
-    ///   tip. Haskell's VolatileDB garbage-collects exactly this set by slot
-    ///   (`VolatileDB.garbageCollect`, ouroboros-consensus
-    ///   `Storage/VolatileDB/API.hs`). Nothing is lost and nothing needs
-    ///   re-fetching.
-    /// * `above_anchor` — blocks newer than the immutable tip that do not
-    ///   connect to it: the crash-left gap described above. These really are
-    ///   dropped and must be re-fetched from peers.
+    /// * At or below the tip's slot a block is already in the ImmutableDB (the
+    ///   copy defers WAL reclamation, so every restart replays the copied
+    ///   blocks, the tip itself included) or belongs to a fork that can never be
+    ///   adopted. Haskell deletes the same blocks by slot
+    ///   (`VolatileDB.garbageCollect`).
+    /// * Above it an unreachable block is KEPT, as in Haskell, where the initial
+    ///   chain selection deletes nothing. It follows a block that is missing (a
+    ///   crash lost it, or the end of the ImmutableDB was cut) and can be selected
+    ///   once that arrives, or it is what [`Self::collect_garbage`] left of a fork.
+    ///   [`Self::anchor_at`] keeps it out of the selection.
     ///
     /// `<=` rather than Haskell's `<`: the persisted copy of the anchor block
     /// itself is never reached by the forward walk (it starts at the anchor's
@@ -1446,15 +1438,32 @@ impl VolatileDB {
         anchor_slot: u64,
     ) -> UnreachablePrune {
         let reachable = self.descendants_of(&[*anchor]);
-        self.prune_all_but(&reachable, anchor_slot)
+        let mut outcome = UnreachablePrune::default();
+        let mut old = Vec::new();
+        for (hash, block) in &self.blocks {
+            if reachable.contains(hash) {
+                continue;
+            }
+            if block.slot <= anchor_slot {
+                outcome.at_or_below_anchor += 1;
+                old.push(*hash);
+            } else {
+                outcome.above_anchor += 1;
+            }
+        }
+        if !old.is_empty() {
+            if let Err(e) = self.remove_blocks_by_hashes(&old) {
+                warn!(error = %e, "VolatileDB: open-time prune refused");
+            }
+        }
+        outcome
     }
 
     /// How many stored blocks above `anchor_slot` belong to a fork that branched
     /// off before the immutable tip `anchor`, so that no chain through them can
-    /// be adopted again. [`Self::prune_unreachable_from`] drops them like the
-    /// blocks after a gap, but nothing is missing and nothing is fetched again:
-    /// they are what [`Self::collect_garbage`] leaves of a fork whose older
-    /// blocks it deleted.
+    /// be adopted again. [`Self::prune_unreachable_from`] keeps them like the
+    /// blocks after a gap, but nothing is missing: they are what
+    /// [`Self::collect_garbage`] leaves of a fork whose older blocks it deleted.
     ///
     /// A fork is told from a gap by its oldest stored block. A block after the
     /// anchor has a higher number, and the first one that is not a child of the
@@ -1500,30 +1509,6 @@ impl VolatileDB {
             }
         }
         reachable
-    }
-
-    /// Remove every stored block outside `reachable`, counting by `anchor_slot`.
-    fn prune_all_but(&mut self, reachable: &HashSet<Hash32>, anchor_slot: u64) -> UnreachablePrune {
-        let mut outcome = UnreachablePrune::default();
-        let unreachable: Vec<Hash32> = self
-            .blocks
-            .iter()
-            .filter(|(h, _)| !reachable.contains(*h))
-            .map(|(h, b)| {
-                if b.slot <= anchor_slot {
-                    outcome.at_or_below_anchor += 1;
-                } else {
-                    outcome.above_anchor += 1;
-                }
-                *h
-            })
-            .collect();
-        if !unreachable.is_empty() {
-            if let Err(e) = self.remove_blocks_by_hashes(&unreachable) {
-                warn!(error = %e, "VolatileDB: open-time prune refused");
-            }
-        }
-        outcome
     }
 
     /// Remove a specific set of blocks by hash.
@@ -2557,7 +2542,11 @@ impl VolatileDB {
     /// Re-selects, so the declaration takes effect on what is already stored.
     pub fn set_genesis_anchor(&mut self, genesis_parents: Vec<Hash32>, immutable_is_empty: bool) {
         self.genesis_parents = genesis_parents;
-        self.genesis_anchored = immutable_is_empty;
+        self.anchor = if immutable_is_empty {
+            SelectionAnchor::Genesis
+        } else {
+            SelectionAnchor::AnyRoot
+        };
         if !self.blocks.is_empty() {
             self.rebuild_selected_chain();
         }
@@ -2569,16 +2558,18 @@ impl VolatileDB {
         &self.genesis_parents
     }
 
-    /// The ImmutableDB now holds blocks: the anchor is no longer genesis.
-    pub fn clear_genesis_anchor(&mut self) {
-        self.genesis_anchored = false;
+    /// The ImmutableDB's tip is `immutable_tip`: from now on a selection starts
+    /// after it. What is selected already stays; see
+    /// [`Self::reselect_selected_chain`].
+    pub fn anchor_at(&mut self, immutable_tip: Hash32) {
+        self.anchor = SelectionAnchor::ImmutableTip(immutable_tip);
     }
 
     /// Whether stored blocks exist but none is a candidate root under the
     /// genesis anchor (a configuration that names no genesis parent for a chain
     /// that starts with one).
     pub fn genesis_anchor_has_no_root(&self) -> bool {
-        self.genesis_anchored
+        self.anchor == SelectionAnchor::Genesis
             && !self.blocks.is_empty()
             && !self
                 .blocks
@@ -2586,14 +2577,10 @@ impl VolatileDB {
                 .any(|(h, b)| self.is_genesis_parent(h, &b.prev_hash))
     }
 
-    /// Re-derive the selected chain from the blocks now stored.
+    /// Select again among the blocks now stored, from the current anchor.
     ///
-    /// `VolatileDB::open` selects before `ChainDB::open` prunes the blocks that
-    /// do not descend from the immutable tip, and that prune only drops them from
-    /// the selection. Haskell's initial chain selection builds its candidates
-    /// ONLY from blocks reachable from the immutable tip (`ChainSel.hs`
-    /// `initialChainSelection`), so the open must select again once the
-    /// unreachable ones are gone.
+    /// `VolatileDB::open` selects before `ChainDB::open` can say where a chain has
+    /// to start ([`Self::anchor_at`]).
     pub fn reselect_selected_chain(&mut self) {
         self.rebuild_selected_chain();
     }
@@ -2603,11 +2590,9 @@ impl VolatileDB {
     /// `initialChainSelection`, L158-206, and `Paths.maximalCandidates`,
     /// `Paths.hs` L85-98).
     ///
-    /// Candidates are the maximal paths from the roots of the stored blocks (a
-    /// root is a block whose parent is not stored: once the blocks that do not
-    /// descend from the immutable tip are pruned, the children of the immutable
-    /// tip), enumerated depth-first with each block's successors in `Set.toList`
-    /// order, which is ascending hash. The candidates are then ordered by the
+    /// Candidates are the maximal paths from the successors of the anchor
+    /// ([`SelectionAnchor`]), enumerated depth-first with each block's successors
+    /// in `Set.toList` order, which is ascending hash. The candidates are then ordered by the
     /// unrestricted chain order (`compareAnchoredFragments`: block number, then
     /// [`Self::ranks_above`]) with a STABLE sort, best first, and the head
     /// wins. On a full tie the first enumerated candidate therefore wins. There
@@ -2616,19 +2601,13 @@ impl VolatileDB {
     /// Scanning in enumeration order and replacing only for a strictly better
     /// candidate is the head of that stable sort.
     fn rebuild_selected_chain(&mut self) {
-        // Roots: the successors of the anchor. With an empty ImmutableDB the
-        // anchor is genesis, so only genesis-parented blocks start a candidate;
-        // otherwise a root is a block whose parent is not stored (after the
-        // open-time prune, the children of the immutable tip).
         let mut roots: Vec<Hash32> = self
             .blocks
             .iter()
-            .filter(|(h, b)| {
-                if self.genesis_anchored {
-                    self.is_genesis_parent(h, &b.prev_hash)
-                } else {
-                    !self.blocks.contains_key(&b.prev_hash)
-                }
+            .filter(|(h, b)| match &self.anchor {
+                SelectionAnchor::ImmutableTip(tip) => b.prev_hash == *tip,
+                SelectionAnchor::Genesis => self.is_genesis_parent(h, &b.prev_hash),
+                SelectionAnchor::AnyRoot => !self.blocks.contains_key(&b.prev_hash),
             })
             .map(|(h, _)| *h)
             .collect();
@@ -2764,11 +2743,6 @@ mod tests {
         Hash32::from_bytes([byte; 32])
     }
 
-    /// Crash-recovery prune: blocks not reachable from the anchor via
-    /// prev-hash links are removed; the connectable chain and its forks
-    /// survive. This is the gap left by a crash mid-flush (2026-06-12 SIGBUS
-    /// incident): without the prune, boot replay loops "does not connect"
-    /// and the node wedges.
     /// What a kill during a write leaves is told from damage, and the blocks that
     /// are lost are counted.
     #[test]
@@ -2843,7 +2817,7 @@ mod tests {
     }
 
     #[test]
-    fn prune_unreachable_removes_gap_suffix_keeps_connected() {
+    fn prune_unreachable_keeps_what_follows_a_gap() {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
         let anchor = h(0xAA); // immutable tip (not in volatile)
                               // Connected chain: anchor <- b1 <- b2, plus fork f1 off anchor.
@@ -2862,13 +2836,24 @@ mod tests {
                 at_or_below_anchor: 0,
                 above_anchor: 2
             },
-            "the two gap-suffix blocks must be pruned as disconnected"
+            "the two blocks after the gap are counted as disconnected"
         );
+        assert_eq!(db.len(), 5, "and nothing is removed");
         assert!(db.get_block(&h(1)).is_some());
         assert!(db.get_block(&h(2)).is_some());
         assert!(db.get_block(&h(9)).is_some(), "connected fork survives");
-        assert!(db.get_block(&h(6)).is_none());
-        assert!(db.get_block(&h(7)).is_none());
+        assert!(db.get_block(&h(6)).is_some());
+        assert!(db.get_block(&h(7)).is_some());
+
+        // The higher chain after the gap is no candidate from the anchor.
+        db.anchor_at(anchor);
+        db.reselect_selected_chain();
+        assert_eq!(db.selected_chain, [h(1), h(2)]);
+        // With nothing after the anchor, nothing is selected.
+        db.anchor_at(h(0xBB));
+        db.reselect_selected_chain();
+        assert_eq!((db.selected_chain.len(), db.get_tip()), (0, None));
+        assert_eq!(db.len(), 5);
     }
 
     /// A fully connected volatile chain is untouched.
@@ -2882,16 +2867,19 @@ mod tests {
         assert_eq!(db.len(), 2);
     }
 
-    /// Everything unreachable (anchor unknown to the volatile set) → all
-    /// pruned. ChainDB only invokes the prune when an immutable tip exists,
+    /// Everything unreachable (anchor unknown to the volatile set): all kept
+    /// above the anchor's slot, all removed at or below it. ChainDB only invokes the prune when an immutable tip exists,
     /// so the fresh-node genesis case never reaches this path.
     #[test]
-    fn prune_unreachable_clears_fully_disconnected_set() {
+    fn prune_unreachable_of_a_fully_disconnected_set_goes_by_slot() {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
         db.add_block(h(6), 110, 15, h(5), b"o1".to_vec());
         db.add_block(h(7), 111, 16, h(6), b"o2".to_vec());
         assert_eq!(db.prune_unreachable_from(&h(0xAA), 100).above_anchor, 2);
-        assert_eq!(db.len(), 0);
+        assert_eq!(db.len(), 2);
+        let passed_one = db.prune_unreachable_from(&h(0xAA), 110);
+        assert_eq!(passed_one.at_or_below_anchor, 1);
+        assert!(!db.has_block(&h(6)) && db.has_block(&h(7)));
     }
 
     /// Same-slot Byron EBB cases at the `<=` boundary. An EBB precedes the
@@ -2941,11 +2929,10 @@ mod tests {
         assert_eq!(db.len(), 1);
     }
 
-    /// The prune splits what it removes by slot against the anchor: stale
-    /// copies of already-immutable blocks (the anchor block itself included)
-    /// and dead forks below the anchor are garbage; only blocks ABOVE the
-    /// anchor that fail to connect are reported as disconnected. Every
-    /// unreachable block is still removed, and every reachable one kept.
+    /// The prune goes by slot against the anchor: stale copies of
+    /// already-immutable blocks (the anchor block itself included) and dead
+    /// forks below the anchor are removed; blocks ABOVE the anchor that fail to
+    /// connect are reported as disconnected and kept, like every reachable one.
     #[test]
     fn prune_unreachable_splits_garbage_from_disconnected() {
         let mut db = VolatileDB::new(Durability::NoImmutableStore);
@@ -2970,8 +2957,9 @@ mod tests {
                 above_anchor: 1
             }
         );
-        assert_eq!(db.len(), 1);
+        assert_eq!(db.len(), 2);
         assert!(db.has_block(&h(1)), "the connected block survives");
+        assert!(db.has_block(&h(6)), "so does the disconnected one");
     }
 
     /// A Byron EBB and the first main block of an epoch share an absolute
@@ -5757,12 +5745,11 @@ mod tests {
         );
     }
 
-    /// Open selects among everything stored; the open-time prune then drops the
-    /// blocks that do not descend from the immutable tip, and the selection must
-    /// be made again over what is left. A tip that is not reachable from the
+    /// Open selects among everything stored; once the immutable tip is known the
+    /// selection must be made again among its descendants. A tip that is not reachable from the
     /// anchor must never be the selected one, even when its VRF is lower.
     #[test]
-    fn an_unreachable_equal_height_lower_vrf_tip_is_not_selected_after_the_prune() {
+    fn an_unreachable_equal_height_lower_vrf_tip_is_not_selected_from_the_immutable_tip() {
         use crate::praos_fixtures::lower_vrf_with_larger_hash;
         let anchor = h(0x01);
         let (low, high) = lower_vrf_with_larger_hash(anchor);
@@ -5794,10 +5781,12 @@ mod tests {
         assert_eq!(
             db.get_tip().map(|t| t.1),
             Some(unreachable.hash),
-            "before the prune, selection ranges over everything stored"
+            "without an anchor, selection ranges over everything stored"
         );
         let pruned = db.prune_unreachable_from(&anchor, 0);
         assert_eq!(pruned.at_or_below_anchor + pruned.above_anchor, 1);
+        assert!(db.has_block(&unreachable.hash), "it stays stored");
+        db.anchor_at(anchor);
         db.reselect_selected_chain();
         assert_eq!(db.get_tip().map(|t| t.1), Some(high.hash));
         assert!(db.is_on_selected_chain(&high.hash));

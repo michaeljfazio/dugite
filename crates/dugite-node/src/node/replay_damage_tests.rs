@@ -374,7 +374,9 @@ async fn damage_is_repaired(storage: dugite_storage::StorageConfig) {
             let chunk = damage(dir.path(), bad, at, to);
             assert!(chunk < last_chunk(dir.path()), "control: an older chunk");
 
-            stops_and_is_repaired(dir, &storage, &chain, 1, chunk, &undamaged, &what).await;
+            let gone =
+                stops_and_is_repaired(dir, &storage, &chain, 1, chunk, &undamaged, &what).await;
+            some_are_gone(gone, &chain[1..], blocks_in_the_log, &what);
         }
     }
 }
@@ -382,6 +384,7 @@ async fn damage_is_repaired(storage: dugite_storage::StorageConfig) {
 /// `dir` holds a database with a clean marker whose stored chain is good up to the
 /// block before `chain[bad]`. The first start halts there and names `chunk`; the next
 /// one cuts the chain there, and goes on with the blocks that are gone or without them.
+/// Returns how many are gone.
 async fn stops_and_is_repaired(
     dir: tempfile::TempDir,
     storage: &dugite_storage::StorageConfig,
@@ -390,7 +393,7 @@ async fn stops_and_is_repaired(
     chunk: u64,
     undamaged: &[String],
     what: &str,
-) {
+) -> usize {
     let good = chain[bad - 1].point();
     assert!(clean_marker(dir.path()).exists(), "control: {what}");
 
@@ -416,11 +419,59 @@ async fn stops_and_is_repaired(
     );
 
     // The next start cuts the chain there.
-    is_cut_and_goes_on(copy_of(dir.path()), storage, chain, bad, undamaged, what).await;
+    is_cut_and_goes_on(copy_of(dir.path()), storage, chain, bad, undamaged, what).await
+}
+
+/// The node on the database in `dir`, whose chain was cut, gets the blocks that are gone
+/// from a peer, and no others: BlockFetch asks for none that is stored. Blocks it still
+/// has behind the gap are selected and applied when the last missing one arrives. Its
+/// ledger is then that of an undamaged run, and a restart does not change it. Returns how
+/// many blocks were gone: none, if the VolatileDB's log still had them all.
+async fn a_peer_sends_what_is_gone(
+    dir: tempfile::TempDir,
+    storage: &dugite_storage::StorageConfig,
+    chain: &[Stored],
+    undamaged: &[String],
+    what: &str,
+) -> usize {
+    let node = build_node(dir.path(), storage.clone());
+    let mut h = super::write_failure_tests::started(node, dir).await;
+    let last = chain.last().unwrap().point();
+    let gone: Vec<&Stored> = {
+        let db = h.node.chain_db.read().await;
+        chain.iter().filter(|b| !db.has_block(&b.hash)).collect()
+    };
+    let is_whole = h.chain_db_tip_point().await == last;
+    assert_eq!(is_whole, gone.is_empty(), "{what}: {} gone", gone.len());
+    for b in &gone {
+        h.deliver(&b.cbor).await;
+    }
+    assert_eq!(h.chain_db_tip_point().await, last, "{what}");
+    assert_eq!(h.ledger_tip_point().await, last, "{what}");
+    has_the_ledger(&h.node, undamaged, what).await;
+
+    h.node.flush_chain_db_for_shutdown().await;
+    let Harness { node, dir, .. } = h;
+    close_node(node).await;
+    let mut node = build_node(dir.path(), storage.clone());
+    start(&mut node)
+        .await
+        .unwrap_or_else(|e| panic!("{what}, after a restart: {e}"));
+    has_the_ledger(&node, undamaged, &format!("{what}, after a restart")).await;
+    gone.len()
+}
+
+/// Blocks came from the peer: all of `cut` when there was no log, and some with it.
+fn some_are_gone(gone: usize, cut: &[Stored], blocks_in_the_log: bool, what: &str) {
+    assert!(gone > 0, "{what}: control");
+    if !blocks_in_the_log {
+        assert_eq!(gone, cut.len(), "{what}: control");
+    }
 }
 
 /// Opening the database in `dir` cuts its chain before `chain[bad]`. The start goes on
 /// with the blocks that are gone, to the ledger of an undamaged run, or without them.
+/// Returns how many are gone.
 async fn is_cut_and_goes_on(
     dir: tempfile::TempDir,
     storage: &dugite_storage::StorageConfig,
@@ -428,9 +479,9 @@ async fn is_cut_and_goes_on(
     bad: usize,
     undamaged: &[String],
     what: &str,
-) {
+) -> usize {
     let good = chain[bad - 1].point();
-    let mut node = build_node(dir.path(), storage.clone());
+    let node = build_node(dir.path(), storage.clone());
     assert_eq!(
         node.chain_db.read().await.get_immutable_tip_point(),
         Some(good.clone()),
@@ -444,22 +495,8 @@ async fn is_cut_and_goes_on(
         start(&mut node).await.expect("a start on the cut chain");
         assert_eq!(node.ledger_state.read().await.tip.point, good, "{what}");
     }
-    // A peer's copies of the blocks that are gone.
-    {
-        let mut db = node.chain_db.write().await;
-        for b in chain.iter().skip(bad) {
-            if db.has_block(&b.hash) {
-                continue;
-            }
-            let (slot, no) = (SlotNo(b.slot), BlockNo(b.block_no));
-            db.add_block(b.hash, slot, no, b.prev, b.cbor.clone())
-                .expect("taken");
-        }
-    }
-    start(&mut node)
-        .await
-        .unwrap_or_else(|e| panic!("{what}: {e}"));
-    has_the_ledger(&node, undamaged, what).await;
+    close_node(node).await;
+    a_peer_sends_what_is_gone(dir, storage, chain, undamaged, what).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -523,12 +560,16 @@ async fn a_gap_is_repaired(storage: dugite_storage::StorageConfig) {
                 std::fs::remove_dir_all(dir.path().join("db/volatile")).unwrap();
             }
             leave_out(dir.path(), &chain[lost..=lost]);
-            match halts_in {
+            let gone = match halts_in {
                 Some(chunk) => {
                     stops_and_is_repaired(dir, &storage, &chain, lost, chunk, &undamaged, &what)
                         .await
                 }
                 None => is_cut_and_goes_on(dir, &storage, &chain, lost, &undamaged, &what).await,
+            };
+            // The log goes back into the last chunk, but not to the block in the older one.
+            if halts_in.is_some() || !blocks_in_the_log {
+                some_are_gone(gone, &chain[lost..], blocks_in_the_log, &what);
             }
         }
     }
@@ -615,21 +656,17 @@ async fn a_gap_behind_the_ledger_is_repaired(storage: dugite_storage::StorageCon
     has_the_ledger(&node, &at_the_cut, "up to the cut").await;
     drop(node);
 
-    // Cut, and the blocks come back.
-    let mut node = build_node(dir.path(), storage);
-    {
-        let mut db = node.chain_db.write().await;
-        for b in &chain[lost..] {
-            if db.has_block(&b.hash) {
-                continue;
-            }
-            let (slot, no) = (SlotNo(b.slot), BlockNo(b.block_no));
-            db.add_block(b.hash, slot, no, b.prev, b.cbor.clone())
-                .expect("taken");
-        }
-    }
-    start(&mut node).await.expect("a start with the blocks");
-    has_the_ledger(&node, &undamaged, "with the blocks").await;
+    // Cut, and the blocks come back. The last two are still stored, behind the gap.
+    let node = build_node(dir.path(), storage.clone());
+    let kept = |b: &Stored| node.chain_db.try_read().unwrap().has_block(&b.hash);
+    let stored: Vec<bool> = chain[lost..].iter().map(kept).collect();
+    let gone = stored.len() - 2;
+    assert!(gone > 0 && stored[..gone].iter().all(|s| !s), "{stored:?}");
+    assert_eq!(stored[gone..], [true; 2], "kept behind the gap");
+    close_node(node).await;
+    let what = "with the blocks";
+    let sent = a_peer_sends_what_is_gone(dir, &storage, &chain, &undamaged, what).await;
+    assert_eq!(sent, gone, "{what}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

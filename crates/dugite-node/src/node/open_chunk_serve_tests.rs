@@ -578,18 +578,24 @@ async fn after_a_halt_the_next_start_repairs_the_chain_and_serves_the_block() {
 
         restart_chain_db(&h, 0).await;
         if !still_in_the_log {
-            let mut db = h.node.chain_db.write().await;
             assert_eq!(
-                db.get_immutable_tip_point().and_then(|p| p.hash().copied()),
+                stored(&h).await.and_then(|p| p.hash().copied()),
                 Some(chain[first - 1].1),
                 "the chain ends before the damage"
             );
+            let queue = h.node.chain_sel_handle.clone().expect("a ChainSelQueue");
             for (n, (slot, hash, cbor)) in chain.iter().enumerate().skip(first) {
                 let (no, prev) = (n as u64 + 1, chain[n - 1].1);
                 let no = dugite_primitives::time::BlockNo(no);
-                db.add_block(*hash, SlotNo(*slot), no, prev, cbor.clone())
-                    .expect("a peer's copy is taken");
+                // A peer's copy. Those that are still stored are selected with the last
+                // one that is not.
+                queue
+                    .submit_block(*hash, SlotNo(*slot), no, prev, cbor.clone())
+                    .await
+                    .expect("the queue runs");
             }
+            let tip = h.node.chain_db.read().await.get_tip_info();
+            assert_eq!(tip.unwrap().1, chain[last].1);
         }
         for restart in 1..=3 {
             let db = h.node.chain_db.clone();
