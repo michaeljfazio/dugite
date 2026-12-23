@@ -33,7 +33,7 @@ pub fn encode_query_result(result: &QueryResult) -> Vec<u8> {
     enc.array(2).ok();
     enc.u32(4).ok(); // MsgResult tag
 
-    // QueryVersion2 (N2C v16+) response encoding for BlockQuery:
+    // QueryVersion2 response encoding for BlockQuery:
     //
     // Top-level queries (outer tags 1/2/3: GetSystemStart/GetChainBlockNo/GetChainPoint):
     //   [4, toCBOR result]  — result directly, no HFC wrapping
@@ -223,30 +223,6 @@ pub(crate) fn encode_query_result_value(
         QueryResult::ProtocolParams(pp, era) => {
             encode_era_pparams(enc, *era, pp);
         }
-        QueryResult::StakeDistribution(pools) => {
-            // Wire format: Map<pool_hash(28), IndividualPoolStake>
-            // IndividualPoolStake: array(2) [tag(30)[num,den], vrf_hash(32)]
-            // Haskell `poolsByTotalStakeFraction` (Shelley/API/Wallet.hs:185-201)
-            // reports each pool's share of TOTAL CIRCULATING stake, not of total
-            // active stake:
-            //   individualPoolStake = (stake / totalActive) * (totalActive / totalStake)
-            //                       = stake / totalStake
-            // where totalStake = maxLovelaceSupply - reserves - treasury. Dividing
-            // by total ACTIVE stake made every pool on a fully-delegated chain
-            // report ~1.0 instead of its real share (#905).
-            //
-            // Pools with no delegators are omitted entirely — Haskell's
-            // `calculatePoolDistr'` guards on `spssNumDelegators > 0` before
-            // inserting into the map.
-            let live: Vec<_> = pools.iter().filter(|p| p.stake > 0).collect();
-            enc.map(live.len() as u64).ok();
-            for pool in live {
-                enc.bytes(&pool.pool_id).ok();
-                enc.array(2).ok();
-                encode_reduced_rational(enc, pool.stake, pool.total_circulation);
-                enc.bytes(&pool.vrf_keyhash).ok();
-            }
-        }
         QueryResult::GovState(gov) => {
             encode_gov_state(enc, gov);
         }
@@ -285,8 +261,8 @@ pub(crate) fn encode_query_result_value(
             enc.u64(*treasury).ok();
             enc.u64(*reserves).ok();
         }
-        QueryResult::GenesisConfig(gc, version) => {
-            encode_genesis_config(enc, gc, *version);
+        QueryResult::GenesisConfig(gc) => {
+            encode_genesis_config(enc, gc);
         }
         QueryResult::NonMyopicMemberRewards(rewards) => {
             // `NonMyopicMemberRewards (Map (Either Coin (Credential Staking)) (Map (KeyHash
@@ -323,30 +299,12 @@ pub(crate) fn encode_query_result_value(
                 }
             }
         }
-        QueryResult::ProposedPParamsUpdates => {
-            // Empty map — Conway era uses governance proposals instead of PP updates
-            enc.map(0).ok();
-        }
         QueryResult::Constitution {
             url,
             data_hash,
             script_hash,
         } => {
             encode_constitution(enc, url, data_hash, script_hash.as_deref());
-        }
-        QueryResult::PoolDistr {
-            pools,
-            total_active_stake,
-        } => {
-            // Wire format: Map<pool_hash(28), IndividualPoolStake>
-            // IndividualPoolStake: array(2) [tag(30)[num,den], vrf_hash(32)]
-            //
-            // Deprecated at N2C V21 in favour of tag 36, and upstream answers
-            // it by delegating to `GetPoolDistr2` with the same argument
-            // (`fromLedgerPoolDistr $ answerPureBlockQuery cfg (GetPoolDistr2
-            // mPoolIds)`), so it reads the same `set`-snapshot distribution and
-            // applies the same zero-delegator filter (#964).
-            encode_pool_distr_legacy(enc, pools, *total_active_stake);
         }
         QueryResult::StakeDelegDeposits(deposits) => {
             // Wire format: `Map (Credential Staking) Coin`, `encodeMap`.
@@ -1320,32 +1278,6 @@ fn encode_stake_distribution2(
     enc.u64(total_active_stake).ok();
 }
 
-/// `GetPoolDistr` (tag 21) — the pre-V21 wire shape of the same distribution.
-///
-/// `IndividualPoolStake` here is `array(2)` (ratio + VRF hash) rather than
-/// tag 36's `array(3)`, but the DATA is identical: same `set` snapshot, same
-/// `spssStake / ssTotalActiveStake` ratio, same zero-delegator filter.
-fn encode_pool_distr_legacy(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    pools: &[crate::node::n2c_query::types::PoolDistrEntry],
-    total_active_stake: u64,
-) {
-    let total = total_active_stake.max(1);
-    let included: Vec<_> = pools.iter().filter(|p| p.delegator_count > 0).collect();
-    enc.map(included.len() as u64).ok();
-    for pool in included {
-        enc.bytes(&pool.pool_id).ok();
-        enc.array(2).ok();
-        // Reduced, like every other rational on this wire: a Haskell `Rational`
-        // is in lowest terms by construction (`%` normalises), and
-        // `spssStakeRatio` is built with `%.`. This arm wrote the raw
-        // numerator/denominator, so it disagreed with tag 36 byte-for-byte even
-        // once both used the same denominator.
-        encode_reduced_rational(enc, pool.stake, total);
-        enc.bytes(&pool.vrf_keyhash).ok();
-    }
-}
-
 fn encode_pool_distr2(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     pools: &[crate::node::n2c_query::types::PoolDistrEntry],
@@ -1367,18 +1299,12 @@ fn encode_pool_distr2(
     // *different* function: `poolsByTotalStakeFraction` (tag 37) computes
     // `calculatePoolDistr` and then rescales every ratio by
     // `totalActiveStake / circulation`, which is #905. `calculatePoolDistr'`
-    // (tags 21/36) performs no such rescale.
+    // (tag 36) performs no such rescale.
     //
     // Since circulation ≫ active stake, the wrong denominator shrank σ by that
     // whole factor — and `cardano-cli query leadership-schedule` reads σ
     // straight out of this answer, so a pool was told it led roughly half the
     // slots cardano-node said it led.
-    //
-    // Note the two encoders DISAGREED with each other: the tag-21 arm above
-    // divides by `total_active_stake` and is right, while tag 36 — the only
-    // one a V21+ client can reach, since tag 21 is deprecated there — was
-    // wrong. The reachable arm broken and the dead arm correct is the #978
-    // inversion, again.
     //
     // `guard (spssNumDelegators spss > 0)` drops pools with NO DELEGATORS, not
     // pools with no stake: a pool with delegators whose stake is zero stays in
@@ -1408,10 +1334,8 @@ fn encode_pool_distr2(
     // A literal 0 does not merely look odd, it fails to DECODE — `NonZero`'s reader
     // rejects it — so on a chain with no active stake (origin, or any pre-delegation
     // epoch) the whole reply is undecodable. This encoder clamped the ratio DENOMINATOR
-    // on the line above and then wrote the unclamped value here, so tag 36 — the only
-    // arm a V21+ client can reach — carried the defect while the debug path that had
-    // its own copy of this logic did not. The #978 inversion: the reachable arm broken,
-    // the one with a local fix correct. A real cardano-node emits 1 here.
+    // on the line above and then wrote the unclamped value here. A real cardano-node
+    // emits 1 here.
     enc.u64(total_active_stake.max(1)).ok();
 }
 
@@ -4193,36 +4117,14 @@ fn encode_system_start(enc: &mut minicbor::Encoder<&mut Vec<u8>>, time_str: &str
     enc.u64(picos).ok();
 }
 
-/// Encode legacy Shelley PParams as `array(18)` (N2C V16-V20 legacy format).
-/// Encode Shelley PParams in legacy format (V16-V20).
+/// Encode Shelley PParams.
 ///
-/// `array(18)` with ProtocolVersion as two flat integers at [14] and [15].
+/// `array(17)` with ProtocolVersion as `array(2) [major, minor]` at [14].
 pub(crate) fn encode_shelley_pparams(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     pp: &ShelleyPParamsSnapshot,
 ) {
-    encode_shelley_pparams_common(enc, pp, false);
-}
-
-/// Encode Shelley PParams in new format (V21+).
-///
-/// `array(17)` with ProtocolVersion as `array(2) [major, minor]` at [14].
-pub(crate) fn encode_shelley_pparams_v21(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    pp: &ShelleyPParamsSnapshot,
-) {
-    encode_shelley_pparams_common(enc, pp, true);
-}
-
-/// Shared Shelley PParams encoding. When `v21_protver` is true, uses
-/// `array(17)` with bundled ProtocolVersion; otherwise `array(18)` with
-/// flat major/minor fields per the legacy encoding.
-fn encode_shelley_pparams_common(
-    enc: &mut minicbor::Encoder<&mut Vec<u8>>,
-    pp: &ShelleyPParamsSnapshot,
-    v21_protver: bool,
-) {
-    enc.array(if v21_protver { 17 } else { 18 }).ok();
+    enc.array(17).ok();
     enc.u64(pp.min_fee_a).ok(); // [0] txFeePerByte
     enc.u64(pp.min_fee_b).ok(); // [1] txFeeFixed
     enc.u32(pp.max_block_body_size).ok(); // [2] maxBBSize
@@ -4237,19 +4139,14 @@ fn encode_shelley_pparams_common(
     encode_tagged_rational(enc, pp.tau_num, pp.tau_den); // [11] tau
     encode_tagged_rational(enc, pp.d_num, pp.d_den); // [12] d (decentralization)
     encode_nonce(enc, pp.extra_entropy.as_deref()); // [13] extraEntropy
-    if v21_protver {
-        // V21+: ProtocolVersion = array(2) [major, minor] at [14]
-        enc.array(2).ok();
-        enc.u64(pp.protocol_version_major).ok();
-        enc.u64(pp.protocol_version_minor).ok();
-    } else {
-        // V16-V20: ProtocolVersion as two flat integers at [14] and [15]
-        enc.u64(pp.protocol_version_major).ok();
-        enc.u64(pp.protocol_version_minor).ok();
-    }
-    // [15/16] minUTxOValue
+
+    // [14] protocolVersion
+    enc.array(2).ok();
+    enc.u64(pp.protocol_version_major).ok();
+    enc.u64(pp.protocol_version_minor).ok();
+    // [15] minUTxOValue
     enc.u64(pp.min_utxo_value).ok();
-    // [16/17] minPoolCost
+    // [16] minPoolCost
     enc.u64(pp.min_pool_cost).ok();
 }
 
@@ -4365,7 +4262,6 @@ fn encode_era_history(
 fn encode_genesis_config(
     enc: &mut minicbor::Encoder<&mut Vec<u8>>,
     gc: &crate::node::n2c_query::types::GenesisConfigSnapshot,
-    n2c_version: u16,
 ) {
     // CompactGenesis: array(15) matching ShelleyGenesis CBOR wire format
     enc.array(15).ok();
@@ -4409,14 +4305,8 @@ fn encode_genesis_config(
     // [10] maxLovelaceSupply: u64
     enc.u64(gc.max_lovelace_supply).ok();
 
-    // [11] protocolParams: version-gated encoding
-    // V16-V20: array(18) with flat ProtocolVersion at [14] and [15]
-    // V21+: array(17) with ProtocolVersion as array(2) [major, minor] at [14]
-    if n2c_version >= 21 {
-        encode_shelley_pparams_v21(enc, &gc.protocol_params);
-    } else {
-        encode_shelley_pparams(enc, &gc.protocol_params);
-    }
+    // [11] protocolParams
+    encode_shelley_pparams(enc, &gc.protocol_params);
 
     // [12] genDelegs: Map<hash28 -> array(2)[hash28, hash32]>
     encode_gen_delegs(enc, &gc.gen_delegs);
@@ -6688,35 +6578,39 @@ mod tests {
         assert_eq!(read_nonce(&mut d), last_epoch_block, "[7] lastEpochBlock");
     }
 
-    // ─── Stake distribution (tags 5, 10, 30) — pool IDs must be 28 bytes ────
+    // ─── Stake distribution (tags 36, 37) — pool IDs must be 28 bytes ────
 
     #[test]
     fn test_stake_distribution_pool_id_is_28_bytes() {
         // Build a query result with a pool ID stored as 28 bytes (normal path).
-        let result = QueryResult::StakeDistribution(vec![StakePoolSnapshot {
-            pool_id: vec![0xAB; 28],
-            stake: 1_000_000,
-            vrf_keyhash: vec![0u8; 32],
-            total_circulation: 54_000_000_000_000_000,
-        }]);
+        let result = QueryResult::StakeDistribution2 {
+            pools: vec![StakePoolSnapshot {
+                pool_id: vec![0xAB; 28],
+                stake: 1_000_000,
+                vrf_keyhash: vec![0u8; 32],
+                total_circulation: 54_000_000_000_000_000,
+            }],
+            total_active_stake: 1_000_000,
+        };
         let encoded = encode_query_result(&result);
         let inner = strip_wrappers(&encoded);
 
-        // Inner: map(1) { pool_id_bytes => array(2)[rational, vrf_hash] }
+        // Inner: array(2)[map(1) { pool_id_bytes => array(3)[..] }, total]
         let mut dec = Decoder::new(&inner);
+        dec.array().unwrap();
         dec.map().unwrap(); // map header
         let pool_id_bytes = dec.bytes().unwrap();
         assert_eq!(
             pool_id_bytes.len(),
             28,
-            "StakeDistribution pool_id must be 28 bytes, got {}",
+            "StakeDistribution2 pool_id must be 28 bytes, got {}",
             pool_id_bytes.len()
         );
     }
 
     #[test]
     fn test_pool_distr_pool_id_is_28_bytes() {
-        let result = QueryResult::PoolDistr {
+        let result = QueryResult::PoolDistr2 {
             pools: vec![PoolDistrEntry {
                 pool_id: vec![0xCD; 28],
                 stake: 500_000,
@@ -6729,12 +6623,13 @@ mod tests {
         let inner = strip_wrappers(&encoded);
 
         let mut dec = Decoder::new(&inner);
+        dec.array().unwrap();
         dec.map().unwrap();
         let pool_id_bytes = dec.bytes().unwrap();
         assert_eq!(
             pool_id_bytes.len(),
             28,
-            "PoolDistr pool_id must be 28 bytes, got {}",
+            "PoolDistr2 pool_id must be 28 bytes, got {}",
             pool_id_bytes.len()
         );
     }

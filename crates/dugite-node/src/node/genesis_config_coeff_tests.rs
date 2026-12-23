@@ -45,7 +45,7 @@ fn lsq_active_slots_coeff(genesis: &ShelleyGenesis) -> (u64, u64) {
     let era = state.era;
     let mut handler = QueryHandler::new(11);
     handler.update_state(state);
-    let result = handler.handle_query_cbor_versioned(&genesis_config_query(era), 21);
+    let result = handler.handle_query_cbor(&genesis_config_query(era));
     let encoded = encode_query_result(&result);
     let inner = strip_wrappers_for_test(&encoded);
     let mut dec = minicbor::Decoder::new(&inner);

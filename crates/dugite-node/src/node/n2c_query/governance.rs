@@ -310,7 +310,7 @@ pub(crate) fn handle_filtered_vote_delegatees(
     }
 }
 
-/// Handle GetDRepDelegations (tag 39, N2C V23+).
+/// Handle GetDRepDelegations (tag 39).
 ///
 /// Argument: tag(258) Set<DRep>
 ///   DRep = `array(2) [0|1, bstr(28)]` | `array(1) [2|3]`
@@ -1113,7 +1113,7 @@ mod tests {
         }
     }
 
-    // ─── GetDRepDelegations (tag 39, V23+) ──────────────────────────────────
+    // ─── GetDRepDelegations (tag 39) ──────────────────────────────────
 
     /// Build a snapshot with three DRep groups: one KeyHash DRep with two
     /// delegators, one AlwaysAbstain group with one delegator, and one

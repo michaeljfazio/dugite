@@ -855,12 +855,9 @@ impl N2CClient {
     /// Query the ledger peer snapshot (`GetLedgerPeerSnapshot` -- Shelley
     /// query tag 34).
     ///
-    /// `big_only` selects cardano-cli's `--all-ledger-peers` behaviour when
-    /// `false` is passed as `Some(false)` on a V23+ connection (peerKind 0 =
-    /// All); `Some(true)` requests only the "big" pools cumulatively holding
-    /// 90% of stake (peerKind 1). `None` uses the legacy V19-V22 request
-    /// shape (`array(1)[34]`, no peerKind byte at all) — the only shape a
-    /// pre-V23 node accepts (#456).
+    /// `big_only` selects cardano-cli's `--all-ledger-peers` behaviour when it is
+    /// `None` or `Some(false)` (peerKind 0 = All); `Some(true)` requests only the
+    /// "big" pools cumulatively holding 90% of stake (peerKind 1).
     pub async fn query_ledger_peer_snapshot(
         &mut self,
         big_only: Option<bool>,
@@ -885,7 +882,7 @@ impl N2CClient {
     }
 
     /// Query a stake pool's default governance vote
-    /// (`QueryStakePoolDefaultVote` -- Shelley query tag 35, V20+).
+    /// (`QueryStakePoolDefaultVote` -- Shelley query tag 35).
     ///
     /// `pool_id` is a single 28-byte pool key hash (NOT a set). Returns raw
     /// MsgResult CBOR payload: a bare word8 DefaultVote
@@ -1261,7 +1258,7 @@ impl N2CClient {
 
 /// `GetProposedPParamsUpdates` — Shelley LocalStateQuery tag 4.
 ///
-/// Deprecated at N2C V20+ and gone from `decodeShelleyQuery`, so the client no longer
+/// Gone from `decodeShelleyQuery`, so the client no longer
 /// sends it (its method, once mistaken for the ledger-state query, is removed). Kept
 /// as the constant a wire-bytes test pins against tag 12 (`DebugNewEpochState`).
 pub const SHELLEY_TAG_PROPOSED_PPARAMS_UPDATES: u32 = 4;

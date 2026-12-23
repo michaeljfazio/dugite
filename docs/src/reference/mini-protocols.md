@@ -1232,11 +1232,12 @@ era_query = [1, tag=0]    ; GetLedgerTip
 | 38 | GetMaxMajorProtocolVersion | V21 |
 | 39 | GetDRepDelegations | V23 |
 
-Dugite serves **every** tag in this table; the dispatch lives in
-`crates/dugite-node/src/node/n2c_query/mod.rs`. `GetFuturePParams` (33) always
-answers `Nothing`. `GetLedgerPeerSnapshot` (34) has distinct V19–V22 and V23+
-shapes. The three version-gated rejections (tag 4 from V20; tags 5 and 21 from
-V21) are enforced explicitly rather than silently answered.
+Dugite serves every tag that exists at V23; the dispatch lives in
+`crates/dugite-node/src/node/n2c_query/mod.rs`. `GetFuturePParams` (33)
+answers `Nothing`, or the parameters that are certain or expected for the next
+epoch. `GetLedgerPeerSnapshot` (34) has only the V23
+shape, with a peer kind. Tags 4, 5 and 21 do not exist at V23: like any other
+undecodable query they end the protocol.
 
 Beyond the Shelley `BlockQuery` tags, Dugite also serves the top-level queries
 `GetSystemStart`, `GetChainBlockNo`, `GetChainPoint`; the `QueryAnytime` query
