@@ -117,13 +117,20 @@ fn a_genesis_delegation_is_the_file_of_cardano_cli() {
     }
 }
 
-/// The signing keys that dugite-cli makes have cardano-cli's form.
+/// The signing keys that dugite-cli makes have cardano-cli's form, and both verification keys are
+/// the one that belongs to the signing key.
 #[test]
 fn vrf_and_kes_keys_have_the_form_of_cardano_cli() {
     let (dir, recorded) = (tempfile::tempdir().unwrap(), recorded());
+    let derive = "key verification-key --signing-key-file s --verification-key-file OUT";
     for kind in ["vrf", "kes"] {
         let theirs = &recorded[kind];
         let signing = theirs["signing"].as_str().unwrap();
+        std::fs::write(dir.path().join("s"), signing).unwrap();
+        let derived = written(dir.path(), derive);
+        let expected: Value = serde_json::from_str(theirs["derived"].as_str().unwrap()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&derived).unwrap(), expected);
+
         let upper = kind.to_uppercase();
         for make in [
             format!("node key-gen-{upper}"),
@@ -138,6 +145,7 @@ fn vrf_and_kes_keys_have_the_form_of_cardano_cli() {
             let head = if kind == "vrf" { 2 } else { 3 };
             assert_eq!(cbor(&made)[..head], cbor(signing)[..head], "{make}");
             let public = std::fs::read_to_string(dir.path().join("v")).unwrap();
+            assert_eq!(cbor(&public), cbor(&written(dir.path(), derive)), "{make}");
             if kind == "vrf" {
                 assert_eq!(cbor(&made)[34..], cbor(&public)[2..], "{make}");
             }
@@ -161,4 +169,58 @@ fn build_raw_needs_the_fee() {
     assert!(!dir.path().join("OUT").exists());
     let with_fee = [&args[..], &["--fee", "0"]].concat();
     assert!(run(dir.path(), &with_fee).is_some());
+}
+
+/// The key files that earlier versions wrote can still be read.
+#[test]
+fn the_older_vrf_and_kes_files_are_read() {
+    let (dir, recorded) = (tempfile::tempdir().unwrap(), recorded());
+    for kind in ["vrf", "kes"] {
+        let theirs = &recorded[kind];
+        let mut key: Value = serde_json::from_str(theirs["signing"].as_str().unwrap()).unwrap();
+        let bytes = cbor(theirs["signing"].as_str().unwrap());
+        let older = match kind {
+            "vrf" => [&[0x58, 0x20][..], &bytes[2..34]].concat(),
+            _ => [&[0x59, 0x02, 0x64][..], &bytes[3..], &[0; 4]].concat(),
+        };
+        key["cborHex"] = hex::encode(older).into();
+        std::fs::write(dir.path().join("s"), key.to_string()).unwrap();
+        let line = "key verification-key --signing-key-file s --verification-key-file OUT";
+        let derived = written(dir.path(), line);
+        assert_eq!(cbor(&derived), cbor(theirs["derived"].as_str().unwrap()));
+    }
+}
+
+#[test]
+fn the_initial_txin_is_that_of_cardano_cli() {
+    let (dir, recorded) = (keys(), recorded());
+    let line = "genesis initial-txin --verification-key-file GenesisUTxOVerificationKey_ed25519";
+    for (network, tx_in) in recorded["initial_txin"].as_object().unwrap() {
+        let line = format!("{line} {network}");
+        let args: Vec<&str> = line.split(' ').collect();
+        let printed = run(dir.path(), &args).unwrap();
+        assert_eq!(printed.trim_end(), tx_in.as_str().unwrap());
+        assert_eq!(
+            written(dir.path(), &format!("{line} --out-file OUT")),
+            tx_in.as_str().unwrap()
+        );
+    }
+    let args: Vec<&str> = line.split(' ').collect();
+    assert_eq!(run(dir.path(), &args), None, "without a network");
+}
+
+#[test]
+fn pool_metadata_is_checked_as_in_cardano_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = recorded();
+    let documents = recorded["pool_metadata"].as_array().unwrap();
+    assert_eq!(documents.len(), 29);
+    for document in documents {
+        let text = document[0].as_str().unwrap();
+        std::fs::write(dir.path().join("md"), text).unwrap();
+        let args = ["stake-pool", "metadata-hash", "--pool-metadata-file", "md"];
+        let ours = run(dir.path(), &args);
+        let ours = ours.as_deref().map(str::trim_end);
+        assert_eq!(ours, document[1].as_str(), "{text}");
+    }
 }

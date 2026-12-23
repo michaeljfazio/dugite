@@ -42,6 +42,7 @@ const GENESIS_UTXO_VKEY: &str = "GenesisUTxOVerificationKey_ed25519";
 const VRF_VKEY: &str = "VrfVerificationKey_PraosVRF";
 const VRF_SKEY: &str = "VrfSigningKey_PraosVRF";
 const KES_VKEY: &str = "KesVerificationKey_ed25519_kes_2^6";
+const KES_SKEY: &str = "KesSigningKey_ed25519_kes_2^6";
 /// cardano-cli's type for a BLS signing key, with its spelling.
 const BLS_SKEY: &str = "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signature-Size";
 /// `byron.rs` writes and reads this type; cardano-cli has no envelope for the key.
@@ -196,7 +197,7 @@ pub(crate) const COLD_SIGNING_TYPES: &[&str] = &[
     "StakePoolSigningKey_ed25519",
     "GenesisDelegateSigningKey_ed25519",
 ];
-/// `transaction sign` and `transaction witness`, `key verification-key`. cardano-cli also takes
+/// `transaction sign`, `transaction witness` and `key verification-key`. cardano-cli also takes
 /// the extended and the Byron keys, which dugite-cli cannot sign with.
 pub(crate) const SIGNING_TYPES: &[&str] = &[
     "PaymentSigningKeyShelley_ed25519",
@@ -209,6 +210,8 @@ pub(crate) const SIGNING_TYPES: &[&str] = &[
     "ConstitutionalCommitteeColdSigningKey_ed25519",
     "ConstitutionalCommitteeHotSigningKey_ed25519",
 ];
+/// `key verification-key`, besides [`SIGNING_TYPES`]
+pub(crate) const NODE_SIGNING_TYPES: &[&str] = &[VRF_SKEY, KES_SKEY];
 pub(crate) const VRF_SIGNING_TYPES: &[&str] = &[VRF_SKEY];
 pub(crate) const BLS_SIGNING_TYPES: &[&str] = &[BLS_SKEY];
 
@@ -265,8 +268,10 @@ pub(crate) fn parse_key(text: &str, accepted: &[&str]) -> Result<(String, Vec<u8
 
 fn key_lengths(kind: &str) -> &'static [usize] {
     match kind {
-        // cardano-cli's has the public key too; dugite-cli writes the seed alone
+        // The seed and the public key. dugite-cli 2.8 and earlier wrote the seed alone.
         VRF_SKEY => &[32, 64],
+        // dugite-cli 2.8 and earlier wrote the period, always 0, after the key.
+        KES_SKEY => &[608, 612],
         "ByronSigningKey" => &[96],
         "ByronLegacySigningKey" | "ByronSigningKeyLegacy" => &[128],
         BYRON_GENESIS_VKEY => &[64],

@@ -5,6 +5,10 @@
  "drep_update": "{\n    \"type\": \"Certificate\",\n    \"description\": \"DRep Key Update Certificate\",\n    \"cborHex\": \"83128200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86f6\"\n}\n",
  "drep_registration_anchor": "{\n    \"type\": \"Certificate\",\n    \"description\": \"DRep Key Registration Certificate\",\n    \"cborHex\": \"84108200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d861a1dcd6500826d68747470733a2f2f612e622f6358202222222222222222222222222222222222222222222222222222222222222222\"\n}\n",
  "drep_update_anchor": "{\n    \"type\": \"Certificate\",\n    \"description\": \"DRep Key Update Certificate\",\n    \"cborHex\": \"83128200581cc6426ad69afc984bea082655f2f00522a7eb1c6c1efdbc18a7cf4d86826d68747470733a2f2f612e622f6358202222222222222222222222222222222222222222222222222222222222222222\"\n}\n",
+ "initial_txin": {
+  "--mainnet": "761ef0d014da6985b45522faaf631d6388953edf4b096bfb779c57a131acb070#0",
+  "--testnet-magic 42": "63c030627e221fa3f71f14ff17e9ad60a933804aaec97e98d2ef17f5c74c2457#0"
+ },
  "vrf": {
   "signing": "{\n    \"type\": \"VrfSigningKey_PraosVRF\",\n    \"description\": \"VRF Signing Key\",\n    \"cborHex\": \"5840c7d6e766d4bcc4ffbf7f40382e97f8516c91a26650f49d86730b9a395ad2ce4c1b56401f8a5819cb4f6e260cc70a774a8e1225c06a268891b1f15f82537d7b89\"\n}\n",
   "verification": "{\n    \"type\": \"VrfVerificationKey_PraosVRF\",\n    \"description\": \"VRF Verification Key\",\n    \"cborHex\": \"58201b56401f8a5819cb4f6e260cc70a774a8e1225c06a268891b1f15f82537d7b89\"\n}\n",
@@ -14,5 +18,123 @@
   "signing": "{\n    \"type\": \"KesSigningKey_ed25519_kes_2^6\",\n    \"description\": \"KES Signing Key\",\n    \"cborHex\": \"59026065f34da1304d807b65551986343a4525370af6b9e40671f096d71b698cceca094ad20a4e79d8f43c0f173593c8a5865c8af4137e710995f8f82f08c7b7d4ab9386888f5a1ca7b64a6ef9f0b4d953f8a172d5037dd22da026c4a4a09338252c4c32ccb718120a06ffe8d3ae1e2d59262d66ede7ae59f13ade30ba495d2df9c2e85a9f8e7b1a4fb23eb93095ad7dcb2d97829129277ce360b1a717ca80962f83d014ba5ac8fc98d29da44f246923f564519e352d1c0963d4a3a9d2a390d7ca4e9aa878ae354889e0af28fa8e638b8be7145f4e99019c5767827c1ecb5b6b9f552f506c6794a3ebd3f1a88271710a14dc27649eea4ded7303cdca6d899acf2b39a62a67da30be82eb4000c53ec324f5c7305cb8453390d71c3d04854b92abc6f212649e8c23e085787fbe3dcb50de9bf5d641ca285befaa8b232f50a7d22b106efdca1812de364b1d882c9e4eb08b938ee88ed353daa5657276c79ee5081f0d22fc30ad944ece84046d949d2a8632012bf47fce0c8c7de9b7d768ece4182ad4136a6af336c0836a32845aab99f53cb1e812603df454347c543a07b1b36fe2bd1bd5e6051841c825411924018a753dd4e639d15381358b76734ba96db487f0c1fefffc31490ce0469e60fc2d23cb0573bc3b75a017023239047fc6f0f9cd2f6f040ca795cae73bbc211b893070203f38517d2adbd12c22ce316fc28f7f50e03abe9ff8399548fb456e9b7dae7100883cf7bcaaffc6fbebe99e146ff53a9d670739342e08d97cbd43c51ed569ab8c46a627d4c58bcc9c1dc1b4e37cbe8d071bb74e8df1d69f482498c5fd007c33273fdd15ef959359320178fa2b85bec450afc64a15\"\n}\n",
   "verification": "{\n    \"type\": \"KesVerificationKey_ed25519_kes_2^6\",\n    \"description\": \"KES Verification Key\",\n    \"cborHex\": \"582082d99a545a1d55af99427bb64569a1497300d73bb18aeb70b7faf7cd96222d1b\"\n}\n",
   "derived": "{\n    \"type\": \"KesVerificationKey_ed25519_kes_2^6\",\n    \"description\": \"\",\n    \"cborHex\": \"582082d99a545a1d55af99427bb64569a1497300d73bb18aeb70b7faf7cd96222d1b\"\n}\n"
- }
+ },
+ "pool_metadata": [
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   "44b679c9524c1c2bfecd76fea34cb3294cfaa0b486289e1c543aaaff27c2e26f"
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\", \"extra\": 1}",
+   "666f47070e0108422860c5b0197650d69ebb40223deee60e1d9a01df6add4a79"
+  ],
+  [
+   "{\"name\": \"éééééééééééééééééééééééééééééééééééééééééééééééééé\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   "220adc3640800314c6356d3c90c69f76ae62c2e4f150e59e824b9ddce5be5439"
+  ],
+  [
+   "{\"name\": \"nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   "be2eff2bac0aca6c42ee09d64ebc6834acf0b2eea7178f6263f9fca7400702d3"
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"AB\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABCDE\", \"homepage\": \"h\"}",
+   "824a720100929716a388a65928fc15b6e707ea5df7b0e59b0d45cb2adcda84c7"
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABCDEF\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": \"\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   "ed22d495e1fa54a192bfd6758ad59aee450b0597ce47328c34a0ec1d51c302da"
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"\"}",
+   "a301c4daeef13b1e34c8d81e485e7d0fad2201186da73464be94222349d7ba87"
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\"}",
+   "c1f8cd18fa9fbdab5ede3f76edc51b711c55591d13ee6b9e63360c9dcb8f6922"
+  ],
+  [
+   "{\"name\": 1, \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": null, \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "[]",
+   null
+  ],
+  [
+   "{}",
+   null
+  ],
+  [
+   "null",
+   null
+  ],
+  [
+   "\"x\"",
+   null
+  ],
+  [
+   "",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"} x",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}\n",
+   "c6b838b62fcd0eefbe36a3ef68ad4c1b4963f7600c74a90c58d7ff7291fdd06f"
+  ],
+  [
+   "{\"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"homepage\": \"h\"}",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\"}",
+   null
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\"}",
+   "d04b9302cb6ccad578dfe16887969d9536f2f2506314ec881b5332e8a8fc3a4b"
+  ],
+  [
+   "{\"name\": \"n\", \"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\"}",
+   null
+  ],
+  [
+   "{\"name\":\"n\",\"name\":1,\"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   "e8c9d62a24d851670c63e1726c48004444acb90f9d71bb73cb723e1b6a353fd8"
+  ],
+  [
+   "{\"name\":1,\"name\":\"n\",\"description\": \"d\", \"ticker\": \"ABC\", \"homepage\": \"h\"}",
+   null
+  ]
+ ]
 }

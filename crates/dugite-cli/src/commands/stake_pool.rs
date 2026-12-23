@@ -1,7 +1,8 @@
 use super::key_file;
 use super::op_cert_counter::IssueCounter;
 use super::pool_args;
-use anyhow::Result;
+use super::tx_metadata::{parse_json, Json};
+use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
 use std::net::Ipv4Addr;
@@ -416,12 +417,47 @@ impl StakePoolCmd {
             }
             StakePoolSubcommand::MetadataHash { pool_metadata_file } => {
                 let data = std::fs::read(&pool_metadata_file)?;
+                check_metadata(&data)
+                    .with_context(|| format!("{}", pool_metadata_file.display()))?;
                 let hash = blake2b_256(&data);
                 println!("{}", hex::encode(hash.as_bytes()));
                 Ok(())
             }
         }
     }
+}
+
+/// cardano-api's `validateAndHashStakePoolMetadata`: wallets do not show other metadata.
+fn check_metadata(data: &[u8]) -> Result<()> {
+    if data.len() > 512 {
+        anyhow::bail!(
+            "stake pool metadata has at most 512 bytes, this has {}",
+            data.len()
+        );
+    }
+    let json = parse_json(std::str::from_utf8(data)?).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let Json::Object(fields) = json else {
+        anyhow::bail!("stake pool metadata is a JSON object");
+    };
+    for (name, lengths) in [
+        ("name", 0..=50),
+        ("description", 0..=255),
+        ("ticker", 3..=5),
+        ("homepage", 0..=usize::MAX),
+    ] {
+        let Some(Json::String(text)) = fields.get(name) else {
+            anyhow::bail!("stake pool metadata needs the text \"{name}\"");
+        };
+        let length = text.chars().count();
+        if !lengths.contains(&length) {
+            anyhow::bail!(
+                "\"{name}\" has {} to {} characters, this one has {length}",
+                lengths.start(),
+                lengths.end()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Relay specification for pool registration
