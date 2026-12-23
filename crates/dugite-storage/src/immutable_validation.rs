@@ -621,10 +621,19 @@ pub(crate) fn last_chunk_is_intact(
     chunk_size: u64,
     body_check: BodyCheck,
 ) -> Result<bool, ImmutableDBError> {
-    let numbers = chunk_numbers(dir)?;
+    last_of_is_intact(dir, &chunk_numbers(dir)?, chunk_size, body_check)
+}
+
+/// [`last_chunk_is_intact`] for a chain that has only these chunks, ascending.
+pub(crate) fn last_of_is_intact(
+    dir: &Path,
+    numbers: &[u64],
+    chunk_size: u64,
+    body_check: BodyCheck,
+) -> Result<bool, ImmutableDBError> {
     let reader = Reader {
         dir,
-        numbers: &numbers,
+        numbers,
         chunk_size,
         body_check,
         #[cfg(test)]

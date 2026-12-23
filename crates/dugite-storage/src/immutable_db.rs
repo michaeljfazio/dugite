@@ -31,8 +31,8 @@ use crate::block_index::{BlockIndex, BlockLocation, InMemoryBlockIndex};
 use crate::chunk_reader::{self, ChunkReaderTrait};
 use crate::config::ImmutableConfig;
 use crate::immutable_validation::{
-    change, last_chunk_is_intact, read_file, remove_if_there, shelley_body_check, validate,
-    BodyCheck,
+    change, last_chunk_is_intact, last_of_is_intact, read_file, remove_if_there,
+    shelley_body_check, validate, BodyCheck,
 };
 use dugite_primitives::hash::Hash32;
 use std::collections::{HashMap, HashSet};
@@ -641,6 +641,8 @@ pub(crate) fn extract_header_bounds(cbor: &[u8]) -> (u16, u16) {
 /// (via `open_for_writing`) with append-only writes.
 pub struct ImmutableDB {
     dir: PathBuf,
+    /// See [`Self::findings`].
+    findings: Vec<String>,
     chunks: Vec<ChunkMeta>,
     block_index: BlockIndex,
     total_blocks: u64,
@@ -686,8 +688,74 @@ pub struct ImmutableDB {
     may_have_clean_marker: bool,
 }
 
+/// What [`ImmutableDB::inspect_tail_chunk`] finds in the last chunk.
+enum TailChunk {
+    /// The index and the data agree.
+    Intact,
+    /// Neither data nor an index entry: left by an earlier open.
+    Empty,
+    /// The data file is empty, but the index names `blocks` blocks.
+    BlocksLost {
+        blocks: usize,
+        first_hash: Hash32,
+        from_slot: Option<u64>,
+    },
+    /// There is data, and no index entry that fits it.
+    Unservable { reason: &'static str },
+    /// The first `entries` blocks are good and end at `data_end`.
+    GoodUpTo {
+        entries: usize,
+        dropped: usize,
+        data_end: u64,
+        torn_index_bytes: usize,
+    },
+}
+
+/// The last chunk of a chain when it does not follow the chunk before it.
+struct DetachedTail {
+    prev: u64,
+    prev_tip_hash: [u8; 32],
+    chunk: u64,
+    prev_hash: [u8; 32],
+}
+
+/// The part of the last chunk that is good, see [`TailChunk::GoodUpTo`].
+#[derive(Clone, Copy)]
+struct TailCut {
+    chunk: u64,
+    entries: usize,
+    data_end: u64,
+}
+
+/// The chunks as the repair at a node's start would leave them, for an open that
+/// changes nothing.
+struct ChunkView {
+    /// The numbers of the chunks that stay, ascending.
+    chunks: Vec<u64>,
+    cut: Option<TailCut>,
+    findings: Vec<String>,
+}
+
+/// The numbers of the files `NNNNN.<extension>` in `dir`, ascending.
+fn chunk_numbers(dir: &Path, extension: &str) -> std::io::Result<Vec<u64>> {
+    let mut nums = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        if let Some(num) = name
+            .to_string_lossy()
+            .strip_suffix(extension)
+            .and_then(|n| n.strip_suffix('.'))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            nums.push(num);
+        }
+    }
+    nums.sort();
+    Ok(nums)
+}
+
 impl ImmutableDB {
-    /// Open an ImmutableDB from a directory of chunk files using default (in-memory) config.
+    /// Open an ImmutableDB from a directory of chunk files using the default config.
     ///
     /// Scans all `.chunk` and `.secondary` files and builds an in-memory
     /// hash index for O(1) block lookups. For preview (~4M blocks) this
@@ -707,36 +775,68 @@ impl ImmutableDB {
         dir: &Path,
         config: &ImmutableConfig,
     ) -> Result<Self, ImmutableDBError> {
-        Self::scan(dir, config, None)
+        Self::scan(dir, config, None, None)
+    }
+
+    /// Open the chunk files to look at them. No file is written, renamed or removed,
+    /// and none is created, whatever state the database is in.
+    ///
+    /// The blocks are the ones that stay when a node repairs the last chunk at its
+    /// start; [`Self::findings`] says what it would change. As with
+    /// [`Self::open`], a fault below the last chunk that the indexes show is an error.
+    /// The full check of all blocks is not made. A finding says so when the next start
+    /// of a node makes it; `body_check` is the one that check uses.
+    ///
+    /// The block index is built in memory. The default one is a file, `hash_index.dat`,
+    /// which is opened for writing, and built anew when it does not fit the blocks: so
+    /// after any damage.
+    pub fn open_read_only(dir: &Path, body_check: BodyCheck) -> Result<Self, ImmutableDBError> {
+        let config = ImmutableConfig {
+            index_type: crate::config::BlockIndexType::InMemory,
+            ..ImmutableConfig::default()
+        };
+        Self::scan(dir, &config, None, Some(body_check))
+    }
+
+    /// What [`Self::open_read_only`] found that is not as it should be. A node repairs
+    /// it at its start.
+    pub fn findings(&self) -> &[String] {
+        &self.findings
     }
 
     /// Open the chunk files for reading. With a `chunk_size`, the slot of a
     /// Byron EBB is recovered from its epoch number (see [`Self::entry_slot`]),
     /// so that the chunk ranges and the tip hold when an EBB is the only block
-    /// of the last chunk.
+    /// of the last chunk. `look_with`: see [`Self::open_read_only`]; without it, the
+    /// last chunk is repaired.
     fn scan(
         dir: &Path,
         config: &ImmutableConfig,
         chunk_size: Option<u64>,
+        look_with: Option<BodyCheck>,
     ) -> Result<Self, ImmutableDBError> {
-        debug!(dir = %dir.display(), index_type = ?config.index_type, "Opening ImmutableDB");
+        let read_only = look_with.is_some();
+        debug!(dir = %dir.display(), index_type = ?config.index_type, read_only, "Opening ImmutableDB");
 
         // #926/#928: make on-disk state self-consistent (or refuse) before
         // the scan below trusts any of it.
-        Self::reconcile_chunks_on_disk(dir)?;
-
-        let mut chunk_nums = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if let Some(num_str) = name_str.strip_suffix(".chunk") {
-                if let Ok(num) = num_str.parse::<u64>() {
-                    chunk_nums.push(num);
-                }
+        let ChunkView {
+            chunks: chunk_nums,
+            cut,
+            mut findings,
+        } = if let Some(body_check) = look_with {
+            let mut view = Self::view_chunks(dir)?;
+            let next_start = Self::next_start_checks_all(dir, &view, body_check)?;
+            view.findings.extend(next_start);
+            view
+        } else {
+            Self::reconcile_chunks_on_disk(dir)?;
+            ChunkView {
+                chunks: chunk_numbers(dir, "chunk")?,
+                cut: None,
+                findings: Vec::new(),
             }
-        }
-        chunk_nums.sort();
+        };
 
         if chunk_nums.is_empty() {
             debug!("ImmutableDB: no chunk files found");
@@ -752,8 +852,12 @@ impl ImmutableDB {
                     )?)
                 }
             };
+            if read_only && dir.join("tip.meta").try_exists()? {
+                findings.push("tip.meta names a tip, but no block is stored".into());
+            }
             return Ok(ImmutableDB {
                 dir: dir.to_path_buf(),
+                findings,
                 chunks: Vec::new(),
                 block_index,
                 total_blocks: 0,
@@ -793,8 +897,12 @@ impl ImmutableDB {
                 continue;
             }
 
-            let chunk_len = chunk_path.metadata()?.len();
-            let secondary_data = fs::read(&secondary_path)?;
+            let mut chunk_len = chunk_path.metadata()?.len();
+            let mut secondary_data = fs::read(&secondary_path)?;
+            if let Some(cut) = cut.filter(|cut| cut.chunk == chunk_num) {
+                chunk_len = cut.data_end;
+                secondary_data.truncate(cut.entries * SECONDARY_ENTRY_SIZE);
+            }
             let entry_count = secondary_data.len() / SECONDARY_ENTRY_SIZE;
             if entry_count == 0 {
                 if !secondary_data.is_empty() {
@@ -1024,38 +1132,55 @@ impl ImmutableDB {
             {
                 let block_no = recovered.unwrap_or(meta_bn);
                 if block_no != meta_bn {
-                    warn!(
-                        tip_slot,
-                        tip_hash = %tip_hash.to_hex(),
-                        meta_block_no = meta_bn,
-                        tip_block_no = block_no,
-                        "ImmutableDB: tip.meta has a wrong block number for the tip — \
-                         using the tip block's own and rewriting tip.meta"
-                    );
-                    if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, block_no) {
-                        warn!(error = %e, "ImmutableDB: failed to rewrite tip.meta");
+                    if read_only {
+                        findings.push(format!(
+                            "tip.meta gives the tip block the number {meta_bn}, its own is {block_no}"
+                        ));
+                    } else {
+                        warn!(
+                            tip_slot,
+                            tip_hash = %tip_hash.to_hex(),
+                            meta_block_no = meta_bn,
+                            tip_block_no = block_no,
+                            "ImmutableDB: tip.meta has a wrong block number for the tip — \
+                             using the tip block's own and rewriting tip.meta"
+                        );
+                        if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, block_no) {
+                            warn!(error = %e, "ImmutableDB: failed to rewrite tip.meta");
+                        }
                     }
                 }
                 block_no
             }
             Some((meta_slot, meta_hash, meta_bn)) if total_blocks > 0 => {
                 let clamped_bn = recovered.unwrap_or(total_blocks);
-                // #928.
-                warn!(
-                    meta_slot,
-                    meta_hash = %meta_hash.to_hex(),
-                    meta_block_no = meta_bn,
-                    indexed_slot = tip_slot,
-                    indexed_hash = %tip_hash.to_hex(),
-                    clamped_block_no = clamped_bn,
-                    block_no_recovered_by_decode = recovered.is_some(),
-                    "ImmutableDB: tip.meta disagrees with the indexed chain — \
-                     preferring the indexed chain and rewriting tip.meta"
-                );
-                if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, clamped_bn) {
-                    warn!(error = %e, "ImmutableDB: failed to rewrite clamped tip.meta");
+                if read_only {
+                    findings.push(format!(
+                        "tip.meta names slot {meta_slot} as the tip, the last indexed block is at \
+                         slot {tip_slot}"
+                    ));
+                } else {
+                    // #928.
+                    warn!(
+                        meta_slot,
+                        meta_hash = %meta_hash.to_hex(),
+                        meta_block_no = meta_bn,
+                        indexed_slot = tip_slot,
+                        indexed_hash = %tip_hash.to_hex(),
+                        clamped_block_no = clamped_bn,
+                        block_no_recovered_by_decode = recovered.is_some(),
+                        "ImmutableDB: tip.meta disagrees with the indexed chain — \
+                         preferring the indexed chain and rewriting tip.meta"
+                    );
+                    if let Err(e) = Self::write_tip_meta(dir, tip_slot, &tip_hash, clamped_bn) {
+                        warn!(error = %e, "ImmutableDB: failed to rewrite clamped tip.meta");
+                    }
                 }
                 clamped_bn
+            }
+            Some(_) if read_only => {
+                findings.push("tip.meta names a tip, but no block is stored".into());
+                0
             }
             Some(_) => {
                 // #928: stale tip.meta over an empty DB (everything reconciled
@@ -1082,6 +1207,7 @@ impl ImmutableDB {
 
         Ok(ImmutableDB {
             dir: dir.to_path_buf(),
+            findings,
             chunks,
             block_index,
             total_blocks,
@@ -1133,23 +1259,8 @@ impl ImmutableDB {
     /// - A `.secondary` without its `.chunk` is warned about and ignored;
     ///   empty (0-byte) chunk artifacts from a previous open are removed.
     fn reconcile_chunks_on_disk(dir: &Path) -> Result<(), ImmutableDBError> {
-        let mut chunk_nums = Vec::new();
-        let mut secondary_nums = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if let Some(num_str) = name_str.strip_suffix(".chunk") {
-                if let Ok(num) = num_str.parse::<u64>() {
-                    chunk_nums.push(num);
-                }
-            } else if let Some(num_str) = name_str.strip_suffix(".secondary") {
-                if let Ok(num) = num_str.parse::<u64>() {
-                    secondary_nums.push(num);
-                }
-            }
-        }
-        chunk_nums.sort();
+        let mut chunk_nums = chunk_numbers(dir, "chunk")?;
+        let secondary_nums = chunk_numbers(dir, "secondary")?;
 
         for &num in &secondary_nums {
             if !chunk_nums.contains(&num) {
@@ -1188,11 +1299,120 @@ impl ImmutableDB {
         // per-chunk check passed. Haskell's validateChunk throws
         // ChunkFileDoesntFit when a chunk's first block does not chain onto
         // the previous chunk's tip; this is the dugite equivalent.
-        Self::check_chunk_boundaries(dir, |cbor| {
-            dugite_serialization::decode_block_minimal(cbor)
-                .ok()
-                .map(|b| *b.prev_hash().as_bytes())
+        Self::check_chunk_boundaries(dir, Self::prev_hash_of)
+    }
+
+    fn prev_hash_of(cbor: &[u8]) -> Option<[u8; 32]> {
+        dugite_serialization::decode_block_minimal(cbor)
+            .ok()
+            .map(|b| *b.prev_hash().as_bytes())
+    }
+
+    /// The checks of [`Self::reconcile_chunks_on_disk`] without its repairs.
+    fn view_chunks(dir: &Path) -> Result<ChunkView, ImmutableDBError> {
+        let mut chunks = chunk_numbers(dir, "chunk")?;
+        let mut findings = Vec::new();
+        let mut cut = None;
+        for num in chunk_numbers(dir, "secondary")? {
+            if chunks.binary_search(&num).is_err() {
+                findings.push(format!("chunk {num:05} has an index but no data file"));
+            }
+        }
+        while let Some(&tail) = chunks.last() {
+            let finding = match Self::inspect_tail_chunk(dir, tail)? {
+                TailChunk::Intact => break,
+                TailChunk::GoodUpTo {
+                    entries,
+                    dropped,
+                    data_end,
+                    torn_index_bytes,
+                } => {
+                    cut = Some(TailCut {
+                        chunk: tail,
+                        entries,
+                        data_end,
+                    });
+                    findings.push(format!(
+                        "chunk {tail:05}, the last one, is good up to its block {entries} (byte \
+                         {data_end}); {dropped} more index entries and {torn_index_bytes} bytes of \
+                         a torn one do not fit the data"
+                    ));
+                    break;
+                }
+                TailChunk::Empty => {
+                    format!("chunk {tail:05} is empty")
+                }
+                TailChunk::BlocksLost {
+                    blocks, from_slot, ..
+                } => format!(
+                    "the data file of chunk {tail:05} is empty, but its index names {blocks} blocks \
+                     from slot {}",
+                    from_slot.unwrap_or(0)
+                ),
+                TailChunk::Unservable { reason } => {
+                    format!("chunk {tail:05} cannot be used: {reason}")
+                }
+            };
+            findings.push(finding);
+            chunks.pop();
+        }
+        for &num in chunks.split_last().map_or(&[][..], |(_, body)| body) {
+            Self::check_body_chunk(dir, num)?;
+        }
+        if let Some(tail) = Self::find_detached_tail(dir, &chunks, Self::prev_hash_of)? {
+            findings.push(format!(
+                "chunk {:05}, the last one, does not follow the chain, which ends in chunk {:05}",
+                tail.chunk, tail.prev
+            ));
+            chunks.retain(|&num| num <= tail.prev);
+            cut = None;
+        }
+        Ok(ChunkView {
+            chunks,
+            cut,
+            findings,
         })
+    }
+
+    /// Why the next start of a node reads and checks every stored block, if it does:
+    /// see [`Self::open_for_writing_checked`]. That may cut the chain anywhere.
+    fn next_start_checks_all(
+        dir: &Path,
+        view: &ChunkView,
+        body_check: BodyCheck,
+    ) -> Result<Option<String>, ImmutableDBError> {
+        if view.chunks.is_empty() {
+            return Ok(None);
+        }
+        let consequence = "The next start of a node checks every stored block, and the tip may \
+                           change";
+        if read_file(&dir.join(CLEAN_MARKER))?.as_deref() != Some(CLEAN_MARKER_CONTENT) {
+            return Ok(Some(format!(
+                "the database was not closed cleanly, or by another version. {consequence}"
+            )));
+        }
+        // The last chunk is known to be damaged, and that is a finding.
+        if view.cut.is_some() {
+            return Ok(None);
+        }
+        let Some(chunk_size) = fs::read_to_string(dir.join(CHUNK_SIZE_MARKER))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .filter(|&size| size > 0)
+        else {
+            return Ok(Some(
+                "the slots per chunk are not recorded, as before the first start of a node, so \
+                 the index of the last chunk was not compared with its blocks"
+                    .into(),
+            ));
+        };
+        let intact = last_of_is_intact(dir, &view.chunks, chunk_size, body_check)?;
+        Ok((!intact).then(|| {
+            format!(
+                "the index of the last chunk is not the one its blocks give, or they do not \
+                 follow each other. {consequence}"
+            )
+        }))
     }
 
     /// Verify that each indexed chunk's first block chains (prev_hash) onto
@@ -1216,20 +1436,50 @@ impl ImmutableDB {
     where
         F: Fn(&[u8]) -> Option<[u8; 32]>,
     {
-        // Re-list: the per-chunk passes above may have quarantined the tail.
-        let mut nums: Vec<u64> = Vec::new();
-        for entry in fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            let name_str = name.to_string_lossy();
-            if let Some(num_str) = name_str.strip_suffix(".chunk") {
-                if let Ok(num) = num_str.parse::<u64>() {
-                    if dir.join(format!("{num:05}.secondary")).try_exists()? {
-                        nums.push(num);
-                    }
-                }
+        // Listed again: the per-chunk passes above may have quarantined the tail.
+        let chunks = chunk_numbers(dir, "chunk")?;
+        let Some(tail) = Self::find_detached_tail(dir, &chunks, decode_prev_hash)? else {
+            return Ok(());
+        };
+        let chunk_len = dir
+            .join(format!("{:05}.chunk", tail.chunk))
+            .metadata()
+            .map(|m| m.len())
+            .unwrap_or(0);
+        // #926.
+        warn!(
+            prev_chunk = tail.prev,
+            prev_tip_hash = %Hash32::from_bytes(tail.prev_tip_hash).to_hex(),
+            first_block_prev_hash = %Hash32::from_bytes(tail.prev_hash).to_hex(),
+            "ImmutableDB: tail chunk does not chain onto the previous \
+             chunk — quarantining the orphan island above the hole"
+        );
+        Self::remove_empty_chunks(dir, tail.prev + 1..tail.chunk)?;
+        Self::quarantine_tail_chunk(
+            dir,
+            tail.chunk,
+            chunk_len,
+            "first block does not chain onto the previous chunk's tip",
+        )
+    }
+
+    /// The look of [`Self::check_chunk_boundaries`], which changes nothing. A last
+    /// chunk that is good only in part needs no care here: the end of its first block
+    /// was checked against the entry after it.
+    fn find_detached_tail<F>(
+        dir: &Path,
+        chunks: &[u64],
+        decode_prev_hash: F,
+    ) -> Result<Option<DetachedTail>, ImmutableDBError>
+    where
+        F: Fn(&[u8]) -> Option<[u8; 32]>,
+    {
+        let mut nums: Vec<u64> = Vec::with_capacity(chunks.len());
+        for &num in chunks {
+            if dir.join(format!("{num:05}.secondary")).try_exists()? {
+                nums.push(num);
             }
         }
-        nums.sort();
 
         // Link each non-empty chunk to the previous NON-EMPTY chunk, not to its
         // numeric predecessor.
@@ -1295,29 +1545,13 @@ impl ImmutableDB {
                     break 'check;
                 }
 
-                let is_tail = next == *nums.last().unwrap();
-                if is_tail {
-                    let chunk_len = dir
-                        .join(format!("{next:05}.chunk"))
-                        .metadata()
-                        .map(|m| m.len())
-                        .unwrap_or(0);
-                    // #926.
-                    warn!(
-                        prev_chunk = prev,
-                        prev_tip_hash = %Hash32::from_bytes(prev_tip_hash).to_hex(),
-                        first_block_prev_hash = %Hash32::from_bytes(prev_hash).to_hex(),
-                        "ImmutableDB: tail chunk does not chain onto the previous \
-                         chunk — quarantining the orphan island above the hole"
-                    );
-                    Self::remove_empty_chunks(dir, prev + 1..next)?;
-                    Self::quarantine_tail_chunk(
-                        dir,
-                        next,
-                        chunk_len,
-                        "first block does not chain onto the previous chunk's tip",
-                    )?;
-                    return Ok(());
+                if nums.last() == Some(&next) {
+                    return Ok(Some(DetachedTail {
+                        prev,
+                        prev_tip_hash,
+                        chunk: next,
+                        prev_hash,
+                    }));
                 }
                 return Err(ImmutableDBError::InconsistentChunk {
                     chunk: next,
@@ -1332,7 +1566,7 @@ impl ImmutableDB {
 
             prev_nonempty = Some((next, next_tip_hash));
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Parse a secondary index file into `(block_offset, crc, header_hash)`
@@ -1413,6 +1647,88 @@ impl ImmutableDB {
         let primary_path = dir.join(format!("{num:05}.primary"));
         let chunk_len = chunk_path.metadata()?.len();
 
+        let (entries, dropped, data_end) = match Self::inspect_tail_chunk(dir, num)? {
+            TailChunk::Intact => return Ok(false),
+            TailChunk::Empty => {
+                // Fresh artifact of a previous open — remove quietly so the
+                // chunk number is legitimately reusable.
+                Self::remove_tail_chunk(dir, num)?;
+                return Ok(true);
+            }
+            TailChunk::BlocksLost {
+                blocks,
+                first_hash,
+                from_slot,
+            } => {
+                error!(
+                    chunk = num,
+                    blocks_lost = blocks,
+                    first_hash = %first_hash,
+                    from_slot,
+                    "ImmutableDB: STORED BLOCKS LOST. The data file of the last chunk is \
+                     empty, but its index names blocks. The chunk is removed, and the node \
+                     fetches the blocks from its peers again. Check the disk"
+                );
+                Self::remove_tail_chunk(dir, num)?;
+                return Ok(true);
+            }
+            TailChunk::Unservable { reason } => {
+                Self::quarantine_tail_chunk(dir, num, chunk_len, reason)?;
+                return Ok(true);
+            }
+            TailChunk::GoodUpTo {
+                entries,
+                dropped,
+                data_end,
+                torn_index_bytes,
+            } => {
+                if torn_index_bytes > 0 {
+                    warn!(
+                        chunk = num,
+                        torn_bytes = torn_index_bytes,
+                        "ImmutableDB: truncating torn trailing bytes from tail chunk's \
+                         secondary index"
+                    );
+                }
+                (entries, dropped, data_end)
+            }
+        };
+
+        warn!(
+            chunk = num,
+            valid_entries = entries,
+            dropped_entries = dropped,
+            data_end,
+            chunk_len,
+            truncated_tail_bytes = chunk_len.saturating_sub(data_end),
+            "ImmutableDB: reconciling tail chunk — truncating to the verified \
+             prefix; dropped blocks will be re-fetched from peers"
+        );
+
+        remove_clean_marker(dir)?;
+        // Truncate index first (a shorter index over longer data is the
+        // recoverable direction), then the data file.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&secondary_path)?;
+        file.set_len((entries * SECONDARY_ENTRY_SIZE) as u64)?;
+        file.sync_all()?;
+        let file = std::fs::OpenOptions::new().write(true).open(&chunk_path)?;
+        file.set_len(data_end)?;
+        file.sync_all()?;
+        // The primary index no longer matches; remove it (rebuilt on the
+        // next finalize/flush for the active chunk; historical interop
+        // consumers reconstruct from the secondary).
+        remove_if_there(&primary_path)?;
+        Ok(false)
+    }
+
+    /// What is wrong with the last chunk, if anything. Changes nothing.
+    fn inspect_tail_chunk(dir: &Path, num: u64) -> Result<TailChunk, ImmutableDBError> {
+        let chunk_path = dir.join(format!("{num:05}.chunk"));
+        let secondary_path = dir.join(format!("{num:05}.secondary"));
+        let chunk_len = chunk_path.metadata()?.len();
+
         // An error is not a missing index: the chunk would be quarantined for it.
         let secondary_data = match fs::read(&secondary_path) {
             Ok(data) => data,
@@ -1422,27 +1738,18 @@ impl ImmutableDB {
 
         // No usable index at all.
         if secondary_data.len() < SECONDARY_ENTRY_SIZE {
-            if chunk_len == 0 {
-                // Fresh artifact of a previous open — remove quietly so the
-                // chunk number is legitimately reusable.
-                Self::remove_tail_chunk(dir, num)?;
-                return Ok(true);
-            }
-            Self::quarantine_tail_chunk(dir, num, chunk_len, "no secondary index")?;
-            return Ok(true);
+            return Ok(if chunk_len == 0 {
+                TailChunk::Empty
+            } else {
+                TailChunk::Unservable {
+                    reason: "no secondary index",
+                }
+            });
         }
 
         // Torn trailing bytes (crash mid-entry-write): drop them.
         let whole = secondary_data.len() - secondary_data.len() % SECONDARY_ENTRY_SIZE;
-        let had_torn_secondary_tail = whole != secondary_data.len();
-        if had_torn_secondary_tail {
-            warn!(
-                chunk = num,
-                torn_bytes = secondary_data.len() - whole,
-                "ImmutableDB: truncating torn trailing bytes from tail chunk's \
-                 secondary index"
-            );
-        }
+        let torn_index_bytes = secondary_data.len() - whole;
         let secondary_data = &secondary_data[..whole];
 
         let mut entries: Vec<(u64, u32)> = Vec::with_capacity(whole / SECONDARY_ENTRY_SIZE);
@@ -1486,61 +1793,26 @@ impl ImmutableDB {
         if valid == 0 {
             if chunk_len == 0 {
                 let first = &secondary_data[..SECONDARY_ENTRY_SIZE];
-                error!(
-                    chunk = num,
-                    blocks_lost = entries.len(),
-                    first_hash = %Hash32::from_bytes(
-                        first[16..48].try_into().expect("32 bytes")
-                    ),
-                    from_slot = read_be_u64(&first[48..56]),
-                    "ImmutableDB: STORED BLOCKS LOST. The data file of the last chunk is \
-                     empty, but its index names blocks. The chunk is removed, and the node \
-                     fetches the blocks from its peers again. Check the disk"
-                );
-                Self::remove_tail_chunk(dir, num)?;
-                return Ok(true);
+                return Ok(TailChunk::BlocksLost {
+                    blocks: entries.len(),
+                    first_hash: Hash32::from_bytes(first[16..48].try_into().expect("32 bytes")),
+                    from_slot: read_be_u64(&first[48..56]),
+                });
             }
-            Self::quarantine_tail_chunk(
-                dir,
-                num,
-                chunk_len,
-                "no secondary entry verifies against the chunk data",
-            )?;
-            return Ok(true);
+            return Ok(TailChunk::Unservable {
+                reason: "no secondary entry verifies against the chunk data",
+            });
         }
 
-        let pristine = valid == entries.len() && data_end == chunk_len && !had_torn_secondary_tail;
-        if pristine {
-            return Ok(false);
+        if valid == entries.len() && data_end == chunk_len && torn_index_bytes == 0 {
+            return Ok(TailChunk::Intact);
         }
-
-        warn!(
-            chunk = num,
-            valid_entries = valid,
-            dropped_entries = entries.len() - valid,
+        Ok(TailChunk::GoodUpTo {
+            entries: valid,
+            dropped: entries.len() - valid,
             data_end,
-            chunk_len,
-            truncated_tail_bytes = chunk_len.saturating_sub(data_end),
-            "ImmutableDB: reconciling tail chunk — truncating to the verified \
-             prefix; dropped blocks will be re-fetched from peers"
-        );
-
-        remove_clean_marker(dir)?;
-        // Truncate index first (a shorter index over longer data is the
-        // recoverable direction), then the data file.
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&secondary_path)?;
-        file.set_len((valid * SECONDARY_ENTRY_SIZE) as u64)?;
-        file.sync_all()?;
-        let file = std::fs::OpenOptions::new().write(true).open(&chunk_path)?;
-        file.set_len(data_end)?;
-        file.sync_all()?;
-        // The primary index no longer matches; remove it (rebuilt on the
-        // next finalize/flush for the active chunk; historical interop
-        // consumers reconstruct from the secondary).
-        remove_if_there(&primary_path)?;
-        Ok(false)
+            torn_index_bytes,
+        })
     }
 
     /// #926: quarantine a tail chunk whose data cannot be served: rename the data
@@ -2244,14 +2516,14 @@ impl ImmutableDB {
         if !clean {
             validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
         }
-        let mut db = match Self::scan(dir, config, Some(chunk_size)) {
+        let mut db = match Self::scan(dir, config, Some(chunk_size), None) {
             Err(ImmutableDBError::InconsistentChunk { chunk, reason }) if clean => {
                 warn!(
                     chunk,
                     reason, "ImmutableDB: this chunk is not as it should be"
                 );
                 validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
-                Self::scan(dir, config, Some(chunk_size))?
+                Self::scan(dir, config, Some(chunk_size), None)?
             }
             opened => opened?,
         };
@@ -2262,7 +2534,7 @@ impl ImmutableDB {
                  they do not follow each other"
             );
             validate(dir, chunk_size, genesis_parents, body_check)?.apply()?;
-            db = Self::scan(dir, config, Some(chunk_size))?;
+            db = Self::scan(dir, config, Some(chunk_size), None)?;
         }
 
         db.chunk_size = Some(chunk_size);

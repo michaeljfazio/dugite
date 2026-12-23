@@ -117,19 +117,22 @@ kill -9 $(pidof dugite-node)   # do not do this
 **Error:**
 
 ```
-database directory is locked by another dugite process (pid 12345) — refusing
-concurrent open of /path/to/db/lock (issue #929: a second writer would corrupt
-the ImmutableDB)
+database directory is locked by another dugite process — refusing concurrent open
+of /path/to/db/lock: a second writer would corrupt the ImmutableDB. The holder is the
+last node started there (pid 12345), or a tool that only reads, such as `dugite-node
+db info`. Such a tool does not write its pid there, so the pid may belong to an
+unrelated process: look at the process before you stop it
 ```
 
 Since v2.4.0 `dugite-node run` takes an **exclusive advisory flock** on
 `<database-path>/lock` before touching any other file, and holds it for the
 process lifetime. Two writers on one directory corrupt the ImmutableDB, so the
-second one fails fast and names the PID holding the lock.
+second one fails fast and names the PID of the last node that had the lock.
 
 **What to do:**
 
-1. Check whether that PID is still alive (`ps -p 12345`). If your previous node
+1. Check whether that PID is still alive and is a dugite-node (`ps -p 12345`): while
+   `db info` has the lock, the PID is an old one. If your previous node
    is still shutting down, wait — the lock is released when its file descriptor
    closes.
 2. If two nodes are genuinely configured against the same `--database-path`,
@@ -141,8 +144,13 @@ second one fails fast and names the PID holding the lock.
 
 Two caveats:
 
-- `dugite-node db info` also opens the ChainDB read-write, so it takes the same
-  lock and will fail against a live node. This is by design.
+- `dugite-node db info` takes the same lock and will fail against a live node.
+  This is by design. Without a `lock` file it takes none and says so. It changes no
+  file. What a node would settle in the ImmutableDB at its next start is printed as
+  `Found:`. After an unclean stop that is the check of every stored block, which
+  `db info` does not make: the tip it prints may change then. A last chunk that is
+  damaged and cut may hide further damage in that chunk. Damage below the last chunk
+  that the index files show ends the command with an error.
 - `mithril-import` takes the lock too, and is refused while a node runs on the
   directory. Stop the node first.
 

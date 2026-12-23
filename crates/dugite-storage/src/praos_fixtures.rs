@@ -202,6 +202,12 @@ pub(crate) fn numbered(block_no: u32) -> Fixture {
 /// last chunk aside at open if the first block in it does not name the last block
 /// of the chunk before, so a stored block has to name the one it follows.
 pub(crate) fn numbered_after(block_no: u32, parent: Hash32) -> Fixture {
+    numbered_at(block_no, 113, parent)
+}
+
+/// As [`numbered_after`], at `slot`. A check of the blocks compares the slot in the
+/// header with the one in the index, and slots have to increase along the chain.
+pub(crate) fn numbered_at(block_no: u32, slot: u32, parent: Hash32) -> Fixture {
     let mut cbor = base_cbor();
     let b = dugite_serialization::decode_block_minimal(&cbor).expect("base decodes");
     replace_first(&mut cbor, b.header.prev_hash.as_bytes(), parent.as_bytes());
@@ -213,10 +219,10 @@ pub(crate) fn numbered_after(block_no: u32, parent: Hash32) -> Fixture {
     let old = u32::try_from(b.header.block_number.0).expect("a 4-byte number");
     replace_first(&mut cbor, &field(old), &field(block_no));
     let old = u32::try_from(b.header.slot.0).expect("a 4-byte slot");
-    replace_first(&mut cbor, &field(old), &field(113));
+    replace_first(&mut cbor, &field(old), &field(slot));
     let d = dugite_serialization::decode_block_minimal(&cbor).expect("decodes");
     let fields = (d.header.block_number.0, d.header.slot.0);
-    assert_eq!(fields, (u64::from(block_no), 113));
+    assert_eq!(fields, (u64::from(block_no), u64::from(slot)));
     assert_eq!(d.header.prev_hash, parent);
     Fixture {
         hash: d.header.header_hash,
