@@ -114,84 +114,6 @@ impl ReplaySnapshots {
     }
 }
 
-// ─── Genesis block validation (free function, used by tests) ─────────────────
-
-/// Validate genesis blocks against expected hashes from the configuration.
-///
-/// When syncing from genesis (Origin), the first blocks received are the genesis
-/// blocks for the chain. For Byron-era networks (mainnet, preprod), the first
-/// block is a Byron Epoch Boundary Block (EBB) whose hash must match the
-/// expected Byron genesis hash. For networks that start directly in the Shelley
-/// era (preview), the first block's prev_hash should match the expected Shelley
-/// genesis hash.
-///
-/// This validation is crucial to ensure we are syncing the correct chain and
-/// not connecting to a peer serving a different network's blocks.
-#[allow(dead_code)] // retained for networking rewrite; also used in tests
-pub fn validate_genesis_blocks(
-    blocks: &[dugite_primitives::block::Block],
-    expected_byron_hash: Option<&dugite_primitives::hash::Hash32>,
-    expected_shelley_hash: Option<&dugite_primitives::hash::Hash32>,
-) -> Result<()> {
-    if blocks.is_empty() {
-        return Ok(());
-    }
-
-    let first_block = &blocks[0];
-
-    // Only validate if we're starting from genesis (block 0 at slot 0).
-    // If ChainDB already has blocks, genesis was validated on a prior run.
-    if first_block.block_number().0 != 0 {
-        debug!(
-            "Skipping genesis validation — not syncing from genesis (block={})",
-            first_block.block_number().0,
-        );
-        return Ok(());
-    }
-
-    // For Byron-era chains, the first block is the Byron EBB (block 0, slot 0).
-    // Its hash must match the expected Byron genesis hash.
-    if first_block.era == dugite_primitives::era::Era::Byron {
-        if let Some(expected) = expected_byron_hash {
-            let actual = first_block.hash();
-            if actual != expected {
-                return Err(anyhow::anyhow!(
-                    "Byron genesis block hash mismatch: expected {}, got {} — \
-                     this chain does not match the configured genesis. \
-                     Check that you are connecting to the correct network.",
-                    expected.to_hex(),
-                    actual.to_hex()
-                ));
-            }
-            debug!("Byron genesis block validated: {}", actual.to_hex());
-        } else {
-            warn!("No Byron genesis hash configured — skipping Byron genesis block validation");
-        }
-    }
-
-    // For Shelley-first chains (e.g., preview testnet), the first block may be
-    // a Shelley-era block. Its prev_hash points to the Shelley genesis hash.
-    if first_block.era.is_shelley_based() && first_block.block_number().0 == 0 {
-        if let Some(expected) = expected_shelley_hash {
-            let prev_hash = first_block.prev_hash();
-            if prev_hash != expected {
-                return Err(anyhow::anyhow!(
-                    "Shelley genesis hash mismatch: expected {}, but first block's \
-                     prev_hash is {} — this chain does not match the configured genesis. \
-                     Check that you are connecting to the correct network.",
-                    expected.to_hex(),
-                    prev_hash.to_hex()
-                ));
-            }
-            debug!("Shelley genesis ref validated: {}", expected.to_hex());
-        } else {
-            warn!("No Shelley genesis hash configured — skipping Shelley genesis block validation");
-        }
-    }
-
-    Ok(())
-}
-
 /// Outcome of [`Node::adopt_paired_snapshot`].
 pub(crate) enum PairedSnapshot {
     /// The ledger and the UTxO store are now at this snapshot's tip.
@@ -342,19 +264,6 @@ fn wire_point(point: &Point) -> (u64, [u8; 32]) {
 }
 
 impl Node {
-    /// Validate genesis blocks against expected hashes from the configuration.
-    #[allow(dead_code)] // retained for networking rewrite
-    pub(crate) fn validate_genesis_blocks(
-        &self,
-        blocks: &[dugite_primitives::block::Block],
-    ) -> Result<()> {
-        validate_genesis_blocks(
-            blocks,
-            self.expected_byron_genesis_hash.as_ref(),
-            self.expected_shelley_genesis_hash.as_ref(),
-        )
-    }
-
     /// The wall-clock slot as Haskell's `getCurrentSlot` sees it: `None` when the
     /// wall clock is past the horizon of the ledger tip's summary
     /// (`CurrentSlotUnknown`), before the system start, or no system start is
@@ -1689,13 +1598,12 @@ impl Node {
         true
     }
 
-    // NOTE: chain_sync_loop and its helper methods (Node::validate_genesis_blocks,
-    // Node::extract_slot_from_wrapped_header) were deleted as part of the networking
+    // NOTE: chain_sync_loop and its helper methods
+    // (Node::extract_slot_from_wrapped_header among them) were deleted as part of the networking
     // layer rewrite. enable_strict_verification() logic now lives in Node::run()
     // (after replay) and the epoch transition path in apply_blocks_batch().
     // The new connection lifecycle manager (connection_lifecycle.rs) handles
     // per-peer ChainSync/BlockFetch tasks.
-    // The free function validate_genesis_blocks() is retained for tests.
     // process_forward_blocks() (the batch application entry point) was deleted: it
     // had no callers and carried a stale copy of the issuer-view selection.
 
@@ -8485,182 +8393,8 @@ mod chainsync_task_tests {
 mod additional_sync_tests {
     use super::*;
     use crate::node::connection_lifecycle::select_headers_to_fetch;
-    use dugite_primitives::block::{
-        Block, BlockHeader, OperationalCert, ProtocolVersion, VrfOutput,
-    };
-    use dugite_primitives::era::Era;
     use dugite_primitives::hash::Hash32;
     use dugite_primitives::time::{BlockNo, SlotNo};
-
-    // ── Helper: build a minimal Block for genesis-validation tests ────────────
-
-    fn make_block(
-        era: Era,
-        block_number: u64,
-        slot: u64,
-        header_hash: Hash32,
-        prev_hash: Hash32,
-    ) -> Block {
-        Block {
-            header: BlockHeader {
-                header_hash,
-                prev_hash,
-                issuer_vkey: vec![],
-                vrf_vkey: vec![],
-                vrf_result: VrfOutput {
-                    output: vec![],
-                    proof: vec![],
-                },
-                block_number: BlockNo(block_number),
-                slot: SlotNo(slot),
-                epoch_nonce: Hash32::from_bytes([0u8; 32]),
-                body_size: 0,
-                body_hash: Hash32::from_bytes([0u8; 32]),
-                operational_cert: OperationalCert {
-                    hot_vkey: vec![],
-                    sequence_number: 0,
-                    kes_period: 0,
-                    sigma: vec![],
-                },
-                protocol_version: ProtocolVersion { major: 9, minor: 0 },
-                kes_signature: vec![],
-                nonce_vrf_output: vec![],
-                nonce_vrf_proof: vec![],
-                header_protocol: dugite_primitives::block::HeaderProtocol::Praos,
-                prev_nonce: None,
-            },
-            transactions: vec![],
-            era,
-            raw_cbor: None,
-            byron: None,
-        }
-    }
-
-    // ── validate_genesis_blocks ───────────────────────────────────────────────
-
-    /// Empty slice must always succeed regardless of configured hashes.
-    #[test]
-    fn validate_genesis_empty_slice_ok() {
-        let expected = Hash32::from_bytes([0xAB; 32]);
-        assert!(validate_genesis_blocks(&[], Some(&expected), Some(&expected)).is_ok());
-        assert!(validate_genesis_blocks(&[], None, None).is_ok());
-    }
-
-    /// Non-genesis first block (block_number > 0) must skip validation and succeed.
-    #[test]
-    fn validate_genesis_non_genesis_block_skipped() {
-        let wrong_hash = Hash32::from_bytes([0xFF; 32]);
-        let block = make_block(
-            Era::Byron,
-            1, // block_number=1, not genesis
-            0,
-            Hash32::from_bytes([0xAA; 32]),
-            Hash32::ZERO,
-        );
-        // Even if expected hash is wrong, non-genesis blocks skip validation.
-        assert!(validate_genesis_blocks(&[block], Some(&wrong_hash), None).is_ok());
-    }
-
-    /// Byron EBB at block_number=0 with correct hash must pass.
-    #[test]
-    fn validate_genesis_byron_correct_hash_ok() {
-        let hash = Hash32::from_bytes([0x11; 32]);
-        let block = make_block(Era::Byron, 0, 0, hash, Hash32::ZERO);
-        // The hash() method on Block returns &header.header_hash.
-        // We pass the same value as the expected — must succeed.
-        let result =
-            validate_genesis_blocks(std::slice::from_ref(&block), Some(block.hash()), None);
-        assert!(
-            result.is_ok(),
-            "correct Byron genesis hash must pass: {result:?}"
-        );
-    }
-
-    /// Byron EBB at block_number=0 with wrong expected hash must fail.
-    #[test]
-    fn validate_genesis_byron_wrong_hash_fails() {
-        let actual_hash = Hash32::from_bytes([0x11; 32]);
-        let expected_hash = Hash32::from_bytes([0x22; 32]);
-        let block = make_block(Era::Byron, 0, 0, actual_hash, Hash32::ZERO);
-        let result = validate_genesis_blocks(&[block], Some(&expected_hash), None);
-        assert!(
-            result.is_err(),
-            "mismatched Byron genesis hash must return Err"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("Byron genesis block hash mismatch"),
-            "error message should mention mismatch; got: {msg}"
-        );
-    }
-
-    /// Byron EBB with no expected hash configured must succeed (just a warning).
-    #[test]
-    fn validate_genesis_byron_no_expected_hash_ok() {
-        let block = make_block(
-            Era::Byron,
-            0,
-            0,
-            Hash32::from_bytes([0x11; 32]),
-            Hash32::ZERO,
-        );
-        assert!(validate_genesis_blocks(&[block], None, None).is_ok());
-    }
-
-    /// Shelley-first chain (block_number=0, era=Shelley): correct prev_hash passes.
-    #[test]
-    fn validate_genesis_shelley_correct_prev_hash_ok() {
-        let shelley_genesis_hash = Hash32::from_bytes([0x33; 32]);
-        let block = make_block(
-            Era::Shelley,
-            0,
-            0,
-            Hash32::from_bytes([0xAA; 32]),
-            shelley_genesis_hash, // prev_hash == shelley genesis hash
-        );
-        let result = validate_genesis_blocks(&[block], None, Some(&shelley_genesis_hash));
-        assert!(
-            result.is_ok(),
-            "correct Shelley genesis prev_hash must pass: {result:?}"
-        );
-    }
-
-    /// Shelley-first chain (block_number=0): wrong prev_hash must fail.
-    #[test]
-    fn validate_genesis_shelley_wrong_prev_hash_fails() {
-        let shelley_genesis_hash = Hash32::from_bytes([0x33; 32]);
-        let wrong_prev = Hash32::from_bytes([0x44; 32]);
-        let block = make_block(
-            Era::Shelley,
-            0,
-            0,
-            Hash32::from_bytes([0xAA; 32]),
-            wrong_prev, // wrong prev_hash
-        );
-        let result = validate_genesis_blocks(&[block], None, Some(&shelley_genesis_hash));
-        assert!(
-            result.is_err(),
-            "mismatched Shelley genesis hash must return Err"
-        );
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("Shelley genesis hash mismatch"),
-            "error should mention Shelley mismatch; got: {msg}"
-        );
-    }
-
-    /// Shelley-first chain with no expected Shelley hash: must succeed (just a warning).
-    #[test]
-    fn validate_genesis_shelley_no_expected_hash_ok() {
-        let block = make_block(
-            Era::Shelley,
-            0,
-            0,
-            Hash32::from_bytes([0xAA; 32]),
-            Hash32::from_bytes([0x99; 32]),
-        );
-        assert!(validate_genesis_blocks(&[block], None, None).is_ok());
-    }
 
     // ── unwrap_hfc_header ─────────────────────────────────────────────────────
 
