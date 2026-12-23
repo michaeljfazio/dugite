@@ -579,12 +579,6 @@ pub struct NodeMetrics {
     /// ChainSync sessions ended because our own chain did not move while a header
     /// waited for it. The peer is not at fault.
     pub chainsync_own_chain_stalled_total: AtomicU64,
-    /// Peer blocks that passed the era-tag check but whose era differs from the era of
-    /// the ledger's protocol-version major, on a block that needs no epoch tick (so the
-    /// un-ticked PV is the right one). Diagnostic only: Haskell's full rule (block era ==
-    /// era of the ticked PV major) is NOT enforced yet. Non-zero means either the
-    /// residual first-block-of-epoch gap is being probed or the PV-to-era mapping is wrong.
-    pub era_parity_mismatch_total: AtomicU64,
     // Block production metrics
     pub leader_checks_total: AtomicU64,
     pub leader_checks_not_elected: AtomicU64,
@@ -977,7 +971,6 @@ impl NodeMetrics {
             header_check_states_skipped_total: AtomicU64::new(0),
             header_check_state_mismatches_total: AtomicU64::new(0),
             chainsync_own_chain_stalled_total: AtomicU64::new(0),
-            era_parity_mismatch_total: AtomicU64::new(0),
             leader_checks_total: AtomicU64::new(0),
             leader_checks_not_elected: AtomicU64::new(0),
             forge_failures: AtomicU64::new(0),
@@ -1775,6 +1768,8 @@ impl NodeMetrics {
 
         let mut out = String::with_capacity(2048);
 
+        let era_rule_disagreements = AtomicU64::new(dugite_ledger::era_rule_disagreements());
+
         // Counters (monotonically increasing totals)
         let counters: &[(&str, &str, &AtomicU64)] = &[
             (
@@ -1965,9 +1960,9 @@ impl NodeMetrics {
                 &self.chainsync_own_chain_stalled_total,
             ),
             (
-                "dugite_era_parity_mismatch_total",
-                "Peer blocks whose era tag differs from the era of the ledger protocol-version major (diagnostic, not enforced)",
-                &self.era_parity_mismatch_total,
+                "dugite_era_rule_disagreements_total",
+                "Replayed blocks of our own chain that start another era than the hard-fork rule gives; must stay 0",
+                &era_rule_disagreements,
             ),
             (
                 "dugite_leader_checks_total",

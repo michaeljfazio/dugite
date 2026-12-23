@@ -50,6 +50,7 @@ pub(crate) mod query;
 mod refused;
 pub(crate) mod serve;
 pub(crate) mod snapshot_worker;
+pub(crate) mod start_era;
 pub(crate) mod start_point;
 pub(crate) mod sync;
 pub mod tip_broadcast;
@@ -1822,6 +1823,8 @@ pub struct Node {
     /// same slot dozens of times and sign several distinct blocks for it with
     /// one key.
     last_leadership_slot: Option<u64>,
+    /// The era before Babbage for which the forge has said that it makes no blocks.
+    no_forge_era_logged: Option<dugite_primitives::era::Era>,
 
     /// Block ingestion back-pressure flag set by the disk monitor.
     ///
@@ -2458,6 +2461,16 @@ impl Node {
             &genesis_start,
             chunk_size,
         )?;
+        // Before the open for this too, and long before a snapshot is set aside or the UTxO
+        // store is wiped for a replay whose first block the ledger would refuse.
+        let shelley_transition_epoch = epoch::shelley_transition_epoch_for_magic(network_magic);
+        start_era::check_stored_chain(
+            &args.database_path,
+            chunk_size,
+            &args.config,
+            shelley_genesis_hash,
+            shelley_transition_epoch,
+        )?;
         let opened_chain_db = ChainDB::open_with_genesis(
             &args.database_path,
             &args.storage_config.immutable,
@@ -2475,6 +2488,16 @@ impl Node {
         // With nothing flushed to the ImmutableDB, only a k-deep snapshot is a
         // start point (#1057); see the start-point choice below.
         let immutable_db_is_empty = opened_chain_db.get_immutable_tip_point().is_none();
+        if immutable_db_is_empty {
+            // A chain of at most k blocks is in the VolatileDB only.
+            let first =
+                opened_chain_db.get_block_at_or_after_slot(dugite_primitives::time::SlotNo(0))?;
+            let tag = first
+                .and_then(|(_, _, block)| dugite_storage::immutable_validation::era_tag(&block));
+            if let Some(stored) = tag.and_then(start_era::era_of_tag) {
+                start_era::check(None, stored, &args.config, shelley_transition_epoch)?;
+            }
+        }
 
         let chain_db = Arc::new(SharedChainDb::new(opened_chain_db));
 
@@ -2548,7 +2571,6 @@ impl Node {
                     conway_committee_members = genesis.committee_members();
                     conway_constitution = Some(genesis.to_ledger_constitution());
                     if chain_starts_in_conway(
-                        protocol_params.protocol_version_major,
                         &args.config.hard_fork_triggers(),
                         epoch::shelley_transition_epoch_for_magic(network_magic),
                     ) {
@@ -4226,6 +4248,7 @@ impl Node {
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
+            no_forge_era_logged: None,
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             // Snapshot worker (issue #695): channel + handle are set
@@ -9213,29 +9236,6 @@ impl Node {
             return Ok(None);
         }
 
-        // Diagnostic: the block era against the era of the protocol version the
-        // block is validated under (the NEXT epoch's for a block that crosses a
-        // boundary). `check_block_era` already enforces the boundary rule; this
-        // counts any residual disagreement (a wrong PV-to-era mapping would show
-        // up here first).
-        if ls.tip.point != Point::Origin
-            && block.era
-                != dugite_primitives::era::Era::from_protocol_major(
-                    ls.protocol_major_for_slot(block.slot().0),
-                )
-        {
-            self.metrics
-                .era_parity_mismatch_total
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            debug!(
-                slot = block.slot().0,
-                block_era = %block.era,
-                ledger_era = %ls.era,
-                pv_major = ls.protocol_major_for_slot(block.slot().0),
-                "block era tag differs from the era of the protocol version"
-            );
-        }
-
         // Overlay (BFT) schedule context — only when d > 0 and pre-Babbage.
         //
         // The overlay schedule depends on the decentralisation parameter `d`, and
@@ -13000,11 +13000,21 @@ impl Node {
         // 2 starts in Babbage and keeps counting pointer stake until its own
         // transition. An existing database written before this fix keeps
         // flag=false and has to be wiped.
-        let start_era = chain_start_era(
-            protocol_params.protocol_version_major,
+        let start_era = dugite_ledger::start_era(
             &genesis_config.hard_fork_triggers,
             genesis_config.shelley_transition_epoch,
         );
+        let genesis_major = protocol_params.protocol_version_major;
+        let named = dugite_primitives::era::Era::from_protocol_major(genesis_major);
+        if start_era.is_shelley_based() && named > start_era {
+            warn!(
+                start_era = %start_era,
+                genesis_major,
+                "The Shelley genesis names a protocol version of {named}, but the chain starts \
+                 in {start_era}, as it does with cardano-node: a later start era needs its \
+                 Test<Era>HardForkAtEpoch settings at 0"
+            );
+        }
         let starts_in_conway = start_era >= dugite_primitives::era::Era::Conway;
         if starts_in_conway {
             ledger.epochs.ptr_stake_excluded = true;
@@ -13188,7 +13198,7 @@ impl Node {
 /// roots (Haskell's anchor is genesis). A Shelley-only chain's null prev hash needs no entry.
 ///
 /// Whether there is a Byron era comes from the configured triggers first, and only then
-/// from the network magic, as for [`chain_start_era`].
+/// from the network magic, as for [`dugite_ledger::start_era`].
 pub(crate) fn genesis_start(
     config: &crate::config::NodeConfig,
     byron_genesis_file_hash: Option<dugite_primitives::hash::Hash32>,
@@ -13212,29 +13222,12 @@ pub(crate) fn genesis_start(
     }
 }
 
-/// The era of the chain's first block: the ledger's own era schedule
-/// ([`dugite_ledger::era_due_from`]) at epoch 0.
-pub(crate) fn chain_start_era(
-    genesis_pv_major: u64,
-    triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
-    shelley_transition_epoch: u64,
-) -> dugite_primitives::era::Era {
-    dugite_ledger::era_due_from(
-        dugite_primitives::era::Era::Byron,
-        triggers,
-        shelley_transition_epoch,
-        genesis_pv_major,
-        0,
-    )
-}
-
-/// Whether the chain's first block is in Conway or later ([`chain_start_era`]).
+/// Whether the chain's first block is in Conway or later ([`dugite_ledger::start_era`]).
 pub(crate) fn chain_starts_in_conway(
-    genesis_pv_major: u64,
     triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
     shelley_transition_epoch: u64,
 ) -> bool {
-    chain_start_era(genesis_pv_major, triggers, shelley_transition_epoch)
+    dugite_ledger::start_era(triggers, shelley_transition_epoch)
         >= dugite_primitives::era::Era::Conway
 }
 
@@ -13859,6 +13852,22 @@ impl Node {
                 last_checked = ?self.last_leadership_slot,
                 "Forge: slot already checked — skipping",
             );
+            return;
+        }
+        // Our headers are Praos headers. Shelley to Alonzo have TPraos ones, and Byron is
+        // signed by its genesis delegates: such a block would be refused by everyone. Said
+        // once per era, not in every slot.
+        let era = ls.era_at_slot_after_tick(current_slot);
+        if era < dugite_primitives::era::Era::Babbage {
+            drop(ls);
+            if self.no_forge_era_logged.replace(era) != Some(era) {
+                warn!(
+                    target: "forge",
+                    %era,
+                    "Not forging: dugite makes blocks from the Babbage era on, and the chain is \
+                     in {era}. Forging starts by itself when the chain gets there"
+                );
+            }
             return;
         }
         let previous_leadership_slot = self.last_leadership_slot.replace(current_slot);
@@ -15489,6 +15498,8 @@ mod served_chain_tests;
 mod set_repeat_tests;
 #[cfg(test)]
 mod sighup_reload_tests;
+#[cfg(test)]
+mod start_era_tests;
 #[cfg(test)]
 mod start_point_tests;
 #[cfg(test)]
@@ -19528,7 +19539,7 @@ mod tests {
             21_600,
             20_000,
             None,
-            std::collections::BTreeMap::new(),
+            super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway),
         );
         let ledger = Node::init_fresh_ledger(
             &params,

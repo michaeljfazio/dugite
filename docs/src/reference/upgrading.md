@@ -20,7 +20,7 @@ upgrade costs you:
 | UTxO store schema bumped | Same as a `SNAPSHOT_VERSION` bump, and the LSM UTxO store is **wiped and rebuilt** by the replay. |
 | Import format changed | **Full `mithril-import` required.** Replay cannot repair it. |
 
-The current value is **51**, defined at
+The current value is **52**, defined at
 `crates/dugite-ledger/src/state/snapshot.rs`.
 
 The LSM UTxO store, `<database-path>/utxo-store/`, has its own value layout,
@@ -77,18 +77,51 @@ Find the version you are upgrading **from**:
 | **Before v2.1.0** | Pre-v2.1.0 Mithril imports discarded governance roots (`Proposals.pRoots`), which silently corrupts reward calculation (issue #898). A chunk replay will not repair it. | **Full `mithril-import` required** — see below |
 | **v2.1.0 – v2.2.x** | `SNAPSHOT_VERSION` reached 31 in v2.3.0 (from 29 in v2.1.0, 30 in v2.2.x). Snapshot is quarantined and the ledger replays from chunks. | Stop, upgrade, restart. Allow extra time on first start |
 | **v2.3.0 – v2.4.2** | `SNAPSHOT_VERSION` unchanged at 31. | **Drop-in.** Stop, upgrade, restart |
-| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 51 (v2.8.0 has 38; every version from 41 to 51 changes the snapshot layout or the meaning of a stored field; 48 stores the active slot coefficient as the exact genesis ratio, issue #1659, 49 stores the SPO voting stake with proposal deposits, issue #1762, 50 stores the DRep registrations frozen at the epoch boundary, issue #1761, and 51 stores a pool metadata hash as registered, issue #1168), the mark/set/go snapshots keep the per-pool delegator count and self-delegated owners (issue #1197), the dormant-epoch counter is counted as the reference does (issue #1198), and UTxO store schema 3 (issue #1275: a native reference script keeps its original bytes; issue #1163: the threshold of a native `n of k` script is a signed 64-bit integer, as in the reference). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
+| **v2.8.0 or earlier, to the first release after v2.8.0** | `SNAPSHOT_VERSION` 52 (v2.8.0 has 38; every version from 41 to 52 changes the snapshot layout or the meaning of a stored field; 48 stores the active slot coefficient as the exact genesis ratio, issue #1659, 49 stores the SPO voting stake with proposal deposits, issue #1762, 50 stores the DRep registrations frozen at the epoch boundary, issue #1761, 51 stores a pool metadata hash as registered, issue #1168, and 52 stores how many blocks came after the voting deadline of the epoch, issue #2119), the mark/set/go snapshots keep the per-pool delegator count and self-delegated owners (issue #1197), the dormant-epoch counter is counted as the reference does (issue #1198), and UTxO store schema 3 (issue #1275: a native reference script keeps its original bytes; issue #1163: the threshold of a native `n of k` script is a signed 64-bit integer, as in the reference). The snapshot is quarantined, `utxo-store/` is wiped, and the ledger replays every chunk from genesis. | Stop, upgrade, restart. Allow time for a **full replay** on first start; blocks are not discarded, no re-import is needed |
 
 ### Release after v2.8.0
 
 **Full replay, no re-import.** Native reference scripts now keep their original
 bytes in the UTxO store and the ledger snapshot (issue #1275), and the threshold
 of a native `n of k` script is stored as a signed 64-bit integer (issue #1163,
-`SNAPSHOT_VERSION` 45, UTxO store schema 3; the release's snapshot is version 51, and a snapshot of any older version is quarantined and replayed). Older stores lack the bytes and
+`SNAPSHOT_VERSION` 45, UTxO store schema 3; the release's snapshot is version 52, and a snapshot of any older version is quarantined and replayed). Older stores lack the bytes and
 cannot be repaired in place, so on first start the node quarantines
 `ledger-snapshot.bin`, wipes `utxo-store/`, and rebuilds both by replaying the
 ImmutableDB from genesis. A node restored with `mithril-import` instead gets the
 bytes from the Haskell snapshot.
+
+**Preview, sanchonet and networks of your own: check the node configuration before you
+upgrade.** The chain now starts in the era that the configuration gives, as with
+cardano-node. Up to v2.8.0 dugite took the era of the first block, and **its preview
+configuration does not have the lines for it**: neither `config/preview/config.json` of
+v2.8.0 and earlier, nor what `dugite-config init` wrote. If you run a copy of one, add
+these lines, or take the file of this release. The Helm chart of this release has them.
+
+```json
+"TestShelleyHardForkAtEpoch": 0,
+"TestAllegraHardForkAtEpoch": 0,
+"TestMaryHardForkAtEpoch": 0,
+"TestAlonzoHardForkAtEpoch": 0
+```
+
+at the top level, or under `Configuration.Testing` in the enveloped form. Mainnet and
+preprod need none. See [Hard forks at a given
+epoch](../running/configuration.md#hard-forks-at-a-given-epoch) for other networks.
+Without them the node does not start. It logs one error,
+
+```
+The configuration does not fit the stored chain: its first block is of the Alonzo era, and
+the node configuration starts the chain in Shelley. The database was not changed, and
+nothing has to be deleted. Correct the node configuration and start again. Add these lines
+to it: ...
+```
+
+and exits before it opens the database, so no snapshot is set aside and no store is
+wiped, however often a supervisor starts it. Add the lines and start again. With an empty
+database, a node of mainnet, preprod or preview is refused in the same way (`does not fit
+preview's chain`). For any other network there is nothing to compare: the node starts and
+refuses the first block of every peer, with `the chain starts in the era that the Test<Era>HardForkAtEpoch settings
+of the node configuration give, and its first block is of another`.
 
 **The first start checks every stored block, once.** Versions up to v2.8.0 left the
 first blocks after a Mithril import out of the stored chain, one on preprod and more

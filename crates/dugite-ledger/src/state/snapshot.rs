@@ -725,7 +725,14 @@ impl LedgerState {
     //     refuses an older payload: it still decodes, with the 64 hex characters
     //     a `Hash32` is written as read as a 64-byte hash. No special case may
     //     re-admit it.
-    pub(crate) const SNAPSHOT_VERSION: u8 = 51;
+    //
+    // 52 (#2119): LAYOUT CHANGE. `LedgerStateSnapshot.blocks_after_voting`, how many
+    //     blocks of the epoch followed the voting deadline (`shelleyAfterVoting`),
+    //     after `era_starts`. The next hard fork by protocol version is decided by
+    //     it. Not backfillable: an older snapshot has the count nowhere, and a 0 in
+    //     its place would refuse the first block of that fork. The ledger is rebuilt
+    //     by replay.
+    pub(crate) const SNAPSHOT_VERSION: u8 = 52;
 
     /// The current on-disk snapshot layout version.
     ///

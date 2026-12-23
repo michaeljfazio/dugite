@@ -163,32 +163,20 @@ pub(crate) fn slot_view(
         return Err(Wait::ForecastRange);
     }
     let intersection_epoch = intersection.epoch(clock);
-    let view = match views.lookup(
-        intersection_epoch,
-        parent.epoch(clock),
-        clock.epoch_of_slot(slot),
-    ) {
+    let epoch = clock.epoch_of_slot(slot);
+    let view = match views.lookup(intersection_epoch, parent.epoch(clock), epoch) {
         ViewLookup::Known(view) => view,
         ViewLookup::BeyondIntersection => return Err(Wait::BeyondIntersection),
         ViewLookup::NotPublished => return Err(Wait::NoView),
     };
-    // A hard fork by protocol version is known at the intersection once k blocks
-    // followed the voting deadline (`ShelleyHFC.hs`: `guard $ shelleyAfterVoting
-    // >= fromIntegral k`). In the new era itself both views are the same one.
-    let after_voting = intersection.after_voting;
-    let mut era = view.era;
-    if view.era_by_version && after_voting.blocks < security_param {
-        if let ViewLookup::Known(before) =
-            views.lookup(intersection_epoch, intersection_epoch, intersection_epoch)
-        {
-            if before.era != view.era {
-                if let Some(tip) = after_voting.uncounted {
-                    return Err(Wait::UnknownVotes(tip));
-                }
-                era = before.era;
-            }
-        }
-    }
+    let era = views
+        .era_from(
+            intersection_epoch,
+            intersection.after_voting,
+            security_param,
+            epoch,
+        )
+        .map_err(Wait::UnknownVotes)?;
     Ok((view, era))
 }
 

@@ -698,6 +698,8 @@ pub struct BlockFieldsDelta {
     /// Mirrors Haskell's `ConwayInstantStake`, which has no pointer map at
     /// all (the Babbage->Conway `translateEra` drops it).
     pub ptr_stake_excluded: bool,
+    /// `LedgerState::blocks_after_voting` after this block (absolute, as `era`).
+    pub blocks_after_voting: Option<u32>,
     /// Per-block absolute update to `consensus.opcert_counters[pool_id]`
     /// (max operational-cert sequence number observed for that pool), if
     /// this block's header carried a non-empty `issuer_vkey`. `None` for
@@ -728,6 +730,7 @@ impl Default for BlockFieldsDelta {
             pending_avvm_return: 0,
             era_start: None,
             ptr_stake_excluded: false,
+            blocks_after_voting: None,
             opcert_counter_update: None,
         }
     }
@@ -1848,6 +1851,7 @@ fn apply_block_fields(state: &mut LedgerState, fields: &BlockFieldsDelta) {
     // scalars, exactly like epoch_fees above.
     state.utxo.pending_donations = fields.pending_donations;
     state.era = fields.era;
+    state.blocks_after_voting = fields.blocks_after_voting;
     state.epochs.pending_avvm_return = fields.pending_avvm_return;
     // #1323: the era start this block recorded, if any (see the field doc).
     if let Some((era, epoch)) = fields.era_start {
@@ -1943,6 +1947,8 @@ fn _assert_ledger_state_fields_audited(state: LedgerState) {
         // the block recorded) and restored by an arm in `apply_delta_to_state`;
         // the anchor supplies every start from before the window.
         era_starts: _era_starts_via_block_fields_era_start,
+        // Captured as `BlockFieldsDelta::blocks_after_voting`.
+        blocks_after_voting: _,
         epoch: _,
         epoch_length: _,
         shelley_transition_epoch: _,
@@ -2043,6 +2049,7 @@ mod tests {
             pending_avvm_return: 0,
             era_start: None,
             ptr_stake_excluded: false,
+            blocks_after_voting: None,
             opcert_counter_update: None,
         };
         delta

@@ -1435,6 +1435,20 @@ pub fn section_priority(section: &str) -> usize {
 // Network default values (used by `init` subcommand)
 // ---------------------------------------------------------------------------
 
+/// Whether `key` is one of cardano-node's `Test<Era>HardForkAtEpoch`, alone or behind its
+/// section. The node reads them; the editor has no field for them, since a chain has the
+/// ones it started with.
+pub fn is_hard_fork_epoch(key: &str) -> bool {
+    let key = key.strip_prefix("Testing.").unwrap_or(key);
+    let era = key
+        .strip_prefix("Test")
+        .and_then(|k| k.strip_suffix("HardForkAtEpoch"));
+    matches!(
+        era,
+        Some("Shelley" | "Allegra" | "Mary" | "Alonzo" | "Babbage" | "Conway" | "Dijkstra")
+    )
+}
+
 /// The recognised networks for the `init` subcommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Network {
@@ -1571,6 +1585,13 @@ pub fn network_defaults(network: Network) -> serde_json::Map<String, serde_json:
 
     // Advanced.
     map.insert("ExperimentalHardForksEnabled".into(), json!(false));
+    if network == Network::Preview {
+        // Preview has no Byron era and starts in Alonzo; without these lines the node
+        // refuses its first block.
+        for era in ["Shelley", "Allegra", "Mary", "Alonzo"] {
+            map.insert(format!("Test{era}HardForkAtEpoch"), json!(0));
+        }
+    }
     map.insert("ChurnIntervalNormalSecs".into(), json!(3300));
     map.insert("ChurnIntervalSyncSecs".into(), json!(900));
 

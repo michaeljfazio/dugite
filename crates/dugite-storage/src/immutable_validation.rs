@@ -737,6 +737,8 @@ pub enum FirstBlock {
     /// No block is stored.
     NoBlock,
     Block {
+        /// The era, see [`era_tag`].
+        tag: u64,
         /// `None` is the null hash of a chain that starts in Shelley or later.
         prev: Option<Hash32>,
         slot: u64,
@@ -777,6 +779,7 @@ pub fn first_block(dir: &Path, chunk_size: u64) -> Result<FirstBlock, ImmutableD
             let block = data.get(..skip_cbor_value(&data).ok()?)?;
             let header = read_header(block, chunk_size)?;
             Some(FirstBlock::Block {
+                tag: era_tag(block)?,
                 prev: header.prev,
                 slot: header.slot,
                 byron_magic: byron_magic(block),
@@ -787,10 +790,15 @@ pub fn first_block(dir: &Path, chunk_size: u64) -> Result<FirstBlock, ImmutableD
     Ok(FirstBlock::NoBlock)
 }
 
-fn byron_magic(block: &[u8]) -> Option<u32> {
+/// The era tag of a stored block, `[tag, block]`: 0 and 1 are Byron, 2 is Shelley, and so on.
+pub fn era_tag(block: &[u8]) -> Option<u64> {
     let mut d = minicbor::Decoder::new(block);
     d.array().ok()?;
-    if d.u64().ok()? > 1 {
+    d.u64().ok()
+}
+
+fn byron_magic(block: &[u8]) -> Option<u32> {
+    if era_tag(block)? > 1 {
         return None;
     }
     let (start, end) = dugite_serialization::block_header_span(block)?;

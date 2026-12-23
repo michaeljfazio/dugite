@@ -36,7 +36,7 @@ use dugite_primitives::nonce::Nonce;
 use dugite_primitives::time::{BlockNo, EpochNo, SlotNo};
 
 use super::substates::ConsensusSubState;
-use super::{EpochSnapshots, IssuerView, LedgerState, StakeSnapshot};
+use super::{next_fork, EpochSnapshots, IssuerView, LedgerState, StakeSnapshot, VersionChange};
 use crate::eras::common::{compute_epoch_boundary_nonce, fold_header_nonce, EpochNonceMode};
 
 /// The chain's slot arithmetic: genesis constants, the same for every state.
@@ -111,10 +111,29 @@ impl HeaderClock {
 
     /// `votingDeadline` of the epoch `slot` is in (`Shelley/Ledger/Ledger.hs`
     /// L720-721): two stability windows before the epoch ends.
+    ///
+    /// It wraps around when the chain is not that old yet, as consensus' `subSlots`
+    /// does (`HardFork/History/Util.hs` L25-26, a plain `-` on `Word64`), and then no
+    /// block of the epoch counts. That is the first epoch of a chain with short ones.
+    /// The ledger's own `*-` stops at 0 instead: the two are not the same function.
+    /// `subSlots` has an assertion before it, so this is what a cardano-node does that
+    /// is built without assertions, as the released ones are taken to be.
     pub fn voting_deadline(&self, slot: SlotNo) -> u64 {
         let next = self.epoch_of_slot(slot).0.saturating_add(1);
         self.first_slot_of_epoch(next)
-            .saturating_sub(self.window_3kf.saturating_mul(2))
+            .wrapping_sub(self.window_3kf.saturating_mul(2))
+    }
+
+    /// Whether a block at `slot` counts for `shelleyAfterVoting`
+    /// (`Shelley/Ledger/Ledger.hs` L692-699).
+    fn is_after_voting(&self, slot: SlotNo) -> bool {
+        slot.0 >= self.voting_deadline(slot)
+    }
+
+    /// `isNewEpoch`: the tick from `tip` to `slot` enters another epoch, and the count
+    /// starts again (L552-559). Origin is taken for epoch 0.
+    fn is_new_epoch(&self, tip: Option<SlotNo>, slot: SlotNo) -> bool {
+        tip.map_or(EpochNo(0), |s| self.epoch_of_slot(s)) != self.epoch_of_slot(slot)
     }
 
     /// The first slot whose block counts for [`AfterVoting`] in the epoch `slot` is in.
@@ -155,8 +174,9 @@ impl Nonces {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterVoting {
     pub blocks: u64,
-    /// Set when the history starts at a ledger loaded inside the window, whose last
-    /// block this is: `blocks` counts only those after it, and is a lower bound.
+    /// Set when the history starts at a ledger that does not know its count
+    /// ([`LedgerState::blocks_after_voting`]), whose last block this is: `blocks` counts
+    /// only those after it, and is a lower bound.
     pub uncounted: Option<HeaderTip>,
 }
 
@@ -235,9 +255,15 @@ impl HeaderState {
         Self {
             tip,
             nonces: Nonces::of(c),
-            after_voting: AfterVoting {
-                blocks: 0,
-                uncounted: tip.filter(|t| t.slot.0 >= clock.voting_deadline(t.slot)),
+            after_voting: match ledger.blocks_after_voting {
+                Some(blocks) => AfterVoting {
+                    blocks: blocks.into(),
+                    uncounted: None,
+                },
+                None => AfterVoting {
+                    blocks: 0,
+                    uncounted: tip.filter(|t| clock.is_after_voting(t.slot)),
+                },
             },
             opcert_counters: c.opcert_counters.iter().map(|(k, v)| (*k, *v)).collect(),
         }
@@ -342,32 +368,31 @@ impl HeaderState {
             blake2b_224(&header.issuer_vkey),
             header.operational_cert.sequence_number,
         );
-        self.advance(clock, HeaderTip::from(header), nonces, Some(counter))
+        self.advance(clock, era, HeaderTip::from(header), nonces, Some(counter))
     }
 
     /// The same for a Byron header, which has no nonce and no counter.
     fn follow_byron(&mut self, clock: &HeaderClock, tip: HeaderTip) -> Undo {
         let mut nonces = self.ticked(clock, Era::Byron, Nonce::Neutral, tip.slot);
         nonces.lab = Hash32::ZERO;
-        self.advance(clock, tip, nonces, None)
+        self.advance(clock, Era::Byron, tip, nonces, None)
     }
 
     /// Move to the state after `tip`.
     fn advance(
         &mut self,
         clock: &HeaderClock,
+        era: Era,
         tip: HeaderTip,
         nonces: Nonces,
         counter: Option<(Hash28, u64)>,
     ) -> Undo {
         let mut after_voting = self.after_voting;
-        if self
-            .tip
-            .is_some_and(|t| clock.epoch_of_slot(t.slot) != clock.epoch_of_slot(tip.slot))
-        {
+        // The same rule as `LedgerState::count_after_voting`: Byron counts nothing.
+        if era == Era::Byron || clock.is_new_epoch(self.tip.map(|t| t.slot), tip.slot) {
             after_voting = AfterVoting::NONE;
         }
-        if tip.slot.0 >= clock.voting_deadline(tip.slot) {
+        if era != Era::Byron && clock.is_after_voting(tip.slot) {
             after_voting.blocks += 1;
         }
         Undo {
@@ -657,9 +682,13 @@ impl HeaderHistory {
     /// Whether the last state is the one of the ledger's tip. The counters are
     /// compared by number only: every block apply records its own.
     fn describes(&self, ledger: &LedgerState) -> bool {
+        let votes = self.current.after_voting;
         self.current.tip == HeaderTip::of(ledger)
             && self.current.nonces == Nonces::of(&ledger.consensus)
             && self.current.opcert_counters.len() == ledger.consensus.opcert_counters.len()
+            && ledger
+                .blocks_after_voting
+                .is_none_or(|n| votes.uncounted.is_none() && votes.blocks == u64::from(n))
     }
 
     /// Forget the states before `slot`, our immutable tip: a peer that rolls back
@@ -700,6 +729,20 @@ impl LedgerState {
         }
     }
 
+    /// Bring [`Self::blocks_after_voting`] to the state after `block`. Runs before the
+    /// tip moves. Every era starts with an epoch, whose first block resets the count,
+    /// and Byron has none. An unknown count stays unknown until that reset.
+    pub(crate) fn count_after_voting(&mut self, block: &dugite_primitives::block::Block) {
+        let clock = HeaderClock::of(self);
+        let slot = block.slot();
+        if block.era == Era::Byron || clock.is_new_epoch(self.tip.point.slot(), slot) {
+            self.blocks_after_voting = Some(0);
+        }
+        if block.era != Era::Byron && clock.is_after_voting(slot) {
+            self.blocks_after_voting = self.blocks_after_voting.map(|n| n.saturating_add(1));
+        }
+    }
+
     /// Record the block the ledger has just moved its tip to. What the block did
     /// is read from the ledger, so the history cannot differ from it. `issuer` is
     /// `None` for a block without an operational certificate (Byron).
@@ -708,11 +751,16 @@ impl LedgerState {
         let (Some(h), Some(tip)) = (&mut self.header_history, HeaderTip::of_tip(&self.tip)) else {
             return;
         };
+        let era = if issuer.is_some() {
+            self.era
+        } else {
+            Era::Byron
+        };
         let counters = &self.consensus.opcert_counters;
         let counter = issuer.and_then(|pool| Some((pool, *counters.get(&pool)?)));
         let undo = h
             .current
-            .advance(&clock, tip, Nonces::of(&self.consensus), counter);
+            .advance(&clock, era, tip, Nonces::of(&self.consensus), counter);
         h.undo.push_back(Arc::new(undo));
         // As `DiffSeq::push_bounded`: 0 is a ledger without its genesis terms.
         while self.security_param > 0 && h.undo.len() as u64 > self.security_param {
@@ -780,14 +828,12 @@ impl PoolDistribution {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpochHeaderView {
     /// The era of the epoch's blocks: a header with another era tag is refused.
-    /// `None` while our ledger is at Origin, where it has no era of its own and
-    /// takes its first block's (`LedgerState::check_block_era`).
+    /// `None` for a ledger without one ([`LedgerState::has_era`]), which takes its
+    /// first block's.
+    ///
+    /// From an intersection before the epoch it may be another one, see
+    /// [`HeaderViews::era_from`].
     pub era: Option<Era>,
-    /// The era is new in this epoch, by the protocol version its boundary adopts.
-    /// Haskell takes that for known at an intersection in the epoch before only
-    /// when [`AfterVoting`] has k blocks there; until then its forecast stays in
-    /// the old era.
-    pub era_by_version: bool,
     /// `ppExtraEntropy`, a term of the epoch nonce before Babbage.
     pub extra_entropy: Nonce,
     /// `plvProtocolVersion`'s major.
@@ -816,18 +862,13 @@ impl EpochHeaderView {
     fn of_ledger(
         ledger: &LedgerState,
         epoch: EpochNo,
-        previous: Option<&Self>,
         pool_distribution: Arc<PoolDistribution>,
     ) -> Self {
         let slot = ledger.first_slot_of_epoch(epoch.0);
-        let era = (ledger.tip.point != Point::Origin).then(|| ledger.era_at_slot_after_tick(slot));
         Self {
-            era,
-            era_by_version: era.is_some_and(|era| {
-                era > Era::Shelley
-                    && !ledger.hard_fork_triggers.contains_key(&era)
-                    && previous.and_then(|p| p.era).is_some_and(|p| p < era)
-            }),
+            era: ledger
+                .has_era()
+                .then(|| ledger.era_at_slot_after_tick(slot)),
             extra_entropy: ledger.forecast_extra_entropy_for_epoch(epoch.0),
             protocol_major: ledger.protocol_major_for_slot(slot),
             max_block_body_size: ledger.block_capacity_after_tick(slot).0,
@@ -854,6 +895,9 @@ pub enum ViewLookup {
 #[derive(Debug, Clone, Default)]
 pub struct HeaderViews {
     views: BTreeMap<EpochNo, Arc<EpochHeaderView>>,
+    /// The hard forks that come at an epoch, see [`next_fork`].
+    triggers: BTreeMap<Era, u64>,
+    shelley_transition_epoch: u64,
     /// The ledger tip's epoch and snapshots when the pool distributions were last
     /// built.
     built_from: Option<(EpochNo, SnapshotIdentity)>,
@@ -898,17 +942,16 @@ impl HeaderViews {
                 Some(v) if reuse => Arc::clone(&v.pool_distribution),
                 _ => Arc::new(PoolDistribution::of_ledger(ledger, epoch)),
             };
-            let previous = epoch
-                .0
-                .checked_sub(1)
-                .and_then(|e| self.views.get(&EpochNo(e)));
-            let view =
-                EpochHeaderView::of_ledger(ledger, epoch, previous.map(|v| &**v), distribution);
+            let view = EpochHeaderView::of_ledger(ledger, epoch, distribution);
             if old.is_none_or(|old| **old != view) {
                 self.views.insert(epoch, Arc::new(view));
             }
         }
         self.views.retain(|e, _| *e >= oldest && *e <= next);
+        if self.triggers != ledger.hard_fork_triggers {
+            self.triggers.clone_from(&ledger.hard_fork_triggers);
+        }
+        self.shelley_transition_epoch = ledger.shelley_transition_epoch;
         self.built_from = Some((tip_epoch, snapshots));
     }
 
@@ -916,6 +959,50 @@ impl HeaderViews {
     /// the next [`Self::update`] reads them again.
     pub fn forget_distributions(&mut self) {
         self.built_from = None;
+    }
+
+    /// The era of the slots of `header_epoch`, forecast from an intersection in
+    /// `intersection_epoch` that `after_voting` describes. `None` for a ledger
+    /// without an era of its own ([`LedgerState::has_era`]). The error is an intersection
+    /// whose count is not known and matters.
+    ///
+    /// The forecast takes ONE step of the hard-fork combinator at most, where a block
+    /// takes them all (`oneForecast`, `HardFork/Combinator/Ledger.hs`). It is the step
+    /// the ledger takes, [`next_fork`]. That our chain adopted a version for the epoch
+    /// after the intersection's is read from its two views; whether it was known at the
+    /// intersection depends on the k blocks there.
+    pub fn era_from(
+        &self,
+        intersection_epoch: EpochNo,
+        after_voting: AfterVoting,
+        security_param: u64,
+        header_epoch: EpochNo,
+    ) -> Result<Option<Era>, HeaderTip> {
+        let era = |epoch| self.views.get(&epoch).and_then(|v| v.era);
+        let Some(own) = era(intersection_epoch) else {
+            return Ok(era(header_epoch));
+        };
+        if header_epoch <= intersection_epoch {
+            return Ok(Some(own));
+        }
+        let step = |change| {
+            next_fork(own, &self.triggers, self.shelley_transition_epoch, change)
+                .filter(|(_, at)| *at <= header_epoch.0)
+                .map(|(era, _)| era)
+        };
+        if let Some(next) = step(None) {
+            return Ok(Some(next));
+        }
+        let after = EpochNo(intersection_epoch.0.saturating_add(1));
+        let by_version = era(after)
+            .filter(|adopted| *adopted > own)
+            .and_then(|_| step(VersionChange::of_the_era_after(own, after)));
+        match (by_version, after_voting.uncounted) {
+            (None, _) => Ok(Some(own)),
+            (next, _) if after_voting.blocks >= security_param => Ok(next),
+            (_, Some(tip)) => Err(tip),
+            (_, None) => Ok(Some(own)),
+        }
     }
 
     /// The view for a header in `header_epoch` whose predecessor is in

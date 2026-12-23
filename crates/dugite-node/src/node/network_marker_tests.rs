@@ -113,8 +113,7 @@ fn every_database_under_every_configuration() {
         let genesis = super::genesis_start(config, None, chunk_size, *magic);
         assert_eq!(
             genesis.byron_slots > 0,
-            super::chain_start_era(
-                2,
+            dugite_ledger::start_era(
                 &config.hard_fork_triggers(),
                 super::epoch::shelley_transition_epoch_for_magic(*magic)
             ) == dugite_primitives::era::Era::Byron,
@@ -252,6 +251,13 @@ async fn an_unmarked_database_that_does_not_tell_gets_no_marker() {
                 shelley_genesis_file: Some("shelley-genesis.json".into()),
                 byron_genesis_hash: Some("07".repeat(32)),
                 network_magic: Some(42),
+                // The stored block is a Conway one, so the chain has to start there.
+                test_shelley_hard_fork_at_epoch: Some(0),
+                test_allegra_hard_fork_at_epoch: Some(0),
+                test_mary_hard_fork_at_epoch: Some(0),
+                test_alonzo_hard_fork_at_epoch: Some(0),
+                test_babbage_hard_fork_at_epoch: Some(0),
+                test_conway_hard_fork_at_epoch: Some(0),
                 ..NodeConfig::default()
             },
         )

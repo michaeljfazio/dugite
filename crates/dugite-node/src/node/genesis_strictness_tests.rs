@@ -1153,9 +1153,9 @@ fn genesis_delegations_from_two_places_or_on_mainnet_are_refused() {
 }
 
 /// The configured `TestXHardForkAtEpoch` triggers decide the era a node starts
-/// in, for the genesis DReps and for the stake pointers alike: the devnet
-/// genesis (PV 10) with Conway at epoch 2 starts in Babbage, and at PV 8 with
-/// Conway at epoch 0 it starts in Conway.
+/// in, for the genesis DReps and for the stake pointers alike. The protocol
+/// version of the genesis does not: PV 10 without a Conway trigger starts in
+/// Babbage, and PV 8 with one at epoch 0 in Conway.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_configured_hard_fork_epochs_decide_the_era_a_node_starts_in() {
     let dir = devnet_with_era("conway", |v| {
@@ -1164,15 +1164,21 @@ async fn the_configured_hard_fork_epochs_decide_the_era_a_node_starts_in() {
             json!({ format!("keyHash-{}", "ab".repeat(28)): { "expiry": 7, "deposit": 11 } });
     });
     for (major, conway_at, in_conway) in [
-        (10, None, true),
+        (10, None, false),
         (10, Some(2), false),
         (8, None, false),
         (8, Some(0), true),
+        (10, Some(0), true),
     ] {
         edit_genesis(dir.path(), "shelley", |v| {
             v["protocolParams"]["protocolVersion"]["major"] = json!(major);
         });
         let node = start_with(dir.path(), |c| {
+            c.test_shelley_hard_fork_at_epoch = Some(0);
+            c.test_allegra_hard_fork_at_epoch = Some(0);
+            c.test_mary_hard_fork_at_epoch = Some(0);
+            c.test_alonzo_hard_fork_at_epoch = Some(0);
+            c.test_babbage_hard_fork_at_epoch = Some(0);
             c.test_conway_hard_fork_at_epoch = conway_at;
         })
         .unwrap_or_else(|e| panic!("PV {major}, Conway at {conway_at:?}: {e:#}"));
@@ -1217,13 +1223,13 @@ async fn the_previous_parameters_of_the_public_networks_are_unchanged() {
         .unwrap_or_else(|e| panic!("{name}: {e:#}"));
         let ledger = node.ledger_state.read().await;
         assert_eq!(
-            super::chain_start_era(
-                ledger.epochs.protocol_params.protocol_version_major,
-                &triggers,
-                super::epoch::shelley_transition_epoch_for_magic(node.network_magic),
-            ),
-            start_era,
-            "{name}"
+            ledger.era, start_era,
+            "{name}: the era of the ledger before its first block"
+        );
+        assert_eq!(ledger.era_at_slot_after_tick(0), start_era, "{name}");
+        assert!(
+            ledger.has_era(),
+            "{name}: no first block is taken on its own word"
         );
         let d = &ledger.epochs.prev_d;
         assert_eq!(

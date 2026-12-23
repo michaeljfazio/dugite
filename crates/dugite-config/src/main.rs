@@ -545,6 +545,7 @@ fn run_validate(path: &Path) -> Result<()> {
                     errors.push(format!("  '{}': {}", entry.key, msg));
                 }
             }
+            None if schema::is_hard_fork_epoch(&entry.key) => {}
             None => {
                 unknown += 1;
                 warnings.push(format!(

@@ -223,7 +223,11 @@ fn snapshot_format_hash_stability() {
     //
     // #1168 — SNAPSHOT_VERSION 50 -> 51. `PoolRegistration.metadata_hash` is the
     // registered bytes, not a `Hash32`.
-    const EXPECTED_HASH: &str = "2470467693a10898b36f5fc720f4eca041a49e82d5807f0abe74cc38c0c4f785";
+    //
+    // #2119 — SNAPSHOT_VERSION 51 -> 52. `LedgerStateSnapshot` gains
+    // `blocks_after_voting` (`Option<u32>`, after `era_starts`): the blocks of the
+    // epoch from the voting deadline on.
+    const EXPECTED_HASH: &str = "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5";
 
     if EXPECTED_HASH == "COMPUTE_ON_FIRST_RUN" {
         panic!(
@@ -274,7 +278,7 @@ fn snapshot_format_hash_stability() {
 /// code, so pinning a version number to it would have been pinning noise.
 #[test]
 fn snapshot_hash_is_pinned_to_the_current_snapshot_version() {
-    const EXPECTED_SNAPSHOT_VERSION: u8 = 51;
+    const EXPECTED_SNAPSHOT_VERSION: u8 = 52;
 
     assert_eq!(
         dugite_ledger::LedgerState::snapshot_version(),
@@ -367,6 +371,11 @@ const PUBLISHED_LAYOUTS: &[(u8, &str)] = &[
     (
         51,
         "2470467693a10898b36f5fc720f4eca041a49e82d5807f0abe74cc38c0c4f785",
+    ),
+    // #2119: `LedgerStateSnapshot.blocks_after_voting`, the blocks after the voting deadline.
+    (
+        52,
+        "7c23fd5e8088945c97077b23b86728ab6e0f5a17476788b0d94be5d44fe748f5",
     ),
 ];
 

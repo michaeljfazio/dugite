@@ -1900,3 +1900,59 @@ fn drep_pulsing_state_decodes_a_real_cardano_node_11_2_2_state() {
         nes.cur_pparams.min_fee_a
     );
 }
+
+// ── shelleyAfterVoting ───────────────────────────────────────────────────────
+
+/// A `state` file around the two captures in the tree, a whole `NewEpochState` and a
+/// whole `PraosState`, with `after_voting` as its `ShelleyTransition`.
+fn state_file_with(after_voting: &[u8]) -> Vec<u8> {
+    let telescope = |current: &[u8]| {
+        let mut out = vec![0x87]; // Byron to Conway
+        for _ in 0..6 {
+            out.extend([0x82, 0x80, 0x80]); // [start_bound, end_bound]
+        }
+        out.extend([0x82, 0x80]); // [start_bound, current state]
+        out.extend(current);
+        out
+    };
+    let ledger = [
+        &[0x82, 0x02, 0x83][..],             // version 2, ShelleyLedgerState
+        &[0x81, 0x83, 0x18, 0x64, 0x07][..], // At [slot 100, block 7, hash]
+        &[0x58, 0x20][..],
+        &[0xab; 32][..],
+        CARDANO_NODE_11_2_2_NEW_EPOCH_STATE,
+        after_voting,
+    ]
+    .concat();
+    let praos = include_bytes!("../../test_fixtures/preview_praos_e1259.cbor");
+    [
+        &[0x82, 0x01, 0x82][..], // version 1, ExtLedgerState
+        &telescope(&ledger),
+        &[0x82, 0x80][..], // [AnnTip, ChainDepState]
+        &telescope(praos),
+    ]
+    .concat()
+}
+
+/// `shelleyAfterVoting` of the file is the count of the import, 0 included, and a
+/// file without a readable one is refused: a count that is too low would make us
+/// refuse the next hard fork.
+#[test]
+fn a_state_file_gives_its_count_of_blocks_after_the_voting_deadline() {
+    for (bytes, count) in [
+        (&[0x00][..], 0),
+        (&[0x18, 0x25][..], 37),
+        (&[0x1a, 0xff, 0xff, 0xff, 0xff][..], u32::MAX),
+    ] {
+        let state = decode_state_file(&state_file_with(bytes)).expect("decodes");
+        assert_eq!(state.blocks_after_voting, Some(count));
+        assert_eq!((state.tip_slot, state.tip_block_no), (SlotNo(100), 7));
+    }
+    for bad in [
+        &[0x1b, 0, 0, 0, 1, 0, 0, 0, 0][..], // beyond a Word32
+        &[0xf6][..],                         // null
+        &[0x80][..],
+    ] {
+        assert!(decode_state_file(&state_file_with(bad)).is_err());
+    }
+}

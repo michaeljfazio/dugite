@@ -22,11 +22,12 @@ pub use state::reward_pulser::{start_step_eta, StartStepEta};
 #[doc(hidden)]
 pub use state::Rat;
 pub use state::{
-    check_snapshot_backend_match, compute_reward_update, era_due_from, forced_reward_update,
-    infer_backend_from_snapshot, pulsing_wire_view, BackendCheckResult, BlockValidationMode,
-    CertSubState, ConsensusSubState, EpochSubState, ForcedRewardUpdate, GenesisConfig, GovSubState,
-    KnownHardFork, LedgerState, LedgerStateSnapshot, PulsingWireView, ShelleyGenesisTerms,
-    SnapshotBackend, SnapshotMeta, UtxoSubState, WirePoolRewardInfo,
+    check_snapshot_backend_match, compute_reward_update, era_rule_disagreements,
+    forced_reward_update, infer_backend_from_snapshot, pulsing_wire_view, start_era,
+    BackendCheckResult, BlockValidationMode, CertSubState, ConsensusSubState, EpochSubState,
+    ForcedRewardUpdate, GenesisConfig, GovSubState, LedgerState, LedgerStateSnapshot,
+    PulsingWireView, ShelleyGenesisTerms, SnapshotBackend, SnapshotMeta, UtxoSubState,
+    WirePoolRewardInfo,
 };
 pub use utxo::{CompositeUtxoView, UtxoLookup, UtxoSet};
 pub use utxo_diff::{DiffSeq, UtxoDiff};

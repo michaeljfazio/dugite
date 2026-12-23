@@ -834,8 +834,7 @@ impl LedgerState {
         // genesis funds are seeded. It is edge-triggered and clears
         // `ptr_stake`, as `on_era_transition` and `apply_delta_to_state` do,
         // so a state that reaches here with the flag false and pointer stake
-        // already counted cannot keep it. Same Origin spelling as the era-check
-        // exemption in `check_block_era_inner`.
+        // already counted cannot keep it.
         if self.tip.point == Point::Origin
             && block.era >= Era::Conway
             && !self.epochs.ptr_stake_excluded
@@ -1492,6 +1491,7 @@ impl LedgerState {
             // common.rs / shelley evolve_nonce).
             self.consensus.lab_nonce = dugite_primitives::hash::Hash32::ZERO;
 
+            self.count_after_voting(block);
             self.tip = block.tip();
             if block.era > self.era {
                 self.record_era_transition(block);
@@ -2137,6 +2137,7 @@ impl LedgerState {
         }
 
         // ── Step 10: Update tip and era ──────────────────────────────────
+        self.count_after_voting(block);
         self.tip = block.tip();
         self.era = block.era;
         self.record_header_state(Some(dugite_primitives::hash::blake2b_224(
@@ -2617,6 +2618,7 @@ impl LedgerState {
                 None
             },
             ptr_stake_excluded: self.epochs.ptr_stake_excluded,
+            blocks_after_voting: self.blocks_after_voting,
             opcert_counter_update,
         };
 
@@ -4672,6 +4674,7 @@ mod tests {
     #[test]
     fn test_restore_after_a_rejected_era_boundary_block() {
         let mut state = conway_state();
+        state.set_hard_fork_triggers([(Era::Conway, 1)].into_iter().collect());
         let first = make_test_block(Era::Babbage, 100, 1, 9, 0, vec![]);
         let missing = make_simple_tx(
             0xA1,

@@ -137,6 +137,8 @@ async fn stored_first_blocks_are_selected_when_the_genesis_hash_is_corrected() {
             shelley_genesis_file: Some("shelley-genesis.json".into()),
             network_magic: Some(42),
             byron_genesis_file: Some(file.to_str().expect("a UTF-8 path").into()),
+            // The chain starts in Byron, as preprod's does.
+            test_shelley_hard_fork_at_epoch: Some(4),
             ..NodeConfig::default()
         }
     };

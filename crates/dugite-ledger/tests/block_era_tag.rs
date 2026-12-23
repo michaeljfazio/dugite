@@ -265,8 +265,9 @@ use dugite_primitives::transaction::ProtocolParamUpdate;
 
 /// Schedule protocol version `major` for the next boundary the way the ledger
 /// learns of it: pre-Conway a quorum of genesis delegates voted (PPUP), Conway
-/// onwards the governance `futurePParams`.
+/// onwards the governance `futurePParams`. Enough blocks follow the voting deadline.
 fn schedule_pv(ls: &mut LedgerState, major: u64) {
+    ls.blocks_after_voting = Some(ls.security_param as u32);
     if ls.era >= Era::Conway {
         let mut pp = ls.epochs.protocol_params.clone();
         pp.protocol_version_major = major;
@@ -315,6 +316,22 @@ fn every_mainnet_hard_fork_passes_under_the_boundary_rule() {
     for (old, old_pv, new_pv, new) in forks {
         let mut ls = ledger_at(old, old_pv);
         schedule_pv(&mut ls, new_pv);
+        let k = ls.security_param as u32;
+
+        // One block too few after the voting deadline: the old era goes on.
+        ls.blocks_after_voting = Some(k - 1);
+        assert_eq!(ls.known_hard_fork(), None);
+        for (tag, ok) in [(old, true), (new, false)] {
+            let b = block(tag, EPOCH + 100, 2, tip_hash(&ls));
+            assert_eq!(ls.check_block_era(&b).is_ok(), ok, "{tag:?}, k - 1 blocks");
+        }
+        // A count that is not known never refuses the new era.
+        ls.blocks_after_voting = None;
+        let b = block(new, EPOCH + 100, 2, tip_hash(&ls));
+        assert!(ls.check_block_era(&b).is_ok(), "{new:?}, unknown count");
+
+        ls.blocks_after_voting = Some(k);
+        assert_eq!(ls.known_hard_fork(), Some(1));
         assert_eq!(
             ls.era_due_at_next_boundary(),
             new,
@@ -454,9 +471,14 @@ fn apply_only_replay_does_not_enforce_the_due_era() {
     let mut ls = ledger_at(Era::Babbage, 8); // no fork scheduled
     let fork = block(Era::Conway, EPOCH + 100, 2, tip_hash(&ls));
     assert!(ls.check_block_era(&fork).is_err());
+    let before = dugite_ledger::era_rule_disagreements();
     ls.apply_block(&fork, BlockValidationMode::ApplyOnly)
         .expect("trusted replay accepts the upgrade on an epoch boundary");
     assert_eq!(ls.era, Era::Conway);
+    assert!(
+        dugite_ledger::era_rule_disagreements() > before,
+        "but it is counted: the rule refuses this block"
+    );
 
     let mut ls = ledger_at(Era::Conway, 10);
     let down = block(Era::Babbage, EPOCH + 100, 2, tip_hash(&ls));
@@ -473,64 +495,132 @@ fn the_ledger_epoch_is_the_epoch_of_its_tip() {
     assert_eq!(ls.epoch, EpochNo(0));
 }
 
-// ── More than one epoch ahead: no free pass ──────────────────────────────────
+// ── More than one epoch ahead ────────────────────────────────────────────────
 
-/// An empty epoch (a stalled low-density devnet, a node idle for a long time)
-/// puts the next block two or more epochs ahead of the ledger tip. Only the first
-/// tick can be forecast, so the rule is monotonic: no downgrade, at most one era
-/// per skipped boundary. It is neither a free pass nor an exact match against an
-/// incomplete forecast.
-#[test]
-fn a_block_several_epochs_ahead_is_monotonic_and_bounded_by_the_gap() {
-    let far = 3 * EPOCH + 100; // three boundaries ahead
+const ALL: [Era; 8] = [
+    Era::Byron,
+    Era::Shelley,
+    Era::Allegra,
+    Era::Mary,
+    Era::Alonzo,
+    Era::Babbage,
+    Era::Conway,
+    Era::Dijkstra,
+];
 
-    let ls = ledger_at(Era::Conway, 10);
-    assert!(ls
-        .check_block_era(&block(Era::Conway, far, 2, tip_hash(&ls)))
-        .is_ok());
-    // A re-tag DOWNGRADE across the gap is rejected.
-    for wrong in [Era::Byron, Era::Shelley, Era::Babbage] {
-        assert!(
-            ls.check_block_era(&block(wrong, far, 2, tip_hash(&ls)))
-                .is_err(),
-            "{wrong:?} three epochs ahead is a downgrade"
+/// `due` is the only era a block at `slot` may have on `ls`.
+fn assert_only_era(ls: &LedgerState, slot: u64, due: Era, why: &str) {
+    for tag in ALL {
+        let verdict = ls.check_block_era(&block(tag, slot, 2, tip_hash(ls)));
+        assert_eq!(
+            verdict.is_ok(),
+            tag == due,
+            "{why}: {tag:?} at {slot}, due {due:?}: {verdict:?}"
         );
     }
-
-    // More eras than skipped boundaries is rejected: Alonzo to Dijkstra is three
-    // eras, so two skipped boundaries are not enough but three are.
-    let ls = ledger_at(Era::Alonzo, 5);
-    let two = 2 * EPOCH + 100;
-    assert!(ls
-        .check_block_era(&block(Era::Dijkstra, two, 2, tip_hash(&ls)))
-        .is_err());
-    assert!(ls
-        .check_block_era(&block(Era::Dijkstra, far, 2, tip_hash(&ls)))
-        .is_ok());
 }
 
-/// An honest two-epoch gap in which a hard fork enacts at the SECOND boundary
-/// (the first boundary's forecast knows nothing of it): must pass. Conway to
-/// Dijkstra by a ratified HardForkInitiation, and Babbage to Conway by a PPUP
-/// vote that only becomes final in the empty epoch.
+/// The hard-fork combinator reads the era from the state at the tip, however many
+/// empty epochs follow (`extendToSlot`). An update that is decided only in one of them
+/// changes the version, not the era. (This rule once let a block be one era higher per
+/// skipped epoch, on the belief that the tick could not tell.)
 #[test]
-fn an_honest_two_epoch_gap_with_a_fork_at_the_second_boundary_passes() {
-    let two = 2 * EPOCH + 100;
+fn the_era_of_a_block_several_epochs_ahead_is_that_of_the_tip_state() {
+    for epochs in [1, 2, 3, 10] {
+        let slot = epochs * EPOCH + 100;
+        assert_only_era(&ledger_at(Era::Conway, 10), slot, Era::Conway, "no fork");
+        assert_only_era(&ledger_at(Era::Alonzo, 5), slot, Era::Alonzo, "no fork");
 
-    let ls = ledger_at(Era::Conway, 10);
-    assert_eq!(
-        ls.era_due_at_next_boundary(),
-        Era::Conway,
-        "nothing forecast"
-    );
-    assert!(ls
-        .check_block_era(&block(Era::Dijkstra, two, 2, tip_hash(&ls)))
-        .is_ok());
+        let mut ls = ledger_at(Era::Babbage, 8);
+        schedule_pv(&mut ls, 9);
+        assert_only_era(&ls, slot, Era::Conway, "a voted fork at the first boundary");
 
-    let ls = ledger_at(Era::Babbage, 8);
-    assert!(ls
-        .check_block_era(&block(Era::Conway, two, 2, tip_hash(&ls)))
-        .is_ok());
+        // Not decided at the tip: `futurePParams` is only a candidate.
+        let mut ls = ledger_at(Era::Conway, 11);
+        schedule_pv(&mut ls, 12);
+        let gov = std::sync::Arc::make_mut(&mut ls.gov.governance);
+        let FuturePParams::DefinitePParamsUpdate(pp) = std::mem::take(&mut gov.future_pparams)
+        else {
+            panic!("control: definite")
+        };
+        gov.future_pparams = FuturePParams::PotentialPParamsUpdate(Some(pp));
+        assert_only_era(&ls, slot, Era::Conway, "a candidate");
+    }
+}
+
+/// Each step starts from a state that was just translated, with no block after its voting
+/// deadline: only a trigger can take the next one.
+#[test]
+fn a_tick_takes_every_step_that_is_due() {
+    // By version to Babbage at epoch 1, by triggers to Conway at 3 and Dijkstra at 4.
+    let mut ls = ledger_at(Era::Alonzo, 6);
+    schedule_pv(&mut ls, 7);
+    ls.set_hard_fork_triggers([(Era::Conway, 3), (Era::Dijkstra, 4)].into());
+    for (epoch, due) in [
+        (1, Era::Babbage),
+        (2, Era::Babbage),
+        (3, Era::Conway),
+        (4, Era::Dijkstra),
+        (9, Era::Dijkstra),
+    ] {
+        assert_only_era(&ls, epoch * EPOCH + 100, due, "mixed steps");
+    }
+
+    // A trigger takes the first step, and the update to 9 is not one for Conway any more.
+    let mut ls = ledger_at(Era::Alonzo, 6);
+    schedule_pv(&mut ls, 9);
+    ls.set_hard_fork_triggers([(Era::Babbage, 1)].into());
+    assert_only_era(&ls, EPOCH + 100, Era::Babbage, "a trigger, then a version");
+
+    // The version of the era after the next one is not the next one's.
+    let mut ls = ledger_at(Era::Alonzo, 6);
+    schedule_pv(&mut ls, 9);
+    assert_only_era(&ls, EPOCH + 100, Era::Alonzo, "past the first major");
+
+    // A trigger replaces the version of its era.
+    let mut ls = ledger_at(Era::Babbage, 8);
+    schedule_pv(&mut ls, 9);
+    ls.set_hard_fork_triggers([(Era::Conway, 5)].into());
+    assert_only_era(&ls, EPOCH + 100, Era::Babbage, "the trigger is later");
+    assert_only_era(&ls, 5 * EPOCH + 100, Era::Conway, "at the trigger");
+}
+
+/// Too few blocks after the voting deadline: the boundary adopts the version of the next
+/// era and stays in the old one. That alone never brings the fork. Another update that is
+/// decided in time does, also one that does not name a version, since it carries the
+/// present one (`shelleyTransition` compares the parameters of the next epoch).
+#[test]
+fn after_a_missed_fork_the_next_update_brings_it() {
+    let mut ls = ledger_at(Era::Babbage, 8);
+    schedule_pv(&mut ls, 9);
+    ls.blocks_after_voting = Some(3);
+    let b = block(Era::Babbage, EPOCH + 100, 2, tip_hash(&ls));
+    ls.apply_block(&b, BlockValidationMode::ValidateAll)
+        .expect("the old era goes on");
+    assert_eq!(ls.era, Era::Babbage);
+    assert_eq!(ls.epochs.protocol_params.protocol_version_major, 9);
+
+    let k = ls.security_param as u32;
+    ls.blocks_after_voting = Some(k);
+    let next = 2 * EPOCH + 100;
+    assert_only_era(&ls, next, Era::Babbage, "nothing voted");
+    let update = ProtocolParamUpdate {
+        n_opt: Some(501),
+        ..Default::default()
+    };
+    let votes = [1, 2].map(|i| (Hash32::from_bytes([i; 32]), update.clone()));
+    let epoch = ls.epoch;
+    ls.epochs.pending_pp_updates.insert(epoch, votes.into());
+    assert_only_era(&ls, next, Era::Conway, "an update without a version");
+    ls.blocks_after_voting = Some(k - 1);
+    assert_only_era(&ls, next, Era::Babbage, "too few blocks again");
+
+    // The same in Conway, where the governance state has the parameters.
+    let mut ls = ledger_at(Era::Conway, 12);
+    ls.blocks_after_voting = Some(k);
+    assert_only_era(&ls, EPOCH + 100, Era::Conway, "nothing enacted");
+    schedule_pv(&mut ls, 12);
+    assert_only_era(&ls, EPOCH + 100, Era::Dijkstra, "a later update");
 }
 
 /// A re-tag that jumps two or more eras across a ONE-epoch gap is rejected: with
@@ -606,16 +696,6 @@ fn hard_fork_triggers_survive_a_snapshot_rollback_and_the_trigger_epoch_still_pa
 /// and only tag the strict acceptance rule takes for a block at that slot.
 #[test]
 fn the_forger_era_is_the_only_era_the_acceptance_rule_takes() {
-    const ALL: [Era; 8] = [
-        Era::Byron,
-        Era::Shelley,
-        Era::Allegra,
-        Era::Mary,
-        Era::Alonzo,
-        Era::Babbage,
-        Era::Conway,
-        Era::Dijkstra,
-    ];
     let forks = [
         (Era::Shelley, 2, Some(3)),
         (Era::Allegra, 3, Some(4)),

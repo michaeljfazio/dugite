@@ -104,6 +104,51 @@ async fn forged_first_block_of_a_due_babbage_to_conway_fork_is_conway_and_applie
     );
 }
 
+/// The first block of a chain is in the chain's start era, which the configuration gives,
+/// and a first block with any other tag is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_block_of_a_chain_has_its_start_era() {
+    for (major, era) in [(8, Era::Babbage), (10, Era::Conway)] {
+        let mut h = Harness::new(major).await;
+        assert_eq!(h.ledger_tip_point().await, Point::Origin);
+        assert_eq!(h.ledger_era().await, era);
+        let other = if era == Era::Babbage { 7 } else { 6 };
+        let (_, cbor) = h
+            .honest_leader_block(era, major, 1, 200, 1, Hash32::ZERO)
+            .await;
+        // Conway's and Babbage's tag on the wire is their era index + 1.
+        let mut wrong = cbor.clone();
+        assert_eq!(wrong[..2], [0x82, 13 - other], "control: the tag of {era}");
+        wrong[1] = other;
+        h.deliver(&wrong).await;
+        assert_eq!(h.ledger_tip_point().await, Point::Origin, "refused");
+
+        h.enable_forging().await;
+        let (_, hash) = h
+            .forge_first_block_in(1, 200)
+            .await
+            .expect("the first block of the chain");
+        assert_eq!(h.stored_block(&hash).await.era, era);
+        assert_eq!(h.ledger_era().await, era);
+    }
+}
+
+/// dugite makes Praos headers only: on a chain that starts in Alonzo it does not forge, and
+/// says so once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_producer_does_not_forge_in_an_era_before_babbage() {
+    let mut h = Harness::new(6).await;
+    assert_eq!(h.ledger_era().await, Era::Alonzo);
+    h.enable_forging().await;
+    let (log, _guard) = super::header_shadow_tests::Log::start();
+    assert_eq!(h.forge_first_block_in(1, 100).await, None);
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+    let log = log.take();
+    assert_eq!(log.matches("Not forging").count(), 1, "{log}");
+    assert!(log.contains("the chain is in Alonzo"), "{log}");
+    assert_eq!(log.matches("TraceStartLeadershipCheck").count(), 0, "{log}");
+}
+
 /// The same fork enacted by a `TestConwayHardForkAtEpoch` trigger (how a
 /// devnet is driven across a fork with no vote): no protocol-version change.
 #[tokio::test(flavor = "multi_thread")]

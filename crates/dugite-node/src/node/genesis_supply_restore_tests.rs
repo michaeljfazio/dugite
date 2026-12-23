@@ -45,7 +45,7 @@ fn config_for(g: &ShelleyGenesis) -> dugite_ledger::GenesisConfig {
         21_600,
         20_000,
         None,
-        std::collections::BTreeMap::new(),
+        super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway),
     )
 }
 

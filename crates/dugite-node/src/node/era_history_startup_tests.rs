@@ -407,88 +407,29 @@ async fn set_definite_future_pparams(h: &Harness, major: u64) {
         FuturePParams::DefinitePParamsUpdate(Box::new(pp));
 }
 
-/// Extend the selected chain by one block per slot in `slots` (ascending, above the tip) and move
-/// the ledger tip with it.
-async fn extend_chain_at(h: &Harness, slots: impl IntoIterator<Item = u64>) {
-    use dugite_primitives::block::Point;
-    use dugite_primitives::hash::Hash32;
-    use dugite_primitives::time::{BlockNo, SlotNo};
-    for slot in slots {
-        let (tip_slot, mut block_no, prev) = {
-            let ls = h.node.ledger_state.read().await;
-            match &ls.tip.point {
-                Point::Specific(s, hash) => (s.0, ls.tip.block_number.0, *hash),
-                Point::Origin => panic!("bootstrapped"),
-            }
-        };
-        assert!(
-            slot > tip_slot,
-            "slot {slot} is not above the tip {tip_slot}"
-        );
-        block_no += 1;
-        let mut hb = [0u8; 32];
-        hb[..8].copy_from_slice(&slot.to_be_bytes());
-        hb[8] = 0xEE;
-        let hash = Hash32::from_bytes(hb);
-        h.node
-            .chain_db
-            .write()
-            .await
-            .add_block(hash, SlotNo(slot), BlockNo(block_no), prev, vec![0u8; 8])
-            .unwrap();
-        let mut ls = h.node.ledger_state.write().await;
-        ls.tip.point = Point::Specific(SlotNo(slot), hash);
-        ls.tip.block_number = BlockNo(block_no);
-    }
-}
-
 /// The version trigger: `shelleyTransition` needs a DEFINITE update to the next era's first
 /// protocol-version major AND `shelleyAfterVoting >= k` (ShelleyHFC.hs L219-226). The count is
-/// the selected chain's blocks at or after the voting deadline, up to the ledger tip.
-///
-/// k = 5 on the harness's 100-slot epoch and f = 0.5: the stability window is
-/// `ceil(3k/f) = 30`, so the deadline (`100 - 2 * 30`) is slot 40, well past the epoch start. The
-/// block AT the deadline counts, the ones before it do not.
+/// the ledger's own, and what it counts is tested there (`header_state_tests`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline() {
-    let mut h = Harness::new_with(10, 5, dugite_storage::StorageConfig::default()).await;
+    const K: u64 = 5;
+    let mut h = Harness::new_with(10, K, dugite_storage::StorageConfig::default()).await;
     let _ = h.bootstrap(Era::Conway, 10).await;
     set_definite_future_pparams(&h, 12).await;
-    let (k, deadline, epoch, tip_slot) = {
-        let ls = h.node.ledger_state.read().await;
-        (
-            ls.security_param,
-            ls.after_voting_window_start(),
-            ls.epoch.0,
-            ls.tip.point.slot().unwrap().0,
-        )
-    };
-    assert_eq!(
-        (k, deadline),
-        (5, 40),
-        "stability window 30, deadline 100 - 60"
-    );
-    assert!(
-        tip_slot + 2 < deadline,
-        "the bootstrap block is before the deadline"
-    );
-
-    // Two blocks BEFORE the deadline: they do not count.
-    extend_chain_at(&h, [deadline - 2, deadline - 1]).await;
-    assert_eq!(
-        h.node.known_hard_fork_epoch().await,
-        None,
-        "nothing past the deadline"
-    );
-    // The first block AT the deadline counts (`slot >= deadline`): k - 1 of them is not enough.
-    extend_chain_at(&h, deadline..deadline + k - 1).await;
-    assert_eq!(h.node.known_hard_fork_epoch().await, None, "k - 1 blocks");
-    extend_chain_at(&h, [deadline + k - 1]).await;
-    assert_eq!(
-        h.node.known_hard_fork_epoch().await,
-        Some(epoch + 1),
-        "k blocks"
-    );
+    let epoch = h.ledger_epoch().await;
+    for (blocks, known) in [
+        (0, None),
+        (K - 1, None),
+        (K, Some(epoch + 1)),
+        (K + 1, Some(epoch + 1)),
+    ] {
+        h.node.ledger_state.write().await.blocks_after_voting = Some(blocks as u32);
+        assert_eq!(
+            h.node.known_hard_fork_epoch().await,
+            known,
+            "{blocks} blocks"
+        );
+    }
 
     // A merely POTENTIAL update, or one to a major that is not Dijkstra's FIRST (the same era's,
     // or one past it), is not this fork.
@@ -511,41 +452,16 @@ async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline
     );
 }
 
-/// `shelleyAfterVoting` is reset at every epoch tick (Ledger.hs L554-559), so blocks of the
-/// previous epoch never count, even when the deadline formula puts them after it. With k = 40 the
-/// harness's `2 * swindow = 480` exceeds its 100-slot epoch: the deadline is before the epoch
-/// starts and the epoch start is the bound.
+/// The forks before Conway are voted by the genesis delegates, and are known like any other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_blocks_of_the_previous_epoch_do_not_count_towards_after_voting() {
-    use dugite_primitives::time::EpochNo;
-    let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
-    let _ = h.bootstrap(Era::Conway, 10).await;
-    set_definite_future_pparams(&h, 12).await;
-    // Forty blocks in epoch 0, then the ledger is in epoch 1 (slots 100..199).
-    extend_chain_at(&h, 50..90).await;
-    h.node.ledger_state.write().await.epoch = EpochNo(1);
-    let (deadline, k) = {
-        let ls = h.node.ledger_state.read().await;
-        (ls.after_voting_window_start(), ls.security_param)
-    };
-    assert_eq!((deadline, k), (100, 40), "the epoch start bounds the count");
-    assert_eq!(
-        h.node.known_hard_fork_epoch().await,
-        None,
-        "epoch 0's blocks do not count"
-    );
-    extend_chain_at(&h, 100..139).await;
-    assert_eq!(
-        h.node.known_hard_fork_epoch().await,
-        None,
-        "39 blocks of epoch 1"
-    );
-    extend_chain_at(&h, [139]).await;
-    assert_eq!(
-        h.node.known_hard_fork_epoch().await,
-        Some(2),
-        "40 blocks of epoch 1"
-    );
+async fn a_voted_hard_fork_before_conway_is_known_too() {
+    let mut h = Harness::new_with(8, 5, dugite_storage::StorageConfig::default()).await;
+    let _ = h.bootstrap(Era::Babbage, 8).await;
+    h.vote_hard_fork(9).await;
+    assert_eq!(h.node.known_hard_fork_epoch().await, None, "too few blocks");
+    h.schedule_hard_fork(9).await;
+    let next = h.ledger_epoch().await + 1;
+    assert_eq!(h.node.known_hard_fork_epoch().await, Some(next));
 }
 
 /// The production wiring, end to end: `update_query_state` decides the known fork, builds the
