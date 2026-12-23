@@ -5135,6 +5135,15 @@
             "type": "prometheus",
             "uid": "${DS_PROMETHEUS}"
           },
+          "expr": "dugite_forge_deferred_total",
+          "legendFormat": "deferred",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${DS_PROMETHEUS}"
+          },
           "expr": "dugite_forge_slot_battles_total",
           "legendFormat": "slot battles lost",
           "refId": "A"

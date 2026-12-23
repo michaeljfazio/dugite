@@ -590,6 +590,10 @@ pub struct NodeMetrics {
     /// the forge path correct. A persistently non-zero value here indicates
     /// forge scheduling lag or adversarial slot battles.
     pub forge_race_lost: AtomicU64,
+    /// Forged blocks that were stored and not adopted although they are longer
+    /// than the selected chain: the Limit on Eagerness (Genesis mode, while
+    /// syncing) held them back. No block won against them.
+    pub forge_deferred: AtomicU64,
     /// Forge broadcasts where the broadcast channel had zero subscribers
     /// at send time (no N2N peer connected). The forged block is stored
     /// locally but WILL be orphaned — every non-zero tick here is a
@@ -976,6 +980,7 @@ impl NodeMetrics {
             forge_failures: AtomicU64::new(0),
             blocks_announced: AtomicU64::new(0),
             forge_race_lost: AtomicU64::new(0),
+            forge_deferred: AtomicU64::new(0),
             forge_announce_no_subscribers: AtomicU64::new(0),
             n2n_connections_total: AtomicU64::new(0),
             n2c_connections_total: AtomicU64::new(0),
@@ -1988,6 +1993,11 @@ impl NodeMetrics {
                 "dugite_forge_race_lost_total",
                 "Forged blocks that lost a race to incoming blocks (not adopted as tip)",
                 &self.forge_race_lost,
+            ),
+            (
+                "dugite_forge_deferred_total",
+                "Forged blocks held back by the Limit on Eagerness (not adopted when forged)",
+                &self.forge_deferred,
             ),
             (
                 "dugite_forge_announce_no_subscribers_total",

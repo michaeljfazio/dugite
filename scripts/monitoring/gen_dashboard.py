@@ -912,6 +912,7 @@ panels.append(timeseries(
         target("dugite_blocks_announced_total", legend="announced"),
         target("dugite_forge_failures_total", legend="failures"),
         target("dugite_forge_race_lost_total", legend="race lost"),
+        target("dugite_forge_deferred_total", legend="deferred"),
         target("dugite_forge_slot_battles_total", legend="slot battles lost"),
         target("dugite_forge_announce_no_subscribers_total",
                legend="no subscribers"),

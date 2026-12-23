@@ -513,6 +513,7 @@ async fn a_lost_slot_battle_keeps_the_pool() {
     let metrics = &b.h.node.metrics;
     assert_eq!(metrics.forge_slot_battles_total.load(Ordering::Relaxed), 1);
     assert_eq!(metrics.forge_race_lost.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.forge_deferred.load(Ordering::Relaxed), 0);
     assert_eq!(b.tip().await, *competing.hash());
     assert_eq!(b.h.node.mempool.tx_hashes_ordered(), [pooled.hash]);
 }
