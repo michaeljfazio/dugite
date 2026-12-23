@@ -235,7 +235,7 @@ impl SemanticsVariant {
 /// fails with "Casing on data is not supported", the second delegates to
 /// `caseBuiltinData`. `case` on a `Constr` value never consults the caser.
 /// `Version`'s `Ord` is lexicographic on (major, minor, patch)
-/// (`plutus-core/src/PlutusCore/Version.hs` L53-55).
+/// (`plutus-core/src/PlutusCore/Version.hs` L54-56).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaserBuiltin {
     /// `unavailableCaserBuiltin` (PV < `VAN_ROSSEM_PV`): every `case` on a
