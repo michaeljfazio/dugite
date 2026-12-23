@@ -18,6 +18,8 @@ use dugite_network::codec::Point as Wire;
 use dugite_network::protocol::chainsync::ChainSyncMessage;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
+use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl Us {
@@ -63,7 +65,11 @@ impl Us {
 
     /// Start to follow a peer from our block `at` on. It sends one header per request.
     async fn follow_from(&mut self, at: u64) -> Peer {
-        let mut peer = self.follow();
+        self.follow_from_at(peer_addr(), at).await
+    }
+
+    async fn follow_from_at(&mut self, addr: SocketAddr, at: u64) -> Peer {
+        let mut peer = self.follow_at(addr);
         peer.tip = 0;
         peer.offer().await;
         peer.found(ours(at), ours(at)).await;
@@ -134,6 +140,8 @@ async fn a_fork_point_that_leaves_our_last_k_blocks_is_looked_for_again() {
         let c = us.candidate();
         assert_eq!((c.anchor, c.len()), (FragAnchor::Point(slot, at), 0));
         assert_eq!(candidate_of(&us.lc, peer_addr()).await, ((slot, at), 0));
+        let latest = us.registry.get(&peer_addr()).unwrap().latest_slot();
+        assert_eq!(latest, Some(WithOrigin::At(slot)));
         // dugite's server sent no rollback up to 2.8.0.
         if rolls_back {
             peer.roll_back(point).await;
@@ -491,6 +499,98 @@ async fn slow_replies_on_their_way_use_up_the_patience() {
             }
         }
     }
+}
+
+/// A peer at its tip is idle until its next header arrives, also when that one waits
+/// for our ledger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_whose_header_waits_is_not_idle() {
+    let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
+    let mut peer = us.follow_from(100).await;
+    let state = us.registry.get(&peer_addr()).unwrap();
+    peer.send(ChainSyncMessage::MsgAwaitReply).await;
+    assert!(us.goes_on().await);
+    assert!(state.is_idling());
+    peer.header_in_slot(101, 5_000, Some(*hash(0, 100).as_bytes()))
+        .await;
+    assert!(us.goes_on().await);
+    assert_eq!(us.candidate().len(), 0, "the header waits");
+    assert!(!state.is_idling());
+    assert_eq!(state.latest_slot(), Some(WithOrigin::At(5_000)));
+}
+
+/// While `Syncing` a sparse peer's next header lies past the forecast range. It waits
+/// for our ledger, which waits for the peers to agree. The density rule knows its slot
+/// already: it disconnects this peer, and our chain can
+/// follow the honest one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sparse_peer_whose_header_waits_is_disconnected_for_its_density() {
+    let honest = "192.0.2.18:3001".parse().unwrap();
+    let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), 100);
+    let states = in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
+    let mut sparse_peer = us.follow_from(100).await;
+    let parent = Some(*hash(0, 100).as_bytes());
+    let last = sparse_peer.header_in_slot(101, 110, parent).await;
+    sparse_peer.requested().await;
+    sparse_peer.header_in_slot(102, 5_000, Some(last)).await;
+    let mut honest_peer = us.follow_from_at(honest, 100).await;
+    let head = honest_peer.headers(100, 145, hash(0, 100)).await;
+    assert!(us.goes_on().await, "both are followed");
+    assert_eq!(us.candidate().len(), 1, "the last header waits");
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = crate::gsm::GsmConfig {
+        min_active_blp: 1,
+        gdd_rate_limit_ms: 10,
+        security_param_k: K,
+        marker_path: dir.path().join("marker"),
+        ..Default::default()
+    };
+    let params = dugite_consensus::EraParams {
+        epoch_size: 10_000,
+        slot_length_ms: 1_000,
+        safe_zone: 2_000,
+        genesis_window: 60,
+    };
+    let history = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+    let loe = Arc::new(arc_swap::ArcSwap::from_pointee(
+        dugite_consensus::loe::LoeState::Disabled,
+    ));
+    let (events, event_rx) = tokio::sync::mpsc::channel(16);
+    let (action_tx, mut actions) = tokio::sync::mpsc::channel(16);
+    let governor = tokio::spawn(crate::gsm::run_gsm_actor(
+        config,
+        true,
+        us.registry.clone(),
+        us.db.clone(),
+        Arc::new(tokio::sync::RwLock::new(history)),
+        loe.clone(),
+        Arc::new(crate::gsm::ReselectSignal::default()),
+        Some(200_000),
+        event_rx,
+        states,
+        action_tx,
+    ));
+    let status = crate::gsm::GsmEvent::SyncStatus {
+        active_blp_count: 2,
+        selection_block_no: 100,
+        selection_hash: None,
+        tip_age_secs: 200_000,
+    };
+    events.send(status).await.unwrap();
+    let cut = tokio::time::timeout(Duration::from_secs(5), actions.recv()).await;
+    let crate::gsm::GddAction::DisconnectPeer(addr) = cut.expect("one is cut").unwrap();
+    assert_eq!(addr, peer_addr());
+    let followed = tokio::time::timeout(Duration::from_secs(5), async {
+        while loe.load().fragment_tip().map(|p| p.hash) != Some(*head.as_bytes()) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    followed
+        .await
+        .expect("our chain can follow the honest peer");
+    assert!(actions.try_recv().is_err(), "the honest peer stays");
+    governor.abort();
 }
 
 /// The headers of a chain that we follow too: the last k blocks and what is ahead of

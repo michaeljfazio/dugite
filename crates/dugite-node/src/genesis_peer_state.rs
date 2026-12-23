@@ -220,11 +220,23 @@ impl PeerChainState {
         }
     }
 
-    /// Re-anchor the fragment at the negotiated intersection (called once
-    /// after `MsgIntersectFound`, before any headers arrive).
+    /// Start the fragment at an intersection, or at a rollback point before it. Its
+    /// slot is the latest one then (`ChainSync/Client.hs` L1152), whatever headers came
+    /// before. It is set first: the governor reads the fragment first, and must not see
+    /// the slot of a header that is gone next to an empty fragment.
     pub fn set_anchor(&self, anchor: FragAnchor) {
-        let mut frag = self.fragment.lock().expect("peer fragment lock");
-        *frag = CandidateFragment::new(anchor);
+        let fragment = CandidateFragment::new(anchor);
+        *self.latest_slot.lock().expect("latest_slot lock") = Some(fragment.head_slot());
+        *self.fragment.lock().expect("peer fragment lock") = fragment;
+    }
+
+    /// A header has arrived (`idlingStop`, `setLatestSlot`, `ChainSync/Client.hs` L1455,
+    /// L1503). It joins the fragment only once it has passed its checks
+    /// ([`Self::on_roll_forward`]), which can take until our ledger has caught up; the
+    /// density rule must know meanwhile how far the peer has gone.
+    pub fn on_header_arrival(&self, slot: u64) {
+        *self.latest_slot.lock().expect("latest_slot lock") = Some(WithOrigin::At(slot));
+        self.idling.store(false, Ordering::Release);
     }
 
     /// Record a validated RollForward header.
@@ -277,11 +289,6 @@ impl PeerChainState {
     /// Record `MsgAwaitReply` (`idlingStart`).
     pub fn on_await_reply(&self) {
         self.idling.store(true, Ordering::Release);
-    }
-
-    /// The client collects the replies on their way (`idlingStop` in `drainThePipe`).
-    pub fn stop_idling(&self) {
-        self.idling.store(false, Ordering::Release);
     }
 
     /// Current idling flag.

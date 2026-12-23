@@ -5595,6 +5595,16 @@ pub(crate) async fn chainsync_client_task(
                         // local-tip seed on the very first header of the session.
                         client_block_no = header_block_no;
 
+                        // Before the checks, one of which waits for our ledger: a
+                        // peer whose next header is far ahead has no more blocks up
+                        // to there, and must not hold our chain by it (Genesis).
+                        peer_state.on_header_arrival(slot);
+                        if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerActive {
+                            addr: peer_addr,
+                        }) {
+                            debug!(%peer_addr, "GSM PeerActive event dropped: {e}");
+                        }
+
                         // Header-level envelope check, against the head of the
                         // peer's OWN chain (Haskell: the ChainSync client's
                         // `validateHeader`, `UnexpectedBlockNo`, `UnexpectedSlotNo`
@@ -5707,7 +5717,6 @@ pub(crate) async fn chainsync_client_task(
                                     params: lop_params,
                                     peer_addr,
                                 };
-                                peer_state.stop_idling();
                                 tokio::select! {
                                     biased;
                                     _ = cancel.cancelled() => {
@@ -5985,7 +5994,7 @@ pub(crate) async fn chainsync_client_task(
                             }
                         }
 
-                        // Emit GSM events: BlockReceived, PeerTipUpdated, PeerActive.
+                        // Emit GSM events: BlockReceived, PeerTipUpdated.
                         // All use try_send — if the channel is full, the event is
                         // dropped silently (the periodic SyncStatus ensures convergence).
                         if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::BlockReceived {
@@ -5999,11 +6008,6 @@ pub(crate) async fn chainsync_client_task(
                             tip_slot,
                         }) {
                             debug!(%peer_addr, "GSM PeerTipUpdated event dropped: {e}");
-                        }
-                        if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerActive {
-                            addr: peer_addr,
-                        }) {
-                            debug!(%peer_addr, "GSM PeerActive event dropped: {e}");
                         }
 
                         // Log progress periodically.
