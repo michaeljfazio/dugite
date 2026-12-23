@@ -151,6 +151,8 @@ if [ "$dugite_paths" != "$cardano_paths" ]; then
 fi
 
 # ---- Assertion 3: the state the shape check cannot see (#1436) -------------
+# `accountDeposits` is each account's own deposit: the pot total can be right
+# while two accounts hold each other's (a keyDeposit change).
 # `vrfKeyRefs` is the registry itself: equal sizes can hide another key or
 # another use count.
 # Key names are cardano-ledger's `ToKeyValuePairs` (rev 95b369053fd3):
@@ -163,6 +165,7 @@ fi
 # does not silently turn the comparison into `null == null`.
 SUMMARY_JQ='{
   accounts:     ([.. | objects | select(has("accounts") and has("genDelegs")) | .accounts | length] | first),
+  accountDeposits: ([.. | objects | select(has("accounts") and has("genDelegs")) | .accounts | to_entries | sort_by(.key) | map({key, value: .value.deposit}) | from_entries] | first),
   stakePools:   ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .stakePools | length] | first),
   vrfKeyHashes: ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .vrfKeyHashes | length] | first),
   vrfKeyRefs:   ([.. | objects | select(has("stakePools") and has("vrfKeyHashes")) | .vrfKeyHashes | to_entries | sort_by(.key) | from_entries] | first),
@@ -175,7 +178,7 @@ cardano_sum=$(printf '%s' "$cardano_out" | jq -c "$SUMMARY_JQ")
 
 # Vacuity guard: every field must be FOUND (not null), and the reference must
 # actually hold accounts and pools. Comparing two empty states proves nothing.
-if printf '%s' "$cardano_sum" | jq -e 'any(.[]; . == null) or .accounts == 0 or .stakePools == 0' >/dev/null; then
+if printf '%s' "$cardano_sum" | jq -e 'any(.[]; . == null) or .accounts == 0 or .stakePools == 0 or any(.accountDeposits[]; . == null)' >/dev/null; then
     parity_record "$QUERY_NAME" "SKIP" "vacuous" "vacuous" \
         "INCONCLUSIVE: reference ledger-state state summary is missing or empty: ${cardano_sum}"
     exit 0
