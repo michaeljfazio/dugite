@@ -617,15 +617,7 @@ async fn a_restart_does_not_lose_the_blocks_after_the_voting_deadline() {
         let ready = Some(Gate::Ready { due: Some(due) });
         assert_eq!(next(session(&h, &at(tip))).await, ready, "never stopped");
 
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ledger");
-        h.node
-            .ledger_state
-            .read()
-            .await
-            .save_snapshot(&path)
-            .unwrap();
-        let loaded = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+        let loaded = restarted_ledger(&h).await;
         let start = loaded.header_history().current().mark().after_voting;
         assert_eq!(start.blocks, 0, "control: the history starts again");
         assert_eq!(start.uncounted.map(|t| t.hash), Some(tip.1));
