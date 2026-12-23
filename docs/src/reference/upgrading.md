@@ -130,6 +130,9 @@ it the node stops with `The epoch in which the Shelley era starts is not known`.
 that there is nothing to compare on such a network: the node starts and
 refuses the first block of every peer, with `the chain starts in the era that the Test<Era>HardForkAtEpoch settings
 of the node configuration give, and its first block is of another`.
+If the node stops with `the ledger snapshot ... was made with the Shelley era starting at
+epoch ...`, that setting is not the one the snapshot was made with. The message says what to
+do for each of the two values.
 
 **Check the rest of the node configuration too.** The node also does not start with these
 files, which v2.8.0 took:

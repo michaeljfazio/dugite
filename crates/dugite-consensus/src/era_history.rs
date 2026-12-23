@@ -355,38 +355,30 @@ impl EraHistory {
     /// Creates a Byron entry (closed at `shelley_transition_epoch`) followed by an
     /// open Shelley entry. For networks with `shelley_transition_epoch == 0`, Byron
     /// has zero width (start == end at origin).
+    ///
+    /// Panics if the Byron era's end does not fit in `u64` slots: the caller checks an
+    /// epoch that comes from a configuration first.
     pub fn from_genesis(
         byron_params: EraParams,
         shelley_params: EraParams,
         shelley_transition_epoch: u64,
     ) -> Self {
-        let byron_start = Bound::origin();
-
-        // Compute Byron end bound. For instant transitions (epoch 0), this equals
-        // the origin, producing a zero-width Byron era.
-        let byron_end = if shelley_transition_epoch == 0 {
-            Bound::origin()
-        } else {
-            let epochs = shelley_transition_epoch;
-            let slots = epochs * byron_params.epoch_size;
-            let time_pico = slots as u128 * byron_params.slot_length_ms as u128 * 1_000_000_000;
-            Bound {
-                time_pico,
-                slot: slots,
-                epoch: shelley_transition_epoch,
-            }
+        let mut byron = EraSummaryEntry {
+            era: Era::Byron,
+            start: Bound::origin(),
+            end: None,
+            params: byron_params,
         };
-
-        let shelley_start = byron_end.clone();
+        // For instant transitions (epoch 0) this equals the origin, producing a
+        // zero-width Byron era.
+        let shelley_start = byron
+            .compute_end_bound(shelley_transition_epoch)
+            .expect("the end of the Byron era fits in u64 slots");
+        byron.end = Some(shelley_start.clone());
 
         Self {
             entries: vec![
-                EraSummaryEntry {
-                    era: Era::Byron,
-                    start: byron_start,
-                    end: Some(byron_end),
-                    params: byron_params,
-                },
+                byron,
                 EraSummaryEntry {
                     era: Era::Shelley,
                     start: shelley_start,

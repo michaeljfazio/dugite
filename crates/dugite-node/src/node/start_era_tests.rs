@@ -7,9 +7,13 @@ use std::path::{Path, PathBuf};
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 
-use super::era_tag_tests::{close_node, try_build_node_as_configured, Harness};
+use super::era_tag_tests::{
+    close_node, try_build_node_as_configured, try_build_node_with_config, Harness,
+};
 use super::restart_rollback_tests::{chain, graceful_stop, node_config_with};
-use super::start_era::{check, check_stored_chain, PUBLIC_NETWORKS};
+use super::start_era::{
+    check, check_snapshot, check_stored_chain, other_epoch_than_the_network, PUBLIC_NETWORKS,
+};
 use super::startup_replay_tests::lsm_storage;
 use crate::config::NodeConfig;
 
@@ -497,4 +501,182 @@ async fn an_unknown_network_without_the_shelley_epoch_is_refused() {
             .unwrap_or_else(|e| panic!("{e:#}"));
         assert_eq!(node.ledger_state.read().await.era, era);
     }
+}
+
+/// A ledger snapshot made with another first Shelley epoch is neither used with its epoch
+/// number corrected nor passed over: the node stops and changes nothing. Without the
+/// snapshots, as the message says, it replays from genesis.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_with_another_first_shelley_epoch_stops_the_start() {
+    use dugite_primitives::block::Point;
+    let mut storage = dugite_storage::StorageConfig::default();
+    storage.utxo.backend = dugite_storage::UtxoBackend::InMemory;
+    let (h, _) = chain(&storage).await;
+    graceful_stop(&h).await;
+    let Harness { node, dir, .. } = h;
+    close_node(node).await;
+    let database = dir.path().join("db");
+    let start = || {
+        let config = node_config_with(dir.path(), Some(3));
+        try_build_node_with_config(dir.path(), storage.clone(), config)
+    };
+    let snapshots = || -> BTreeMap<PathBuf, Vec<u8>> {
+        files(&database)
+            .into_iter()
+            .filter(|(path, _)| {
+                let name = path.file_name().unwrap().to_string_lossy();
+                name.starts_with("ledger-snapshot") && name.ends_with(".bin")
+            })
+            .collect()
+    };
+    let rewrite = |first_shelley_epoch| {
+        for path in snapshots().into_keys() {
+            let mut state = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+            state.shelley_transition_epoch = first_shelley_epoch;
+            // First: the newest one may be a hard link.
+            std::fs::remove_file(&path).unwrap();
+            state.save_snapshot(&path).unwrap();
+        }
+    };
+
+    // The control: a rewritten snapshot of the configured epoch is used.
+    rewrite(0);
+    let node = start().unwrap_or_else(|e| panic!("{e:#}"));
+    assert_ne!(node.ledger_state.read().await.tip.point, Point::Origin);
+    close_node(node).await;
+
+    rewrite(1);
+    let before = snapshots();
+    assert!(!before.is_empty());
+    for _ in 0..2 {
+        let error = match start() {
+            Ok(_) => panic!("the node started"),
+            Err(e) => format!("{e:#}"),
+        };
+        for part in [
+            "with the Shelley era starting at epoch 1, and by the node configuration it starts \
+             at epoch 0",
+            "If 1 is right, correct \"TestShelleyHardForkAtEpoch\"",
+            "If 0 is right, move every file whose name starts with `ledger-snapshot`",
+        ] {
+            assert!(error.contains(part), "{part}\n{error}");
+        }
+        assert_eq!(snapshots(), before, "nothing was set aside or rewritten");
+    }
+
+    for path in files(&database).into_keys() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("ledger-snapshot") {
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+    let node = start().unwrap_or_else(|e| panic!("{e:#}"));
+    let ledger = node.ledger_state.read().await;
+    assert_eq!(ledger.tip.point, Point::Origin, "the replay starts there");
+    assert_eq!(ledger.shelley_transition_epoch, 0);
+}
+
+/// A wrong setting on a network whose first Shelley epoch is known: a synced database's
+/// snapshot would be one epoch off. It is refused with the right epoch named, and the start
+/// warns for each public network, database or not.
+#[test]
+fn a_wrong_setting_on_a_known_network_is_named() {
+    let mainnet = 764_824_073;
+    let ledger = |setting: Option<u64>| {
+        let mut ledger = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        let triggers = setting.map(|epoch| (Era::Shelley, epoch)).into_iter();
+        let config = super::Node::build_genesis_config(
+            None,
+            None,
+            mainnet,
+            21_600,
+            20_000,
+            None,
+            triggers.collect(),
+        )
+        .unwrap();
+        ledger.apply_genesis_config(&config);
+        ledger
+    };
+    let (stored, wrong) = (ledger(None), ledger(Some(209)));
+    // 100,000 slots into mainnet's epoch 300. The setting moves every boundary by the 21,600
+    // slots of one more Byron epoch.
+    let slot = 208 * 21_600 + (300 - 208) * 432_000 + 100_000;
+    assert_eq!(stored.epoch_of_slot(slot), 300);
+    assert_eq!(wrong.epoch_of_slot(slot), 301, "control: they differ");
+    let genesis = PUBLIC_NETWORKS
+        .iter()
+        .find(|(name, _, _)| *name == "mainnet")
+        .map(|(_, hash, _)| Hash32::from_hex(hash).unwrap());
+    let path = Path::new("db/ledger-snapshot-epoch300-slot1.bin");
+    let check = |stored: &dugite_ledger::LedgerState, configured: &dugite_ledger::LedgerState| {
+        check_snapshot(
+            path,
+            stored.shelley_transition_epoch,
+            configured.shelley_transition_epoch,
+            genesis,
+        )
+    };
+    check(&stored, &ledger(Some(208))).expect("the setting is the network's");
+    let error = check(&stored, &wrong).unwrap_err().to_string();
+    assert!(
+        error.contains("208 is right for this network: correct \"TestShelleyHardForkAtEpoch\"")
+            && error.contains("(or remove the setting)")
+            && !error.contains("move every file"),
+        "{error}"
+    );
+    // The snapshot is the wrong one: made with the setting, which is now corrected.
+    let error = check(&wrong, &stored).unwrap_err().to_string();
+    assert!(
+        error.contains("208 is right for this network: move every file"),
+        "{error}"
+    );
+
+    for (network, hash, _) in PUBLIC_NETWORKS {
+        let hash = Hash32::from_hex(hash).unwrap();
+        let right = super::epoch::shelley_transition_epoch_for_magic(magic_of(network)).unwrap();
+        assert_eq!(other_epoch_than_the_network(Some(hash), right), None);
+        assert_eq!(
+            other_epoch_than_the_network(Some(hash), right + 1),
+            Some((network, right))
+        );
+    }
+    assert_eq!(other_epoch_than_the_network(None, 5), None);
+    let private = Hash32::from_bytes([7; 32]);
+    assert_eq!(other_epoch_than_the_network(Some(private), 5), None);
+}
+
+/// An older build took the first Shelley epoch from the magic alone. So a private network
+/// with preprod's magic and no Byron era has 4 stored, and 0 is right: neither is called
+/// right.
+#[test]
+fn a_private_network_with_a_public_magic_is_not_taken_for_the_public_one() {
+    let stored = super::epoch::shelley_transition_epoch_for_magic(1).unwrap();
+    assert_eq!(stored, 4);
+    let path = Path::new("db/ledger-snapshot-epoch9-slot1.bin");
+    for genesis in [Some(Hash32::from_bytes([7; 32])), None] {
+        let error = check_snapshot(path, stored, 0, genesis)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("If 4 is right, correct \"TestShelleyHardForkAtEpoch\"")
+                && error.contains("If 0 is right, move every file")
+                && !error.contains("is right for this network"),
+            "{error}"
+        );
+    }
+}
+
+/// An epoch from the configuration that overflows is refused before a database is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shelley_epoch_beyond_every_slot_is_refused() {
+    let (dir, config) = private_network(Some(u64::MAX));
+    let error = match try_build_node_as_configured(dir.path(), Default::default(), config, None) {
+        Ok(_) => panic!("the node started"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(error.contains("which is too large"), "{error}");
+    assert!(!dir.path().join("db").exists());
 }

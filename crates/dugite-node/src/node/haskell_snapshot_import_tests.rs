@@ -200,6 +200,17 @@ fn write_snapshot(dir: &Path, state: &[u8], tables: &[u8]) {
 /// Import `dir` and load the result as the node does when it starts. Both devnets have 200
 /// slots per epoch and magic 42.
 fn import(dir: &Path) -> anyhow::Result<LedgerState> {
+    // As the devnets' configuration; their magic is of no known network.
+    import_with(
+        dir,
+        super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway),
+    )
+}
+
+fn import_with(
+    dir: &Path,
+    triggers: std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+) -> anyhow::Result<LedgerState> {
     let genesis: ShelleyGenesis = serde_json::from_slice(GENESIS).unwrap();
     let mut params = ProtocolParameters::mainnet_defaults();
     genesis.apply_to_protocol_params(&mut params);
@@ -210,8 +221,7 @@ fn import(dir: &Path) -> anyhow::Result<LedgerState> {
         21_600,
         20_000,
         None,
-        // As the devnets' configuration; their magic is of no known network.
-        super::era_tag_tests::triggers_up_to(dugite_primitives::era::Era::Conway),
+        triggers,
     )
     .unwrap();
     let native = dir.join("ledger-snapshot.bin");
@@ -219,6 +229,30 @@ fn import(dir: &Path) -> anyhow::Result<LedgerState> {
     let mut ledger = LedgerState::load_snapshot(&native)?;
     Node::apply_genesis_config_to_loaded_snapshot(&mut ledger, Some(&genesis), &config);
     Ok(ledger)
+}
+
+/// The state names its epoch. A configuration that puts its tip in another one has the start
+/// of the Shelley era wrong: the import is refused and no snapshot is written.
+#[test]
+fn an_import_in_another_epoch_than_the_configuration_gives_is_refused() {
+    use dugite_primitives::era::Era;
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), &state_file(Some(&NO_PERAS)), &tables_file().0);
+    let error = import_with(dir.path(), [(Era::Shelley, 1)].into()).expect_err("refused");
+    assert!(
+        error.is::<super::start_era::OtherEpochNumbers>(),
+        "{error:#}"
+    );
+    let text = error.to_string();
+    assert!(
+        text.contains(
+            "is in epoch 4 at slot 980, and by the node configuration that slot is in \
+                       epoch 0"
+        ),
+        "{text}"
+    );
+    assert!(!dir.path().join("ledger-snapshot.bin").exists());
+    assert_eq!(import(dir.path()).expect("control").epoch.0, 4);
 }
 
 /// The ledger state of a Mithril import comes from the database of a running node, so it can

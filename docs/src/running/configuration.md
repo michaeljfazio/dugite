@@ -134,7 +134,9 @@ once, and forges when the chain reaches Babbage.
 The lines must stay as they were when the chain started. If the first stored block is of
 another era than they give, or none is stored and the network is a public one whose first
 era is another, the node refuses to start, names the lines to add or to
-remove, and leaves the database as it is.
+remove, and leaves the database as it is. It also stops if a ledger snapshot was made with
+another `TestShelleyHardForkAtEpoch`, and says which of the two to correct. On mainnet,
+preprod and preview it warns when the setting is not the network's epoch (208, 4 and 0).
 
 ### P2P Parameters
 
