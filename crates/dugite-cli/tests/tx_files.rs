@@ -1,0 +1,244 @@
+//! The files of `transaction build-raw`, `sign`, `witness` and `assemble` against those that
+//! cardano-cli 11.7.0.0 wrote for the same commands: `fixtures/tx_files/cardano-cli-11.7.json`.
+
+use serde_json::{json, Value};
+use std::path::Path;
+use std::process::{Command, Output};
+
+const PARAMS: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/golden/tx-set-encoding/pp.json"
+);
+
+/// The recording, with its files in a new folder.
+fn recorded() -> (tempfile::TempDir, Value) {
+    let text = include_str!("fixtures/tx_files/cardano-cli-11.7.json");
+    let recorded: Value = serde_json::from_str(text).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in recorded["files"].as_object().unwrap() {
+        std::fs::write(dir.path().join(name), content.to_string()).unwrap();
+    }
+    (dir, recorded)
+}
+
+fn dugite(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+/// What `transaction <command>` writes to `out`, or its error.
+fn run(dir: &Path, command: &str, args: &Value, out: &str) -> Result<Value, String> {
+    let args = args.as_array().unwrap().iter();
+    let args = args.map(|arg| match arg.as_str().unwrap() {
+        "PARAMS" => PARAMS,
+        arg => arg,
+    });
+    let mut line = vec!["transaction", command];
+    line.extend(args);
+    line.extend(["--out-file", out]);
+    let output = dugite(dir, &line);
+    if !output.status.success() {
+        assert!(!dir.join(out).exists(), "{line:?}");
+        return Err(String::from_utf8(output.stderr).unwrap());
+    }
+    Ok(serde_json::from_slice(&std::fs::read(dir.join(out)).unwrap()).unwrap())
+}
+
+/// Writes the transactions of `builds` as dugite-cli builds them.
+fn build(dir: &Path, recorded: &Value) {
+    for case in recorded["builds"].as_array().unwrap() {
+        let out = format!("tx-{}", case["name"].as_str().unwrap());
+        let built = run(dir, "build-raw", &case["args"], &out);
+        assert_eq!(built.as_ref(), Ok(&case["file"]), "{}", case["name"]);
+    }
+}
+
+/// Each step reads what dugite-cli wrote in the steps before.
+#[test]
+fn every_file_is_that_of_cardano_cli() {
+    let (dir, recorded) = recorded();
+    assert_eq!(recorded["builds"].as_array().unwrap().len(), 4);
+    build(dir.path(), &recorded);
+    let steps = recorded["steps"].as_array().unwrap();
+    assert_eq!(steps.len(), 31);
+    let mut wrong = Vec::new();
+    for step in steps {
+        let command = step["command"].as_str().unwrap();
+        let ours = run(
+            dir.path(),
+            command,
+            &step["args"],
+            step["out"].as_str().unwrap(),
+        );
+        if ours.as_ref().ok() != Some(&step["file"]).filter(|file| !file.is_null()) {
+            wrong.push(format!(
+                "{}: {ours:?}\n  not {}",
+                step["name"], step["file"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same command lines are taken, and give the same transaction.
+#[test]
+fn numbers_and_vote_files_are_taken_as_in_cardano_cli() {
+    // cardano-cli takes a fee above 64 bits, and the slot in Haskell's hexadecimal notation.
+    const REFUSED_BY_US: [&str; 2] = ["fee '18446744073709551616'", "hereafter '0x5'"];
+    let (dir, recorded) = recorded();
+    let cases = recorded["arguments"].as_array().unwrap();
+    assert_eq!(cases.len(), 39);
+    let mut wrong = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let name = case["name"].as_str().unwrap();
+        let ours = run(
+            dir.path(),
+            "build-raw",
+            &case["args"],
+            &format!("out{index}"),
+        );
+        let same = match &ours {
+            Ok(file) => file["cborHex"] == case["tx"],
+            Err(_) => case["tx"].is_null() || REFUSED_BY_US.contains(&name),
+        };
+        if !same {
+            wrong.push(format!("{name}: {ours:?}\n  not {}", case["tx"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// cardano-cli refuses it for the minting script, which then belongs to no policy.
+#[test]
+fn a_mint_of_nothing_is_refused() {
+    let (dir, recorded) = recorded();
+    let plain = recorded["builds"][0]["args"].as_array().unwrap();
+    let mint = |quantities: &[&str]| {
+        let mut args = plain.clone();
+        for quantity in quantities {
+            args.push(json!("--mint"));
+            args.push(json!(format!("{}.{quantity}", "71".repeat(28))));
+        }
+        run(dir.path(), "build-raw", &json!(args), "mint")
+    };
+    for nothing in [&["41+0"][..], &["41+1", "41-1"], &["41+0", "42+0"]] {
+        let error = mint(nothing).unwrap_err();
+        assert!(error.contains("adds up to 0"), "{nothing:?}: {error}");
+    }
+    mint(&["41+0", "42+1"]).unwrap();
+}
+
+/// A transaction that an earlier version built, and that waits for its signatures.
+#[test]
+fn the_body_files_of_earlier_versions_are_signed() {
+    let (dir, recorded) = recorded();
+    let name = "two-scripts-metadata";
+    let builds = recorded["builds"].as_array().unwrap();
+    let build = builds.iter().find(|case| case["name"] == name).unwrap();
+    let tx = hex::decode(build["file"]["cborHex"].as_str().unwrap()).unwrap();
+    let mut decoder = minicbor::Decoder::new(&tx);
+    assert_eq!(decoder.array().unwrap(), Some(4));
+    let parts = [(); 4].map(|()| {
+        let start = decoder.position();
+        decoder.skip().unwrap();
+        hex::encode(&tx[start..decoder.position()])
+    });
+    let older = json!({
+        "type": "TxBodyConway",
+        "description": "Transaction Body",
+        "cborHex": parts[0],
+        "plutusWitnessesCborHex": parts[1],
+        "auxiliaryDataCborHex": parts[3],
+    });
+    std::fs::write(dir.path().join(format!("tx-{name}")), older.to_string()).unwrap();
+    let steps = recorded["steps"].as_array().unwrap();
+    let sign = steps
+        .iter()
+        .find(|step| step["name"] == format!("sign-{name}"));
+    let sign = sign.unwrap();
+    let signed = run(dir.path(), "sign", &sign["args"], "signed");
+    assert_eq!(signed.as_ref(), Ok(&sign["file"]));
+}
+
+/// `--tx-body-file` used to be only a body.
+#[test]
+fn a_built_transaction_can_be_viewed_with_either_option() {
+    let (dir, recorded) = recorded();
+    build(dir.path(), &recorded);
+    let view = |option: &str| {
+        let line = ["debug", "transaction", "view", option, "tx-metadata"];
+        let output = dugite(dir.path(), &line);
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{option}: {error}");
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let transaction = view("--tx-file");
+    assert_eq!(transaction["body"]["fee"], 5);
+    assert_eq!(view("--tx-body-file"), transaction);
+}
+
+fn write_file(dir: &Path, kind: &str, cbor: &str) {
+    let file = json!({"type": kind, "description": "", "cborHex": cbor});
+    std::fs::write(dir.join("x"), file.to_string()).unwrap();
+}
+
+/// Empty sets, and scripts and signatures given twice.
+#[test]
+fn a_witness_set_is_read_as_in_cardano_cli() {
+    let (dir, recorded) = recorded();
+    let plain = recorded["builds"][0]["file"]["cborHex"].as_str().unwrap();
+    let body = plain.strip_suffix("a0f5f6").unwrap();
+    let cases = recorded["witness_sets"].as_array().unwrap();
+    assert_eq!(cases.len(), 50);
+    let mut wrong = Vec::new();
+    for (index, case) in cases.iter().enumerate() {
+        let witnesses = case["witnesses"].as_str().unwrap();
+        write_file(
+            dir.path(),
+            "Tx ConwayEra",
+            &format!("{body}{witnesses}f5f6"),
+        );
+        let args = json!(["--tx-file", "x", "--signing-key-file", "key1"]);
+        let ours = run(dir.path(), "sign", &args, &format!("signed{index}"));
+        if ours.as_ref().ok().map(|file| &file["cborHex"])
+            != Some(&case["signed"]).filter(|signed| !signed.is_null())
+        {
+            wrong.push(format!(
+                "{}: {ours:?}\n  not {}",
+                case["name"], case["signed"]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A body file with a whole transaction in it had the hash of the whole transaction as its id.
+#[test]
+fn a_transaction_id_is_that_of_cardano_cli_or_an_error() {
+    let (dir, recorded) = recorded();
+    let cases = recorded["txids"].as_array().unwrap();
+    assert_eq!(cases.len(), 16);
+    let plain = cases[0]["txid"].as_str().unwrap();
+    for case in cases {
+        let kind = case["type"].as_str().unwrap();
+        let cbor = case["cborHex"].as_str().unwrap();
+        write_file(dir.path(), kind, cbor);
+        let expected = match kind {
+            // dugite-cli itself wrote such files, cardano-cli doesn't read them.
+            "TxBodyConway" if cbor.starts_with("a3") => Some(plain),
+            // cardano-cli reads them, no command of dugite-cli does.
+            "Tx DijkstraEra" => None,
+            _ => case["txid"].as_str(),
+        };
+        for option in ["--tx-file", "--tx-body-file"] {
+            let output = dugite(dir.path(), &["transaction", "txid", option, "x"]);
+            let printed = String::from_utf8(output.stdout).unwrap();
+            let ours = output.status.success().then(|| printed.trim_end());
+            assert_eq!(ours, expected, "{kind} {}", &cbor[..4]);
+            assert!(ours.is_some() || printed.is_empty(), "{kind}: {printed}");
+        }
+    }
+}

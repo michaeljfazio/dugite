@@ -81,11 +81,16 @@ fn aux_data_hash(body: &[u8]) -> Option<Vec<u8>> {
 fn built_aux_data(out: &Path) -> Option<Vec<u8>> {
     let env: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out).unwrap()).unwrap();
-    let body = hex::decode(env["cborHex"].as_str().unwrap()).unwrap();
-    let aux = env
-        .get("auxiliaryDataCborHex")
-        .map(|v| hex::decode(v.as_str().unwrap()).unwrap());
-    let hash = aux_data_hash(&body);
+    let tx = hex::decode(env["cborHex"].as_str().unwrap()).unwrap();
+    let mut d = minicbor::Decoder::new(&tx);
+    assert_eq!(d.array().unwrap(), Some(4));
+    d.skip().unwrap();
+    let body = &tx[1..d.position()];
+    d.skip().unwrap(); // witnesses
+    assert!(d.bool().unwrap());
+    let aux = &tx[d.position()..];
+    let aux = (aux != [0xf6]).then(|| aux.to_vec());
+    let hash = aux_data_hash(body);
     match &aux {
         Some(aux) => assert_eq!(
             hash.as_deref(),

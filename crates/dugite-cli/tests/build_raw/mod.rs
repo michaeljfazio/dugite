@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
 
-/// Runs in `dir` and writes the file `tx` there. The input is `3333..#0` if `args` name none.
+/// The body. Runs in `dir` and writes the file `tx` there. The input is `3333..#0` if `args` name none.
 pub fn build_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     let out = dir.join("tx");
     let _ = std::fs::remove_file(&out);
@@ -26,7 +26,13 @@ pub fn build_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
         return Err(String::from_utf8(output.stderr).unwrap());
     }
     let envelope: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
-    Ok(hex::decode(envelope["cborHex"].as_str().unwrap()).unwrap())
+    assert_eq!(envelope["type"], "Tx ConwayEra");
+    let tx = hex::decode(envelope["cborHex"].as_str().unwrap()).unwrap();
+    let mut decoder = minicbor::Decoder::new(&tx);
+    assert_eq!(decoder.array().unwrap(), Some(4));
+    let start = decoder.position();
+    decoder.skip().unwrap();
+    Ok(tx[start..decoder.position()].to_vec())
 }
 
 /// The bytes of field 1 of the body, whether the file has a body or a whole transaction.

@@ -266,6 +266,15 @@ used to leave these out, and the node refused the transaction. An input that the
 and an output or change below the minimum, are errors now. A transaction that needs a script or spends
 from a Byron address is refused: give its fee with `--fee`.
 
+**`dugite-cli transaction build` and `build-raw` write a whole transaction**, type `Tx ConwayEra`, as
+cardano-cli does. It was only the body, type `TxBodyConway`, with the scripts and the metadata in
+fields of their own. A script that hashes or decodes `cborHex` itself has to take the first of the four
+parts now; `dugite-cli transaction txid` gives the transaction id of either. Files that an earlier
+version built can still be signed.
+
+**Three things are refused, as in cardano-cli**: spaces around the number of `--fee`, a vote file
+without a `description`, and a `--mint` in which all quantities of a policy are or add up to 0.
+
 **`--change-address` together with `--fee` is refused.** It had no effect: the change was paid to
 nobody, and the node refused the transaction. Give the change as a `--tx-out`.
 

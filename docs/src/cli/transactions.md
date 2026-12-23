@@ -19,6 +19,10 @@ identical output — it exists only so scripts that call `cardano-cli
 transaction build-raw` work unchanged. It also writes a body without a
 `--tx-out`, as cardano-cli does.
 
+Both write a whole transaction, type `Tx ConwayEra`, without signatures but with its scripts and
+metadata. cardano-cli 11.7 writes the same file, so each program can sign, witness and assemble what
+the other has built.
+
 ### Arguments
 
 | Argument | Description |
@@ -226,6 +230,8 @@ dugite-cli transaction sign \
   --out-file tx.signed
 ```
 
+A transaction that has signatures already keeps them, so several people can sign one after another.
+
 ## Submitting a Transaction
 
 ```bash
@@ -259,7 +265,7 @@ Compute the transaction hash:
 dugite-cli transaction txid --tx-file tx.body
 ```
 
-Works with both transaction body files and signed transaction files.
+Works with signed and unsigned transactions.
 
 ## Calculate Minimum Fee
 
