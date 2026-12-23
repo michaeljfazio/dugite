@@ -1,0 +1,650 @@
+//! `Node::import_haskell_ledger_snapshot` on ledger snapshots in cardano-node 11.2's layout:
+//! `state`, `tables` and `meta`.
+//!
+//! - Two snapshots of a small chain, stored by cardano-node 11.2.4's own tools
+//!   (`tests/fixtures/cardano-node-11.2.4-snapshot/README.md`).
+//! - One put together here, for what the small chain does not have: 400 UTxOs of preview with
+//!   native tokens, datums and reference scripts, and the `NewEpochState` that cardano-node
+//!   11.2.2 gave as its reply to `query ledger-state` (`README-cardano-node-11.2.2.md`). The two
+//!   belong to different chains. The UTxOs are the start of a tables file whose node still wrote
+//!   the output index little-endian (`preview_tvar_head_64k.bin`); it is turned to big-endian, as
+//!   codec version 1 has it. The bytes around them are written as ouroboros-consensus 5.5.0.0
+//!   does it (88ae3dbc203891130b77247d9efd0f5606da1533), with a made-up tip, nonces and
+//!   operational certificate counter.
+//!
+//! The import is right when dugite then answers with the bytes that cardano-node wrote.
+
+use super::pulser_wire_tests::{ask, at, DEBUG_NEW_EPOCH_STATE};
+use super::Node;
+use crate::genesis::ShelleyGenesis;
+use dugite_ledger::LedgerState;
+use dugite_primitives::hash::{blake2b_224, Hash32};
+use dugite_primitives::protocol_params::ProtocolParameters;
+use dugite_primitives::transaction::{OutputDatum, ScriptRef, TransactionInput};
+use dugite_serialization::mempack::snapshot_crc_of_concat;
+use minicbor::{Decoder, Encoder};
+use std::path::Path;
+
+const NEW_EPOCH_STATE: &[u8] = include_bytes!(
+    "../../../dugite-serialization/tests/fixtures/cardano_node_11_2_2_devnet_epoch4_new_epoch_state.cbor"
+);
+const PREVIEW_TABLES_HEAD: &[u8] =
+    include_bytes!("../../../dugite-serialization/test_fixtures/preview_tvar_head_64k.bin");
+
+const DEBUG_CHAIN_DEP_STATE: u8 = 13;
+
+/// The files of a real snapshot, and the genesis of its chain.
+macro_rules! real {
+    ($file:expr) => {
+        include_bytes!(concat!(
+            "../../tests/fixtures/cardano-node-11.2.4-snapshot/",
+            $file
+        ))
+    };
+}
+const GENESIS: &[u8] = real!("shelley-genesis.json");
+/// `(slot, block, state, tables, meta)`.
+type Snapshot = (u64, u64, &'static [u8], &'static [u8], &'static [u8]);
+macro_rules! snapshot {
+    ($slot:literal, $block:literal) => {
+        (
+            $slot,
+            $block,
+            real!(concat!($slot, "/state")),
+            real!(concat!($slot, "/tables")),
+            real!(concat!($slot, "/meta")),
+        )
+    };
+}
+/// The three states of a reward update, all in epoch 5: not started, being computed (the
+/// window opens after slot 1080), complete.
+const REAL: [Snapshot; 3] = [
+    snapshot!(1030, 518),
+    snapshot!(1084, 547),
+    snapshot!(1167, 590),
+];
+/// The chain's blocks after slot 1030, up to slot 1420 in epoch 7.
+const BLOCKS: &[u8] = real!("blocks-1032-1420.cbor");
+/// cardano-node's `state` further on: after the boundary at slot 1200, while the next reward
+/// update is being computed, and after the boundary at slot 1400.
+const LATER: [(u64, &[u8]); 3] = [
+    (1210, real!("1210/state")),
+    (1290, real!("1290/state")),
+    (1420, real!("1420/state")),
+];
+
+const CONWAY: u64 = 6;
+/// In epoch 4: the devnet has 200 slots per epoch.
+const TIP_SLOT: u64 = 980;
+const TIP_BLOCK: u64 = 485;
+const TIP_HASH: [u8; 32] = [0xAA; 32];
+
+/// The Peras state before an era that enables Peras: a resolver without contexts, and no
+/// certificate (`Ledger/Peras.hs` L76-88, `Peras/Context.hs` L292-301).
+const NO_PERAS: [u8; 6] = [0x82, 0x83, 0x01, 0x80, 0x80, 0x80];
+
+type Cbor<'a> = Encoder<&'a mut Vec<u8>>;
+
+/// `encodeTelescope` (`HardFork/Combinator/Serialisation/Common.hs` L375-395) in Conway.
+/// Every era starts at the genesis of a devnet, so all bounds are zero. A bound has the Peras
+/// round as fourth element (`HardFork/History/Summary.hs` L573-581).
+fn telescope(e: &mut Cbor, current: impl FnOnce(&mut Cbor)) {
+    let bound = |e: &mut Cbor| {
+        e.array(4).unwrap();
+        for _ in 0..4 {
+            e.u8(0).unwrap();
+        }
+    };
+    e.array(CONWAY + 1).unwrap();
+    for _past_era in 0..CONWAY {
+        e.array(2).unwrap();
+        bound(e);
+        bound(e);
+    }
+    e.array(2).unwrap();
+    bound(e);
+    current(e);
+}
+
+/// The `state` file. `peras` is the encoded third element, which cardano-node 11.1 does not
+/// write (`encodeExtLedgerState`, `Ledger/Extended.hs` L411-438).
+fn state_file(peras: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut e = Encoder::new(&mut out);
+    e.array(2).unwrap().u8(1).unwrap(); // snapshotEncodingVersion1
+    e.array(if peras.is_some() { 3 } else { 2 }).unwrap();
+    // `encodeShelleyLedgerState`, `Shelley/Ledger/Ledger.hs` L829-845.
+    telescope(&mut e, |e| {
+        e.array(2).unwrap().u8(2).unwrap();
+        e.array(3).unwrap();
+        e.array(1).unwrap().array(3).unwrap();
+        e.u64(TIP_SLOT).unwrap().u64(TIP_BLOCK).unwrap();
+        e.bytes(&TIP_HASH).unwrap();
+        e.writer_mut().extend_from_slice(NEW_EPOCH_STATE);
+        e.u8(0).unwrap(); // shelleyAfterVoting
+    });
+    // `encodeHeaderState`, `HeaderValidation.hs` L728-740. The tip names its era.
+    e.array(2).unwrap();
+    e.array(1).unwrap().array(2).unwrap().u64(CONWAY).unwrap();
+    e.array(3).unwrap().u64(TIP_SLOT).unwrap();
+    e.bytes(&TIP_HASH).unwrap().u64(TIP_BLOCK).unwrap();
+    // `PraosState`, `Protocol/Praos.hs` L298-321.
+    telescope(&mut e, |e| {
+        e.array(2).unwrap().u8(0).unwrap();
+        e.array(8).unwrap();
+        e.array(2).unwrap().u8(1).unwrap().u64(TIP_SLOT).unwrap();
+        e.map(1).unwrap().bytes(&[0xCC; 28]).unwrap().u8(3).unwrap();
+        for nonce in 1..=6u8 {
+            e.array(2).unwrap().u8(1).unwrap();
+            e.bytes(&[nonce; 32]).unwrap();
+        }
+    });
+    if let Some(peras) = peras {
+        e.writer_mut().extend_from_slice(peras);
+    }
+    out
+}
+
+/// The `tables` file, and the number of its entries: `array(1)` with one indefinite map
+/// (`LedgerDB/V2/InMemory.hs` L426-434).
+fn tables_file() -> (Vec<u8>, usize) {
+    let mut d = Decoder::new(PREVIEW_TABLES_HEAD);
+    assert_eq!(d.array().unwrap(), Some(1));
+    assert_eq!(d.map().unwrap(), None);
+    let mut out = Vec::new();
+    let mut e = Encoder::new(&mut out);
+    e.array(1).unwrap().begin_map().unwrap();
+    let mut entries = 0;
+    // The recording stops inside an entry.
+    while let (Ok(key), Ok(output)) = (d.bytes(), d.bytes()) {
+        let mut key = key.to_vec();
+        key[32..].reverse();
+        e.bytes(&key).unwrap().bytes(output).unwrap();
+        entries += 1;
+    }
+    e.end().unwrap();
+    (out, entries)
+}
+
+fn write_snapshot(dir: &Path, state: &[u8], tables: &[u8]) {
+    let checksum = snapshot_crc_of_concat(crc32fast::hash(state), Some(crc32fast::hash(tables)));
+    std::fs::write(dir.join("state"), state).unwrap();
+    std::fs::write(dir.join("tables"), tables).unwrap();
+    std::fs::write(
+        dir.join("meta"),
+        format!(r#"{{"backend":"utxohd-mem","checksum":{checksum},"tablesCodecVersion":1}}"#),
+    )
+    .unwrap();
+}
+
+/// Import `dir` and load the result as the node does when it starts. Both devnets have 200
+/// slots per epoch and magic 42.
+fn import(dir: &Path) -> anyhow::Result<LedgerState> {
+    let genesis: ShelleyGenesis = serde_json::from_slice(GENESIS).unwrap();
+    let mut params = ProtocolParameters::mainnet_defaults();
+    genesis.apply_to_protocol_params(&mut params);
+    let config = Node::build_genesis_config(
+        Some(&genesis),
+        Some(Hash32::from_bytes([0x07; 32])),
+        42,
+        21_600,
+        20_000,
+        None,
+        Default::default(),
+    );
+    let native = dir.join("ledger-snapshot.bin");
+    Node::import_haskell_ledger_snapshot(dir, &native, &params, &config)?;
+    let mut ledger = LedgerState::load_snapshot(&native)?;
+    Node::apply_genesis_config_to_loaded_snapshot(&mut ledger, Some(&genesis), &config);
+    Ok(ledger)
+}
+
+/// The leaves in which two CBOR values differ, with their paths.
+fn differences(got: &[u8], want: &[u8]) -> Vec<String> {
+    fn elements<'a>(d: &mut Decoder<'a>, n: Option<u64>, per: u64) -> Vec<&'a [u8]> {
+        let mut out = Vec::new();
+        while n.map_or_else(
+            || d.datatype().unwrap() != minicbor::data::Type::Break,
+            |n| (out.len() as u64) < n * per,
+        ) {
+            let start = d.position();
+            d.skip().unwrap();
+            out.push(&d.input()[start..d.position()]);
+        }
+        out
+    }
+    fn walk(path: &str, got: &[u8], want: &[u8], out: &mut Vec<String>) {
+        if got == want {
+            return;
+        }
+        let (mut a, mut b) = (Decoder::new(got), Decoder::new(want));
+        // Major types 4 and 5: array and map.
+        let parts = match (got[0] >> 5, want[0] >> 5) {
+            (4, 4) => {
+                let (n, m) = (a.array().unwrap(), b.array().unwrap());
+                Some((elements(&mut a, n, 1), elements(&mut b, m, 1)))
+            }
+            (5, 5) => {
+                let (n, m) = (a.map().unwrap(), b.map().unwrap());
+                Some((elements(&mut a, n, 2), elements(&mut b, m, 2)))
+            }
+            _ => None,
+        };
+        match parts {
+            Some((a, b)) if a.len() == b.len() && a != b => {
+                for (i, (a, b)) in a.iter().zip(&b).enumerate() {
+                    walk(&format!("{path}/{i}"), a, b, out);
+                }
+            }
+            _ => out.push(format!(
+                "{path}: dugite {} cardano-node {}",
+                hex::encode(&got[..got.len().min(60)]),
+                hex::encode(&want[..want.len().min(60)])
+            )),
+        }
+    }
+    let mut out = Vec::new();
+    walk("", got, want, &mut out);
+    out
+}
+
+/// Fail with the leaves in which dugite's reply differs from cardano-node's bytes.
+fn assert_same(what: &str, got: &[u8], want: &[u8]) {
+    let differences = differences(got, want);
+    assert!(
+        differences.is_empty(),
+        "{what}:\n{}",
+        differences.join("\n")
+    );
+    assert_eq!(got, want, "{what}");
+}
+
+fn real_snapshot((_, _, state, tables, meta): Snapshot) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [("state", state), ("tables", tables), ("meta", meta)] {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    dir
+}
+
+/// A snapshot that cardano-node 11.2.4 wrote is imported whole: dugite's replies to `query
+/// ledger-state` and `query protocol-state` are the bytes in the snapshot, and the UTxOs are
+/// the initial funds of the genesis, as no block of the chain spends one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_real_cardano_node_11_2_4_snapshot_is_imported_whole() {
+    let genesis: serde_json::Value = serde_json::from_slice(GENESIS).unwrap();
+    let funds = genesis["extraConfig"]["initialFunds"]["data"].as_object();
+    let mut funds: Vec<(String, u64)> = funds
+        .unwrap()
+        .iter()
+        .map(|(address, coin)| (address.clone(), coin.as_u64().unwrap()))
+        .collect();
+    funds.sort();
+    assert_eq!(funds.len(), 6);
+
+    for snapshot in REAL {
+        let (slot, block, state, ..) = snapshot;
+        let dir = real_snapshot(snapshot);
+        let ledger = import(dir.path()).unwrap();
+        assert_eq!(ledger.tip.point.slot().unwrap().0, slot);
+        assert_eq!(ledger.tip.block_number.0, block);
+
+        let (byron, mut shelley): (Vec<_>, Vec<_>) = ledger
+            .utxo
+            .utxo_set
+            .iter()
+            .into_iter()
+            .map(|(_, o)| (hex::encode(o.address.to_bytes()), o.value.coin.0))
+            .partition(|(address, _)| address.starts_with("82d818"));
+        shelley.sort();
+        assert_eq!(shelley, funds, "slot {slot}");
+        // `nonAvvmBalances` of the Byron genesis.
+        assert_eq!(
+            byron.iter().map(|(_, coin)| *coin).collect::<Vec<_>>(),
+            [3_000_000_000; 2],
+            "slot {slot}"
+        );
+
+        let nes = new_epoch_state(state);
+        let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+        assert_eq!(holds_reward_update(nes), slot != 1030, "slot {slot}");
+        assert_same_but_a_skipped_update(&format!("slot {slot}"), &reply, nes, nes);
+        let reply = ask(import(dir.path()).unwrap(), DEBUG_CHAIN_DEP_STATE).await;
+        let praos = praos_state(state);
+        assert_same(&format!("protocol state, slot {slot}"), &reply, praos);
+    }
+}
+
+/// `NewEpochState` in a `state` file: [1, [ledger telescope, [tip, consensus telescope],
+/// Peras]], where the last element of a telescope is `[bound, state]`.
+fn new_epoch_state(state: &[u8]) -> &[u8] {
+    at(state, &[1, 0, CONWAY as usize, 1, 1, 1])
+}
+
+fn praos_state(state: &[u8]) -> &[u8] {
+    at(state, &[1, 1, 1, CONWAY as usize, 1])
+}
+
+/// Whether `nesRu` is `SJust`.
+fn holds_reward_update(nes: &[u8]) -> bool {
+    at(nes, &[4]) != [0x80]
+}
+
+/// Compare dugite's reply with cardano-node's `want`, in the epoch of the imported snapshot.
+///
+/// A reward update that the snapshot (`imported`) already holds is not imported, and dugite
+/// shows none until the next boundary, which computes it again. So `nesRu` may be empty then,
+/// and only then; nothing else may differ.
+fn assert_same_but_a_skipped_update(what: &str, got: &[u8], want: &[u8], imported: &[u8]) {
+    let epoch = |nes| Decoder::new(at(nes, &[0])).u64().unwrap();
+    assert_eq!(epoch(want), epoch(imported), "{what}: past the boundary");
+    if !holds_reward_update(imported) {
+        return assert_same(what, got, want);
+    }
+    let differences = differences(got, want);
+    assert_eq!(differences.len(), 1, "{what}:\n{}", differences.join("\n"));
+    assert!(
+        differences[0].starts_with("/4: "),
+        "{what}: {differences:?}"
+    );
+    assert!(!holds_reward_update(got), "{what}: {differences:?}");
+}
+
+/// Treasury, reserves and the reward accounts' balances (sorted) in a `NewEpochState`.
+fn pots(nes: &[u8]) -> (u64, u64, Vec<u64>) {
+    let coin = |path: &[usize]| Decoder::new(at(nes, path)).u64().unwrap();
+    let mut accounts = Decoder::new(at(nes, &[3, 1, 0, 2, 0]));
+    let mut balances = Vec::new();
+    for _ in 0..accounts.map().unwrap().unwrap() {
+        accounts.skip().unwrap();
+        let start = accounts.position();
+        accounts.skip().unwrap();
+        let account = &accounts.input()[start..accounts.position()];
+        balances.push(Decoder::new(at(account, &[0])).u64().unwrap());
+    }
+    balances.sort_unstable();
+    (coin(&[3, 0, 0]), coin(&[3, 0, 1]), balances)
+}
+
+/// A ledger imported before, during or after the computation of the epoch's reward update
+/// takes the chain's blocks to the states cardano-node 11.2.4 itself had there, over two epoch
+/// boundaries: the same rewards, treasury, reserves and stake snapshots, and every other byte.
+///
+/// The import skips the snapshot's own reward update (`nesRu`), so the boundary at slot 1200
+/// has to come to the same one from the imported go snapshot, block counts, fees, reserves and
+/// parameters. The chain has no transactions, so its fee pot is 0 throughout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_imported_ledger_goes_on_as_cardano_node_does() {
+    let mut blocks = Vec::new();
+    let mut d = Decoder::new(BLOCKS);
+    while d.position() < BLOCKS.len() {
+        let start = d.position();
+        d.skip().unwrap();
+        blocks.push(dugite_serialization::decode_block(&BLOCKS[start..d.position()]).unwrap());
+    }
+    assert_eq!(blocks.len(), 202);
+
+    let within = REAL.map(|(slot, _, state, ..)| (slot, state));
+    for snapshot in REAL {
+        let (from, _, state, ..) = snapshot;
+        let imported = new_epoch_state(state);
+        let dir = real_snapshot(snapshot);
+        let mut before = pots(imported);
+        for (to, later) in within.into_iter().chain(LATER) {
+            if to <= from {
+                continue;
+            }
+            let mut ledger = import(dir.path()).unwrap();
+            for block in &blocks {
+                if (from + 1..=to).contains(&block.slot().0) {
+                    ledger
+                        .apply_block(block, dugite_ledger::BlockValidationMode::ApplyOnly)
+                        .unwrap();
+                }
+            }
+            let what = format!("from slot {from} to slot {to}");
+            assert_eq!(ledger.tip.point.slot().unwrap().0, to, "{what}");
+
+            let want = new_epoch_state(later);
+            let (treasury, reserves, rewards) = pots(want);
+            assert_eq!(ledger.epochs.treasury.0, treasury, "{what}");
+            assert_eq!(ledger.epochs.reserves.0, reserves, "{what}");
+            let mut balances: Vec<u64> =
+                ledger.certs.reward_accounts.values().map(|c| c.0).collect();
+            balances.sort_unstable();
+            assert_eq!(balances, rewards, "{what}");
+            // Each boundary did pay something, or the comparison would show nothing.
+            if [1210, 1420].contains(&to) {
+                assert!(treasury > before.0 && reserves < before.1, "{what}");
+                assert!(
+                    rewards.iter().sum::<u64>() > before.2.iter().sum::<u64>(),
+                    "{what}"
+                );
+            }
+            before = (treasury, reserves, rewards);
+
+            let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+            if to < 1200 {
+                assert_same_but_a_skipped_update(&what, &reply, want, imported);
+            } else {
+                assert_same(&what, &reply, want);
+            }
+        }
+    }
+}
+
+/// Compare the reply for a snapshot from `state_file` and `tables_file`. dugite computes
+/// `utxosInstantStake` from the UTxOs, and here these are of another chain than the recorded
+/// state. So that one map has to be the stake of the 400 outputs, and the rest the recording.
+fn assert_recorded_state_with_the_stake_of_the_tables(ledger: LedgerState, reply: &[u8]) {
+    let mut stake = std::collections::BTreeMap::new();
+    for (_, output) in ledger.utxo.utxo_set.iter() {
+        let address = output.address.to_bytes();
+        // The base addresses: types 0 to 3, where bit 5 marks a stake script. The credentials
+        // are in Haskell's order, scripts first.
+        if address[0] >> 4 < 4 {
+            let is_script = address[0] & 0x20 != 0;
+            let key = (!is_script, address[29..57].to_vec());
+            *stake.entry(key).or_insert(0) += output.value.coin.0;
+        }
+    }
+    let mut d = Decoder::new(at(reply, &[3, 1, 1, 4]));
+    let length = d.map().unwrap();
+    let mut got = Vec::new();
+    while length.map_or_else(
+        || d.datatype().unwrap() != minicbor::data::Type::Break,
+        |n| (got.len() as u64) < n,
+    ) {
+        assert_eq!(d.array().unwrap(), Some(2));
+        let is_key = d.u8().unwrap() == 0;
+        got.push(((is_key, d.bytes().unwrap().to_vec()), d.u64().unwrap()));
+    }
+    assert!(stake.len() > 10);
+    assert_eq!(got, stake.into_iter().collect::<Vec<_>>());
+
+    let differences = differences(reply, NEW_EPOCH_STATE);
+    assert_eq!(differences.len(), 1, "{}", differences.join("\n"));
+    assert!(differences[0].starts_with("/3/1/1/4: "), "{differences:?}");
+}
+
+/// A snapshot with cardano-node 11.2.2's `NewEpochState` is imported whole: dugite then gives
+/// cardano-node's own reply to `query ledger-state`, and holds every UTxO of `tables`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_with_a_recorded_ledger_state_is_imported_whole() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tables, entries) = tables_file();
+    assert_eq!(entries, 400);
+    write_snapshot(dir.path(), &state_file(Some(&NO_PERAS)), &tables);
+    let ledger = import(dir.path()).unwrap();
+
+    assert_eq!(ledger.tip.point.slot().unwrap().0, TIP_SLOT);
+    assert_eq!(ledger.tip.point.hash().unwrap().as_bytes(), &TIP_HASH);
+    assert_eq!(ledger.tip.block_number.0, TIP_BLOCK);
+    assert_eq!(ledger.utxo.utxo_set.len(), entries);
+
+    let reply = ask(ledger, DEBUG_NEW_EPOCH_STATE).await;
+    let ledger = import(dir.path()).unwrap();
+    assert_recorded_state_with_the_stake_of_the_tables(ledger, &reply);
+}
+
+/// cardano-node 11.1 writes no Peras state, and such a snapshot is imported to the same ledger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_snapshot_without_a_peras_state_is_imported() {
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), &state_file(None), &tables_file().0);
+    let reply = ask(import(dir.path()).unwrap(), DEBUG_NEW_EPOCH_STATE).await;
+    let ledger = import(dir.path()).unwrap();
+    assert_recorded_state_with_the_stake_of_the_tables(ledger, &reply);
+}
+
+/// The imported outputs are the ones Koios shows for preview (looked up on 2026-12-23), one
+/// for each of the forms in the recording: address and coin, compact base address, inline
+/// datum, and native token with reference script.
+#[test]
+fn the_imported_outputs_are_the_ones_on_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    write_snapshot(dir.path(), &state_file(Some(&NO_PERAS)), &tables_file().0);
+    let ledger = import(dir.path()).unwrap();
+    let output = |tx: &str, index: u32| {
+        let input = TransactionInput {
+            transaction_id: Hash32::from_hex(tx).unwrap(),
+            index,
+        };
+        let output = ledger.utxo.utxo_set.lookup(&input);
+        output.unwrap_or_else(|| panic!("{tx}#{index} is not in the ledger"))
+    };
+    let address =
+        |o: &dugite_primitives::transaction::TransactionOutput| hex::encode(o.address.to_bytes());
+    let datum = |o: &dugite_primitives::transaction::TransactionOutput| match &o.datum {
+        OutputDatum::InlineDatum { raw_cbor, .. } => hex::encode(raw_cbor.as_ref().unwrap()),
+        other => panic!("not an inline datum: {other:?}"),
+    };
+
+    let plain = output(
+        "00002435e40d68a58b5130644c845c05fa8e36e3935a905f718e6fa611f0304a",
+        2,
+    );
+    assert_eq!(
+        address(&plain),
+        "60986cdecfc4f555a8605d621505a4a82c25c574f59fd0b79e2acdaf02"
+    );
+    assert_eq!(plain.value.coin.0, 1_814_145);
+    assert!(plain.value.multi_asset.is_empty() && plain.script_ref.is_none());
+    assert!(matches!(plain.datum, OutputDatum::None));
+
+    let base = output(
+        "00001a2493f77dcdc7a43e4edd491d30f02e78563f5a4c602185869421d0b5ae",
+        1,
+    );
+    assert_eq!(
+        address(&base),
+        "001b9cdd4e5a6cb08501e46e10551b7a859d4a98251009bb91d69785f65691d68ad87582fc89b9ac43fd0227cfa4108efb791b9987b290a9ba"
+    );
+    assert_eq!(base.value.coin.0, 1_200_000);
+    assert!(base.value.multi_asset.is_empty() && base.script_ref.is_none());
+
+    let with_datum = output(
+        "000751a369a7a354f16f2647bf6357b8d3ffcd698e5c47e3e9e9bc179bc20ed5",
+        3,
+    );
+    assert_eq!(
+        address(&with_datum),
+        "7051936f3c98a04b6609aa9b5c832ba1182cf43a58e534fcc05db09d69"
+    );
+    assert_eq!(with_datum.value.coin.0, 1_077_500);
+    assert_eq!(
+        datum(&with_datum),
+        "9fd8799f58209e55f5eecf66e909a7aa9767438afad2ec73fc3636bd50638b7b11044949592500ffd87a80ff"
+    );
+
+    let full = output(
+        "0005096df9f63d6cf3cf7ec5241601594106a10189414f41956fe8b6d8a4f0d1",
+        2,
+    );
+    assert_eq!(
+        address(&full),
+        "6066072393fd5fe2d85e3775dec1e1e0190ccfd46bfd9c45bd77558f46"
+    );
+    assert_eq!(full.value.coin.0, 24_463_560);
+    let tokens: Vec<_> = full
+        .value
+        .multi_asset
+        .iter()
+        .flat_map(|(policy, names)| {
+            names
+                .iter()
+                .map(|(name, n)| (policy.to_hex(), hex::encode(&name.0), *n))
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        [(
+            "feb0586fbf74f0652b59714c90418834617da4b73f46aa8568520a5a".to_string(),
+            "26ca4cccf6dd50c681248e9e6e190fe2d7e3f88b570485d34f894f1b".to_string(),
+            1
+        )]
+    );
+    assert_eq!(
+        datum(&full),
+        "9f10583f616464725f74657374317771717034366d65617730346e613479376d393568763465307a\
+         76613530643376366461666865733638797a657967307666356578ff"
+    );
+    let Some(ScriptRef::PlutusV2(script)) = &full.script_ref else {
+        panic!("no Plutus V2 script: {:?}", full.script_ref);
+    };
+    assert_eq!(script.len(), 5299);
+    assert_eq!(
+        blake2b_224(&[&[2], script.as_slice()].concat()).to_hex(),
+        "001aeb79eb9f59f6a4f6cb4bb2b97899da3db1669bd4df30d1c82c91"
+    );
+}
+
+/// The bytes that are put around the recorded `NewEpochState` are the ones cardano-node 11.2.4
+/// writes: with a real snapshot's values they give its `state` file.
+#[test]
+fn the_built_state_file_has_the_layout_of_a_real_one() {
+    let built = state_file(Some(&NO_PERAS));
+    for (_, _, real, ..) in REAL {
+        let conway = CONWAY as usize;
+        for path in [
+            &[0][..],
+            &[1, 0, 0],
+            &[1, 0, conway, 0],
+            &[1, 0, conway, 1, 0],
+            &[1, 1, 1, 0],
+            &[1, 1, 1, conway, 1, 0],
+            &[1, 2],
+        ] {
+            assert_eq!(at(&built, path), at(real, path), "{path:?}");
+        }
+        let arrays: [&[usize]; 9] = [
+            &[],
+            &[1],
+            &[1, 0],
+            &[1, 0, conway, 1, 1],
+            &[1, 0, conway, 1, 1, 0, 0],
+            &[1, 1],
+            &[1, 1, 0, 0, 1],
+            &[1, 1, 1],
+            &[1, 1, 1, conway, 1, 1],
+        ];
+        for path in arrays {
+            assert_eq!(at(&built, path)[0], at(real, path)[0], "{path:?}");
+        }
+    }
+}
+
+/// `state` and `tables` are read only after their checksum matched `meta`.
+#[test]
+fn a_changed_byte_in_the_state_or_the_tables_is_refused() {
+    for file in ["state", "tables"] {
+        let dir = real_snapshot(REAL[0]);
+        let path = dir.path().join(file);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let error = import(dir.path()).expect_err("refused").to_string();
+        assert!(error.contains("checksum mismatch"), "{file}: {error}");
+    }
+}

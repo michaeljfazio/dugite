@@ -21,10 +21,10 @@ use std::sync::Arc;
 
 const GET_GOV_STATE: u8 = 24;
 const GET_RATIFY_STATE: u8 = 32;
-const DEBUG_NEW_EPOCH_STATE: u8 = 12;
+pub(super) const DEBUG_NEW_EPOCH_STATE: u8 = 12;
 
 /// The node's reply to the Conway query `[tag]` when its ledger is `ledger`.
-async fn ask(ledger: LedgerState, tag: u8) -> Vec<u8> {
+pub(super) async fn ask(ledger: LedgerState, tag: u8) -> Vec<u8> {
     let h = Harness::new(10).await;
     *h.node.ledger_state.write().await = ledger;
     h.node.update_query_state().await;
@@ -40,7 +40,7 @@ async fn ask(ledger: LedgerState, tag: u8) -> Vec<u8> {
 }
 
 /// The element of `cbor` reached by indexing nested arrays with `path`.
-fn at<'a>(cbor: &'a [u8], path: &[usize]) -> &'a [u8] {
+pub(super) fn at<'a>(cbor: &'a [u8], path: &[usize]) -> &'a [u8] {
     let mut d = Decoder::new(cbor);
     for index in path {
         d.array().unwrap();

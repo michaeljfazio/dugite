@@ -15433,6 +15433,8 @@ mod haa_local_roots_tests;
 #[cfg(test)]
 mod handshake_reply_tests;
 #[cfg(test)]
+mod haskell_snapshot_import_tests;
+#[cfg(test)]
 mod header_check_tests;
 #[cfg(test)]
 mod header_envelope_tests;

@@ -947,13 +947,10 @@ fn test_diag_decode_state_file() {
 /// All expected values are cross-verified against the Haskell node's
 /// `ExtLedgerState` dump and Koios on-chain data for preview epoch 1259.
 #[test]
+#[ignore = "needs test_fixtures/preview_state_e1259.bin: 16 MB, from preview's Mithril ancillary archive"]
 fn test_decode_full_state_file() {
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("test_fixtures/preview_state_e1259.bin");
-    if !fixture_path.exists() {
-        eprintln!("Skipping test_decode_full_state_file: fixture not available (16MB, download from Mithril ancillary)");
-        return;
-    }
     let data = std::fs::read(&fixture_path).unwrap();
     let state = decode_state_file(&data).unwrap();
 
@@ -1164,29 +1161,16 @@ fn test_decode_committee_two_members_and_threshold() {
 
 // ── #504 regression: real preprod ExtLedgerState decode round-trip ────────────
 //
-// Loads the actual preprod Haskell ancillary state file (if present locally)
-// and asserts decode_state_file succeeds. This caught the bug where
+// Decodes a real preprod ancillary state file. This caught the bug where
 // futureStakePoolParams was decoded with the StakePoolState shape instead
-// of the PoolParams shape — a real preprod snapshot containing a single
+// of the PoolParams shape: a real preprod snapshot containing a single
 // pending pool registration triggered the regression.
-//
-// The file is large (~28 MB) and only present on developer machines with a
-// fresh Mithril ancillary import, so this test is gated on environment
-// variable for CI; locally, set `DUGITE_HASKELL_STATE_FILE=…` (or place the
-// file at the default path) to exercise it.
 #[test]
+#[ignore = "needs a preprod Mithril ancillary state file (28 MB) at DUGITE_HASKELL_STATE_FILE"]
 fn decode_state_file_preprod_haskell_snapshot_regression_504() {
-    let path = std::env::var("DUGITE_HASKELL_STATE_FILE").unwrap_or_else(|_| {
-        "/Users/michaelfazio/Source/dugite/db-preprod/haskell-ledger/123270750/state".to_string()
-    });
-    let data = match std::fs::read(&path) {
-        Ok(d) => d,
-        Err(_) => {
-            // No local snapshot — skip silently. The decoder is also
-            // exercised by the unit tests in this module.
-            return;
-        }
-    };
+    let path = std::env::var("DUGITE_HASKELL_STATE_FILE")
+        .expect("DUGITE_HASKELL_STATE_FILE names the state file");
+    let data = std::fs::read(&path).expect("the state file is readable");
     super::decode_state_file(&data).expect(
         "decode_state_file must succeed on a real preprod Haskell ancillary snapshot \
          (regression for #504: PoolParams ≠ StakePoolState)",
@@ -1954,5 +1938,125 @@ fn a_state_file_gives_its_count_of_blocks_after_the_voting_deadline() {
         &[0x80][..],
     ] {
         assert!(decode_state_file(&state_file_with(bad)).is_err());
+    }
+}
+
+// ── ExtLedgerState as ouroboros-consensus writes it ─────────────────────────
+
+/// The `state` file with upstream's golden `ExtLedgerState` of `era`
+/// (`tests/fixtures/consensus-golden-disk/README.md`).
+macro_rules! golden_state_file {
+    ($era:literal) => {{
+        let golden: &[u8] = include_bytes!(concat!(
+            "../../tests/fixtures/consensus-golden-disk/ExtLedgerState_",
+            $era
+        ));
+        [&[0x82, 0x01], golden].concat()
+    }};
+}
+
+fn golden_state_files() -> [(&'static str, Vec<u8>); 8] {
+    [
+        ("Byron", golden_state_file!("Byron")),
+        ("Shelley", golden_state_file!("Shelley")),
+        ("Allegra", golden_state_file!("Allegra")),
+        ("Mary", golden_state_file!("Mary")),
+        ("Alonzo", golden_state_file!("Alonzo")),
+        ("Babbage", golden_state_file!("Babbage")),
+        ("Conway", golden_state_file!("Conway")),
+        ("Dijkstra", golden_state_file!("Dijkstra")),
+    ]
+}
+
+/// The last part of a golden: a resolver without contexts, and no certificate.
+const GOLDEN_PERAS: [u8; 6] = [0x82, 0x83, 0x01, 0x80, 0x80, 0x80];
+
+/// The Conway golden has the three parts of ouroboros-consensus 5.5, with its tip
+/// `[9, 3, 03170a2e...]` and epoch 0.
+#[test]
+fn the_conway_golden_of_ouroboros_consensus_decodes() {
+    let state = decode_state_file(&golden_state_file!("Conway")).unwrap();
+    assert_eq!((state.tip_slot.0, state.tip_block_no), (9, 3));
+    assert_eq!(
+        state.tip_hash.to_hex(),
+        "03170a2e7597b7b7e3d84c05391d139a62b157e78786d8c082f29dcf4c111314"
+    );
+    assert_eq!(state.era, dugite_primitives::era::Era::Conway);
+}
+
+/// An older era is refused by its name.
+#[test]
+fn a_golden_of_an_era_before_conway_is_refused_by_name() {
+    for (era, data) in &golden_state_files()[..6] {
+        let error = decode_state_file(data).unwrap_err().to_string();
+        assert!(error.contains(&format!("the {era} era")), "{era}: {error}");
+    }
+}
+
+/// `decodeExtLedgerState` takes two or three parts, and the file must end after them.
+#[test]
+fn a_state_file_has_two_or_three_parts_and_nothing_after_them() {
+    let three = golden_state_file!("Conway");
+    assert_eq!(three[..3], [0x82, 0x01, 0x83]);
+    let body = three[3..].strip_suffix(&GOLDEN_PERAS).expect("Peras last");
+    let file = |parts: u8, tail: &[u8]| [&[0x82, 0x01, 0x80 | parts], body, tail].concat();
+    assert_eq!(file(3, &GOLDEN_PERAS), three);
+
+    let refused = |data: Vec<u8>, reason: &str| {
+        let error = decode_state_file(&data).unwrap_err().to_string();
+        assert!(error.contains(reason), "expected {reason:?}: {error}");
+    };
+    decode_state_file(&file(2, &[])).expect("two parts, as cardano-node 11.1 writes");
+    refused(file(1, &[]), "expected array(2|3), got array(1)");
+    refused(
+        file(4, &[&GOLDEN_PERAS[..], &[0x80]].concat()),
+        "expected array(2|3), got array(4)",
+    );
+    refused(file(2, &GOLDEN_PERAS), "6 bytes after the ExtLedgerState");
+    refused(
+        file(3, &[&GOLDEN_PERAS[..], &[0x00]].concat()),
+        "1 bytes after the ExtLedgerState",
+    );
+    assert!(decode_state_file(&file(3, &[])).is_err());
+}
+
+/// The third part must be a `PerasState`.
+#[test]
+fn a_peras_state_of_another_shape_is_refused() {
+    let whole = |peras: &[u8]| super::check_peras_state(peras).ok() == Some(peras.len());
+    assert!(whole(&GOLDEN_PERAS));
+    // Contexts for this epoch and the last, and a certificate's round.
+    assert!(whole(&[
+        0x82, 0x83, 0x01, 0x81, 0x83, 1, 2, 3, 0x81, 0x83, 0, 0, 3, 0x81, 7
+    ]));
+    // `PerasEpochContextResolverError "no"`.
+    assert!(whole(&[0x82, 0x82, 0x00, 0x42, b'n', b'o', 0x80]));
+    for other in [
+        &[0x80][..],
+        &[0x83, 0x83, 0x01, 0x80, 0x80, 0x80, 0x80],
+        &[0x82, 0x83, 0x00, 0x80, 0x80, 0x80],
+        &[0x82, 0x82, 0x01, 0x80, 0x80],
+        &[0x82, 0x83, 0x02, 0x80, 0x80, 0x80],
+        &[0x82, 0x83, 0x01, 0x80, 0x82, 1, 2, 0x80],
+        &[0x82, 0x83, 0x01, 0x80, 0x80, 0x01],
+    ] {
+        assert!(super::check_peras_state(other).is_err(), "{other:02x?}");
+    }
+}
+
+/// A golden cut short at any byte is refused, and nothing panics. Whole, only Conway decodes:
+/// dugite does not know Dijkstra's 54 protocol parameters and refuses them.
+#[test]
+fn no_golden_and_no_part_of_one_panics() {
+    for (era, data) in golden_state_files() {
+        for end in 0..data.len() {
+            assert!(decode_state_file(&data[..end]).is_err(), "{era} to {end}");
+        }
+        let whole = decode_state_file(&data).map(|state| state.era);
+        assert_eq!(whole.is_ok(), era == "Conway", "{era}: {whole:?}");
+        if era == "Dijkstra" {
+            let error = whole.unwrap_err().to_string();
+            assert!(error.contains("PParams: expected array(31), got array(54)"));
+        }
     }
 }

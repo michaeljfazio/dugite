@@ -31,8 +31,13 @@ use std::collections::HashMap;
 /// The outer structure is:
 /// ```text
 /// state_file = array(2) [version=1, ExtLedgerState]
-/// ExtLedgerState = array(2) [HFC_Ledger_Telescope, HeaderState]
+/// ExtLedgerState = array(2|3) [HFC_Ledger_Telescope, HeaderState, PerasState]
 /// ```
+///
+/// ouroboros-consensus 5.x (cardano-node 11.2) added the `PerasState`; 4.x (cardano-node
+/// 11.1) and older write two elements. Its `decodeExtLedgerState` accepts both
+/// (`Ouroboros/Consensus/Ledger/Extended.hs` L454-507 at
+/// 88ae3dbc203891130b77247d9efd0f5606da1533, release 5.5.0.0).
 ///
 /// This function navigates the HFC telescope structures to reach the Conway-era
 /// `ShelleyLedgerState` and `PraosState`, then calls the sub-decoders from
@@ -58,12 +63,12 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
         )));
     }
 
-    // ── ExtLedgerState: array(2) [ledger_telescope, header_state] ──────────
+    // ── ExtLedgerState: array(2|3) [ledger_telescope, header_state, peras_state] ──
     let (ext_len, n) = decode_array_len(&data[off..])?;
     off += n;
-    if ext_len != 2 {
+    if ext_len != 2 && ext_len != 3 {
         return Err(SerializationError::CborDecode(format!(
-            "ExtLedgerState: expected array(2), got array({ext_len})"
+            "ExtLedgerState: expected array(2|3), got array({ext_len})"
         )));
     }
 
@@ -76,10 +81,17 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
     let (praos_state, n) = decode_header_state(&data[off..])?;
     off += n;
 
-    // Sanity: we should have consumed exactly all the data.
+    // ── Peras state: dugite has no Peras, so only its shape is checked ─────
+    if ext_len == 3 {
+        off += check_peras_state(&data[off..])?;
+    }
+
+    // `readIncremental` refuses `TrailingBytes` (`Ouroboros/Consensus/Util/CBOR.hs` L221-224).
     if off != data.len() {
-        // Not fatal — the file may have trailing padding or metadata.
-        // Log but do not fail.
+        return Err(SerializationError::CborDecode(format!(
+            "state file: {} bytes after the ExtLedgerState",
+            data.len() - off
+        )));
     }
 
     Ok(HaskellLedgerState {
@@ -97,6 +109,47 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
 // ═══════════════════════════════════════════════════════════════════════════════
 // Internal helpers
 // ═══════════════════════════════════════════════════════════════════════════════
+
+/// Check the shape of a `PerasState` and return its length.
+///
+/// ```text
+/// PerasState = array(2) [resolver, Maybe PerasRoundNo]
+/// resolver   = array(2) [0, reason] | array(3) [1, Maybe context, Maybe context]
+/// ```
+///
+/// ouroboros-consensus 88ae3dbc203891130b77247d9efd0f5606da1533 `Ledger/Peras.hs` L76-103 and
+/// `Peras/Context.hs` L265-301. A context is skipped unread.
+fn check_peras_state(data: &[u8]) -> Result<usize, SerializationError> {
+    let error = |what: &str| {
+        Err(SerializationError::CborDecode(format!(
+            "PerasState: {what}"
+        )))
+    };
+    let maybe = |data: &[u8]| -> Result<usize, SerializationError> {
+        match decode_array_len(data)? {
+            (0, n) => Ok(n),
+            (1, n) => Ok(n + skip_cbor_value(&data[n..])?),
+            (len, _) => error(&format!("expected a Maybe, got array({len})")),
+        }
+    };
+    let (len, mut off) = decode_array_len(data)?;
+    if len != 2 {
+        return error(&format!("expected array(2), got array({len})"));
+    }
+    let (len, n) = decode_array_len(&data[off..])?;
+    off += n;
+    let (tag, n) = decode_uint(&data[off..])?;
+    off += n;
+    match (len, tag) {
+        (2, 0) => off += cbor_utils::decode_bytes(&data[off..])?.1,
+        (3, 1) => {
+            off += maybe(&data[off..])?;
+            off += maybe(&data[off..])?;
+        }
+        _ => return error(&format!("resolver array({len}) with tag {tag}")),
+    }
+    Ok(off + maybe(&data[off..])?)
+}
 
 /// The era of an HFC telescope of `tele_len` elements: the last element is the current era,
 /// at index `tele_len - 1` (Byron 0, Shelley 1, ..., Conway 6, Dijkstra 7).
@@ -148,6 +201,11 @@ fn decode_ledger_telescope(
     // Dijkstra 7). The reference scripts of the snapshot's UTxO are decoded with that era's
     // grammar (Allegra's `Timelock` through Conway; Dijkstra's adds tag 6).
     let era = telescope_era(tele_len)?;
+    if era < Era::Conway {
+        return Err(SerializationError::CborDecode(format!(
+            "the snapshot is of the {era:?} era; only Conway and later can be imported"
+        )));
+    }
 
     // Skip past eras (indices 0..N-2): each is array(2) [start_bound, end_bound].
     for i in 0..tele_len - 1 {
