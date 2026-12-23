@@ -13,6 +13,10 @@ on:
 # otherwise keep holding a runner. Every other event gets a group of its own
 # (the run id), so runs on main, tags, schedules and merge groups are never
 # cancelled and never wait for each other.
+#
+# The exception: re-running an OLD run of a PR puts it in the PR's group and
+# cancels the run of the newest commit. Re-running the newest run afterwards
+# cancels the old one in turn.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
