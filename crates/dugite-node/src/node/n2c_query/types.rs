@@ -56,6 +56,7 @@ pub enum QueryResult {
     /// successful `QueryIfCurrent`, an array of one) followed by the `UTxO era` map. The
     /// whole set is written entry by entry as it is read (`encoding::UtxoMapWriter`) and
     /// these bytes are the reply's only copy: `handle_query` hands them on as they are.
+    /// For a handler with `in_pieces` they are only the end of the reply.
     UtxoEncoded(Vec<u8>),
     StakeSnapshots(StakeSnapshotsResult),
     /// Set of pool key hashes (GetStakePools tag 16)

@@ -292,3 +292,199 @@ fn only_queries_of_constant_cost_go_without_a_permit() {
         assert!(!has_constant_cost(&query), "{query:02x?}");
     }
 }
+
+// ── A large reply is written as the client reads it ─────────────────────────────
+
+/// `n` outputs of about 8 KB each. Counts those given out, and says at the end of the walk
+/// whether it was stopped.
+struct LargeSet {
+    n: usize,
+    panic_at: Option<usize>,
+    given: Arc<std::sync::atomic::AtomicUsize>,
+    stopped: Mutex<mpsc::Sender<bool>>,
+}
+
+const DATUM: usize = 8_000;
+
+fn large_output(i: usize) -> UtxoSnapshot {
+    let mut tx_hash = vec![0; 32];
+    tx_hash[..8].copy_from_slice(&(i as u64).to_be_bytes());
+    UtxoSnapshot {
+        tx_hash,
+        output_index: 0,
+        address_bytes: vec![0x61; 29],
+        lovelace: 1_000_000,
+        multi_asset: vec![],
+        datum_hash: None,
+        inline_datum: Some(vec![i as u8; DATUM]),
+        script_ref: None,
+    }
+}
+
+impl UtxoQueryProvider for LargeSet {
+    fn utxos_at_address_bytes(
+        &self,
+        _addr_bytes: &[u8],
+        _at: &UtxoViewPoint,
+    ) -> Option<Vec<UtxoSnapshot>> {
+        Some(vec![])
+    }
+    fn utxos_all_in_order(
+        &self,
+        _at: &UtxoViewPoint,
+        emit: &mut dyn FnMut(UtxoSnapshot) -> bool,
+    ) -> Option<()> {
+        let mut wanted = true;
+        for i in 0..self.n {
+            assert_ne!(Some(i), self.panic_at, "a bug in the walk");
+            self.given.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            wanted = emit(large_output(i));
+            if !wanted {
+                break;
+            }
+        }
+        let _ = self.stopped.lock().unwrap().send(!wanted);
+        Some(())
+    }
+}
+
+/// A local connection whose client has asked for the whole set and read nothing yet.
+struct LargeReply {
+    client: tokio::net::UnixStream,
+    server: tokio::task::JoinHandle<Result<(), dugite_network::error::ProtocolError>>,
+    given: Arc<std::sync::atomic::AtomicUsize>,
+    stopped: mpsc::Receiver<bool>,
+}
+
+impl LargeReply {
+    /// Over the node's own multiplexer, query server and handler; without a handshake.
+    async fn ask(n: usize, panic_at: Option<usize>) -> Self {
+        use tokio::io::AsyncWriteExt;
+        let given = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (stopped_tx, stopped) = mpsc::channel();
+        let mut handler = QueryHandler::new(11);
+        handler.set_utxo_provider(Arc::new(LargeSet {
+            n,
+            panic_at,
+            given: given.clone(),
+            stopped: Mutex::new(stopped_tx),
+        }));
+        let handler = PerQueryHandler::fixed(Arc::new(RwLock::new(handler)));
+
+        let (mut client, node) = tokio::net::UnixStream::pair().unwrap();
+        let mut mux = dugite_network::Mux::new(dugite_network::UnixBearer::new(node), false);
+        let mut channel = mux.subscribe(
+            dugite_network::protocol::PROTOCOL_N2C_STATEQUERY,
+            dugite_network::Direction::ResponderDir,
+            1_048_576,
+        );
+        tokio::spawn(mux.run());
+        let server = tokio::spawn(async move {
+            dugite_network::protocol::local_state_query::server::LocalStateQueryServer::run(
+                &mut channel,
+                &handler,
+            )
+            .await
+        });
+        // MsgAcquire of the tip, then MsgQuery: SDUs of protocol 7 from the initiator.
+        let query = [&[0x82, 0x03][..], &WHOLE_UTXO].concat();
+        for message in [&[0x81, 0x08][..], &query[..]] {
+            let sdu = [&[0, 0, 0, 0, 0, 7, 0, message.len() as u8][..], message].concat();
+            client.write_all(&sdu).await.unwrap();
+        }
+        LargeReply {
+            client,
+            server,
+            given,
+            stopped,
+        }
+    }
+
+    /// How many outputs were read from the set by the time that no more are.
+    async fn given_until_it_waits(&self) -> usize {
+        let mut last = 0;
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let now = self.given.load(std::sync::atomic::Ordering::SeqCst);
+            if now > 0 && now == last {
+                return now;
+            }
+            last = now;
+        }
+    }
+
+    /// The payload of what the node sends, up to `len` bytes or the end of the connection.
+    async fn read(&mut self, len: usize) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut payload = Vec::new();
+        let mut header = [0; 8];
+        while payload.len() < len && self.client.read_exact(&mut header).await.is_ok() {
+            let start = payload.len();
+            let sdu = usize::from(u16::from_be_bytes([header[6], header[7]]));
+            payload.resize(start + sdu, 0);
+            self.client.read_exact(&mut payload[start..]).await.unwrap();
+        }
+        payload
+    }
+}
+
+/// While the client does not read, the node holds a bounded part of the reply: 256 KiB that
+/// wait for the multiplexer, 66 SDUs of 32 KiB that wait for the socket (one being written,
+/// 64 queued, one before them), what the socket takes, and three pieces of about 72 KB on
+/// the way there (at the server, in its channel, at the walk). That is under 3 MiB. The set
+/// has 48 MB. When the client reads, it gets the bytes of the reply made whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_does_not_read_holds_a_bounded_part_of_the_whole_set() {
+    const N: usize = 6_000;
+    let mut reply = LargeReply::ask(N, None).await;
+    let held = reply.given_until_it_waits().await * DATUM;
+    assert!(
+        held < 3 * 1024 * 1024,
+        "{held} bytes of the reply were made"
+    );
+
+    let era = crate::node::n2c_query::types::ShelleyBasedEra::from_hfc_index(6).unwrap();
+    let outputs = (0..N).map(large_output).collect();
+    let mut expected = vec![0x81, 0x01, 0x82, 0x04];
+    expected.extend(
+        crate::node::n2c_query::encoding::encode_query_result_payload(
+            &crate::node::n2c_query::types::QueryResult::UtxoByAddress(outputs, era),
+        ),
+    );
+    let sent = reply.read(expected.len()).await;
+    assert!(
+        sent == expected,
+        "{} of {} bytes",
+        sent.len(),
+        expected.len()
+    );
+    assert!(!reply.stopped.recv_timeout(LONG).unwrap());
+}
+
+/// A client that leaves without reading ends the walk that waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walk_that_waits_for_its_client_ends_when_that_leaves() {
+    let reply = LargeReply::ask(6_000, None).await;
+    let given = reply.given_until_it_waits().await;
+    drop(reply.client);
+    let end = tokio::time::timeout(LONG, reply.server).await;
+    assert!(end.expect("the server ends").unwrap().is_err());
+    assert!(reply.stopped.recv_timeout(LONG).unwrap(), "{given} given");
+}
+
+/// A walk that fails after its first pieces were sent is an error of the connection, never
+/// a finished reply with a part of the set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_walk_that_fails_midway_does_not_finish_the_reply() {
+    let reply = LargeReply::ask(100, Some(50)).await;
+    let end = tokio::time::timeout(LONG, reply.server).await;
+    let error = end.expect("the server ends").unwrap().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            dugite_network::error::ProtocolError::QueryFailed { .. }
+        ),
+        "{error}"
+    );
+    assert_eq!(reply.given.load(std::sync::atomic::Ordering::SeqCst), 50);
+}

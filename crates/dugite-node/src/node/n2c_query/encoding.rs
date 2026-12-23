@@ -11,6 +11,7 @@ use crate::node::n2c_query::types::{
     ProtocolParamsSnapshot, QueryResult, RelaySnapshot, ShelleyBasedEra, ShelleyPParamsSnapshot,
     SnapshotStakeData, UtxoSnapshot,
 };
+use dugite_network::protocol::local_state_query::server::REPLY_PIECE;
 use dugite_primitives::transaction::GovAction;
 
 // ─── Top-level result encoder ────────────────────────────────────────────────
@@ -777,36 +778,56 @@ fn encode_utxo_by_address(
 /// `encodeMap` writes a definite header up to 23 entries and the indefinite form above,
 /// and the count is known only at the end: the map is opened as indefinite, and
 /// [`Self::finish`] turns the one header byte into the definite one for a small map.
-pub(crate) struct UtxoMapWriter {
+///
+/// With `pieces`, what is written is given away there each time it reaches
+/// [`REPLY_PIECE`], and [`Self::finish`] returns the rest. Giving away waits for the client.
+pub(crate) struct UtxoMapWriter<'a> {
     /// `0x81`, the map header, the entries.
     buf: Vec<u8>,
     era: ShelleyBasedEra,
     entries: usize,
+    pieces: Option<&'a tokio::sync::mpsc::Sender<Vec<u8>>>,
 }
 
-impl UtxoMapWriter {
+impl<'a> UtxoMapWriter<'a> {
     /// Where the map header is in `buf`.
     const HEADER_AT: usize = 1;
 
-    pub(crate) fn new(era: ShelleyBasedEra) -> Self {
+    pub(crate) fn new(
+        era: ShelleyBasedEra,
+        pieces: Option<&'a tokio::sync::mpsc::Sender<Vec<u8>>>,
+    ) -> Self {
         UtxoMapWriter {
+            pieces,
             buf: vec![0x81, 0xbf],
             era,
             entries: 0,
         }
     }
 
-    /// The next entry, above every one before it in `TxIn` order.
-    pub(crate) fn entry(&mut self, utxo: &UtxoSnapshot) {
+    /// The next entry, above every one before it in `TxIn` order. `false` if nobody takes
+    /// the pieces any more.
+    pub(crate) fn entry(&mut self, utxo: &UtxoSnapshot) -> bool {
         let mut enc = minicbor::Encoder::new(&mut self.buf);
         enc.array(2).ok();
         enc.bytes(&utxo.tx_hash).ok();
         enc.u32(utxo.output_index).ok();
         encode_utxo_output(&mut enc, self.era, utxo);
         self.entries += 1;
+        match self.pieces {
+            // The header byte is settled once the map is above the definite sizes.
+            Some(pieces)
+                if self.buf.len() >= REPLY_PIECE && self.entries > ENCODE_MAP_DEFINITE_MAX =>
+            {
+                let next = Vec::with_capacity(REPLY_PIECE + REPLY_PIECE / 4);
+                let piece = std::mem::replace(&mut self.buf, next);
+                pieces.blocking_send(piece).is_ok()
+            }
+            _ => true,
+        }
     }
 
-    /// The reply: `0x81` and the map.
+    /// The reply, `0x81` and the map, without the pieces given away.
     pub(crate) fn finish(mut self) -> Vec<u8> {
         if self.entries > ENCODE_MAP_DEFINITE_MAX {
             self.buf.push(0xff);
