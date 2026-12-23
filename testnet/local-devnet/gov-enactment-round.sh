@@ -168,6 +168,22 @@ done
 if [ "$SKIP_SETUP" -eq 0 ]; then
     step "zoo keys + wallet-a stake registration (proposals need a registered return account)"
     ./tx-zoo/run-all.sh --setup >/dev/null 2>&1
+fi
+
+ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
+
+# Anchors: reuse the zoo's proven helpers rather than hand-rolling them.
+# A hand-rolled `governance hash anchor-data --file-binary` produced an empty
+# hash and cardano-cli refused the proposal with "Error reading anchor data
+# hash: Unable to read hash" — which surfaced as a bare "proposal rejected"
+# and sent me looking at enactment instead of at the anchor.
+# cardano-cli also fetches the DRep metadata, so the server runs before 05a.
+. ./tx-zoo/lib/tx-zoo-common.sh
+set +e
+zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
+trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
+
+if [ "$SKIP_SETUP" -eq 0 ]; then
     # ONLY 04a. Running the whole 04-stake category registers wallet-a's stake
     # key (04a) and then DEREGISTERS it (04d), leaving the deposit-return
     # account non-existent — every proposal here is then rejected with
@@ -388,17 +404,6 @@ vote_cast() {
     return 0
 }
 
-ZOO_TMP=$(mktemp -d); trap 'rm -rf "$ZOO_TMP"' EXIT
-
-# Anchors: reuse the zoo's proven helpers rather than hand-rolling them.
-# A hand-rolled `governance hash anchor-data --file-binary` produced an empty
-# hash and cardano-cli refused the proposal with "Error reading anchor data
-# hash: Unable to read hash" — which surfaced as a bare "proposal rejected"
-# and sent me looking at enactment instead of at the anchor.
-. ./tx-zoo/lib/tx-zoo-common.sh
-set +e
-zoo_anchor_start || { echo "ABORT: the anchor web server did not start" >&2; ./stop.sh >/dev/null 2>&1; exit 2; }
-trap 'zoo_anchor_stop; rm -rf "$ZOO_TMP"' EXIT
 ANCHOR_URL=$(zoo_anchor_url gov-proposal)
 ANCHOR_HASH=$(zoo_anchor_hash gov-proposal)
 echo "  anchor: $ANCHOR_URL hash=${ANCHOR_HASH:0:16}…"
