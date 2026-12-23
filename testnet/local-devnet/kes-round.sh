@@ -220,7 +220,7 @@ forged_hashes_since() {
 # killed dugite-node corrupts the append-only ImmutableDB.
 stop_dugite_bp() {
     local pid
-    pid=$(pgrep -f "dugite-node run .*dugite-bp" | head -1)
+    pid=$(devnet_node_pids dugite-bp | head -1)
     [ -z "$pid" ] && return 0
     kill "$pid" 2>/dev/null
     local w=0

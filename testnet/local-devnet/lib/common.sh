@@ -388,5 +388,8 @@ write_node_pidfile() {
     return 1
 }
 
+# shellcheck source=procs.sh
+. "$LD_ROOT/lib/procs.sh"
+
 # Mark sourcing successful
 LD_COMMON_LOADED=1

@@ -28,7 +28,7 @@ fi
 # proceed past.
 #
 # Match the process by its command line, as stop.sh does.
-EXISTING_BP="$(pgrep -f "dugite-node run .*dugite-bp" || true)"
+EXISTING_BP="$(devnet_node_pids dugite-bp || true)"
 if [ -n "$EXISTING_BP" ]; then
     die "dugite-bp still running (pid $EXISTING_BP) — SIGTERM it first (never -9: it corrupts the append-only ImmutableDB)."
 fi
