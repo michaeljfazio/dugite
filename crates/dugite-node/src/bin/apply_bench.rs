@@ -383,6 +383,41 @@ fn percentile_us(sorted: &[u64], pct: f64) -> u64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+// ── UTxO store ────────────────────────────────────────────────────────────
+
+/// Attach the on-disk UTxO store at `path`, put back to the snapshot saved with
+/// `ledger`, as a node start does. What the store holds beyond its snapshots is
+/// of a later block than `ledger`, or not complete.
+fn attach_store(ledger: &mut LedgerState, path: &std::path::Path) -> Result<(), String> {
+    let mut store = dugite_ledger::utxo_store::UtxoStore::open(path)
+        .map_err(|e| format!("opening the LSM UTxO store: {e}"))?;
+    // Only the in-memory apply cost counts here, not the store's durability.
+    store.set_wal_enabled(false);
+    let brings_its_own = !ledger.utxo.utxo_set.is_empty();
+    let restored = ledger
+        .restore_utxo_store_before_attach(&mut store)
+        .map_err(|e| format!("restoring the LSM UTxO store: {e}"))?;
+    if !restored && !brings_its_own {
+        let point = &ledger.tip.point;
+        let slot = point.slot().map(|s| s.0).unwrap_or(0);
+        return Err(format!(
+            "the store {} has no snapshot `{}` labelled `{}`, the one saved with this ledger \
+             snapshot. It has: {:?}",
+            path.display(),
+            dugite_ledger::state::utxo_store_snapshot_name(slot),
+            dugite_ledger::state::utxo_snapshot_label(point),
+            store.list_snapshots(),
+        ));
+    }
+    ledger
+        .attach_utxo_store(store)
+        .map_err(|e| format!("attaching the LSM UTxO store: {e}"))?;
+    if restored {
+        ledger.utxo.utxo_set.set_store_paired(true);
+    }
+    Ok(())
+}
+
 // ── Main ─────────────────────────────────────────────────────────────────
 
 fn main() {
@@ -444,8 +479,7 @@ fn main() {
     // (`utxo_count: 0`); the live set lives in `utxo-store/`.  Without
     // restoring it, every tx input misses → the apply path short-circuits
     // through the "trusting on-chain consensus" divergence branch and the
-    // timing is NOT representative of real validation.  Mirrors the live
-    // node's `UtxoStore::open` + `attach_utxo_store` wiring (mod.rs:1784).
+    // timing is NOT representative of real validation.
     //
     // WARNING: applying blocks MUTATES the store (memtable inserts/deletes).
     // Always point `--utxo-store` at a COW clone (e.g. `cp -c -R`), never the
@@ -456,28 +490,16 @@ fn main() {
             args.utxo_store.display()
         );
         let t_store = Instant::now();
-        match dugite_ledger::utxo_store::UtxoStore::open(&args.utxo_store) {
-            Ok(mut store) => {
-                // Disable the WAL so per-UTxO inserts/deletes don't fsync to the
-                // (clone) store during the run — we only care about the in-memory
-                // apply cost, not LSM durability. Mirrors the catch-up path.
-                store.set_wal_enabled(false);
-                if let Err(e) = ledger.attach_utxo_store(store) {
-                    eprintln!("[apply_bench] ERROR attaching the LSM UTxO store: {e}");
-                    std::process::exit(1);
-                }
-                eprintln!(
-                    "[apply_bench] LSM store attached in {:.1}s — UTxO set: {} entries",
-                    t_store.elapsed().as_secs_f64(),
-                    ledger.utxo.utxo_set.len()
-                );
-            }
-            Err(e) => {
-                eprintln!("[apply_bench] ERROR opening LSM UTxO store: {e}");
-                eprintln!("             Point --utxo-store at a COW clone of db-*/utxo-store.");
-                std::process::exit(1);
-            }
+        if let Err(e) = attach_store(&mut ledger, &args.utxo_store) {
+            eprintln!("[apply_bench] ERROR: {e}");
+            eprintln!("             Point --utxo-store at a COW clone of db-*/utxo-store.");
+            std::process::exit(1);
         }
+        eprintln!(
+            "[apply_bench] LSM store attached in {:.1}s — UTxO set: {} entries",
+            t_store.elapsed().as_secs_f64(),
+            ledger.utxo.utxo_set.len()
+        );
     }
 
     // Diagnostic probe (issue: epoch-boundary reward-pots divergence).
@@ -886,5 +908,72 @@ fn main() {
             ),
             Err(e) => eprintln!("[apply_bench] ERROR saving snapshot: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dugite_primitives::block::Point;
+    use dugite_primitives::hash::Hash32;
+    use dugite_primitives::time::SlotNo;
+    use dugite_primitives::transaction::{OutputDatum, TransactionInput, TransactionOutput};
+
+    fn ledger_at(slot: u64) -> LedgerState {
+        let params = dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults();
+        let mut ledger = LedgerState::new(params);
+        ledger.tip.point = Point::Specific(SlotNo(slot), Hash32::from_bytes([1; 32]));
+        ledger
+    }
+
+    fn insert(ledger: &mut LedgerState, index: u32) {
+        let input = TransactionInput {
+            transaction_id: Hash32::from_bytes([2; 32]),
+            index,
+        };
+        let output = TransactionOutput {
+            address: dugite_primitives::address::Address::Byron(
+                dugite_primitives::address::ByronAddress {
+                    payload: vec![0; 32],
+                },
+            ),
+            value: dugite_primitives::value::Value::lovelace(1),
+            datum: OutputDatum::None,
+            script_ref: None,
+            is_legacy: false,
+            raw_cbor: None,
+        };
+        ledger.utxo.utxo_set.insert(input, output);
+    }
+
+    #[test]
+    fn the_store_is_put_back_to_the_ledgers_snapshot_or_the_missing_one_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut ledger = ledger_at(10);
+            let store = dugite_ledger::utxo_store::UtxoStore::open(dir.path()).unwrap();
+            ledger.attach_utxo_store(store).unwrap();
+            insert(&mut ledger, 0);
+            ledger.save_utxo_snapshot().unwrap();
+            insert(&mut ledger, 1);
+            let store = ledger.utxo.utxo_set.store_mut().unwrap();
+            store.flush().unwrap();
+        }
+        let mut other = ledger_at(11);
+        let e = attach_store(&mut other, dir.path()).unwrap_err();
+        let name = dugite_ledger::state::utxo_store_snapshot_name(11);
+        let label = dugite_ledger::state::utxo_snapshot_label(&other.tip.point);
+        assert!(
+            e.contains(&format!("no snapshot `{name}` labelled `{label}`")),
+            "{e}"
+        );
+
+        let mut ledger = ledger_at(10);
+        attach_store(&mut ledger, dir.path()).unwrap();
+        assert_eq!(
+            ledger.utxo.utxo_set.iter().len(),
+            1,
+            "the later write is gone"
+        );
     }
 }
