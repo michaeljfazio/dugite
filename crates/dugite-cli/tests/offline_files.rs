@@ -42,6 +42,11 @@ fn written(dir: &Path, line: &str) -> String {
     std::fs::read_to_string(dir.join("OUT")).unwrap()
 }
 
+fn cbor(envelope: &str) -> Vec<u8> {
+    let envelope: Value = serde_json::from_str(envelope).unwrap();
+    hex::decode(envelope["cborHex"].as_str().unwrap()).unwrap()
+}
+
 #[test]
 fn a_drep_certificate_is_the_file_of_cardano_cli() {
     let (dir, recorded) = (keys(), recorded());
@@ -108,6 +113,34 @@ fn a_genesis_delegation_is_the_file_of_cardano_cli() {
             let line = line(wrong);
             let args: Vec<&str> = line.split(' ').collect();
             assert_eq!(run(dir.path(), &args), None, "{line}");
+        }
+    }
+}
+
+/// The signing keys that dugite-cli makes have cardano-cli's form.
+#[test]
+fn vrf_and_kes_keys_have_the_form_of_cardano_cli() {
+    let (dir, recorded) = (tempfile::tempdir().unwrap(), recorded());
+    for kind in ["vrf", "kes"] {
+        let theirs = &recorded[kind];
+        let signing = theirs["signing"].as_str().unwrap();
+        let upper = kind.to_uppercase();
+        for make in [
+            format!("node key-gen-{upper}"),
+            format!("stake-pool {kind}-key-gen"),
+        ] {
+            let args = format!("{make} --verification-key-file v --signing-key-file s");
+            let args: Vec<&str> = args.split(' ').collect();
+            assert!(run(dir.path(), &args).is_some(), "{make}");
+            let made = std::fs::read_to_string(dir.path().join("s")).unwrap();
+            assert_eq!(cbor(&made).len(), cbor(signing).len(), "{make}");
+            // The head of the byte string; the random key follows it.
+            let head = if kind == "vrf" { 2 } else { 3 };
+            assert_eq!(cbor(&made)[..head], cbor(signing)[..head], "{make}");
+            let public = std::fs::read_to_string(dir.path().join("v")).unwrap();
+            if kind == "vrf" {
+                assert_eq!(cbor(&made)[34..], cbor(&public)[2..], "{make}");
+            }
         }
     }
 }

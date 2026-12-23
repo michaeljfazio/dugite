@@ -47,6 +47,11 @@ const BLS_SKEY: &str = "BlsSigningKey_bls12-381-BLS-Signature-Mininimal-Signatur
 /// `byron.rs` writes and reads this type; cardano-cli has no envelope for the key.
 const BYRON_GENESIS_VKEY: &str = "ByronGenesisVerificationKey";
 
+/// A VRF signing key as cardano-cli's file has it: the seed, then the public key.
+pub(crate) fn vrf_signing_key(seed: &[u8], public_key: &[u8]) -> Vec<u8> {
+    [seed, public_key].concat()
+}
+
 /// `address build --payment-verification-key*`. cardano-cli also takes a Byron key, for which it
 /// makes a Byron address. dugite-cli would make a Shelley one, so the key is refused.
 pub(crate) const PAYMENT: KeyKind = KeyKind {

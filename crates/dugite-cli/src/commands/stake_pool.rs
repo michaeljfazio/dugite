@@ -202,7 +202,7 @@ impl StakePoolCmd {
                 let sk_env = serde_json::json!({
                     "type": "VrfSigningKey_PraosVRF",
                     "description": "VRF Signing Key",
-                    "cborHex": hex::encode(simple_cbor_wrap(kp.secret_key()))
+                    "cborHex": hex::encode(simple_cbor_wrap(&key_file::vrf_signing_key(kp.secret_key(), &kp.public_key)))
                 });
                 let vk_env = serde_json::json!({
                     "type": "VrfVerificationKey_PraosVRF",
@@ -239,7 +239,9 @@ impl StakePoolCmd {
                 let sk_env = serde_json::json!({
                     "type": "KesSigningKey_ed25519_kes_2^6",
                     "description": "KES Signing Key",
-                    "cborHex": hex::encode(simple_cbor_wrap(&sk_bytes))
+                    "cborHex": hex::encode(simple_cbor_wrap(
+                        &sk_bytes[..dugite_crypto::kes::KES_SECRET_KEY_SIZE]
+                    ))
                 });
                 let vk_env = serde_json::json!({
                     "type": "KesVerificationKey_ed25519_kes_2^6",
