@@ -589,6 +589,17 @@ async fn accepted_raw(ours: bool, sharing: bool) -> Accepted<RawPeer> {
     net
 }
 
+/// A second proposal, once the first has been answered, ends the connection.
+#[tokio::test]
+async fn a_handshake_message_after_the_handshake_ends_the_connection() {
+    let mut net = accepted_raw(false, false).await;
+    net.remote.ping().await;
+    let again = proposal(&[(14, n2n_data(MAGIC, false))]);
+    net.remote.write.send(frame(0, &again)).unwrap();
+    let end = net.end(3).await;
+    assert!(matches!(end, End::Dead(_)), "{end:?}");
+}
+
 /// cardano-node gives a warm peer up by ending KeepAlive and PeerSharing in one
 /// transaction (`closePeerConnection`, ouroboros-network 2.1.1.0
 /// `PeerStateActions.hs` L1057-1061), so a PeerSharing client that has never
