@@ -115,16 +115,12 @@ pub async fn run_n2n_handshake_client(
 
     let response = receive_message(channel).await?;
 
-    let result = decode_handshake_response(&response, our_data)?;
-
-    // On simultaneous open, we negotiated from the remote's proposal — send
-    // MsgAcceptVersion back so the remote also completes its handshake.
-    if result.simultaneous_open {
-        let accept = encode_accept_version_n2n(result.version, our_data);
-        channel.send(accept).await.map_err(HandshakeError::from)?;
-    }
-
-    Ok(result)
+    // On a simultaneous open this is the peer's proposal. Each side has the other's
+    // then, both choose the same version, and nothing more is sent: Haskell's client
+    // is `Done` there (`MsgReplyVersions`, ouroboros-network 2.1.1.0
+    // `Protocol/Handshake/Client.hs` L120-130), and an answer would reach its mux,
+    // which has no protocol 0.
+    decode_handshake_response(&response, our_data)
 }
 
 /// Run the handshake as the server (responder) for N2N connections.
