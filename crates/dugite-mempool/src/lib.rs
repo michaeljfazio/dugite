@@ -1317,8 +1317,8 @@ impl Mempool {
     /// the locks is inserted after the pass without being judged against the new ledger; the
     /// next revalidation (the per-block sweep) catches it. Nothing here stops the ledger from
     /// advancing during the pass, and the pass runs only where a caller invokes it: the
-    /// snapshot slow path of a rollback does, the LedgerSeq fast path of a rollback revalidates
-    /// nothing, and the per-block sweep (`revalidate_all`) takes no admission lock at all.
+    /// rollback outside a fork switch does, on its fast path and its slow one, a rollback of
+    /// a fork switch does not (the switch syncs once at its end), and the per-block sweep (`revalidate_all`) takes no admission lock at all.
     ///
     /// This follows ouroboros-consensus release-5.4.0.1 `implSyncWithLedger`
     /// (`Mempool/Update.hs` L529-692): the revalidated state is committed under the mempool

@@ -94,8 +94,11 @@ pub(crate) fn pooled_tx_verdict(
 /// a fresh place at the end, so it follows the parents it now reads), so a parent's verdict
 /// is always in before they are judged.
 ///
-/// Admission reads through it too ([`AfterPoolView`]): a lookup costs one map read, where a
-/// snapshot copies every pending output for each submitted tx.
+/// That is the pool as ONE tx meets it: admission reads through it ([`AfterPoolView`]; a lookup
+/// costs one map read, where a snapshot copies every pending output for each submitted tx),
+/// and so does the re-decode after a hard fork. A pass over the whole pool reads through
+/// [`KeptSoFarView`], which also hides the outputs of the txs that come later and those that
+/// a kept tx spent.
 pub(super) struct LivePoolView<'a> {
     pub(super) on_chain: &'a dugite_ledger::utxo::UtxoSet,
     pub(super) pool: &'a dugite_mempool::Mempool,
@@ -140,6 +143,77 @@ impl UtxoLookup for AfterPoolView<'_> {
     }
 }
 
+/// The UTxO a pooled tx is reapplied to in a sync of the whole pool: the ledger's, plus what
+/// the txs judged and KEPT before it made, minus what they spent.
+///
+/// `reapplyTxs` threads the ledger state through the pool in its order (`revalidateTxsFor'`,
+/// ouroboros-consensus 5.5.0.0 `Mempool/Impl/Common.hs` L485-496: every tx is reapplied to the
+/// state the kept ones before it left). So a pooled tx does not see
+///
+/// * the output of a tx that comes AFTER it in the pool. A tx can stand before the tx it
+///   depends on: its parent was in a block that a fork switch undid, and the parent was
+///   submitted again before the sync at the end of the switch, so it is appended behind its
+///   child. Haskell's sync drops the child (its input is not there yet) and keeps the parent;
+/// * an output that a kept tx before it SPENT, which a later tx can no longer read as a
+///   reference input or post as collateral. Admission refuses such a tx ([`AfterPoolView`]),
+///   so no submission puts one behind the spender; the state threading covers it all the same.
+///
+/// [`LivePoolView`] shows both: it reads the pool's whole virtual UTxO, later txs included,
+/// and nothing a pooled tx spent is taken out of it. It is right for the judgement of ONE tx
+/// against the pool as it stands; a pass over the pool uses this.
+///
+/// What a kept tx makes and spends is what the pool records for it (`BlockUtxoDelta::record`:
+/// a phase-2-invalid tx spends its collateral and makes only its collateral return). The
+/// outputs themselves are read from the pool, which holds those of every tx still in it.
+pub(super) struct KeptSoFarView<'a> {
+    on_chain: &'a dugite_ledger::utxo::UtxoSet,
+    pool: &'a dugite_mempool::Mempool,
+    kept: BlockUtxoDelta,
+}
+
+impl<'a> KeptSoFarView<'a> {
+    pub(super) fn new(
+        on_chain: &'a dugite_ledger::utxo::UtxoSet,
+        pool: &'a dugite_mempool::Mempool,
+    ) -> Self {
+        KeptSoFarView {
+            on_chain,
+            pool,
+            kept: BlockUtxoDelta::default(),
+        }
+    }
+
+    /// `tx` was judged and stays: the txs after it see what it made, and not what it spent.
+    pub(super) fn keep(&mut self, tx: &Transaction) {
+        self.kept.record(tx);
+    }
+}
+
+impl UtxoLookup for KeptSoFarView<'_> {
+    fn lookup(
+        &self,
+        input: &TransactionInput,
+    ) -> Option<dugite_primitives::transaction::TransactionOutput> {
+        if self.kept.consumed.contains(input) {
+            return None;
+        }
+        UtxoLookup::lookup(self.on_chain, input).or_else(|| {
+            self.kept
+                .produced
+                .contains(input)
+                .then(|| self.pool.lookup_virtual_utxo(input))
+                .flatten()
+        })
+    }
+
+    /// Asks for the key only, as [`LivePoolView::contains`] does.
+    fn contains(&self, input: &TransactionInput) -> bool {
+        !self.kept.consumed.contains(input)
+            && (UtxoLookup::contains(self.on_chain, input)
+                || (self.kept.produced.contains(input) && self.pool.contains_virtual_utxo(input)))
+    }
+}
+
 /// Revalidate the pool against the ledger a snapshot-slow-path rollback restored, with every
 /// insert excluded for the pass ([`dugite_mempool::Mempool::revalidate_atomically`], whose doc
 /// gives the exact scope: a submission validated before the pass is inserted after it
@@ -150,11 +224,11 @@ impl UtxoLookup for AfterPoolView<'_> {
 /// every hash that left the pool, cascaded descendants included (its length is the eviction
 /// count).
 ///
-/// Each tx is judged against the ledger's UTxO plus the outputs of the txs still pooled when
-/// its turn comes ([`LivePoolView`], which reproduces the removal direction of `reapplyTxs`'
-/// state threading only): a tx chained on an earlier pooled tx stays, and one that spends,
-/// reads or posts as collateral an output of a tx the pass removed goes too. It blocks for
-/// the whole pass: call it off the runtime's workers.
+/// Each tx is judged, in the pool's order, against the ledger's UTxO as the txs kept before it
+/// leave it ([`KeptSoFarView`], the UTxO part of `reapplyTxs`' state threading): a tx chained
+/// on an earlier pooled tx stays; one that spends, reads or posts as collateral an output of
+/// a tx the pass removed, of a tx that comes after it, or one a kept tx before it spent, goes.
+/// It blocks for the whole pass: call it off the runtime's workers.
 ///
 /// `_window` is the proof that the pass runs inside a sync window ([`dugite_mempool::
 /// Mempool::begin_sync`]): no submitter judges or inserts while it prunes the pool, and the
@@ -168,10 +242,7 @@ pub(crate) fn revalidate_pool_after_rollback(
     slot_config: &dugite_ledger::plutus::SlotConfig,
     rerun_phase2: bool,
 ) -> Vec<dugite_primitives::hash::TransactionHash> {
-    let utxo_view = LivePoolView {
-        on_chain: &ledger.utxo.utxo_set,
-        pool,
-    };
+    let mut utxo_view = KeptSoFarView::new(&ledger.utxo.utxo_set, pool);
     // The ONE shared ledger-derived context, identical to the one N2C admission and post-block
     // revalidation use. Roots come from the ROLLED-BACK ledger, so a proposal whose parent was
     // undone is re-rejected rather than silently re-admitted; likewise a shrunken
@@ -195,7 +266,10 @@ pub(crate) fn revalidate_pool_after_rollback(
             &ctx,
             rerun_phase2,
         ) {
-            Ok(()) => true,
+            Ok(()) => {
+                utxo_view.keep(tx);
+                true
+            }
             Err(refusal) => {
                 tracing::info!(
                     tx_hash = %tx.hash.to_hex(),
@@ -268,7 +342,8 @@ pub(crate) fn with_horizon(
 }
 
 /// The sweep after a block: every pooled tx is judged again, in FIFO order, against `ls`, the
-/// ledger with the block applied, and leaves the pool if it is refused.
+/// ledger with the block applied, as the pooled txs kept before it leave its UTxO
+/// ([`KeptSoFarView`]), and leaves the pool if it is refused.
 ///
 /// The ledger decides alone, as in Haskell. `revalidateTxsFor'` (ouroboros-consensus 5.5.0.0
 /// `Mempool/Impl/Common.hs` L485-496) hands every pooled tx to `reapplyTxs` over the new
@@ -293,11 +368,8 @@ pub(crate) fn sweep_pool_after_block(
     ctx: &ValidationContext,
     rerun_phase2: bool,
 ) -> Vec<dugite_primitives::hash::TransactionHash> {
-    // The live pool, not a snapshot: see [`LivePoolView`].
-    let utxo_view = LivePoolView {
-        on_chain: &ls.utxo.utxo_set,
-        pool,
-    };
+    // Neither a snapshot of the pool nor the whole live pool: see [`KeptSoFarView`].
+    let mut utxo_view = KeptSoFarView::new(&ls.utxo.utxo_set, pool);
     let mut refusals = Vec::new();
     let removed = pool.revalidate_all(|tx| {
         // The MEMPOOL rule is re-run on revalidation too (`Conway.hs:57`,
@@ -313,7 +385,10 @@ pub(crate) fn sweep_pool_after_block(
             ctx,
             rerun_phase2,
         ) {
-            Ok(()) => true,
+            Ok(()) => {
+                utxo_view.keep(tx);
+                true
+            }
             Err(refusal) => {
                 refusals.push((tx.hash, refusal));
                 false
@@ -1309,6 +1384,105 @@ pub(super) mod tests {
         sweep_removes_a_reader_of_a_dropped_tx(true);
     }
 
+    /// The two passes over the pool, each on its own copy of it: what left, and what stayed.
+    fn both_passes(txs: &[Transaction], ls: &LedgerState) -> [(Vec<Hash32>, Vec<Hash32>); 2] {
+        let slot = ls.first_slot_of_epoch(4) + 10;
+        let rolled_back = Arc::new(pool(txs.to_vec()));
+        let removed_by_rollback = rollback_pass(&rolled_back, ls, slot);
+        let swept = pool(txs.to_vec());
+        let removed_by_sweep = sweep(&swept, ls);
+        [
+            (removed_by_rollback, rolled_back.tx_hashes_ordered()),
+            (removed_by_sweep, swept.tx_hashes_ordered()),
+        ]
+    }
+
+    /// How a pooled tx uses an output of another pooled tx.
+    #[derive(Clone, Copy, Debug)]
+    enum Use {
+        Spend,
+        Read,
+        Collateral,
+    }
+
+    /// A tx that uses `of` (worth 9.6 ADA) in the given way; one that does not spend it spends
+    /// the on-chain 0xA2.
+    fn user_of(tag: u8, of: TransactionInput, how: Use) -> Transaction {
+        match how {
+            Use::Spend => tx(tag, of, 9_600_000, 400_000),
+            Use::Read => reader_of(tag, outpoint(0xA2, 0), of, false),
+            Use::Collateral => reader_of(tag, outpoint(0xA2, 0), of, true),
+        }
+    }
+
+    /// `reapplyTxs` gives each pooled tx the state that the txs kept BEFORE it left
+    /// (`revalidateTxsFor'`, ouroboros-consensus 5.5.0.0 `Mempool/Impl/Common.hs` L485-496). A
+    /// child that stands before its parent finds no such output and leaves; the parent stays.
+    ///
+    /// How the pool gets there: P is in a block and C, which uses P's output, is pooled. A fork
+    /// switch undoes the block; a peer that was on the other fork all along sends P again while
+    /// the switch replays, and P is appended behind C. The sync at the end of the switch is the
+    /// pass here.
+    #[test]
+    fn a_pass_drops_a_tx_that_stands_before_the_pooled_tx_it_depends_on() {
+        let ls = ledger();
+        for how in [Use::Spend, Use::Read, Use::Collateral] {
+            let p = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+            let c = user_of(0x02, outpoint(0x01, 0), how);
+            let (p_h, c_h) = (p.hash, c.hash);
+            for (removed, left) in both_passes(&[c.clone(), p.clone()], &ls) {
+                assert_eq!(removed, vec![c_h], "{how:?}: C stands before P");
+                assert_eq!(left, vec![p_h], "{how:?}: P needs nothing of C");
+            }
+            // Control: in the order of a chain both stay.
+            for (removed, left) in both_passes(&[p, c], &ls) {
+                assert_eq!(removed, vec![], "{how:?}: C stands behind P");
+                assert_eq!(left, vec![p_h, c_h], "{how:?}");
+            }
+        }
+    }
+
+    /// An output that a kept tx spent is not in the state of the txs behind it: one that reads
+    /// it, or names it as collateral, leaves. Before the spender it stays, as in a block. The
+    /// output is on chain, or that of a pooled tx.
+    #[test]
+    fn a_pass_drops_a_reader_of_an_output_that_an_earlier_pooled_tx_spent() {
+        let ls = ledger();
+        for how in [Use::Read, Use::Collateral] {
+            // On chain: S spends 0xA1, R reads it and spends 0xA2.
+            let s = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+            let r = reader_of(
+                0x02,
+                outpoint(0xA2, 0),
+                outpoint(0xA1, 0),
+                matches!(how, Use::Collateral),
+            );
+            let (s_h, r_h) = (s.hash, r.hash);
+            for (removed, left) in both_passes(&[s.clone(), r.clone()], &ls) {
+                assert_eq!(removed, vec![r_h], "{how:?}: S spent what R reads");
+                assert_eq!(left, vec![s_h], "{how:?}");
+            }
+            for (removed, left) in both_passes(&[r, s], &ls) {
+                assert_eq!(removed, vec![], "{how:?}: R is applied before S spends");
+                assert_eq!(left, vec![r_h, s_h], "{how:?}");
+            }
+
+            // Of a pooled tx: P makes the output, S spends it, R reads it.
+            let p = tx(0x01, outpoint(0xA1, 0), 10_000_000, 400_000);
+            let s = tx(0x03, outpoint(0x01, 0), 9_600_000, 400_000);
+            let r = user_of(0x02, outpoint(0x01, 0), how);
+            let (p_h, s_h, r_h) = (p.hash, s.hash, r.hash);
+            for (removed, left) in both_passes(&[p.clone(), s.clone(), r.clone()], &ls) {
+                assert_eq!(removed, vec![r_h], "{how:?}: S spent P's output");
+                assert_eq!(left, vec![p_h, s_h], "{how:?}");
+            }
+            for (removed, left) in both_passes(&[p, r, s], &ls) {
+                assert_eq!(removed, vec![], "{how:?}: R is applied before S spends");
+                assert_eq!(left, vec![p_h, r_h, s_h], "{how:?}");
+            }
+        }
+    }
+
     /// A block tx whose Phase-2 verdict is `is_valid = false`: it names `regular` as an input and
     /// `collateral` as collateral, and (with `with_return`) returns change to a collateral
     /// return output. Its single regular output is NEVER created.
@@ -1400,13 +1574,10 @@ pub(super) mod tests {
                 .map(|h| pool.get_tx(h).expect("pooled"))
                 .collect(),
         );
-        let view = LivePoolView {
-            on_chain: &ls.utxo.utxo_set,
-            pool: &copy,
-        };
+        let mut view = KeptSoFarView::new(&ls.utxo.utxo_set, &copy);
         let by_the_rules = copy.revalidate_all(|tx| {
             let major = params.protocol_version_major;
-            dugite_tx_admission::mempool_only_refusal(tx, &ctx, major, &view).is_none()
+            let kept = dugite_tx_admission::mempool_only_refusal(tx, &ctx, major, &view).is_none()
                 && dugite_ledger::validation::reapply_tx_for_mempool_with_phase2(
                     tx,
                     &view,
@@ -1417,7 +1588,11 @@ pub(super) mod tests {
                     ctx.clone(),
                     false,
                 )
-                .is_ok()
+                .is_ok();
+            if kept {
+                view.keep(tx);
+            }
+            kept
         });
         let removed = sweep_pool_after_block(pool, ls, slot, &slot_config(), &ctx, false);
         assert_eq!(removed, by_the_rules, "refused by the whole rules");
