@@ -12,7 +12,8 @@
 //! nodes with real blocks over TCP.
 
 use super::connection_lifecycle::tests::{
-    has_candidate, header_at, lifecycle_of, lifecycle_on, spawn_chainsync,
+    candidate_of, has_candidate, header_at, in_genesis_state, lifecycle_of, lifecycle_on,
+    set_active_slots_and_csj, spawn_chainsync,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
 use super::era_tag_tests::Harness;
@@ -340,6 +341,52 @@ async fn a_peer_far_behind_us_is_followed_once_it_has_caught_up() {
     }
 }
 
+/// A jumper that takes over from the dynamo asks for an intersection again: its
+/// server stands at the last jump. With none left it is given up as one that we
+/// followed (`NoMoreIntersection`), not as a new one (`ForkTooDeep`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
+    for has_one in [false, true] {
+        let mut us = Us::new(100, 0, (100, hash(0, 100)));
+        in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
+        let csj = CsjRegistry::new(true, 1_000);
+        set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+        let dynamo = "192.0.2.18:3001".parse().unwrap();
+        let its_client = csj.register(dynamo, false, WithOrigin::At(100));
+        let jump = Wire::Specific(150, [0x33; 32]);
+        csj.update_jump_info(
+            &dynamo,
+            CandidateFragment::new(FragAnchor::Point(150, [0x33; 32])),
+        );
+
+        let mut peer = us.follow();
+        peer.offer().await;
+        peer.found(ours(90), jump.clone()).await;
+        assert_eq!(peer.offer().await, [jump.clone()]);
+        peer.found(jump.clone(), jump.clone()).await;
+        assert!(peer.is_silent().await, "a jumper asks for no header");
+
+        csj.unregister(&dynamo, &its_client);
+        let mut offer = peer.offer().await;
+        if offer == [jump.clone()] {
+            peer.found(jump.clone(), jump.clone()).await;
+            offer = peer.offer().await;
+        }
+        assert_eq!(offer[..2], [ours(100), ours(99)]);
+        if has_one {
+            peer.found(ours(99), jump).await;
+            peer.requested().await;
+            let at = (99, *hash(0, 99).as_bytes());
+            assert_eq!(candidate_of(&us.lc, peer_addr()).await, (at, 0));
+            assert!(us.goes_on().await);
+        } else {
+            assert_eq!(peer.answer(&offer, 30).await, None);
+            let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
+            assert_eq!(us.ended().await, end);
+        }
+    }
+}
+
 /// The first header extends the intersection, each other one the header before
 /// it or the point of the last rollback.
 #[tokio::test(flavor = "multi_thread")]
@@ -389,6 +436,10 @@ async fn a_new_node_follows_a_long_chain_from_genesis() {
     peer.found(Wire::Origin, Wire::Specific(1_000_000, [0x77; 32]))
         .await;
     peer.requested().await;
+    peer.roll_back(Wire::Origin).await;
+    // The peer changes to another chain, which starts at genesis too.
+    let first = peer.header(0, None).await;
+    peer.header(1, Some(first)).await;
     peer.roll_back(Wire::Origin).await;
     let mut last = None;
     for n in 0..20 {

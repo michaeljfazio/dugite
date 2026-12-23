@@ -8046,6 +8046,17 @@ pub(crate) mod tests {
         lc.candidate_chains.read().await.contains_key(&addr)
     }
 
+    /// The tip of the candidate chain of `addr`, and how many headers wait for
+    /// BlockFetch.
+    pub(crate) async fn candidate_of(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+    ) -> ((u64, [u8; 32]), usize) {
+        let chains = lc.candidate_chains.read().await;
+        let c = &chains[&addr];
+        ((c.tip_slot, c.tip_hash), c.pending_headers.len())
+    }
+
     /// A lifecycle manager whose ChainSync client runs on these stores and
     /// peer registry, with security parameter `k`.
     pub(crate) fn lifecycle_on(
