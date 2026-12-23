@@ -13,6 +13,7 @@
 # checked for rejection passed while the wire form was wrong.
 
 # expect_cert_rejection <name> <signed-tx> <expected-constructor> [<note>]
+# The constructor is an extended regex: `A|B` for one that was renamed.
 #
 # Three outcomes, all distinct:
 #   accepted            -> FAIL (dugite too lax)
@@ -30,9 +31,11 @@ expect_cert_rejection() {
         zoo_record "$name" FAIL "" "accepted-expected-$want"
         return 1
     fi
-    if echo "$out" | grep -q "$want"; then
-        zoo_ok "$name: rejected with $want${note:+ ($note)}"
-        zoo_record "$name" PASS "" "rejected-$want"
+    local matched
+    matched=$(echo "$out" | grep -oE "$want" | head -1)
+    if [ -n "$matched" ]; then
+        zoo_ok "$name: rejected with $matched${note:+ ($note)}"
+        zoo_record "$name" PASS "" "rejected-$matched"
         return 0
     fi
     # A generic mempool failure is the specific regression these guard, so

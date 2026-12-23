@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # 16a — register a stake key that is already registered.
-# Expect: StakeKeyRegisteredDELEG (ConwayDelegPredFailure tag 2), reached as
+# Expect: DelegAccountAlreadyRegistered (ConwayDelegPredFailure tag 2; cardano-cli
+# before 11.7 prints StakeKeyRegisteredDELEG), reached as
 #         Ledger 2 -> CERTS 1 -> CERT 1 -> DELEG 2.
 #
 # Before #979 this reached cardano-cli as ConwayMempoolFailure.
@@ -93,11 +94,11 @@ fi
 SIGNED=$(cert_build_signed "$NAME" "$ADDR" "$WA/payment.skey" "$WA/stake.skey" -- \
             --certificate-file "$CERT") || {
     # cardano-cli's `build` resolves the ledger state and may refuse locally.
-    if grep -qiE "StakeKeyRegistered|already registered" "$ZOO_LOGS/$NAME.err"; then
+    if grep -qiE "StakeKeyRegistered|AccountAlreadyRegistered|already registered" "$ZOO_LOGS/$NAME.err"; then
         zoo_ok "refused at build (stake key already registered)"
-        zoo_record "$NAME" PASS "" "rejected-StakeKeyRegisteredDELEG-at-build"; exit 0
+        zoo_record "$NAME" PASS "" "rejected-DelegAccountAlreadyRegistered-at-build"; exit 0
     fi
     zoo_fail "build failed unexpectedly: $(grep -m1 Error "$ZOO_LOGS/$NAME.err" | cut -c1-140)"
     zoo_record "$NAME" FAIL "" "build-failed"; exit 1
 }
-expect_cert_rejection "$NAME" "$SIGNED" "StakeKeyRegisteredDELEG"
+expect_cert_rejection "$NAME" "$SIGNED" "DelegAccountAlreadyRegistered|StakeKeyRegisteredDELEG"
