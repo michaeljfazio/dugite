@@ -43,11 +43,21 @@ const FEE: u64 = 400_000;
 
 /// A signed Conway tx spending `input` (worth `coin`) back to the same key.
 fn spend(sk: &PaymentSigningKey, input: TransactionInput, coin: u64) -> Vec<u8> {
+    signed(sk, |body| {
+        body.inputs = vec![input];
+        body.outputs = vec![out(sk, coin - FEE)];
+    })
+}
+
+/// A signed Conway tx with the fee [`FEE`] and the body `fill` makes.
+fn signed(
+    sk: &PaymentSigningKey,
+    fill: impl FnOnce(&mut dugite_primitives::transaction::TransactionBody),
+) -> Vec<u8> {
     let mut tx = Transaction::empty_with_hash(Hash32::ZERO);
     tx.era = Era::Conway;
-    tx.body.inputs = vec![input];
-    tx.body.outputs = vec![out(sk, coin - FEE)];
     tx.body.fee = Lovelace(FEE);
+    fill(&mut tx.body);
     let raw = dugite_serialization::encode_transaction_body(&tx.body);
     tx.hash = blake2b_256(&raw);
     tx.raw_body_cbor = Some(raw);
@@ -134,4 +144,214 @@ async fn an_eight_tx_chain_is_admitted_through_the_n2c_path() {
         coin -= FEE;
     }
     assert_eq!(mempool.len(), 8, "the whole chain is in the mempool");
+}
+
+fn conway() -> u16 {
+    Era::Conway.to_era_index() as u16
+}
+
+/// The verdict on `bytes` over a COPY of the pool's outputs, the view admission had before it
+/// read through the pool: the same validation and the same conversion of its errors.
+async fn verdict_over_a_copy(validator: &LedgerTxValidator, bytes: &[u8]) -> String {
+    let (_, tx) = crate::node::serve::match_tx(conway(), conway(), bytes).expect("decodes");
+    let pool = validator.mempool.as_ref().expect("a pool");
+    let ledger = validator.ledger.read().await;
+    let params = &ledger.epochs.protocol_params;
+    let view = dugite_ledger::utxo::CompositeUtxoView::new(
+        &ledger.utxo.utxo_set,
+        pool.virtual_utxo_snapshot(),
+    );
+    let verdict = dugite_ledger::validation::validate_transaction_with_context(
+        &tx,
+        &view,
+        params,
+        0,
+        bytes.len() as u64,
+        Some(&validator.slot_config),
+        ledger
+            .mempool_validation_context()
+            .with_network(validator.network),
+    )
+    .map_err(|errors| {
+        dugite_tx_admission::rejection_from_validation_errors(
+            errors,
+            &tx,
+            &view,
+            params.protocol_version_major,
+        )
+    });
+    format!("{verdict:?}")
+}
+
+/// Admission reads the pooled outputs one at a time where it used to copy them all. Over a
+/// chain of pooled txs, every way a tx can name an output gets the verdict the copy gave: as
+/// input, reference input and collateral; unspent, spent by a pooled tx, never made; also on
+/// the chain, whose value wins; and after the tx that made it left the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reading_through_the_pool_gives_the_verdicts_of_a_copy() {
+    let sk = key();
+    let (validator, mempool, funding, coin) = setup(&sk);
+    let second = TransactionInput {
+        transaction_id: Hash32::from_bytes([0x5b; 32]),
+        index: 0,
+    };
+    let own = 10_000_000;
+    validator
+        .ledger
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(second.clone(), out(&sk, own));
+
+    // A makes two outputs; B spends the first.
+    let half = (coin - FEE) / 2;
+    let a = signed(&sk, |body| {
+        body.inputs = vec![funding];
+        body.outputs = vec![out(&sk, half), out(&sk, half)];
+    });
+    let a = admit_n2c_tx(&validator, &mempool, conway(), &a, Default::default()).expect("A");
+    let of = |transaction_id, index| TransactionInput {
+        transaction_id,
+        index,
+    };
+    let (spent, unspent) = (of(a, 0), of(a, 1));
+    let b = spend(&sk, spent.clone(), half);
+    let b = admit_n2c_tx(&validator, &mempool, conway(), &b, Default::default()).expect("B");
+    let nowhere = of(a, 7);
+
+    let reading = |input: &TransactionInput| {
+        signed(&sk, |body| {
+            body.inputs = vec![second.clone()];
+            body.reference_inputs = vec![input.clone()];
+            body.outputs = vec![out(&sk, own - FEE)];
+        })
+    };
+    let pledging = |input: &TransactionInput| {
+        signed(&sk, |body| {
+            body.inputs = vec![second.clone()];
+            body.collateral = vec![input.clone()];
+            body.outputs = vec![out(&sk, own - FEE)];
+        })
+    };
+    let cases = [
+        (
+            "spends an unspent output",
+            spend(&sk, unspent.clone(), half),
+        ),
+        ("spends a spent output", spend(&sk, spent.clone(), half)),
+        (
+            "spends the end of the chain",
+            spend(&sk, of(b, 0), half - FEE),
+        ),
+        ("reads an unspent output", reading(&unspent)),
+        ("reads a spent output", reading(&spent)),
+        ("reads the end of the chain", reading(&of(b, 0))),
+        ("pledges an unspent output", pledging(&unspent)),
+        ("pledges a spent output", pledging(&spent)),
+        ("spends no output", spend(&sk, nowhere.clone(), half)),
+        ("reads no output", reading(&nowhere)),
+        ("pledges no output", pledging(&nowhere)),
+        (
+            "spends more than the output holds",
+            spend(&sk, unspent.clone(), half + 1),
+        ),
+    ];
+    let judge = async |names_refused: &[&str], stage: &str| {
+        for (name, bytes) in &cases {
+            let through = format!("{:?}", validator.validate_tx(conway(), bytes));
+            assert_eq!(
+                through,
+                verdict_over_a_copy(&validator, bytes).await,
+                "{stage}: {name}"
+            );
+            let refused = names_refused.iter().any(|part| name.contains(part));
+            assert_eq!(through != "Ok(())", refused, "{stage}: {name}: {through}");
+        }
+    };
+    judge(&[" no output", "more than"], "chained").await;
+
+    // The unspent output is on the chain too, with another value: the chain's counts.
+    validator
+        .ledger
+        .write()
+        .await
+        .utxo
+        .utxo_set
+        .insert(unspent.clone(), out(&sk, half + 1));
+    judge(&[" no output", "spends an unspent"], "on the chain as well").await;
+
+    // A leaves the pool, and B with it: only what the chain holds is left.
+    mempool.remove_tx_with_reason(&a, dugite_mempool::MempoolRemoveReason::Evicted);
+    assert_eq!(mempool.len(), 0);
+    judge(
+        &[
+            " no output",
+            "spends an unspent",
+            "a spent output",
+            "end of the chain",
+        ],
+        "after the pool lost them",
+    )
+    .await;
+}
+
+/// With the pool one tx short of its limit, judging a tx copies the one pooled output it
+/// spends, and none for a tx that spends from the chain. Admission used to copy them all.
+/// The times are printed, not judged: they depend on the machine's load.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submission_to_a_nearly_full_pool_copies_only_the_outputs_it_names() {
+    let sk = key();
+    let (mut validator, _, funding, coin) = setup(&sk);
+    let limit = dugite_mempool::MempoolConfig::default().max_transactions;
+    let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig {
+        max_bytes: 1 << 30,
+        ..Default::default()
+    }));
+    validator.mempool = Some(mempool.clone());
+    let bytes = spend(&sk, funding, coin);
+    // The fastest of many, so another process's load does not decide.
+    let fastest = || {
+        (0..50)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                validator.validate_tx(conway(), &bytes).expect("valid");
+                start.elapsed()
+            })
+            .min()
+            .expect("runs")
+    };
+    let empty = fastest();
+    let id = |n: u32, kind: u8| {
+        let mut hash = [kind; 32];
+        hash[..4].copy_from_slice(&n.to_be_bytes());
+        Hash32::from_bytes(hash)
+    };
+    for n in 1..limit as u32 {
+        let mut tx = Transaction::empty_with_hash(id(n, 1));
+        tx.body.inputs = vec![TransactionInput {
+            transaction_id: id(n, 2),
+            index: 0,
+        }];
+        tx.body.outputs = vec![out(&sk, coin)];
+        mempool.add_tx(id(n, 1), tx, 300).expect("room");
+    }
+    assert_eq!(mempool.virtual_utxo_count(), limit - 1);
+    let copied_by = |bytes: &[u8]| {
+        let before = mempool.virtual_outputs_copied();
+        validator.validate_tx(conway(), bytes).expect("valid");
+        mempool.virtual_outputs_copied() - before
+    };
+    let pooled = TransactionInput {
+        transaction_id: id(7, 1),
+        index: 0,
+    };
+    let chained = copied_by(&spend(&sk, pooled, coin));
+    let unchained = copied_by(&bytes);
+    let full = fastest();
+    println!(
+        "one submission: empty pool {empty:?}, {} txs {full:?}",
+        limit - 1
+    );
+    assert_eq!((chained, unchained), (1, 0), "outputs copied");
 }
