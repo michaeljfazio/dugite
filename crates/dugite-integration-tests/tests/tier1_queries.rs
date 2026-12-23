@@ -124,7 +124,7 @@ fn tier1_query_stake_pools() {
 #[test]
 fn tier1_query_stake_snapshot() {
     let socket = require_socket();
-    let output = query(&socket, &["stake-snapshot"]);
+    let output = query(&socket, &["stake-snapshot", "--all-stake-pools"]);
     assert!(
         !output.trim().is_empty(),
         "Stake snapshot should return data"
