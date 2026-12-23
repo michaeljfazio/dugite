@@ -3045,6 +3045,136 @@ mod tests {
         );
     }
 
+    /// Our tip A (pool 0xAA, slot 110, VRF output 0x80...) and a candidate of the
+    /// same length from another pool, `slot_gap` slots later, in the era of
+    /// `protocol_major`. Returns what the queue did with the candidate.
+    async fn offer_an_equal_length_candidate(
+        protocol_major: u64,
+        slot_gap: u64,
+        candidate_vrf: u8,
+    ) -> AddBlockResult {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+
+        let (common, a, b) = ([0xC0u8; 32], [0xA2u8; 32], [0xB2u8; 32]);
+        let blocks = [
+            (common, [0u8; 32], 100, 1, 0xAAu8, 0xFFu8),
+            (a, common, 110, 2, 0xAA, 0x80),
+            (b, common, 110 + slot_gap, 2, 0xBB, candidate_vrf),
+        ];
+        let mut last = None;
+        for (hash, parent, slot, block_no, pool, vrf) in blocks {
+            let view = praos_view(
+                hash,
+                parent,
+                slot,
+                block_no,
+                vec![pool; 32],
+                1,
+                vec![vrf; 32],
+                protocol_major,
+            );
+            let r = handle
+                .submit_block_with_view(
+                    Hash32::from_bytes(hash),
+                    SlotNo(slot),
+                    BlockNo(block_no),
+                    Hash32::from_bytes(parent),
+                    fake_cbor(&Hash32::from_bytes(hash)),
+                    view,
+                )
+                .await
+                .expect("runner alive");
+            if hash != b {
+                assert!(matches!(r, AddBlockResult::AddedAsTip { .. }), "{r:?}");
+            }
+            last = Some(r);
+        }
+        last.unwrap()
+    }
+
+    /// Dijkstra restricts the VRF comparison to tips at most 5 slots apart, as
+    /// Conway does (`RestrictedVRFTiebreaker 5`, `Shelley/Ledger/Config.hs`,
+    /// ouroboros-consensus 5.5.0.0); Babbage does not restrict it. The same
+    /// candidate, 10 slots after our tip with the lower VRF output, wins in
+    /// Babbage only.
+    #[tokio::test]
+    async fn a_dijkstra_tip_restricts_the_vrf_comparison_as_conway_does() {
+        for (major, era) in [(9u64, "Conway"), (12, "Dijkstra")] {
+            let near = offer_an_equal_length_candidate(major, 2, 0x00).await;
+            assert!(
+                matches!(near, AddBlockResult::TriggeredFork { .. }),
+                "{era}, 2 slots apart, lower VRF: {near:?}"
+            );
+            let far = offer_an_equal_length_candidate(major, 10, 0x00).await;
+            assert_eq!(far, AddBlockResult::StoredAsFork, "{era}, 10 slots apart");
+        }
+        let babbage = offer_an_equal_length_candidate(8, 10, 0x00).await;
+        assert!(
+            matches!(babbage, AddBlockResult::TriggeredFork { .. }),
+            "Babbage compares the VRF outputs at any distance: {babbage:?}"
+        );
+    }
+
+    /// A candidate with the same VRF output as our tip is equally good and is
+    /// not selected: `preferCandidate` asks for a strictly better chain
+    /// (`comparePraos`, `Protocol/Praos/Common.hs`). One with a higher output
+    /// loses. In every era, restricted or not.
+    #[tokio::test]
+    async fn a_candidate_with_an_equal_or_higher_vrf_output_is_not_selected() {
+        for major in [8u64, 9, 12] {
+            for (vrf, what) in [(0x80u8, "equal"), (0x81, "higher")] {
+                let r = offer_an_equal_length_candidate(major, 2, vrf).await;
+                assert_eq!(
+                    r,
+                    AddBlockResult::StoredAsFork,
+                    "major {major}, {what} VRF output"
+                );
+            }
+        }
+    }
+
+    /// With the origin as our tip, the first block of a chain is selected
+    /// though its number, 0, is not above anything: Haskell switches from an
+    /// empty fragment to any candidate that is not the anchor itself
+    /// (`preferAnchoredCandidate`, `Util/AnchoredFragment.hs` L192-196,
+    /// ouroboros-consensus 5.5.0.0).
+    #[tokio::test]
+    async fn from_the_origin_a_block_with_number_zero_is_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let chain_db = make_chain_db(dir.path());
+        let (handle, runner) = ChainSelHandle::new(Arc::clone(&chain_db));
+        let _runner = tokio::spawn(runner);
+        assert!(chain_db.read().await.get_tip_info().is_none());
+
+        let first = [0x51u8; 32];
+        let r = handle
+            .submit_block_with_view(
+                Hash32::from_bytes(first),
+                SlotNo(3),
+                BlockNo(0),
+                Hash32::ZERO,
+                fake_cbor(&Hash32::from_bytes(first)),
+                praos_view(first, [0u8; 32], 3, 0, vec![0xAA; 32], 0, vec![0x80; 32], 9),
+            )
+            .await
+            .expect("runner alive");
+        assert!(
+            matches!(
+                r,
+                AddBlockResult::AddedAsTip { tip_hash, tip_block_no, .. }
+                    if tip_hash == Hash32::from_bytes(first) && tip_block_no == BlockNo(0)
+            ),
+            "{r:?}"
+        );
+        assert_eq!(
+            chain_db.read().await.get_tip_info().unwrap().1,
+            Hash32::from_bytes(first)
+        );
+    }
+
     /// Sanity regression: strictly-greater block_no still triggers a switch
     /// when full headers are present. (The existing strict-greater test uses
     /// `submit_block`; this twin confirms the Praos path agrees.)

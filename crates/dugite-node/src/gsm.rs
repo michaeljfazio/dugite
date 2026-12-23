@@ -32,9 +32,10 @@
 //!
 //! ## GDD (Genesis Density Disconnector)
 //!
-//! During Syncing state the GSM maintains a per-peer `DensityWindow` tracking
-//! how many blocks each peer's chain contains within the genesis window
-//! `(intersection_slot, intersection_slot + sgen]`.  On each GDD evaluation
+//! During Syncing state the GSM keeps each peer's candidate suffix beyond the
+//! LoE tip (`GddPeer` in `genesis_governor`). On each GDD evaluation
+//! `density_bounds` counts the blocks of each suffix within the genesis window
+//! of `sgen` slots after the LoE tip, and
 //! the 4-guard Haskell `densityDisconnect` algorithm is applied pairwise:
 //! a peer is disconnected when its density upper-bound is dominated by
 //! another peer's density lower-bound, subject to idling, signal, and
