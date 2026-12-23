@@ -194,8 +194,8 @@ fn a_panic_in_a_connection_task_ends_only_the_connection() {
             let mut peer = once_up(|| TcpStream::connect(target.n2n)).await;
             assert!(receive(&mut peer).await.is_err(), "still open");
             assert!(!panics.next_connection.load(Ordering::SeqCst));
-            // Its place is free just after the close, so an attempt or two may
-            // still find it taken.
+            // Its place is free just after the close. Until then the next peer
+            // waits in the listen queue.
             let hello = frame(HANDSHAKE, &proposal(&[(14, n2n_data(magic, false))]));
             let mut attempts = 0;
             let reply = loop {

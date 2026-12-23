@@ -3130,16 +3130,8 @@ impl ConnectionLifecycleManager {
             .fold((0, 0), |sum, n| (sum.0 + n.0, sum.1 + n.1))
     }
 
-    /// Number of currently-ESTABLISHED inbound connections (#865).
-    ///
-    /// The accept-side semaphore + ConnectionManager slot bound only concurrent
-    /// in-flight handshakes; they are released the instant a handshake completes.
-    /// This counts live registered inbound connections so the caller can enforce
-    /// a hard cap on established inbound connections (matching Haskell's
-    /// `AcceptedConnectionsLimit`, which holds for the whole connection lifetime)
-    /// — otherwise an attacker who completes handshakes from a botnet can hold an
-    /// unbounded number of live inbound connections (each a mux task + five
-    /// responder channels + keepalive) → memory / FD exhaustion.
+    /// Number of established connections that the peer opened.
+    #[cfg(test)]
     pub fn inbound_connection_count(&self) -> usize {
         self.connections
             .values()
@@ -3166,8 +3158,9 @@ impl ConnectionLifecycleManager {
     /// the caller then removes of the peer's state stays removed.
     fn take_connection(&mut self, cid: &ConnectionId) -> Option<PeerConnection> {
         self.peersharing_request_txs.remove(cid);
-        let conn = self.connections.remove(cid)?;
+        let mut conn = self.connections.remove(cid)?;
         conn.cancel_token().cancel();
+        conn.release_inbound_slot();
         Some(conn)
     }
 

@@ -1,0 +1,190 @@
+//! When the node-to-node server accepts the next connection.
+//!
+//! As ouroboros-network 2.1.1.0 (`Server/RateLimiting.hs`): before each accept, the
+//! number of inbound connections is compared with `AcceptedConnectionsLimit`. From
+//! the soft limit on, the accept is delayed. At the hard limit there is none until a
+//! connection has ended; new peers wait in the listen queue.
+//!
+//! A connection counts from the accept to its end (`UnnegotiatedState Inbound`,
+//! `InboundIdleState` and `InboundState`, `ConnectionManager/Core.hs` L259-269). While
+//! it is being closed it counts no more (`TerminatingState`).
+//!
+//! Not as there yet: a connection that we opened and the peer uses too counts there as
+//! well (`DuplexState`), and if that exceeds the limit, connections are pruned.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
+use tokio::time::Instant;
+use tracing::{debug, info, warn};
+
+use crate::config::AcceptedConnectionsLimit;
+
+/// The number of inbound connections.
+#[derive(Clone, Debug)]
+pub struct InboundConnections(Arc<watch::Sender<usize>>);
+
+/// One inbound connection, counted until this is dropped.
+#[derive(Debug)]
+pub struct InboundSlot(InboundConnections);
+
+/// `RateLimitDelay`.
+#[derive(Debug, PartialEq)]
+enum Decision {
+    Accept,
+    Delay(Duration),
+    /// Wait until there are fewer than the hard limit.
+    Wait,
+}
+
+/// `getRateLimitDecision` (L78-107).
+fn decide(connections: usize, limit: &AcceptedConnectionsLimit) -> Decision {
+    let (hard, soft) = (limit.hard_limit as usize, limit.soft_limit as usize);
+    if connections < soft.min(hard) {
+        Decision::Accept
+    } else if connections >= hard {
+        Decision::Wait
+    } else {
+        let share = (connections - soft) as f64 / (hard - soft).max(1) as f64;
+        Decision::Delay(max_delay(limit).mul_f64(share))
+    }
+}
+
+fn max_delay(limit: &AcceptedConnectionsLimit) -> Duration {
+    // Only to keep a senseless number in the config from a panic.
+    const YEAR: f64 = 365.0 * 86_400.0;
+    Duration::from_secs_f64(limit.delay.clamp(0.0, YEAR))
+}
+
+impl Default for InboundConnections {
+    fn default() -> Self {
+        Self(Arc::new(watch::Sender::new(0)))
+    }
+}
+
+impl InboundConnections {
+    /// Count a connection that has just been accepted.
+    pub fn slot(&self) -> InboundSlot {
+        self.0.send_modify(|n| *n += 1);
+        InboundSlot(self.clone())
+    }
+
+    /// Returns when the next connection may be accepted (`runConnectionRateLimits`,
+    /// L113-150).
+    pub async fn before_accept(&self, limit: &AcceptedConnectionsLimit) {
+        let mut count = self.0.subscribe();
+        let connections = *count.borrow_and_update();
+        match decide(connections, limit) {
+            Decision::Accept => {}
+            Decision::Delay(delay) => {
+                debug!(
+                    connections,
+                    delay_ms = delay.as_millis() as u64,
+                    "N2N server: over the soft limit, delaying the next accept"
+                );
+                tokio::time::sleep(delay).await;
+            }
+            Decision::Wait => {
+                warn!(
+                    connections,
+                    limit = limit.hard_limit,
+                    "N2N server: at the limit of inbound connections, accepting none until one ends"
+                );
+                let start = Instant::now();
+                // Fails only without a sender, and `self` is one.
+                let _ = count.wait_for(|n| *n < limit.hard_limit as usize).await;
+                // At least the full delay, so that a last place that is freed at once
+                // each time is not given away in a tight loop.
+                tokio::time::sleep(max_delay(limit).saturating_sub(start.elapsed())).await;
+                let connections = *count.borrow();
+                info!(
+                    connections,
+                    "N2N server: accepting inbound connections again"
+                );
+            }
+        }
+    }
+}
+
+impl Drop for InboundSlot {
+    fn drop(&mut self) {
+        self.0 .0.send_modify(|n| *n -= 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIMIT: AcceptedConnectionsLimit = AcceptedConnectionsLimit {
+        hard_limit: 512,
+        soft_limit: 384,
+        delay: 5.0,
+    };
+
+    #[test]
+    fn the_decision_is_that_of_cardano_node() {
+        assert_eq!(decide(383, &LIMIT), Decision::Accept);
+        assert_eq!(decide(384, &LIMIT), Decision::Delay(Duration::ZERO));
+        assert_eq!(
+            decide(448, &LIMIT),
+            Decision::Delay(Duration::from_millis(2500))
+        );
+        let Decision::Delay(last) = decide(511, &LIMIT) else {
+            panic!("511 is under the hard limit");
+        };
+        assert!((last.as_secs_f64() - 5.0 * 127.0 / 128.0).abs() < 1e-6);
+        assert_eq!(decide(512, &LIMIT), Decision::Wait);
+        assert_eq!(decide(600, &LIMIT), Decision::Wait);
+        // The two limits may be the same.
+        let same = AcceptedConnectionsLimit {
+            soft_limit: 512,
+            ..LIMIT
+        };
+        assert_eq!(decide(511, &same), Decision::Accept);
+        assert_eq!(decide(512, &same), Decision::Wait);
+        for delay in [-1.0, f64::MAX] {
+            decide(448, &AcceptedConnectionsLimit { delay, ..LIMIT });
+        }
+    }
+
+    /// How long the next accept waits, with nothing else happening.
+    async fn waits(inbound: &InboundConnections, limit: &AcceptedConnectionsLimit) -> Duration {
+        let start = Instant::now();
+        inbound.before_accept(limit).await;
+        start.elapsed()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn open_connections_delay_the_next_accept() {
+        let inbound = InboundConnections::default();
+        let mut slots: Vec<_> = (0..383).map(|_| inbound.slot()).collect();
+        assert_eq!(waits(&inbound, &LIMIT).await, Duration::ZERO);
+        slots.extend((383..448).map(|_| inbound.slot()));
+        let waited = waits(&inbound, &LIMIT).await;
+        assert!(
+            waited >= Duration::from_millis(2500) && waited < Duration::from_millis(2510),
+            "{waited:?}"
+        );
+        slots.truncate(100);
+        assert_eq!(waits(&inbound, &LIMIT).await, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn at_the_hard_limit_the_accept_waits_for_an_end_and_at_least_the_delay() {
+        let inbound = InboundConnections::default();
+        for (ends_after, expected) in [(60, 60), (1, 5)] {
+            let mut slots: Vec<_> = (0..512).map(|_| inbound.slot()).collect();
+            let waiting = tokio::spawn({
+                let inbound = inbound.clone();
+                async move { waits(&inbound, &LIMIT).await }
+            });
+            tokio::time::sleep(Duration::from_secs(ends_after)).await;
+            assert!(!waiting.is_finished(), "nothing has ended");
+            slots.pop();
+            let waited = waiting.await.unwrap();
+            assert_eq!(waited.as_secs(), expected, "ended after {ends_after} s");
+        }
+    }
+}

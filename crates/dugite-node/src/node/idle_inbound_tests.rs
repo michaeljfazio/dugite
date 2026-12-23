@@ -105,15 +105,17 @@ async fn ping(keepalive: &mut MuxChannel) {
     assert_eq!(recv(keepalive).await, PONG);
 }
 
-/// A silent peer holds the node's only inbound slot; it is closed, and an
-/// honest peer gets in. (The callers set a longer idle timeout, so that the
-/// slot is seen to be taken first on a loaded machine too.)
+/// A silent peer holds the node's only inbound slot. An honest peer waits in the
+/// listen queue, as with cardano-node, and gets in once the silent one is closed.
+/// (The callers set a longer idle timeout, so that the slot is seen to be taken
+/// first on a loaded machine too.)
 async fn silent_peer_frees_its_slot(addr: SocketAddr, magic: u64, initiator_only: bool) {
     let silent = connect(addr, magic, initiator_only).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let refused = connect(addr, magic, true).await;
+    let waiting = tokio::spawn(connect(addr, magic, true));
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(
-        open_for(&refused, Duration::from_secs(3)).await.is_some(),
+        !waiting.is_finished(),
         "the silent peer does not hold the only slot"
     );
     assert!(silent.is_alive(), "closed before the idle timeout");
@@ -121,7 +123,7 @@ async fn silent_peer_frees_its_slot(addr: SocketAddr, magic: u64, initiator_only
     let closed = open_for(&silent, CLOSE_LIMIT).await;
     assert!(closed.is_some(), "a silent peer keeps its slot");
 
-    let mut honest = connect(addr, magic, true).await;
+    let mut honest = waiting.await.unwrap();
     let mut keepalive = honest.keepalive_client_channel.take().unwrap();
     ping(&mut keepalive).await;
 }
