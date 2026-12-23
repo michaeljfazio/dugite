@@ -204,6 +204,21 @@ async fn the_dynamo_offers_no_jump_to_a_header_that_is_gone() {
     assert_eq!(next_jump(&csj), Some((slot + 2, *last.as_bytes())));
 }
 
+/// Before the dynamo's first message, a jump goes to the intersection (`Client.hs`
+/// L1154).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jump_before_the_first_header_goes_to_the_intersection() {
+    let mut us = Us::at(100);
+    in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
+    let csj = CsjRegistry::new(true, 1_000);
+    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    let mut peer = us.follow();
+    peer.offer().await;
+    peer.found(ours(90), ours(90)).await;
+    peer.requested().await;
+    assert_eq!(next_jump(&csj), Some((90, *hash(0, 90).as_bytes())));
+}
+
 /// An objector keeps its place across a new intersection too, until its server rolls
 /// back before the point that it disputes (`onRollBackward`, `Jumping.hs` L527-541).
 /// It is followed further either way.
@@ -591,6 +606,57 @@ async fn a_sparse_peer_whose_header_waits_is_disconnected_for_its_density() {
         .expect("our chain can follow the honest peer");
     assert!(actions.try_recv().is_err(), "the honest peer stays");
     governor.abort();
+}
+
+/// More than k blocks after the last jump, the dynamo's next header lies past the
+/// forecast range. It waits for our ledger, which goes at most k blocks past the chain
+/// that all peers share. So the jumper is asked right away to jump to the dynamo's last
+/// checked header (`rollForward`, `Client.hs` L1502), and our ledger can go on to there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_header_that_waits_has_the_jumpers_follow() {
+    const RANGE: u64 = 4 * K;
+    const LAST: u64 = 100 + 2 * K;
+    let mut us = Us::with_forecast_range(100, 0, (100, hash(0, 100)), RANGE);
+    in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
+    let csj = CsjRegistry::new(true, 2 * K);
+    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+    let mut dynamo = us.follow_from(100).await;
+    let its_addr = "192.0.2.18:3001".parse().unwrap();
+    let mut jumper = us.follow_at(its_addr);
+    jumper.offer().await;
+    jumper.found(ours(100), ours(100)).await;
+    assert_eq!(jumper.offer().await, [ours(100)]);
+    jumper.found(ours(100), ours(100)).await;
+    let last = dynamo.headers(100, LAST, hash(0, 100)).await;
+    let last = *last.as_bytes();
+    assert!(jumper.is_silent().await, "no jump is due");
+    let waits = dynamo
+        .header_in_slot(LAST + 1, LAST + RANGE, Some(last))
+        .await;
+
+    let point = Wire::Specific(LAST, last);
+    assert_eq!(jumper.offer().await, [point.clone()]);
+    jumper.found(point.clone(), point).await;
+    assert!(jumper.is_silent().await);
+    let from = (100, *hash(0, 100).as_bytes());
+    let peers: Vec<_> = us
+        .registry
+        .all()
+        .iter()
+        .map(|(addr, state)| (*addr, state.fragment_snapshot()))
+        .collect();
+    let shared = crate::genesis_governor::shared_candidate_prefix(Some(from), &peers);
+    assert_eq!(shared.prefix.last().map(|p| p.hash), Some(last));
+
+    // As far as our ledger could go without the jump, and as far as it can now.
+    ledger_moved_to(&us.lc, 100 + K);
+    assert!(dynamo.is_silent().await, "the header still waits");
+    ledger_moved_to(&us.lc, LAST);
+    dynamo.requested().await;
+    let its_head = us.candidate().head();
+    assert_eq!(its_head, FragAnchor::Point(LAST + RANGE, waits));
+    assert_eq!(csj.role_of(&peer_addr()), Some("dynamo"));
+    assert_eq!(csj.role_of(&its_addr), Some("jumper-happy"));
 }
 
 /// The headers of a chain that we follow too: the last k blocks and what is ahead of

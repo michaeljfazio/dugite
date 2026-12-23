@@ -5232,6 +5232,11 @@ pub(crate) async fn chainsync_client_task(
         }
     }
 
+    // Until the first header, a jump goes to the intersection (`Client.hs` L1154).
+    if let Some(ref csj) = csj {
+        csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
+    }
+
     let (intersection_slot, _) = slot_and_hash(&intersection);
     if let Err(e) = gsm_event_tx.try_send(crate::gsm::GsmEvent::PeerRegistered {
         addr: peer_addr,
@@ -5594,6 +5599,14 @@ pub(crate) async fn chainsync_client_task(
                         // client-side term of the gap. It corrects the conservative
                         // local-tip seed on the very first header of the session.
                         client_block_no = header_block_no;
+
+                        // Jumps come before the checks too, and go no further than the
+                        // headers that passed them (`rollForward`, `Client.hs`
+                        // L1502). While this header waits for our ledger, the ledger
+                        // waits for the other peers' chains to reach that point.
+                        if let Some(ref csj) = csj {
+                            csj.on_roll_forward(&peer_addr, (slot, hash));
+                        }
 
                         // Before the checks, one of which waits for our ledger: a
                         // peer whose next header is far ahead has no more blocks up
@@ -5968,14 +5981,10 @@ pub(crate) async fn chainsync_client_task(
                             block_no: header_block_no,
                         });
 
-                        // CSJ (dynamo): keep this peer's jump-info snapshot
-                        // current, then drive jumps when the cadence boundary
-                        // is crossed (Haskell updateJumpInfo + onRollForward,
-                        // BEFORE validation). No-op for non-dynamo roles and
-                        // when CSJ is disabled.
+                        // CSJ: the next jump can go up to this header
+                        // (`updateJumpInfoSTM`, `Client.hs` L1521).
                         if let Some(ref csj) = csj {
                             csj.update_jump_info(&peer_addr, peer_state.fragment_snapshot());
-                            csj.on_roll_forward(&peer_addr, (slot, hash));
                         }
 
                         // LoP: any message resumes the leak; a header that

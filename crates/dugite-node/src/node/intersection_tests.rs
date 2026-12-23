@@ -152,7 +152,7 @@ impl Us {
         self.follow_at(peer_addr())
     }
 
-    fn follow_at(&mut self, addr: SocketAddr) -> Peer {
+    pub(super) fn follow_at(&mut self, addr: SocketAddr) -> Peer {
         // Room for all pipelined requests (300): the test does not read them.
         let (egress_tx, egress) = mpsc::channel(1_000);
         let (ingress, ingress_rx) = mpsc::channel(64);
