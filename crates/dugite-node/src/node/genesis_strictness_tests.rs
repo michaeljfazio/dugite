@@ -484,7 +484,7 @@ async fn the_genesis_extra_entropy_enters_the_epoch_nonce_before_babbage_only() 
             ShelleyGenesis::load_with_hash(&dir.path().join("shelley-genesis.json")).unwrap();
         let params = super::query::genesis_config_snapshot(&genesis).protocol_params;
         let mut reply = Vec::new();
-        super::n2c_query::encoding::encode_shelley_pparams_v21(
+        super::n2c_query::encoding::encode_shelley_pparams(
             &mut minicbor::Encoder::new(&mut reply),
             &params,
         );

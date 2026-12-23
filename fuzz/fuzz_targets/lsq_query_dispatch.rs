@@ -1,13 +1,13 @@
 //! Fuzz target: `fuzz_lsq_query_dispatch_with_provider`
 //!
-//! Exercises the full `QueryHandler::handle_query_cbor_versioned` dispatch path,
+//! Exercises the full `QueryHandler::handle_query_cbor` dispatch path,
 //! which is the real parse tree for BlockQuery/QueryIfCurrent/Shelley tags. Unlike
 //! the existing `fuzz_n2c_query` target (which only fuzzes the outer frame and HFC
 //! helpers), this target:
 //!
-//!   - Feeds arbitrary CBOR directly into `handle_query_cbor_versioned`.
+//!   - Feeds arbitrary CBOR directly into `handle_query_cbor`.
 //!   - Uses a large mock `UtxoQueryProvider` (1000 entries) to exercise result-size
-//!     amplification paths (`GetUTxOWhole`, `GetStakeDistribution`).
+//!     amplification paths (`GetUTxOWhole`, `GetStakeDistribution2`).
 //!   - Verifies no panic and that `MAX_UTXO_QUERY_ENTRIES` cap is respected.
 //!   - Exercises all 39 Shelley tag paths plus QueryAnytime/QueryHardFork.
 //!
@@ -30,8 +30,6 @@ fuzz_target!(|data: &[u8]| {
     // Build a mock QueryHandler with a small UTxO provider (exercises C2 cap).
     // We use 10 entries (well below MAX_UTXO_QUERY_ENTRIES) so the provider is
     // always accepted, and test that dispatch doesn't panic on any CBOR shape.
-    //
-    // N2C versions 16-22 are the negotiated range — fuzz with version 16.
     use dugite_network::protocol::local_state_query::encoding::{
         encode_cbor_tag24, wrap_hfc_success,
     };

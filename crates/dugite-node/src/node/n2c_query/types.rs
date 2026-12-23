@@ -37,7 +37,6 @@ pub enum QueryResult {
     /// `GetCurrentPParams` (tag 3): the ledger's `PParams era`, written in the shape of the
     /// era that answers it (`EncCBOR (PParams era)` is `array(length (eraPParams @era))`).
     ProtocolParams(Box<ProtocolParamsSnapshot>, ShelleyBasedEra),
-    StakeDistribution(Vec<StakePoolSnapshot>),
     GovState(Box<GovStateSnapshot>),
     DRepState(Vec<DRepSnapshot>),
     /// `GetCommitteeMembersState` (tag 27).
@@ -61,29 +60,14 @@ pub enum QueryResult {
         treasury: u64,
         reserves: u64,
     },
-    /// Second field is N2C version for version-gated PParams encoding:
-    /// V16-V20: array(18) with flat ProtVer, V21+: array(17) with array(2) ProtVer.
-    GenesisConfig(Box<GenesisConfigSnapshot>, u16),
+    GenesisConfig(Box<GenesisConfigSnapshot>),
     /// NonMyopicMemberRewards: map from `Either Coin (Credential Staking)` -> pool rewards
     NonMyopicMemberRewards(Vec<NonMyopicRewardEntry>),
-    /// Empty proposed protocol parameter updates (Conway uses governance proposals)
-    ProposedPParamsUpdates,
     /// Constitution: anchor + optional guardrail script hash
     Constitution {
         url: String,
         data_hash: Vec<u8>,
         script_hash: Option<Vec<u8>>,
-    },
-    /// Pool distribution: Map<pool_hash, IndividualPoolStake> (tag 21).
-    ///
-    /// Carries `total_active_stake` separately because it is
-    /// `pdTotalActiveStake` — the whole `set` snapshot's total — and must NOT
-    /// be re-derived from `pools`, which may have been filtered down to a
-    /// single entry by the query argument. Deriving it from the filtered list
-    /// would make every filtered answer report σ = 1.
-    PoolDistr {
-        pools: Vec<PoolDistrEntry>,
-        total_active_stake: u64,
     },
     /// Stake delegation deposits: Map<Credential, Coin> (tag 22)
     StakeDelegDeposits(Vec<StakeDelegDepositEntry>),
@@ -274,8 +258,14 @@ pub enum QueryResult {
         /// Pool deposits: Map<pool_hash, Coin>
         deposits: Vec<(Vec<u8>, u64)>,
     },
-    /// GetStakeDistribution2 / GetPoolDistr2 (tags 36, 37): new PoolDistr format
+    /// GetPoolDistr2 (tag 36):
     /// array(2)[map{pool_hash -> array(3)[rational, lovelace, vrf_hash]}, total_active_stake]
+    ///
+    /// Carries `total_active_stake` separately because it is
+    /// `pdTotalActiveStake` — the whole `set` snapshot's total — and must NOT
+    /// be re-derived from `pools`, which may have been filtered down to a
+    /// single entry by the query argument. Deriving it from the filtered list
+    /// would make every filtered answer report σ = 1.
     PoolDistr2 {
         pools: Vec<PoolDistrEntry>,
         total_active_stake: u64,
@@ -1207,9 +1197,9 @@ pub struct PoolDistrEntry {
     pub delegator_count: u64,
 }
 
-/// Snapshot of a stake pool for query results (GetStakeDistribution).
+/// Snapshot of a stake pool for query results (GetStakeDistribution2).
 ///
-/// Wire format: Map<pool_hash(28), [tag(30)[num,den], vrf_hash(32)]>
+/// Wire format: Map<pool_hash(28), [tag(30)[num,den], lovelace, vrf_hash(32)]>
 #[derive(Debug, Clone)]
 pub struct StakePoolSnapshot {
     pub pool_id: Vec<u8>,
@@ -1218,7 +1208,7 @@ pub struct StakePoolSnapshot {
     /// Total CIRCULATING stake: `maxLovelaceSupply - reserves`.
     ///
     /// The denominator of `individualPoolStake` for `GetStakeDistribution2`
-    /// (tag 37) only — see #905, and [`PoolDistrEntry`] for why tags 21/36 use
+    /// (tag 37) only — see #905, and [`PoolDistrEntry`] for why tag 36 uses
     /// a different one. `pdTotalActiveStake` is carried by the `QueryResult`
     /// variant rather than repeated on every entry.
     pub total_circulation: u64,
@@ -1569,10 +1559,10 @@ pub struct NodeStateSnapshot {
     /// `GetStakePools` (tag 16) and `GetStakeDistribution2` (tag 37), both of
     /// which upstream computes from live state — `poolsByTotalStakeFraction`
     /// calls `currentSnapshot`, which is `snapShotFromInstantStake` over the
-    /// live instant stake. Do NOT use it for `GetPoolDistr(2)`; see
+    /// live instant stake. Do NOT use it for `GetPoolDistr2`; see
     /// `pool_distr` below and [`PoolDistrEntry`].
     pub stake_pools: Vec<StakePoolSnapshot>,
-    /// `PoolDistr` as `GetPoolDistr` (tag 21) / `GetPoolDistr2` (tag 36) must
+    /// `PoolDistr` as `GetPoolDistr2` (tag 36) must
     /// answer it: `calculatePoolDistr'` over the FROZEN `set` snapshot
     /// (`ssStakeSet`), not live state (#964).
     pub pool_distr: Vec<PoolDistrEntry>,

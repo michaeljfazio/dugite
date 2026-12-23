@@ -8,8 +8,8 @@
 //! - [`types`]      — All snapshot types (`NodeStateSnapshot`, `QueryResult`, etc.)
 //! - [`encoding`]   — CBOR encoding of `QueryResult` → bytes
 //! - [`governance`] — Governance query handlers (tags 23–28, 31–32, 39)
-//! - [`protocol`]   — Protocol param, genesis, reward handlers (tags 2–5, 8, 11–14, 29)
-//! - [`stake`]      — Stake/delegation/pool handlers (tags 10, 16–22, 30, 34–37)
+//! - [`protocol`]   — Protocol param, genesis, reward handlers (tags 2, 3, 8, 11–14, 29)
+//! - [`stake`]      — Stake/delegation/pool handlers (tags 10, 16–20, 22, 30, 34–37)
 //! - [`utxo`]       — UTxO query handlers (tags 6, 7, 15)
 
 pub(crate) mod encoding;
@@ -50,11 +50,8 @@ pub use encoding::encode_query_result;
 pub struct QueryHandler {
     state: Arc<NodeStateSnapshot>,
     utxo_provider: Option<Arc<dyn UtxoQueryProvider>>,
-    /// Negotiated N2C protocol version for the current query (set per-dispatch).
-    /// Used to gate deprecated queries. 0 = no gating (tests, internal use).
-    n2c_version: std::sync::atomic::AtomicU16,
     /// Highest major protocol version this node software supports. Returned by
-    /// the N2C `GetMaxMajorProtocolVersion` query (tag 38, V21+).
+    /// the N2C `GetMaxMajorProtocolVersion` query (tag 38).
     /// Plumbed from `NodeConfig::max_major_protocol_version()` so the response
     /// reflects the running configuration (PV11 by default, PV12 when
     /// `experimental_hard_forks_enabled` is set) rather than a stale constant.
@@ -77,7 +74,6 @@ impl QueryHandler {
         QueryHandler {
             state: Arc::new(NodeStateSnapshot::default()),
             utxo_provider: None,
-            n2c_version: std::sync::atomic::AtomicU16::new(0),
             max_major_prot_ver,
             chain_db: None,
         }
@@ -115,7 +111,7 @@ impl QueryHandler {
     /// This is how LocalStateQuery snapshot pinning (issue #867) is implemented:
     /// rather than threading an explicit `state: &NodeStateSnapshot` parameter
     /// through every internal dispatch method (~40 call sites across
-    /// `dispatch_query_with_version`, `handle_shelley_query`, and friends — all
+    /// `dispatch_query_inner`, `handle_shelley_query`, and friends — all
     /// of which are also exercised directly by unit tests in this module), we
     /// construct a throwaway `QueryHandler` whose `state` Arc points at the
     /// snapshot pinned at MsgAcquire time, and delegate to the SAME unmodified
@@ -125,9 +121,6 @@ impl QueryHandler {
         QueryHandler {
             state: pinned_state,
             utxo_provider: self.utxo_provider.clone(),
-            n2c_version: std::sync::atomic::AtomicU16::new(
-                self.n2c_version.load(std::sync::atomic::Ordering::Relaxed),
-            ),
             max_major_prot_ver: self.max_major_prot_ver,
             chain_db: self.chain_db.clone(),
         }
@@ -144,29 +137,8 @@ impl QueryHandler {
     /// The CBOR payload from MsgQuery is: [3, query]
     /// where query is a nested structure depending on the query type.
     /// For Shelley-based eras, it's typically: [era_tag, [query_tag, ...]]
-    /// Handle a CBOR-encoded query without version gating (backward compat).
     #[allow(dead_code)] // used in tests
     pub fn handle_query_cbor(&self, payload: &[u8]) -> QueryResult {
-        self.handle_query_cbor_versioned(payload, 0)
-    }
-
-    /// Handle a CBOR-encoded query with version gating.
-    ///
-    /// `negotiated_version` is the N2C protocol version negotiated during
-    /// handshake (16–22). Deprecated queries are rejected for newer versions:
-    /// - Tag 4 (GetProposedPParamsUpdates): deprecated at V20+ (era < 12)
-    /// - Tag 5 (GetStakeDistribution): deprecated at V21+ (use tag 37)
-    /// - Tag 21 (GetPoolDistr): deprecated at V21+ (use tag 36)
-    pub fn handle_query_cbor_versioned(
-        &self,
-        payload: &[u8],
-        negotiated_version: u16,
-    ) -> QueryResult {
-        // Store version for use by shelley query dispatch.
-        self.dispatch_query_versioned(payload, negotiated_version)
-    }
-
-    fn dispatch_query_versioned(&self, payload: &[u8], negotiated_version: u16) -> QueryResult {
         let mut decoder = minicbor::Decoder::new(payload);
 
         // Skip the message envelope [3, query]
@@ -180,19 +152,7 @@ impl QueryHandler {
             Err(e) => return QueryResult::Error(format!("Invalid query tag: {e}")),
         }
 
-        self.dispatch_query_with_version(&mut decoder, negotiated_version)
-    }
-
-    /// Version-aware query dispatch. Threads `negotiated_version` through to
-    /// `handle_shelley_query` for deprecated query gating.
-    fn dispatch_query_with_version(
-        &self,
-        decoder: &mut minicbor::Decoder<'_>,
-        negotiated_version: u16,
-    ) -> QueryResult {
-        self.n2c_version
-            .store(negotiated_version, std::sync::atomic::Ordering::Relaxed);
-        self.dispatch_query_inner(decoder, negotiated_version)
+        self.dispatch_query_inner(&mut decoder)
     }
 
     /// The top-level `Query` decoder.
@@ -211,11 +171,7 @@ impl QueryHandler {
     /// accept beyond these (`[0]` as `GetCurrentEra`, a bare `[tag]`, a bare
     /// integer, an indefinite array, a Shelley query without its `BlockQuery`
     /// wrapper) are refused.
-    fn dispatch_query_inner(
-        &self,
-        decoder: &mut minicbor::Decoder<'_>,
-        _negotiated_version: u16,
-    ) -> QueryResult {
+    fn dispatch_query_inner(&self, decoder: &mut minicbor::Decoder<'_>) -> QueryResult {
         let len = match decoder.array() {
             Ok(Some(len)) => len,
             Ok(None) => {
@@ -524,40 +480,6 @@ impl QueryHandler {
         query_tag: u32,
         decoder: &mut minicbor::Decoder<'_>,
     ) -> QueryResult {
-        // Version-gate deprecated queries per Haskell versionGate.
-        // When negotiated_version > 0 (real client), reject deprecated tags.
-        let version = self.n2c_version.load(std::sync::atomic::Ordering::Relaxed);
-        if version >= 20 && query_tag == 4 {
-            // GetProposedPParamsUpdates: deprecated at V20 (Conway governance replaces it)
-            debug!(
-                version,
-                "Rejecting deprecated GetProposedPParamsUpdates (tag 4) for N2C V{version}"
-            );
-            return QueryResult::Error(format!(
-                "GetProposedPParamsUpdates (tag 4) is deprecated for N2C version {version} (V20+). Use governance proposals instead."
-            ));
-        }
-        if version >= 21 && query_tag == 5 {
-            // GetStakeDistribution: deprecated at V21 (replaced by tag 37 GetStakeDistribution2)
-            debug!(
-                version,
-                "Rejecting deprecated GetStakeDistribution (tag 5) for N2C V{version}"
-            );
-            return QueryResult::Error(format!(
-                "GetStakeDistribution (tag 5) is deprecated for N2C version {version} (V21+). Use GetStakeDistribution2 (tag 37) instead."
-            ));
-        }
-        if version >= 21 && query_tag == 21 {
-            // GetPoolDistr: deprecated at V21 (replaced by tag 36 GetPoolDistr2)
-            debug!(
-                version,
-                "Rejecting deprecated GetPoolDistr (tag 21) for N2C V{version}"
-            );
-            return QueryResult::Error(format!(
-                "GetPoolDistr (tag 21) is deprecated for N2C version {version} (V21+). Use GetPoolDistr2 (tag 36) instead."
-            ));
-        }
-
         match query_tag {
             0 => {
                 // Tag 0: GetLedgerTip
@@ -580,18 +502,12 @@ impl QueryHandler {
             }
             2 => protocol::handle_non_myopic_rewards(&self.state, decoder),
             3 => protocol::handle_current_pparams(&self.state),
-            4 => protocol::handle_proposed_pparams_updates(),
-            5 => protocol::handle_stake_distribution(&self.state),
             6 => utxo::handle_utxo_by_address(&self.state, &self.utxo_provider, decoder),
             7 => utxo::handle_utxo_whole(&self.state, &self.utxo_provider),
             8 => protocol::handle_debug_epoch_state(&self.state),
             9 => self.handle_get_cbor(decoder),
             10 => stake::handle_filtered_delegations(&self.state, decoder),
-            // Tag 11: GetGenesisConfig — CompactGenesis with version-gated ProtVer encoding.
-            // V16-V20: array(18) with flat ProtocolVersion fields [major] [minor].
-            // V21+:    array(17) with ProtocolVersion as a single array(2) [major, minor].
-            // Pass the negotiated N2C version so encode_genesis_config selects the right layout.
-            11 => protocol::handle_genesis_config(&self.state, version),
+            11 => protocol::handle_genesis_config(&self.state),
             12 => protocol::handle_debug_new_epoch_state(&self.state),
             13 => protocol::handle_debug_chain_dep_state(&self.state),
             14 => protocol::handle_reward_provenance(&self.state),
@@ -601,7 +517,6 @@ impl QueryHandler {
             18 => stake::handle_reward_info_pools(&self.state),
             19 => stake::handle_pool_state(&self.state, decoder),
             20 => stake::handle_stake_snapshots(&self.state, decoder),
-            21 => stake::handle_pool_distr(&self.state, decoder),
             22 => stake::handle_stake_deleg_deposits(&self.state, decoder),
             23 => governance::handle_constitution(&self.state),
             24 => governance::handle_gov_state(&self.state),
@@ -649,21 +564,21 @@ impl QueryHandler {
                 }
             }
             35 => {
-                // Tag 35: QueryStakePoolDefaultVote (V20+)
+                // Tag 35: QueryStakePoolDefaultVote
                 stake::handle_pool_default_vote(&self.state, decoder)
             }
             36 => {
-                // Tag 36: GetPoolDistr2 (V21+) — new format with total active stake
+                // Tag 36: GetPoolDistr2
                 debug!("Query: GetPoolDistr2");
                 stake::handle_pool_distr2(&self.state, decoder)
             }
             37 => {
-                // Tag 37: GetStakeDistribution2 (V21+) — new PoolDistr format
+                // Tag 37: GetStakeDistribution2
                 debug!("Query: GetStakeDistribution2");
                 stake::handle_stake_distribution2(&self.state)
             }
             38 => {
-                // Tag 38: GetMaxMajorProtocolVersion (V21+)
+                // Tag 38: GetMaxMajorProtocolVersion
                 // Returns the highest major protocol version this node software
                 // supports. Sourced from NodeConfig::max_major_protocol_version()
                 // at QueryHandler construction time so the response tracks
@@ -675,7 +590,7 @@ impl QueryHandler {
                 QueryResult::MaxMajorProtocolVersion(self.max_major_prot_ver)
             }
             39 => {
-                // Tag 39: GetDRepDelegations (V23+)
+                // Tag 39: GetDRepDelegations
                 // Returns Map<Credential, DRep> for the requested stake credentials.
                 governance::handle_drep_delegations(&self.state, decoder)
             }
@@ -859,11 +774,10 @@ impl dugite_network::QueryHandler for QueryHandler {
         &self,
         acquired: &Self::Acquired,
         query_cbor: &[u8],
-        n2c_version: u16,
     ) -> Result<Vec<u8>, String> {
         let shadow = self.with_pinned_state(Arc::clone(acquired));
         let mut decoder = minicbor::Decoder::new(query_cbor);
-        let result = shadow.dispatch_query_with_version(&mut decoder, n2c_version);
+        let result = shadow.dispatch_query_inner(&mut decoder);
         match result {
             QueryResult::Error(msg) => Err(msg),
             _ => Ok(encoding::encode_query_result_payload(&result)),
@@ -1188,14 +1102,14 @@ mod tests {
             ..Default::default()
         });
 
-        match query(&handler, 5) {
-            QueryResult::StakeDistribution(pools) => {
+        match query(&handler, 37) {
+            QueryResult::StakeDistribution2 { pools, .. } => {
                 assert_eq!(pools.len(), 2);
                 assert_eq!(pools[0].pool_id, vec![0xaa; 28]);
                 assert_eq!(pools[0].stake, 1_000_000_000);
                 assert_eq!(pools[1].pool_id, vec![0xbb; 28]);
             }
-            other => panic!("Expected StakeDistribution, got {other:?}"),
+            other => panic!("Expected StakeDistribution2, got {other:?}"),
         }
     }
 
@@ -1554,7 +1468,7 @@ mod tests {
     #[test]
     fn test_query_handler_pool_distr() {
         let mut handler = QueryHandler::new(11);
-        // `GetPoolDistr` answers from the frozen `set` snapshot, not from
+        // `GetPoolDistr2` answers from the frozen `set` snapshot, not from
         // `stake_pools` (#964) — populating only the latter used to satisfy
         // this test while the query it names read a different field.
         handler.update_state(NodeStateSnapshot {
@@ -1576,9 +1490,9 @@ mod tests {
             ..Default::default()
         });
 
-        // Tag 21: GetPoolDistr
-        match query(&handler, 21) {
-            QueryResult::PoolDistr {
+        // Tag 36: GetPoolDistr2
+        match query(&handler, 36) {
+            QueryResult::PoolDistr2 {
                 pools,
                 total_active_stake,
             } => {
@@ -1587,7 +1501,7 @@ mod tests {
                 // whatever survived the filter.
                 assert_eq!(total_active_stake, 3_000_000_000);
             }
-            other => panic!("Expected PoolDistr, got {other:?}"),
+            other => panic!("Expected PoolDistr2, got {other:?}"),
         }
     }
 
@@ -1864,53 +1778,36 @@ mod tests {
         buf
     }
 
-    /// Verify that the negotiated N2C version is correctly threaded through to
-    /// the GenesisConfig result for version-gated CompactGenesis encoding.
+    /// `CompactGenesis` field 11 is `array(17)`, with the protocol version as one
+    /// `[major, minor]` at 14.
     #[test]
-    fn test_genesis_config_version_threaded_v16() {
-        let handler = QueryHandler::new(11);
-        let cbor = encode_genesis_config_query();
-        let result = handler.handle_query_cbor_versioned(&cbor, 16);
-        match result {
-            QueryResult::GenesisConfig(_, version) => {
-                assert_eq!(
-                    version, 16,
-                    "N2C V16 must be forwarded to GenesisConfig for legacy ProtVer encoding"
-                );
-            }
-            other => panic!("Expected GenesisConfig, got {other:?}"),
+    fn test_genesis_config_protocol_version_is_one_field() {
+        let mut handler = QueryHandler::new(11);
+        handler.update_state(NodeStateSnapshot {
+            protocol_params: ProtocolParamsSnapshot {
+                protocol_version_major: 9,
+                protocol_version_minor: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let result = handler.handle_query_cbor(&encode_genesis_config_query());
+        assert!(
+            matches!(result, QueryResult::GenesisConfig(_)),
+            "Expected GenesisConfig, got {result:?}"
+        );
+        let reply = encoding::strip_wrappers_for_test(&encode_query_result(&result));
+        let mut dec = minicbor::Decoder::new(&reply);
+        assert_eq!(dec.array().unwrap(), Some(15));
+        for _ in 0..11 {
+            dec.skip().unwrap();
         }
-    }
-
-    #[test]
-    fn test_genesis_config_version_threaded_v21() {
-        let handler = QueryHandler::new(11);
-        let cbor = encode_genesis_config_query();
-        let result = handler.handle_query_cbor_versioned(&cbor, 21);
-        match result {
-            QueryResult::GenesisConfig(_, version) => {
-                assert_eq!(
-                    version, 21,
-                    "N2C V21 must be forwarded to GenesisConfig for bundled ProtVer encoding"
-                );
-            }
-            other => panic!("Expected GenesisConfig, got {other:?}"),
+        assert_eq!(dec.array().unwrap(), Some(17));
+        for _ in 0..14 {
+            dec.skip().unwrap();
         }
-    }
-
-    /// Confirm that the unversioned path (used by tests and internal callers)
-    /// passes version 0, selecting the fallback (legacy) encoding.
-    #[test]
-    fn test_genesis_config_version_unversioned_uses_zero() {
-        let handler = QueryHandler::new(11);
-        let cbor = encode_genesis_config_query();
-        let result = handler.handle_query_cbor(&cbor);
-        match result {
-            QueryResult::GenesisConfig(_, version) => {
-                assert_eq!(version, 0, "unversioned query path must use version 0");
-            }
-            other => panic!("Expected GenesisConfig, got {other:?}"),
-        }
+        assert_eq!(dec.array().unwrap(), Some(2));
+        assert_eq!((dec.u64().unwrap(), dec.u64().unwrap()), (9, 1));
     }
 
     /// Test the new dugite_network::QueryHandler trait implementation

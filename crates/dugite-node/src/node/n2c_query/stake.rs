@@ -180,7 +180,7 @@ pub(crate) fn handle_pool_state(
     }
 }
 
-/// Handle GetStakeDistribution2 (tag 37) — new PoolDistr format.
+/// Handle GetStakeDistribution2 (tag 37).
 ///
 /// Returns: array(2)[pool_map, total_active_stake]
 /// Each pool entry: array(3)[stake_rational, compact_lovelace, vrf_hash]
@@ -199,7 +199,7 @@ pub(crate) fn handle_stake_distribution2(state: &NodeStateSnapshot) -> QueryResu
     }
 }
 
-/// Handle GetPoolDistr2 (tag 36) — filtered new PoolDistr format.
+/// Handle GetPoolDistr2 (tag 36).
 ///
 /// Argument: Maybe (tag(258) Set<KeyHash StakePool>)
 ///
@@ -248,8 +248,8 @@ pub(crate) fn handle_pool_distr2(
 /// Argument: tag(258) Set<KeyHash StakePool>
 /// Returns: Map<pool_hash(28), Coin> — SPO voting power per pool (lovelace).
 ///
-/// NOTE: This is NOT the same as GetStakeDistribution (tag 5) which uses
-/// IndividualPoolStake (rational + VRF hash). GetSPOStakeDistr returns a plain
+/// NOTE: This is NOT the same as GetStakeDistribution2 (tag 37) which uses
+/// IndividualPoolStake (rational, stake, VRF hash). GetSPOStakeDistr returns a plain
 /// map from pool key hash to absolute stake in lovelace: the stake RATIFY counts,
 /// frozen in the DRep pulser with the proposal deposits in it
 /// (cardano-ledger 8af7a3a915, `Api/State/Query.hs` L288-299):
@@ -368,49 +368,6 @@ pub(crate) fn handle_stake_snapshots(
 /// The major protocol version from which `GetStakeSnapshots` answers only pools with stake
 /// (`version < natVersion @11` in `queryStakeSnapshots`).
 const STAKE_SNAPSHOTS_ONLY_WITH_STAKE_PV: u64 = 11;
-
-/// Handle GetPoolDistr (tag 21) -- returns pool stake distribution.
-///
-/// Argument: `Maybe (Set (KeyHash StakePool))`. Upstream answers this one by
-/// delegating straight to `GetPoolDistr2` with the same argument
-/// (`fromLedgerPoolDistr $ answerPureBlockQuery cfg (GetPoolDistr2 mPoolIds)`),
-/// whose filter is `maybe (const True) (flip Set.member) mPoolIds` — so an
-/// empty `Just` selects nothing.
-pub(crate) fn handle_pool_distr(
-    state: &NodeStateSnapshot,
-    decoder: &mut minicbor::Decoder<'_>,
-) -> QueryResult {
-    debug!("Query: GetPoolDistr");
-    let filter_pools = match filter_arg(
-        decoder,
-        "GetPoolDistr",
-        SetArgShape::Optional,
-        OnEmptySet::NoItems,
-        read_pool_id,
-    ) {
-        Ok(f) => f,
-        Err(e) => return *e,
-    };
-    // `pdTotalActiveStake` is global — the whole `set` snapshot's total — and
-    // stays so under a filter, exactly as the tag-36 arm does.
-    let total_active_stake = state.pool_distr_total_active_stake.max(1);
-    match filter_pools {
-        None => QueryResult::PoolDistr {
-            pools: state.pool_distr.clone(),
-            total_active_stake,
-        },
-        Some(ids) => {
-            let filtered =
-                restrict_keys(&state.pool_distr, ids.iter().map(|id| id.as_slice()), |p| {
-                    p.pool_id.as_slice()
-                });
-            QueryResult::PoolDistr {
-                pools: filtered,
-                total_active_stake,
-            }
-        }
-    }
-}
 
 /// Handle GetStakeDelegDeposits (tag 22).
 ///
@@ -677,7 +634,7 @@ mod tests {
                 },
             ],
             total_active_stake,
-            // `GetPoolDistr(2)` answers from the frozen `set` snapshot, not
+            // `GetPoolDistr2` answers from the frozen `set` snapshot, not
             // from `stake_pools` (#964). The fixture mirrors the live pools so
             // the filter tests still read naturally, but through the field the
             // handlers actually use.
@@ -1317,30 +1274,6 @@ mod tests {
         );
     }
 
-    /// Tag 21 is upstream-defined as tag 36's answer in the older wire shape
-    /// (`fromLedgerPoolDistr $ answerPureBlockQuery cfg (GetPoolDistr2 …)`), so
-    /// the two must agree on σ. They did not: the tag-21 encoder divided by
-    /// active stake and tag 36 by circulation, and tag 36 is the only one a
-    /// V21+ client can reach.
-    #[test]
-    fn test_pool_distr_and_pool_distr2_agree_on_sigma() {
-        use crate::node::n2c_query::encoding::encode_query_result;
-
-        let state = make_state_with_pools();
-
-        let cbor = make_nothing_filter_cbor();
-        let mut d1 = minicbor::Decoder::new(&cbor);
-        let legacy = encode_query_result(&handle_pool_distr(&state, &mut d1));
-        let mut d2 = minicbor::Decoder::new(&cbor);
-        let current = encode_query_result(&handle_pool_distr2(&state, &mut d2));
-
-        assert_eq!(
-            first_pool_distr_ratio_legacy(&legacy),
-            first_pool_distr_ratio(&current),
-            "tag 21 and tag 36 must report the same σ for the same pool"
-        );
-    }
-
     /// Skip the MsgResult/HFC wrappers and read the first pool's `tag(30)`
     /// rational out of a tag-36/37 response (`array(2)[map, total]`, each entry
     /// `array(3)[ratio, stake, vrf]`).
@@ -1351,18 +1284,6 @@ mod tests {
         dec.map().unwrap();
         dec.bytes().unwrap(); // pool id
         dec.array().unwrap(); // array(3)
-        dec.tag().unwrap();
-        dec.array().unwrap();
-        (dec.u64().unwrap(), dec.u64().unwrap())
-    }
-
-    /// Same for the tag-21 shape (`map`, each entry `array(2)[ratio, vrf]`).
-    fn first_pool_distr_ratio_legacy(encoded: &[u8]) -> (u64, u64) {
-        let inner = crate::node::n2c_query::encoding::strip_wrappers_for_test(encoded);
-        let mut dec = minicbor::Decoder::new(&inner);
-        dec.map().unwrap();
-        dec.bytes().unwrap();
-        dec.array().unwrap(); // array(2)
         dec.tag().unwrap();
         dec.array().unwrap();
         (dec.u64().unwrap(), dec.u64().unwrap())
@@ -1455,7 +1376,7 @@ mod tests {
         assert_eq!(ids(handle_pool_state(&state, &mut db)), vec![vec![2u8; 28]]);
     }
 
-    /// Every one of the four `Maybe`-carrying tags takes the same wrapper.
+    /// A `Maybe`-carrying tag takes the wrapper.
     #[test]
     fn test_all_optional_arg_queries_accept_the_maybe_wrapper() {
         let state = make_state_with_pools();
@@ -1463,21 +1384,11 @@ mod tests {
         let nothing = make_nothing_filter_cbor();
 
         let mut d = minicbor::Decoder::new(&just_one);
-        match handle_pool_distr(&state, &mut d) {
-            QueryResult::PoolDistr { pools: p, .. } => assert_eq!(p.len(), 1),
-            other => panic!("tag 21: {other:?}"),
-        }
-        let mut d = minicbor::Decoder::new(&just_one);
         match handle_pool_distr2(&state, &mut d) {
             QueryResult::PoolDistr2 { pools, .. } => assert_eq!(pools.len(), 1),
             other => panic!("tag 36: {other:?}"),
         }
 
-        let mut d = minicbor::Decoder::new(&nothing);
-        match handle_pool_distr(&state, &mut d) {
-            QueryResult::PoolDistr { pools: p, .. } => assert_eq!(p.len(), 2),
-            other => panic!("tag 21 Nothing: {other:?}"),
-        }
         let mut d = minicbor::Decoder::new(&nothing);
         match handle_pool_distr2(&state, &mut d) {
             QueryResult::PoolDistr2 { pools, .. } => assert_eq!(pools.len(), 2),
@@ -1558,7 +1469,7 @@ mod tests {
         enc.bytes(&[1u8; 28]).unwrap();
         let mut dec = minicbor::Decoder::new(&cbor);
         assert!(matches!(
-            handle_pool_distr(&state, &mut dec),
+            handle_pool_distr2(&state, &mut dec),
             QueryResult::Error(_)
         ));
 
@@ -1933,35 +1844,6 @@ mod tests {
                 QueryResult::StakeSnapshots(ss) => assert_eq!(ss.pools.len(), 1, "{which}"),
                 other => panic!("Expected StakeSnapshots, got {other:?}"),
             }
-        }
-    }
-
-    // ─── GetPoolDistr (tag 21) ──────────────────────────────────────────
-
-    #[test]
-    fn test_pool_distr_no_filter() {
-        let state = make_state_with_pools();
-        let cbor = make_nothing_filter_cbor();
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let result = handle_pool_distr(&state, &mut dec);
-        match result {
-            QueryResult::PoolDistr { pools, .. } => assert_eq!(pools.len(), 2),
-            _ => panic!("Expected PoolDistr"),
-        }
-    }
-
-    #[test]
-    fn test_pool_distr_filtered() {
-        let state = make_state_with_pools();
-        let cbor = make_pool_filter_cbor(&[2u8; 28]);
-        let mut dec = minicbor::Decoder::new(&cbor);
-        let result = handle_pool_distr(&state, &mut dec);
-        match result {
-            QueryResult::PoolDistr { pools, .. } => {
-                assert_eq!(pools.len(), 1);
-                assert_eq!(pools[0].pool_id, vec![2u8; 28]);
-            }
-            _ => panic!("Expected PoolDistr"),
         }
     }
 
