@@ -53,9 +53,10 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "dugite-cli/src/commands/script_file.rs",
-        2,
-        "the import, and the leaves of a script that the CLI parsed from JSON; a script from a \
-         text envelope keeps its bytes",
+        3,
+        "the import; the writer of a script that the CLI parsed from JSON; and the check that a \
+         SimpleScript envelope is encoded as the ledger encodes it, whose re-encode is only \
+         compared with the file's bytes: the file's bytes are what is kept and hashed",
     ),
 ];
 

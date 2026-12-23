@@ -27,6 +27,14 @@
 //! output #0 carries the `atLeast` timelock as its reference script, output #1
 //! is locked by that script. The outputs are produced by `decode_transaction`
 //! on the producing tx, exactly as block application stores them.
+//!
+//! The real scripts write their long list with an end mark, as dugite's
+//! encoder does too, so a re-encode of them has the same bytes and cannot show
+//! the defect. The tests therefore store one change to them: the same script
+//! with the list's length written out (`98 n`), which the ledger's decoder
+//! accepts and dugite's encoder never writes for more than 23 scripts. Output
+//! #1 is locked by that script's hash. The spending tx and its signatures are
+//! the real ones, and the script is as long as the real one.
 
 use dugite_ledger::utxo::UtxoSet;
 use dugite_ledger::utxo_store::UtxoStore;
@@ -81,8 +89,8 @@ struct Case {
     spending_hash: &'static str,
     /// Slot of the block that contains the spending tx.
     spending_slot: u64,
-    /// The script hash: the payment credential of output #1, and the hash
-    /// Koios reports for output #0's reference script.
+    /// The script hash on preprod: the payment credential of output #1, and
+    /// the hash Koios reports for output #0's reference script.
     script_hash: &'static str,
 }
 
@@ -117,8 +125,58 @@ fn decode(name: &str, expected_hash: &str) -> Transaction {
     tx
 }
 
-/// The two stored UTxOs the spending tx needs, keyed as the ledger keys them.
+/// The two stored UTxOs the spending tx needs, with the reference script
+/// written with its list's length (see the module docs) and output #1 locked
+/// by that script's hash.
 fn produced_utxos(case: &Case) -> Vec<(TransactionInput, TransactionOutput)> {
+    let mut utxos = real_utxos(case);
+    let script = with_list_length(&utxos[0].1);
+    let hash = native_hash_hex(&script);
+    utxos[0].1 = output_with_native_ref(&utxos[0].1, &script);
+
+    let mut locked = utxos[1].1.raw_cbor.clone().expect("decoded output");
+    let old = hex::decode(case.script_hash).unwrap();
+    let at: Vec<usize> = (0..=locked.len() - old.len())
+        .filter(|&i| locked[i..i + old.len()] == old[..])
+        .collect();
+    assert_eq!(
+        at.len(),
+        1,
+        "output #1 names the script once, in its address"
+    );
+    locked[at[0]..at[0] + old.len()].copy_from_slice(&hex::decode(hash).unwrap());
+    utxos[1].1 = dugite_serialization::decode_transaction_output(CONWAY_ERA_ID, &locked)
+        .expect("a valid Conway output");
+    utxos
+}
+
+/// The real reference script of `out` with the length of its top list written
+/// (`98 n ..`) where preprod's has the end mark (`9f .. ff`): the same script
+/// and the same number of bytes. One preprod script is an `atLeast` of 160
+/// keys, the other an `all` of 24 `atLeast`s.
+fn with_list_length(out: &TransactionOutput) -> Vec<u8> {
+    let count = match native_ref(out) {
+        NativeScript::ScriptNOfK(_, scripts) | NativeScript::ScriptAll(scripts) => scripts.len(),
+        other => panic!("expected a list of scripts, got {other:?}"),
+    };
+    assert!((24..=255).contains(&count), "{count} scripts");
+    let mut script = original_script_bytes(out);
+    let start = script
+        .iter()
+        .position(|&b| b == 0x9f)
+        .expect("an end-marked list");
+    assert!(start <= 4 && script.pop() == Some(0xff), "not the top list");
+    script.splice(start..=start, [0x98, count as u8]);
+    script
+}
+
+/// The hash of the script that [`produced_utxos`] stores.
+fn stored_script_hash(case: &Case) -> String {
+    native_hash_hex(&original_script_bytes(&produced_utxos(case)[0].1))
+}
+
+/// The two outputs as the producing tx has them.
+fn real_utxos(case: &Case) -> Vec<(TransactionInput, TransactionOutput)> {
     let producing = decode(case.producing_file, case.producing_hash);
     (0..2u32)
         .map(|index| {
@@ -261,20 +319,34 @@ fn txinfo_reference_script_hash(out: &TransactionOutput) -> String {
 }
 
 /// The fixtures exercise the defect: output #0's reference script hashes to
-/// the script credential only over its ORIGINAL bytes, never over a
+/// output #1's credential only over its ORIGINAL bytes, never over a
 /// re-encode. Without this, the tests below could pass on a script whose
 /// re-encode happens to be byte-identical.
 #[test]
 fn fixtures_carry_a_script_whose_reencode_hashes_differently() {
     for case in CASES {
+        // Preprod's own bytes: dugite's encoder writes them as they are.
+        let real = real_utxos(case);
+        let preprod = original_script_bytes(&real[0].1);
+        assert_eq!(native_hash_hex(&preprod), case.script_hash);
+        assert_eq!(
+            dugite_serialization::encode_native_script(native_ref(&real[0].1)),
+            preprod
+        );
+
         let utxos = produced_utxos(case);
         let (_, ref_out) = &utxos[0];
+        assert_eq!(
+            native_ref(ref_out),
+            native_ref(&real[0].1),
+            "the same script"
+        );
         let original = original_script_bytes(ref_out);
-        assert_eq!(native_hash_hex(&original), case.script_hash);
+        assert_eq!(original.len(), preprod.len(), "and as long");
         let reencoded = dugite_serialization::encode_native_script(native_ref(ref_out));
         assert_ne!(
             native_hash_hex(&reencoded),
-            case.script_hash,
+            native_hash_hex(&original),
             "the re-encode must differ, or this fixture cannot detect the defect"
         );
     }
@@ -287,6 +359,7 @@ fn fixtures_carry_a_script_whose_reencode_hashes_differently() {
 #[test]
 fn decoded_outputs_are_accepted_and_stripped_outputs_are_not() {
     for case in CASES {
+        assert_accepted(case, &in_memory(&real_utxos(case)), "preprod's outputs");
         let utxos = produced_utxos(case);
         assert_accepted(case, &in_memory(&utxos), "decoder");
 
@@ -405,7 +478,7 @@ fn stored_reference_native_script_is_evaluated_by_its_original_hash() {
                 .collect();
             assert_eq!(
                 native,
-                vec![&vec![case.script_hash.to_string()]],
+                vec![&vec![stored_script_hash(case)]],
                 "{path}: the stored script must be evaluated under its original hash: {errors:?}"
             );
             assert!(
@@ -437,7 +510,7 @@ fn txinfo_reference_script_hash_is_the_script_hash_on_every_path() {
         for (path, out) in paths {
             assert_eq!(
                 txinfo_reference_script_hash(&out),
-                case.script_hash,
+                stored_script_hash(case),
                 "TxInfo referenceScript of {}#0 via {path}",
                 case.producing_hash
             );
@@ -484,7 +557,7 @@ fn output_with_native_ref(like: &TransactionOutput, script_cbor: &[u8]) -> Trans
 /// its re-encode, so dugite would accept (or forge) a tx whose fee Haskell
 /// rejects.
 ///
-/// The real fixture scripts are as long as their re-encodes (only their
+/// The stored fixture scripts are as long as their re-encodes (only their
 /// bytes differ), so this test puts a synthetic non-canonical script in the
 /// reference input of the real spending tx. The tx then also fails for a
 /// missing script witness; the test reads only the `FeeTooSmall` minimum.

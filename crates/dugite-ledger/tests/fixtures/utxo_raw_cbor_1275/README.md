@@ -19,11 +19,13 @@ The inputs and reference inputs below come from Koios `tx_info` with
 | `tx_1af1e563.hex` | `1af1e563f9e574ecd52a59daf929ea8c777fa70fdd53ed470b270e42550e67d9` | 5,184,809 (133,901,363) | producing: output #0 carries reference timelock `a69b61fe…b454`; output #1 is locked by it |
 | `tx_28afe751.hex` | `28afe751287e7f5ee7df73545027960ea0cb1687d07a64937550f0fdac1c0b83` | 5,184,810 (133,901,388) | spending: input `1af1e563…#1`, reference input `1af1e563…#0` |
 
-Both scripts are large `atLeast` multisig timelocks written with
-indefinite-length arrays. `blake2b_224(0x00 || original bytes)` equals the
-script hash Koios reports and the payment credential of output #1; the same
-hash over dugite's canonical re-encode does not. The test asserts both, so a
-fixture whose re-encode happened to match could not pass it.
+Both scripts are large multisig timelocks (an `atLeast` of 160 keys, and an
+`all` of 24 `atLeast`s) whose top list is written with an indefinite length. `blake2b_224(0x00 || original bytes)` equals the
+script hash Koios reports and the payment credential of output #1. dugite's
+encoder writes a list of more than 23 scripts the same way, so the test stores
+the same script with the list's length written (`98 n`, the same number of
+bytes) and locks output #1 with its hash: a re-encode of that hashes
+differently, which the test asserts.
 
 The stored UTxOs are not separate fixtures: the test decodes the producing tx
 with `decode_transaction` and takes outputs #0 and #1, exactly the values
