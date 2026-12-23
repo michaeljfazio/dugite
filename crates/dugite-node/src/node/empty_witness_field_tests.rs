@@ -161,16 +161,17 @@ pub(super) async fn offer_n2n(f: &Fixture, id: Hash32, bytes: &[u8]) -> Result<(
         size_in_bytes: bytes.len() as u32 + 8,
     };
     let body = (CONWAY as u8, *id.as_bytes(), bytes.to_vec());
+    // The server asks for more ids right behind the tx, so the answer to the tx is the request
+    // after the one that the empty `MsgReplyTxIds` answers.
     for msg in [
         TxSubmissionMessage::MsgInit,
         TxSubmissionMessage::MsgReplyTxIds(vec![announced]),
         reply_txs(body),
+        TxSubmissionMessage::MsgReplyTxIds(vec![]),
     ] {
-        let last = matches!(msg, TxSubmissionMessage::MsgReplyTxs(_));
-        ingress
-            .send(Bytes::from(encode_message(&msg)))
-            .await
-            .expect("the server is listening");
+        let last = matches!(&msg, TxSubmissionMessage::MsgReplyTxIds(ids) if ids.is_empty());
+        let sent = ingress.send(Bytes::from(encode_message(&msg))).await;
+        assert!(last || sent.is_ok(), "the server is listening");
         let answer = tokio::time::timeout(Duration::from_secs(20), egress.recv())
             .await
             .expect("the server answers or ends");

@@ -200,7 +200,7 @@ per-protocol sections below give the upstream number.
 | ChainSync max intersect points | 100 | `protocol/chainsync/mod.rs` |
 | BlockFetch batch | 2000 blocks per range; 2 500 000 B per `MsgBlock`; range span ≤ 432 000 slots | `protocol/blockfetch/` |
 | BlockFetch in-flight ranges | 100 per peer | `protocol/blockfetch/decision.rs` |
-| TxSubmission2 | 10 txids per request, `maxUnacked` 100, 1000 in-flight txids | `protocol/txsubmission/server.rs` |
+| TxSubmission2 | at most 3 txids and 2 txs per request, 10 unacknowledged txids | `protocol/txsubmission/server.rs` |
 | KeepAlive | a random `u16` cookie for each ping; ping every 10 s; the first ping not answered within 60 s closes the connection; server accepts at most 144 000 pings/session | `protocol/keepalive/` |
 | PeerSharing | requests **8** peers per round, max **2** requests in flight globally; decode cap 255 addresses; non-routable addresses (RFC1918, CGNAT 100.64/10, loopback, link-local, IPv6 ULA) filtered on both sides | `protocol/peersharing/`, `node/connection_lifecycle.rs` |
 | Mux SDU payload read timeout | 30 s after a header arrives (header wait is deliberately unbounded) | `mux/ingress.rs` |
@@ -712,7 +712,7 @@ Source: `ouroboros-network/ouroboros-network/protocols/lib/Ouroboros/Network/Pro
 |-------------------------|-------|
 | `maxTxIdsToRequest`     | 3     |
 | `maxTxToRequest`        | 2     |
-| `maxUnacknowledgedTxIds`| 100   |
+| `maxUnacknowledgedTxIds`| 10    |
 | `txSubmissionInitDelay` | 60 s  |
 
 The 60-second init delay is applied via `threadDelay` before the V1 server makes
@@ -723,8 +723,8 @@ during initial chain sync.
 
 | Parameter                    | Value           |
 |------------------------------|-----------------|
-| `maxNumTxIdsToRequest`       | 12              |
-| `maxUnacknowledgedTxIds`     | 100             |
+| `maxNumTxIdsToRequest`       | 6               |
+| `maxUnacknowledgedTxIds`     | 10              |
 | `txsSizeInflightPerPeer`     | 6 × 65540 bytes |
 | `txInflightMultiplicity`     | 2               |
 | Decision loop delay          | 5 ms            |
