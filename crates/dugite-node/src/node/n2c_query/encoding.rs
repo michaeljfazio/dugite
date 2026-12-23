@@ -156,6 +156,17 @@ pub fn encode_query_result_payload(result: &QueryResult) -> Vec<u8> {
     buf
 }
 
+/// A `Point`: `[slot, hash]`, or `[]` for the origin, whose `hash` is empty.
+fn encode_tip_point(enc: &mut minicbor::Encoder<&mut Vec<u8>>, slot: u64, hash: &[u8]) {
+    if hash.is_empty() {
+        enc.array(0).ok();
+    } else {
+        enc.array(2).ok();
+        enc.u64(slot).ok();
+        enc.bytes(hash).ok();
+    }
+}
+
 /// Encode just the query result value (no MsgResult wrapper, no HFC wrapper).
 ///
 /// Used by `encode_query_result` for normal encoding and by `WrappedCbor` for
@@ -170,7 +181,7 @@ pub(crate) fn encode_query_result_value(
         }
         QueryResult::LedgerTip { slot, hash } => {
             // GetLedgerTip (Shelley BlockQuery tag 0) result is a bare Point:
-            //   [slot, hash]
+            //   [slot, hash], or [] at the origin
             //
             // This matches cardano-node 10.6.2 wire (captured 43-byte payload,
             // see issue #407):
@@ -179,9 +190,7 @@ pub(crate) fn encode_query_result_value(
             // The outer `array(1)` HFC EitherMismatch success wrapper is added
             // by `encode_query_result` because `LedgerTip` is not in the
             // top-level-query exclusion list.
-            enc.array(2).ok();
-            enc.u64(*slot).ok();
-            enc.bytes(hash).ok();
+            encode_tip_point(enc, *slot, hash);
         }
         QueryResult::CurrentEra(era) => {
             enc.u32(*era).ok();
@@ -208,14 +217,7 @@ pub(crate) fn encode_query_result_value(
             }
         }
         QueryResult::ChainPoint { slot, hash } => {
-            // Point encoding: [] for Origin, [slot, hash] for Specific
-            if hash.is_empty() {
-                enc.array(0).ok();
-            } else {
-                enc.array(2).ok();
-                enc.u64(*slot).ok();
-                enc.bytes(hash).ok();
-            }
+            encode_tip_point(enc, *slot, hash);
         }
         QueryResult::ProtocolParams(pp, era) => {
             encode_era_pparams(enc, *era, pp);

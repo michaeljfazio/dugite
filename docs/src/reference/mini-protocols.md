@@ -78,8 +78,8 @@ A `Tip` is the chain tip as seen by the server. It is a `(Point, BlockNo)` pair.
 
 ```
 ; N2N ChainSync / N2C LocalChainSync
-tip = [slot_no, header_hash, block_no]   ; At(pt, blockno)
-    / [0]                                ; TipGenesis (Origin point, blockno=0)
+tip = [[slot_no, header_hash], block_no]   ; Tip slot hash blockno
+    / [[], 0]                              ; TipGenesis (Origin point, block number 0)
 
 block_no = uint   ; word64
 ```

@@ -2,7 +2,7 @@
 //!
 //! All encoding matches the Haskell cardano-node EncCBOR/DecCBOR instances.
 //! - Point = `[]` for Origin, `[slot, hash]` for Specific.
-//! - Tip = `[[slot, hash], block_number]`.
+//! - Tip = `[Point, block_number]`.
 //!
 //! Also provides [`try_decode_cbor_boundary`] for detecting complete CBOR values
 //! in byte buffers, used by the multiplexer for message boundary detection.
@@ -64,24 +64,34 @@ pub fn decode_point(dec: &mut Decoder<'_>) -> Result<Point, minicbor::decode::Er
     }
 }
 
-/// Encode a chain tip as CBOR: `[[slot, hash], block_number]`.
+/// Encode a chain tip as CBOR: `[[slot, hash], block_number]`, or `[[], 0]` without a block.
 ///
-/// Matches the Haskell `Tip` encoding where the point is nested as a sub-array.
+/// `encodeTip` (ouroboros-network `Block.hs`) writes the point with `encodePoint` and block
+/// number 0 for `TipGenesis`. Slot 0 with the zero hash is the origin
+/// ([`denotes_origin`](dugite_primitives::block::Point::denotes_origin)); a block at slot 0
+/// has a hash.
 /// Encoding to a `Vec<u8>` is infallible — unwrap is safe here.
 pub fn encode_tip(enc: &mut Encoder<&mut Vec<u8>>, slot: u64, hash: &[u8; 32], block_number: u64) {
     // Outer array: [point, block_number]
     enc.array(2).expect("infallible");
-    // Inner point array: [slot, hash]
-    enc.array(2).expect("infallible");
-    enc.u64(slot).expect("infallible");
-    enc.bytes(hash).expect("infallible");
+    let at = dugite_primitives::block::Point::Specific(
+        dugite_primitives::time::SlotNo(slot),
+        dugite_primitives::hash::Hash32::from_bytes(*hash),
+    );
+    let point = if at.denotes_origin() {
+        Point::Origin
+    } else {
+        Point::Specific(slot, *hash)
+    };
+    encode_point(enc, &point);
     // Block number follows the point
     enc.u64(block_number).expect("infallible");
 }
 
 /// Decode a chain tip from CBOR. Returns `(slot, hash, block_number)`.
 ///
-/// Expects the Haskell `Tip` encoding: `[[slot, hash_bytes], block_number]`.
+/// Expects the Haskell `Tip` encoding: `[[slot, hash_bytes], block_number]`, or `[[], 0]` for
+/// the origin, which is slot 0 and the zero hash here.
 pub fn decode_tip(dec: &mut Decoder<'_>) -> Result<(u64, [u8; 32], u64), minicbor::decode::Error> {
     // Outer array: [point, block_number]
     dec.array()?;
@@ -293,6 +303,20 @@ mod tests {
         assert_eq!(slot, 100);
         assert_eq!(h, hash);
         assert_eq!(bn, 50);
+    }
+
+    /// The point tells the origin from a block at slot 0 with number 0.
+    #[test]
+    fn the_tip_without_a_block_is_the_origin() {
+        let mut block_0 = vec![0x82, 0x82, 0x00, 0x58, 0x20];
+        block_0.extend([0xCD; 32]);
+        block_0.push(0x00);
+        for (hash, wire) in [([0; 32], vec![0x82, 0x80, 0x00]), ([0xCD; 32], block_0)] {
+            let mut buf = Vec::new();
+            encode_tip(&mut Encoder::new(&mut buf), 0, &hash, 0);
+            assert_eq!(buf, wire);
+            assert_eq!(decode_tip(&mut Decoder::new(&wire)).unwrap(), (0, hash, 0));
+        }
     }
 
     #[test]

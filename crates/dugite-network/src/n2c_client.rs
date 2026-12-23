@@ -1518,7 +1518,8 @@ fn strip_hfc_wrapper(decoder: &mut minicbor::Decoder) -> Result<(), NetworkError
 /// ```text
 /// 82 04 81 82 1a 06884258 5820 <32-byte hash>
 /// ```
-/// i.e. `MsgResult [4, [[slot, hash]]]`:
+/// i.e. `MsgResult [4, [[slot, hash]]]`, and `[4, [[]]]` at the origin, which is slot 0 and an
+/// empty hash here, as for [`N2CClient::query_chain_point`]:
 /// - `[4, ...]`   — MsgResult envelope
 /// - `array(1)`   — HFC EitherMismatch success wrapper (BlockQuery > QueryIfCurrent)
 /// - `[slot, hash]` — bare `Point`
@@ -1537,23 +1538,7 @@ fn parse_ledger_tip_result(payload: &[u8]) -> Result<TipResult, NetworkError> {
     strip_msg_result(&mut dec)?;
     strip_hfc_wrapper(&mut dec)?;
 
-    // Point: [slot, hash]
-    let point_len = dec
-        .array()
-        .map_err(|e| protocol_err(format!("bad ledger-tip point array: {e}")))?;
-    if point_len != Some(2) {
-        return Err(protocol_err(format!(
-            "GetLedgerTip Point must be array(2), got {point_len:?}"
-        )));
-    }
-    let slot = dec
-        .u64()
-        .map_err(|e| protocol_err(format!("bad slot: {e}")))?;
-    let hash = dec
-        .bytes()
-        .map_err(|e| protocol_err(format!("bad hash: {e}")))?
-        .to_vec();
-
+    let (slot, hash) = parse_point(&mut dec)?.unwrap_or((0, Vec::new()));
     Ok(TipResult {
         slot,
         hash,
@@ -1580,9 +1565,14 @@ fn parse_chain_point_result(payload: &[u8]) -> Result<Option<(u64, Vec<u8>)>, Ne
     // correctly.
     strip_hfc_wrapper(&mut dec)?;
 
+    parse_point(&mut dec)
+}
+
+/// A `Point`: `[slot, hash]`, or `[]` for the origin, `None`.
+fn parse_point(dec: &mut minicbor::Decoder<'_>) -> Result<Option<(u64, Vec<u8>)>, NetworkError> {
     let point_len = dec
         .array()
-        .map_err(|e| protocol_err(format!("bad chain-point array: {e}")))?;
+        .map_err(|e| protocol_err(format!("bad point array: {e}")))?;
     match point_len {
         Some(0) => Ok(None),
         Some(2) => {
@@ -1596,7 +1586,7 @@ fn parse_chain_point_result(payload: &[u8]) -> Result<Option<(u64, Vec<u8>)>, Ne
             Ok(Some((slot, hash)))
         }
         other => Err(protocol_err(format!(
-            "GetChainPoint Point must be array(0|2), got {other:?}"
+            "Point must be array(0|2), got {other:?}"
         ))),
     }
 }
@@ -2567,6 +2557,15 @@ mod tests {
         assert_eq!(result.slot, 12345);
         assert_eq!(result.hash, vec![0xab; 32]);
         assert_eq!(result.block_no, None);
+    }
+
+    #[test]
+    fn the_ledger_tip_at_the_origin_is_no_error() {
+        let tip = parse_ledger_tip_result(&[0x82, 0x04, 0x81, 0x80]).unwrap();
+        assert_eq!((tip.slot, tip.hash), (0, vec![]));
+        for bad in [[0x82, 0x04, 0x81, 0x00], [0x82, 0x04, 0x81, 0x81]] {
+            assert!(parse_ledger_tip_result(&bad).is_err(), "{bad:02x?}");
+        }
     }
 
     /// `GetChainPoint` (top-level outer tag 3) is a Point without an HFC wrapper.
