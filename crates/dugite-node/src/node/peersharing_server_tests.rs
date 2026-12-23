@@ -114,6 +114,7 @@ async fn net(outbound: bool, ours: bool, theirs: bool) -> Net {
     let mut pm = shared.write().await;
     let mut remote = if outbound {
         lc.register_warm_connection(listens, dialled, 1.0, &mut pm)
+            .await
             .unwrap();
         accepted
     } else {
@@ -147,6 +148,7 @@ impl Net {
         let conn = PeerConnection::fake_with_hot_channels(peer);
         self.lc
             .register_warm_connection(peer, conn, 1.0, &mut pm)
+            .await
             .unwrap();
     }
 

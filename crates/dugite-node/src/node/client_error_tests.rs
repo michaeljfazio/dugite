@@ -71,6 +71,7 @@ impl Us {
             prepare(&mut conn);
             self.lc
                 .register_warm_connection(addr, conn, 1.0, &mut self.pm)
+                .await
                 .unwrap();
         };
         let ((), remote) = tokio::join!(dial, accept);

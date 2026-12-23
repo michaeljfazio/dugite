@@ -474,6 +474,7 @@ async fn a_dialled_connection_on_which_the_peer_runs_nothing_stays() {
         )
         .unwrap();
     lc.register_warm_connection(addr, dialled.unwrap(), 1.0, &mut pm)
+        .await
         .unwrap();
 
     // An hour, in steps short enough for the pings to be answered.
