@@ -182,6 +182,12 @@ parity_assert_pool_filter() {
         keys=$(printf '%s' "$out" | jq -r '
             [.. | objects | keys[]? | select(test("^[0-9a-f]{56}$"))] | unique | .[]
         ' 2>/dev/null || true)
+        # An answer naming no pool at all holds no superset either, so the
+        # requested pool has to be there for the check to mean anything.
+        if ! printf '%s\n' "$keys" | grep -qFx "$pool_hex"; then
+            failed=1
+            notes="$notes $label did not return the requested pool;"
+        fi
         extra=$(printf '%s\n' "$keys" | grep -v '^$' | grep -vFx "$pool_hex" || true)
         if [ -n "$extra" ]; then
             failed=1
@@ -307,8 +313,8 @@ parity_query_json() {
     fi
 
     # Normalise for comparison
-    # `PARITY_JQ_FILTER` narrows the compared document to a subset of fields
-    # while keeping everything else this function provides — tip pinning,
+    # `PARITY_KEYS` (space-separated top-level keys) narrows the compared
+    # document to a subset of fields while keeping everything else this function provides — tip pinning,
     # evidence capture, known-divergence handling. Scripts that need a subset
     # used to hand-roll their own two-socket comparison instead, which silently
     # opted them out of the tip pinning as well; 09h did that and, in doing so,
@@ -316,7 +322,26 @@ parity_query_json() {
     #
     # Narrow only for a stated reason. A filter is a claim that the omitted
     # fields are not comparable, and that claim belongs in the script.
-    local _jq="${PARITY_JQ_FILTER:-.}"
+    #
+    # A key absent from BOTH answers is a failure: nothing would be compared,
+    # and `{k: .k}` turns it into `null` on each side, which reads as EQUAL.
+    # A key absent from one side only stays absent, so the documents differ.
+    local _jq="."
+    if [ -n "${PARITY_KEYS:-}" ]; then
+        local key absent=""
+        for key in $PARITY_KEYS; do
+            if ! printf '%s' "$dugite_out" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1 &&
+               ! printf '%s' "$cardano_out" | jq -e --arg k "$key" 'has($k)' >/dev/null 2>&1; then
+                absent="$absent $key"
+            fi
+        done
+        if [ -n "$absent" ]; then
+            parity_record "$query_name" "ERROR" "error" "error" \
+                "HARNESS compared key(s) absent from both answers:$absent"
+            return 2
+        fi
+        _jq="with_entries(select(.key as \$k | \"$PARITY_KEYS\" | split(\" \") | index(\$k)))"
+    fi
     local dugite_norm cardano_norm
     case "$mode" in
         norm|*)
