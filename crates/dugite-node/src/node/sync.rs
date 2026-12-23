@@ -556,6 +556,20 @@ impl Node {
         // validations in flight.
         let tip_after = self.ledger_state.read().await.tip.point.clone();
         if tip_after != tip_before {
+            // The advance waits for the submitter that is judging a tx, as every other change
+            // of the basis does (the sync windows): Haskell's `doAddTx` judges a tx against the
+            // mempool's own state and adds it under one lock, and never finds that the ledger
+            // moved on (ouroboros-consensus 5.5.0.0 `Mempool/Update.hs` L207-317). A tx judged
+            // before this rollback is thereby in the pool before the basis is forgotten, like
+            // one admitted a moment earlier, and the re-run the forgotten basis forces at the
+            // next block judges it; one judged after it reads the new generation. So no
+            // submission finds its basis moved by a rollback, however many follow one another.
+            //
+            // Lock order: the pool's state, then the basis lock below (`Mempool::state`). This
+            // task holds neither a sync window (the pass's closed when the inner rollback
+            // returned) nor a ledger guard here, and the submitter that holds the state needs
+            // only the ledger read.
+            let _state = self.mempool.lock_state().await;
             let mut recorded = self
                 .mempool_phase2_basis
                 .lock()

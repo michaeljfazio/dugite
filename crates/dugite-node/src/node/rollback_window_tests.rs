@@ -1660,3 +1660,65 @@ async fn a_slow_path_switch_advances_the_generation_twice_and_an_honest_tx_is_ad
     );
     assert_eq!(events, 2, "a slow-path switch is two advances in all");
 }
+
+/// A rollback inside the in-memory window runs no revalidation pass and so opens no sync
+/// window, but it forgets the Phase-2 basis and advances the mempool's generation. That
+/// advance waits for the submitter that is judging a tx, as a sync does: Haskell's `doAddTx`
+/// judges a tx and adds it under the mempool's one state lock, and no change of the ledger
+/// makes it judge the tx again or refuse it (ouroboros-consensus 5.5.0.0 `Mempool/Update.hs`
+/// L207-317). Before, the generation moved under the submitter, whose insert was then stale;
+/// three such rollbacks in a row had a valid tx refused with "ledger changed during
+/// validation, resubmit".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_inside_the_window_waits_for_the_submitter_that_is_judging() {
+    let mut h = Harness::new_with(PV, 2, in_memory()).await;
+    let mut tip = h.bootstrap(Era::Conway, PV).await;
+    let mut points = Vec::new();
+    for block_no in 2..=4 {
+        tip = extend(&mut h, tip.0 + 1, block_no, tip.1).await;
+        points.push(tip);
+    }
+    let target = at(points[1]);
+    assert!(
+        h.node
+            .ledger_seq
+            .read()
+            .await
+            .find_rollback_n(&target)
+            .is_some(),
+        "control: the target is inside the window, so the rollback takes the fast path"
+    );
+    assert_eq!(h.ledger_tip_point().await, at(points[2]), "control");
+
+    let before = h.node.mempool.phase2_generation();
+    // A submitter that has read its stamp and is judging its tx.
+    let judging = h.node.mempool.lock_state().await;
+    let stamp = h.node.mempool.phase2_generation();
+    {
+        let mut rollback = std::pin::pin!(h.node.handle_ledger_rollback(&target));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), &mut rollback)
+                .await
+                .is_err(),
+            "the rollback does not finish while a submitter is judging"
+        );
+        assert_eq!(
+            h.node.mempool.phase2_generation(),
+            stamp,
+            "the generation has not moved under the submitter: its insert is not stale"
+        );
+        // The submitter inserts, and is done.
+        drop(judging);
+        assert!(rollback.await, "the rollback then completes");
+    }
+    assert_eq!(h.ledger_tip_point().await, target);
+    assert_eq!(
+        h.node.mempool.phase2_generation(),
+        before + 1,
+        "the rollback advances the generation once, after the submitter"
+    );
+    assert!(
+        h.node.mempool_phase2_basis.lock().unwrap().is_none(),
+        "the basis is forgotten"
+    );
+}

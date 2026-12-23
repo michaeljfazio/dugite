@@ -227,6 +227,8 @@ impl LocalTxSubmissionServer {
                                     // The mempool refused the tx after the validator accepted it.
                                     stats.rejected += 1;
                                     let refusal = match error {
+                                        // `admit_when_room` judges the tx again on this and
+                                        // never returns it: no client is told to resubmit.
                                         crate::AdmitError::StaleBasis => {
                                             tracing::warn!(
                                                 era_id,
@@ -876,14 +878,25 @@ mod tests {
         assert_eq!((stats.accepted, stats.rejected), (1, 0));
     }
 
-    /// A basis that keeps moving is bounded: the original attempt plus the retries, then a
-    /// rejection that says what happened.
+    /// However often the basis moves under the validation, the tx is validated once more for
+    /// each move and accepted: `MsgRejectTx` is never sent for it. Haskell's `doAddTx` has no
+    /// such refusal (ouroboros-consensus 5.5.0.0 `Mempool/Update.hs` L207-317).
     #[tokio::test]
-    async fn a_basis_that_keeps_moving_is_bounded() {
-        let (tag, validations, stats) = submit_through_advancing_validator(usize::MAX).await;
-        assert_eq!(tag, TAG_REJECT_TX);
-        assert_eq!(validations, 1 + crate::MAX_STALE_BASIS_RETRIES);
-        assert_eq!((stats.accepted, stats.rejected), (0, 1));
+    async fn a_basis_that_moves_any_number_of_times_never_rejects_the_tx() {
+        for moves in [
+            crate::MAX_STALE_BASIS_RETRIES,
+            crate::MAX_STALE_BASIS_RETRIES + 1,
+            crate::MAX_STALE_BASIS_RETRIES + 2,
+            17,
+        ] {
+            let (tag, validations, stats) = submit_through_advancing_validator(moves).await;
+            assert_eq!(
+                tag, TAG_ACCEPT_TX,
+                "{moves} moves: a valid tx is not refused"
+            );
+            assert_eq!(validations, moves + 1, "{moves} moves");
+            assert_eq!((stats.accepted, stats.rejected), (1, 0), "{moves} moves");
+        }
     }
 
     // ── C9 test: non-24 CBOR tag in tx payload ────────────────────────────────

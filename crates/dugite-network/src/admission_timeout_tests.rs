@@ -405,25 +405,71 @@ async fn a_refused_submission_is_reported_once() {
     assert_eq!(submitted(ms(1_200), Verdict::Valid).await, 1, "too slow");
     assert_eq!(submitted(ms(1_600), Verdict::Valid).await, 1, "timed out");
 
-    // Judged again after every refused insert until the budget is spent, or once.
-    for (error, judgements) in [
-        (
-            (|| AdmitError::StaleBasis) as fn() -> AdmitError,
-            crate::MAX_STALE_BASIS_RETRIES + 1,
-        ),
-        (
-            || AdmitError::Other(Box::new(TxValidationError::Other("the pool".to_string()))),
-            1,
-        ),
+    // An insert the pool refuses for another reason is not tried again, and is reported.
+    let s = stub(CONWAY, ms(10), Verdict::Valid);
+    let mut inserts = 0;
+    let outcome = admit_when_room("test", &s, true, CONWAY, b"tx", |_, _| {
+        inserts += 1;
+        Err::<(), _>(AdmitError::Other(Box::new(TxValidationError::Other(
+            "the pool".to_string(),
+        ))))
+    })
+    .await;
+    assert!(matches!(outcome, Ok(Err(AdmitError::Other(_)))));
+    assert_eq!((inserts, s.refused.into_inner()), (1, 1));
+}
+
+/// A tx whose basis moved before its insert is judged again, however often that happens, and
+/// admitted when it stops: never refused for it, and so never reported as refused. Haskell's
+/// `doAddTx` has no such refusal (ouroboros-consensus 5.5.0.0 `Mempool/Update.hs` L207-317).
+#[tokio::test]
+async fn a_tx_whose_basis_moved_is_judged_again_however_often_and_never_refused_for_it() {
+    for moves in [
+        0usize,
+        1,
+        crate::MAX_STALE_BASIS_RETRIES,
+        crate::MAX_STALE_BASIS_RETRIES + 1,
+        4 * crate::MAX_STALE_BASIS_RETRIES + 9,
     ] {
         let s = stub(CONWAY, ms(10), Verdict::Valid);
-        let mut inserts = 0;
+        let mut inserts = 0usize;
         let outcome = admit_when_room("test", &s, true, CONWAY, b"tx", |_, _| {
             inserts += 1;
-            Err::<(), _>(error())
+            if inserts <= moves {
+                Err(AdmitError::StaleBasis)
+            } else {
+                Ok(inserts)
+            }
         })
         .await;
-        assert!(matches!(outcome, Ok(Err(_))));
-        assert_eq!((inserts, s.refused.into_inner()), (judgements, 1));
+        assert!(
+            matches!(outcome, Ok(Ok(n)) if n == moves + 1),
+            "{moves} moves: {outcome:?}"
+        );
+        assert_eq!(s.refused.into_inner(), 0, "{moves} moves: not a refusal");
     }
+}
+
+/// The verdict of the last judgement is the one that counts: a tx the pool refuses once the
+/// basis has settled is refused with that reason, not with a word about the basis.
+#[tokio::test]
+async fn a_tx_judged_again_gets_the_verdict_of_its_last_judgement() {
+    let s = stub(CONWAY, ms(10), Verdict::Valid);
+    let mut inserts = 0usize;
+    let outcome = admit_when_room("test", &s, true, CONWAY, b"tx", |_, _| {
+        inserts += 1;
+        if inserts <= crate::MAX_STALE_BASIS_RETRIES + 3 {
+            Err::<(), _>(AdmitError::StaleBasis)
+        } else {
+            Err(AdmitError::Other(Box::new(TxValidationError::Other(
+                "the pool".to_string(),
+            ))))
+        }
+    })
+    .await;
+    assert!(
+        matches!(outcome, Ok(Err(AdmitError::Other(_)))),
+        "{outcome:?}"
+    );
+    assert_eq!(inserts, crate::MAX_STALE_BASIS_RETRIES + 4);
 }

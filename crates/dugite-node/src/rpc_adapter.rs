@@ -148,6 +148,7 @@ impl NodeRpcAdapter {
         .await;
         match verdict {
             Ok(Ok(hash)) => SubmitOutcome::Accepted { hash },
+            // `admit_when_room` judges the tx again on this and never returns it.
             Ok(Err(AdmitError::StaleBasis)) => {
                 tracing::warn!(
                     "RPC submit NOT admitted: the ledger or the mempool kept changing under validation"
@@ -1106,18 +1107,22 @@ mod admission_stamp_tests {
         assert!(pooled);
     }
 
-    /// A basis that keeps moving is bounded: the original attempt plus the retries, then a
-    /// rejection that says what happened, and nothing in the pool.
+    /// However often the basis moves under the validation, the tx is validated once more for
+    /// each move and accepted: no submit is answered "ledger changed during validation".
     #[tokio::test]
-    async fn an_rpc_submit_whose_basis_keeps_moving_is_bounded() {
-        let (outcome, validations, pooled) = submit_overtaken(usize::MAX).await;
-        match outcome {
-            SubmitOutcome::Rejected { reason } => {
-                assert_eq!(reason, "ledger changed during validation, resubmit")
-            }
-            other => panic!("expected a rejection, got {other:?}"),
+    async fn an_rpc_submit_whose_basis_moves_any_number_of_times_is_accepted() {
+        for moves in [
+            dugite_network::MAX_STALE_BASIS_RETRIES + 1,
+            dugite_network::MAX_STALE_BASIS_RETRIES + 2,
+            17,
+        ] {
+            let (outcome, validations, pooled) = submit_overtaken(moves).await;
+            assert!(
+                matches!(outcome, SubmitOutcome::Accepted { .. }),
+                "{moves} moves: a valid tx is not refused: {outcome:?}"
+            );
+            assert_eq!(validations, moves + 1, "{moves} moves");
+            assert!(pooled, "{moves} moves");
         }
-        assert_eq!(validations, 1 + dugite_network::MAX_STALE_BASIS_RETRIES);
-        assert!(!pooled);
     }
 }
