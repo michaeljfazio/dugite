@@ -126,6 +126,13 @@ impl QueryHandler {
         }
     }
 
+    /// A handler of the caller's own that shares this one's provider and chain database
+    /// and has its current state: a few `Arc` clones. For a caller that holds this
+    /// handler behind a lock and must not keep the lock while a query runs.
+    pub(crate) fn detached(&self) -> QueryHandler {
+        self.with_pinned_state(Arc::clone(&self.state))
+    }
+
     /// Get a reference to the current node state snapshot
     #[allow(dead_code)] // used in tests
     pub fn state(&self) -> &NodeStateSnapshot {

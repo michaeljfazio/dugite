@@ -11995,86 +11995,10 @@ impl Node {
             }
         });
 
-        // LocalStateQuery server.
-        //
-        // C3 fix: do NOT hold the RwLock guard for the entire connection lifetime.
-        // The old pattern `let handler = lsq_handler.read().await;` blocked the
-        // periodic `update_state()` write lock until the client disconnected.
-        // Instead, use a per-query wrapper that acquires and releases the read lock
-        // inside each dispatch method — the lock is never held across an .await point.
-        //
-        // Issue #867: `acquire()` additionally pins the CURRENT `Arc<NodeStateSnapshot>`
-        // at MsgAcquire time (a single cheap Arc clone under a momentary
-        // `blocking_read()` — the guard is dropped immediately after, preserving the
-        // C3 invariant). Every MsgQuery within that acquisition then dispatches
-        // against the pinned Arc directly (no lock at all), so multiple queries in
-        // one acquisition see a consistent ledger-state view even if `update_state()`
-        // swaps the live snapshot mid-session.
+        // LocalStateQuery server. The shared handler's lock is never held across a
+        // query or an await: see `PerQueryHandler`.
         let lsq_handler = query_handler;
         let lsq_task = tokio::spawn(async move {
-            // Per-query read-lock wrapper: acquires a blocking_read() guard for each
-            // individual dispatch call and drops it before returning. This ensures
-            // update_state() can always acquire its write lock between queries.
-            struct PerQueryHandler(Arc<RwLock<QueryHandler>>);
-            impl dugite_network::QueryHandler for PerQueryHandler {
-                /// Pinned ledger-state snapshot for a single acquisition (#867).
-                type Acquired = Arc<n2c_query::types::NodeStateSnapshot>;
-
-                fn acquire(
-                    &self,
-                    target: &dugite_network::protocol::local_state_query::AcquireTarget,
-                ) -> Result<
-                    Self::Acquired,
-                    dugite_network::protocol::local_state_query::AcquireFailure,
-                > {
-                    // Momentary read guard: run the existing on-chain validation,
-                    // then Arc-clone the current state and drop the guard. No lock
-                    // is held once this call returns — the returned Arc is then used
-                    // for every MsgQuery in this acquisition, lock-free.
-                    let guard = tokio::task::block_in_place(|| self.0.blocking_read());
-                    dugite_network::QueryHandler::acquire(&*guard, target)
-                }
-                fn handle_query(
-                    &self,
-                    acquired: &Self::Acquired,
-                    query_cbor: &[u8],
-                ) -> Result<Vec<u8>, String> {
-                    // Acquire read guard for this single query dispatch, then release.
-                    let guard = tokio::task::block_in_place(|| self.0.blocking_read());
-                    dugite_network::QueryHandler::handle_query(&*guard, acquired, query_cbor)
-                }
-                fn handle_block_query(
-                    &self,
-                    acquired: &Self::Acquired,
-                    tag: u64,
-                    query_cbor: &[u8],
-                ) -> Result<Vec<u8>, String> {
-                    let guard = tokio::task::block_in_place(|| self.0.blocking_read());
-                    dugite_network::QueryHandler::handle_block_query(
-                        &*guard, acquired, tag, query_cbor,
-                    )
-                }
-                fn handle_query_anytime(
-                    &self,
-                    acquired: &Self::Acquired,
-                    query_cbor: &[u8],
-                ) -> Result<Vec<u8>, String> {
-                    let guard = tokio::task::block_in_place(|| self.0.blocking_read());
-                    dugite_network::QueryHandler::handle_query_anytime(
-                        &*guard, acquired, query_cbor,
-                    )
-                }
-                fn handle_query_hard_fork(
-                    &self,
-                    acquired: &Self::Acquired,
-                    query_cbor: &[u8],
-                ) -> Result<Vec<u8>, String> {
-                    let guard = tokio::task::block_in_place(|| self.0.blocking_read());
-                    dugite_network::QueryHandler::handle_query_hard_fork(
-                        &*guard, acquired, query_cbor,
-                    )
-                }
-            }
             let wrapper = PerQueryHandler(lsq_handler);
             if let Err(e) = protocol::local_state_query::server::LocalStateQueryServer::run(
                 &mut sq_ch, &wrapper,
@@ -13334,6 +13258,75 @@ pub(crate) fn refuse_injection_on_mainnet(
         );
     }
     Ok(())
+}
+
+/// The query handler as a local connection's LocalStateQuery server uses it.
+///
+/// The shared handler's lock is held only for a moment: to pin the current state at
+/// `acquire`, and at each query to take a handler of the connection's own
+/// (`QueryHandler::detached`, a few `Arc` clones). The query itself runs with no lock on
+/// the shared handler. `Node::update_query_state` takes that lock for writing on the
+/// task that applies blocks, so a query that ran under the read guard made block apply
+/// wait for as long as it took: seconds for a large reply, for any local client.
+///
+/// A query answers from the state its acquisition pinned (the `Acquired` it is given),
+/// not from the handler's current one, so what it answers is unchanged.
+struct PerQueryHandler(Arc<RwLock<QueryHandler>>);
+
+impl PerQueryHandler {
+    /// A handler of this connection's own; the shared one's lock is released on return.
+    fn detached(&self) -> QueryHandler {
+        tokio::task::block_in_place(|| self.0.blocking_read().detached())
+    }
+}
+
+impl dugite_network::QueryHandler for PerQueryHandler {
+    /// Pinned ledger-state snapshot for a single acquisition.
+    type Acquired = Arc<n2c_query::types::NodeStateSnapshot>;
+
+    fn acquire(
+        &self,
+        target: &dugite_network::protocol::local_state_query::AcquireTarget,
+    ) -> Result<Self::Acquired, dugite_network::protocol::local_state_query::AcquireFailure> {
+        // Momentary read guard: validate the target, Arc-clone the current state, and
+        // drop the guard.
+        let guard = tokio::task::block_in_place(|| self.0.blocking_read());
+        dugite_network::QueryHandler::acquire(&*guard, target)
+    }
+    fn handle_query(
+        &self,
+        acquired: &Self::Acquired,
+        query_cbor: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        dugite_network::QueryHandler::handle_query(&self.detached(), acquired, query_cbor)
+    }
+    fn handle_block_query(
+        &self,
+        acquired: &Self::Acquired,
+        tag: u64,
+        query_cbor: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        dugite_network::QueryHandler::handle_block_query(
+            &self.detached(),
+            acquired,
+            tag,
+            query_cbor,
+        )
+    }
+    fn handle_query_anytime(
+        &self,
+        acquired: &Self::Acquired,
+        query_cbor: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        dugite_network::QueryHandler::handle_query_anytime(&self.detached(), acquired, query_cbor)
+    }
+    fn handle_query_hard_fork(
+        &self,
+        acquired: &Self::Acquired,
+        query_cbor: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        dugite_network::QueryHandler::handle_query_hard_fork(&self.detached(), acquired, query_cbor)
+    }
 }
 
 /// Whether a mux error is the transport going away (the local client closed its socket,
