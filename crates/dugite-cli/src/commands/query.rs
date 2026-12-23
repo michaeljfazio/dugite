@@ -1183,7 +1183,7 @@ async fn connect_and_handshake(
     Ok(client)
 }
 
-async fn connect_and_acquire(
+pub(super) async fn connect_and_acquire(
     socket_path: &std::path::Path,
     network: &NodeNetwork,
 ) -> Result<dugite_network::N2CClient> {
