@@ -83,6 +83,8 @@ Add an `Rpc` block to `config/<network>/config.json`:
     "ListenAddr": "127.0.0.1",
     "Port": 50051,
     "MaxConcurrentStreams": 64,
+    "MaxConnections": 64,
+    "MaxConnectionsPerAddress": 16,
     "StreamBufferSize": 256,
     "ReflectionEnabled": true,
     "WebEnabled": false,
@@ -103,6 +105,8 @@ All fields are optional. Defaults:
 | `ListenAddr` | `127.0.0.1` | Loopback only — protects an unauthenticated TCP gRPC endpoint from the network. Set to `0.0.0.0` only if you've fronted it with TLS or a reverse proxy. |
 | `Port` | `50051` | The de-facto UTxO RPC port used by Dolos, Demeter, and others. |
 | `MaxConcurrentStreams` | `64` | HTTP/2 streams per connection. |
+| `MaxConnections` | `64` | Open connections, all together. See [Connection limits](#connection-limits). |
+| `MaxConnectionsPerAddress` | `16` | Open connections from one address, or from one /64 with IPv6. |
 | `StreamBufferSize` | `256` | Per-stream event buffer. Slow consumers exceeding this drop with `RESOURCE_EXHAUSTED`. |
 | `ReflectionEnabled` | `true` | Exposes `grpc.reflection.v1.ServerReflection` so `grpcurl -plaintext :50051 list` works without a schema bundle. |
 | `WebEnabled` | `false` | Accept gRPC-Web (HTTP/1.1) for browser dApps. Costs a small per-connection bookkeeping when enabled. |
@@ -141,6 +145,42 @@ the server come up unsecured.
 
 For mTLS, mutual auth, or rotating certificates, terminate TLS at a
 reverse proxy (Envoy, nginx) and leave Dugite's `Tls` block absent.
+
+## Connection limits
+
+Each connection is a file descriptor, which the node also needs for its own files,
+so their number is limited: `MaxConnections` in total and `MaxConnectionsPerAddress`
+from one address. One more is closed at once, and the node logs `Too many gRPC
+connections: refused one`, at most once a minute. Neither can be 0. The node counts
+`MaxConnections` in [what it needs of open
+files](../reference/troubleshooting.md#too-many-open-files).
+
+**A reverse proxy counts as one address**, and so do all applications on the node's
+own host and all clients behind one NAT. With IPv6 a /64 counts as one address,
+since one host usually has a whole one; hosts that share a /64 share its places. If
+a proxy opens more than 16 connections, set `MaxConnectionsPerAddress` to the value
+of `MaxConnections`, and limit the clients in the proxy.
+
+A connection gives its place back when the client closes it, and also when the
+client
+
+- has not completed the TLS handshake and the HTTP/2 preface 10 seconds after it
+  connected, or
+- does not answer an HTTP/2 ping within 20 seconds. The node sends one when
+  it has received nothing from the client for 60 seconds. gRPC libraries answer by themselves.
+
+HTTP/1.1, which `WebEnabled` allows, has no ping. There a client is closed if it does
+not complete the headers of a request within 30 seconds, or sends no further request
+within 30 seconds after a response. While it waits for a response, such as a stream
+with no news, it keeps its place. If its host vanishes without closing the
+connection, the system notices that after about 12 minutes with the usual settings
+of Linux (one minute of silence, then 9 probes, 75 seconds apart).
+
+The server has no authentication, and these limits do not replace it: a client that
+answers pings, or has a stream open, can keep its place for as long as it likes, and
+one with several addresses can take them all. Do not open the port to hosts
+you do not trust. Put a reverse proxy in front that authenticates the clients, or
+let only known addresses through in the firewall.
 
 ## Operations
 

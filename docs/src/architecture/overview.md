@@ -65,6 +65,7 @@ graph TD
     RPC --> PRIM
     RPC --> POOL
     RPC --> SER
+    RPC --> NET
     UPLC --> PRIM
     UPLC --> SER
     SER --> PRIM

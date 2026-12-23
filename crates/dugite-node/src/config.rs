@@ -222,6 +222,25 @@ pub fn resolve_rpc(
         if let Some(n) = cfg.max_concurrent_streams {
             out.max_concurrent_streams = n;
         }
+        // Zero would be a server that serves nobody.
+        for (key, value, limit) in [
+            (
+                "MaxConnections",
+                cfg.max_connections,
+                &mut out.max_connections,
+            ),
+            (
+                "MaxConnectionsPerAddress",
+                cfg.max_connections_per_address,
+                &mut out.max_connections_per_address,
+            ),
+        ] {
+            match value {
+                Some(0) => return Err(format!("Rpc.{key} must be at least 1")),
+                Some(n) => *limit = n,
+                None => {}
+            }
+        }
         if let Some(n) = cfg.stream_buffer_size {
             out.stream_buffer = n;
         }
@@ -732,6 +751,12 @@ pub struct RpcConfigJson {
     /// Maximum concurrent HTTP/2 streams per connection.
     #[serde(default)]
     pub max_concurrent_streams: Option<u32>,
+    /// Maximum open connections, all together. Defaults to 64.
+    #[serde(default)]
+    pub max_connections: Option<u32>,
+    /// Maximum open connections from one address. Defaults to 16.
+    #[serde(default)]
+    pub max_connections_per_address: Option<u32>,
     /// Per-stream buffer size (events).
     #[serde(default)]
     pub stream_buffer_size: Option<usize>,
@@ -2182,6 +2207,8 @@ mod tests {
             listen_addr: None,
             port: None,
             max_concurrent_streams: None,
+            max_connections: None,
+            max_connections_per_address: None,
             stream_buffer_size: None,
             reflection_enabled: None,
             web_enabled: None,
@@ -2234,6 +2261,24 @@ mod tests {
             .expect("Some(config)");
         assert_eq!(out.port, 2000);
         assert_eq!(out.bind, std::net::IpAddr::from([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn rpc_resolve_reads_the_connection_limits_and_refuses_zero() {
+        let resolve = |json: &str| {
+            let cfg: RpcConfigJson = serde_json::from_str(json).unwrap();
+            resolve_rpc(false, None, None, Some(&cfg))
+                .map(|rpc| rpc.map(|rpc| (rpc.max_connections, rpc.max_connections_per_address)))
+        };
+        assert_eq!(resolve(r#"{"Enabled": true}"#), Ok(Some((64, 16))));
+        assert_eq!(
+            resolve(r#"{"Enabled": true, "MaxConnections": 9, "MaxConnectionsPerAddress": 7}"#),
+            Ok(Some((9, 7)))
+        );
+        for key in ["MaxConnections", "MaxConnectionsPerAddress"] {
+            let error = resolve(&format!(r#"{{"Enabled": true, "{key}": 0}}"#)).unwrap_err();
+            assert_eq!(error, format!("Rpc.{key} must be at least 1"));
+        }
     }
 
     #[test]

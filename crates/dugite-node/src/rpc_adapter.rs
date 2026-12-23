@@ -906,6 +906,10 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "../../dugite-rpc/tests/common/certificate.rs"]
+mod certificate;
+
+#[cfg(test)]
 mod admission_stamp_tests {
     use super::*;
     use dugite_network::TxValidationError;
@@ -966,17 +970,12 @@ mod admission_stamp_tests {
         (tx.raw_cbor.clone().expect("tx bytes"), tx.hash)
     }
 
-    /// The REAL `NodeRpc::submit_tx` of the adapter, on a real mempool, with a validator the
-    /// basis overtakes for its first `advance_first` validations. Returns the outcome, the
-    /// number of validations and whether the tx is in the pool.
-    async fn submit_overtaken(advance_first: usize) -> (SubmitOutcome, usize, bool) {
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
-        let validator = Arc::new(AdvancesWhileValidating {
-            mempool: mempool.clone(),
-            validations: AtomicUsize::new(0),
-            advance_first,
-        });
+    /// The adapter over an empty ChainDB in `dir`.
+    fn adapter(
+        dir: &std::path::Path,
+        mempool: Arc<Mempool>,
+        validator: Arc<dyn TxValidator>,
+    ) -> NodeRpcAdapter {
         let era_history = EraHistory::from_genesis(
             dugite_consensus::EraParams {
                 epoch_size: 21600,
@@ -992,17 +991,95 @@ mod admission_stamp_tests {
             },
             0,
         );
-        let adapter = NodeRpcAdapter::new(
-            Arc::new(RwLock::new(ChainDB::open(tmp.path()).expect("ChainDB"))),
+        NodeRpcAdapter::new(
+            Arc::new(RwLock::new(ChainDB::open(dir).expect("ChainDB"))),
             Arc::new(RwLock::new(LedgerState::new(
                 dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
             ))),
-            mempool.clone(),
-            validator.clone(),
+            mempool,
+            validator,
             dugite_ledger::plutus::SlotConfig::preview(),
             None,
             Arc::new(RwLock::new(era_history)),
-        );
+        )
+    }
+
+    /// The gRPC server with `Rpc.Tls`, over the node's adapter and with the crates the
+    /// node links. These have two rustls backends, so rustls has no default one, and
+    /// a server that asks for it panics.
+    #[tokio::test]
+    async fn the_grpc_server_answers_over_tls() {
+        use dugite_rpc::proto::v1beta::submit::submit_service_client::SubmitServiceClient;
+        use dugite_rpc::proto::v1beta::submit::EvalTxRequest;
+        use tonic::transport::{Certificate, ClientTlsConfig, Endpoint};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (cert_path, key_path) = certificate::write_to(dir.path());
+        let ca = Certificate::from_pem(std::fs::read(&cert_path).unwrap());
+        let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
+        let validator = Arc::new(AdvancesWhileValidating {
+            mempool: mempool.clone(),
+            validations: AtomicUsize::new(0),
+            advance_first: 0,
+        });
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let mut server = dugite_rpc::RpcServer::start(
+            Arc::new(dugite_rpc::RpcConfig {
+                port: 0,
+                tls: Some(dugite_rpc::RpcTlsConfig {
+                    cert_path,
+                    key_path,
+                }),
+                ..Default::default()
+            }),
+            Arc::new(adapter(dir.path(), mempool.clone(), validator)),
+            build_tip_feed().0,
+            dugite_rpc::MempoolFeed::new(mempool.tx_events()),
+            dugite_rpc::noop_metrics(),
+            stopped,
+        )
+        .await
+        .expect("start");
+
+        let call = async {
+            let tls = ClientTlsConfig::new()
+                .ca_certificate(ca)
+                .domain_name("localhost");
+            let channel = Endpoint::from_shared(format!("https://{}", server.local_addr))
+                .unwrap()
+                .tls_config(tls)
+                .unwrap()
+                .connect()
+                .await
+                .expect("connect with TLS");
+            let mut client = SubmitServiceClient::new(channel);
+            client.eval_tx(EvalTxRequest::default()).await.unwrap_err()
+        };
+        let status = tokio::select! {
+            biased;
+            ended = &mut server.join => panic!("the server task ended: {ended:?}"),
+            status = call => status,
+        };
+        // Of the service: the request has no transaction.
+        assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status}");
+        stop.send(true).unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(30), server.join)
+            .await
+            .expect("the server did not stop");
+    }
+
+    /// The REAL `NodeRpc::submit_tx` of the adapter, on a real mempool, with a validator the
+    /// basis overtakes for its first `advance_first` validations. Returns the outcome, the
+    /// number of validations and whether the tx is in the pool.
+    async fn submit_overtaken(advance_first: usize) -> (SubmitOutcome, usize, bool) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mempool = Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
+        let validator = Arc::new(AdvancesWhileValidating {
+            mempool: mempool.clone(),
+            validations: AtomicUsize::new(0),
+            advance_first,
+        });
+        let adapter = adapter(tmp.path(), mempool.clone(), validator.clone());
         let (bytes, hash) = conway_fixture_tx();
         let outcome = adapter.submit_tx(6, &bytes).await;
         (

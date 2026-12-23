@@ -102,6 +102,7 @@ graph TD
     CLI --> SER[dugite-serialization]
     RPC --> POOL
     RPC --> SER
+    RPC --> NET
     RPC --> PRIM
     NET --> CONS
     NET --> PRIM

@@ -1,5 +1,5 @@
-use crate::accept::{AcceptFailures, LogLimit};
 use crate::node::sync::ChainSyncClientResult;
+use dugite_network::accept::{limit_key, AcceptFailures, LogLimit};
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
@@ -2925,6 +2925,7 @@ struct Connections(parking_lot::Mutex<Vec<Connection>>);
 
 struct Connection {
     id: u64,
+    /// The [`limit_key`] of its address.
     address: IpAddr,
     /// Its request is complete.
     answered: bool,
@@ -3038,7 +3039,7 @@ async fn accept_loop(
                     }
                 };
 
-                let address = address_of(peer);
+                let address = limit_key(address_of(peer));
                 if let Some(oldest) = connections.make_room(address) {
                     if let Some(left_out) = at_limit.due() {
                         warn!(

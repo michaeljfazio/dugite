@@ -3,7 +3,8 @@ use dugite_node::config;
 use dugite_node::config_reload;
 use dugite_node::forge;
 use dugite_node::ledger_peers;
-mod accept;
+#[cfg(all(test, unix))]
+mod accept_tests;
 mod checkpoints;
 #[cfg(all(test, unix))]
 mod child_test;
@@ -2804,7 +2805,12 @@ async fn run_node(args: RunArgs, log_handle: Option<logging::LogHandle>) -> Resu
     // Before `Node::new`, and so before the first listener: from there on other
     // hosts can take file descriptors from the node.
     #[cfg(unix)]
-    fd_limit::check(&mut node_config, &topology, effective_metrics_port > 0);
+    fd_limit::check(
+        &mut node_config,
+        &topology,
+        effective_metrics_port > 0,
+        rpc_config.as_ref().map_or(0, |rpc| rpc.max_connections),
+    );
 
     // Resolve storage configuration: profile < config file < CLI
     let storage_profile: dugite_storage::StorageProfile = args
