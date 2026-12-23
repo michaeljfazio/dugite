@@ -324,22 +324,30 @@ fn epoch0_trigger_pays_first_rewards_at_one_to_two_boundary() {
     );
 }
 
-/// Negative gate: a genesis WITH staking, under a magic whose Shelley hard
-/// fork is triggered after epoch 0 (preprod, epoch 4). The genesis era is
-/// Byron, so `shelleyInjection` never applies `seedInitialStakeSnapshots`,
-/// and `go` must stay unset.
+/// A genesis with funds and staking on a chain that starts in Byron (preprod: Shelley at epoch
+/// 4). cardano-node's `perEraInjections` leaves a Byron ledger as it is
+/// (ouroboros-consensus 5.5.0.0, `Cardano/Node.hs` L879-946), so nothing of it is in the
+/// ledger. The same genesis under the devnet's magic is seeded in full.
 #[test]
-fn later_shelley_trigger_with_staking_leaves_go_unset() {
-    let ledger = ledger_for(&genesis_json(PREPROD_MAGIC, true), PREPROD_MAGIC);
-    let snaps = &ledger.epochs.snapshots;
-    assert!(
-        snaps.mark.is_some(),
-        "precondition: the genesis staking was seeded into mark"
-    );
-    assert!(
-        snaps.go.is_none(),
-        "Shelley triggered at epoch 4: go must not be seeded"
-    );
+fn a_chain_that_starts_in_byron_gets_no_shelley_funds_or_staking() {
+    let counts = |ledger: &LedgerState| {
+        let snaps = &ledger.epochs.snapshots;
+        (
+            ledger.utxo.utxo_set.len(),
+            ledger.certs.pool_params.len(),
+            ledger.certs.delegations.len(),
+            ledger.certs.reward_accounts.len(),
+            [&snaps.mark, &snaps.set, &snaps.go].map(|s| s.is_some()),
+        )
+    };
+    let genesis = genesis_json(PREPROD_MAGIC, true);
+    let byron = ledger_for(&genesis, PREPROD_MAGIC);
+    assert_eq!(counts(&byron), (0, 0, 0, 0, [false; 3]));
+    assert_eq!(byron.epochs.reserves.0, genesis.max_lovelace_supply);
+
+    let shelley_based = ledger_for(&genesis, DEVNET_MAGIC);
+    assert_eq!(counts(&shelley_based), (1, 1, 1, 1, [true; 3]));
+    assert!(shelley_based.epochs.reserves.0 < genesis.max_lovelace_supply);
 }
 
 /// Negative gate: a preview-shaped genesis — Shelley triggered at epoch 0 but

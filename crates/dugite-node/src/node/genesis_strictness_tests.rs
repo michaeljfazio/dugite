@@ -47,12 +47,17 @@ fn in_memory() -> dugite_storage::StorageConfig {
 
 /// `Node::new` on the four genesis files of `dir`.
 fn start(dir: &Path) -> anyhow::Result<Node> {
+    start_with(dir, |_| {})
+}
+
+/// [`start`], with `edit` applied to the node configuration.
+fn start_with(dir: &Path, edit: impl FnOnce(&mut NodeConfig)) -> anyhow::Result<Node> {
     let shelley: Value = serde_json::from_slice(&std::fs::read(dir.join("shelley-genesis.json"))?)?;
     let file = |era: &str| {
         let path = dir.join(format!("{era}-genesis.json"));
         Some(path.to_str().expect("utf-8 path").to_string())
     };
-    let config = NodeConfig {
+    let mut config = NodeConfig {
         byron_genesis_file: file("byron"),
         shelley_genesis_file: file("shelley"),
         alonzo_genesis_file: file("alonzo"),
@@ -60,6 +65,7 @@ fn start(dir: &Path) -> anyhow::Result<Node> {
         network_magic: shelley["networkMagic"].as_u64(),
         ..NodeConfig::default()
     };
+    edit(&mut config);
     let db = tempfile::tempdir()?;
     try_build_node_with_config(db.path(), in_memory(), config)
 }
@@ -1128,5 +1134,91 @@ fn genesis_delegations_from_two_places_or_on_mainnet_are_refused() {
     for (legacy, injected) in [(true, false), (false, true)] {
         let err = refusal(legacy, injected, true).expect("mainnet");
         assert!(err.contains("delegs is not allowed on Mainnet"), "{err}");
+    }
+}
+
+/// The configured `TestXHardForkAtEpoch` triggers decide the era a node starts
+/// in, for the genesis DReps and for the stake pointers alike: the devnet
+/// genesis (PV 10) with Conway at epoch 2 starts in Babbage, and at PV 8 with
+/// Conway at epoch 0 it starts in Conway.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_configured_hard_fork_epochs_decide_the_era_a_node_starts_in() {
+    let dir = devnet_with_era("conway", |v| {
+        v["extraConfig"]["initialDReps"] = json!({});
+        v["initialDReps"] =
+            json!({ format!("keyHash-{}", "ab".repeat(28)): { "expiry": 7, "deposit": 11 } });
+    });
+    for (major, conway_at, in_conway) in [
+        (10, None, true),
+        (10, Some(2), false),
+        (8, None, false),
+        (8, Some(0), true),
+    ] {
+        edit_genesis(dir.path(), "shelley", |v| {
+            v["protocolParams"]["protocolVersion"]["major"] = json!(major);
+        });
+        let node = start_with(dir.path(), |c| {
+            c.test_conway_hard_fork_at_epoch = conway_at;
+        })
+        .unwrap_or_else(|e| panic!("PV {major}, Conway at {conway_at:?}: {e:#}"));
+        let ledger = node.ledger_state.read().await;
+        assert_eq!(
+            (
+                ledger.gov.governance.dreps.len(),
+                ledger.certs.pointer_map.is_empty(),
+                ledger.epochs.ptr_stake_excluded,
+            ),
+            (usize::from(in_conway), in_conway, in_conway),
+            "PV {major}, Conway at {conway_at:?}"
+        );
+    }
+}
+
+/// The public networks' first reward calculation reads what it always has:
+/// `d = 1` and major 6, the ledger's initial values, with their own hard-fork
+/// configuration. Mainnet and preprod start in Byron; preview starts in Alonzo
+/// with a genesis that says the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_previous_parameters_of_the_public_networks_are_unchanged() {
+    use dugite_primitives::era::Era;
+    for (name, start_era) in [
+        ("mainnet", Era::Byron),
+        ("preprod", Era::Byron),
+        ("preview", Era::Alonzo),
+    ] {
+        let dir = manifest_dir().join("../../config").join(name);
+        let shipped = NodeConfig::load(&dir.join("config.json")).expect("shipped config");
+        let triggers = shipped.hard_fork_triggers();
+        let node = start_with(&dir, |c| {
+            c.test_shelley_hard_fork_at_epoch = shipped.test_shelley_hard_fork_at_epoch;
+            c.test_allegra_hard_fork_at_epoch = shipped.test_allegra_hard_fork_at_epoch;
+            c.test_mary_hard_fork_at_epoch = shipped.test_mary_hard_fork_at_epoch;
+            c.test_alonzo_hard_fork_at_epoch = shipped.test_alonzo_hard_fork_at_epoch;
+            c.test_babbage_hard_fork_at_epoch = shipped.test_babbage_hard_fork_at_epoch;
+            c.test_conway_hard_fork_at_epoch = shipped.test_conway_hard_fork_at_epoch;
+            c.test_dijkstra_hard_fork_at_epoch = shipped.test_dijkstra_hard_fork_at_epoch;
+            assert_eq!(c.hard_fork_triggers(), triggers, "{name}");
+        })
+        .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+        let ledger = node.ledger_state.read().await;
+        assert_eq!(
+            super::chain_start_era(
+                ledger.epochs.protocol_params.protocol_version_major,
+                &triggers,
+                super::epoch::shelley_transition_epoch_for_magic(node.network_magic),
+            ),
+            start_era,
+            "{name}"
+        );
+        let d = &ledger.epochs.prev_d;
+        assert_eq!(
+            (
+                d.numerator,
+                d.denominator,
+                ledger.epochs.prev_protocol_version_major
+            ),
+            (1, 1, 6),
+            "{name}"
+        );
     }
 }

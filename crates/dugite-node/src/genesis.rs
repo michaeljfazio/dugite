@@ -1321,6 +1321,12 @@ impl ShelleyGenesis {
             .collect()
     }
 
+    /// Whether the genesis has initial funds, pools or delegations for the first ledger state.
+    pub fn has_injections(&self) -> bool {
+        let staked = |s: &ShelleyGenesisStaking| !s.pools.is_empty() || !s.stake.is_empty();
+        !self.initial_funds.is_empty() || self.staking.as_ref().is_some_and(staked)
+    }
+
     /// Extract initial UTxO entries from Shelley genesis `initialFunds`.
     ///
     /// The resulting `GenesisUtxoEntry` can be fed to `seed_genesis_utxos()` since the

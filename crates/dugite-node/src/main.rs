@@ -724,6 +724,17 @@ fn dump_snapshot_ledger(
     let mut conway_committee_threshold: Option<(u64, u64)> = None;
     let mut conway_committee_members: Vec<([u8; 32], u64)> = Vec::new();
     let mut conway_constitution: Option<dugite_primitives::transaction::Constitution> = None;
+    // Derive the network magic from the Shelley genesis (most reliable source),
+    // falling back to node config. The cstreamer-compatible config files often
+    // lack an explicit networkMagic field, and the network's own magic would
+    // then be mainnet's, with completely wrong epoch offsets.
+    //
+    // It gives the era the chain starts in, which the Conway genesis below depends on.
+    let network_magic = shelley_genesis_opt
+        .as_ref()
+        .map(|sg| sg.network_magic)
+        .or(node_config.network_magic)
+        .unwrap_or_else(|| node_config.network.magic());
     let mut conway_injection = genesis::ConwayInjection::default();
     let mut conway_v3_cost_model: Option<Vec<i64>> = None;
     if let Some(ref genesis_path) = node_config.conway_genesis_file {
@@ -742,6 +753,7 @@ fn dump_snapshot_ledger(
             if node::chain_starts_in_conway(
                 protocol_params.protocol_version_major,
                 &node_config.hard_fork_triggers(),
+                node::epoch::shelley_transition_epoch_for_magic(network_magic),
             ) {
                 conway_injection =
                     genesis.injection(genesis_path.parent(), shelley_genesis_opt.as_ref())?;
@@ -771,15 +783,6 @@ fn dump_snapshot_ledger(
     if let Some(alonzo) = &alonzo_genesis {
         alonzo.apply_extra_config_cost_models(&mut protocol_params);
     }
-
-    // The network magic comes from the Shelley genesis when there is one: config files made
-    // for cardano-streamer often lack `networkMagic`, and the mainnet default then gave
-    // completely wrong epoch offsets.
-    let network_magic = shelley_genesis_opt
-        .as_ref()
-        .map(|sg| sg.network_magic)
-        .or(node_config.network_magic)
-        .unwrap_or_else(|| node_config.network.magic());
 
     let genesis_config = node::Node::build_genesis_config(
         shelley_genesis_opt.as_ref(),
