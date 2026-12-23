@@ -21,8 +21,9 @@ use super::{
 };
 
 /// How a [`QueryHandler`] says, in the `String` of its `Err`, that it understood the
-/// query and does not answer it: the reason starts with this. Any other `Err` is a query
-/// that could not be decoded. Use [`refused_query`] to make one.
+/// query and does not answer it: the reason starts with this. An `Err` with neither
+/// this nor [`FAILED_QUERY`] is a query that could not be decoded. Use [`refused_query`] to
+/// make one.
 ///
 /// A marker in the text and not a type of its own, because the handler's errors are
 /// strings from end to end; it is read in one place, [`query_failure`].
@@ -39,8 +40,23 @@ pub fn refusal_reason(error: &str) -> Option<&str> {
     error.strip_prefix(REFUSED_QUERY)
 }
 
-/// The protocol error for a handler's `Err`: a refused query, or one that did not decode.
+/// As [`REFUSED_QUERY`], for a fault of this node: it panicked over the query. Use
+/// [`failed_query`] to make one.
+pub const FAILED_QUERY: &str = "failed: ";
+
+/// The `Err` of a [`QueryHandler`] that failed over a query. `reason` says at what.
+pub fn failed_query(reason: impl std::fmt::Display) -> String {
+    format!("{FAILED_QUERY}{reason}")
+}
+
+/// The protocol error for a handler's `Err`: a refused query, a fault of this node, or a
+/// query that did not decode.
 fn query_failure(error: String) -> ProtocolError {
+    if let Some(reason) = error.strip_prefix(FAILED_QUERY) {
+        return ProtocolError::QueryFailed {
+            reason: reason.to_string(),
+        };
+    }
     match refusal_reason(&error) {
         Some(reason) => ProtocolError::QueryRefused {
             reason: reason.to_string(),
@@ -76,6 +92,20 @@ pub trait QueryHandler: Send + Sync {
     /// (typically an `Arc` clone of the current state) and MUST represent a
     /// fixed point in time -- it must not silently track later state updates.
     fn acquire(&self, target: &AcquireTarget) -> Result<Self::Acquired, AcquireFailure>;
+
+    /// [`acquire`](QueryHandler::acquire), as the server awaits it.
+    ///
+    /// The default acquires where it is awaited. A handler that has to make the state first
+    /// overrides it. The outer `Err` says that no state could be had ([`refused_query`],
+    /// [`failed_query`]); it ends the connection, because the protocol has no message for it. The server drops the future when the
+    /// connection ends.
+    fn run_acquire(
+        &self,
+        target: &AcquireTarget,
+    ) -> impl std::future::Future<Output = Result<Result<Self::Acquired, AcquireFailure>, String>> + Send
+    {
+        async move { Ok(self.acquire(target)) }
+    }
 
     /// Handle a raw query from the MsgQuery payload.
     ///
@@ -168,7 +198,7 @@ impl LocalStateQueryServer {
                 // MsgAcquire: [0, point] / [8] / [10]
                 TAG_ACQUIRE_SPECIFIC | TAG_ACQUIRE_VOLATILE | TAG_ACQUIRE_IMMUTABLE => {
                     let target = decode_acquire_target(tag, &mut dec)?;
-                    match handler.acquire(&target) {
+                    match run_acquire(handler, &target).await? {
                         Ok(handle) => {
                             acquired = Some(handle);
                             // MsgAcquired = [1]
@@ -205,7 +235,7 @@ impl LocalStateQueryServer {
                 | super::TAG_REACQUIRE_IMMUTABLE => {
                     // Release old state, acquire new
                     let target = decode_acquire_target(tag, &mut dec)?;
-                    match handler.acquire(&target) {
+                    match run_acquire(handler, &target).await? {
                         Ok(handle) => {
                             acquired = Some(handle);
                             let mut buf = Vec::new();
@@ -318,6 +348,15 @@ impl LocalStateQueryServer {
             }
         }
     }
+}
+
+/// [`QueryHandler::run_acquire`], with its refusal as the protocol's error.
+async fn run_acquire<H: QueryHandler>(
+    handler: &H,
+    target: &AcquireTarget,
+) -> Result<Result<H::Acquired, AcquireFailure>, ProtocolError> {
+    let acquired = handler.run_acquire(target).await;
+    acquired.map_err(query_failure)
 }
 
 /// Decode an acquire target from the message tag and remaining CBOR.
@@ -547,6 +586,17 @@ mod tests {
             "{undecodable:?}"
         );
         assert!(undecodable.to_string().contains("CBOR decode error"));
+
+        // A panic over the query is neither.
+        let failed = query_failure(failed_query("the query did not finish: panicked"));
+        assert!(
+            matches!(failed, ProtocolError::QueryFailed { .. }),
+            "{failed:?}"
+        );
+        assert_eq!(
+            failed.to_string(),
+            "LocalStateQuery: this node failed to answer: the query did not finish: panicked"
+        );
     }
 
     fn make_test_channel() -> (
@@ -688,6 +738,8 @@ mod tests {
     /// A handler whose every query fails: with a refusal, or with a query it cannot read.
     struct FailingHandler {
         refuses: bool,
+        /// Why it has no state to acquire.
+        no_state: Option<String>,
     }
 
     impl QueryHandler for FailingHandler {
@@ -695,6 +747,16 @@ mod tests {
 
         fn acquire(&self, _target: &AcquireTarget) -> Result<(), AcquireFailure> {
             Ok(())
+        }
+
+        async fn run_acquire(
+            &self,
+            target: &AcquireTarget,
+        ) -> Result<Result<(), AcquireFailure>, String> {
+            match &self.no_state {
+                Some(e) => Err(e.clone()),
+                None => Ok(self.acquire(target)),
+            }
         }
 
         fn handle_query(&self, _acquired: &(), _query_cbor: &[u8]) -> Result<Vec<u8>, String> {
@@ -759,7 +821,11 @@ mod tests {
     /// read ends it as a decode error, as before.
     #[tokio::test]
     async fn a_refused_query_ends_the_protocol_as_refused_and_a_bad_one_as_undecodable() {
-        let refused = end_of_a_failed_query(FailingHandler { refuses: true }).await;
+        let refused = end_of_a_failed_query(FailingHandler {
+            refuses: true,
+            no_state: None,
+        })
+        .await;
         assert!(
             matches!(refused, ProtocolError::QueryRefused { .. }),
             "{refused:?}"
@@ -770,7 +836,11 @@ mod tests {
              (more than 500000 entries); narrow the set of addresses"
         );
 
-        let undecodable = end_of_a_failed_query(FailingHandler { refuses: false }).await;
+        let undecodable = end_of_a_failed_query(FailingHandler {
+            refuses: false,
+            no_state: None,
+        })
+        .await;
         assert!(
             matches!(undecodable, ProtocolError::CborDecode { .. }),
             "{undecodable:?}"
@@ -779,6 +849,30 @@ mod tests {
             undecodable.to_string().contains("CBOR decode error"),
             "{undecodable}"
         );
+    }
+
+    /// A handler that has no state to give ends the protocol with its reason, for a first
+    /// acquire and for a second one, and the client is sent nothing.
+    #[tokio::test]
+    async fn an_acquire_without_a_state_ends_the_protocol_with_the_reason() {
+        for tag in [TAG_ACQUIRE_VOLATILE, TAG_REACQUIRE_VOLATILE] {
+            let handler = FailingHandler {
+                refuses: false,
+                no_state: Some(refused_query("no state to acquire")),
+            };
+            let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+            let mut msg = Vec::new();
+            Encoder::new(&mut msg).array(1).unwrap().u64(tag).unwrap();
+            ingress_tx.send(Bytes::from(msg)).await.unwrap();
+            let end = LocalStateQueryServer::run(&mut channel, &handler)
+                .await
+                .expect_err("no state");
+            assert_eq!(
+                end.to_string(),
+                "LocalStateQuery: query refused: no state to acquire"
+            );
+            assert!(egress_rx.try_recv().is_err(), "nothing was sent");
+        }
     }
 
     /// Verify that MsgDone in StIdle (before acquire) causes a clean exit.

@@ -103,7 +103,7 @@ async fn deliver_deferred(
     block
 }
 
-/// The metrics and the snapshot that N2C queries read show the block `at`.
+/// The metrics and the state a local client acquires show the block `at`.
 async fn assert_followed(h: &Harness, at: &Point) {
     use std::sync::atomic::Ordering::Relaxed;
     let tip = h.node.ledger_state.read().await.tip.clone();
@@ -112,8 +112,8 @@ async fn assert_followed(h: &Harness, at: &Point) {
     let shown = (m.slot_number.load(Relaxed), m.block_number.load(Relaxed));
     let slot = at.slot().map_or(0, |s| s.0);
     assert_eq!(shown, (slot, tip.block_number.0), "the metrics");
-    let queries = h.node.query_handler.read().await;
-    assert_eq!(&queries.state().tip.point, at, "the N2C snapshot");
+    let acquired = h.node.local_states.current().await.expect("a state");
+    assert_eq!(&acquired.state().tip.point, at, "the state for queries");
 }
 
 /// Pool two txs: one that spends an output of `block`, and is invalid once that is undone,
@@ -281,6 +281,8 @@ async fn a_tip_without_a_readable_block_is_shown() {
             }
             ls.tip.point = tip.clone();
         }
+        // The deltas go with the ledger, as in a real rollback.
+        h.node.reanchor_ledger_seq("test").await;
         h.node
             .follow_fork_switch(super::ForkReplay::default())
             .await;

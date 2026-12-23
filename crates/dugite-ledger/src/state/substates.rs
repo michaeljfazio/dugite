@@ -493,6 +493,84 @@ pub struct EpochSubState {
 }
 
 impl EpochSubState {
+    /// This state without the maps over all accounts that no local query reads as they are:
+    /// a copy of either takes long, and this one is made under the ledger's lock.
+    ///
+    /// * `last_applied_rupd` is for the debug dumps alone.
+    /// * `rupd_fold` is transient. Without it `nesRu` is computed from the frozen inputs and
+    ///   the pulser's position, `rupd_pulses`, as it is after a restart
+    ///   (`crate::state::rewards::restored_rupd_fold`, and `compute_reward_update` without a
+    ///   fold), which gives the same answer.
+    pub(crate) fn clone_for_queries(&self) -> Self {
+        EpochSubState {
+            snapshots: self.snapshots.clone(),
+            treasury: self.treasury,
+            reserves: self.reserves,
+            pending_reward_update: self.pending_reward_update.clone(),
+            non_myopic: self.non_myopic.clone(),
+            last_applied_rupd: None,
+            pending_pp_updates: self.pending_pp_updates.clone(),
+            future_pp_updates: self.future_pp_updates.clone(),
+            needs_stake_rebuild: self.needs_stake_rebuild,
+            ptr_stake: self.ptr_stake.clone(),
+            ptr_stake_excluded: self.ptr_stake_excluded,
+            protocol_params: self.protocol_params.clone(),
+            prev_protocol_params: self.prev_protocol_params.clone(),
+            prev_protocol_version_major: self.prev_protocol_version_major,
+            prev_d: self.prev_d.clone(),
+            rupd_addrs_rew: self.rupd_addrs_rew.clone(),
+            rupd_pulser_started: self.rupd_pulser_started,
+            rupd_monetary: self.rupd_monetary,
+            rupd_snapshot: self.rupd_snapshot.clone(),
+            rupd_fold: Default::default(),
+            rupd_pulses: self.rupd_pulses,
+            pending_avvm_return: self.pending_avvm_return,
+        }
+    }
+
+    /// The part of this state that `nesRu` is computed from, without the rest.
+    ///
+    /// The maps over all accounts in it (the go snapshot's, `rupd_addrs_rew`) are frozen from
+    /// the mark to the boundary and shared here, so the ledger never copies one because of
+    /// this. What is copied has an entry per pool: the go snapshot's `pool_stake`,
+    /// `pool_num_delegators` and `pool_self_delegated_owners`, and the likelihoods of the
+    /// non-myopic estimate and of the pulser. A fold is copied too, if there is one; the copy
+    /// for queries ([`Self::clone_for_queries`]) has none.
+    pub(crate) fn for_reward_update(&self) -> Self {
+        EpochSubState {
+            snapshots: super::EpochSnapshots {
+                mark: None,
+                set: None,
+                go: self.snapshots.go.clone(),
+                ss_fee: self.snapshots.ss_fee,
+                bprev_block_count: self.snapshots.bprev_block_count,
+                bprev_blocks_by_pool: self.snapshots.bprev_blocks_by_pool.clone(),
+                rupd_ready: self.snapshots.rupd_ready,
+            },
+            treasury: self.treasury,
+            reserves: self.reserves,
+            pending_reward_update: None,
+            non_myopic: self.non_myopic.clone(),
+            last_applied_rupd: None,
+            pending_pp_updates: Default::default(),
+            future_pp_updates: Default::default(),
+            needs_stake_rebuild: self.needs_stake_rebuild,
+            ptr_stake: Default::default(),
+            ptr_stake_excluded: self.ptr_stake_excluded,
+            protocol_params: self.protocol_params.clone(),
+            prev_protocol_params: self.prev_protocol_params.clone(),
+            prev_protocol_version_major: self.prev_protocol_version_major,
+            prev_d: self.prev_d.clone(),
+            rupd_addrs_rew: self.rupd_addrs_rew.clone(),
+            rupd_pulser_started: self.rupd_pulser_started,
+            rupd_monetary: self.rupd_monetary,
+            rupd_snapshot: self.rupd_snapshot.clone(),
+            rupd_fold: self.rupd_fold.clone(),
+            rupd_pulses: self.rupd_pulses,
+            pending_avvm_return: self.pending_avvm_return,
+        }
+    }
+
     /// Add a UTxO output's coin to a pointer's deferred instant stake.
     ///
     /// cardano-ledger `Shelley/State/Stake.hs` `applyUTxOShelleyInstantStake`

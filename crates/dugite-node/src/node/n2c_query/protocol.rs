@@ -575,7 +575,7 @@ pub(crate) fn handle_debug_new_epoch_state(state: &NodeStateSnapshot) -> QueryRe
         committee: Box::new(state.committee.clone()),
         gen_delegs: state.gen_delegs.clone(),
         non_myopic: Box::new(state.non_myopic.clone()),
-        possible_reward_update: Box::new(state.possible_reward_update.clone()),
+        possible_reward_update: state.possible_reward_update.get(&state.snap_go),
         ledger_detail: state.ledger_detail.clone(),
     }
 }
