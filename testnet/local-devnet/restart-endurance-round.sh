@@ -141,7 +141,7 @@ stop_relay() {
         # Resolve by command line rather than trusting a stale pidfile (#944's
         # lesson: a path/pid that does not exist makes the criterion never
         # evaluate, and the round reports the same result either way).
-        pid=$(pgrep -f "dugite-node run .*dugite-relay.config.json" 2>/dev/null | head -1)
+        pid=$(devnet_node_pids dugite-relay.config.json 2>/dev/null | head -1)
     fi
     [ -n "$pid" ] || return 1
     kill -TERM "$pid" 2>/dev/null || true

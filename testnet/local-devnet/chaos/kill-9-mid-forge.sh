@@ -22,7 +22,7 @@ RECOVERY_BOUND="${KILL9_RECOVERY_SEC:-120}"
 # check passes (the wrapper really is dead), the script then starts a SECOND
 # node on the same database, and the #929 directory lock rejects it. The
 # scenario would fail for a reason entirely unrelated to SIGKILL recovery.
-BP_PID=$(pgrep -f "dugite-node run .*dugite-bp" | head -1)
+BP_PID=$(devnet_node_pids dugite-bp | head -1)
 [ -n "$BP_PID" ] || BP_PID=$(cat "$LD_STATE/dugite-bp.pid" 2>/dev/null)
 if [ -z "$BP_PID" ] || ! kill -0 "$BP_PID" 2>/dev/null; then
     log_warn "$SCENARIO: dugite-bp PID $BP_PID is not running — skipping"
