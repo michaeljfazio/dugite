@@ -114,9 +114,9 @@ ZOO_ENV_SKIP_PATTERN='^env:|not[-_ ]found|not[-_ ]available|^missing|missing |de
 # nobody has triaged. Use zoo_record_env_skip to opt a new reason in.
 zoo_skip_class() {
     local detail="${1:-}"
-    if printf '%s' "$detail" | grep -qiE "$ZOO_STATE_SKIP_PATTERN"; then
+    if grep -qiE "$ZOO_STATE_SKIP_PATTERN" <<<"$detail"; then
         echo state
-    elif printf '%s' "$detail" | grep -qiE "$ZOO_ENV_SKIP_PATTERN"; then
+    elif grep -qiE "$ZOO_ENV_SKIP_PATTERN" <<<"$detail"; then
         echo env
     else
         echo state
@@ -554,7 +554,7 @@ zoo_expect_failure() {
     local desc="$1"; shift
     local out rc
     out="$("$@" 2>&1)" && rc=0 || rc=$?
-    if [ "$rc" -ne 0 ] || echo "$out" | grep -qE 'invalid|error|reject|fail' ; then
+    if [ "$rc" -ne 0 ] || grep -qE 'invalid|error|reject|fail' <<<"$out" ; then
         zoo_ok "$desc — rejected as expected (rc=$rc)"
         return 0
     fi

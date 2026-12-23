@@ -191,11 +191,11 @@ record_dugite() {
     tail -n 0 -F "$log" 2>/dev/null | while IFS= read -r line; do
         local now slot hash issuer
         now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        if echo "$line" | grep -q 'TraceForgedBlock'; then
+        if grep -q 'TraceForgedBlock' <<<"$line"; then
             slot=$(echo "$line"  | grep -oE 'slot=[0-9]+'         | head -1 | cut -d= -f2)
             hash=$(echo "$line"  | grep -oE 'block_hash=[a-f0-9]+'| head -1 | cut -d= -f2)
             printf '%s,%s,forge,%s,%s,,,\n' "$now" "$observer" "${slot:-?}" "${hash:-?}" >> "$out"
-        elif echo "$line" | grep -q 'Chain extended'; then
+        elif grep -q 'Chain extended' <<<"$line"; then
             slot=$(echo "$line"  | grep -oE 'slot=[0-9]+'  | head -1 | cut -d= -f2)
             hash=$(echo "$line"  | grep -oE 'hash=[a-f0-9]+'| head -1 | cut -d= -f2)
             printf '%s,%s,recv,%s,%s,,,\n' "$now" "$observer" "${slot:-?}" "${hash:-?}" >> "$out"

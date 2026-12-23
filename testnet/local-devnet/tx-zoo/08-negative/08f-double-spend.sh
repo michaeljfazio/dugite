@@ -134,7 +134,7 @@ fi
 # Rejected. Record whether the reason names the right rule: dugite answers
 # BadInputsUTxO (Phase-1 DuplicateInput); a decoder-level refusal is equally
 # correct (that is what Haskell does) — both are the same observable outcome.
-if printf '%s' "$SUBMIT_OUT" | grep -qiE 'badinputs|duplicate|decode|deserialis|set'; then
+if grep -qiE 'badinputs|duplicate|decode|deserialis|set' <<<"$SUBMIT_OUT"; then
     REASON="reason-matches-rule"
 else
     REASON="rejected-other-reason"

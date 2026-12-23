@@ -1108,8 +1108,8 @@ run_guardrail_cases() {
                     --socket-path "$S" --tx-file "$ZOO_TMP/gr-$id.signed" 2>&1) && rc=0 || rc=1
             local v
             if [ "$rc" -eq 0 ]; then v="accepted";
-            elif printf '%s' "$out" | grep -qiE 'PlutusFailure|ScriptFailure|ScriptFailed|FailedUnexpectedly|machine terminated|ValidationTagMismatch|Plutus evaluation failed|eval_phase_two|script returned Error|CollectErrors|RedeemerErrors'; then v="phase2";
-            elif printf '%s' "$out" | grep -qiE 'ConwayMempoolFailure|transaction validation failed'; then v="generic-reject";
+            elif grep -qiE 'PlutusFailure|ScriptFailure|ScriptFailed|FailedUnexpectedly|machine terminated|ValidationTagMismatch|Plutus evaluation failed|eval_phase_two|script returned Error|CollectErrors|RedeemerErrors' <<<"$out"; then v="phase2";
+            elif grep -qiE 'ConwayMempoolFailure|transaction validation failed' <<<"$out"; then v="generic-reject";
             else v="reject:$(printf '%s' "$out" | grep -m1 -oE 'Conway[A-Za-z]+Failure|Babbage[A-Za-z]+' | head -1)"; fi
             [ "$S" = "$LD_RELAY_SOCK" ] && verdict_d="$v" || verdict_h="$v"
             # Same signed bytes cannot be accepted twice (same input), so for

@@ -97,7 +97,7 @@ if [ "$UNDER_RC" -eq 0 ]; then
     zoo_fail "dugite ACCEPTED a tx collateralised one lovelace below ceil(fee*pct/100)"
     zoo_record "$NAME" FAIL "" "undercollateral-accepted-at-$((NEEDED - 1))"; exit 1
 fi
-if ! echo "$UNDER_OUT" | grep -q "$WANT"; then
+if ! grep -q "$WANT" <<<"$UNDER_OUT"; then
     zoo_fail "under-collateralised tx rejected, but not with $WANT: $(echo "$UNDER_OUT" | cut -c1-140)"
     zoo_record "$NAME" FAIL "" "under-rejected-wrong-reason-want-$WANT"; exit 1
 fi

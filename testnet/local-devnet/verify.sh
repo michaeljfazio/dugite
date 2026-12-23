@@ -162,7 +162,7 @@ p2_per_bp_attribution() {
     fi
     local validator_only=0
     if [ -n "$cardano_bp_cmd" ]; then
-        if ! echo "$cardano_bp_cmd" | grep -q -- '--shelley-kes-key'; then
+        if ! grep -q -- '--shelley-kes-key' <<<"$cardano_bp_cmd"; then
             validator_only=1
         fi
     else
@@ -187,7 +187,7 @@ p2_per_bp_attribution() {
             cbp_block=$(awk '/cardano-bp ----/{c=1} c&&/dugite-bp ----/{c=0} c' \
                 "$SCRIPT_DIR/run.sh" 2>/dev/null)
             if [ -n "$cbp_block" ]; then
-                echo "$cbp_block" | grep -q -- '--shelley-kes-key' || validator_only=1
+                grep -q -- '--shelley-kes-key' <<<"$cbp_block" || validator_only=1
             elif ! grep -q -- '--shelley-kes-key' "$SCRIPT_DIR/run.sh" 2>/dev/null; then
                 validator_only=1
             fi

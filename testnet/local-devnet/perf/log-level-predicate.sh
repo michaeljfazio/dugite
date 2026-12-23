@@ -62,7 +62,7 @@ for log_file in "$LD_LOGS"/*.log; do
         while IFS= read -r line; do
             allowed=0
             for allow in "${ALLOWLISTED_ERROR_PATTERNS[@]}"; do
-                if echo "$line" | grep -qiE "$allow"; then
+                if grep -qiE "$allow" <<<"$line"; then
                     allowed=1
                     break
                 fi

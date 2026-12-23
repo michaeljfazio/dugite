@@ -40,7 +40,7 @@ expect_cert_rejection() {
     fi
     # A generic mempool failure is the specific regression these guard, so
     # call it out by name rather than lumping it in with "wrong reason".
-    if echo "$out" | grep -q 'ConwayMempoolFailure'; then
+    if grep -q 'ConwayMempoolFailure' <<<"$out"; then
         zoo_fail "$name: degraded to ConwayMempoolFailure instead of $want (#979)"
         zoo_record "$name" FAIL "" "degraded-to-mempool-failure-want-$want"
         return 1

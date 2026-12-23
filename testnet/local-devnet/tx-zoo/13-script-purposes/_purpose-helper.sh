@@ -28,7 +28,7 @@ assert_purpose() {
         zoo_fail "$name: could not read redeemers: $got"
         return 1
     fi
-    if ! printf '%s\n' "$got" | grep -q "[[:space:]]${want}$"; then
+    if ! grep -q "[[:space:]]${want}$" <<<"$got"; then
         zoo_fail "$name: no $want redeemer on the wire (found: ${got//$'\n'/, })"
         return 1
     fi
