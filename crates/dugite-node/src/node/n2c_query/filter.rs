@@ -243,11 +243,20 @@ pub fn filter_arg<T>(
 /// Refuses a set that names an element twice, as `decodeSet` does from version 9 on
 /// (`decodeSetEnforceNoDuplicates`, cardano-ledger 8af7a3a915 `Binary/Decoding/Decoder.hs`
 /// L942-965). For a query whose argument ouroboros-consensus reads with `fromEraCBOR @era`:
-/// that takes the lowest version of the era, which is 9 for Conway. Up to 8 repeats are merged.
+/// that takes the lowest version of the era, which is 9 for Conway (`ProtVerLow`,
+/// cardano-ledger-core `Internal/Definition/Era.hs` L132). Below 9 repeats are merged, which
+/// is left to the caller. `era` is the hard fork combinator's index of the ledger's era.
+///
+/// Not for the arguments read with `fromCBOR`: see [`filter_arg_binary`].
 pub fn refuse_repeats<T: Eq + std::hash::Hash>(
+    era: u32,
     query: &str,
     items: &[T],
 ) -> Result<(), Box<QueryResult>> {
+    const CONWAY: u32 = 6;
+    if era < CONWAY {
+        return Ok(());
+    }
     let distinct = items.iter().collect::<std::collections::HashSet<_>>().len();
     if distinct == items.len() {
         return Ok(());

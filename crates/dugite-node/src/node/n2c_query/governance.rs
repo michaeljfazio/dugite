@@ -103,6 +103,10 @@ pub(crate) fn handle_proposals(
     match filter_ids {
         None => QueryResult::Proposals(state.governance_proposals_frozen.clone()),
         Some(ids) => {
+            // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L872.
+            if let Err(e) = filter::refuse_repeats(state.era, "GetProposals", &ids) {
+                return *e;
+            }
             let filtered = restrict_keys(
                 &state.governance_proposals_frozen,
                 ids.iter().map(|(t, i)| (t.as_slice(), *i)),
@@ -194,6 +198,10 @@ pub(crate) fn handle_drep_stake_distr(
     match filter_dreps {
         None => QueryResult::DRepStakeDistr(state.drep_stake_distr.clone()),
         Some(dreps) => {
+            // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L862.
+            if let Err(e) = filter::refuse_repeats(state.era, "GetDRepStakeDistr", &dreps) {
+                return *e;
+            }
             let filtered = restrict_keys(
                 &state.drep_stake_distr,
                 dreps.iter().map(|(k, h)| (*k, h.as_deref())),
@@ -246,6 +254,12 @@ pub(crate) fn handle_committee_state(
         Ok(f) => f.unwrap_or_default(),
         Err(e) => return *e,
     };
+    // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L866.
+    if let Err(e) =
+        filter::refuse_repeats(state.era, "GetCommitteeMembersState statuses", &statuses)
+    {
+        return *e;
+    }
     // The second element is what makes `NextEpochChange` computable at all:
     // it is defined as a comparison of the live committee against the one this
     // epoch's ratification pass will install (#1020). `ratify_enacted` is the
@@ -300,6 +314,10 @@ pub(crate) fn handle_filtered_vote_delegatees(
     match filter_creds {
         None => QueryResult::FilteredVoteDelegatees(state.vote_delegatees.clone()),
         Some(creds) => {
+            // `fromEraCBOR`, ouroboros-consensus 5.5.0.0 `Shelley/Ledger/Query.hs` L869.
+            if let Err(e) = filter::refuse_repeats(state.era, "GetFilteredVoteDelegatees", &creds) {
+                return *e;
+            }
             let filtered = restrict_keys(
                 &state.vote_delegatees,
                 creds.iter().map(|(t, h)| (*t, h.as_slice())),
@@ -348,7 +366,7 @@ pub(crate) fn handle_drep_delegations(
     };
     // `GetDRepDelegations <$> fromEraCBOR @era`, from Conway on (ouroboros-consensus 5.5.0.0
     // `Shelley/Ledger/Query.hs` L888).
-    if let Err(e) = filter::refuse_repeats("GetDRepDelegations", &requested) {
+    if let Err(e) = filter::refuse_repeats(state.era, "GetDRepDelegations", &requested) {
         return *e;
     }
     let wanted = requested.iter().map(|(t, h)| (*t, h.as_deref()));
