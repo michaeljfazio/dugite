@@ -8248,14 +8248,17 @@ impl Node {
     async fn reject_invalid_peer_block(
         &self,
         source: BlockSource,
-        bad_hash: dugite_primitives::hash::Hash32,
+        (bad_slot, bad_hash): (
+            dugite_primitives::time::SlotNo,
+            dugite_primitives::hash::Hash32,
+        ),
         reason: &str,
         parent: &dugite_primitives::block::Point,
         hash_is_invalid: bool,
         cause: InvalidCause,
     ) {
         if hash_is_invalid {
-            self.abandon_failed_fork(bad_hash, reason, parent, cause)
+            self.abandon_failed_fork((bad_slot, bad_hash), reason, parent, cause)
                 .await;
         } else {
             self.discard_unbound_copy(bad_hash, parent, WrongEraCulprit::Reported)
@@ -8791,7 +8794,10 @@ impl Node {
             wrong_era,
             parent,
             reason,
-            invalid_blocks::cause_of_ledger(error),
+            (
+                invalid_blocks::cause_of_ledger(error),
+                refused::by_the_ledger(error),
+            ),
         )
         .await;
     }
@@ -8827,11 +8833,16 @@ impl Node {
             wrong_era,
             parent,
             reason,
-            invalid_blocks::cause_of_header(error),
+            (
+                invalid_blocks::cause_of_header(error),
+                refused::by_the_header_rules(error),
+            ),
         )
         .await;
     }
 
+    /// `at_every_start`: whether every start would refuse the block again, see
+    /// [`refused`].
     async fn reject_stored(
         &self,
         block: &dugite_primitives::block::Block,
@@ -8839,7 +8850,7 @@ impl Node {
         wrong_era: bool,
         parent: &dugite_primitives::block::Point,
         reason: &str,
-        cause: InvalidCause,
+        (cause, at_every_start): (InvalidCause, bool),
     ) {
         let hash = block.header.header_hash;
         if wrong_era {
@@ -8849,10 +8860,11 @@ impl Node {
             self.discard_wrong_era_block(hash, parent, WrongEraCulprit::StoredBytes(cbor))
                 .await;
         } else if stored_body_bound_to_header(block, cbor) {
-            if cause == InvalidCause::Block {
+            if at_every_start {
                 self.record_refused(hash).await;
             }
-            self.abandon_failed_fork(hash, reason, parent, cause).await;
+            self.abandon_failed_fork((block.slot(), hash), reason, parent, cause)
+                .await;
         } else {
             self.discard_unbound_copy(hash, parent, WrongEraCulprit::StoredBytes(cbor))
                 .await;
@@ -9025,12 +9037,16 @@ impl Node {
     /// entire VolatileDB and forced a multi-hour ImmutableDB resync.
     async fn abandon_failed_fork(
         &self,
-        bad_hash: dugite_primitives::hash::Hash32,
+        (bad_slot, bad_hash): (
+            dugite_primitives::time::SlotNo,
+            dugite_primitives::hash::Hash32,
+        ),
         reason: &str,
         intersection: &dugite_primitives::block::Point,
         cause: InvalidCause,
     ) {
-        self.mark_block_invalid(bad_hash, reason, cause).await;
+        self.mark_block_invalid((bad_slot, bad_hash), reason, cause)
+            .await;
         self.truncate_selected_chain(intersection).await;
         warn!(
             bad = %bad_hash.to_hex(),
@@ -9041,20 +9057,24 @@ impl Node {
         );
     }
 
-    /// Record `bad_hash` in the invalid-block cache, so chain selection never
+    /// Record a block in the invalid-block cache, so chain selection never
     /// adopts a candidate containing it.
     async fn mark_block_invalid(
         &self,
-        bad_hash: dugite_primitives::hash::Hash32,
+        (bad_slot, bad_hash): (
+            dugite_primitives::time::SlotNo,
+            dugite_primitives::hash::Hash32,
+        ),
         reason: &str,
         cause: InvalidCause,
     ) {
         if let Some(ref handle) = self.chain_sel_handle {
-            handle
-                .invalid_cache
-                .write()
-                .await
-                .insert_for(bad_hash, reason.to_string(), cause);
+            handle.invalid_cache.write().await.insert_for(
+                bad_hash,
+                bad_slot,
+                reason.to_string(),
+                cause,
+            );
         }
     }
 
@@ -9938,7 +9958,7 @@ impl Node {
                                     self.record_refused(fork_block.header.header_hash).await;
                                 }
                                 self.abandon_failed_fork(
-                                    fork_block.header.header_hash,
+                                    (fork_block.slot(), fork_block.header.header_hash),
                                     "fork replay: header validation failed",
                                     &rollback_point,
                                     invalid_blocks::cause_of_header(&reason),
@@ -10826,7 +10846,7 @@ impl Node {
             // The header itself is invalid, whatever body came with it.
             self.reject_invalid_peer_block(
                 source,
-                block_hash,
+                (block_slot, block_hash),
                 "apply-time Praos header validation failed",
                 &parent_point,
                 true,
@@ -11124,7 +11144,7 @@ impl Node {
                     );
                     self.reject_invalid_peer_block(
                         source,
-                        block_hash,
+                        (block_slot, block_hash),
                         "ledger apply failed",
                         &parent_point,
                         body_bound_to_header,
@@ -11449,7 +11469,7 @@ impl Node {
         ) && stored_body_bound_to_header(block, &cbor)
         {
             self.mark_block_invalid(
-                block.header.header_hash,
+                (block.slot(), block.header.header_hash),
                 "deferred phase-2: block-fatal collection error",
                 invalid_blocks::cause_of_ledger(error),
             )
@@ -14896,7 +14916,7 @@ impl Node {
                     );
                     let parent_point = self.ledger_state.read().await.tip.point.clone();
                     self.abandon_failed_fork(
-                        *block.hash(),
+                        (block.slot(), *block.hash()),
                         "forged block: checkpoint mismatch",
                         &parent_point,
                         InvalidCause::Block,
@@ -15022,7 +15042,7 @@ impl Node {
                             // selected chain is the parent's again (`ChainSel.hs`,
                             // `validateCandidate`).
                             self.mark_block_invalid(
-                                block.header.header_hash,
+                                (block.slot(), block.header.header_hash),
                                 "forged block refused by the ledger",
                                 invalid_blocks::cause_of_ledger(&e),
                             )

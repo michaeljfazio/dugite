@@ -14,7 +14,6 @@ use dugite_network::mux::Direction;
 use dugite_network::protocol::blockfetch::{decode_message, encode_message, BlockFetchMessage};
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
-use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use dugite_storage::{ChainDB, SharedChainDb};
 use std::net::SocketAddr;
@@ -254,13 +253,14 @@ async fn an_invalid_block_is_logged_once_per_peer() {
     let (_, block) = h
         .honest_leader_block(Era::Conway, PV, parent.0 + 1, parent.0 + 200, 2, parent.1)
         .await;
-    let hash: Hash32 = *h.decode(&block).unwrap().hash();
+    let decoded = h.decode(&block).unwrap();
+    let (slot, hash) = (decoded.slot(), *decoded.hash());
     let selection = h.node.chain_sel_handle.clone().unwrap();
     selection
         .invalid_cache
         .write()
         .await
-        .insert(hash, "a test".into());
+        .insert(hash, slot, "a test".into());
 
     let (logs, _guard) = capture_logs();
     let other = "192.0.2.18:3001".parse().unwrap();
