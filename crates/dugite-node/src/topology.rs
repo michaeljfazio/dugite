@@ -120,7 +120,7 @@ pub struct LocalRootGroup {
 }
 
 /// A single peer access point (address + port)
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessPoint {
     pub address: String,
     pub port: u16,

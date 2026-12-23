@@ -162,8 +162,8 @@ before `useLedgerAfterSlot`), a request returns the topology's public roots
 instead, and any new one becomes a public root; a request that fails backs
 off `2^min(n, 8)` s for `n` failures in a row. The requests stop only while
 bootstrap peers are in use (configured, and not in Genesis mode) and the
-ledger is too old (`requiresBootstrapPeers`). dugite has no Praos-mode GSM, so
-in Praos mode the ledger is never too old and the requests never stop.
+ledger is too old, that is, the node is not `CaughtUp`
+(`requiresBootstrapPeers`).
 Big ledger peers and roots (local roots, configured peers, bootstrap peers)
 are disjoint, as cardano-node keeps them: a peer that becomes a root, also on
 a SIGHUP reload, stops being a big ledger peer, and an answer never makes a

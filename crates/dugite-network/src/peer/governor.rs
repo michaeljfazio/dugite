@@ -203,17 +203,19 @@ pub struct Governor {
     /// caught-up → `false`. Mirrors the Haskell `FetchMode` BulkSync/Deadline
     /// churn-cadence split.
     bulk_sync_mode: bool,
-    /// When `Some`, the aggregate `belowTargetOther` promotion paths
-    /// (cold→warm and warm→hot) only establish peers in this TRUSTED set
-    /// (bootstrap peers ∪ local roots). Mirrors Haskell's
+    /// When `Some`, only peers in this TRUSTED set (bootstrap peers ∪
+    /// trustable local roots) are promoted, by whichever rule: cardano-node
+    /// clamps the local roots to the trustable ones and has no big ledger
+    /// peers then. Empty while the connections of before are given up, when
+    /// nothing is promoted. Mirrors Haskell's
     /// `requiresBootstrapPeers` clamping (`Cardano.Network.PeerSelection.
     /// Governor.Monitor`): while the ledger judgement is TooOld and
     /// bootstrap peers are in use, the governor never establishes an
     /// untrusted peer — which is the ONLY reason the HAA closure
     /// ("every established outbound peer is trusted",
     /// `outboundConnectionsState` in `Governor.Types`) is satisfiable
-    /// during sync. The node sets this while the GSM is below CaughtUp in
-    /// genesis mode and clears it (`None`) at CaughtUp. Refreshed every
+    /// during sync. The node sets this while bootstrap peers are required
+    /// and clears it (`None`) when they are not. Refreshed every
     /// governor tick, so late bootstrap DNS resolutions are picked up.
     sync_trusted_only: Option<HashSet<SocketAddr>>,
 }
@@ -292,18 +294,23 @@ impl Governor {
         self.bulk_sync_mode = on;
     }
 
-    /// Restrict the aggregate `belowTargetOther` promotion paths to a
-    /// trusted peer set (`Some`), or lift the restriction (`None`).
+    /// Restrict every promotion to a trusted peer set (`Some`), or lift the
+    /// restriction (`None`).
     ///
     /// See the [`Governor::sync_trusted_only`] field docs — this is the
     /// dugite analogue of Haskell's `requiresBootstrapPeers` governor
-    /// clamping, driven by the node while the GSM is below CaughtUp in
-    /// genesis mode with bootstrap peers configured. Local-root peers are
-    /// managed by the per-group `belowTargetLocal` path, which this
-    /// restriction never touches (local roots are part of the trusted set
-    /// the HAA closure accepts).
+    /// clamping, driven by the node while bootstrap peers are configured
+    /// and its chain is too old. A local root that is not trustable is no
+    /// more allowed than any other peer.
     pub fn set_sync_trusted_restriction(&mut self, trusted: Option<HashSet<SocketAddr>>) {
         self.sync_trusted_only = trusted;
+    }
+
+    /// Whether the trusted-only restriction keeps this peer from being promoted.
+    fn is_restricted(&self, addr: &SocketAddr) -> bool {
+        self.sync_trusted_only
+            .as_ref()
+            .is_some_and(|trusted| !trusted.contains(addr))
     }
 
     /// The hot-churn interval currently in effect (bulk-sync vs deadline).
@@ -630,7 +637,7 @@ impl Governor {
                         continue;
                     }
                     // Skip peers whose cold→warm promotion is already in flight.
-                    if self.in_progress_promote_cold.contains(addr) {
+                    if self.in_progress_promote_cold.contains(addr) || self.is_restricted(addr) {
                         continue;
                     }
                     if eligible_to_connect.contains(addr) {
@@ -666,7 +673,7 @@ impl Governor {
                         continue;
                     }
                     // Skip peers whose warm→hot promotion is already in flight.
-                    if self.in_progress_promote_warm.contains(addr) {
+                    if self.in_progress_promote_warm.contains(addr) || self.is_restricted(addr) {
                         continue;
                     }
                     if let Some(peer) = peer_manager.get_peer(addr) {
@@ -718,7 +725,7 @@ impl Governor {
                     if already_promoted.contains(&addr) {
                         continue;
                     }
-                    if self.in_progress_promote_cold.contains(&addr) {
+                    if self.in_progress_promote_cold.contains(&addr) || self.is_restricted(&addr) {
                         continue;
                     }
                     // Skip peers in post-demote cooldown — see #671.
@@ -774,7 +781,7 @@ impl Governor {
                     if already_promoted.contains(&addr) {
                         continue;
                     }
-                    if self.in_progress_promote_warm.contains(&addr) {
+                    if self.in_progress_promote_warm.contains(&addr) || self.is_restricted(&addr) {
                         continue;
                     }
                     // Skip peers in post-demote cooldown — see #671.
@@ -846,11 +853,7 @@ impl Governor {
                 // Trusted-only clamp during genesis sync (Haskell
                 // `requiresBootstrapPeers`) — never ESTABLISH an untrusted
                 // peer while the HAA closure must hold.
-                if self
-                    .sync_trusted_only
-                    .as_ref()
-                    .is_some_and(|t| !t.contains(&addr))
-                {
+                if self.is_restricted(&addr) {
                     continue;
                 }
                 actions.push(GovernorAction::PromoteToWarm(addr));
@@ -910,11 +913,7 @@ impl Governor {
                 // `requiresBootstrapPeers`) — an untrusted peer that is
                 // already Warm (established before a GSM regression) must
                 // not be activated while the clamp holds.
-                if self
-                    .sync_trusted_only
-                    .as_ref()
-                    .is_some_and(|t| !t.contains(&addr))
-                {
+                if self.is_restricted(&addr) {
                     continue;
                 }
                 actions.push(GovernorAction::PromoteToHot(addr));
@@ -1162,7 +1161,10 @@ impl Governor {
                 // Don't promote a peer that's in cooldown — picking another
                 // candidate keeps the churn cycle productive.
                 // Also skip immature inbound peers (#703 fix B).
-                if !self.in_cooldown(&churn_in, now) && !fresh_inbound.contains(&churn_in) {
+                if !self.in_cooldown(&churn_in, now)
+                    && !fresh_inbound.contains(&churn_in)
+                    && !self.is_restricted(&churn_in)
+                {
                     actions.push(GovernorAction::PromoteToHot(churn_in));
                 }
             }
@@ -1208,7 +1210,7 @@ impl Governor {
             }
             if warm_count < self.config.targets.target_warm {
                 if let Some(best) = select_best_cold_eligible(peer_manager, &not_churned) {
-                    if !self.in_cooldown(&best, now) {
+                    if !self.in_cooldown(&best, now) && !self.is_restricted(&best) {
                         actions.push(GovernorAction::PromoteToWarm(best));
                     }
                 }
@@ -2226,6 +2228,53 @@ mod tests {
             !hot_promoted.contains(&public_addr),
             "untrusted warm peer must NOT be promoted to hot while restricted"
         );
+    }
+
+    /// The restriction holds for local roots and big ledger peers as well:
+    /// one outside the set is neither dialled nor activated, and holds no
+    /// slot of a promotion in progress. An empty set stops every promotion.
+    #[test]
+    fn sync_trusted_restriction_gates_local_roots_and_big_ledger_peers() {
+        let (trusted, root, big) = (test_addr(7120), test_addr(7121), test_addr(7122));
+        let (warm_root, warm_big) = (test_addr(7123), test_addr(7124));
+        let mut pm = PeerManager::new();
+        for addr in [trusted, root, warm_root] {
+            pm.add_peer(addr, PeerSource::Topology);
+        }
+        for addr in [big, warm_big] {
+            pm.add_peer(addr, PeerSource::Ledger);
+        }
+        for addr in [warm_root, warm_big] {
+            pm.promote_to_warm(&addr);
+        }
+        let groups: Vec<_> = [trusted, root, warm_root]
+            .into_iter()
+            .map(|addr| LocalRootGroupTarget {
+                members: [addr].into(),
+                warm_valency: 1,
+                hot_valency: 1,
+            })
+            .collect();
+        let bigs = HashSet::from([big, warm_big]);
+        let mut gov = Governor::new(GovernorConfig::default());
+        let mut promoted = |allowed: Option<HashSet<SocketAddr>>| {
+            gov.set_sync_trusted_restriction(allowed);
+            let none = HashSet::new();
+            let mut promoted: Vec<_> = gov
+                .compute_actions_with_blp(&pm, &groups, &bigs, &none, None, &none)
+                .into_iter()
+                .filter_map(|a| match a {
+                    GovernorAction::PromoteToWarm(p) | GovernorAction::PromoteToHot(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            promoted.sort();
+            promoted
+        };
+        assert!(promoted(Some(HashSet::new())).is_empty());
+        assert_eq!(promoted(Some([trusted].into())), [trusted]);
+        // `trusted` is in progress now; the others were never.
+        assert_eq!(promoted(None), [root, big, warm_root, warm_big]);
     }
 
     /// #920: the promotion-only clamps above cannot fix a peer that was
