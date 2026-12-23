@@ -170,6 +170,14 @@ pub struct LedgerState {
     /// transition overwrites, nothing is lost when many blocks apply between
     /// two looks (startup replay, rollback re-apply).
     pub era_starts: Vec<(Era, EpochNo)>,
+    /// How many blocks of the tip's epoch lie at or after its voting deadline
+    /// (Haskell `shelleyAfterVoting`, `Shelley/Ledger/Ledger.hs` L299-310). A hard
+    /// fork by protocol version is known once there are k of them.
+    ///
+    /// `None` is not 0: the number is unknown, in a state imported without it. A 0
+    /// there would refuse the first block of the next hard fork. It is known again
+    /// from the next epoch on.
+    pub blocks_after_voting: Option<u32>,
     /// Current epoch
     pub epoch: EpochNo,
     /// Shelley epoch length in slots
@@ -548,16 +556,6 @@ pub struct GovernanceState {
     /// Haskell `cgsFuturePParams` (#977). See [`FuturePParams`] — this feeds
     /// the ledger-view FORECAST, not only the `GetGovState` query.
     pub future_pparams: FuturePParams,
-}
-
-/// A hard fork the ledger knows about (`TransitionKnown`); see [`LedgerState::known_hard_fork`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KnownHardFork {
-    /// The epoch the next era starts in.
-    pub epoch: u64,
-    /// The fork is known only once `shelleyAfterVoting >= k`: at least `k` blocks of the
-    /// current epoch have a slot at or after [`LedgerState::after_voting_window_start`].
-    pub needs_k_blocks_after_voting: bool,
 }
 
 /// Haskell `FuturePParams` — the protocol parameters that will be in force at
@@ -1541,19 +1539,8 @@ pub(crate) fn drep_expiry_on_registration(
     }
 }
 
-/// The era schedule: the last era due at the start of `epoch` for a chain in
-/// `era`, stepping one era at a time and stopping at the first that is not due.
-///
-/// An era with a `TestXHardForkAtEpoch` trigger is due from that epoch. Without
-/// one, Shelley is due from `shelley_transition_epoch` and a later era once
-/// `protocol_major` has reached the era's first major.
-pub fn era_due_from(
-    mut era: Era,
-    triggers: &std::collections::BTreeMap<Era, u64>,
-    shelley_transition_epoch: u64,
-    protocol_major: u64,
-    epoch: u64,
-) -> Era {
+/// The era that follows `era` in the hard-fork combinator's list.
+fn next_era(era: Era) -> Option<Era> {
     const ERAS: [Era; 8] = [
         Era::Byron,
         Era::Shelley,
@@ -1564,22 +1551,80 @@ pub fn era_due_from(
         Era::Conway,
         Era::Dijkstra,
     ];
-    while let Some(&candidate) = ERAS.iter().find(|e| **e > era) {
-        let due = match triggers.get(&candidate) {
-            Some(&at) => at <= epoch,
-            None if candidate == Era::Shelley => shelley_transition_epoch <= epoch,
-            None => {
-                // First major of `candidate`: smallest major mapping to it.
-                let first_major = (0..=64u64)
-                    .find(|m| Era::from_protocol_major(*m) == candidate)
-                    .unwrap_or(u64::MAX);
-                protocol_major >= first_major
-            }
-        };
-        if !due {
-            break;
-        }
-        era = candidate;
+    ERAS.into_iter().find(|e| *e > era)
+}
+
+/// The protocol major whose adoption starts `era` (`TriggerHardForkAtVersion`).
+fn first_major(era: Era) -> Option<u64> {
+    (0..=64u64).find(|m| Era::from_protocol_major(*m) == era)
+}
+
+/// A protocol version the chain is certain to adopt, and the epoch that starts with it:
+/// what `shelleyTransition` passes on (ouroboros-consensus 5.5.0.0
+/// `Shelley/ShelleyHFC.hs` L193-226).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VersionChange {
+    major: u64,
+    epoch: u64,
+}
+
+impl VersionChange {
+    /// The change that starts the era after `era` with `epoch`.
+    pub(crate) fn of_the_era_after(era: Era, epoch: EpochNo) -> Option<Self> {
+        Some(Self {
+            major: first_major(next_era(era)?)?,
+            epoch: epoch.0,
+        })
+    }
+}
+
+/// One step of the hard-fork combinator: the era after `era` and the epoch it starts in,
+/// or `None` while that is not known. This is the only place that decides a hard fork
+/// (`singleEraTransition`, `ShelleyHFC.hs` L236-251).
+///
+/// A `TestXHardForkAtEpoch` trigger replaces the version of its era. Shelley starts at
+/// the network's transition epoch: the Byron update state is not read. Any later era
+/// starts with the epoch that adopts exactly its first major, so a chain that adopted
+/// that major without the fork (see [`LedgerState::version_change`]) stays in its era
+/// until another update is decided there.
+pub(crate) fn next_fork(
+    era: Era,
+    triggers: &std::collections::BTreeMap<Era, u64>,
+    shelley_transition_epoch: u64,
+    change: Option<VersionChange>,
+) -> Option<(Era, u64)> {
+    let next = next_era(era)?;
+    let epoch = match triggers.get(&next) {
+        Some(&at) => at,
+        None if next == Era::Shelley => shelley_transition_epoch,
+        None => change.filter(|c| first_major(next) == Some(c.major))?.epoch,
+    };
+    Some((next, epoch))
+}
+
+/// How many replayed blocks carried another era than [`LedgerState::check_block_era`]
+/// allows. See [`era_rule_disagreements`].
+static ERA_RULE_DISAGREEMENTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The blocks this process replayed in `ApplyOnly` mode whose era was not the one the
+/// ledger's state gives. They are applied all the same, since they were validated before.
+/// Any number but 0 means that the rule would refuse a block of the real chain.
+pub fn era_rule_disagreements() -> u64 {
+    ERA_RULE_DISAGREEMENTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The era of a chain's first slot: Byron, and the hard forks that come at epoch 0.
+///
+/// Haskell starts from the Byron genesis state and extends it to slot 0
+/// (`injectInitialExtLedgerState`, `HardFork/Combinator/Embed/Nary.hs`). Only a fork that
+/// comes at an epoch can be there: the protocol version of the Shelley genesis plays no part.
+pub fn start_era(
+    triggers: &std::collections::BTreeMap<Era, u64>,
+    shelley_transition_epoch: u64,
+) -> Era {
+    let mut era = Era::Byron;
+    while let Some((next, 0)) = next_fork(era, triggers, shelley_transition_epoch, None) {
+        era = next;
     }
     era
 }
@@ -1753,6 +1798,7 @@ impl LedgerState {
             era: Era::Conway,
             pending_era_transition: None,
             era_starts: Vec::new(),
+            blocks_after_voting: Some(0),
             epoch: EpochNo(0),
             epoch_length: 432000,          // mainnet default
             shelley_transition_epoch: 208, // mainnet default
@@ -2361,6 +2407,7 @@ impl LedgerState {
             era: Era::Conway,
             pending_era_transition: None,
             era_starts: Vec::new(),
+            blocks_after_voting: hs.blocks_after_voting,
             epoch: hs.epoch,
             // Genesis-derived fields — caller applies via set_epoch_length() etc.
             epoch_length: 432000,
@@ -2459,6 +2506,7 @@ impl LedgerState {
             era: self.era,
             pending_era_transition: self.pending_era_transition,
             era_starts: self.era_starts.clone(),
+            blocks_after_voting: self.blocks_after_voting,
             epoch: self.epoch,
             epoch_length: self.epoch_length,
             shelley_transition_epoch: self.shelley_transition_epoch,
@@ -2698,43 +2746,9 @@ impl LedgerState {
             .unwrap_or(current.protocol_version_major)
     }
 
-    /// The era the ledger will be in after the NEXT epoch tick: the current era
-    /// unless a hard fork is due at that boundary.
-    ///
-    /// An era `k` is due when its `TestXHardForkAtEpoch` trigger is at or
-    /// before the next epoch; with no trigger, Byron to Shelley is due at
-    /// `shelley_transition_epoch` (the per-network constant, as the Byron
-    /// update state is not consulted), and every later era is due when the
-    /// protocol-version major the tick adopts has reached the era's first major
-    /// (Haskell `TriggerHardForkAtVersion`, `shelleyTransition`). Eras are
-    /// stepped one at a time, so a chain of forks at one boundary resolves to
-    /// the last of them.
-    ///
-    /// Haskell additionally requires `shelleyAfterVoting >= k` (blocks since
-    /// the voting deadline) before the transition is announced. dugite does not
-    /// track that counter; the difference is only observable when a fork is
-    /// guaranteed to be adopted yet fewer than `k` blocks followed the voting
-    /// deadline, which no honest producer can create.
-    pub fn era_due_at_next_boundary(&self) -> Era {
-        self.era_due_at_epoch(self.epoch.0.saturating_add(1))
-    }
-
-    /// The hard fork out of the ledger's own era, when the ledger already knows it will happen:
-    /// the answer `singleEraTransition` gives `reconstructSummary` (ouroboros-consensus
-    /// release-5.4.0.1 `HardFork/Combinator/State/Infra.hs` L205-215, `TransitionKnown`).
-    ///
-    /// `Ouroboros/Consensus/Shelley/ShelleyHFC.hs` L236-251 (Shelley-based eras):
-    ///
-    /// ```haskell
-    /// singleEraTransition pcfg _eraParams _eraStart ledgerState =
-    ///   case shelleyTriggerHardFork pcfg of
-    ///     TriggerHardForkNotDuringThisExecution -> Nothing
-    ///     TriggerHardForkAtEpoch epoch -> Just epoch
-    ///     TriggerHardForkAtVersion shelleyMajorVersion ->
-    ///       shelleyTransition pcfg shelleyMajorVersion ledgerState
-    /// ```
-    ///
-    /// and L193-226, `shelleyTransition`:
+    /// The protocol version that the next epoch is certain to start with, once it is known
+    /// well enough for a hard fork: `shelleyTransition` (ouroboros-consensus 5.5.0.0
+    /// `Shelley/ShelleyHFC.hs` L193-226).
     ///
     /// ```haskell
     /// isTransition (ShelleyUpdatedPParams maybePParams newPParamsEpochNo) = do
@@ -2745,68 +2759,89 @@ impl LedgerState {
     ///   return newPParamsEpochNo
     /// ```
     ///
-    /// where `ShelleyUpdatedPParams` carries `nextEpochUpdatedPParams` (only a
-    /// `DefinitePParamsUpdate`, `Cardano/Ledger/State/Governance.hs` L131-134) and `succ nesEL`.
+    /// The update has to be decided (`nextEpochUpdatedPParams` gives a
+    /// `DefinitePParamsUpdate` only), and k blocks of this epoch have to follow the voting
+    /// deadline. A chain with fewer adopts the version at the boundary all the same, but
+    /// not the era.
     ///
-    /// * a `TestXHardForkAtEpoch` trigger is known from the start, at its epoch;
-    /// * the version trigger needs a definite update to the next era's first protocol-version
-    ///   major, and `shelleyAfterVoting >= k`, which this state does not carry: the caller
-    ///   counts the blocks at or after [`Self::after_voting_window_start`] (see
-    ///   [`KnownHardFork::needs_k_blocks_after_voting`]).
+    /// Before Conway dugite keeps the votes and not `futurePParams`. They are decided from
+    /// the first tick at the voting deadline on (`Shelley/Rules/Tick.hs`,
+    /// `solidifyNextEpochPParams`), so two counted blocks say it too. Only with k = 1 could
+    /// one block, the first of its epoch and after the deadline, count before they are. An
+    /// update that does not name a version carries the present one.
     ///
-    /// `None` for Byron (its transition comes from the update system), for the last era, and
-    /// when nothing is known. The version trigger is read from the Conway governance state's
-    /// `future_pparams`, which exists from Conway on: a Shelley..Babbage ledger (whose forks
-    /// ride the PPUP proposals) never announces a version-triggered fork here, only an epoch
-    /// trigger. The next era must exist in the era list (Dijkstra follows Conway).
-    pub fn known_hard_fork(&self) -> Option<KnownHardFork> {
-        const ERAS: [Era; 8] = [
-            Era::Byron,
-            Era::Shelley,
-            Era::Allegra,
-            Era::Mary,
-            Era::Alonzo,
-            Era::Babbage,
-            Era::Conway,
-            Era::Dijkstra,
-        ];
+    /// If the count is not known, the k blocks are taken to be there: to refuse a real hard
+    /// fork would cut the node off.
+    pub(crate) fn version_change(&self) -> Option<VersionChange> {
+        if self
+            .blocks_after_voting
+            .is_some_and(|n| u64::from(n) < self.security_param)
+        {
+            return None;
+        }
+        let current = &self.epochs.protocol_params;
+        let major = if self.era >= Era::Conway {
+            match &self.gov.governance.future_pparams {
+                FuturePParams::DefinitePParamsUpdate(pp) => pp.protocol_version_major,
+                _ => return None,
+            }
+        } else {
+            use crate::validation::ppup::{fold_pp_proposals, voted_future_pparams};
+            let votes = fold_pp_proposals(self.epochs.pending_pp_updates.get(&self.epoch)?);
+            voted_future_pparams(&votes, self.update_quorum, current)?
+                .protocol_version_major
+                .unwrap_or(current.protocol_version_major)
+        };
+        Some(VersionChange {
+            major,
+            epoch: self.epoch.0.saturating_add(1),
+        })
+    }
+
+    /// The hard forks a tick from this state to `epoch` takes, in order: `extendToSlot`
+    /// (`HardFork/Combinator/State.hs`), which repeats [`next_fork`]. A state that was just
+    /// translated has no block after its voting deadline, so every fork after the first
+    /// needs a trigger.
+    fn forks_until(&self, epoch: u64) -> impl Iterator<Item = (Era, u64)> + '_ {
+        let mut era = self.era;
+        let mut change = self.version_change();
+        std::iter::from_fn(move || {
+            let fork = next_fork(
+                era,
+                &self.hard_fork_triggers,
+                self.shelley_transition_epoch,
+                change.take(),
+            )
+            .filter(|(_, at)| *at <= epoch)?;
+            era = fork.0;
+            Some(fork)
+        })
+    }
+
+    /// The era the ledger will be in after the NEXT epoch tick, see
+    /// [`Self::era_due_at_epoch`].
+    pub fn era_due_at_next_boundary(&self) -> Era {
+        self.era_due_at_epoch(self.epoch.0.saturating_add(1))
+    }
+
+    /// The epoch the next era starts in, when the ledger already knows it: the answer
+    /// `singleEraTransition` gives `reconstructSummary` (`HardFork/Combinator/State/Infra.hs`
+    /// L205-215, `TransitionKnown`). It is the same step as that of the era rule.
+    ///
+    /// `None` when nothing is known, for the last era, and for Byron, whose update state
+    /// dugite does not read: that Shelley follows at a fixed epoch is not known there from
+    /// the start.
+    pub fn known_hard_fork(&self) -> Option<u64> {
         if self.era < Era::Shelley {
             return None;
         }
-        let next = *ERAS.iter().find(|e| **e > self.era)?;
-        if let Some(&at) = self.hard_fork_triggers.get(&next) {
-            return Some(KnownHardFork {
-                epoch: at,
-                needs_k_blocks_after_voting: false,
-            });
-        }
-        let first_major = (0..=64u64).find(|m| Era::from_protocol_major(*m) == next)?;
-        match &self.gov.governance.future_pparams {
-            FuturePParams::DefinitePParamsUpdate(pp)
-                if pp.protocol_version_major == first_major =>
-            {
-                Some(KnownHardFork {
-                    epoch: self.epoch.0.saturating_add(1),
-                    needs_k_blocks_after_voting: true,
-                })
-            }
-            _ => None,
-        }
-    }
-
-    /// The slot from which `shelleyAfterVoting` counts the epoch's blocks.
-    ///
-    /// `votingDeadline = subSlots (2 * swindow) startOfNextEpoch` (consensus
-    /// `Shelley/Ledger/Ledger.hs` L720-724), `swindow` being the stability window `3k/f`; the
-    /// counter is reset at every epoch tick (L554-559), so only blocks of the CURRENT epoch
-    /// count, whatever the deadline says. With a short epoch (`2 * swindow` longer than the
-    /// epoch, as on a default devnet) the deadline lies before the epoch starts and the epoch
-    /// start is the bound.
-    pub fn after_voting_window_start(&self) -> u64 {
-        let deadline = self
-            .first_slot_of_epoch(self.epoch.0.saturating_add(1))
-            .saturating_sub(self.stability_window_3kf.saturating_mul(2));
-        deadline.max(self.first_slot_of_epoch(self.epoch.0))
+        let (_, epoch) = next_fork(
+            self.era,
+            &self.hard_fork_triggers,
+            self.shelley_transition_epoch,
+            self.version_change(),
+        )?;
+        Some(epoch)
     }
 
     /// The era of a block forged at `slot` on top of this ledger: the era of
@@ -2824,10 +2859,10 @@ impl LedgerState {
     /// [`Self::check_block_era`] compares the block's tag against, so the
     /// forger and the acceptance rule cannot disagree.
     ///
-    /// A ledger whose tip is `Origin` has no era of its own (see
-    /// [`Self::check_block_era`]) and keeps its placeholder.
+    /// A ledger without a genesis configuration has no era of its own before its first
+    /// block ([`Self::has_era`]) and keeps its placeholder.
     pub fn era_at_slot_after_tick(&self, slot: u64) -> Era {
-        if self.tip.point == Point::Origin {
+        if !self.has_era() {
             return self.era;
         }
         let forge_epoch = self.epoch_of_slot(slot);
@@ -2835,6 +2870,14 @@ impl LedgerState {
             return self.era;
         }
         self.era_due_at_epoch(forge_epoch)
+    }
+
+    /// Whether [`Self::era`] is the chain's. Before the first block it is the start era that
+    /// [`Self::apply_genesis_config`] sets. Every ledger of a node has a genesis
+    /// configuration; one built without it (a tool, a test of a single rule) has the
+    /// placeholder of [`Self::new`] until a block fixes the era.
+    pub fn has_era(&self) -> bool {
+        self.tip.point != Point::Origin || self.genesis_config.is_some()
     }
 
     /// Note that `block` moves the ledger to a later era: set the pending
@@ -2856,48 +2899,29 @@ impl LedgerState {
     /// epoch BEFORE the fork, and recording it moved every live transition one
     /// epoch early (#1238).
     ///
-    /// Across several skipped boundaries the fork is enacted at the FIRST
-    /// boundary from which [`Self::era_due_at_epoch`] reaches the block's era
-    /// (the due era only grows with the epoch, so this is a binary search over
-    /// the skipped boundaries, not just the first one). When no boundary up to
-    /// the block's epoch reaches it, the block's own epoch is the best ledger
-    /// state can say (devnet-only, an empty epoch between tip and block).
+    /// Across several skipped boundaries it is the epoch of the step that reaches the
+    /// block's era. When none does, which only a replay of our own blocks lets through,
+    /// the block's own epoch is the best ledger state can say.
     pub(crate) fn era_transition_epoch(&self, block: &dugite_primitives::block::Block) -> EpochNo {
         let block_epoch = self.epoch_of_slot(block.slot().0).max(self.epoch.0);
-        let first_boundary = self.epoch.0.saturating_add(1);
-        if first_boundary > block_epoch || self.era_due_at_epoch(block_epoch) < block.era {
-            return EpochNo(block_epoch);
-        }
-        // Smallest boundary in [first_boundary, block_epoch] that reaches the era.
-        let (mut lo, mut hi) = (first_boundary, block_epoch);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.era_due_at_epoch(mid) >= block.era {
-                hi = mid;
-            } else {
-                lo = mid + 1;
-            }
-        }
-        EpochNo(lo)
+        let reached = self
+            .forks_until(block_epoch)
+            .find(|(era, _)| *era >= block.era);
+        EpochNo(reached.map_or(block_epoch, |(_, epoch)| {
+            // A trigger may name an epoch that is over.
+            epoch.max(self.epoch.0.saturating_add(1)).min(block_epoch)
+        }))
     }
 
-    /// The era the ledger is in at the start of `target_epoch`, at or after the
-    /// next boundary.
+    /// The era the ledger is in after a tick to `target_epoch`, which is after its own.
     ///
-    /// Several boundaries can lie between the ledger tip and a block (an empty
-    /// epoch after a stall on a low-density devnet). The tick is deterministic
-    /// from ledger state: the protocol version adopted at the FIRST boundary is
-    /// the one every later boundary carries, because no block between them can
-    /// add a proposal or a vote; only the epoch-keyed rules (`TestX` triggers,
-    /// the Shelley transition epoch) can add a fork at a later boundary.
+    /// The tick is decided by this state alone, however many epochs it crosses: no block
+    /// in between can add a vote. An update that is decided only at a later boundary
+    /// changes the protocol version there, and not the era.
     pub fn era_due_at_epoch(&self, target_epoch: u64) -> Era {
-        era_due_from(
-            self.era,
-            &self.hard_fork_triggers,
-            self.shelley_transition_epoch,
-            self.next_epoch_protocol_major(),
-            target_epoch,
-        )
+        self.forks_until(target_epoch)
+            .last()
+            .map_or(self.era, |(era, _)| era)
     }
 
     /// The protocol-version major in force when a block at `slot` is validated:
@@ -2908,7 +2932,9 @@ impl LedgerState {
     pub fn protocol_major_for_slot(&self, slot: u64) -> u64 {
         // Any block past the next boundary is judged against the FIRST
         // boundary's forecast (the only one ledger state can give).
-        if self.epoch_of_slot(slot) > self.epoch.0 {
+        if self.era >= Era::Conway {
+            self.ticked_protocol_params(slot).protocol_version_major
+        } else if self.epoch_of_slot(slot) > self.epoch.0 {
             self.next_epoch_protocol_major()
         } else {
             self.epochs.protocol_params.protocol_version_major
@@ -2925,27 +2951,24 @@ impl LedgerState {
     /// back to Babbage, and a Byron `[0, ebb]` tag skipped every Praos header
     /// check.
     ///
-    /// * A ledger whose tip is `Origin` is exempt: a genesis ledger has no era
-    ///   of its own (`LedgerState::new` stamps `Conway` as a placeholder) and
-    ///   its first block fixes it.
+    /// * The first block of a chain is no exception: the era of the genesis ledger
+    ///   follows from the configuration ([`start_era`]). Only a ledger that was
+    ///   given none is exempt ([`Self::has_era`]).
     /// * `block.era < self.era` is always an error.
     /// * Inside the ledger's current epoch the block must carry the ledger's
     ///   era: hard forks are enacted by the epoch TICK.
-    /// * On the first block of the next epoch the block must carry exactly the
-    ///   era the tick adopts, [`Self::era_due_at_next_boundary`]. This is what
-    ///   rejects a re-tagged first block (7 -> 8 with no fork due) AND a
-    ///   re-tagged first block at a real fork (old era when the new one is
-    ///   due); either would otherwise leave the ledger in an era its protocol
-    ///   version does not match and reject every honest block after it.
-    /// * More than one epoch ahead (an empty epoch, e.g. a stalled low-density
-    ///   devnet) only the first tick can be forecast, so the rule is monotonic:
-    ///   no downgrade and at most one era per skipped boundary. Never a free
-    ///   pass, never an exact match against an incomplete forecast.
+    /// * On the first block of a later epoch the block must carry exactly the
+    ///   era the tick adopts, [`Self::era_due_at_epoch`], however many epochs lie
+    ///   between. This is what rejects a re-tagged first block (7 -> 8 with no
+    ///   fork due) AND a re-tagged first block at a real fork (old era when the
+    ///   new one is due); either would otherwise leave the ledger in an era its
+    ///   protocol version does not match and reject every honest block after it.
     ///
     /// `strict = false` is for replaying our OWN already-validated blocks
-    /// (`ApplyOnly`: ImmutableDB, Mithril): the due-era equality is skipped and
-    /// an upgrade is accepted on any first block of a new epoch, so a forecast
-    /// error can never halt a replay. Downgrades are rejected in both.
+    /// (`ApplyOnly`: ImmutableDB, Mithril): an upgrade is accepted on any first
+    /// block of a new epoch, so an error in this rule can never halt a replay.
+    /// The rule is looked at all the same, and [`era_rule_disagreements`] counts
+    /// where it says otherwise. Downgrades are rejected in both.
     ///
     /// Called from `apply_block_impl` (every mode, every path) and from the
     /// node's header validation and pre-storage check (always strict).
@@ -3022,6 +3045,16 @@ impl LedgerState {
         block: &dugite_primitives::block::Block,
         mode: BlockValidationMode,
     ) -> Result<(), LedgerError> {
+        if self.blocks_after_voting.is_none()
+            && self.epoch_of_slot(block.slot().0) > self.epoch.0
+            && self.version_change().is_some()
+        {
+            warn!(
+                slot = block.slot().0,
+                "The blocks after the voting deadline of the last epoch are not known; a hard \
+                 fork it decided is taken to have had enough of them"
+            );
+        }
         self.check_block_era_inner(block, matches!(mode, BlockValidationMode::ValidateAll))
     }
 
@@ -3035,8 +3068,16 @@ impl LedgerState {
             ledger_era: self.era,
             reason,
         };
-        if self.tip.point == Point::Origin {
+        if !self.has_era() {
             return Ok(());
+        }
+        if self.tip.point == Point::Origin
+            && block.era != self.era_at_slot_after_tick(block.slot().0)
+        {
+            return Err(wrong(
+                "the chain starts in the era that the Test<Era>HardForkAtEpoch settings of the \
+                 node configuration give, and its first block is of another",
+            ));
         }
         if block.era < self.era {
             return Err(wrong("era downgrade"));
@@ -3049,48 +3090,27 @@ impl LedgerState {
             }
             return Ok(());
         }
-        if !strict {
+        let due = self.era_due_at_epoch(block_epoch);
+        if block.era == due {
             return Ok(());
         }
-        let boundaries = block_epoch - self.epoch.0; // >= 1 here
-        if boundaries == 1 {
-            // Exactly one tick: the first-boundary forecast is complete.
-            if block.era != self.era_due_at_next_boundary() {
-                return Err(wrong(
-                    "era is not the era the epoch tick adopts (no hard fork due, or a due one was not taken)",
-                ));
-            }
-            return Ok(());
+        let error = wrong(
+            "era is not the era the epoch tick adopts (no hard fork due, or a due one was not taken)",
+        );
+        if strict {
+            return Err(error);
         }
-        // Two or more skipped boundaries. Only the FIRST tick can be forecast
-        // from ledger state: a hard fork ratified by the pulser, or a PPUP vote
-        // that only becomes final later, can enact at a LATER boundary inside
-        // the gap, and an exact match here could reject an honest chain, which
-        // is worse than the bug. So accept exactly the monotonic set: never a
-        // downgrade (rejected above), and at most one era per skipped boundary.
-        // The node counts a disagreement with the first-boundary forecast in
-        // `dugite_era_parity_mismatch_total`.
-        //
-        // A gap of two or more epochs is a devnet-only situation. A mainnet or
-        // preprod epoch is 432000 slots and a preview epoch 86400, all at
-        // f = 0.05, so an epoch with no block at all has probability
-        // (0.95)^432000 (about 10^-9600) resp. (0.95)^86400 (about 10^-1900).
-        // A devnet (epochLength 400, f = 0.5) or a node idle for a long time
-        // can plausibly skip one.
-        //
-        // Residual risk, accepted on purpose: across an N-epoch gap a block may
-        // be up to N eras above the ledger even when no fork is pending. The
-        // alternative (cap at the target of a pending HardForkInitiation, an
-        // in-flight pulser ratification, a PPUP vote that could still become
-        // final, or an epoch-keyed trigger) needs those mechanisms read exactly
-        // right at every later boundary; a mistake there halts an honest chain,
-        // which is worse than this residual. It needs an empty epoch to exist at
-        // all (devnet-only) and is visible: the parity counter fires whenever
-        // the block's era differs from the first-boundary forecast.
-        let allowed_up = u32::try_from(boundaries).unwrap_or(u32::MAX);
-        if block.era.to_era_index() > self.era.to_era_index().saturating_add(allowed_up) {
-            return Err(wrong("more eras than skipped epoch boundaries"));
-        }
+        ERA_RULE_DISAGREEMENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        warn!(
+            slot = block.slot().0,
+            block_era = %block.era,
+            ledger_era = %self.era,
+            due = %due,
+            pending_major = ?self.version_change().map(|c| c.major),
+            blocks_after_voting = ?self.blocks_after_voting,
+            "A replayed block starts an era that the ledger's state does not give; the block \
+             is applied, but the same block from a peer would be refused"
+        );
         Ok(())
     }
 
@@ -3464,10 +3484,15 @@ impl LedgerState {
     /// a gap of two or more epochs, as [`Self::block_capacity_after_tick`].
     ///
     /// This is the FORECAST of the boundary (`knownFuturePParams`, the term TICKF reads,
-    /// [`FuturePParams::next_epoch_pparams`]): only a `DefinitePParamsUpdate` is adopted, and a
-    /// queued `PotentialPParamsUpdate` (with or without parameters) yields the CURRENT ones.
-    /// A full tick also adopts the parameters a `PotentialPParamsUpdate (Just pp)` carries (the
-    /// ratification result the boundary enacts); that case is not modelled here.
+    /// [`FuturePParams::next_epoch_pparams`]): a `DefinitePParamsUpdate` is adopted, and a
+    /// queued `PotentialPParamsUpdate (Just pp)` only if the tick settles it first
+    /// ([`Self::settles`]). A full tick does the same: EPOCH sets `cgsCurPParams` to
+    /// `nextEpochPParams govState0` and not to the parameters its plan enacted
+    /// (cardano-ledger 8af7a3a915, `Conway/Rules/Epoch.hs` L327). An update that nothing
+    /// settled would be lost there. dugite's boundary enacts the plan itself, and the two
+    /// agree: in an epoch of two stability windows or more an update stays unsettled only
+    /// if the next block comes more than two of them after the last. A header may be one at
+    /// most, and our own forge makes none beyond that either.
     ///
     /// Only the parameter change is modelled. Everything else a real tick does at a boundary
     /// (enactment of other governance actions, committee changes, reward and pool updates)
@@ -3486,12 +3511,13 @@ impl LedgerState {
             return Cow::Borrowed(current);
         }
         if self.era >= Era::Conway {
-            return Cow::Borrowed(
-                self.gov
-                    .governance
-                    .future_pparams
-                    .next_epoch_pparams(current),
-            );
+            let future = &self.gov.governance.future_pparams;
+            return Cow::Borrowed(match future {
+                FuturePParams::PotentialPParamsUpdate(Some(pending)) if self.settles(slot) => {
+                    pending
+                }
+                _ => future.next_epoch_pparams(current),
+            });
         }
         let Some(proposals) = self.epochs.pending_pp_updates.get(&self.epoch) else {
             return Cow::Borrowed(current);
@@ -3509,6 +3535,23 @@ impl LedgerState {
             }
             None => Cow::Borrowed(current),
         }
+    }
+
+    /// Whether a tick to `slot` settles the pending parameter update before it crosses a
+    /// boundary: `solidifyNextEpochPParams`, the first step of the full tick and of the
+    /// forecast alike (`Shelley/Rules/Tick.hs` L176, `Conway/Rules/Tickf.hs`). The epoch is
+    /// that of `slot`, not the ledger's.
+    ///
+    /// It matters where an epoch is shorter than two stability windows and has one block
+    /// only, the first, after which nothing has settled the update that its own boundary
+    /// predicted. [`HeaderViews`](header_state::HeaderViews) asks for the first slot of an
+    /// epoch, which gives the answer for all of them there.
+    fn settles(&self, slot: u64) -> bool {
+        let next = self.epoch_of_slot(slot).saturating_add(1);
+        slot >= governance::point_of_no_return(
+            self.first_slot_of_epoch(next),
+            self.stability_window_3kf,
+        )
     }
 
     /// `(maxBlockBodySize, maxBlockHeaderSize, maxBlockExUnits.mem,
@@ -4187,6 +4230,7 @@ impl LedgerState {
         self.epoch = new_state.epoch;
         self.pending_era_transition = new_state.pending_era_transition;
         self.era_starts = new_state.era_starts.clone();
+        self.blocks_after_voting = new_state.blocks_after_voting;
         self.utxo.epoch_fees = new_state.utxo.epoch_fees;
         self.utxo.pending_donations = new_state.utxo.pending_donations;
         // #782: top-level field, not covered by the sub-state copies above.

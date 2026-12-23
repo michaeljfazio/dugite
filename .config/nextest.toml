@@ -29,6 +29,12 @@ slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
 filter = 'test(=node::real_chain_header_tests::real_preprod_headers_are_accepted_at_every_distance)'
 slow-timeout = { period = "120s", terminate-after = 35, grace-period = "10s" }
 
+# The mainnet pieces (ignored, need DUGITE_MAINNET_SAMPLES) apply up to 42,000 blocks each in a debug
+# build. 20 minutes.
+[[profile.default.overrides]]
+filter = 'binary(=mainnet_forks_from_samples)'
+slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
+
 [profile.ci]
 # CI runs all tests even if some fail
 fail-fast = false

@@ -763,7 +763,6 @@ fn dump_snapshot_ledger(
             conway_committee_members = genesis.committee_members();
             conway_constitution = Some(genesis.to_ledger_constitution());
             if node::chain_starts_in_conway(
-                protocol_params.protocol_version_major,
                 &node_config.hard_fork_triggers(),
                 node::epoch::shelley_transition_epoch_for_magic(network_magic),
             ) {

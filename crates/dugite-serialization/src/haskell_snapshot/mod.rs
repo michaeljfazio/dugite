@@ -68,7 +68,7 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
     }
 
     // ── Ledger telescope ───────────────────────────────────────────────────
-    let (tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, era, n) =
+    let (tip_slot, tip_block_no, tip_hash, epoch, new_epoch_state, blocks_after_voting, era, n) =
         decode_ledger_telescope(&data[off..])?;
     off += n;
 
@@ -88,6 +88,7 @@ pub fn decode_state_file(data: &[u8]) -> Result<HaskellLedgerState, Serializatio
         tip_hash,
         epoch,
         era,
+        blocks_after_voting: Some(blocks_after_voting),
         new_epoch_state,
         praos_state,
     })
@@ -125,6 +126,7 @@ fn decode_ledger_telescope(
         Hash32,
         EpochNo,
         HaskellNewEpochState,
+        u32,
         Era,
         usize,
     ),
@@ -205,8 +207,15 @@ fn decode_ledger_telescope(
     let (epoch, new_epoch_state, n) = decode_new_epoch_state(&data[off..])?;
     off += n;
 
-    // [2] shelley_transition: uint — skip
-    off += skip_cbor_value(&data[off..])?;
+    // [2] ShelleyTransition: `shelleyAfterVoting :: Word32` (`Shelley/Ledger/Ledger.hs`
+    // L818-827).
+    let (after_voting, n) = decode_uint(&data[off..])?;
+    off += n;
+    let after_voting = u32::try_from(after_voting).map_err(|_| {
+        SerializationError::CborDecode(format!(
+            "ShelleyTransition: {after_voting} blocks after the voting deadline is not a Word32"
+        ))
+    })?;
 
     // [3] peras_round: StrictMaybe — skip if present (array(4) format)
     if sls_len == 4 {
@@ -219,6 +228,7 @@ fn decode_ledger_telescope(
         tip_hash,
         epoch,
         new_epoch_state,
+        after_voting,
         era,
         off,
     ))
@@ -901,6 +911,7 @@ pub fn minimal_haskell_state_for_test(
         last_epoch_block_nonce: Hash32::ZERO,
     };
     HaskellLedgerState {
+        blocks_after_voting: None,
         tip_slot: SlotNo(0),
         tip_block_no: 0,
         tip_hash: Hash32::ZERO,

@@ -98,6 +98,9 @@ pub struct LedgerStateSnapshot {
     /// SNAPSHOT_VERSION 42). `era_history` needs them after a restart: the
     /// per-network table cannot know a devnet's mid-chain fork epoch.
     pub era_starts: Vec<(Era, EpochNo)>,
+    /// `LedgerState::blocks_after_voting` (added in SNAPSHOT_VERSION 52). It has no
+    /// serde default on purpose: a missing count must never be read as 0.
+    pub blocks_after_voting: Option<u32>,
     /// Current epoch
     pub epoch: EpochNo,
     /// Shelley epoch length in slots
@@ -480,6 +483,7 @@ impl From<&super::LedgerState> for LedgerStateSnapshot {
             era: s.era,
             pending_era_transition: s.pending_era_transition,
             era_starts: s.era_starts.clone(),
+            blocks_after_voting: s.blocks_after_voting,
             epoch: s.epoch,
             epoch_length: s.epoch_length,
             shelley_transition_epoch: s.shelley_transition_epoch,
@@ -609,6 +613,7 @@ impl From<LedgerStateSnapshot> for super::LedgerState {
             era: s.era,
             pending_era_transition: s.pending_era_transition,
             era_starts: s.era_starts,
+            blocks_after_voting: s.blocks_after_voting,
             epoch: s.epoch,
             epoch_length: s.epoch_length,
             shelley_transition_epoch: s.shelley_transition_epoch,
@@ -1431,6 +1436,7 @@ mod tests {
             era,
             pending_era_transition,
             era_starts,
+            blocks_after_voting,
             epoch,
             epoch_length,
             shelley_transition_epoch,
@@ -1517,6 +1523,7 @@ mod tests {
         // `stability_window` is a legacy field the `From` impl hardcodes to 0
         // for every new snapshot. It still occupies bytes, so it is under the
         // hash; there is simply no non-zero value to give it.
+        assert!(blocks_after_voting.is_some_and(|n| n > 0));
         assert_eq!(*stability_window, 0, "legacy field is always written as 0");
 
         macro_rules! at_least_two {

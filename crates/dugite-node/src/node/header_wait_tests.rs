@@ -586,7 +586,7 @@ async fn the_era_due_on_both_sides_of_a_voted_hard_fork() {
     let mut h = Harness::new_with(8, FORK_K, dugite_storage::StorageConfig::default()).await;
     h.node.consensus.set_strict_verification(true);
     let start = h.bootstrap(Era::Babbage, 8).await;
-    h.schedule_hard_fork(9).await;
+    h.vote_hard_fork(9).await;
     let m = h.node.metrics.clone();
     let mut chain = vec![(start, Vec::new())];
     for (number, from) in (2..).zip(BEFORE_THE_FORK) {
@@ -760,9 +760,9 @@ async fn the_era_history_is_written_before_the_ledger_is_published() {
     assert_eq!(history.read().await.current_era(), Era::Conway);
 }
 
-/// A node that starts inside the voting window does not have the blocks before its
-/// first state in its header states. It counts them in the store, and the era of the
-/// next epoch is that of `shelleyAfterVoting >= k`, as if it had never stopped. A
+/// A node that starts inside the voting window has the count in its snapshot, and the
+/// era of the next epoch is that of `shelleyAfterVoting >= k`, as if it had never
+/// stopped. If the ledger came without a count, the node counts in the store, and a
 /// store that cannot tell makes the header wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_does_not_lose_the_blocks_after_the_voting_deadline() {
@@ -775,7 +775,7 @@ async fn a_restart_does_not_lose_the_blocks_after_the_voting_deadline() {
         let mut h = Harness::new_with(8, K, dugite_storage::StorageConfig::default()).await;
         let mut tip = h.bootstrap(Era::Babbage, 8).await;
         assert!(tip.0 < 20, "control");
-        h.schedule_hard_fork(9).await;
+        h.vote_hard_fork(9).await;
         for (number, target) in (2..).zip(targets) {
             tip = extend(&mut h, tip, number, *target).await;
         }
@@ -794,8 +794,9 @@ async fn extend(h: &mut Harness, tip: (u64, Hash32), number: u64, target: u64) -
 }
 
 /// A header at `slot`, in the epoch after that of our `tip`, is due in the era `due`,
-/// for a node that never stopped and for one that starts again at `tip` and has its
-/// store. Without the store, or with a part of it, the header waits.
+/// for a node that never stopped, for one that starts again at `tip`, and for one that
+/// starts without the count and has its store. Without the store, or with a part of it,
+/// the header waits.
 async fn due_after_a_restart(h: &Harness, tip: (u64, Hash32), slot: u64, due: Era) {
     let ready = self::due(due);
     assert_eq!(
@@ -804,20 +805,31 @@ async fn due_after_a_restart(h: &Harness, tip: (u64, Hash32), slot: u64, due: Er
         "never stopped"
     );
 
-    let loaded = restarted_ledger(h).await;
-    let start = loaded.header_history().current().mark().after_voting;
-    assert_eq!(start.blocks, 0, "control: the history starts again");
-    assert_eq!(start.uncounted.map(|t| t.hash), Some(tip.1));
-    let restarted = |shadow: HeaderShadow| {
-        shadow.publish(&loaded);
+    let new = || HeaderShadow::new(Arc::new(NodeMetrics::new()));
+    let from = |loaded: &dugite_ledger::LedgerState, shadow: HeaderShadow| {
+        shadow.publish(loaded);
         let addr = "127.0.0.1:1".parse().unwrap();
         let mut peer = PeerShadow::new(Arc::new(shadow), &h.node.consensus, addr);
         peer.anchor(&at(tip));
         peer
     };
-    let new = || HeaderShadow::new(Arc::new(NodeMetrics::new()));
+    let loaded = restarted_ledger(h).await;
+    let start = loaded.header_history().current().mark().after_voting;
+    assert_eq!(start.uncounted, None, "the snapshot has the count");
+    assert_eq!(
+        gate(from(&loaded, new()), slot).await,
+        ready,
+        "started again"
+    );
+
+    let mut loaded = restarted_ledger(h).await;
+    loaded.blocks_after_voting = None;
+    let start = loaded.header_history().current().mark().after_voting;
+    assert_eq!(start.blocks, 0, "control: the history starts again");
+    assert_eq!(start.uncounted.map(|t| t.hash), Some(tip.1));
+    let restarted = |shadow| from(&loaded, shadow);
     let stored = new().with_chain_db(h.node.chain_db.clone());
-    assert_eq!(gate(restarted(stored), slot).await, ready, "started again");
+    assert_eq!(gate(restarted(stored), slot).await, ready, "from the store");
     assert_eq!(
         gate(restarted(new()), slot).await,
         None,
@@ -859,7 +871,7 @@ async fn a_restart_in_a_short_epoch_counts_the_blocks_of_that_epoch_only() {
         before += u64::from((80..EPOCH_LENGTH).contains(&tip.0));
     }
     // The update is proposed in epoch 1, for epoch 2.
-    h.schedule_hard_fork(9).await;
+    h.vote_hard_fork(9).await;
     let mut inside = 1;
     for target in [120, 140, 160] {
         number += 1;

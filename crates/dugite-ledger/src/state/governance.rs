@@ -1224,7 +1224,7 @@ pub(crate) fn solidify_next_epoch_pparams(
     stability_window_3kf: u64,
     gov: &mut GovSubState,
 ) {
-    let point_of_no_return = first_slot_next_epoch.saturating_sub(2 * stability_window_3kf);
+    let point_of_no_return = point_of_no_return(first_slot_next_epoch, stability_window_3kf);
     if slot < point_of_no_return {
         return;
     }
@@ -1237,6 +1237,14 @@ pub(crate) fn solidify_next_epoch_pparams(
             point_of_no_return, "futurePParams solidified at the point of no return"
         );
     }
+}
+
+/// The first slot of an epoch at which its pending parameter update is settled:
+/// `firstSlotNextEpoch *- Duration (2 * stabilityWindow)`, where the ledger's `*-` stops at 0
+/// (cardano-ledger `Slot.hs` L63-64). The voting deadline of consensus is the same slot, but
+/// wraps there ([`HeaderClock::voting_deadline`](super::header_state::HeaderClock)).
+pub(crate) fn point_of_no_return(first_slot_next_epoch: u64, stability_window_3kf: u64) -> u64 {
+    first_slot_next_epoch.saturating_sub(stability_window_3kf.saturating_mul(2))
 }
 
 /// Haskell `predictFuturePParams` — run on every NON-boundary tick (#977).
@@ -1610,14 +1618,16 @@ fn compute_pulsed_ratify_state(
 ///
 /// 1. `cgsFuturePParamsL .~ PotentialPParamsUpdate Nothing`, UNCONDITIONALLY
 ///    — whatever enacted, the epoch just ended's prediction is discarded
-///    wholesale and rebuilt by `predict_future_pparams` on later blocks.
+///    wholesale.
 /// 2. `setFreshDRepPulsingState` — the DRep distribution, the ratification
 ///    snapshot, and the frozen pulser result, in that order, each computed
-///    from the state the previous step left.
+///    from the state the previous step left. It ends with
+///    `predictFuturePParams` (`Conway/Governance.hs` L496-498), so the boundary
+///    itself leaves the update that its new plan enacts.
 ///
-/// The reset must come FIRST: the pulser frozen in step 2 describes the NEXT
-/// boundary, and prediction may only read it on LATER blocks. Haskell's
-/// NEWEPOCH takes the boundary branch or the predict branch, never both.
+/// The reset must come FIRST: the prediction at the end of step 2 reads the
+/// pulser frozen there, which describes the NEXT boundary, and fills in what the
+/// reset cleared.
 ///
 /// # `new_epoch` is Haskell's `eNo`, and it is NOT the epoch that just ended
 ///

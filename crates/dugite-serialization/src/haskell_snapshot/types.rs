@@ -19,6 +19,9 @@ pub struct HaskellLedgerState {
     /// The era of the telescope's current element (index = array length - 1). It fixes the
     /// native-script grammar of the UTxO's reference scripts.
     pub era: Era,
+    /// `shelleyAfterVoting`: the blocks of the epoch from the voting deadline on. A
+    /// `state` file always has it. `None` says that the source has not, never 0.
+    pub blocks_after_voting: Option<u32>,
     pub new_epoch_state: HaskellNewEpochState,
     pub praos_state: HaskellPraosState,
 }

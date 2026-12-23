@@ -20,6 +20,7 @@ use dugite_primitives::hash::{blake2b_224, Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{BlockNo, SlotNo};
 
+use super::era_tag_tests::triggers_up_to;
 use crate::genesis::ShelleyGenesis;
 
 /// Local devnet magic: not in the known-network table, so the Shelley
@@ -133,7 +134,8 @@ pub(super) fn genesis_json_with_supply(
 /// A ledger at genesis for a Conway-from-genesis devnet, seeded through the
 /// production `init_fresh_ledger` path.
 fn genesis_ledger() -> LedgerState {
-    ledger_for(&devnet_genesis(), DEVNET_MAGIC)
+    let triggers: Vec<_> = triggers_up_to(Era::Conway).into_iter().collect();
+    ledger_with_triggers(&devnet_genesis(), DEVNET_MAGIC, &triggers)
 }
 
 /// A ledger at genesis for `genesis` under `magic`, through the production

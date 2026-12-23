@@ -1946,37 +1946,8 @@ impl Node {
 
     /// The epoch the ledger's next hard fork starts in, once it is KNOWN (`TransitionKnown`);
     /// see [`dugite_ledger::LedgerState::known_hard_fork`].
-    ///
-    /// The `shelleyAfterVoting >= k` guard counts the selected-chain blocks at or after the
-    /// voting deadline, up to the ledger tip. The ledger lock is released before the ChainDB is
-    /// read, so the two are never held together in the reverse of the documented order.
     pub(crate) async fn known_hard_fork_epoch(&self) -> Option<u64> {
-        let (known, deadline, k, tip_slot) = {
-            let ls = self.ledger_state.read().await;
-            (
-                ls.known_hard_fork()?,
-                ls.after_voting_window_start(),
-                ls.security_param,
-                ls.tip.point.slot().map(|s| s.0),
-            )
-        };
-        if !known.needs_k_blocks_after_voting {
-            return Some(known.epoch);
-        }
-        // Bounded: this runs on the block-apply task and on the query refresh timer, so it must
-        // never wait on a ChainDB writer for long. A refresh that cannot read the ChainDB drops
-        // back to the unannounced shape for that refresh only (the next one is 1 Hz at tip);
-        // the answer is not cached across refreshes.
-        let db = tokio::time::timeout(std::time::Duration::from_millis(250), self.chain_db.read())
-            .await
-            .ok()?;
-        let counted = db
-            .count_selected_blocks_in_slot_range(deadline, tip_slot?)
-            .inspect_err(|e| {
-                tracing::warn!("Cannot count the blocks after the voting deadline: {e}")
-            })
-            .ok()?;
-        (counted as u64 >= k).then_some(known.epoch)
+        self.ledger_state.read().await.known_hard_fork()
     }
 }
 

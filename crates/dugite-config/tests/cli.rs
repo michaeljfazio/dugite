@@ -278,6 +278,22 @@ fn validate_accepts_what_init_writes() {
         assert!(init.success());
         let (ok, out) = run(&["validate"], &path);
         assert!(ok, "{net}: {out}");
+        assert!(!out.contains("HardForkAtEpoch"), "{net}: {out}");
+        // The chain starts in the same era as with the configuration cardano-node ships.
+        let ours = NodeConfig::load(&path).unwrap();
+        let theirs = NodeConfig::load(&shipped(&format!("{net}/config.json"))).unwrap();
+        assert_eq!(
+            ours.hard_fork_triggers(),
+            theirs.hard_fork_triggers(),
+            "{net}"
+        );
+        assert_eq!(
+            ours.hard_fork_triggers().is_empty(),
+            net != "preview",
+            "{net}"
+        );
+        let (ok, out) = run(&["validate"], &shipped(&format!("{net}/config.json")));
+        assert!(ok && !out.contains("HardForkAtEpoch"), "{net}: {out}");
     }
 }
 

@@ -75,7 +75,9 @@ pub(super) fn node_config_with(
 /// retention is the production default (10 000 blocks), so before shutdown
 /// every block is still volatile. `blocks[i]` is B(i+1). The Byron genesis
 /// has the same k.
-async fn chain(storage: &dugite_storage::StorageConfig) -> (Harness, Vec<(u64, Hash32)>) {
+pub(super) async fn chain(
+    storage: &dugite_storage::StorageConfig,
+) -> (Harness, Vec<(u64, Hash32)>) {
     chain_with(storage, Some(K)).await
 }
 
@@ -116,7 +118,7 @@ async fn chain_with(
 
 /// The graceful stop as `run` performs it: the shutdown flush (which persists
 /// the ChainDB), then the shutdown ledger snapshot.
-async fn graceful_stop(h: &Harness) {
+pub(super) async fn graceful_stop(h: &Harness) {
     h.node.flush_chain_db_for_shutdown().await;
     h.node.save_ledger_snapshot().await;
 }

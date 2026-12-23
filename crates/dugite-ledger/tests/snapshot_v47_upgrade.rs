@@ -18,6 +18,9 @@
 //!
 //! And for version 50 -> 51 (`PoolRegistration.metadata_hash`, the registered bytes in place
 //! of 32 bytes padded with zeros).
+//!
+//! And for version 51 -> 52 (`LedgerStateSnapshot.blocks_after_voting`, how many blocks the
+//! epoch has after its voting deadline).
 
 use dugite_ledger::LedgerState;
 use std::path::{Path, PathBuf};
@@ -93,16 +96,21 @@ fn the_current_decoder_does_not_read_a_v47_payload() {
     assert!(LedgerState::load_snapshot(&path).is_err());
 }
 
-/// `payload` with the only occurrence of `field` replaced by `with`, checked against the
-/// hash published for the resulting version, so this is that version's own layout and not a
-/// guess at it.
-fn older_payload(payload: &[u8], field: &[u8], with: &[u8], published_hash: &str) -> Vec<u8> {
+/// `payload` with the only occurrence of `field` replaced by `with`.
+fn replaced(payload: &[u8], field: &[u8], with: &[u8]) -> Vec<u8> {
     let at: Vec<usize> = (0..=payload.len() - field.len())
         .filter(|&i| payload[i..].starts_with(field))
         .collect();
     assert_eq!(at.len(), 1, "the field is written exactly once");
     let mut old = payload.to_vec();
     old.splice(at[0]..at[0] + field.len(), with.iter().copied());
+    old
+}
+
+/// [`replaced`], checked against the hash published for the resulting version, so this is that
+/// version's own layout and not a guess at it.
+fn older_payload(payload: &[u8], field: &[u8], with: &[u8], published_hash: &str) -> Vec<u8> {
+    let old = replaced(payload, field, with);
     assert_published(&old, published_hash);
     old
 }
@@ -116,9 +124,22 @@ fn assert_published(payload: &[u8], published_hash: &str) {
     assert_eq!(hash, published_hash, "the published layout hash");
 }
 
-/// The canonical fixture as version 50 wrote it: every pool metadata hash as a `Hash32`.
-fn v50_payload() -> Vec<u8> {
+/// The canonical fixture as version 51 wrote it: without the count that follows the eras'
+/// start epochs.
+fn v51_payload() -> Vec<u8> {
     use dugite_ledger::state::snapshot_format::LedgerStateSnapshot;
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    assert!(state.era_starts.len() >= 2 && state.blocks_after_voting.is_some());
+    older_payload(
+        &bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap(),
+        &bincode::serialize(&(&state.era_starts, state.blocks_after_voting)).unwrap(),
+        &bincode::serialize(&state.era_starts).unwrap(),
+        "2470467693a10898b36f5fc720f4eca041a49e82d5807f0abe74cc38c0c4f785",
+    )
+}
+
+/// As version 50 wrote it: every pool metadata hash as a `Hash32`.
+fn v50_payload() -> Vec<u8> {
     let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
     let hash = state
         .certs
@@ -129,7 +150,7 @@ fn v50_payload() -> Vec<u8> {
     let then = dugite_primitives::hash::Hash32::from_bytes(hash[..].try_into().unwrap());
     let now = bincode::serialize(&hash).unwrap();
     let then = bincode::serialize(&then).unwrap();
-    let payload = bincode::serialize(&LedgerStateSnapshot::from(&state)).unwrap();
+    let payload = v51_payload();
     let mut old = Vec::new();
     let mut at = 0;
     while at < payload.len() {
@@ -194,10 +215,17 @@ fn a_version_49_snapshot_is_refused_quarantined_and_replayed() {
 #[test]
 fn a_version_50_snapshot_is_refused_quarantined_and_replayed() {
     refused_quarantined_and_replayed(50, v50_payload());
+    assert!(load_as_current(&v50_payload()).is_err());
 
-    // Only the version byte refuses this one. A `Hash32` is written as 64 hex characters, which
-    // a byte string takes too, so with the byte forged the payload loads with a wrong hash.
-    let misread = load_as_current(&v50_payload()).expect("nothing but the version byte refuses");
+    // Its hashes alone would not refuse it. A `Hash32` is written as 64 hex characters, which a
+    // byte string takes too, so with the count of version 52 added it loads with a wrong hash.
+    let state = dugite_ledger::state::test_fixtures::populated_ledger_state();
+    let with_count = replaced(
+        &v50_payload(),
+        &bincode::serialize(&state.era_starts).unwrap(),
+        &bincode::serialize(&(&state.era_starts, state.blocks_after_voting)).unwrap(),
+    );
+    let misread = load_as_current(&with_count).expect("nothing but the version byte refuses");
     let hashes: Vec<_> = misread
         .certs
         .pool_params
@@ -205,6 +233,12 @@ fn a_version_50_snapshot_is_refused_quarantined_and_replayed() {
         .filter_map(|p| p.metadata_hash.clone())
         .collect();
     assert_eq!(hashes, [b"14".repeat(32)]);
+}
+
+#[test]
+fn a_version_51_snapshot_is_refused_quarantined_and_replayed() {
+    refused_quarantined_and_replayed(51, v51_payload());
+    assert!(load_as_current(&v51_payload()).is_err());
 }
 
 /// Loads `payload` with the version byte forged to the current version.

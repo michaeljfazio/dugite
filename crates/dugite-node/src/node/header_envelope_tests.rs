@@ -498,7 +498,19 @@ async fn a_tpraos_header_is_judged_by_its_own_declared_major() {
         .expect("decodes")
         .header
         .prev_hash;
-    let mut h = Harness::new_with_byron_genesis(PV, parent).await;
+    // The chain starts in Mary: the era is matched before the version
+    // (`HardFork/Combinator/Ledger.hs` L395-428).
+    let config = crate::config::NodeConfig {
+        shelley_genesis_file: Some("shelley-genesis.json".into()),
+        network_magic: Some(42),
+        byron_genesis_hash: Some(parent.to_hex()),
+        test_shelley_hard_fork_at_epoch: Some(0),
+        test_allegra_hard_fork_at_epoch: Some(0),
+        test_mary_hard_fork_at_epoch: Some(0),
+        ..Default::default()
+    };
+    let storage = dugite_storage::StorageConfig::default();
+    let mut h = Harness::new_with_config(PV, 40, storage, |g| g, |_| config).await;
     // A real mid-chain Mary block offered to a fresh node (ledger at `Origin`)
     // fails the envelope's block-number check first (`validateEnvelope` runs
     // `UnexpectedBlockNo` before anything else, so the order is Haskell's).

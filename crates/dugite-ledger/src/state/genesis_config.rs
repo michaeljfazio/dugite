@@ -91,7 +91,8 @@ impl LedgerState {
     /// Apply the genesis-derived configuration to this ledger, and remember it so that a later
     /// [`Self::adopt_snapshot_state`] applies the same configuration to the state it adopts.
     ///
-    /// This never touches chain state: it sets fields only. In particular it does NOT reset
+    /// This never touches chain state: it sets fields only. A chain without a block has its
+    /// start era from here ([`super::start_era`]). In particular it does NOT reset
     /// `epochs.reserves` to the supply (a restored ledger's reserves are chain state; a fresh
     /// genesis ledger resets them with [`Self::reset_reserves_to_max_supply`]), and it does NOT
     /// seed the Praos nonces from the genesis hash (a fresh ledger does that with
@@ -138,6 +139,9 @@ impl LedgerState {
         }
         self.conway_genesis_init = conway_genesis_init.clone();
         self.set_hard_fork_triggers(hard_fork_triggers.clone());
+        if self.tip.point == dugite_primitives::block::Point::Origin {
+            self.era = super::start_era(hard_fork_triggers, *shelley_transition_epoch);
+        }
 
         self.genesis_config = Some(Arc::new(config.clone()));
     }

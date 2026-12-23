@@ -31,7 +31,11 @@ The configuration file uses PascalCase keys (matching the cardano-node conventio
   "MinSeverity": "Info",
   "LogDirective": "info",
   "MetricsPort": 12796,
-  "ExperimentalHardForksEnabled": true
+  "ExperimentalHardForksEnabled": true,
+  "TestShelleyHardForkAtEpoch": 0,
+  "TestAllegraHardForkAtEpoch": 0,
+  "TestMaryHardForkAtEpoch": 0,
+  "TestAlonzoHardForkAtEpoch": 0
 }
 ```
 
@@ -101,6 +105,35 @@ against the config file's directory), that every configured hash is exactly
 of these failing is a fatal startup error naming the era.
 
 > **Tip:** Genesis files for each network can be downloaded from the [Cardano Operations Book](https://book.world.dev.cardano.org/).
+
+### Hard Forks at a Given Epoch
+
+`TestShelleyHardForkAtEpoch`, `TestAllegraHardForkAtEpoch`, `TestMaryHardForkAtEpoch`,
+`TestAlonzoHardForkAtEpoch`, `TestBabbageHardForkAtEpoch`, `TestConwayHardForkAtEpoch` and
+`TestDijkstraHardForkAtEpoch` (integers, default none) are cardano-node's. An era with
+such a line starts at that epoch. An era without one starts when the chain votes for its
+protocol version. The eras with a `0` decide in which era the chain **starts**. The
+protocol version in the Shelley genesis does not.
+
+| Network | Lines |
+|---------|-------|
+| mainnet, preprod | none; they start in Byron |
+| preview | Shelley, Allegra, Mary and Alonzo at `0`; it starts in Alonzo |
+| our local devnet | Shelley to Conway at `0`; it starts in Conway |
+| a network of your own | the same lines as in the configuration of its cardano-nodes |
+
+Every era up to the first one of the chain needs its line. With Conway at `0` alone the
+chain starts in Shelley. Dugite has no table entry for a network of your own, so without
+lines it starts in Shelley, not in Byron. A Byron era on such a network is not supported
+yet: with `TestShelleyHardForkAtEpoch` above `0` the chain starts in Byron, but dugite
+counts its epochs and slot times as if there were no Byron epochs (issue #2004). Dugite makes blocks from the Babbage era on. On
+a chain that is in an earlier era, a block producer follows the chain, logs `Not forging`
+once, and forges when the chain reaches Babbage.
+
+The lines must stay as they were when the chain started. If the first stored block is of
+another era than they give, or none is stored and the network is a public one whose first
+era is another, the node refuses to start, names the lines to add or to
+remove, and leaves the database as it is.
 
 ### P2P Parameters
 
@@ -359,7 +392,8 @@ already holding it, instead of two nodes silently interleaving writes.
 
 The smallest configuration names the four era genesis files; everything else
 takes the defaults tabulated above, and the network magic comes from the Shelley
-genesis:
+genesis. This is enough for mainnet and preprod; other networks also need the lines of
+[Hard Forks at a Given Epoch](#hard-forks-at-a-given-epoch):
 
 ```json
 {

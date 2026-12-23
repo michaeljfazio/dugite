@@ -437,14 +437,39 @@ async fn a_session_from_origin() {
     counted(&m);
 }
 
-/// While our own chain is empty nothing tells the era of the first epoch, and the
-/// peer's tag is believed. Once we have the peer's blocks, states made with
+/// Our configuration tells the era in which the chain starts, so with an empty chain
+/// of our own a first header with another tag is refused, and the honest one is not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_header_of_a_chain_needs_the_tag_of_its_start_era() {
+    let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
+    h.node.consensus.set_strict_verification(true);
+    h.node.publish_view_now().await;
+    let m = h.node.metrics.clone();
+    let blocks = chain(&h, (0, Hash32::ZERO), 1, 2).await;
+
+    let mut liar = session(&h, &Point::Origin);
+    send(&mut liar, &tagged(&blocks[0].1, 5)).await;
+    assert_eq!(counted(&m), [("refused", 1)]);
+
+    let mut peer = session(&h, &Point::Origin);
+    send(&mut peer, &blocks[0].1).await;
+    h.deliver(&blocks[0].0).await;
+    send(&mut peer, &blocks[1].1).await;
+    eventually("both judged", || read(&m.header_check_accepted_total) == 2).await;
+    assert_eq!(counted(&m), [("accepted", 2), ("refused", 1)]);
+    assert_eq!(alarms(&m), (0, 0, 0));
+}
+
+/// A ledger that was given no configuration cannot tell the era of the first epoch
+/// while our own chain is empty, and the peer's tag is believed. (A node always has
+/// one.) Once we have the peer's blocks, states made with
 /// another era are dropped, not held against the ledger's: Babbage's candidate
 /// nonce still takes the first header here, Conway's does not.
 #[tokio::test(flavor = "multi_thread")]
 async fn states_made_with_a_wrong_era_are_dropped_when_ours_is_known() {
     let mut h = Harness::new_with(CONWAY.1, K, dugite_storage::StorageConfig::default()).await;
     h.node.consensus.set_strict_verification(true);
+    h.node.ledger_state.write().await.genesis_config = None;
     h.node.publish_view_now().await;
     let m = h.node.metrics.clone();
     let blocks = chain(&h, (0, Hash32::ZERO), 1, 3).await;
@@ -599,7 +624,7 @@ async fn a_refusal_before_the_header_comes_is_compared() {
 }
 
 #[derive(Clone, Default)]
-struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+pub(super) struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -613,7 +638,7 @@ impl std::io::Write for Log {
 
 impl Log {
     /// Collect what this thread logs from `INFO` on, until the guard is dropped.
-    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+    pub(super) fn start() -> (Self, tracing::subscriber::DefaultGuard) {
         let log = Self::default();
         let to = log.clone();
         crate::test_log::keep_callsites_live();
@@ -628,7 +653,7 @@ impl Log {
         (log, guard)
     }
 
-    fn take(&self) -> String {
+    pub(super) fn take(&self) -> String {
         String::from_utf8(std::mem::take(&mut *self.0.lock().unwrap())).unwrap()
     }
 }

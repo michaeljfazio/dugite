@@ -103,6 +103,7 @@ pub fn populated_ledger_state() -> LedgerState {
         (dugite_primitives::era::Era::Babbage, EpochNo(236)),
         (dugite_primitives::era::Era::Conway, EpochNo(290)),
     ];
+    state.blocks_after_voting = Some(1_234);
     state.epoch_length = 432_000;
     state.shelley_transition_epoch = 208;
     state.byron_epoch_length = 21_600;

@@ -59,6 +59,7 @@ fn fee_delta(slot: u64, hash_byte: u8, running_fees: u64, block_no: u64) -> Ledg
         pending_avvm_return: 0,
         era_start: None,
         ptr_stake_excluded: false,
+        blocks_after_voting: Some(0),
         opcert_counter_update: None,
     };
     delta
@@ -1007,6 +1008,7 @@ fn apply_block_with_inserts(
         pending_avvm_return: 0,
         era_start: None,
         ptr_stake_excluded: false,
+        blocks_after_voting: Some(0),
         opcert_counter_update: None,
     };
     // Mirror the tip update apply_delta_to_state would do.

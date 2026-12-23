@@ -23,9 +23,12 @@ use dugite_primitives::transaction::{
 use dugite_primitives::value::Lovelace;
 
 use super::header_state::{HeaderClock, HeaderHistory, HeaderState, HeaderViews, ViewLookup};
-use super::tests::{governance_test_state, make_test_block};
+use super::tests::{
+    governance_test_state, make_byron_ledger_state, make_byron_main_block_test, make_test_block,
+};
 use super::{BlockValidationMode, LedgerState};
 use crate::ledger_seq::LedgerSeq;
+use crate::utxo_diff::UtxoDiff;
 
 const EPOCH: u64 = 100;
 /// `3k/f`: the forecast range, and Babbage's nonce freeze.
@@ -33,6 +36,8 @@ const W3: u64 = 20;
 /// `4k/f`: the nonce freeze from Conway on.
 const W4: u64 = 27;
 const POOLS: u8 = 5;
+/// The k of [`Chain::with_a_voted_fork`].
+const FORK_K: u64 = 7;
 
 struct Applied {
     block: Block,
@@ -60,6 +65,10 @@ fn point(block: &Block) -> Point {
 
 impl Chain {
     fn new() -> Self {
+        Self::configured(|_| {})
+    }
+
+    fn configured(configure: impl FnOnce(&mut LedgerState)) -> Self {
         let mut ledger = governance_test_state();
         ledger.era = Era::Babbage;
         ledger.epochs.protocol_params.protocol_version_major = 8;
@@ -71,6 +80,7 @@ impl Chain {
         ledger.randomness_stabilisation_window = W4;
         ledger.update_quorum = 1;
         ledger.set_genesis_hash(Hash32::from_bytes([0x5e; 32]));
+        configure(&mut ledger);
         let seq = LedgerSeq::new(ledger.clone_without_utxos(), 1000, 7);
         let mut views = HeaderViews::default();
         views.update(&ledger, ledger.epoch);
@@ -107,6 +117,9 @@ impl Chain {
 
     fn apply_block(&mut self, block: Block) {
         let gov = Arc::clone(&self.seq_governance());
+        self.ledger
+            .check_block_era(&block)
+            .expect("the block's era is the one that is due");
         let mut delta = self
             .ledger
             .apply_block_with_delta(&block, BlockValidationMode::ApplyOnly)
@@ -203,6 +216,14 @@ impl Chain {
 
     fn rollback(&mut self, to: usize) {
         let target = point(&self.applied[to].block);
+        // The UTxO diffs go back k blocks. No block here has a transaction, so what the
+        // older ones changed is nothing.
+        let diffs = &mut self.ledger.utxo.diff_seq.diffs;
+        while diffs.len() < self.applied.len() {
+            let older = &self.applied[self.applied.len() - 1 - diffs.len()].block;
+            assert!(older.transactions.is_empty());
+            diffs.push_front((older.slot(), *older.hash(), UtxoDiff::new()));
+        }
         self.ledger
             .rollback_via_seq(&mut self.seq, &target)
             .expect("the target is in the window");
@@ -215,9 +236,22 @@ impl Chain {
         HeaderClock::of(&self.ledger)
     }
 
-    /// The chain described at the top of the file.
+    /// The chain described at the top of the file, with a k that keeps all its blocks in
+    /// the history. That is more than an epoch has after its voting deadline, so the hard
+    /// fork to Conway has a trigger.
     fn with_every_change() -> Self {
-        let mut c = Self::new();
+        Self::every_change(Self::configured(|ledger| {
+            ledger.set_hard_fork_triggers([(Era::Conway, 2)].into_iter().collect());
+        }))
+    }
+
+    /// The same chain, but the hard fork comes by the protocol version: k of the ten
+    /// blocks after a voting deadline are enough. The history has the last k states only.
+    fn with_a_voted_fork() -> Self {
+        Self::every_change(Self::configured(|ledger| ledger.security_param = FORK_K))
+    }
+
+    fn every_change(mut c: Self) -> Self {
         c.full_epoch(0, |c| {
             c.vote_update(ProtocolParamUpdate {
                 max_block_body_size: Some(70_001),
@@ -289,7 +323,11 @@ impl Chain {
                     panic!("no view for slot {slot} from {}", a.block.slot().0);
                 };
                 let at = format!("slot {slot} from the intersection {}", a.block.slot().0);
-                assert_eq!(v.era, Some(state.era_at_slot_after_tick(slot)), "{at}");
+                let votes = a.live.mark().after_voting;
+                let era = self
+                    .views
+                    .era_from(state.epoch, votes, state.security_param, epoch);
+                assert_eq!(era, Ok(Some(state.era_at_slot_after_tick(slot))), "{at}");
                 assert_eq!(
                     v.protocol_major,
                     state.protocol_major_for_slot(slot),
@@ -323,7 +361,7 @@ impl Chain {
 
 #[test]
 fn the_table_equals_the_forecast_from_every_intersection() {
-    let c = Chain::with_every_change();
+    let c = Chain::with_a_voted_fork();
 
     // Controls: each change happened, at a boundary inside the window.
     let of = |epoch: u64| {
@@ -382,14 +420,14 @@ fn the_table_equals_the_forecast_from_every_intersection() {
 /// intersection up to it.
 #[test]
 fn the_table_of_every_tip_equals_the_forecasts() {
-    let mut c = Chain::with_every_change();
-    // Back over five boundaries, one block at a time.
-    while c.ledger.epoch.0 > 4 {
+    let mut c = Chain::with_a_voted_fork();
+    // Back over seven boundaries, the voted fork among them, one block at a time.
+    while c.ledger.epoch.0 > 1 {
         c.compare_views();
         let to = c.applied.len() - 2;
         c.rollback(to);
     }
-    assert_eq!(c.ledger.epoch.0, 4);
+    assert_eq!((c.ledger.epoch.0, c.ledger.era), (1, Era::Babbage));
     c.compare_views();
 }
 
@@ -397,7 +435,7 @@ fn the_table_of_every_tip_equals_the_forecasts() {
 /// abandoned branch's are gone.
 #[test]
 fn after_a_fork_switch_the_table_is_the_new_chains() {
-    let mut c = Chain::with_every_change();
+    let mut c = Chain::with_a_voted_fork();
     let old_next = c.views.lookup(EpochNo(7), EpochNo(7), EpochNo(8));
     let fork = c
         .applied
@@ -573,7 +611,7 @@ fn the_history_is_not_in_a_snapshot() {
     assert!(!c.ledger.header_history().is_empty(), "control");
     assert_eq!(bytes(&c.ledger), bytes(&without));
 
-    let loaded = LedgerState::from(LedgerStateSnapshot::from(&c.ledger));
+    let loaded = LedgerState::from(crate::LedgerStateSnapshot::from(&c.ledger));
     let h = loaded.header_history();
     assert!(h.is_empty());
     assert_eq!(h.current().point(), c.ledger.tip.point);
@@ -610,8 +648,188 @@ fn the_history_counts_the_blocks_after_the_voting_deadline() {
         .seq
         .state_at(last.block.slot(), last.block.hash())
         .unwrap();
+    // 60 to 72 of `full_epoch`: 61, 69 and 72.
     let n = loaded.header_history().current().mark().after_voting;
+    assert_eq!((n.blocks, n.uncounted), (3, None));
+
+    // From a source without the count.
+    let mut unknown = LedgerState::from(crate::LedgerStateSnapshot::from(&loaded));
+    unknown.blocks_after_voting = None;
+    let n = unknown.header_history().current().mark().after_voting;
     assert_eq!((n.blocks, n.uncounted), (0, last.live.tip()));
+}
+
+/// The rule, over the slots of the blocks up to one of them: those of its epoch from
+/// `deadline` (an offset) on.
+fn count_up_to(slots: &[u64], i: usize, deadline: u64) -> u32 {
+    let at = slots[i];
+    let counted = |s: &&u64| **s / EPOCH == at / EPOCH && **s % EPOCH >= deadline;
+    slots[..=i].iter().filter(counted).count() as u32
+}
+
+/// Block apply, the replay of our own blocks, the stored deltas and a start from a
+/// snapshot at any block all give the same count, at every block.
+#[test]
+fn every_way_to_a_block_gives_the_same_count_after_the_voting_deadline() {
+    let mut c = Chain::new();
+    // Block 320 has an empty epoch behind it and is before the reward mark (4k/f) of its
+    // own, as the first block of an epoch always is: a header is at most 3k/f after its
+    // parent.
+    let slots = [5, 40, 59, 60, 61, 80, 99, 100, 159, 160, 199, 320, 365, 402];
+    for s in slots {
+        c.apply(s);
+    }
+    let expected: Vec<_> = (0..slots.len())
+        .map(|i| Some(count_up_to(&slots, i, 60)))
+        .collect();
+    let wanted = [0, 0, 0, 1, 2, 3, 4, 0, 0, 1, 2, 0, 1, 0].map(Some);
+    assert_eq!(expected, wanted, "control: the rule, worked out by hand");
+
+    for mode in [
+        BlockValidationMode::ApplyOnly,
+        BlockValidationMode::ValidateAll,
+    ] {
+        let mut ledger = Chain::new().ledger;
+        for (i, a) in c.applied.iter().enumerate() {
+            ledger.apply_block(&a.block, mode).expect("applies");
+            assert_eq!(ledger.blocks_after_voting, expected[i], "{mode:?}, {i}");
+        }
+    }
+    for (i, a) in c.applied.iter().enumerate() {
+        let from_deltas = c.seq.state_at(a.block.slot(), a.block.hash()).unwrap();
+        assert_eq!(from_deltas.blocks_after_voting, expected[i], "deltas, {i}");
+
+        // A node that starts here: i + 1 blocks before, the rest after.
+        let mut restarted = LedgerState::from(crate::LedgerStateSnapshot::from(&from_deltas));
+        for (later, a) in c.applied.iter().enumerate().skip(i + 1) {
+            restarted
+                .apply_block(&a.block, BlockValidationMode::ApplyOnly)
+                .expect("applies");
+            assert_eq!(
+                restarted.blocks_after_voting, expected[later],
+                "started at {i}, block {later}"
+            );
+        }
+    }
+}
+
+/// Two branches from one block have their own counts, there and back.
+#[test]
+fn a_fork_switch_takes_the_count_of_its_branch() {
+    let mut c = Chain::new();
+    for s in [30, 62, 70, 80, 90] {
+        c.apply(s);
+    }
+    assert_eq!(c.ledger.blocks_after_voting, Some(4));
+    c.rollback(1);
+    assert_eq!(c.ledger.blocks_after_voting, Some(1), "at the fork");
+    c.apply(95);
+    assert_eq!(
+        c.ledger.blocks_after_voting,
+        Some(2),
+        "on the sparse branch"
+    );
+    c.rollback(0);
+    assert_eq!(c.ledger.blocks_after_voting, Some(0));
+    for s in [59, 60, 61, 62, 63] {
+        c.apply(s);
+    }
+    assert_eq!(c.ledger.blocks_after_voting, Some(4), "on the dense one");
+}
+
+/// A count that is not known stays so until the next epoch starts again at 0. It is
+/// never taken for 0 before.
+#[test]
+fn an_unknown_count_is_known_again_from_the_next_epoch() {
+    let mut c = Chain::new();
+    c.apply(30);
+    c.ledger.blocks_after_voting = None;
+    for (slot, count) in [(40, None), (70, None), (99, None), (161, Some(1))] {
+        c.apply(slot);
+        assert_eq!(c.ledger.blocks_after_voting, count, "slot {slot}");
+        let from_deltas = c
+            .seq
+            .state_at(SlotNo(slot), c.applied.last().unwrap().block.hash());
+        assert_eq!(from_deltas.unwrap().blocks_after_voting, count);
+    }
+}
+
+/// `subSlots (2 * swindow) startOfNextEpoch` wraps where the next epoch starts below
+/// two stability windows, so no block of that epoch counts, where a deadline that
+/// stops at 0 would count them all (`HardFork/History/Util.hs` L25-26). It is epoch 0
+/// of the devnet. From the next epoch on every block may count.
+#[test]
+fn no_block_counts_where_the_voting_deadline_lies_before_the_chain() {
+    for (window, by_epoch) in [
+        (50, [3, 3, 3]),  // 100 - 100 = 0
+        (51, [0, 3, 3]),  // 100 - 102, then 200 - 102 = 98
+        (60, [0, 3, 3]),  // 100 - 120, then 200 - 120 = 80
+        (101, [0, 0, 3]), // 200 - 202, then 300 - 202 = 98
+    ] {
+        let mut c = Chain::new();
+        c.ledger.stability_window_3kf = window;
+        for (epoch, count) in (0..).zip(by_epoch) {
+            for offset in [1, 50, 99] {
+                c.apply(epoch * EPOCH + offset);
+            }
+            let at = format!("window {window}, epoch {epoch}");
+            assert_eq!(c.ledger.blocks_after_voting, Some(count), "{at}");
+            let headers = c.ledger.header_history().current().mark().after_voting;
+            assert_eq!(
+                (headers.blocks, headers.uncounted),
+                (count.into(), None),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// Byron has no `shelleyAfterVoting`: its blocks count nowhere, also those on mainnet's
+/// slots from two stability windows before its last one ends. The history of the headers
+/// says so too, and is not started again at every block.
+#[test]
+fn byron_blocks_after_the_voting_deadline_do_not_count() {
+    let mut ledger = make_byron_ledger_state();
+    ledger.security_param = 2_160;
+    ledger.stability_window_3kf = 129_600;
+    ledger.randomness_stabilisation_window = 172_800;
+    let deadline = 208 * 21_600 - 2 * 129_600;
+    assert_eq!(
+        HeaderClock::of(&ledger).voting_deadline(SlotNo(0)),
+        deadline
+    );
+    let mut peer: Option<HeaderHistory> = None;
+    let mut prev = Hash32::ZERO;
+    // Across the deadline, and into the next epoch.
+    let slots = [
+        deadline - 1,
+        deadline,
+        deadline + 1,
+        deadline + 21_600,
+        deadline + 21_601,
+    ];
+    for (n, slot) in slots.into_iter().enumerate() {
+        let mut block = make_byron_main_block_test(slot, n as u64, prev);
+        block.header.header_hash = blake2b_256(&slot.to_be_bytes());
+        prev = block.header.header_hash;
+        ledger
+            .apply_block(&block, BlockValidationMode::ApplyOnly)
+            .expect("the block applies");
+        let history = ledger.header_history();
+        assert_eq!(history.len(), n + 1, "slot {slot}: the states before it");
+        assert_eq!(ledger.blocks_after_voting, Some(0), "slot {slot}");
+        let votes = history.current().mark().after_voting;
+        assert_eq!((votes.blocks, votes.uncounted), (0, None), "slot {slot}");
+
+        // A peer's headers give the same state.
+        if let Some(peer) = &mut peer {
+            let clock = HeaderClock::of(&ledger);
+            peer.follow_byron(&clock, history.current().tip().unwrap());
+            assert_eq!(peer.current(), history.current(), "slot {slot}");
+        } else {
+            peer = Some(HeaderHistory::new(history.current().clone()));
+        }
+    }
 }
 
 /// `rewind` also returns the oldest state it takes away.
@@ -636,19 +854,23 @@ fn the_oldest_header_of_a_rewind_is_the_one_after_its_target() {
 #[test]
 fn a_block_on_the_voting_deadline_is_counted() {
     let mut c = Chain::new();
-    for (slot, blocks, exact) in [(59, 0, true), (60, 1, false), (61, 2, false)] {
+    for (slot, blocks, before) in [(59, 0, true), (60, 1, false), (61, 2, false)] {
         c.apply(slot);
         let n = c.ledger.header_history().current().mark().after_voting;
         assert_eq!((n.blocks, n.uncounted), (blocks, None), "slot {slot}");
 
-        // Loaded at this block, a ledger knows the count only before the deadline.
+        // Loaded at this block, a ledger has the count. One that came without it knows
+        // it only before the deadline.
         let tip = &c.applied.last().unwrap().block;
-        let loaded = c.seq.state_at(tip.slot(), tip.hash()).unwrap();
+        let mut loaded = c.seq.state_at(tip.slot(), tip.hash()).unwrap();
+        let n = loaded.header_history().current().mark().after_voting;
+        assert_eq!((n.blocks, n.uncounted), (blocks, None), "loaded at {slot}");
+        loaded.blocks_after_voting = None;
         let n = loaded.header_history().current().mark().after_voting;
         assert_eq!(
             (n.blocks, n.uncounted.is_none()),
-            (0, exact),
-            "loaded at slot {slot}"
+            (0, before),
+            "loaded at slot {slot} without the count"
         );
     }
 }
@@ -942,4 +1164,153 @@ fn the_forecast_range_is_that_of_the_intersections_era() {
         ..clock
     };
     assert_eq!(clock.forecast_end(None, SlotNo(7)), 129_600);
+}
+
+/// Two branches leave one block in the voting window, one with k blocks after the deadline
+/// and one with k - 1. Each decides its own next era, in the block rule and in the forecast,
+/// and a switch from one to the other changes the answer. From the last shared block the
+/// forecast is that of its own count, whichever branch we are on.
+#[test]
+fn each_branch_of_a_fork_decides_its_own_hard_fork() {
+    let mut c = Chain::configured(|ledger| ledger.security_param = FORK_K);
+    c.apply(2);
+    c.vote_update(ProtocolParamUpdate {
+        protocol_version_major: Some(9),
+        protocol_version_minor: Some(0),
+        ..Default::default()
+    });
+    for slot in [59, 60, 70, 81] {
+        c.apply(slot); // three after the deadline
+    }
+    let shared = c.applied.len() - 1;
+    let first = EPOCH + 1;
+    for (slots, due) in [
+        (&[82, 83, 84, 85][..], Era::Conway),
+        (&[86, 87, 88][..], Era::Babbage),
+        (&[90, 91, 92, 93, 94][..], Era::Conway),
+    ] {
+        c.rollback(shared);
+        for slot in slots {
+            c.apply(*slot);
+        }
+        let from = |i: usize| {
+            let votes = c.applied[i].live.mark().after_voting;
+            c.views.era_from(EpochNo(0), votes, FORK_K, EpochNo(1))
+        };
+        assert_eq!(from(shared), Ok(Some(Era::Babbage)), "too early to know");
+        assert_eq!(from(c.applied.len() - 1), Ok(Some(due)));
+        assert_eq!(c.ledger.era_at_slot_after_tick(first), due);
+        c.apply(first);
+        assert_eq!(c.ledger.era, due, "the boundary itself");
+        assert_eq!(c.ledger.epochs.protocol_params.protocol_version_major, 9);
+
+        // Our own chain is past the fork now, and the answers stay.
+        let from = |i: usize| {
+            let votes = c.applied[i].live.mark().after_voting;
+            c.views.era_from(EpochNo(0), votes, FORK_K, EpochNo(1))
+        };
+        assert_eq!(from(shared), Ok(Some(Era::Babbage)));
+        assert_eq!(from(c.applied.len() - 2), Ok(Some(due)));
+    }
+}
+
+/// A forecast crosses one hard fork, where a block crosses all that are due.
+#[test]
+fn a_forecast_takes_one_hard_fork_and_a_block_takes_them_all() {
+    let mut c = Chain::configured(|ledger| {
+        ledger.set_hard_fork_triggers([(Era::Conway, 1), (Era::Dijkstra, 1)].into());
+    });
+    c.apply(90);
+    let votes = c.applied[0].live.mark().after_voting;
+    let era = |epoch| c.views.era_from(EpochNo(0), votes, FORK_K, EpochNo(epoch));
+    assert_eq!(era(0), Ok(Some(Era::Babbage)));
+    assert_eq!(era(1), Ok(Some(Era::Conway)));
+    assert_eq!(c.ledger.era_at_slot_after_tick(EPOCH), Era::Dijkstra);
+}
+
+/// In an epoch shorter than two stability windows whose only block is its first, nothing
+/// has settled the update that its boundary predicted. The tick into the next epoch does it
+/// first, and so does the forecast: the header view, the forger's limits and the applied
+/// block agree. Where the epoch is long enough the tick does not settle it, and the
+/// forecast keeps the present parameters.
+#[test]
+fn a_pending_update_is_settled_by_the_tick_into_the_next_epoch() {
+    for (window, settled) in [(60, true), (51, true), (50, true), (40, false), (20, false)] {
+        let mut c = Chain::configured(|ledger| {
+            ledger.era = Era::Conway;
+            ledger.epochs.protocol_params.protocol_version_major = 9;
+            ledger.epochs.prev_protocol_version_major = 9;
+            ledger.stability_window_3kf = window;
+        });
+        for epoch in 0..4 {
+            c.apply(epoch * EPOCH + 2);
+            for i in 0..POOLS {
+                c.set_stake(i, 1_000_000_000_000);
+            }
+        }
+        for id in [0x41, 0x42] {
+            let action = if id == 0x41 {
+                GovAction::HardForkInitiation {
+                    prev_action_id: None,
+                    protocol_version: (10, 0),
+                }
+            } else {
+                GovAction::ParameterChange {
+                    prev_action_id: None,
+                    protocol_param_update: Box::new(ProtocolParamUpdate {
+                        max_block_body_size: Some(70_002),
+                        max_block_header_size: Some(1_202),
+                        ..Default::default()
+                    }),
+                    policy_hash: None,
+                }
+            };
+            c.propose(id, action);
+        }
+        // The next boundary freezes the votes, the one after it enacts the hard fork, and a
+        // later one the limits.
+        let mut enacted = 0;
+        for epoch in 4..9 {
+            let slot = epoch * EPOCH + 2;
+            let adopted = |c: &Chain| {
+                let p = &c.ledger.epochs.protocol_params;
+                (
+                    p.protocol_version_major,
+                    p.max_block_body_size,
+                    p.max_block_header_size,
+                )
+            };
+            let before = adopted(&c);
+            let forecast = (
+                c.ledger.protocol_major_for_slot(slot),
+                c.ledger.block_capacity_after_tick(slot).0,
+                c.ledger.max_block_header_size_after_tick(slot),
+            );
+            let ViewLookup::Known(view) =
+                c.views
+                    .lookup(EpochNo(epoch - 1), EpochNo(epoch - 1), EpochNo(epoch))
+            else {
+                panic!("the next epoch's view")
+            };
+            c.apply(slot);
+            let changed = adopted(&c) != before;
+            enacted += usize::from(changed);
+            let known = if settled { adopted(&c) } else { before };
+            let at = format!("window {window}, epoch {epoch}");
+            assert_eq!(forecast, known, "{at}: the ledger's forecast");
+            assert_eq!(
+                (
+                    view.protocol_major,
+                    view.max_block_body_size,
+                    view.max_block_header_size
+                ),
+                known,
+                "{at}: the header view"
+            );
+        }
+        assert_eq!(
+            enacted, 2,
+            "control: the fork and the limits, window {window}"
+        );
+    }
 }

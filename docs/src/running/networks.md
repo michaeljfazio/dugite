@@ -115,9 +115,16 @@ versions up to 12:
   "ShelleyGenesisFile": "shelley-genesis.json",
   "AlonzoGenesisFile": "alonzo-genesis.json",
   "ConwayGenesisFile": "conway-genesis.json",
-  "ExperimentalHardForksEnabled": true
+  "ExperimentalHardForksEnabled": true,
+  "TestShelleyHardForkAtEpoch": 0,
+  "TestAllegraHardForkAtEpoch": 0,
+  "TestMaryHardForkAtEpoch": 0,
+  "TestAlonzoHardForkAtEpoch": 0
 }
 ```
+
+Preview has no Byron era: its chain starts in Alonzo, which the last four lines say. They
+are cardano-node's, and the node does not take preview's first block without them.
 
 Create a `topology-preview.json`:
 

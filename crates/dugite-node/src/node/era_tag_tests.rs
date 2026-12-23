@@ -254,6 +254,8 @@ pub(super) fn try_build_node_for_magic(
 
 /// `Node::new` on the database in `dir` for `config`, whose files resolve
 /// against `dir` (where `config.json` is taken to live), as `run_node` does.
+/// Without triggers the chain starts in the era of its genesis protocol version
+/// (`start_in_the_genesis_era`); [`try_build_node_as_configured`] adds nothing.
 pub(super) fn try_build_node_with_config(
     dir: &std::path::Path,
     storage: dugite_storage::StorageConfig,
@@ -262,10 +264,66 @@ pub(super) fn try_build_node_with_config(
     try_build_node_with_credentials(dir, storage, config, None)
 }
 
+/// The triggers of a chain that starts in `era`.
+pub(super) fn triggers_up_to(era: Era) -> std::collections::BTreeMap<Era, u64> {
+    (Era::Shelley.to_era_index()..=era.to_era_index())
+        .filter_map(|i| Era::from_era_index(i as u16))
+        .map(|era| (era, 0))
+        .collect()
+}
+
+/// Make the chain of `config` start in the era of its genesis protocol version, as our
+/// devnet does. A configuration that has a trigger of its own is left alone, and so is
+/// one of a network with a Byron era.
+fn start_in_the_genesis_era(dir: &std::path::Path, config: &mut NodeConfig) {
+    if !config.hard_fork_triggers().is_empty() {
+        return;
+    }
+    let Some(file) = &config.shelley_genesis_file else {
+        return;
+    };
+    let Ok(genesis) = std::fs::read(dir.join(file)) else {
+        return;
+    };
+    let Ok(genesis) = serde_json::from_slice::<serde_json::Value>(&genesis) else {
+        return;
+    };
+    let Some(major) = genesis["protocolParams"]["protocolVersion"]["major"].as_u64() else {
+        return;
+    };
+    let magic = config
+        .network_magic
+        .or(genesis["networkMagic"].as_u64())
+        .unwrap_or(42);
+    if crate::node::epoch::shelley_transition_epoch_for_magic(magic) != 0 {
+        return;
+    }
+    let triggers = triggers_up_to(Era::from_protocol_major(major));
+    let at = |era| triggers.get(&era).copied();
+    config.test_shelley_hard_fork_at_epoch = at(Era::Shelley);
+    config.test_allegra_hard_fork_at_epoch = at(Era::Allegra);
+    config.test_mary_hard_fork_at_epoch = at(Era::Mary);
+    config.test_alonzo_hard_fork_at_epoch = at(Era::Alonzo);
+    config.test_babbage_hard_fork_at_epoch = at(Era::Babbage);
+    config.test_conway_hard_fork_at_epoch = at(Era::Conway);
+    config.test_dijkstra_hard_fork_at_epoch = at(Era::Dijkstra);
+}
+
 /// As [`try_build_node_with_config`], passing `--shelley-vrf-key`,
 /// `--shelley-kes-key` and `--shelley-operational-certificate` (in that order)
 /// when `credentials` is given.
 pub(super) fn try_build_node_with_credentials(
+    dir: &std::path::Path,
+    storage: dugite_storage::StorageConfig,
+    mut config: NodeConfig,
+    credentials: Option<[std::path::PathBuf; 3]>,
+) -> anyhow::Result<Node> {
+    start_in_the_genesis_era(dir, &mut config);
+    try_build_node_as_configured(dir, storage, config, credentials)
+}
+
+/// `Node::new` with exactly this configuration.
+pub(super) fn try_build_node_as_configured(
     dir: &std::path::Path,
     storage: dugite_storage::StorageConfig,
     config: NodeConfig,
@@ -476,6 +534,18 @@ impl Harness {
     /// epoch boundary: a quorum of genesis delegates voted for it (pre-Conway
     /// PPUP, the way every hard fork up to Conway was enacted).
     pub(super) async fn schedule_hard_fork(&self, major: u64) {
+        self.vote_hard_fork(major).await;
+        // As if k blocks had followed the voting deadline.
+        let mut ls = self.node.ledger_state.write().await;
+        ls.blocks_after_voting = Some(ls.security_param as u32);
+        assert_eq!(
+            ls.era_due_at_next_boundary(),
+            Era::from_protocol_major(major)
+        );
+    }
+
+    /// The votes alone. The era changes once k blocks follow the voting deadline.
+    pub(super) async fn vote_hard_fork(&self, major: u64) {
         use dugite_primitives::transaction::ProtocolParamUpdate;
         let mut ls = self.node.ledger_state.write().await;
         let ppu = ProtocolParamUpdate {
@@ -490,10 +560,6 @@ impl Harness {
                 (Hash32::from_bytes([1; 32]), ppu.clone()),
                 (Hash32::from_bytes([2; 32]), ppu),
             ],
-        );
-        assert_eq!(
-            ls.era_due_at_next_boundary(),
-            Era::from_protocol_major(major)
         );
     }
 
@@ -949,14 +1015,6 @@ async fn legitimate_era_boundary_block_is_accepted() {
     assert_eq!(h.ledger_era().await, Era::Conway);
     assert_eq!(h.header_failures(), before, "no header failure");
     assert!(!h.is_marked_invalid(block.hash()).await);
-    assert_eq!(
-        h.node
-            .metrics
-            .era_parity_mismatch_total
-            .load(Ordering::Relaxed),
-        0,
-        "the boundary block agrees with the protocol version that was adopted"
-    );
 }
 
 /// The same Babbage ledger with NO hard fork due: a Conway-tagged first block of

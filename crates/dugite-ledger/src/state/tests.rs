@@ -9782,7 +9782,7 @@ fn test_ebb_hash(epoch: u8) -> Hash32 {
 }
 
 /// Create a `LedgerState` configured for the Byron era.
-fn make_byron_ledger_state() -> LedgerState {
+pub(super) fn make_byron_ledger_state() -> LedgerState {
     let params = ProtocolParameters::mainnet_defaults();
     let mut state = LedgerState::new(params);
     state.era = Era::Byron;
@@ -9978,7 +9978,7 @@ fn test_block_does_not_connect_without_ebb_advance() {
 // ============================================================================
 
 /// A Byron MAIN block (it carries the Byron aux data an EBB lacks).
-fn make_byron_main_block_test(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
+pub(super) fn make_byron_main_block_test(slot: u64, block_no: u64, prev_hash: Hash32) -> Block {
     let mut b = make_byron_block_ebb_test(slot, block_no, prev_hash);
     b.byron = Some(Box::new(dugite_primitives::block::ByronBlockAux {
         protocol_version: (1, 0, 0),
@@ -21027,6 +21027,7 @@ fn a_snapshot_inside_the_pulsing_window_restores_nes_ru() {
 /// The genesis configuration a node started on `supply` carries, matching the pulser fixture's
 /// own epoch geometry (`epoch_length` 100, window `sr = 40` from `k = 1`, `f = 0.1`).
 fn genesis_config_with_supply(supply: u64) -> crate::state::GenesisConfig {
+    use dugite_primitives::era::Era;
     crate::state::GenesisConfig {
         shelley: Some(crate::state::ShelleyGenesisTerms {
             max_lovelace_supply: supply,
@@ -21042,7 +21043,18 @@ fn genesis_config_with_supply(supply: u64) -> crate::state::GenesisConfig {
         network_magic: 42,
         node_network: dugite_primitives::network::NetworkId::Testnet,
         conway_genesis_init: None,
-        hard_fork_triggers: BTreeMap::new(),
+        // The fixture's chain is in Conway from its first block.
+        hard_fork_triggers: [
+            Era::Shelley,
+            Era::Allegra,
+            Era::Mary,
+            Era::Alonzo,
+            Era::Babbage,
+            Era::Conway,
+        ]
+        .into_iter()
+        .map(|era| (era, 0))
+        .collect(),
     }
 }
 
