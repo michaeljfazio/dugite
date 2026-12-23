@@ -15327,6 +15327,8 @@ mod pool_metadata_hash_tests;
 #[cfg(test)]
 mod pulser_wire_tests;
 #[cfg(test)]
+mod real_chain_genesis_rule_tests;
+#[cfg(test)]
 mod real_chain_header_tests;
 #[cfg(test)]
 mod refetch_tests;

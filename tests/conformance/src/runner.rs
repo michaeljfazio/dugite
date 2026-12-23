@@ -92,6 +92,7 @@ pub fn run_all(vectors: &[(String, ConformanceTestVector)]) -> Vec<ConformanceTe
 fn is_witness_error(e: &ValidationError, has_redeemers: bool) -> bool {
     match e {
         ValidationError::MissingInputWitness(_)
+        | ValidationError::MissingGenesisDelegateWitness(_)
         | ValidationError::MissingScriptWitness(_)
         | ValidationError::MissingWithdrawalWitness(_)
         | ValidationError::MissingWithdrawalScriptWitness(_)

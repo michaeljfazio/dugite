@@ -34,19 +34,19 @@ use super::header_check::{
     extra_entropy, prepare, Arrived, Chain, CryptoCheck, KnownProofs, Prepared, Wait,
 };
 
-const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
+pub(super) const PREPROD_BYRON_EPOCH_SLOTS: u64 = 21_600;
 /// Headers after each epoch boundary that are verified in full, and of the others
 /// one in `DUGITE_PREPROD_SAMPLE`.
 const FULL_AFTER_BOUNDARY: u64 = 300;
 const SAMPLE: u64 = 50;
 
-fn setting(name: &str, default: u64) -> u64 {
+pub(super) fn setting(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |s| {
         s.parse().unwrap_or_else(|_| panic!("{name} is a number"))
     })
 }
 
-fn database() -> PathBuf {
+pub(super) fn database() -> PathBuf {
     let dir = std::env::var_os("DUGITE_PREPROD_DB").map(PathBuf::from);
     match dir.map(|d| d.join("immutable")) {
         Some(d) if d.is_dir() => d,
@@ -56,7 +56,7 @@ fn database() -> PathBuf {
 }
 
 /// Decode the chain on a thread of its own, in order.
-fn blocks_of(immutable: PathBuf) -> std::sync::mpsc::Receiver<Block> {
+pub(super) fn blocks_of(immutable: PathBuf) -> std::sync::mpsc::Receiver<Block> {
     let (tx, rx) = std::sync::mpsc::sync_channel(4_096);
     std::thread::spawn(move || {
         // An error here is the receiver having gone; a short chain is noticed by
@@ -114,7 +114,7 @@ struct Pending {
 }
 
 /// The consensus engine and a ledger at genesis, from the shipped preprod files.
-fn preprod_node(dir: &Path) -> super::Node {
+pub(super) fn preprod_node(dir: &Path) -> super::Node {
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/preprod");
     for f in std::fs::read_dir(shipped).expect("the shipped preprod files") {
         let f = f.expect("a directory entry").path();

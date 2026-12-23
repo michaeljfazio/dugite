@@ -33,11 +33,11 @@
 //! the function returns `None` for "no quorum", "tied", or "fails sanity",
 //! never an error.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
-use dugite_primitives::transaction::{ProtocolParamUpdate, UpdateProposal};
+use dugite_primitives::transaction::{ProtocolParamUpdate, Transaction, UpdateProposal};
 
 use super::{ValidationContext, ValidationError, VotingPeriod};
 
@@ -72,8 +72,8 @@ pub fn validate_ppup(
 
     let mut errors = Vec::new();
     check_non_genesis_update(update, ctx, &mut errors);
-    check_pp_update_epoch(update, params, current_slot, ctx, &mut errors);
     check_pv_can_follow(update, params, &mut errors);
+    check_pp_update_epoch(update, params, current_slot, ctx, &mut errors);
     if errors.is_empty() {
         Ok(())
     } else {
@@ -110,6 +110,8 @@ pub(crate) fn check_non_genesis_update(
         return;
     };
 
+    super::checks_run::update_keys();
+
     let mut bad: Vec<String> = Vec::new();
     for (key32, _ppu) in &update.proposed_updates {
         let key28 = hash32_to_hash28(key32);
@@ -130,6 +132,53 @@ pub(crate) fn check_non_genesis_update(
 }
 
 // ---------------------------------------------------------------------------
+// The delegates' signatures (UTXOW)
+// ---------------------------------------------------------------------------
+
+/// Every genesis key that proposes an update needs the signature of its delegate.
+///
+/// Haskell, `Shelley/UTxO.hs` L188-201 (`witsVKeyNeededGenDelegs`), part of `getWitsVKeyNeeded`
+/// in Shelley to Babbage (`getAlonzoWitsVKeyNeeded` in the last two), whose hashes
+/// `validateNeededWitnesses` (`Shelley/Rules/Utxow.hs` L423-434) looks up among the vkey and
+/// bootstrap witnesses:
+///
+/// ```text
+/// asWitness . genDelegKeyHash <$> Map.intersection genDelegs pup
+/// ```
+///
+/// A proposing key that is no genesis key needs no signature: that is `NonGenesisUpdatePPUP`.
+/// Being a UTXOW rule, it holds for `is_valid = false` as well.
+///
+/// Skipped when [`ValidationContext::genesis_delegate_of`] is `None`.
+pub(crate) fn check_update_witnesses(
+    tx: &Transaction,
+    params: &ProtocolParameters,
+    ctx: &ValidationContext,
+    errors: &mut Vec<ValidationError>,
+) {
+    if params.protocol_version_major >= 9 {
+        return;
+    }
+    let (Some(update), Some(delegate_of)) = (&tx.body.update, &ctx.genesis_delegate_of) else {
+        return;
+    };
+    super::checks_run::update_witnesses();
+
+    let provided = super::phase1::provided_witness_key_hashes(tx);
+    let keys = update.proposed_updates.iter().map(|(key, _)| key);
+    let missing: BTreeSet<Hash28> = keys
+        .filter_map(|key| delegate_of.get(&hash32_to_hash28(key)))
+        .filter(|delegate| !provided.contains(*delegate))
+        .copied()
+        .collect();
+    errors.extend(
+        missing
+            .iter()
+            .map(|d| ValidationError::MissingGenesisDelegateWitness(d.to_hex())),
+    );
+}
+
+// ---------------------------------------------------------------------------
 // `PPUpdateWrongEpoch`
 // ---------------------------------------------------------------------------
 
@@ -146,8 +195,8 @@ pub(crate) fn check_non_genesis_update(
 /// Reference: Haskell `PPUpdateWrongEpoch` /
 /// `votingPeriod` in `Shelley.Rules.Ppup`.
 ///
-/// Silently skipped when `epoch_length` or `security_param` are not
-/// supplied on the context — the predicate cannot fire without them.
+/// Skipped when the context says nothing about the chain's epochs
+/// ([`super::mir::epoch_and_last_windows`]).
 pub(crate) fn check_pp_update_epoch(
     update: &UpdateProposal,
     params: &ProtocolParameters,
@@ -155,28 +204,19 @@ pub(crate) fn check_pp_update_epoch(
     ctx: &ValidationContext,
     errors: &mut Vec<ValidationError>,
 ) {
-    let Some(epoch_length) = ctx.epoch_length else {
-        return;
-    };
-    // PPUP uses `2 * stabilityWindow` (Haskell `tooLate = ...
-    // - (2 * stabilityWindow)`) — this is the only structural
-    // difference from the MIR `checkSlotNotTooLate` predicate.
-    let Some(stability_window) = super::mir::compute_stability_window(params, ctx.security_param)
+    // Two windows here, one for a MIR certificate.
+    let Some((current_epoch, too_late)) =
+        super::mir::epoch_and_last_windows(params, current_slot, ctx, 2)
     else {
         return;
     };
-
-    let current_epoch = ctx
-        .current_epoch
-        .unwrap_or_else(|| current_slot / epoch_length);
-    let first_slot_next_epoch = current_epoch.saturating_add(1).saturating_mul(epoch_length);
-    let too_late = first_slot_next_epoch.saturating_sub(stability_window.saturating_mul(2));
 
     let (period, expected) = if current_slot < too_late {
         (VotingPeriod::ForThisEpoch, current_epoch)
     } else {
         (VotingPeriod::ForNextEpoch, current_epoch.saturating_add(1))
     };
+    super::checks_run::update_epoch(period);
 
     if update.epoch != expected {
         errors.push(ValidationError::PPUpdateWrongEpoch {

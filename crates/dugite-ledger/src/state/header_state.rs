@@ -109,6 +109,18 @@ impl HeaderClock {
         )
     }
 
+    /// The epoch `slot` is in, and the start of that epoch's last `windows` stability
+    /// windows, as the ledger's own rules count it: `firstSlotNextEpoch *- (windows *
+    /// stabilityWindow)` (cardano-ledger `getTheSlotOfNoReturn` with 2, DELEG's
+    /// `checkSlotNotTooLate` with 1). `*-` stops at 0 (`Slot.hs` L63-64), unlike
+    /// [`Self::voting_deadline`].
+    pub(crate) fn epoch_and_last_windows(&self, slot: SlotNo, windows: u64) -> (u64, u64) {
+        let epoch = self.epoch_of_slot(slot).0;
+        let next = self.first_slot_of_epoch(epoch.saturating_add(1));
+        let last = self.window_3kf.saturating_mul(windows);
+        (epoch, next.saturating_sub(last))
+    }
+
     /// `votingDeadline` of the epoch `slot` is in (`Shelley/Ledger/Ledger.hs`
     /// L720-721): two stability windows before the epoch ends.
     ///

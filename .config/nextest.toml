@@ -29,6 +29,11 @@ slow-timeout = { period = "120s", terminate-after = 10, grace-period = "10s" }
 filter = 'test(=node::real_chain_header_tests::real_preprod_headers_are_accepted_at_every_distance)'
 slow-timeout = { period = "120s", terminate-after = 35, grace-period = "10s" }
 
+# The genesis delegates' rules on the same chain, from genesis to Conway (epoch 163). 70 minutes.
+[[profile.default.overrides]]
+filter = 'test(=node::real_chain_genesis_rule_tests::preprod_updates_and_mir_certificates_are_accepted)'
+slow-timeout = { period = "120s", terminate-after = 35, grace-period = "10s" }
+
 # The mainnet pieces (ignored, need DUGITE_MAINNET_SAMPLES) apply up to 42,000 blocks each in a debug
 # build. 20 minutes.
 [[profile.default.overrides]]

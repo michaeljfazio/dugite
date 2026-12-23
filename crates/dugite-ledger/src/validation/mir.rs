@@ -111,31 +111,21 @@ pub fn validate_mir_cert(
 /// reject when currentSlot >= tooLate
 /// ```
 ///
-/// Silently skipped (lenient) when `epoch_length` or `security_param` are
-/// not supplied on the context — the predicate cannot fire without them.
+/// It has no protocol version gate and runs before the version-gated branches
+/// (`Deleg.hs` L374-375).
+///
+/// Skipped when the context says nothing about the chain's epochs
+/// ([`epoch_and_last_windows`]).
 pub(crate) fn check_slot_not_too_late(
     params: &ProtocolParameters,
     current_slot: u64,
     ctx: &ValidationContext,
     errors: &mut Vec<ValidationError>,
 ) {
-    let Some(epoch_length) = ctx.epoch_length else {
+    let Some((_, too_late)) = epoch_and_last_windows(params, current_slot, ctx, 1) else {
         return;
     };
-    let Some(stability_window) = compute_stability_window(params, ctx.security_param) else {
-        return;
-    };
-
-    // `current_epoch * epoch_length` gives the first slot of the current
-    // epoch, so the next-epoch boundary is `(current_epoch + 1) *
-    // epoch_length`.  When `current_epoch` is not supplied we fall back to
-    // dividing the slot, which is identical for any chain that has not been
-    // hard-forked through a different epoch length.
-    let current_epoch = ctx
-        .current_epoch
-        .unwrap_or_else(|| current_slot / epoch_length);
-    let first_slot_next_epoch = current_epoch.saturating_add(1).saturating_mul(epoch_length);
-    let too_late = first_slot_next_epoch.saturating_sub(stability_window);
+    super::checks_run::mir_deadline();
     if current_slot >= too_late {
         errors.push(ValidationError::MIRCertificateTooLateInEpoch {
             current_slot,
@@ -335,6 +325,8 @@ pub fn check_mir_genesis_quorum(
         return;
     };
 
+    super::checks_run::mir_quorum();
+
     // `witsKeyHashes = keyHashWitnessesTxWits` (Shelley `Rules/Utxow.hs` L306;
     // cardano-ledger-core `Core.hs` L552-554): the vkey witness hashes UNION the
     // bootstrap witness key hashes, the same set the missing-witness check uses
@@ -366,6 +358,28 @@ fn pot_balance(source: &MIRSource, ctx: &ValidationContext) -> Option<u64> {
         MIRSource::Reserves => ctx.reserves.map(|l| l.0),
         MIRSource::Treasury => ctx.treasury.map(|l| l.0),
     }
+}
+
+/// The epoch of `slot`, and the start of that epoch's last `windows` stability windows.
+///
+/// From the ledger's own epochs ([`ValidationContext::clock`]). A context without them can give
+/// an epoch length and `k` instead, for a chain whose epochs all have that length; with neither
+/// the answer is `None`.
+pub(crate) fn epoch_and_last_windows(
+    params: &ProtocolParameters,
+    slot: u64,
+    ctx: &ValidationContext,
+    windows: u64,
+) -> Option<(u64, u64)> {
+    if let Some(clock) = &ctx.clock {
+        let slot = dugite_primitives::time::SlotNo(slot);
+        return Some(clock.epoch_and_last_windows(slot, windows));
+    }
+    let epoch_length = ctx.epoch_length?;
+    let window = compute_stability_window(params, ctx.security_param)?;
+    let epoch = ctx.current_epoch.unwrap_or_else(|| slot / epoch_length);
+    let next = epoch.saturating_add(1).saturating_mul(epoch_length);
+    Some((epoch, next.saturating_sub(window.saturating_mul(windows))))
 }
 
 /// Compute `stabilityWindow = ceil(3 * k / f)` from the protocol parameters

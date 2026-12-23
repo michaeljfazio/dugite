@@ -594,6 +594,7 @@ pub fn enrich_validation_errors(
                     }
                 }
                 VE::MissingInputWitness(h)
+                | VE::MissingGenesisDelegateWitness(h)
                 | VE::MissingCertificateWitness(h)
                 | VE::MissingWithdrawalWitness(h) => {
                     vkey_idx.push(i);
@@ -1236,7 +1237,7 @@ pub fn convert_validation_error(
         VE::RedeemerIndexOutOfRange { tag, index, max } => {
             TxValidationError::RedeemerIndexOutOfRange { tag, index, max: max as u32 }
         }
-        VE::MissingInputWitness(credential) => {
+        VE::MissingInputWitness(credential) | VE::MissingGenesisDelegateWitness(credential) => {
             TxValidationError::MissingInputWitness { credential }
         }
         VE::MissingScriptWitness(credential) => {
@@ -3599,6 +3600,7 @@ mod tests {
             VE::MissingRequiredSigner(format!("{}{}", "11".repeat(28), "00".repeat(4))),
             VE::MissingCertificateWitness("22".repeat(28)),
             VE::MissingWithdrawalWitness("33".repeat(28)),
+            VE::MissingGenesisDelegateWitness("44".repeat(28)),
         ];
         let mapped = enrich_validation_errors(errors, &tx, &EmptyUtxo, 10);
         assert_eq!(mapped.len(), 1, "{mapped:?}");
@@ -3608,7 +3610,7 @@ mod tests {
         let mut got = key_hashes.clone();
         got.sort();
         got.dedup();
-        assert_eq!(got, vec!["11".repeat(28), "22".repeat(28), "33".repeat(28)]);
+        assert_eq!(got, ["11", "22", "33", "44"].map(|h| h.repeat(28)));
     }
 
     /// A Byron-root "unparseable" marker is not a 28-byte hash: the set would be a member
