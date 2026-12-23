@@ -172,6 +172,8 @@ SAMPLER_PIDS+=($!)
 log_info "tip-age-sampler PID $!"
 
 # ---- Block recorder ----
+# shellcheck source=lib/observers.sh
+. "$LD_ROOT/lib/observers.sh"
 # Tails the three node logs and records forge + receive events.
 #
 # Observed log lines (real soak, 2026-05-16):
@@ -198,30 +200,6 @@ record_dugite() {
             hash=$(echo "$line"  | grep -oE 'hash=[a-f0-9]+'| head -1 | cut -d= -f2)
             printf '%s,%s,recv,%s,%s,,,\n' "$now" "$observer" "${slot:-?}" "${hash:-?}" >> "$out"
         fi
-    done
-}
-
-record_cardano() {
-    local observer="$1" log="$2" out="$3"
-    tail -n 0 -F "$log" 2>/dev/null | while IFS= read -r line; do
-        # cardano-node MachineFormat — one JSON object per line. Use jq for parsing.
-        ns=$(echo "$line" | jq -r '.ns // empty' 2>/dev/null) || continue
-        case "$ns" in
-            "Forge.Loop.AdoptedBlock"|"Forge.Loop.ForgedBlock")
-                ts=$(  echo "$line" | jq -r '.at // empty'                            2>/dev/null)
-                slot=$(echo "$line" | jq -r '.data.slot // empty'                     2>/dev/null)
-                # AdoptedBlock uses .data.blockHash; ForgedBlock uses .data.block
-                hash=$(echo "$line" | jq -r '.data.blockHash // .data.block // empty' 2>/dev/null)
-                printf '%s,%s,forge,%s,%s,,,\n' "${ts:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" "$observer" "${slot:-?}" "${hash:-?}" >> "$out"
-                ;;
-            "ChainDB.AddBlockEvent.AddedToCurrentChain")
-                ts=$(  echo "$line" | jq -r '.at // empty'                              2>/dev/null)
-                slot=$(echo "$line" | jq -r '.data.newSuffixSelectView.slotNo // empty' 2>/dev/null)
-                # newtip is "hash@slot" — strip the @slot suffix
-                hash=$(echo "$line" | jq -r '.data.newtip // empty'                     2>/dev/null | cut -d@ -f1)
-                printf '%s,%s,recv,%s,%s,,,\n' "${ts:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" "$observer" "${slot:-?}" "${hash:-?}" >> "$out"
-                ;;
-        esac
     done
 }
 
