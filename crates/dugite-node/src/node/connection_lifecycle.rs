@@ -8040,7 +8040,8 @@ pub(crate) mod tests {
         state.pending_headers.push(PendingHeader {
             slot: block.slot().0,
             hash: *block.hash().as_bytes(),
-            header_cbor: vec![],
+            // As far as BlockFetch reads it: `[era, header]`.
+            header_cbor: vec![0x82, block.era.to_era_index() as u8, 0xf6],
             body_size: None,
             prev_hash: Some(parent),
         });
