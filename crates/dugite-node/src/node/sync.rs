@@ -5863,6 +5863,26 @@ pub(crate) async fn chainsync_client_task(
                         // `terminateAfterDrain RolledBackPastIntersection`.
                         let is_initial = initial_rollback;
                         {
+                            // `attemptRollback` (`Client.hs` L1549-1583): only to a
+                            // header of the peer or to one of our last k blocks up
+                            // to the intersection. The headers after any other
+                            // point would extend a chain that we never saw.
+                            // Before the immutable-tip guard: a point that the peer
+                            // made up is no witness of a divergence.
+                            if !on_their_chain {
+                                warn!(
+                                    %peer_addr,
+                                    rollback_point = %prim_point,
+                                    is_initial,
+                                    "MsgRollBackward to a point that is neither on the \
+                                     peer's chain nor one of our last k blocks before \
+                                     the intersection; ending ChainSync \
+                                     (RolledBackPastIntersection)"
+                                );
+                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
+                                    .with_outstanding(outstanding, awaiting_since));
+                            }
+
                             // Immutable-tip guard — applies to BOTH initial and
                             // subsequent rollbacks.  A rollback to a slot older
                             // than our ImmutableDB tip is protocol-impossible on
@@ -5954,8 +5974,8 @@ pub(crate) async fn chainsync_client_task(
                                 // our immutable tip has passed: Haskell's client
                                 // looks for a new intersection
                                 // (`NoLongerIntersects`); dugite does when the
-                                // peer is promoted again. Any other point is
-                                // before the intersection, or before all we can
+                                // peer is promoted again. Any other point here is
+                                // on the peer's chain, but before all that we can
                                 // roll back to.
                                 let agreed = is_initial && point == intersection;
                                 let result = if agreed {
@@ -5964,24 +5984,6 @@ pub(crate) async fn chainsync_client_task(
                                     ChainSyncClientResult::RolledBackPastIntersection
                                 };
                                 return Ok(result.with_outstanding(outstanding, awaiting_since));
-                            }
-
-                            // `attemptRollback` (`Client.hs` L1549-1583): only to a
-                            // header of the peer or to one of our last k blocks up
-                            // to the intersection. The headers after any other
-                            // point would extend a chain that we never saw.
-                            if !on_their_chain {
-                                warn!(
-                                    %peer_addr,
-                                    rollback_point = %prim_point,
-                                    is_initial,
-                                    "MsgRollBackward to a point that is neither on the \
-                                     peer's chain nor one of our last k blocks before \
-                                     the intersection; ending ChainSync \
-                                     (RolledBackPastIntersection)"
-                                );
-                                return Ok(ChainSyncClientResult::RolledBackPastIntersection
-                                    .with_outstanding(outstanding, awaiting_since));
                             }
 
                             if initial_rollback {

@@ -13,7 +13,7 @@
 
 use super::connection_lifecycle::tests::{
     candidate_of, has_candidate, header_at, in_genesis_state, lifecycle_of, lifecycle_on,
-    set_active_slots_and_csj, spawn_chainsync,
+    servers_peer_manager, set_active_slots_and_csj, spawn_chainsync,
 };
 use super::connection_lifecycle::{ConnectionLifecycleManager, FetchedBlock, PeerFailureKind};
 use super::era_tag_tests::Harness;
@@ -120,6 +120,10 @@ impl Us {
 
     /// Start our client for a peer played by the test.
     fn follow(&mut self) -> Peer {
+        self.follow_at(peer_addr())
+    }
+
+    fn follow_at(&mut self, addr: SocketAddr) -> Peer {
         // Room for all pipelined requests (300): the test does not read them.
         let (egress_tx, egress) = mpsc::channel(1_000);
         let (ingress, ingress_rx) = mpsc::channel(64);
@@ -132,7 +136,7 @@ impl Us {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        spawn_chainsync(&mut self.lc, peer_addr(), channel, cancel.clone());
+        spawn_chainsync(&mut self.lc, addr, channel, cancel.clone());
         Peer {
             egress,
             ingress,
@@ -532,6 +536,41 @@ async fn a_rollback_goes_to_a_point_of_the_peers_chain_or_ends_the_session() {
             assert_eq!(us.ended().await, past, "{case}");
             assert!(!has_candidate(&us.lc, peer_addr()).await, "{case}");
         }
+    }
+}
+
+/// Three peers that roll back below our immutable tip stop the node, so only a point
+/// of the peer's chain counts. One that it made up, or that we never offered, says
+/// nothing about our chain, however many peers send it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_to_an_invented_point_is_no_witness_of_a_divergence() {
+    let foreign = |slot: u64| Wire::Specific(slot, [0xAB; 32]);
+    // Our window goes back to block 60, below the immutable tip, as after an import.
+    let mut us = Us::new(100, 80, (100, hash(0, 100)));
+    let invented = [foreign(70), foreign(79), foreign(1), ours(59), Wire::Origin];
+    let cases = invented.into_iter().map(|to| (to, 0)).chain([
+        // On its chain: it was one of the blocks up to the intersection.
+        (ours(70), 1),
+    ]);
+    for (i, (to, witnesses)) in cases.enumerate() {
+        let addr = SocketAddr::from(([192, 0, 2, 100 + i as u8], 3001));
+        let mut peer = us.follow_at(addr);
+        peer.offer().await;
+        peer.found(ours(100), Wire::Specific(1_000, [0x77; 32]))
+            .await;
+        peer.roll_back(ours(100)).await;
+        peer.header_in_slot(101, 101, Some(*hash(0, 100).as_bytes()))
+            .await;
+        peer.roll_back(to.clone()).await;
+        peer.answer_all(ours(100)).await;
+        let past = PeerFailureKind::Ended(ChainSyncClientResult::RolledBackPastIntersection);
+        assert_eq!(us.ended().await, past, "{to:?}");
+        let pm = servers_peer_manager(&us.lc);
+        let count = pm
+            .read()
+            .await
+            .divergence_witness_count(Instant::now(), Duration::from_secs(300));
+        assert_eq!(count, witnesses, "{to:?}");
     }
 }
 
