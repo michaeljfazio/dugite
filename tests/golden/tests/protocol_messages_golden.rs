@@ -102,19 +102,17 @@ fn golden_chainsync_msg_find_intersect_specific() {
 
 #[test]
 fn golden_chainsync_msg_intersect_not_found_origin_tip() {
-    // [6, [[], 0]] — server has no blocks (tip at Origin, block# 0).
-    // Note: dugite always encodes the tip's point with the specific shape
-    // [slot, hash], using all-zero hash when at origin — matches Haskell's
-    // `Tip Origin` encoding.
+    // [6, [[], 0]] — server has no blocks (`TipGenesis`).
+    // ouroboros-network 2.1.1.0 `Block.hs`: `encodeTip` (L302-314) is a list of
+    // two, the `encodePoint` of the tip's point and its block number, which is
+    // `BlockNo 0` at the origin; `encodePoint` (L410-411) writes `Origin` as
+    // `encodeListLen 0`. So the tip is 82 80 00.
     let bytes = cs::encode_message(&ChainSyncMessage::MsgIntersectNotFound {
         tip_slot: 0,
         tip_hash: [0; 32],
         tip_block_number: 0,
     });
-    let expected = h("820682\
-         820058\
-         200000000000000000000000000000000000000000000000000000000000000000\
-         00");
+    let expected = h("8206828000");
     assert_eq!(bytes, expected);
 }
 
@@ -163,13 +161,9 @@ fn golden_chainsync_msg_roll_backward_origin() {
         tip_hash: [0; 32],
         tip_block_number: 0,
     });
-    // [3, [], [[slot=0, hash=0..0], 0]]
+    // [3, [], [[], 0]]
     let expected = h("830380\
-         82\
-         8200\
-         5820\
-         0000000000000000000000000000000000000000000000000000000000000000\
-         00");
+         828000");
     assert_eq!(bytes, expected);
 }
 
@@ -192,15 +186,12 @@ fn golden_chainsync_msg_roll_forward_conway_minimal() {
         tip_hash: [0; 32],
         tip_block_number: 0,
     });
-    // [2, [6, #6.24(bstr(AABB))], [[0, 0..0], 0]]
+    // [2, [6, #6.24(bstr(AABB))], [[], 0]]
     let expected = h("830282\
          06d8\
          1842\
          aabb\
-         82\
-         8200\
-         58200000000000000000000000000000000000000000000000000000000000000000\
-         00");
+         828000");
     assert_eq!(bytes, expected);
 }
 
