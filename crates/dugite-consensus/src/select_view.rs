@@ -323,6 +323,118 @@ mod tests {
         }
     }
 
+    /// The view of a real block of each header format holds the fields Haskell reads,
+    /// through every decoder. The expected values were read from the fixture's CBOR by
+    /// hand, not by the decoder under test.
+    ///
+    /// TPraos (Shelley to Alonzo) has two VRF results in the header body, the nonce one
+    /// at index 5 and the leader one at index 6, and the tiebreaker is the LEADER one:
+    /// `pTieBreakVRFValue = certifiedOutput . SL.bheaderL . SL.bhbody`
+    /// (`Shelley/Protocol/TPraos.hs` L139). Praos has one:
+    /// `pTieBreakVRFValue = certifiedOutput . hbVrfRes . headerBody`
+    /// (`Shelley/Protocol/Praos.hs` L142), the raw output and no value derived from it.
+    /// The issue number is the second field of the operational certificate.
+    #[test]
+    fn the_view_of_a_real_block_reads_the_leader_vrf_and_the_issue_number() {
+        use dugite_serialization as ser;
+        type Decode = fn(&[u8]) -> Block;
+        let decoders: [(&str, Decode); 4] = [
+            ("full", |b| ser::decode_block(b).unwrap()),
+            ("minimal", |b| ser::decode_block_minimal(b).unwrap()),
+            ("full, epoch length", |b| {
+                ser::decode_block_with_byron_epoch_length(b, 21600).unwrap()
+            }),
+            ("minimal, epoch length", |b| {
+                ser::decode_block_minimal_with_byron_epoch_length(b, 21600).unwrap()
+            }),
+        ];
+        struct Want {
+            file: &'static str,
+            era: Era,
+            block_no: u64,
+            slot: u64,
+            issuer: &'static str,
+            issue_no: u64,
+            vrf_output: &'static str,
+            /// The other VRF output of a TPraos header, which must NOT be the tiebreaker.
+            nonce_vrf_output: Option<&'static str>,
+        }
+        let wanted = [
+            Want {
+                file: "shelley_indef_txbodies_block.cbor",
+                era: Era::Shelley,
+                block_no: 4_813_942,
+                slot: 11_036_816,
+                issuer: "0e4a69e3af1e8edaa0cb75f3cf1856e4c27cdc739b0218a8fd5ab1a9a3e575ee",
+                issue_no: 0,
+                vrf_output: "000798d07c22a5db2e2d9ff05345ded10156dfaf214217a2ab74dd17a7976a3d\
+                             ec9db648ac8ec412f2671d39556597b4606da01aa1dfbe8d3183f0b9834ec554",
+                nonce_vrf_output: Some(
+                    "49a52265a74f3226c9f4fadad9cbf37ab64c393d0868ca4901e2e40bea111e35\
+                     26d2568b2a59fbb0fe607969187217106254e3d20d007837955d6565fc988bbb",
+                ),
+            },
+            Want {
+                file: "babbage_indef_tx_bodies_block33760.cbor",
+                era: Era::Babbage,
+                block_no: 33_760,
+                slot: 678_345,
+                issuer: "ea57c6a09d6aa733d8fc16781253d92c60c99730565a58afc2a0c657a25e0c9d",
+                issue_no: 0,
+                vrf_output: "c3bdb24a30730c61fa865e8305e3f96ebe929d59d15c0e9a34f26ea0b8b58ebc\
+                             04a65dee714c5a062aa07257ca3c93b2f2dda45e5d7d229d443f5d8306b366e8",
+                nonce_vrf_output: None,
+            },
+            // The only fixture with an issue number other than 0.
+            Want {
+                file: "conway_indef_bignum_via_read_bigint_block_70806465.cbor",
+                era: Era::Conway,
+                block_no: 2_695_011,
+                slot: 70_806_465,
+                issuer: "52ad1bd7807fec16e2ce7dc3de633b256a7f5bdc26e19ebcaa0dc832998ce3ba",
+                issue_no: 5,
+                vrf_output: "af03e4dcab6cb79cdcd1f7f0cd4409d01705c129834bc30133fad875faaaad69\
+                             bff49236cae161406b66d6423f64c900622d6cfdbe3a9f65a04cdf2bf3c7865b",
+                nonce_vrf_output: None,
+            },
+        ];
+        for want in wanted {
+            let path = format!(
+                "{}/../dugite-serialization/tests/fixtures/{}",
+                env!("CARGO_MANIFEST_DIR"),
+                want.file
+            );
+            let bytes = std::fs::read(path).unwrap();
+            let vrf_output = hex::decode(want.vrf_output).unwrap();
+            assert_eq!(vrf_output.len(), 64);
+            let expected = SelectView {
+                block_no: BlockNo(want.block_no),
+                tiebreaker: TiebreakerView::Praos {
+                    restricted_vrf: restricts(want.era),
+                    slot: SlotNo(want.slot),
+                    issuer: hex::decode(want.issuer).unwrap(),
+                    issue_no: want.issue_no,
+                    vrf_output: vrf_output.clone(),
+                },
+            };
+            for (name, decode) in decoders {
+                let block = decode(&bytes);
+                assert_eq!(block.era, want.era, "{} {name}", want.file);
+                assert_eq!(
+                    SelectView::of_block(&block),
+                    expected,
+                    "{} {name}",
+                    want.file
+                );
+                if let Some(nonce) = want.nonce_vrf_output {
+                    let nonce = hex::decode(nonce).unwrap();
+                    assert_ne!(nonce, vrf_output);
+                    assert_eq!(block.header.vrf_result.output, vrf_output);
+                }
+            }
+        }
+    }
+
     /// Every way a Byron block is decoded tells a main block from a boundary block:
     /// a main block taken for a boundary block would win every tie.
     #[test]

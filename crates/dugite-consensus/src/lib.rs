@@ -15,7 +15,6 @@ pub mod slot_leader;
 #[cfg(test)]
 mod test_log;
 
-pub use chain_selection::{ChainPreference, CsjDissent, DensityWindow, GenesisDensityComparator};
 pub use era_history::{Bound, EraHistory, EraParams, EraSummaryEntry, PastHorizonError};
 pub use forecast::{forecast_for, OutsideForecastRange};
 pub use overlay::{OBftSlot, OverlayContext};
@@ -73,6 +72,11 @@ mod tests {
             (10, (1, 10), 300),                   // devnet-style
             (10, (1, 5), 150),                    // devnet-style
             (2160, (1, 5), 32_400),
+            // The genesis's own exact coefficient, not a 1/20 default (cardano-ledger
+            // `Shelley/StabilityWindow.hs` L18-21, `computeStabilityWindow`).
+            (2160, (1, 10), 64_800),
+            (2160, (1, 3), 19_440),
+            (2160, (499_999, 10_000_000), 129_601),
         ] {
             assert_eq!(stability_window_slots(k, f), expect, "k={k} f={f:?}");
         }
