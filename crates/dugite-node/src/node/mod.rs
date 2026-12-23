@@ -14399,9 +14399,10 @@ impl Node {
     /// The check sequence mirrors Haskell's
     /// `Ouroboros.Consensus.NodeKernel.forkBlockForging` exactly:
     /// 1. TraceStartLeadershipCheck
-    /// 2. TraceBlockFromFuture (tip_slot > current_slot, strict)
-    ///    2b. TraceSlotBattle (tip_slot == current_slot — peer forged at our slot first)
-    /// 3. TraceSlotIsImmutable  (immutable_tip_slot == current_slot)
+    /// 2. TraceSlotIsImmutable (the chain ends with the immutable tip, which is not before
+    ///    current_slot; a chain without a block is not one of these, in slot 0 either)
+    /// 3. TraceBlockFromFuture (tip_slot > current_slot, strict)
+    ///    3b. TraceSlotBattle (tip_slot == current_slot — peer forged at our slot first)
     /// 4. TraceBlockContext / TraceNoLedgerState (ledger state for prev-point)
     /// 5. TraceLedgerState
     /// 6. TraceNoLedgerView / TraceLedgerView (stability-window gate)
@@ -15243,6 +15244,8 @@ mod forge_gate_tests;
 mod forge_loe_tests;
 #[cfg(test)]
 mod forge_once_per_slot_tests;
+#[cfg(test)]
+mod forge_origin_tests;
 #[cfg(test)]
 mod forge_sequence_tests;
 #[cfg(test)]

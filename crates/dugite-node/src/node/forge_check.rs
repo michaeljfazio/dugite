@@ -343,6 +343,7 @@ impl LeadershipChecks {
             let facts = (!behind).then(|| ForgeFacts::of(&ls, &creds.pool_id));
             (own_tip_slot, facts)
         };
+        // For the log only: the origin is not a block in slot 0.
         let tip_slot = own_tip_slot.unwrap_or(0);
         let Some(facts) = facts else {
             self.times.not_due();
@@ -448,8 +449,33 @@ impl LeadershipChecks {
             "TraceStartLeadershipCheck",
         );
 
-        // ── Step 2: TraceBlockFromFuture / slot-battle classification ─────────
-        // Haskell `mkCurrentBlockContext` (NodeKernel.hs:960):
+        // ── Step 2: TraceSlotIsImmutable ──────────────────────────────────────
+        // `mkCurrentBlockContext` (ouroboros-consensus 5.5.0.0 `NodeKernel/Forge.hs` L212-261)
+        // for a chain fragment without a block. Anchored at genesis it is the empty chain: the
+        // first block is made on it in ANY slot, slot 0 as well. Anchored at a block, the
+        // immutable tip, that block's slot has to be before the current one.
+        //
+        // The fragment is empty when the chain ends with the immutable tip, whether or not the
+        // VolatileDB still has a copy of that block.
+        let (immutable_tip, chain_tip) = {
+            let db = ctx.chain_db.read().await;
+            (db.get_immutable_tip(), db.get_tip())
+        };
+        let ends_immutable = chain_tip.point == immutable_tip.point && facts.tip == chain_tip.point;
+        if ends_immutable && own_tip_slot.is_some_and(|slot| slot >= current_slot) {
+            error!(
+                target: "forge",
+                current_slot,
+                immutable_tip = %immutable_tip.point,
+                immutable_tip_block_no = immutable_tip.block_number.0,
+                "TraceSlotIsImmutable: the immutable tip is not before the current slot — \
+                 skipping forge",
+            );
+            return None;
+        }
+
+        // ── Step 3: TraceBlockFromFuture / slot-battle classification ─────────
+        // The same function for a chain fragment with a block:
         //   - tipSlot < currentSlot  → forge on top of tip (normal)
         //     bcBlockNo = tip.block_no + 1, bcPrevPoint = tip.point
         //   - tipSlot > currentSlot  → TraceBlockFromFuture (Error) + exitEarly
@@ -460,12 +486,17 @@ impl LeadershipChecks {
         //     slot, block_no and parent; chain selection's VRF tiebreaker
         //     (RestrictedVRFTiebreaker 5 in Conway with slotDist=0) decides
         //     the winner deterministically by the smaller raw VRF output.
+        //     A Byron boundary block in the current slot gets a successor instead. That
+        //     cannot come up here: from a Byron tip no slot gets past the era checks above.
         //
         // The forge mode determines `bcBlockNo` and `bcPrevHash` for the
         // rest of this function. The KES signature, VRF leader check, body
         // hash, header hash, etc. are all computed on whichever values this
         // step selects.
-        let forge_mode = match tip_slot.cmp(&current_slot) {
+        // At the origin there is no block to compete with, in slot 0 either.
+        let tip_against_slot =
+            own_tip_slot.map_or(std::cmp::Ordering::Less, |slot| slot.cmp(&current_slot));
+        let forge_mode = match tip_against_slot {
             std::cmp::Ordering::Greater => {
                 error!(
                     target: "forge",
@@ -479,39 +510,20 @@ impl LeadershipChecks {
                 // Slot battle: read the tip header to extract its parent's
                 // hash and the tip's own block_no. The competing block we
                 // are about to forge will reuse those values verbatim.
-                let fragment = ctx.chain_fragment.read().await;
-                let tip_header = match fragment.headers().back().cloned() {
-                    Some(h) => h,
-                    None => {
-                        // Empty fragment with tip_slot == current_slot would
-                        // mean the immutable tip is at the wall-clock slot.
-                        // Refusing to forge here matches the immutable-tip
-                        // gate below; this branch is unreachable in normal
-                        // operation since the immutable tip lags behind the
-                        // volatile tip by at least 1 block.
-                        drop(fragment);
-                        warn!(
-                            target: "forge",
-                            current_slot,
-                            tip_slot,
-                            "TraceSlotBattle: chain fragment empty at slot battle — \
-                             cannot determine tip parent, skipping forge",
-                        );
-                        return None;
-                    }
-                };
-                drop(fragment);
-                if facts.tip.hash() != Some(&tip_header.header_hash) {
+                let tip_header = ctx.chain_fragment.read().await.headers().back().cloned();
+                let Some(tip_header) =
+                    tip_header.filter(|h| facts.tip.hash() == Some(&h.header_hash))
+                else {
                     error!(
                         target: "forge",
                         current_slot,
-                        chain_tip = %tip_header.header_hash.to_hex(),
+                        chain_tip = %chain_tip.point,
                         ledger_tip = %facts.tip,
                         "TraceNoLedgerState: the ledger is not at the block to compete with — \
                          skipping forge",
                     );
                     return None;
-                }
+                };
                 // The competing block uses the SAME block_no as the existing
                 // tip and points at the SAME parent (tip.prev_hash).
                 //
@@ -540,25 +552,6 @@ impl LeadershipChecks {
             std::cmp::Ordering::Less => ForgeMode::ExtendTip,
         };
         let next_slot = wall_clock_slot;
-
-        // ── Step 3: TraceSlotIsImmutable ──────────────────────────────────────
-        // Haskell: if immutableTipSlot == currentSlot → TraceSlotIsImmutable (Error) + exitEarly.
-        // Forging at the immutable tip slot would attempt to extend an already-
-        // finalized chain point, which every peer would reject.
-        let (immutable_tip_slot, chain_tip) = {
-            let db = ctx.chain_db.read().await;
-            let immutable_tip = db.get_immutable_tip().point.slot();
-            (immutable_tip.map(|s| s.0).unwrap_or(0), db.get_tip())
-        };
-        if immutable_tip_slot == current_slot {
-            error!(
-                target: "forge",
-                current_slot,
-                immutable_tip_slot,
-                "TraceSlotIsImmutable: current slot equals the immutable tip slot — skipping forge",
-            );
-            return None;
-        }
 
         // ── Step 4: TraceBlockContext / TraceNoLedgerState ───────────────────
         // Haskell: `ChainDB.withReadOnlyForkerAtPoint bcPrevPoint`:
@@ -596,19 +589,6 @@ impl LeadershipChecks {
             "TraceBlockContext",
         );
 
-        // Ensure the ledger has a usable state for the prev-point.
-        // At Origin we can always forge; at a specific point we require a non-zero tip.
-        if matches!(facts.tip, Point::Origin) && current_slot > 1 {
-            // At Origin with current_slot > 1 the ledger hasn't seen any blocks —
-            // this is only valid on fresh private testnets; proceed normally.
-        } else if !matches!(facts.tip, Point::Origin) && tip_slot == 0 {
-            error!(
-                target: "forge",
-                current_slot,
-                "TraceNoLedgerState: ledger state unavailable for prev-point — skipping forge",
-            );
-            return None;
-        }
         debug!(
             target: "forge",
             current_slot,
