@@ -187,7 +187,7 @@ impl Us {
     }
 
     /// Our blocks up to number `n` of 100 are copied to the ImmutableDB.
-    async fn make_immutable(&self, n: u64) {
+    pub(super) async fn make_immutable(&self, n: u64) {
         let mut db = self.db.write().await;
         db.flush_to_immutable_batch_retain(100 - n, 1_000).unwrap();
         assert_eq!(db.get_immutable_tip_point(), Some(point((n, hash(0, n)))));
@@ -752,7 +752,8 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
         assert_eq!(lines_of(addr(i), 80, tip), lines, "tip {tip}");
     }
 
-    // Our immutable tip passes the intersection: the peer is on our chain.
+    // Our immutable tip passes the intersection: the peer is on our chain, and its
+    // next header has us look for a new one. No line says that we stop following it.
     let mut peer = us.follow_at(addr(11));
     peer.offer().await;
     peer.found(ours(85), Wire::Specific(1_000, [0x77; 32]))
@@ -760,9 +761,7 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     peer.requested().await;
     us.make_immutable(90).await;
     peer.roll_back(ours(85)).await;
-    let done = peer.answer_all(ours(85)).await;
-    let none = Ok(ChainSyncClientResult::NoMoreIntersection);
-    assert_eq!((us.ended().await, done), (none, true));
+    assert!(us.goes_on().await);
     assert_eq!(lines_of(addr(11), 90, 1_000), [0, 0]);
 
     // The first rollback goes further back than the intersection, which is allowed, but
@@ -783,7 +782,7 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     for (reason, count) in [
         ("asked_to_terminate", 0),
         ("fork_too_deep", 4),
-        ("no_more_intersection", 1),
+        ("no_more_intersection", 0),
         ("rolled_back_past_intersection", 7),
         ("own_chain_stalled", 0),
     ] {

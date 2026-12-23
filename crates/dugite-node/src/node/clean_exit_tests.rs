@@ -743,9 +743,12 @@ async fn a_rollback_past_the_intersection_leaves_the_peer_warm_for_three_minutes
 }
 
 /// Our immutable tip passes the intersection before the server's first rollback
-/// to it: `NoMoreIntersection`, with a delay of 120 s.
+/// to it. The rollback ends nothing; the next header has our client look for a
+/// new intersection in the same session. A peer that has none of the new points
+/// is left warm: `NoMoreIntersection`, with a delay of 120 s
+/// (`rollForward`, ouroboros-consensus 5.5.0.0 `ChainSync/Client.hs` L1493-1514).
 #[tokio::test(flavor = "multi_thread")]
-async fn an_intersection_that_became_immutable_leaves_the_peer_warm_for_two_minutes() {
+async fn a_peer_with_no_new_intersection_after_our_immutable_tip_passed_it_is_left_warm() {
     let mut us = Us::new();
     let (addr, mut remote) = us.hot_peer(Opened::ByUs).await;
     remote.expect_find_intersect().await;
@@ -758,7 +761,22 @@ async fn an_intersection_that_became_immutable_leaves_the_peer_warm_for_two_minu
     };
     assert_eq!(immutable.slot(), Some(SlotNo(slot(80))), "test setup");
     remote.roll_back_to(70, OUR_LEN).await;
-    remote.expect_chainsync_done().await;
+    let unanswered = remote.count_requests().await;
+    assert!(unanswered >= 1, "the session goes on");
+
+    remote
+        .send_chainsync(ChainSyncMessage::MsgRollForward {
+            header: header_at(71, slot(71), Some(*hash(70).as_bytes())).0,
+            tip_slot: slot(OUR_LEN),
+            tip_hash: *hash(OUR_LEN).as_bytes(),
+            tip_block_number: OUR_LEN,
+        })
+        .await;
+    // Our client asks again once it has an answer to every request.
+    for _ in 1..unanswered {
+        remote.roll_back_to(70, OUR_LEN).await;
+    }
+    remote.refuse_every_point().await;
     remote.expect_the_others_done().await;
     us.settle(addr).await;
     us.assert_warm_on_the_same_connection(addr, &remote);
