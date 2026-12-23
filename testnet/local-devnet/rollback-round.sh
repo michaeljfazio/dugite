@@ -167,6 +167,7 @@ EVIDENCE_DIR="$LD_EVIDENCE/$(date -u +%Y%m%dT%H%M%SZ)"
 . ./chaos/lib.sh
 set +e
 . ./lib/expect-log-errors.sh
+. ./lib/metrics.sh
 
 RB_CSV="$EVIDENCE_DIR/rollback-round.csv"
 echo "ts,case,check,outcome,detail" > "$RB_CSV"
@@ -191,10 +192,8 @@ since_mark_count() { # since_mark_count <log> <mark> <ere>
         | awk -v re="$re" 'BEGIN{c=0} $0 ~ re {c++} END{print c+0}'
 }
 
-rollback_metric() { # rollback_metric <port> -> dugite_rollback_count_total, or 0
-    local v
-    v=$(curl -s "localhost:$1/metrics" 2>/dev/null | awk '/^dugite_rollback_count_total /{print $2}')
-    echo "${v:-0}"
+rollback_metric() { # rollback_metric <port> -> dugite_ledger_reorg_total
+    metric_counter "$1" dugite_ledger_reorg_total
 }
 
 # ---------------------------------------------------------- 0. privilege gate --
@@ -360,9 +359,14 @@ else
 fi
 
 step "3. baseline metrics"
-DBP_RB_BASE=$(rollback_metric "$LD_DUGITE_BP_METRICS_PORT")
-DRELAY_RB_BASE=$(rollback_metric "$LD_DUGITE_RELAY_METRICS_PORT")
-note "baseline dugite_rollback_count_total: dugite-bp=$DBP_RB_BASE dugite-relay=$DRELAY_RB_BASE"
+# Read before the first partition: a metric that is gone ends the round here.
+if ! DBP_RB_BASE=$(rollback_metric "$LD_DUGITE_BP_METRICS_PORT") \
+    || ! DRELAY_RB_BASE=$(rollback_metric "$LD_DUGITE_RELAY_METRICS_PORT"); then
+    bad "dugite_ledger_reorg_total cannot be read"
+    rb_evidence "setup" "rollback-metric" "FAIL" "dugite_ledger_reorg_total-unreadable"
+    exit 1
+fi
+note "baseline dugite_ledger_reorg_total: dugite-bp=$DBP_RB_BASE dugite-relay=$DRELAY_RB_BASE"
 
 # ═══════════════════════════════════════════════════════════════════════════
 # CASE 1 — reconverge (rollback depth < k)                     (test_consensus_reached)
@@ -440,27 +444,28 @@ else
 fi
 
 step "7. CASE 1 — the losing side actually rolled back"
-# Signal pinned for dugite: Prometheus counter dugite_rollback_count_total
-# (crates/dugite-node/src/metrics.rs:449,1669-1671), incremented ONLY inside
-# the fork-switch code paths (crates/dugite-node/src/node/sync.rs:1316-1327,
-# crates/dugite-node/src/node/mod.rs:6540-6553 and :10159-10170) alongside the
-# log line "Chain selection: fork switch — rolling back ledger to
-# intersection" (or "... fork switch at live tip ..."). It is NOT incremented
-# by ordinary forward extension, so — unlike comparing pre/post tip hashes,
-# which a winning side's own forward growth would also change — a metric
-# delta unambiguously means a real switch_chain rollback happened.
+# Signal pinned for dugite: Prometheus counter dugite_ledger_reorg_total,
+# incremented only when a chain switch rolls the ledger back
+# (Node::handle_rollback_inner). Forward extension does not move it, so, unlike
+# comparing pre/post tip hashes, a delta means a real switch.
 # Signal pinned for cardano-node: the 'SwitchedToAFork' trace (same one
 # two-forger-round.sh step 4 already established as meaningful).
-DBP_RB_AFTER=$(rollback_metric "$LD_DUGITE_BP_METRICS_PORT")
-DRELAY_RB_AFTER=$(rollback_metric "$LD_DUGITE_RELAY_METRICS_PORT")
 DUGITE_ROLLED_BACK=0
-[ "${DBP_RB_AFTER:-0}" -gt "${DBP_RB_BASE:-0}" ] && DUGITE_ROLLED_BACK=1
-[ "${DRELAY_RB_AFTER:-0}" -gt "${DRELAY_RB_BASE:-0}" ] && DUGITE_ROLLED_BACK=1
+# An unreadable counter fails the case; the delta then shows as 0.
+if ! DBP_RB_AFTER=$(rollback_metric "$LD_DUGITE_BP_METRICS_PORT") \
+    || ! DRELAY_RB_AFTER=$(rollback_metric "$LD_DUGITE_RELAY_METRICS_PORT"); then
+    bad "dugite_ledger_reorg_total cannot be read after the heal"
+    rb_evidence "case1" "rollback-metric" "FAIL" "dugite_ledger_reorg_total-unreadable"
+    DBP_RB_AFTER=$DBP_RB_BASE
+    DRELAY_RB_AFTER=$DRELAY_RB_BASE
+fi
+[ "$DBP_RB_AFTER" -gt "$DBP_RB_BASE" ] && DUGITE_ROLLED_BACK=1
+[ "$DRELAY_RB_AFTER" -gt "$DRELAY_RB_BASE" ] && DUGITE_ROLLED_BACK=1
 DBP_SWITCH_LOG=$(since_mark_count "$LD_LOGS/dugite-bp.log" "$C1_DBP_MARK" 'Chain selection: fork switch')
 DRELAY_SWITCH_LOG=$(since_mark_count "$LD_LOGS/dugite-relay.log" "$C1_DRELAY_MARK" 'Chain selection: fork switch')
 CBP_SWITCHED=$(since_mark_count "$LD_LOGS/cardano-bp.log" "$C1_CBP_MARK" 'SwitchedToAFork')
 CARB_SWITCHED=$(since_mark_count "$LD_LOGS/cardano-arbiter.log" "$C1_CARB_MARK" 'SwitchedToAFork')
-note "dugite_rollback_count_total delta: dugite-bp=$((DBP_RB_AFTER - DBP_RB_BASE)) dugite-relay=$((DRELAY_RB_AFTER - DRELAY_RB_BASE))"
+note "dugite_ledger_reorg_total delta: dugite-bp=$((DBP_RB_AFTER - DBP_RB_BASE)) dugite-relay=$((DRELAY_RB_AFTER - DRELAY_RB_BASE))"
 note "dugite 'Chain selection: fork switch' log lines: dugite-bp=$DBP_SWITCH_LOG dugite-relay=$DRELAY_SWITCH_LOG"
 note "cardano 'SwitchedToAFork' log lines: cardano-bp=$CBP_SWITCHED cardano-arbiter=$CARB_SWITCHED"
 if [ "$DUGITE_ROLLED_BACK" -eq 1 ] || [ "${CBP_SWITCHED:-0}" -gt 0 ] || [ "${CARB_SWITCHED:-0}" -gt 0 ]; then

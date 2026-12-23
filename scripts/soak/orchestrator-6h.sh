@@ -109,7 +109,7 @@ snap_dugite() {
     leaders=$(echo "$raw"   | awk '$1=="dugite_leader_checks_total" {print $2; exit}')
     applied=$(echo "$raw"   | awk '$1=="dugite_blocks_applied_total" {print $2; exit}')
     announced=$(echo "$raw" | awk '$1=="dugite_blocks_announced_total" {print $2; exit}')
-    rolls=$(echo "$raw"     | awk '$1=="dugite_rollback_count_total" {print $2; exit}')
+    rolls=$(echo "$raw"     | awk '$1=="dugite_ledger_reorg_total" {print $2; exit}')
     mempool=$(echo "$raw"   | awk '$1=="dugite_mempool_tx_count" {print $2; exit}')
     mem_b=$(echo "$raw"     | awk '$1=="dugite_mem_resident_bytes" {printf "%.1f", $2/1073741824; exit}')
     printf "sync=%s%% slot=%s blk=%s ep=%s peers=%s/o%s/i%s/d%s tip_age=%ss applied=%s forged=%s leaders=%s announced=%s fails=%s rb=%s mp=%s rss=%sGB" \
@@ -250,9 +250,9 @@ sync_check() {
     peers=$(metric "$DUGITE_METRICS" dugite_peers_connected)
     tip_age=$(metric "$DUGITE_METRICS" dugite_tip_age_seconds)
     sync=$(metric "$DUGITE_METRICS" dugite_sync_progress_percent)
-    rolls=$(metric "$DUGITE_METRICS" dugite_rollback_count_total)
+    rolls=$(metric "$DUGITE_METRICS" dugite_ledger_reorg_total)
     slot=${slot:-0}; block=${block:-0}; peers=${peers:-0}
-    tip_age=${tip_age:-0}; rolls=${rolls:-0}
+    tip_age=${tip_age:-0}
     sync=${sync:-0}
 
     local relay_slot=0 relay_block=0
@@ -265,8 +265,14 @@ sync_check() {
     local slot_diff block_diff
     slot_diff=$((${slot%.*} - ${PREV_SYNC_SLOT:-0}))
     block_diff=$((${block%.*} - ${PREV_SYNC_BLOCK:-0}))
-    local roll_diff
-    roll_diff=$((${rolls%.*} - ${PREV_SYNC_ROLLS:-0}))
+    local roll_diff=0
+    if [[ -n "$rolls" ]]; then
+        roll_diff=$((${rolls%.*} - ${PREV_SYNC_ROLLS:-0}))
+    else
+        emit "SYNC ERROR — dugite_ledger_reorg_total is not served, so this tick cannot see a rollback storm"
+        rolls="?"
+        roll_diff="?"
+    fi
 
     emit "SYNC — dugite slot=$slot blk=$block peers=$peers tip_age=${tip_age}s sync=${sync}/100 rolls=$rolls (Δslot=$slot_diff Δblk=$block_diff Δrolls=$roll_diff over ${SYNC_CHECK_INTERVAL}s)"
     if [[ "$BARE_BP" != "1" ]]; then
@@ -304,7 +310,7 @@ sync_check() {
     fi
 
     # Rollback storm
-    if (( roll_diff > 5 )); then
+    if [[ "$roll_diff" != "?" ]] && (( roll_diff > 5 )); then
         emit "ROLLBACK STORM — ${roll_diff} rollbacks in last ${SYNC_CHECK_INTERVAL}s — fork volatility"
     fi
 
@@ -363,7 +369,7 @@ sync_check() {
     PREV_SYNC_SLOT=${slot%.*}
     PREV_SYNC_BLOCK=${block%.*}
     PREV_SYNC_PEERS=$peers
-    PREV_SYNC_ROLLS=${rolls%.*}
+    [[ "$rolls" != "?" ]] && PREV_SYNC_ROLLS=${rolls%.*}
 }
 
 # ---------------------------------------------------------------------------

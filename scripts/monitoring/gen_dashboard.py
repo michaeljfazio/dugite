@@ -537,15 +537,19 @@ panels.append(timeseries(
     w=12, h=6, unit="short", decimals=1,
 ))
 panels.append(timeseries(
-    title="Rollbacks & Apply Failures",
+    title="ChainSync Rollbacks, Ledger Reorgs & Apply Failures",
     targets=[
-        target("rate(dugite_rollback_count_total[5m]) * 60",
-               legend="rollbacks /min"),
+        target("rate(dugite_chainsync_rollback_messages_total[5m]) * 60",
+               legend="ChainSync rollback msgs /min"),
+        target("rate(dugite_ledger_reorg_total[5m]) * 60",
+               legend="ledger reorgs /min", ref="B"),
         target("rate(dugite_block_apply_failures_total[5m]) * 60",
-               legend="apply failures /min"),
+               legend="apply failures /min", ref="C"),
     ],
     w=12, h=6, unit="short",
-    desc="Healthy chains see < 1 rollback/min and zero apply failures.",
+    desc=("ChainSync rollback msgs are routine per-peer resync chatter (~15-20 per peer "
+          "resync) — high but expected. Ledger reorgs are actual chain switches and should "
+          "be rare; healthy chains see 0 apply failures."),
 ))
 panels.append(timeseries(
     title="Ledger Replay Duration",
@@ -673,11 +677,11 @@ panels.append(timeseries(
 panels.append(timeseries(
     title="Block Fetch Latency (p50 / p95 / p99)",
     targets=[
-        target("histogram_quantile(0.5, sum(rate(dugite_peer_block_fetch_ms_bucket[5m])) by (le))",
+        target("histogram_quantile(0.5, sum(rate(dugite_peer_block_fetch_range_ms_bucket[5m])) by (le))",
                legend="p50"),
-        target("histogram_quantile(0.95, sum(rate(dugite_peer_block_fetch_ms_bucket[5m])) by (le))",
+        target("histogram_quantile(0.95, sum(rate(dugite_peer_block_fetch_range_ms_bucket[5m])) by (le))",
                legend="p95"),
-        target("histogram_quantile(0.99, sum(rate(dugite_peer_block_fetch_ms_bucket[5m])) by (le))",
+        target("histogram_quantile(0.99, sum(rate(dugite_peer_block_fetch_range_ms_bucket[5m])) by (le))",
                legend="p99"),
     ],
     w=12, h=7, unit="ms", decimals=1,
@@ -733,10 +737,12 @@ panels.append(timeseries(
          "connection lifecycle bugs (e.g. peers stuck in terminating).",
 ))
 panels.append(timeseries(
-    title="N2N / N2C Active Connections",
+    title="N2N / N2C Active Connections & Accepted Rate",
     targets=[
         target("dugite_n2n_connections_active", legend="N2N active"),
-        target("dugite_n2c_connections_active", legend="N2C active"),
+        target("dugite_n2c_connections_active", legend="N2C active", ref="B"),
+        target("increase(dugite_n2n_connections_total[5m])", legend="N2N accepted/5m", ref="C"),
+        target("increase(dugite_n2c_connections_total[5m])", legend="N2C accepted/5m", ref="D"),
     ],
     w=12, h=7, unit="short",
 ))

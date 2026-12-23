@@ -46,7 +46,7 @@ if [[ -n "$raw" ]]; then
         dugite_sync_progress_percent dugite_blocks_forged_total \
         dugite_blocks_applied_total dugite_blocks_announced_total \
         dugite_leader_checks_total dugite_forge_failures_total \
-        dugite_rollback_count_total dugite_mempool_tx_count; do
+        dugite_ledger_reorg_total dugite_mempool_tx_count; do
         val=$(echo "$raw" | awk -v n="$m" '$1==n {print $2; exit}')
         echo "  $m=${val:-?}"
     done

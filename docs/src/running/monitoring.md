@@ -261,7 +261,8 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_transactions_received_total` | Total transactions received |
 | `dugite_transactions_validated_total` | Total transactions validated |
 | `dugite_transactions_rejected_total` | Total transactions rejected |
-| `dugite_rollback_count_total` | Total number of chain rollbacks |
+| `dugite_ledger_reorg_total` | Chain switches that rolled the ledger back |
+| `dugite_chainsync_rollback_messages_total` | ChainSync rollback messages received from peers. Routine when a peer resyncs; no effect on the ledger by itself |
 | `dugite_block_apply_failures_total` | Blocks that failed to apply to the ledger |
 | `dugite_fetched_blocks_not_connecting_total` | Fetched blocks that did not connect to the current chain |
 | `dugite_header_full_validations_total` | Headers that went through full crypto validation |
