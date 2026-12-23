@@ -11,6 +11,10 @@ These files hold what the real cardano-cli of cardano-node 11.2.4 answered. Each
 | `tx_outs/cardano-cli-11.7.json` | `tx_outs.rs` |
 | `plutus_spend/cardano-cli-11.7.json` | `datum_bytes.rs` |
 | `hash_strings/cardano-cli-11.7.json` | `hash_strings.rs` |
+| `script_files/cardano-cli-11.7.json` | `script_files.rs` |
+| `tx_ins/cardano-cli-11.7.json` | `tx_ins.rs` |
+| `addresses/cardano-cli-11.7.json` | `addresses.rs` |
+| `hash_strings/anchors-cardano-cli-11.7.json` | `hash_strings.rs` |
 
 ## The two query files
 
@@ -31,3 +35,7 @@ cardano-cli wraps the era queries in `GetCBOR` (`[9, query]`) and gets the reply
 - `tx_outs`: `outputs` is the output list in the body that `transaction build-raw` wrote, `null` where it refused the command line.
 - `plutus_spend`: `tx` is the whole transaction that `transaction build-raw` wrote for one input with a script, datum and redeemer. The names in `datum` and `redeemer` stand for the entries of `data`. The execution units were 22 memory and 11 steps, the protocol parameters `golden/tx-set-encoding/pp.json`, the script `46450101002499`.
 - `hash_strings`: for each option the strings that cardano-cli took and those that it refused. All stand for `hash`, or for a hash that is a byte too short or too long: bech32 and bech32m, upper and mixed case, other prefixes, a wrong checksum, padding bits that are not zero.
+- `script_files`: `file` is the content of the script file. `raw`, `once`, `twice` and `thrice` in the names count the byte strings around the flat program. `hash` is the output of `hash script` and of `transaction policyid`, `credential` the script hash in a stake registration certificate, `reference` the reference script in an output, `witness` the whole transaction with the script as witness of the input. The datum and the redeemer were `{"int":42}`, the units 1 memory and 2 steps, the protocol parameters `golden/tx-set-encoding/pp.json`. `null` where cardano-cli refused the file.
+- `tx_ins`: `tx` is the whole transaction that `transaction build-raw` wrote for `args` followed by a collateral input (if `args` has none), one output, the fee 5 and the protocol parameters `golden/tx-set-encoding/pp.json`, `null` where it refused the command line. `without_tx_out` had no output. Execution units are in cardano-cli's form `(steps, memory)`.
+- `addresses`: `base16` is what `address info` printed for `text`, `null` where it refused it. `tx-out`, `withdrawal`, `return` (`--deposit-return-stake-address`), `treasury` (`--funds-receiving-stake-address`), `stake-reg` (`--stake-address`), `change` (`--change-address`), `query-utxo`, `query-stake` (`stake-address-info`) and `min-utxo` (`calculate-min-required-utxo`) say whether the option took it; for `change` and the queries that is whether cardano-cli went on to connect to a socket that does not exist. `output` is the output list of the body. The Byron addresses are made by hand and have the root `22..22`.
+- `hash_strings/anchors-cardano-cli-11.7.json`: for each option the right hash (`5a..5a`) and others that are too short, too long or not hex, with the certificate, vote or proposal that cardano-cli wrote. The commands also had the credential `5a..5a`, the deposit 1, the stake address `test-stake14` of `addresses` and the URLs `https://a.b` and `https://c.d`. `half_an_anchor_or_action_id` has the errors when one of two options that go together is missing.

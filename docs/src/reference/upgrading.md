@@ -178,7 +178,7 @@ without it. Let your supervisor restart the node after exit code 1. See
 [Troubleshooting](./troubleshooting.md#a-task-of-the-node-panicked-or-ended).
 
 **Check every script that calls `dugite-cli transaction build` or `build-raw` before you use it with
-this release.** Two things have another meaning now. The old command line still exits with 0 and
+this release.** Three things have another meaning now. The old command line still exits with 0 and
 builds a **different transaction**:
 
 - `--tx-out-inline-datum-value` takes JSON without a schema, as in cardano-cli. `'{"int":42}'` was
@@ -189,6 +189,17 @@ builds a **different transaction**:
   they stood. For the two `-file` options, command lines with `INDEX:`, or with one output and
   the option after it, mean the same as before. `--tx-out-inline-datum-value` changes in every
   case, also with `INDEX:`.
+- `--tx-in-script-file`, `--tx-in-datum-file`, `--tx-in-redeemer-file` and `--tx-in-execution-units`
+  belong to the `--tx-in` before them, as in cardano-cli. The first ones went to the first `--tx-in`,
+  wherever they stood. With `--tx-in A --tx-in B --tx-in-script-file ...` the script now locks B and
+  no longer A. A command line means the same as before only if no input without a script stands
+  before an input with one; that the script directly follows its input is not enough. A list of all
+  inputs followed by several scripts is refused.
+
+  In two cases dugite-cli refuses what cardano-cli 11.7 accepts. An option before the first `--tx-in`:
+  cardano-cli gives it to the first input, although options elsewhere belong to the input before
+  them. The same input twice with a script each: cardano-cli writes the input once but a redeemer for
+  index 0 and one for index 1, and no node accepts that transaction.
 
 Funds are at risk: an output at a PlutusV1 or V2 script address that has no datum, or not the one
 that the script expects, is **locked for good**. Look at the outputs with `dugite-cli debug
@@ -204,6 +215,16 @@ nothing silently:
   key without that header is refused; put `5820` in front of it.
 - A key of another kind than the option takes is refused, and so is a file without `type` or
   `description`.
+
+**dugite-cli refuses addresses that it took before**, as cardano-cli does. `--tx-out`,
+`--change-address` and `query utxo --address` take payment addresses, `--withdrawal` takes stake
+addresses, and each must have its full length, a valid bech32 checksum and the prefix of its network.
+Before, `--tx-out` also took a stake address, a pool id or a cut-off address and built an output that
+nobody can spend. Byron addresses (base58) are now accepted where cardano-cli accepts them.
+
+**The `governance` commands refuse hashes of a wrong length**, and half of a pair: an anchor needs its
+URL and its hash, a previous governance action its transaction id and its index. With one of the two
+missing, the other was left out of the certificate, vote or proposal without a message.
 
 **dugite-cli writes datums in the same bytes as cardano-cli.** An output that was
 locked with the hash of the old bytes (lists and fields with their length in
@@ -226,6 +247,29 @@ startup, as a missing file already did. The server also takes at most 64 connect
 16 of them from one address (with IPv6, from one /64). If your clients come through one proxy, set
 `MaxConnectionsPerAddress`. See
 [Connection limits](../running/utxo-rpc.md#connection-limits).
+
+**Script hashes that dugite-cli printed before this release can be wrong.** Compute them again with
+`dugite-cli hash script`, which now agrees with cardano-cli, before you send anything to an address or
+policy made from one:
+
+- a Plutus script file with **two** CBOR byte strings around the program, as older cardano-cli
+  versions wrote it, got another hash than the script has on chain (`hash script`, and every
+  `--*-script-file` that makes a credential). An output at an address with the old hash cannot be
+  spent with that script.
+- a native script with a list of **24 or more** scripts got the hash of another encoding than
+  cardano-cli's (also in `transaction policyid`).
+
+**Reference scripts and script witnesses of dugite-cli up to this release, v2.8.0 included, are wrong
+for a Plutus script file with one CBOR byte string around the program**, as compilers write it.
+`--tx-out-reference-script-file` and `--tx-in-script-file` took that byte string off. For the
+`cborHex` `450101002499` the output held `0101002499`, and now holds `450101002499`, as with
+cardano-cli. Such a reference script does not have the hash of the script, so no input can use it. The
+ledger refuses a transaction with it (`MalformedReferenceScripts`, or `MalformedScriptWitnesses` for a
+witness): if you kept one that dugite-cli built, signed or not, build it again. Files with two byte
+strings gave the right bytes here.
+
+A script file must now be a complete text envelope (`type`, `description`, `cborHex`) or a native
+script as JSON. `hash script` and `--tx-in-script-file` refuse a Plutus script that does not decode.
 
 ### v2.4.3
 

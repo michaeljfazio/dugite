@@ -381,17 +381,15 @@ fn certificates_and_proposals_above_23() {
 fn plutus_witnesses_match_cardano_cli() {
     let dir = scratch("plutus");
     let mut a = Vec::new();
-    for n in [5, 3, 4, 7] {
-        a.extend(["--tx-in".to_string(), format!("{}#0", h(n))]);
-    }
     // cardano-cli's `(steps, mem)` pairs (100,200) (300,400) (5,6) (7,8),
     // written as dugite-cli's `mem,steps`.
-    for (script, datum, units) in [
-        ("s2.plutus", "d1.json", "200,100"),
-        ("s1.plutus", "d2.json", "400,300"),
-        ("s2.plutus", "d1.json", "6,5"),
-        ("s3.plutus", "d2.json", "8,7"),
+    for (n, script, datum, units) in [
+        (5, "s2.plutus", "d1.json", "200,100"),
+        (3, "s1.plutus", "d2.json", "400,300"),
+        (4, "s2.plutus", "d1.json", "6,5"),
+        (7, "s3.plutus", "d2.json", "8,7"),
     ] {
+        a.extend(["--tx-in".to_string(), format!("{}#0", h(n))]);
         a.extend(args(&[
             "--tx-in-script-file",
             script,

@@ -43,11 +43,16 @@ fn run(dir: &Path, option: &str, text: &str) -> Option<String> {
         "--remove-cc-cold-verification-key-hash" => args.push(&zeros),
         _ => {}
     }
-    args.extend([option, text, "--out-file", "out"]);
+    write(dir, &args, option, text)
+}
+
+/// Run `args` with `option` and `text`.
+fn write(dir: &Path, args: &[&str], option: &str, text: &str) -> Option<String> {
     let out = dir.join("out");
     let _ = std::fs::remove_file(&out);
     let output = Command::new(env!("CARGO_BIN_EXE_dugite-cli"))
-        .args(&args)
+        .args(args)
+        .args([option, text, "--out-file", "out"])
         .current_dir(dir)
         .output()
         .unwrap();
@@ -88,4 +93,164 @@ fn a_hash_string_is_taken_where_cardano_cli_takes_it() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     assert_eq!((accepted, refused), (14, 76));
+}
+
+/// The hashes of anchors, the constitution and its script, and the transaction ids of governance
+/// actions: `fixtures/hash_strings/anchors-cardano-cli-11.7.json`. All take exact hex and nothing
+/// else, and the certificate, vote or proposal is that of cardano-cli.
+#[test]
+fn a_governance_hash_is_taken_where_cardano_cli_takes_it() {
+    let recorded: Value = serde_json::from_str(include_str!(
+        "fixtures/hash_strings/anchors-cardano-cli-11.7.json"
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let vkey = STAKE_VKEY.replace("StakeVerificationKeyShelley", "DRepVerificationKey");
+    std::fs::write(dir.path().join("drep"), vkey).unwrap();
+    std::fs::write(dir.path().join("update"), r#"{"stakeAddressDeposit": 5}"#).unwrap();
+    let drep = dugite_primitives::hash::blake2b_224(&[0x42; 32]).to_hex();
+    let credential = "5a".repeat(28);
+    let hash = "5a".repeat(32);
+
+    let action = "--deposit 1 --anchor-url https://a.b --return-addr \
+                  stake_test1uq3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsw4fsh7";
+    let constitution = "governance action create-constitution --constitution-url https://c.d";
+    let vote = "governance vote create --vote yes --governance-action-index 0 \
+                --drep-verification-key-file drep";
+    let mut verdicts = (0, 0);
+    for (name, cases) in recorded["options"].as_object().unwrap() {
+        // The option under test, the command, and options that have to be there.
+        let (option, command, others) = match name.as_str() {
+            "anchor-data-hash" => (
+                "--anchor-data-hash",
+                format!("governance action create-info {action}"),
+                vec![],
+            ),
+            "constitution-hash" => (
+                "--constitution-hash",
+                format!("{constitution} {action}"),
+                vec!["--anchor-data-hash"],
+            ),
+            "constitution-script-hash" => (
+                "--constitution-script-hash",
+                format!("{constitution} {action}"),
+                vec!["--anchor-data-hash", "--constitution-hash"],
+            ),
+            "update-constitution-script-hash" => (
+                "--constitution-script-hash",
+                format!(
+                    "governance action create-protocol-parameters-update \
+                     --protocol-parameters-update update {action}"
+                ),
+                vec!["--anchor-data-hash"],
+            ),
+            "prev-governance-action-tx-id" => (
+                "--prev-governance-action-tx-id",
+                format!("{constitution} --prev-governance-action-index 0 {action}"),
+                vec!["--anchor-data-hash", "--constitution-hash"],
+            ),
+            "vote-anchor-data-hash" => (
+                "--anchor-data-hash",
+                format!("{vote} --anchor-url https://a.b"),
+                vec!["--governance-action-tx-id"],
+            ),
+            "governance-action-tx-id" => ("--governance-action-tx-id", vote.to_string(), vec![]),
+            "drep-metadata-hash" => (
+                "--anchor-data-hash",
+                "governance drep registration-certificate --key-reg-deposit-amt 1 \
+                 --drep-verification-key-file drep --anchor-url https://a.b"
+                    .to_string(),
+                vec![],
+            ),
+            "drep-update-metadata-hash" => (
+                "--anchor-data-hash",
+                "governance drep update-certificate --drep-verification-key-file drep \
+                 --anchor-url https://a.b"
+                    .to_string(),
+                vec![],
+            ),
+            "resignation-metadata-hash" => (
+                "--resignation-metadata-hash",
+                format!(
+                    "governance committee create-cold-key-resignation-certificate \
+                     --cold-verification-key-hash {credential} \
+                     --resignation-metadata-url https://a.b"
+                ),
+                vec![],
+            ),
+            name => panic!("{name}"),
+        };
+        let mut args: Vec<&str> = command.split_whitespace().collect();
+        for other in &others {
+            args.extend([other, hash.as_str()]);
+        }
+        for (form, case) in cases.as_object().unwrap() {
+            let text = case["text"].as_str().unwrap();
+            let ours = write(dir.path(), &args, option, text);
+            // dugite-cli takes the key of a DRep, not its hash.
+            let theirs = case["cbor"]
+                .as_str()
+                .map(|cbor| match args.contains(&"drep") {
+                    true => cbor.replace(&format!("581c{credential}"), &format!("581c{drep}")),
+                    false => cbor.to_string(),
+                });
+            assert_eq!(ours, theirs, "{name} {form}");
+            match ours {
+                Some(_) => verdicts.0 += 1,
+                None => verdicts.1 += 1,
+            }
+        }
+    }
+    assert_eq!(verdicts, (20, 120));
+}
+
+/// cardano-cli says which of the two is missing; dugite-cli used to leave out the other one.
+#[test]
+fn half_an_anchor_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let vkey = STAKE_VKEY.replace("StakeVerificationKeyShelley", "DRepVerificationKey");
+    std::fs::write(dir.path().join("drep"), vkey).unwrap();
+    let hash = "5a".repeat(32);
+    let credential = "5a".repeat(28);
+    let vote = format!(
+        "governance vote create --vote yes --governance-action-index 0 \
+                         --drep-verification-key-file drep --governance-action-tx-id {hash}"
+    );
+    let resign = format!(
+        "governance committee create-cold-key-resignation-certificate \
+         --cold-verification-key-hash {credential}"
+    );
+    let no_confidence = format!(
+        "governance action create-no-confidence --deposit 1 --anchor-url https://a.b \
+         --anchor-data-hash {hash} --return-addr \
+         stake_test1uq3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygsw4fsh7"
+    );
+    let drep = "governance drep registration-certificate --key-reg-deposit-amt 1 \
+                --drep-verification-key-file drep";
+    let update = "governance drep update-certificate --drep-verification-key-file drep";
+    let anchor = ["--anchor-url", "--anchor-data-hash"];
+    let resignation = ["--resignation-metadata-url", "--resignation-metadata-hash"];
+    let previous = [
+        "--prev-governance-action-index",
+        "--prev-governance-action-tx-id",
+    ];
+    for (command, options) in [
+        (drep, anchor),
+        (update, anchor),
+        (vote.as_str(), anchor),
+        (resign.as_str(), resignation),
+        (no_confidence.as_str(), previous),
+    ] {
+        let args: Vec<&str> = command.split_whitespace().collect();
+        for (option, value) in options.into_iter().zip(["0", &hash]) {
+            assert_eq!(write(dir.path(), &args, option, value), None, "{command}");
+        }
+        assert!(write(
+            dir.path(),
+            &[&args[..], &[options[0], "0"]].concat(),
+            options[1],
+            &hash
+        )
+        .is_some());
+    }
 }

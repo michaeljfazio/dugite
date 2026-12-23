@@ -11,6 +11,7 @@
 //! of re-deriving five ad-hoc branches per command.
 
 use super::key_file::{self, parse_hash28, KeyKind};
+use super::script_file::Script;
 use anyhow::Result;
 use clap::Args;
 use std::path::{Path, PathBuf};
@@ -48,7 +49,7 @@ pub(crate) fn resolve_credential_5way(
     } else if let Some(hash) = script_hash {
         (1, parse_hash28(hash, None, &format!("{label}script-hash"))?)
     } else if let Some(path) = script_file {
-        (1, crate::commands::hash::hash_script_file(path)?.to_vec())
+        (1, Script::read(path)?.hash().to_vec())
     } else {
         anyhow::bail!(
             "missing selector: pass one of {label}verification-key, {label}verification-key-file, \
