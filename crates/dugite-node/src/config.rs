@@ -1446,7 +1446,7 @@ impl NodeConfig {
                         format!("failed to read {era} genesis at {}", path.display())
                     })?;
                     let computed = if *era == "Byron" {
-                        byron_genesis_hash(&bytes)?
+                        byron_genesis_hash(&bytes)?.to_hex()
                     } else {
                         dugite_primitives::hash::blake2b_256(&bytes).to_hex()
                     };
@@ -1522,12 +1522,12 @@ fn write_canonical_json(value: &serde_json::Value, out: &mut String) {
 /// `5f20df93…` and preprod's `d4b8de7a…`, the latter being the value
 /// cardano-node itself computed when handed dugite's own copy. Both are pinned
 /// in `byron_genesis_hash_matches_cardano_node`.
-pub(crate) fn byron_genesis_hash(bytes: &[u8]) -> Result<String> {
+pub fn byron_genesis_hash(bytes: &[u8]) -> Result<dugite_primitives::hash::Hash32> {
     let value: serde_json::Value =
         serde_json::from_slice(bytes).context("Byron genesis is not valid JSON")?;
     let mut canonical = String::new();
     write_canonical_json(&value, &mut canonical);
-    Ok(dugite_primitives::hash::blake2b_256(canonical.as_bytes()).to_hex())
+    Ok(dugite_primitives::hash::blake2b_256(canonical.as_bytes()))
 }
 
 impl Default for NodeConfig {
@@ -1718,7 +1718,8 @@ mod tests {
             let bytes = std::fs::read(&path).expect("read byron genesis");
             let got = super::byron_genesis_hash(&bytes).expect("hash byron genesis");
             assert_eq!(
-                got, want,
+                got.to_hex(),
+                want,
                 "{net} Byron genesis must hash to cardano-node's value"
             );
 

@@ -238,8 +238,11 @@ pub struct GenesisUtxoEntry {
 impl ByronGenesis {
     /// Load the Byron genesis and compute its Blake2b-256 hash.
     ///
-    /// The hash is computed over the raw file content (canonical JSON), matching
-    /// the Cardano reference implementation.
+    /// The hash is taken over the canonical re-rendering of the JSON, not over the
+    /// file's bytes, as `readGenesisData` does it (cardano-ledger,
+    /// `Cardano.Chain.Genesis.Data`):
+    /// `GenesisHash $ hashRaw (renderCanonicalJSON genesisDataJSON)`. A Byron
+    /// chain's first block names it as its parent.
     pub fn load_with_hash(path: &Path) -> Result<(Self, dugite_primitives::hash::Hash32)> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read Byron genesis: {}", path.display()))?;
@@ -259,7 +262,7 @@ impl ByronGenesis {
                     path.display()
                 )
             })?;
-        let hash = dugite_primitives::hash::blake2b_256(content.as_bytes());
+        let hash = crate::config::byron_genesis_hash(content.as_bytes())?;
         debug!(
             genesis_hash = %hash.to_hex(),
             "Byron genesis hash computed"
@@ -2806,8 +2809,9 @@ mod real_genesis_files_tests {
             ("preview", 2, 86_400, 432, 6),
         ] {
             // Byron
-            ByronGenesis::load_with_hash(&path(net, "byron-genesis.json"))
+            let (_, byron_hash) = ByronGenesis::load_with_hash(&path(net, "byron-genesis.json"))
                 .unwrap_or_else(|e| panic!("{net} Byron genesis refused: {e:#}"));
+            assert_eq!(byron_hash.to_hex(), config_hash(net, "ByronGenesisHash"));
 
             // Shelley
             let (shelley, shelley_hash) =
@@ -4088,9 +4092,10 @@ mod tests {
         assert_eq!(genesis.protocol_magic(), 764824073);
         assert_eq!(genesis.security_param(), 2160);
 
-        // Hash should be deterministic for the same content
-        let expected = dugite_primitives::hash::blake2b_256(json.as_bytes());
+        // The hash is that of the canonical JSON, whatever the file's layout.
+        let expected = crate::config::byron_genesis_hash(json.as_bytes()).unwrap();
         assert_eq!(hash, expected);
+        assert_ne!(hash, dugite_primitives::hash::blake2b_256(json.as_bytes()));
 
         // Hash should be non-zero
         assert_ne!(hash, dugite_primitives::hash::Hash32::ZERO);

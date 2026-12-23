@@ -3978,7 +3978,8 @@ mod tests {
 
         let mut db = ChainDB::open_with_config(dir.path(), &config, 2).unwrap();
         let at_tip = Point::Specific(SlotNo(tip.slot), tip.hash);
-        assert_eq!(db.get_immutable_tip().point, at_tip, "set-up: the tip");
+        let opened = db.get_immutable_tip();
+        assert_eq!(opened.point, at_tip, "set-up: the tip");
         let mut prev = tip.hash;
         for n in 4..=10u8 {
             let slot = SlotNo(tip.slot + u64::from(n));
@@ -3993,6 +3994,7 @@ mod tests {
             .filter(|&n| db.immutable.has_block(&make_hash(n)))
             .collect();
         assert_eq!(copied, [4, 5, 6, 7, 8]);
+        assert_eq!(opened.block_number, BlockNo(3), "the tip block's number");
     }
 
     /// cardano-node and Mithril write no `tip.meta`. The number of stored
