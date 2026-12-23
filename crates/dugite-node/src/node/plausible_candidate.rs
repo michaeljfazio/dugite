@@ -1,6 +1,6 @@
 //! Whether a peer's chain is worth fetching.
 
-use super::connection_lifecycle::PendingHeader;
+use super::connection_lifecycle::{CandidateChainState, PendingHeader};
 use super::sync::header_facts;
 use crate::genesis_peer_state::{CandidateFragment, FragAnchor};
 use dugite_consensus::SelectView;
@@ -8,9 +8,12 @@ use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::BlockNo;
-use dugite_storage::ChainDB;
+use dugite_storage::{ChainDB, SharedChainDb};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tokio::sync::RwLock;
 
 /// Slot and hash of a block.
 type BlockPoint = (u64, [u8; 32]);
@@ -173,10 +176,67 @@ pub(super) fn judge(
     db: &ChainDB,
     k: u64,
 ) -> Result<bool, Unknown> {
-    let Some(head) = candidate.entries.last() else {
+    if candidate.entries.is_empty() {
         return Ok(false);
-    };
-    let Some(meeting) = meeting(candidate, db, k)? else {
+    }
+    match meeting(candidate, db, k)? {
+        Some(meeting) => is_better(candidate, &meeting, pending, db),
+        None => Ok(false),
+    }
+}
+
+/// Our current chain and the peers' headers, for the GSM.
+pub(super) struct OurChain {
+    pub chain_db: Arc<SharedChainDb>,
+    pub candidates: Arc<RwLock<HashMap<SocketAddr, CandidateChainState>>>,
+    pub k: u64,
+}
+
+impl crate::gsm::CandidateOverSelection for OurChain {
+    async fn none_is_better(
+        &self,
+        candidates: impl FnOnce() -> Option<Vec<(SocketAddr, CandidateFragment)>> + Send,
+    ) -> bool {
+        // Locked in the order of the BlockFetch workers.
+        let headers = self.candidates.read().await;
+        let db = self.chain_db.read().await;
+        candidates().is_some_and(|candidates| {
+            candidates.iter().all(|(addr, candidate)| {
+                let pending = headers.get(addr).map_or(&[][..], |c| &c.pending_headers);
+                is_no_better(candidate, pending, &db, self.k)
+            })
+        })
+    }
+}
+
+/// Whether a peer's candidate lets the node be `CaughtUp`: it meets our current chain
+/// and is not better (`WhetherCandidateIsBetter False` of Haskell's
+/// `candidateOverSelection`, ouroboros-consensus 5.5.0.0 `NodeKernel.hs` L286-302).
+/// `CandidateDoesNotIntersect` is another answer, and so is a tie that cannot be judged
+/// because the peer's header is not at hand, which Haskell does not have.
+///
+/// A candidate without headers meets our chain by its anchor.
+fn is_no_better(
+    candidate: &CandidateFragment,
+    pending: &[PendingHeader],
+    db: &ChainDB,
+    k: u64,
+) -> bool {
+    match meeting(candidate, db, k) {
+        Ok(Some(meeting)) => is_better(candidate, &meeting, pending, db) == Ok(false),
+        Ok(None) | Err(_) => false,
+    }
+}
+
+/// `preferAnchoredCandidate`: whether chain selection would switch to the candidate,
+/// which leaves our chain at `meeting`.
+fn is_better(
+    candidate: &CandidateFragment,
+    meeting: &Meeting,
+    pending: &[PendingHeader],
+    db: &ChainDB,
+) -> Result<bool, Unknown> {
+    let Some(head) = candidate.entries.last() else {
         return Ok(false);
     };
     if meeting.shared == candidate.entries.len() {
@@ -611,6 +671,140 @@ mod tests {
             let mut last = LastVerdict::default();
             assert!(!is_plausible(&c, &[], &db, K, &mut last), "{kept}");
             assert!(is_plausible(&c, &[header], &db, K, &mut last), "{kept}");
+        }
+    }
+
+    /// Whether the real GSM goes from Syncing to CaughtUp with one idle peer.
+    async fn caught_up(
+        dir: &std::path::Path,
+        db: ChainDB,
+        k: u64,
+        candidate: CandidateFragment,
+        pending: Vec<PendingHeader>,
+    ) -> bool {
+        use crate::gsm::{GenesisSyncState, GsmConfig, GsmEvent, GsmSnapshot};
+        use tokio::sync::{mpsc, watch};
+        let addr = "10.1.0.1:3001".parse().unwrap();
+        let selection_block_no = db.get_tip_info().unwrap().2 .0;
+        let registry = crate::genesis_peer_state::PeerStateRegistry::new();
+        let peer = registry.register(addr, candidate.anchor);
+        peer.replace_fragment(candidate);
+        peer.on_await_reply();
+        let headers = CandidateChainState {
+            pending_headers: pending,
+            ..Default::default()
+        };
+        let params = dugite_consensus::EraParams {
+            epoch_size: 1_000,
+            slot_length_ms: 1_000,
+            safe_zone: 200,
+            genesis_window: 50,
+        };
+        let history = dugite_consensus::EraHistory::from_genesis(params.clone(), params, 0);
+        let chain_db = Arc::new(SharedChainDb::new(db));
+        let our_chain = OurChain {
+            chain_db: chain_db.clone(),
+            candidates: Arc::new(RwLock::new([(addr, headers)].into())),
+            k,
+        };
+        let (events, event_rx) = mpsc::channel(16);
+        let (states, state) = watch::channel(GsmSnapshot {
+            state: GenesisSyncState::PreSyncing,
+            loe_slot: None,
+        });
+        let (action_tx, _actions) = mpsc::channel(16);
+        let gsm = tokio::spawn(crate::gsm::run_gsm_actor(
+            GsmConfig {
+                min_active_blp: 1,
+                gdd_rate_limit_ms: 20,
+                security_param_k: k,
+                marker_path: dir.join("marker"),
+                ..Default::default()
+            },
+            true,
+            registry,
+            chain_db,
+            our_chain,
+            Arc::new(RwLock::new(history)),
+            Arc::new(arc_swap::ArcSwap::from_pointee(
+                dugite_consensus::loe::LoeState::Disabled,
+            )),
+            Arc::default(),
+            Some(1_000_000),
+            event_rx,
+            states,
+            action_tx,
+        ));
+        for turn in 0..2 {
+            let status = GsmEvent::SyncStatus {
+                active_blp_count: 1,
+                selection_block_no,
+                selection_hash: None,
+                tip_age_secs: 0,
+            };
+            events.send(status).await.unwrap();
+            // The clock is paused: it moves on when the actor has nothing left to do.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let now = state.borrow().state;
+            assert!(turn > 0 || now == GenesisSyncState::Syncing, "{now}");
+        }
+        gsm.abort();
+        let now = state.borrow().state;
+        assert_ne!(now, GenesisSyncState::PreSyncing);
+        now == GenesisSyncState::CaughtUp
+    }
+
+    /// STAGE 2 of `blockUntilCaughtUp` (`Node/GSM.hs` L386-402): each candidate must
+    /// meet our chain and not be better than it.
+    #[tokio::test(start_paused = true)]
+    async fn a_candidate_that_does_not_meet_our_chain_keeps_the_node_in_syncing() {
+        let empty = |anchor: FragAnchor| CandidateFragment::new(anchor);
+        let point = |chain, n| FragAnchor::Point(n, *hash(chain, n).as_bytes());
+        for (what, candidate, want) in [
+            ("our chain, all of it", candidate(Some(7), 10, 10), true),
+            ("our chain, less of it", candidate(Some(7), 8, 8), true),
+            ("a shorter fork", candidate(Some(7), 7, 9), true),
+            ("a longer fork", candidate(Some(7), 7, 11), false),
+            (
+                "a shorter fork from k + 1 back",
+                candidate(Some(3), 5, 9),
+                false,
+            ),
+            ("nothing after our block", empty(point(0, 8)), true),
+            (
+                "nothing after our block k + 1 back",
+                empty(point(0, 5)),
+                false,
+            ),
+            ("nothing after an unknown block", empty(point(1, 8)), false),
+        ] {
+            let (dir, db) = our_chain(0, 10);
+            let got = caught_up(dir.path(), db, 4, candidate, vec![]).await;
+            assert_eq!(got, want, "{what}");
+        }
+    }
+
+    /// A chain as long as ours that wins the tie keeps the node in Syncing too, as does
+    /// one whose header is not at hand. A Conway header 6 slots from ours does not win.
+    #[tokio::test(start_paused = true)]
+    async fn a_candidate_that_wins_the_tie_keeps_the_node_in_syncing() {
+        for (slot, era, known, want) in [
+            (46, 5, true, false),
+            (46, 6, true, true),
+            (46, 6, false, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = ChainDB::open(dir.path()).unwrap();
+            let (ours, _, c, mut header) = tie(slot);
+            for b in ours {
+                let (hash, prev) = (b.hash(), b.header.prev_hash);
+                let (slot, number) = (b.header.slot, b.header.block_number);
+                db.add_block(hash, slot, number, prev, b.cbor).unwrap();
+            }
+            header.header_cbor[1] = era;
+            let pending = if known { vec![header] } else { vec![] };
+            let got = caught_up(dir.path(), db, K, c, pending).await;
+            assert_eq!(got, want, "slot {slot}, era {era}, header known: {known}");
         }
     }
 

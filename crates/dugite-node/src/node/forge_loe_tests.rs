@@ -891,6 +891,11 @@ impl GsmActor {
             true,
             registry.clone(),
             Arc::clone(&h.node.chain_db),
+            crate::node::plausible_candidate::OurChain {
+                chain_db: Arc::clone(&h.node.chain_db),
+                candidates: Arc::default(),
+                k,
+            },
             Arc::clone(&h.node.era_history),
             Arc::clone(&loe_out),
             Arc::clone(&h.node.reselect),

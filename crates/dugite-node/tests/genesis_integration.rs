@@ -11,9 +11,12 @@ use std::sync::Arc;
 
 use dugite_consensus::loe::LoeState;
 use dugite_consensus::EraParams;
-use dugite_node::genesis_peer_state::{FragAnchor, FragEntry, PeerStateRegistry, WithOrigin};
+use dugite_node::genesis_peer_state::{
+    CandidateFragment, FragAnchor, FragEntry, PeerStateRegistry, WithOrigin,
+};
 use dugite_node::gsm::{
-    run_gsm_actor, GddAction, GenesisSyncState, GsmConfig, GsmEvent, GsmSnapshot,
+    run_gsm_actor, CandidateOverSelection, GddAction, GenesisSyncState, GsmConfig, GsmEvent,
+    GsmSnapshot,
 };
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::{BlockNo, SlotNo};
@@ -32,6 +35,18 @@ fn h(b: u8) -> Hash32 {
 
 fn addr(n: u8) -> SocketAddr {
     format!("10.9.0.{n}:3001").parse().unwrap()
+}
+
+/// No test here enters CaughtUp.
+struct NeverCaughtUp;
+
+impl CandidateOverSelection for NeverCaughtUp {
+    async fn none_is_better(
+        &self,
+        _: impl FnOnce() -> Option<Vec<(SocketAddr, CandidateFragment)>> + Send,
+    ) -> bool {
+        false
+    }
 }
 
 /// Spawn the real GSM/GDD actor wired to a shared LoE handle + registry,
@@ -80,6 +95,7 @@ fn spawn_governor(
         enabled,
         registry.clone(),
         chain_db,
+        NeverCaughtUp,
         era_history,
         loe.clone(),
         Arc::default(),

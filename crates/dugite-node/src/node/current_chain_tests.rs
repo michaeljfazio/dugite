@@ -685,6 +685,11 @@ async fn a_sparse_peer_whose_header_waits_is_disconnected_for_its_density() {
         true,
         us.registry.clone(),
         us.db.clone(),
+        crate::node::plausible_candidate::OurChain {
+            chain_db: us.db.clone(),
+            candidates: candidates_of(&us.lc),
+            k: K,
+        },
         Arc::new(tokio::sync::RwLock::new(history)),
         loe.clone(),
         Arc::new(crate::gsm::ReselectSignal::default()),
