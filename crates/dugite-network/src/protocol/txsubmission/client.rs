@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
 
-use super::{decode_message, encode_message, TxIdAndSize, TxSubmissionMessage};
+use super::{decode_message, encode_message, TxIdAndSize, TxSubmissionMessage, TxSubmissionState};
 
 /// Trait for providing transactions to the TxSubmission2 client.
 ///
@@ -79,8 +79,7 @@ impl TxSubmissionClient {
         tracing::debug!("txsubmission2 client: MsgInit sent, awaiting server requests");
 
         loop {
-            let msg_bytes = channel.recv().await.map_err(ProtocolError::from)?;
-            super::check_message_size(super::TxSubmissionState::StIdle, msg_bytes.len())?;
+            let msg_bytes = TxSubmissionState::StIdle.recv(channel, None).await?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "TxSubmission2",
                 reason: e,

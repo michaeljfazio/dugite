@@ -669,7 +669,7 @@ mod tests {
         let _ = mux_handle.await.unwrap();
 
         // Channel should be closed / empty — try_recv returns None or BearerClosed.
-        let result = ch.try_recv();
+        let result = ch.try_recv_at_most(65_536);
         // Either None (nothing delivered) or Err(BearerClosed) is acceptable.
         match result {
             Ok(None) => {}                                  // Nothing in buffer — correct

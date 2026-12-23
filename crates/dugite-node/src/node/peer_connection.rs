@@ -46,37 +46,21 @@ use dugite_network::mux::segment::Direction;
 use dugite_network::mux::{Mux, MuxHandle};
 use dugite_network::protocol::{
     PROTOCOL_HANDSHAKE, PROTOCOL_N2N_BLOCKFETCH, PROTOCOL_N2N_CHAINSYNC, PROTOCOL_N2N_KEEPALIVE,
-    PROTOCOL_N2N_PEERSHARING, PROTOCOL_N2N_TXSUBMISSION,
+    PROTOCOL_N2N_PEERSHARING, PROTOCOL_N2N_TXSUBMISSION, SMALL_BYTE_LIMIT,
 };
 use dugite_network::{MuxError, TcpBearer};
 
-/// Ingress queue byte limit per protocol channel.
+/// Ingress queue byte limit of the handshake.
 ///
-/// Matches Haskell's `Ouroboros.Network.Mux` `ingressQueueSize = 4 * 1024 * 1024`
-/// (4 MiB).  The `bytes_in_flight` counter is decremented by `MuxChannel::recv()`
-/// as data is consumed, so this limit correctly represents current buffered bytes —
-/// not total bytes ever received.
-///
-/// Per-protocol byte limits are now derived from the Haskell
-/// `network-mux` `maximumIngressQueue` formula (see
-/// `cardano-diffusion/lib/Cardano/Network/NodeToNode.hs`):
-/// `addSafetyMargin (pipelining * frame_size)`.  See the per-protocol
-/// constants below; the default (used for handshake/keepalive/peersharing
-/// where Haskell does not publish a specific limit) is conservative.
-///
-/// A-006 (security audit 2026-05-19): the prior 64MB limit enabled a slow-reader
-/// attack where a peer could accumulate 640MB of ingress buffer before triggering
-/// IngressQueueOverrun.  Per-protocol limits below cap this for slow-reader
-/// scenarios while matching Haskell's published throughput targets.
-const DEFAULT_INGRESS_LIMIT: usize = 4 * 1024 * 1024; // 4 MB (handshake/keepalive/peersharing)
+/// Haskell runs the handshake on the bearer itself, before there is a mux, so it has no such
+/// queue there. The message is limited where it is read (`MAX_HANDSHAKE_MESSAGE`).
+const HANDSHAKE_INGRESS_LIMIT: usize = 4 * 1024 * 1024;
 
-/// ChainSync ingress queue limit — matches Haskell
-/// `chainSyncProtocolLimits = addSafetyMargin (300 * 1400)` ≈ 462 KB.
-/// Bumped to 512 KB for round-number alignment + small headroom.
-const CHAINSYNC_INGRESS_LIMIT: usize = 512 * 1024;
-
-/// BlockFetch ingress queue limit — Haskell's analogue is
-/// `blockFetchProtocolLimits = max(10 * 2 MiB, 100 * 90112) * 1.1` ≈ 22 MB.
+/// BlockFetch ingress queue limit of the client (blocks).
+///
+/// The one N2N limit that is not Haskell's (`blockFetchProtocolLimits`,
+/// `max(10 * MsgBlock of 2 MiB, 100 * MsgBlock of 90112) * 1.1`, 23_083_962 bytes): the
+/// client here reserves more in flight than Haskell's does.
 /// Sized (#747) to exceed the maximum pipelined in-flight budget
 /// (`BLOCKFETCH_PIPELINE_WINDOW × BLOCKFETCH_RANGE_BYTE_BUDGET` in
 /// `connection_lifecycle.rs` = 2 × 8 MB = 16 MB) with ~3× headroom: live
@@ -88,11 +72,79 @@ const CHAINSYNC_INGRESS_LIMIT: usize = 512 * 1024;
 /// drift.
 pub(crate) const BLOCKFETCH_INGRESS_LIMIT: usize = 48 * 1024 * 1024;
 
-/// TxSubmission ingress queue limit. Haskell's, at ouroboros-network 2.0.0.0
-/// (`Cardano/Network/NodeToNode.hs` L434-435), is `txSubmissionProtocolLimits =
-/// addSafetyMargin (maxUnacknowledgedTxIds * (44 + max_TX_SIZE))` = `addSafetyMargin (10 *
-/// (44 + 65_540))` = 721_424 bytes. This 8 MiB value does not match it; it is left as is.
-const TXSUBMISSION_INGRESS_LIMIT: usize = 8 * 1024 * 1024;
+/// How many `MsgRequestNext` a ChainSync client may have in flight: `DUGITE_PIPELINE_DEPTH`, or
+/// 300. The ingress limit of the replies follows it.
+pub(crate) fn chainsync_pipeline_depth() -> usize {
+    std::env::var("DUGITE_PIPELINE_DEPTH")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300)
+}
+
+/// `framedSize`: a message with the header of each SDU it takes, 12_288 bytes of payload at
+/// most in one.
+const fn framed_size(payload: usize) -> usize {
+    payload + payload.div_ceil(12_288) * dugite_network::mux::segment::HEADER_SIZE
+}
+
+/// `ingressLimitWithMargin`: ten percent more.
+const fn with_margin(bytes: usize) -> usize {
+    bytes + bytes / 10
+}
+
+/// How many bytes the peer may have sent on a mini-protocol that we have not read yet, with the
+/// headers of their SDUs. More ends the connection (`IngressQueueOverrun`, as Haskell's
+/// `IngressQueueOverRun`).
+///
+/// The limits of cardano-diffusion 1.4.1.0 (`Cardano/Network/NodeToNode.hs`,
+/// `chainSyncProtocolLimits` and the ones after it), each for one direction: `InitiatorDir` is
+/// our client, which gets the replies, `ResponderDir` our server, which gets the requests. The
+/// BlockFetch client's is our own, see [`BLOCKFETCH_INGRESS_LIMIT`].
+///
+/// A-006 (security audit 2026-05-19): a peer that sends and is not read costs us this much, on
+/// each protocol of each connection.
+fn n2n_ingress_limit(protocol: u16, direction: Direction) -> usize {
+    match (protocol, direction) {
+        // A reply of up to 1400 bytes for each request in flight.
+        (PROTOCOL_N2N_CHAINSYNC, Direction::InitiatorDir) => {
+            chainsync_replies_limit(chainsync_pipeline_depth())
+        }
+        (PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir) => {
+            with_margin(framed_size(SMALL_BYTE_LIMIT))
+        }
+        (PROTOCOL_N2N_BLOCKFETCH, Direction::InitiatorDir) => BLOCKFETCH_INGRESS_LIMIT,
+        // `MsgRequestRange`s of 90 bytes: `smallByteLimit` of them, and at least 100.
+        (PROTOCOL_N2N_BLOCKFETCH, Direction::ResponderDir) => {
+            with_margin(SMALL_BYTE_LIMIT.div_ceil(90).max(100) * framed_size(90))
+        }
+        // For each id a request that announces it, acknowledges it and asks for its tx, 58
+        // bytes in three messages: `smallByteLimit` of them, and at least the 10 of the window.
+        (PROTOCOL_N2N_TXSUBMISSION, Direction::InitiatorDir) => with_margin(
+            SMALL_BYTE_LIMIT.div_ceil(58).max(10) * (framed_size(48) + 2 * framed_size(5)),
+        ),
+        // For each of the 10 unacknowledged ids its reply and its tx (`max_TX_SIZE`).
+        (PROTOCOL_N2N_TXSUBMISSION, Direction::ResponderDir) => {
+            with_margin(10 * (framed_size(48) + framed_size(65_540)))
+        }
+        (PROTOCOL_N2N_KEEPALIVE, _) => with_margin(framed_size(1280)),
+        // Four segments of 1440 bytes, which is all a reply may be; one for a request.
+        (PROTOCOL_N2N_PEERSHARING, Direction::InitiatorDir) => 4 * 1440,
+        (PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir) => with_margin(1440),
+        _ => HANDSHAKE_INGRESS_LIMIT,
+    }
+}
+
+/// The ChainSync client's limit for a pipeline of `depth` requests. Haskell's depth is 300; a
+/// smaller one here does not lower the limit.
+fn chainsync_replies_limit(depth: usize) -> usize {
+    let bytes = depth.max(300).saturating_mul(framed_size(1400));
+    bytes.saturating_add(bytes / 10)
+}
+
+/// Subscribes a mini-protocol of an N2N connection with its ingress limit.
+fn subscribe_n2n(mux: &mut Mux<TcpBearer>, protocol: u16, direction: Direction) -> MuxChannel {
+    mux.subscribe(protocol, direction, n2n_ingress_limit(protocol, direction))
+}
 
 /// Timeout for graceful protocol task shutdown (seconds).
 ///
@@ -760,37 +812,22 @@ impl PeerConnection {
         let mut handshake_ch = mux.subscribe_both_directions(
             PROTOCOL_HANDSHAKE,
             Direction::InitiatorDir,
-            DEFAULT_INGRESS_LIMIT,
+            n2n_ingress_limit(PROTOCOL_HANDSHAKE, Direction::InitiatorDir),
         );
 
         // Subscribe all N2N client protocol channels on InitiatorDir.
         // For outbound connections, we are the TCP initiator so our client
         // protocols use InitiatorDir.
-        let chainsync_client_ch = mux.subscribe(
-            PROTOCOL_N2N_CHAINSYNC,
-            Direction::InitiatorDir,
-            CHAINSYNC_INGRESS_LIMIT,
-        );
-        let blockfetch_client_ch = mux.subscribe(
-            PROTOCOL_N2N_BLOCKFETCH,
-            Direction::InitiatorDir,
-            BLOCKFETCH_INGRESS_LIMIT,
-        );
-        let txsubmission_client_ch = mux.subscribe(
-            PROTOCOL_N2N_TXSUBMISSION,
-            Direction::InitiatorDir,
-            TXSUBMISSION_INGRESS_LIMIT,
-        );
-        let keepalive_client_ch = mux.subscribe(
-            PROTOCOL_N2N_KEEPALIVE,
-            Direction::InitiatorDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
-        let peersharing_client_ch = mux.subscribe(
-            PROTOCOL_N2N_PEERSHARING,
-            Direction::InitiatorDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
+        let chainsync_client_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_CHAINSYNC, Direction::InitiatorDir);
+        let blockfetch_client_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_BLOCKFETCH, Direction::InitiatorDir);
+        let txsubmission_client_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_TXSUBMISSION, Direction::InitiatorDir);
+        let keepalive_client_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_KEEPALIVE, Direction::InitiatorDir);
+        let peersharing_client_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_PEERSHARING, Direction::InitiatorDir);
 
         // Always subscribe ResponderDir channels for server protocols, regardless
         // of initiator_only. The mux flips direction on ingress: remote's InitiatorDir
@@ -801,31 +838,11 @@ impl PeerConnection {
         // NOT prevent server protocols from running on outbound connections. This
         // matches Haskell's behavior where a BP with InitiatorOnly still serves
         // blocks to its relay over the outbound connection.
-        let cs_srv = mux.subscribe(
-            PROTOCOL_N2N_CHAINSYNC,
-            Direction::ResponderDir,
-            CHAINSYNC_INGRESS_LIMIT,
-        );
-        let bf_srv = mux.subscribe(
-            PROTOCOL_N2N_BLOCKFETCH,
-            Direction::ResponderDir,
-            BLOCKFETCH_INGRESS_LIMIT,
-        );
-        let tx_srv = mux.subscribe(
-            PROTOCOL_N2N_TXSUBMISSION,
-            Direction::ResponderDir,
-            TXSUBMISSION_INGRESS_LIMIT,
-        );
-        let ka_srv = mux.subscribe(
-            PROTOCOL_N2N_KEEPALIVE,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
-        let ps_srv = mux.subscribe(
-            PROTOCOL_N2N_PEERSHARING,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
+        let cs_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir);
+        let bf_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_BLOCKFETCH, Direction::ResponderDir);
+        let tx_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_TXSUBMISSION, Direction::ResponderDir);
+        let ka_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_KEEPALIVE, Direction::ResponderDir);
+        let ps_srv = subscribe_n2n(&mut mux, PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir);
 
         // Take the re-subscription handle BEFORE consuming the mux into run().
         // This must happen after all subscribe() calls and before spawning run().
@@ -934,72 +951,33 @@ impl PeerConnection {
         let replied = mux.first_write();
 
         // Subscribe handshake channel on ResponderDir.
-        let mut handshake_ch = mux.subscribe(
-            PROTOCOL_HANDSHAKE,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
+        let mut handshake_ch = subscribe_n2n(&mut mux, PROTOCOL_HANDSHAKE, Direction::ResponderDir);
 
         // Subscribe all N2N server protocol channels on ResponderDir.
         // For inbound connections, we are the TCP responder. The remote peer's
         // InitiatorDir messages arrive on our ResponderDir, so our server
         // protocols use ResponderDir.
-        let chainsync_server_ch = mux.subscribe(
-            PROTOCOL_N2N_CHAINSYNC,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
-        let blockfetch_server_ch = mux.subscribe(
-            PROTOCOL_N2N_BLOCKFETCH,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
-        let txsubmission_server_ch = mux.subscribe(
-            PROTOCOL_N2N_TXSUBMISSION,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
-        let keepalive_server_ch = mux.subscribe(
-            PROTOCOL_N2N_KEEPALIVE,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
-        let peersharing_server_ch = mux.subscribe(
-            PROTOCOL_N2N_PEERSHARING,
-            Direction::ResponderDir,
-            DEFAULT_INGRESS_LIMIT,
-        );
+        let chainsync_server_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir);
+        let blockfetch_server_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_BLOCKFETCH, Direction::ResponderDir);
+        let txsubmission_server_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_TXSUBMISSION, Direction::ResponderDir);
+        let keepalive_server_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_KEEPALIVE, Direction::ResponderDir);
+        let peersharing_server_ch =
+            subscribe_n2n(&mut mux, PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir);
 
         // In duplex mode, also subscribe InitiatorDir channels for client protocols.
         // For inbound connections in duplex mode, we can also act as client by
         // sending on InitiatorDir. The mux flips direction on egress so our
         // InitiatorDir messages reach the remote's ResponderDir.
         let (cs_cli, bf_cli, tx_cli, ka_cli, ps_cli) = if !initiator_only {
-            let cs = mux.subscribe(
-                PROTOCOL_N2N_CHAINSYNC,
-                Direction::InitiatorDir,
-                DEFAULT_INGRESS_LIMIT,
-            );
-            let bf = mux.subscribe(
-                PROTOCOL_N2N_BLOCKFETCH,
-                Direction::InitiatorDir,
-                DEFAULT_INGRESS_LIMIT,
-            );
-            let tx = mux.subscribe(
-                PROTOCOL_N2N_TXSUBMISSION,
-                Direction::InitiatorDir,
-                DEFAULT_INGRESS_LIMIT,
-            );
-            let ka = mux.subscribe(
-                PROTOCOL_N2N_KEEPALIVE,
-                Direction::InitiatorDir,
-                DEFAULT_INGRESS_LIMIT,
-            );
-            let ps = mux.subscribe(
-                PROTOCOL_N2N_PEERSHARING,
-                Direction::InitiatorDir,
-                DEFAULT_INGRESS_LIMIT,
-            );
+            let cs = subscribe_n2n(&mut mux, PROTOCOL_N2N_CHAINSYNC, Direction::InitiatorDir);
+            let bf = subscribe_n2n(&mut mux, PROTOCOL_N2N_BLOCKFETCH, Direction::InitiatorDir);
+            let tx = subscribe_n2n(&mut mux, PROTOCOL_N2N_TXSUBMISSION, Direction::InitiatorDir);
+            let ka = subscribe_n2n(&mut mux, PROTOCOL_N2N_KEEPALIVE, Direction::InitiatorDir);
+            let ps = subscribe_n2n(&mut mux, PROTOCOL_N2N_PEERSHARING, Direction::InitiatorDir);
             (Some(cs), Some(bf), Some(tx), Some(ka), Some(ps))
         } else {
             (None, None, None, None, None)
@@ -2442,14 +2420,94 @@ mod tests {
         assert_eq!(PROTOCOL_SHUTDOWN_TIMEOUT, Duration::from_secs(5));
     }
 
-    /// Verify default constants are reasonable.
-    ///
-    /// A-006 (security audit 2026-05-19): DEFAULT_INGRESS_LIMIT was reduced
-    /// from 64 MB to 4 MB to match Haskell's `ingressQueueSize = 4 * 1024 * 1024`.
     #[test]
-    fn default_constants() {
-        assert_eq!(DEFAULT_INGRESS_LIMIT, 4 * 1024 * 1024); // 4 MB — matches Haskell
+    fn default_connect_timeout() {
         assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
+    }
+
+    /// The numbers `Cardano/Network/NodeToNode.hs` (cardano-diffusion 1.4.1.0) comes to, worked
+    /// out by hand, for both directions of each mini-protocol.
+    const HASKELL_INGRESS_LIMITS: [(u16, Direction, usize); 9] = [
+        (PROTOCOL_N2N_CHAINSYNC, Direction::InitiatorDir, 464_640),
+        (PROTOCOL_N2N_CHAINSYNC, Direction::ResponderDir, 72_141),
+        (PROTOCOL_N2N_BLOCKFETCH, Direction::ResponderDir, 78_586),
+        (PROTOCOL_N2N_TXSUBMISSION, Direction::InitiatorDir, 101_926),
+        (PROTOCOL_N2N_TXSUBMISSION, Direction::ResponderDir, 722_084),
+        (PROTOCOL_N2N_KEEPALIVE, Direction::InitiatorDir, 1_416),
+        (PROTOCOL_N2N_KEEPALIVE, Direction::ResponderDir, 1_416),
+        (PROTOCOL_N2N_PEERSHARING, Direction::InitiatorDir, 5_760),
+        (PROTOCOL_N2N_PEERSHARING, Direction::ResponderDir, 1_584),
+    ];
+
+    /// The replies to a deeper pipeline than Haskell's still fit.
+    #[test]
+    fn the_chainsync_limit_follows_the_pipeline_depth() {
+        assert_eq!(chainsync_replies_limit(1), 464_640);
+        assert_eq!(chainsync_replies_limit(300), 464_640);
+        assert_eq!(chainsync_replies_limit(3_000), 4_646_400);
+        assert_eq!(chainsync_replies_limit(usize::MAX), usize::MAX);
+    }
+
+    /// A peer that sends what nobody reads may fill the queue to the limit, and is disconnected
+    /// with the next byte: on every mini-protocol, whichever side opened the connection.
+    #[tokio::test]
+    async fn a_peer_that_overruns_an_ingress_queue_is_disconnected() {
+        use dugite_network::mux::segment::{encode_header, SduHeader, HEADER_SIZE};
+        use tokio::io::AsyncWriteExt;
+
+        for (protocol, direction, limit) in HASKELL_INGRESS_LIMITS {
+            for over in [0, 1] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (peer, accepted) =
+                    tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+                let mut peer = peer.unwrap();
+                let bearer = TcpBearer::new(accepted.unwrap().0).unwrap();
+                let mut mux = Mux::new(bearer, true);
+                let _unread = subscribe_n2n(&mut mux, protocol, direction);
+                let running = tokio::spawn(mux.run());
+
+                let mut rest = limit + over;
+                while rest > 0 {
+                    // Never leaves a rest that is too small for a header and a byte.
+                    let sdu = if rest > 12_000 { 10_000 } else { rest };
+                    let header = SduHeader {
+                        timestamp: 0,
+                        protocol_id: protocol,
+                        direction: direction.flip(),
+                        payload_length: u16::try_from(sdu - HEADER_SIZE).unwrap(),
+                    };
+                    let mut frame = encode_header(&header).to_vec();
+                    frame.resize(sdu, 0);
+                    peer.write_all(&frame).await.unwrap();
+                    rest -= sdu;
+                }
+                // Fails if the connection is gone already.
+                let _ = peer.shutdown().await;
+
+                let ended = tokio::time::timeout(Duration::from_secs(20), running).await;
+                let ended = ended.expect("the mux ends").unwrap();
+                let case = format!("protocol {protocol} {direction:?}, {over} over {limit}");
+                match (over, ended) {
+                    (0, Ok(())) => {}
+                    (
+                        1,
+                        Err(MuxError::IngressQueueOverrun {
+                            protocol_id,
+                            bytes,
+                            limit: l,
+                        }),
+                    ) => {
+                        assert_eq!(
+                            (protocol_id, bytes, l),
+                            (protocol, limit + 1, limit),
+                            "{case}"
+                        );
+                    }
+                    (_, other) => panic!("{case}: {other:?}"),
+                }
+            }
+        }
     }
 
     // ── warm→hot promotion race regression tests (#516) ─────────────────────

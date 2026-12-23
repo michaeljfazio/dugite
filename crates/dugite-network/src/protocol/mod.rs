@@ -23,19 +23,68 @@ pub mod local_state_query;
 
 // All protocol modules are now implemented.
 
-/// Receive the peer's next message, which has to be complete within `limit`.
+/// `smallByteLimit` (65 535 bytes): the longest message of a state that carries only small
+/// ones. All of ChainSync and KeepAlive, BlockFetch up to `MsgStartBatch`, and `StInit` and
+/// `StIdle` of TxSubmission2 (ouroboros-network 2.1.1.0 `Protocol/Limits.hs`).
+pub const SMALL_BYTE_LIMIT: usize = 0xffff;
+
+/// `largeByteLimit` (2 500 000 bytes): the longest message of a state that carries blocks
+/// (`BFStreaming`), tx ids or txs (`StTxIds`, `StTxs`). `Protocol/Limits.hs`, as above.
+pub const LARGE_BYTE_LIMIT: usize = 2_500_000;
+
+/// Receive the peer's next message, of at most `byte_limit` bytes.
+///
+/// Haskell runs every N2N mini-protocol with a byte limit for each state in which the peer
+/// has the turn (`ProtocolSizeLimits`). Its driver counts the bytes of a message while they
+/// come and throws `ExceededSizeLimit` once they exceed the limit, before the message is
+/// complete (`runDecoderWithLimit`, ouroboros-network 2.1.1.0 `Driver/Limits.hs`); a message
+/// of exactly the limit is accepted. The exception ends the connection, and so does the
+/// `ProtocolError::BoundsExceeded` here, from a client as from a server.
+pub(crate) async fn recv_in_state(
+    channel: &mut crate::mux::channel::MuxChannel,
+    protocol: &'static str,
+    state: &'static str,
+    byte_limit: usize,
+) -> Result<Vec<u8>, crate::error::ProtocolError> {
+    let received = channel.recv_at_most(byte_limit).await;
+    received.map_err(|e| in_state(protocol, state, e))
+}
+
+/// Names the protocol and the state in which a message was too long.
+pub(crate) fn in_state(
+    protocol: &'static str,
+    state: &'static str,
+    error: crate::error::MuxError,
+) -> crate::error::ProtocolError {
+    match error {
+        crate::error::MuxError::MessageTooLong { bytes, limit, .. } => {
+            crate::error::ProtocolError::BoundsExceeded {
+                protocol,
+                reason: format!(
+                    "a message in {state}, {bytes} bytes so far, exceeds the {limit}-byte \
+                     protocol limit (ExceededSizeLimit)"
+                ),
+            }
+        }
+        error => error.into(),
+    }
+}
+
+/// As [`recv_in_state`], and the message has to be complete within `limit`.
 ///
 /// Haskell runs every N2N responder with a time limit for each state in which
 /// the peer has the turn (`runPeerWithLimits`, `ProtocolTimeLimits`); a state
-/// that is `waitForever` there uses [`MuxChannel::recv`](crate::MuxChannel::recv).
+/// that is `waitForever` there uses [`recv_in_state`].
 pub(crate) async fn recv_within(
     channel: &mut crate::mux::channel::MuxChannel,
     protocol: &'static str,
     state: &'static str,
+    byte_limit: usize,
     limit: std::time::Duration,
 ) -> Result<Vec<u8>, crate::error::ProtocolError> {
-    match tokio::time::timeout(limit, channel.recv()).await {
-        Ok(message) => message.map_err(Into::into),
+    let received = recv_in_state(channel, protocol, state, byte_limit);
+    match tokio::time::timeout(limit, received).await {
+        Ok(message) => message,
         Err(_) => Err(crate::error::ProtocolError::ExceededTimeLimit {
             protocol,
             state,
@@ -106,3 +155,167 @@ pub const PROTOCOL_N2C_TXSUBMISSION: u16 = 6;
 pub const PROTOCOL_N2C_STATEQUERY: u16 = 7;
 /// N2C LocalTxMonitor — monitor mempool state.
 pub const PROTOCOL_N2C_TXMONITOR: u16 = 9;
+
+#[cfg(test)]
+mod byte_limit_tests {
+    use super::*;
+    use crate::error::{BlockLookupError, ProtocolError};
+    use crate::mux::channel::MuxChannel;
+    use crate::{BlockProvider, Direction, ServedBlock, TipInfo};
+    use bytes::Bytes;
+    use std::time::Duration;
+    use tokio::sync::{broadcast, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    struct NoBlocks;
+
+    impl BlockProvider for NoBlocks {
+        fn get_block(&self, _hash: &[u8; 32]) -> Option<Vec<u8>> {
+            None
+        }
+        fn has_block(&self, _hash: &[u8; 32]) -> bool {
+            false
+        }
+        fn get_tip(&self) -> TipInfo {
+            TipInfo {
+                slot: 0,
+                hash: [0; 32],
+                block_number: 0,
+            }
+        }
+        fn get_next_block_after_slot(
+            &self,
+            _after_slot: u64,
+        ) -> Result<Option<ServedBlock>, BlockLookupError> {
+            Ok(None)
+        }
+    }
+
+    /// Sends `before` and then the beginning of a message without an end. The protocol waits for
+    /// the rest while `limit` bytes of it have come, and fails with the next one.
+    async fn refuses_more_than(
+        limit: usize,
+        state: &str,
+        before: &[Vec<u8>],
+        run: impl AsyncFnOnce(&mut MuxChannel) -> ProtocolError,
+    ) {
+        let (egress_tx, _egress_rx) = mpsc::channel(64);
+        let (ingress_tx, ingress_rx) = mpsc::channel(64);
+        let mut channel = MuxChannel::new(
+            2,
+            Direction::ResponderDir,
+            egress_tx,
+            ingress_rx,
+            // Only for what is not read yet: a message may be longer.
+            100,
+            Default::default(),
+        );
+        for message in before {
+            ingress_tx.try_send(Bytes::from(message.clone())).unwrap();
+        }
+        // A byte string of 4 GiB.
+        let mut message = vec![0x5a, 0xff, 0xff, 0xff, 0xff];
+        message.resize(limit, 0);
+        ingress_tx.try_send(Bytes::from(message)).unwrap();
+
+        let mut running = std::pin::pin!(run(&mut channel));
+        let waiting = tokio::time::timeout(Duration::from_millis(100), &mut running).await;
+        assert!(waiting.is_err(), "{state} at {limit}: {waiting:?}");
+        ingress_tx.try_send(Bytes::from_static(&[0])).unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), running).await;
+        match error.expect("refused at once") {
+            ProtocolError::BoundsExceeded { reason, .. } => assert!(
+                reason.contains(state) && reason.contains(&format!("the {limit}-byte")),
+                "{state} at {limit}: {reason}"
+            ),
+            other => panic!("{state} at {limit}: {other:?}"),
+        }
+    }
+
+    /// The limits of the servers, `byteLimits*` of ouroboros-network 2.1.1.0.
+    #[tokio::test]
+    async fn servers_refuse_a_message_too_long_for_its_state() {
+        refuses_more_than(65_535, "StIdle", &[], async |channel| {
+            let (_blocks, blocks) = broadcast::channel(1);
+            let (_rollbacks, rollbacks) = broadcast::channel(1);
+            let mut server = chainsync::server::ChainSyncServer::new();
+            let run = server.run(channel, &NoBlocks, blocks, rollbacks);
+            run.await.unwrap_err()
+        })
+        .await;
+        refuses_more_than(65_535, "BFIdle", &[], async |channel| {
+            let run = blockfetch::server::BlockFetchServer::run(channel, &NoBlocks);
+            run.await.unwrap_err()
+        })
+        .await;
+        refuses_more_than(65_535, "StClient", &[], async |channel| {
+            let run = keepalive::server::KeepAliveServer::run(channel);
+            run.await.unwrap_err()
+        })
+        .await;
+        refuses_more_than(5_752, "StIdle", &[], async |channel| {
+            let run =
+                peersharing::server::PeerSharingServer::run(channel, |_| async { Vec::new() });
+            run.await.unwrap_err()
+        })
+        .await;
+        let init = txsubmission::encode_message(&txsubmission::TxSubmissionMessage::MsgInit);
+        for (limit, state, before) in [
+            (65_535, "StInit", vec![]),
+            (2_500_000, "StTxIds", vec![init]),
+        ] {
+            refuses_more_than(limit, state, &before, async |channel| {
+                let run = txsubmission::server::TxSubmissionServer::run(
+                    channel,
+                    |_| false,
+                    |_, _| Ok([0; 32]),
+                    |_, _, _| async { txsubmission::TxAdmission::Accepted },
+                );
+                run.await.unwrap_err()
+            })
+            .await;
+        }
+    }
+
+    /// The limits of the clients.
+    #[tokio::test]
+    async fn clients_refuse_a_message_too_long_for_its_state() {
+        refuses_more_than(65_535, "StIntersect", &[], async |channel| {
+            let cancel = CancellationToken::new();
+            let mut client = chainsync::client::PipelinedChainSyncClient::new(cancel);
+            let find = client.find_intersection(channel, vec![crate::codec::Point::Origin]);
+            find.await.unwrap_err()
+        })
+        .await;
+        refuses_more_than(65_535, "StNext", &[], async |channel| {
+            let cancel = CancellationToken::new();
+            let mut client = chainsync::client::PipelinedChainSyncClient::new(cancel);
+            client.run(channel, |_| Ok(())).await.unwrap_err()
+        })
+        .await;
+        let start = blockfetch::encode_message(&blockfetch::BlockFetchMessage::MsgStartBatch);
+        for (limit, state, before) in [
+            (65_535, "BFBusy", vec![]),
+            (2_500_000, "BFStreaming", vec![start]),
+        ] {
+            refuses_more_than(limit, state, &before, async |channel| {
+                let run = blockfetch::client::BlockFetchClient::recv_batch(channel, |_| Ok(()));
+                run.await.unwrap_err()
+            })
+            .await;
+        }
+        refuses_more_than(65_535, "StServer", &[], async |channel| {
+            let client = keepalive::client::KeepAliveClient::new(
+                Duration::from_millis(1),
+                CancellationToken::new(),
+            );
+            client.run(channel).await.unwrap_err()
+        })
+        .await;
+        refuses_more_than(5_752, "StBusy", &[], async |channel| {
+            let ask = peersharing::client::PeerSharingClient::request_peers(channel, 8);
+            ask.await.unwrap_err()
+        })
+        .await;
+    }
+}

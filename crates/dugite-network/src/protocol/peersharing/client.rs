@@ -2,9 +2,10 @@
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::recv_in_state;
 use std::net::SocketAddr;
 
-use super::{decode_message, encode_message, is_routable, PeerSharingMessage};
+use super::{decode_message, encode_message, is_routable, PeerSharingMessage, BYTE_LIMIT};
 
 /// PeerSharing client that requests addresses from a remote peer.
 pub struct PeerSharingClient;
@@ -20,7 +21,7 @@ impl PeerSharingClient {
         let req = encode_message(&PeerSharingMessage::MsgShareRequest(amount));
         channel.send(req).await.map_err(ProtocolError::from)?;
 
-        let response_bytes = channel.recv().await.map_err(ProtocolError::from)?;
+        let response_bytes = recv_in_state(channel, "PeerSharing", "StBusy", BYTE_LIMIT).await?;
         let response = decode_message(&response_bytes).map_err(|e| ProtocolError::CborDecode {
             protocol: "PeerSharing",
             reason: e,

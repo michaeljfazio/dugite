@@ -30,6 +30,7 @@ use tokio::sync::broadcast;
 use crate::codec::Point;
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
+use crate::protocol::{recv_within, SMALL_BYTE_LIMIT};
 use crate::BlockProvider;
 
 use super::server::{
@@ -72,7 +73,8 @@ pub(crate) struct ServeCore {
     /// Mirrors Haskell's per-connection timeout draw (#701).
     must_reply_timeout: Duration,
     /// How long the client has to send its next request (`StIdle`). `None` on
-    /// N2C, whose protocols have no time limits.
+    /// N2C, whose protocols have no time limits, and no byte limits either:
+    /// with a time limit the request is also at most [`SMALL_BYTE_LIMIT`] long.
     pub(crate) idle_time_limit: Option<Duration>,
     /// Encodes the `MsgRollForward` payload from raw block CBOR — the only
     /// point of divergence between N2N ChainSync and N2C LocalChainSync.
@@ -190,7 +192,7 @@ impl ServeCore {
                 let request = async {
                     match limit {
                         Some(limit) => {
-                            crate::protocol::recv_within(channel, protocol, "StIdle", limit).await
+                            recv_within(channel, protocol, "StIdle", SMALL_BYTE_LIMIT, limit).await
                         }
                         None => channel.recv().await.map_err(ProtocolError::from),
                     }

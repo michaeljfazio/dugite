@@ -138,6 +138,16 @@ pub enum MuxError {
         /// Maximum allowed queue size in bytes.
         limit: usize,
     },
+    /// The peer's message is longer than its protocol state allows (Haskell's
+    /// `ExceededSizeLimit`). Not necessarily complete: `bytes` have come.
+    MessageTooLong {
+        /// The protocol the message belongs to.
+        protocol_id: u16,
+        /// How many bytes of the message have come.
+        bytes: usize,
+        /// The longest message the state allows.
+        limit: usize,
+    },
     /// Received data for an unknown or unsubscribed protocol.
     UnknownProtocol(u16),
     /// The underlying bearer was closed (EOF or explicit close).
@@ -174,6 +184,16 @@ impl fmt::Display for MuxError {
                 write!(
                     f,
                     "ingress queue overrun: protocol={protocol_id}, {bytes}/{limit} bytes"
+                )
+            }
+            Self::MessageTooLong {
+                protocol_id,
+                bytes,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "message too long: protocol={protocol_id}, {bytes} bytes, limit {limit}"
                 )
             }
             Self::UnknownProtocol(id) => write!(f, "unknown protocol ID: {id}"),

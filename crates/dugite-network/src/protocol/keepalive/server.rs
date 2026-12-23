@@ -5,7 +5,7 @@
 
 use crate::error::ProtocolError;
 use crate::mux::channel::MuxChannel;
-use crate::protocol::recv_within;
+use crate::protocol::{recv_within, SMALL_BYTE_LIMIT};
 
 use super::{decode_message, encode_message, KeepAliveMessage};
 
@@ -46,8 +46,14 @@ impl KeepAliveServer {
         );
 
         loop {
-            let msg_bytes =
-                recv_within(channel, "KeepAlive", "StClient", CLIENT_TIME_LIMIT).await?;
+            let msg_bytes = recv_within(
+                channel,
+                "KeepAlive",
+                "StClient",
+                SMALL_BYTE_LIMIT,
+                CLIENT_TIME_LIMIT,
+            )
+            .await?;
             let msg = decode_message(&msg_bytes).map_err(|e| ProtocolError::CborDecode {
                 protocol: "KeepAlive",
                 reason: e,

@@ -22,6 +22,7 @@ use dugite_network::codec::Point as CodecPoint;
 use dugite_network::protocol::chainsync::{
     decode_message as cs_decode, encode_message as cs_encode, ChainSyncMessage,
 };
+use dugite_network::protocol::SMALL_BYTE_LIMIT;
 use dugite_network::MuxChannel;
 use dugite_network::RollbackAnnouncement;
 use dugite_primitives::block::Point;
@@ -4219,7 +4220,7 @@ async fn drain_pipeline(
         let reply = async {
             tokio::select! {
                 biased;
-                reply = channel.recv() => Some(reply),
+                reply = channel.recv_at_most(SMALL_BYTE_LIMIT) => Some(reply),
                 () = limit.expired() => None,
             }
         };
@@ -4325,7 +4326,7 @@ async fn read_intersect_answer(
     let mut discarded: u32 = 0;
     loop {
         let response = channel
-            .recv()
+            .recv_at_most(SMALL_BYTE_LIMIT)
             .await
             .map_err(|e| anyhow::anyhow!("ChainSync intersection response recv failed: {e}"))?;
         let intersect_msg = cs_decode(&response)
@@ -4629,7 +4630,7 @@ async fn run_csj_jumper_loop(
                         // the client still collects it: the server has agency.
                         let data = within_intersect_limit(peer_addr, async {
                             channel
-                                .recv()
+                                .recv_at_most(SMALL_BYTE_LIMIT)
                                 .await
                                 .map_err(|e| anyhow::anyhow!("CSJ jump recv failed: {e}"))
                         })
@@ -5146,11 +5147,7 @@ pub(crate) async fn chainsync_client_task(
     // drain-before-MsgDone on demotion complete in milliseconds instead of
     // never.
 
-    // Pipeline depth: configurable via DUGITE_PIPELINE_DEPTH env var (default: 300).
-    let high_mark: usize = std::env::var("DUGITE_PIPELINE_DEPTH")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(300);
+    let high_mark = super::peer_connection::chainsync_pipeline_depth();
     let low_mark: usize = high_mark * 2 / 3; // refill at ~67%
     let mut outstanding: usize = 0;
     let mut at_tip = false;
@@ -5392,7 +5389,7 @@ pub(crate) async fn chainsync_client_task(
                 }
             }
 
-            result = channel.recv() => {
+            result = channel.recv_at_most(SMALL_BYTE_LIMIT) => {
                 let data = result.map_err(|e| {
                     anyhow::anyhow!("ChainSync recv failed: {e}")
                 })?;
