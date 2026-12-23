@@ -1,30 +1,25 @@
 //! N2C (node-to-client) handshake version data codec.
 //!
-//! Supports protocol versions V16 through V23, matching cardano-node 10.x.
+//! Supports protocol version V23, as cardano-node 11.2.4 does.
 //!
 //! ## Bit-15 Version Encoding
 //! N2C protocol versions use bit-15 encoding on the wire: the version number
-//! is `v | 0x8000` (bit 15 set). For example, V16 = 32784 on the wire.
+//! is `v | 0x8000` (bit 15 set). For example, V23 = 32791 on the wire.
 //! This distinguishes N2C versions from N2N versions in the handshake.
 //!
 //! Version data wire format: `[network_magic, query]`
 
 use minicbor::{Decoder, Encoder};
 
-/// N2C protocol version numbers (logical values, before bit-15 encoding).
-pub const N2C_V16: u16 = 16;
-pub const N2C_V17: u16 = 17;
-pub const N2C_V18: u16 = 18;
-pub const N2C_V19: u16 = 19;
-pub const N2C_V20: u16 = 20;
-pub const N2C_V21: u16 = 21;
-pub const N2C_V22: u16 = 22;
+/// N2C protocol version number (logical value, before bit-15 encoding).
 pub const N2C_V23: u16 = 23;
 
 /// All N2C versions we support, in preference order (highest first).
-pub const N2C_VERSIONS: &[u16] = &[
-    N2C_V23, N2C_V22, N2C_V21, N2C_V20, N2C_V19, N2C_V18, N2C_V17, N2C_V16,
-];
+///
+/// `supportedNodeToClientVersions` (ouroboros-consensus 5.5.0.0
+/// `Cardano/Node.hs`) has 23 only, which came with cardano-node 10.7.0. Older
+/// clients can talk to neither node.
+pub const N2C_VERSIONS: &[u16] = &[N2C_V23];
 
 /// Encode a logical N2C version to its wire representation (bit-15 set).
 pub fn encode_n2c_version(v: u16) -> u16 {
@@ -67,47 +62,16 @@ impl N2CVersionData {
     }
 
     /// Decode from CBOR.
-    ///
-    /// Accepts both V16 legacy format `[network_magic]` (1 element, query defaults
-    /// to false) and V17+ format `[network_magic, query]` (2 elements).
     pub fn decode(dec: &mut Decoder<'_>) -> Result<Self, minicbor::decode::Error> {
-        let len = dec.array()?;
-        match len {
-            Some(1) => {
-                // V16 legacy format: [network_magic] — query defaults to false
-                let network_magic = dec.u64()?;
-                // C10 fix: network_magic is a Word32 in Haskell — values above u32::MAX
-                // are not valid Cardano network identifiers and indicate a malformed
-                // or spoofed handshake from an incompatible client.
-                if network_magic > u32::MAX as u64 {
-                    return Err(minicbor::decode::Error::message(
-                        "network_magic exceeds Word32 range",
-                    ));
-                }
-                Ok(Self {
-                    network_magic,
-                    query: false,
-                })
-            }
-            Some(2) => {
-                // V17+ format: [network_magic, query]
-                let network_magic = dec.u64()?;
-                // C10 fix: same Word32 range check.
-                if network_magic > u32::MAX as u64 {
-                    return Err(minicbor::decode::Error::message(
-                        "network_magic exceeds Word32 range",
-                    ));
-                }
-                let query = dec.bool()?;
-                Ok(Self {
-                    network_magic,
-                    query,
-                })
-            }
-            _ => Err(minicbor::decode::Error::message(
-                "N2C version data must be array(1) or array(2)",
-            )),
+        if dec.array()? != Some(2) {
+            return Err(minicbor::decode::Error::message(
+                "N2C version data must be array(2)",
+            ));
         }
+        Ok(Self {
+            network_magic: super::decode_network_magic(dec)?,
+            query: dec.bool()?,
+        })
     }
 
     /// Compute accepted version data.
@@ -180,47 +144,21 @@ mod tests {
         assert!(ours.accept(&theirs).is_none());
     }
 
+    /// `decodeTerm` of `nodeToClientCodecCBORTerm` (cardano-diffusion 1.4.1.0
+    /// `NodeToClient/Version.hs`) knows a list of two only.
     #[test]
-    fn decode_v16_single_element_array() {
-        // V16 legacy format: [network_magic] with no query field
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.array(1).expect("infallible");
-        enc.u64(764824073).expect("infallible");
-
-        let mut dec = Decoder::new(&buf);
-        let data = N2CVersionData::decode(&mut dec).unwrap();
-        assert_eq!(data.network_magic, 764824073);
-        assert!(!data.query); // defaults to false
-    }
-
-    #[test]
-    fn decode_v16_two_element_still_works() {
-        // Verify the existing 2-element format is unbroken
-        let data = N2CVersionData {
-            network_magic: 2,
-            query: true,
-        };
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        data.encode(&mut enc);
-        let mut dec = Decoder::new(&buf);
-        let decoded = N2CVersionData::decode(&mut dec).unwrap();
-        assert_eq!(decoded, data);
-    }
-
-    #[test]
-    fn decode_v16_rejects_invalid_array_length() {
-        // array(3) should be rejected
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.array(3).expect("infallible");
-        enc.u64(2).expect("infallible");
-        enc.bool(false).expect("infallible");
-        enc.bool(true).expect("infallible");
-
-        let mut dec = Decoder::new(&buf);
-        assert!(N2CVersionData::decode(&mut dec).is_err());
+    fn version_data_is_a_list_of_two() {
+        let decode = |bytes: &[u8]| N2CVersionData::decode(&mut Decoder::new(bytes));
+        assert_eq!(decode(&[0x82, 0x02, 0xf4]).unwrap(), N2CVersionData::new(2));
+        assert!(decode(&[0x81, 0x02]).is_err(), "[magic]");
+        assert!(
+            decode(&[0x83, 0x02, 0xf4, 0xf5]).is_err(),
+            "a third element"
+        );
+        assert!(
+            decode(&[0x9f, 0x02, 0xf4, 0xff]).is_err(),
+            "indefinite length"
+        );
     }
 
     #[test]
@@ -260,20 +198,6 @@ mod tests {
         assert!(
             N2CVersionData::decode(&mut dec).is_err(),
             "network_magic > u32::MAX must be rejected"
-        );
-    }
-
-    /// C10: network_magic overflow in legacy single-element format.
-    #[test]
-    fn c10_network_magic_overflow_rejected_one_elem() {
-        let mut buf = Vec::new();
-        let mut enc = Encoder::new(&mut buf);
-        enc.array(1).expect("infallible");
-        enc.u64(u64::MAX).expect("infallible");
-        let mut dec = Decoder::new(&buf);
-        assert!(
-            N2CVersionData::decode(&mut dec).is_err(),
-            "u64::MAX network_magic must be rejected"
         );
     }
 

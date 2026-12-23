@@ -171,15 +171,20 @@ exported and tested, but not on the sync path.
 | | Versions | Preference order | Version data |
 |---|---|---|---|
 | **N2N** | 14, 15 | `[15, 14]` | `array(4)`: `[networkMagic, initiatorOnly, peerSharing, query]` |
-| **N2C** | 16–23 (wire `0x8000 \| v`, i.e. 32784–32791) | `[23 … 16]` | `array(2)`: `[networkMagic, query]` |
+| **N2C** | 23 (wire `0x8000 \| v`, i.e. 32791) | `[23]` | `array(2)`: `[networkMagic, query]` |
 
 Negotiation rules as implemented: network magic must match exactly;
 `initiatorOnly` is OR'd (either side asking degrades both); `peerSharing` is
-AND'd (both must enable); `query` is OR'd. Unknown version numbers in a peer's
-proposal map are skipped rather than rejected, so an older `cardano-node`
-offering v13 still negotiates. The proposal map is emitted with keys in
-ascending order for canonical CBOR, capped at 32 entries. Handshake timeout is
-10 s on both roles.
+AND'd (both must enable); `query` is OR'd. Unknown versions in a peer's
+proposal map are skipped rather than rejected, so a peer that also offers v13
+or v16 still negotiates. The known ones must come in ascending order, each once.
+A handshake message has at most 5760 bytes, and the handshake timeout is 10 s,
+on both roles.
+
+These are the versions cardano-node 11.2.4 offers by default. It removed N2C 16
+to 22, so a client built before cardano-node 10.7.0 can connect to neither node.
+It also knows N2N 16 (Peras), but offers it only when it is set to use versions
+in development.
 
 Implementation: `crates/dugite-network/src/handshake/{n2n.rs,n2c.rs,mod.rs}`.
 
@@ -894,7 +899,7 @@ Source: `ouroboros-network/ouroboros-network/lib/Ouroboros/Network/Diffusion/Pol
 ### Identity
 - **Protocol ID:** 0 (same as N2N, runs on raw socket before mux)
 - **Direction:** Same as N2N: client proposes, server accepts or refuses
-- **Versions:** V16 (=32784) through V23 (=32791)
+- **Versions:** V23 (=32791); V16 (=32784) through V22 (=32790) before cardano-node 11.2
 
 ### Wire Format
 
@@ -909,9 +914,7 @@ MsgRefuse          = [2, refuseReason]
 MsgQueryReply      = [3, versionTable]
 
 ; N2C version numbers have bit 15 set to distinguish from N2N
-; V16=32784, V17=32785, V18=32786, V19=32787,
-; V20=32788, V21=32789, V22=32790, V23=32791
-versionNumber = 32784 / 32785 / 32786 / 32787 / 32788 / 32789 / 32790 / 32791
+versionNumber = 32791    ; V23
 
 ; Encoding: versionNumber_wire = logical_version | 0x8000
 ; Decoding: logical_version = wire_value & 0x7FFF (after verifying bit 15 is set)

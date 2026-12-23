@@ -127,7 +127,7 @@ The PeerSharing mini-protocol enables gossip-based peer discovery. Peers exchang
 
 ## Node-to-Client (N2C) Protocol
 
-N2C connections use Unix domain sockets and serve local clients (wallets, CLI tools). The N2C handshake supports versions V16-V22 (Conway era) with automatic detection of the Haskell bit-15 version encoding used by cardano-cli 10.x.
+N2C connections use Unix domain sockets and serve local clients (wallets, CLI tools). The N2C handshake supports version 23, the one cardano-node 11.2.4 offers; clients built before cardano-node 10.7.0 can connect to neither.
 
 ### LocalStateQuery
 

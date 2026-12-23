@@ -1,6 +1,6 @@
 //! N2N (node-to-node) handshake version data codec.
 //!
-//! Supports protocol versions V14 and V15, matching cardano-node 10.x.
+//! Supports protocol versions V14 and V15, as cardano-node 11.2.4 does by default.
 //!
 //! Version data wire format (CBOR array):
 //! ```text
@@ -20,6 +20,12 @@ pub const N2N_V14: u16 = 14;
 pub const N2N_V15: u16 = 15;
 
 /// All N2N versions we support, in preference order (highest first).
+///
+/// cardano-node 11.2.4 also knows 16, which adds a `perasSupport` flag to the
+/// version data. It is experimental: `latestReleasedNodeVersion`
+/// (ouroboros-consensus 5.5.0.0 `Cardano/Node.hs`) is 15, and the node leaves
+/// higher ones out of its table unless `srnEnableInDevelopmentVersions` is set.
+/// dugite has no Peras, and so no use for 16.
 pub const N2N_VERSIONS: &[u16] = &[N2N_V15, N2N_V14];
 
 /// N2N version data exchanged during handshake.
@@ -70,7 +76,7 @@ impl N2NVersionData {
                 "N2N version data must be array(4)",
             ));
         }
-        let network_magic = dec.u64()?;
+        let network_magic = super::decode_network_magic(dec)?;
         let initiator_only = dec.bool()?;
         let peer_sharing = match dec.u8()? {
             0 => false,
@@ -141,6 +147,19 @@ mod tests {
         for flag in [2, 0x17, 0x20] {
             assert!(decode(flag).is_err(), "{flag:#x}");
         }
+    }
+
+    /// `decodeNetworkMagic` (`NodeToNode/Version.hs`): a `Word32`.
+    #[test]
+    fn a_magic_has_32_bits() {
+        let decode = |magic: u64| {
+            let mut bytes = vec![0x84, 0x1b];
+            bytes.extend(magic.to_be_bytes());
+            bytes.extend([0xf4, 0x00, 0xf4]);
+            N2NVersionData::decode(&mut Decoder::new(&bytes)).map(|data| data.network_magic)
+        };
+        assert_eq!(decode(0xffff_ffff).unwrap(), 0xffff_ffff);
+        assert!(decode(0x1_0000_0000).is_err());
     }
 
     #[test]

@@ -183,6 +183,27 @@ impl MuxChannel {
         }
     }
 
+    /// As [`Self::recv`], for a message of at most `limit` bytes. A longer one is
+    /// an error as soon as more than that has come, also if it is not complete
+    /// (`runDecoderWithLimit`, ouroboros-network 2.1.1.0 `Driver/Limits.hs`).
+    pub async fn recv_at_most(&mut self, limit: usize) -> Result<Vec<u8>, MuxError> {
+        loop {
+            let complete = try_decode_cbor_boundary(&self.reassembly_buf);
+            let bytes = complete.unwrap_or(self.reassembly_buf.len());
+            if bytes > limit {
+                return Err(MuxError::IngressQueueOverrun {
+                    protocol_id: self.protocol_id,
+                    bytes,
+                    limit,
+                });
+            }
+            if complete.is_some() {
+                return self.recv().await;
+            }
+            self.read_chunk().await?;
+        }
+    }
+
     /// Non-blocking attempt to receive a complete CBOR message.
     ///
     /// Returns `Ok(Some(msg))` if a complete message is available,
