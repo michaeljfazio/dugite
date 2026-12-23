@@ -141,7 +141,7 @@ These parameters control the P2P peer governor's target counts, matching the car
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `TargetNumberOfRootPeers` | integer | 60 (100 for a block producer) | Target number of root peers (bootstrap + local + public roots) |
+| `TargetNumberOfRootPeers` | integer | 60 (100 for a block producer) | Target number of root peers (bootstrap, local and public roots, and ledger peers) |
 | `TargetNumberOfActivePeers` | integer | 20 | Target number of active (hot) peers — fully syncing with ChainSync + BlockFetch |
 | `TargetNumberOfEstablishedPeers` | integer | 30 | Target number of established (warm) peers — TCP connected, keepalive running |
 | `TargetNumberOfKnownPeers` | integer | 150 (100 for a block producer) | Target number of known (cold) peers in the peer table |
@@ -149,10 +149,13 @@ These parameters control the P2P peer governor's target counts, matching the car
 | `TargetNumberOfEstablishedBigLedgerPeers` | integer | 10 | Target number of established big ledger peers |
 | `TargetNumberOfKnownBigLedgerPeers` | integer | 15 | Target number of known big ledger peers |
 
-Two of these are advisory in Dugite rather than direct policy levers:
-`TargetNumberOfRootPeers` is validated and exported as a Prometheus gauge, but
-root-peer connectivity is actually driven per-group by the topology's
-`hotValency` / `warmValency`; and `TargetNumberOfKnownBigLedgerPeers` is not
+While the node knows fewer root peers than `TargetNumberOfRootPeers`, it asks for
+the missing ones among the relays of all registered pools (if `useLedgerAfterSlot`
+lets it use ledger peers), as cardano-node does: a pool is picked by the square root
+of its stake. Big ledger peers count as root peers. Connections to local roots
+follow `hotValency` / `warmValency` of the topology instead.
+
+One of these is advisory in Dugite: `TargetNumberOfKnownBigLedgerPeers` is not
 enforced as a separate cap, because the known set as a whole is bounded by
 `TargetNumberOfKnownPeers` and selectively forgetting scarce big ledger peers
 would hurt Genesis sync.

@@ -44,6 +44,7 @@ pub enum DiffusionMode {
     InitiatorAndResponder,
 }
 
+use crate::ledger_peers::LedgerPeersKind;
 pub use crate::ledger_peers::UseLedgerPeers;
 pub use crate::topology::UseBootstrapPeers;
 
@@ -299,7 +300,9 @@ pub struct NodePeerManager {
     /// forgetting a peer (above target, or after repeated failures).
     big_ledger_peers: std::collections::HashSet<SocketAddr>,
     /// The state of big-ledger-peer requests.
-    big_ledger_peer_requests: BigLedgerPeerRequests,
+    big_ledger_peer_requests: PeerRequests,
+    /// The state of the requests for public roots.
+    public_root_requests: PeerRequests,
     /// Set of bootstrap peer addresses (topology `bootstrapPeers`, always
     /// trustable). Mirrors Haskell's bootstrap-peer set used by
     /// `outboundConnectionsState`: in `UseBootstrapPeers` mode the
@@ -351,22 +354,31 @@ pub const CLEAR_FAIL_COUNT_DELAY: std::time::Duration = std::time::Duration::fro
 
 /// cardano-node's `bigLedgerPeerRetryTime`, `bigLedgerPeerBackoffs` and
 /// `inProgressBigLedgerPeersReq` (`Governor/Types.hs` L1147-1149: retry time
-/// `Time 0`, so the first request is immediate, and no backoff).
+/// `Time 0`, so the first request is immediate, and no backoff), or the same three
+/// for the public roots.
 #[derive(Debug, Default, Clone)]
-pub struct BigLedgerPeerRequests {
+pub struct PeerRequests {
     /// `None` until the first request completes.
     pub retry_at: Option<std::time::Instant>,
     pub backoffs: i32,
     pub in_progress: bool,
 }
 
-/// The answer to a big-ledger-peer request (cardano-node's
-/// `requestPublicRootPeers` for `BigLedgerPeers`, ouroboros-network 2.1.1.0
+impl PeerRequests {
+    fn due(&self, now: std::time::Instant) -> bool {
+        !self.in_progress && self.retry_at.is_none_or(|at| now >= at)
+    }
+}
+
+/// The answer to a request for ledger peers (cardano-node's
+/// `requestPublicRootPeers`, ouroboros-network 2.1.1.0
 /// `PeerSelectionActions.hs` L151-169).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BigLedgerPeerAnswer {
+pub enum LedgerPeerAnswer {
     /// The ledger-peers worker's `Just (peers, ttl)`: big ledger peers.
     BigLedgerPeers(std::collections::BTreeSet<SocketAddr>, std::time::Duration),
+    /// The same for ordinary ledger peers.
+    LedgerPeers(std::collections::BTreeSet<SocketAddr>, std::time::Duration),
     /// The worker's `Nothing` (no source yet): the configured public roots,
     /// resolved, and their TTL (`PublicRootPeers.empty extraPeers`).
     PublicRoots(std::collections::BTreeSet<SocketAddr>, std::time::Duration),
@@ -412,7 +424,8 @@ impl NodePeerManager {
             advertised_public_roots: std::collections::HashSet::new(),
             removed_hot_roots: Vec::new(),
             big_ledger_peers: std::collections::HashSet::new(),
-            big_ledger_peer_requests: BigLedgerPeerRequests::default(),
+            big_ledger_peer_requests: PeerRequests::default(),
+            public_root_requests: PeerRequests::default(),
             bootstrap_peer_addrs: std::collections::HashSet::new(),
             fresh_inbound: HashMap::new(),
             gsm_event_tx: None,
@@ -837,36 +850,83 @@ impl NodePeerManager {
         target_known: usize,
         enabled: bool,
     ) -> Option<usize> {
-        let r = &self.big_ledger_peer_requests;
-        let known = self.big_ledger_peers.len();
-        let due = r.retry_at.is_none_or(|at| now >= at);
-        (enabled && target_known > known && !r.in_progress && due).then(|| target_known - known)
+        let missing = target_known.saturating_sub(self.big_ledger_peers.len());
+        (enabled && missing > 0 && self.big_ledger_peer_requests.due(now)).then_some(missing)
     }
 
-    /// Mark a big-ledger-peer request as started (`inProgressBigLedgerPeersReq`).
-    pub fn begin_big_ledger_peer_request(&mut self) {
-        self.big_ledger_peer_requests.in_progress = true;
+    /// `RootPeers.belowTarget`'s guards (ouroboros-network 2.1.1.0
+    /// `Governor/RootPeers.hs` L49-85): fewer root peers than `target`, no request in
+    /// progress, and the retry time reached. Returns how many are missing.
+    pub fn public_root_request_due(&self, now: std::time::Instant, target: usize) -> Option<usize> {
+        let missing = target.saturating_sub(self.root_peer_count());
+        (missing > 0 && self.public_root_requests.due(now)).then_some(missing)
     }
 
-    /// A big-ledger-peer request's answer (`jobReqBigLedgerPeers`' completion,
-    /// `BigLedgerPeers.hs` L164-226).
+    /// `numberOfRootPeers` (`Governor/Types.hs` L1244, L1276): the local roots, the
+    /// public roots and the ledger peers, big ones too. A local root that a reload
+    /// took out of the topology still counts here.
+    fn root_peer_count(&self) -> usize {
+        self.inner
+            .known_peers()
+            .filter(|(addr, _)| self.is_root(addr))
+            .count()
+    }
+
+    fn is_root(&self, addr: &SocketAddr) -> bool {
+        self.big_ledger_peers.contains(addr)
+            || self.bootstrap_peer_addrs.contains(addr)
+            || self
+                .inner
+                .get_peer(addr)
+                .is_some_and(|p| p.source != PeerSource::PeerSharing)
+    }
+
+    fn requests(&mut self, kind: LedgerPeersKind) -> &mut PeerRequests {
+        match kind {
+            LedgerPeersKind::All => &mut self.public_root_requests,
+            LedgerPeersKind::Big => &mut self.big_ledger_peer_requests,
+        }
+    }
+
+    /// Mark a request as started (`inProgressBigLedgerPeersReq`,
+    /// `inProgressPublicRootsReq`).
+    pub fn begin_ledger_peer_request(&mut self, kind: LedgerPeersKind) {
+        self.requests(kind).in_progress = true;
+    }
+
+    /// [`Self::complete_ledger_peer_request`] for big ledger peers.
+    #[cfg(test)]
+    pub fn complete_big_ledger_peer_request(
+        &mut self,
+        now: std::time::Instant,
+        answer: LedgerPeerAnswer,
+    ) -> Vec<SocketAddr> {
+        self.complete_ledger_peer_request(LedgerPeersKind::Big, now, answer)
+    }
+
+    /// The answer to a request of `kind` (`jobReqBigLedgerPeers`' completion,
+    /// `BigLedgerPeers.hs` L164-226, and `jobReqPublicRootPeers`', `RootPeers.hs`
+    /// L150-230).
     ///
     /// New peers are the answer minus every local root and every public root
     /// already known (ledger, big ledger, bootstrap, configured): a peer that
     /// is already one of those keeps its class (`PublicRootPeers.mergeG`).
-    /// Peers known only through peer sharing take the answer's class: big
-    /// ledger peers, or, for the public roots answered when the worker has no
+    /// Peers known only through peer sharing take the answer's class: big or
+    /// ordinary ledger peers, or, for the public roots answered when the worker has no
     /// source, public roots (never big ledger peers). With no new peer the
     /// backoff grows and the next request waits `2^min n 8` s; otherwise it
     /// waits the answer's TTL. Returns the peers added.
-    pub fn complete_big_ledger_peer_request(
+    pub fn complete_ledger_peer_request(
         &mut self,
+        kind: LedgerPeersKind,
         now: std::time::Instant,
-        answer: BigLedgerPeerAnswer,
+        answer: LedgerPeerAnswer,
     ) -> Vec<SocketAddr> {
-        let (addrs, ttl, big) = match answer {
-            BigLedgerPeerAnswer::BigLedgerPeers(a, t) => (a, t, true),
-            BigLedgerPeerAnswer::PublicRoots(a, t) => (a, t, false),
+        // The ledger peers' kind, or none for public roots.
+        let (addrs, ttl, ledger) = match answer {
+            LedgerPeerAnswer::BigLedgerPeers(a, t) => (a, t, Some(LedgerPeersKind::Big)),
+            LedgerPeerAnswer::LedgerPeers(a, t) => (a, t, Some(LedgerPeersKind::All)),
+            LedgerPeerAnswer::PublicRoots(a, t) => (a, t, None),
         };
         // `BigLedgerPeers.hs` L172-175: the answer minus the local roots
         // and every public root (bootstrap and configured peers, ordinary
@@ -874,21 +934,20 @@ impl NodePeerManager {
         // known with a source other than peer sharing.
         let mut added = Vec::new();
         for addr in addrs.into_iter().map(canonical) {
-            let already_root = self.big_ledger_peers.contains(&addr)
-                || self.bootstrap_peer_addrs.contains(&addr)
-                || self
-                    .inner
-                    .get_peer(&addr)
-                    .is_some_and(|p| p.source != PeerSource::PeerSharing);
-            if already_root {
+            if self.is_root(&addr) {
                 continue;
             }
-            if big {
+            if let Some(ledger) = ledger {
                 // Pool relays are registered by anyone: the ledger-peer
                 // address checks (own address, non-public IP, port 0) apply.
                 self.add_ledger_peer(addr);
-                if self.inner.get_peer(&addr).is_some() {
-                    self.big_ledger_peers.insert(addr);
+                if let Some(p) = self.inner.get_peer_mut(&addr) {
+                    match ledger {
+                        LedgerPeersKind::Big => {
+                            self.big_ledger_peers.insert(addr);
+                        }
+                        LedgerPeersKind::All => p.source = PeerSource::Ledger,
+                    }
                     added.push(addr);
                 }
             } else {
@@ -899,7 +958,7 @@ impl NodePeerManager {
                 }
             }
         }
-        let r = &mut self.big_ledger_peer_requests;
+        let r = self.requests(kind);
         r.in_progress = false;
         let wait = if added.is_empty() {
             r.backoffs = r.backoffs.max(0) + 1;
@@ -913,12 +972,12 @@ impl NodePeerManager {
         added
     }
 
-    /// A big-ledger-peer request that failed with an exception
-    /// (`jobReqBigLedgerPeers`' handler, `BigLedgerPeers.hs` L136-162): the
+    /// A request that failed with an exception (`jobReqBigLedgerPeers`' handler,
+    /// `BigLedgerPeers.hs` L136-162; `RootPeers.hs` L117-148): the
     /// backoff moves one step the failure way, `min backoffs 0 - 1`, and the
     /// next request waits `2^min |backoffs| 8` s.
-    pub fn fail_big_ledger_peer_request(&mut self, now: std::time::Instant) {
-        let r = &mut self.big_ledger_peer_requests;
+    pub fn fail_ledger_peer_request(&mut self, kind: LedgerPeersKind, now: std::time::Instant) {
+        let r = self.requests(kind);
         r.in_progress = false;
         r.backoffs = r.backoffs.min(0) - 1;
         let wait = std::time::Duration::from_secs(1u64 << r.backoffs.unsigned_abs().min(8));
@@ -3397,7 +3456,9 @@ mod tests {
         };
         let ways: [fn(&mut NodePeerManager, SocketAddr); 3] = [
             NodePeerManager::add_config_peer,
-            NodePeerManager::add_ledger_peer,
+            |pm, addr| {
+                pm.add_ledger_peer(addr);
+            },
             NodePeerManager::add_shared_peer,
         ];
         for add in ways {
@@ -3705,13 +3766,13 @@ mod tests {
         std::time::Duration::from_secs(s)
     }
 
-    fn answer(addrs: &[SocketAddr]) -> BigLedgerPeerAnswer {
-        BigLedgerPeerAnswer::BigLedgerPeers(addrs.iter().copied().collect(), secs(5))
+    fn answer(addrs: &[SocketAddr]) -> LedgerPeerAnswer {
+        LedgerPeerAnswer::BigLedgerPeers(addrs.iter().copied().collect(), secs(5))
     }
 
     /// No source yet, and no public root answered.
-    fn no_source() -> BigLedgerPeerAnswer {
-        BigLedgerPeerAnswer::PublicRoots(Default::default(), secs(60))
+    fn no_source() -> LedgerPeerAnswer {
+        LedgerPeerAnswer::PublicRoots(Default::default(), secs(60))
     }
 
     /// `belowTarget`: enabled, below target, none in progress, retry time
@@ -3735,7 +3796,7 @@ mod tests {
             None,
             "target 0"
         );
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         assert_eq!(
             pm.big_ledger_peer_request_due(t0, 15, true),
             None,
@@ -3765,7 +3826,7 @@ mod tests {
         let mut now = std::time::Instant::now();
         let mut waits = Vec::new();
         for _ in 0..10 {
-            pm.begin_big_ledger_peer_request();
+            pm.begin_ledger_peer_request(LedgerPeersKind::Big);
             pm.complete_big_ledger_peer_request(now, no_source());
             let wait = (1..=300u64)
                 .find(|s| {
@@ -3779,7 +3840,7 @@ mod tests {
             now += secs(wait);
         }
         assert_eq!(waits, vec![2, 4, 8, 16, 32, 64, 128, 256, 256, 256]);
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         pm.complete_big_ledger_peer_request(now, answer(&[blp(1)]));
         assert_eq!(
             pm.big_ledger_peer_request_due(now + secs(4), 15, true),
@@ -3791,7 +3852,7 @@ mod tests {
             "the TTL"
         );
         // An answer of known peers only: no new peer, backoff from 0 again.
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         pm.complete_big_ledger_peer_request(now, answer(&[blp(1)]));
         assert_eq!(
             pm.big_ledger_peer_request_due(now + secs(1), 15, true),
@@ -3811,7 +3872,7 @@ mod tests {
         pm.add_ledger_peer(blp(1));
         pm.add_config_peer(blp(2));
         pm.add_shared_peer(blp(3));
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         let added = pm.complete_big_ledger_peer_request(
             std::time::Instant::now(),
             answer(&[blp(1), blp(2), blp(3), blp(4)]),
@@ -3828,7 +3889,7 @@ mod tests {
     fn above_target_only_cold_big_ledger_peers_are_forgotten() {
         use rand::SeedableRng;
         let mut pm = NodePeerManager::new(PeerManagerConfig::default());
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         let all: Vec<SocketAddr> = (1..=10).map(blp).collect();
         pm.complete_big_ledger_peer_request(std::time::Instant::now(), answer(&all));
         pm.peer_connected(&blp(1), ConnectionDirection::Outbound);
@@ -3869,7 +3930,7 @@ mod tests {
         let mut failing_first = 0;
         for _ in 0..400 {
             let mut pm = NodePeerManager::new(PeerManagerConfig::default());
-            pm.begin_big_ledger_peer_request();
+            pm.begin_ledger_peer_request(LedgerPeersKind::Big);
             pm.complete_big_ledger_peer_request(
                 std::time::Instant::now(),
                 answer(&[blp(1), blp(2)]),
@@ -3909,7 +3970,7 @@ mod tests {
         let mut pm = NodePeerManager::new(PeerManagerConfig::default());
         let mut now = std::time::Instant::now();
         for expected in [2, 4] {
-            pm.begin_big_ledger_peer_request();
+            pm.begin_ledger_peer_request(LedgerPeersKind::Big);
             pm.complete_big_ledger_peer_request(now, no_source());
             let w = wait_until_due(&pm, now);
             assert_eq!(w, expected);
@@ -3917,15 +3978,15 @@ mod tests {
         }
         let mut waits = Vec::new();
         for _ in 0..10 {
-            pm.begin_big_ledger_peer_request();
+            pm.begin_ledger_peer_request(LedgerPeersKind::Big);
             assert_eq!(pm.big_ledger_peer_request_due(now, 15, true), None);
-            pm.fail_big_ledger_peer_request(now);
+            pm.fail_ledger_peer_request(LedgerPeersKind::Big, now);
             let w = wait_until_due(&pm, now);
             waits.push(w);
             now += secs(w);
         }
         assert_eq!(waits, vec![2, 4, 8, 16, 32, 64, 128, 256, 256, 256]);
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         pm.complete_big_ledger_peer_request(now, no_source());
         assert_eq!(wait_until_due(&pm, now), 2);
     }
@@ -3939,10 +4000,10 @@ mod tests {
         let now = std::time::Instant::now();
         pm.add_ledger_peer(blp(1));
         pm.add_shared_peer(blp(2));
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         let added = pm.complete_big_ledger_peer_request(
             now,
-            BigLedgerPeerAnswer::PublicRoots([blp(1), blp(2), blp(3)].into(), secs(60)),
+            LedgerPeerAnswer::PublicRoots([blp(1), blp(2), blp(3)].into(), secs(60)),
         );
         assert_eq!(added, vec![blp(2), blp(3)]);
         assert!(pm.big_ledger_peers().is_empty());
@@ -3954,11 +4015,11 @@ mod tests {
             assert_eq!(pm.inner.get_peer(&a).unwrap().source, PeerSource::Topology);
         }
         assert_eq!(wait_until_due(&pm, now), 60, "the public roots' TTL");
-        pm.begin_big_ledger_peer_request();
+        pm.begin_ledger_peer_request(LedgerPeersKind::Big);
         let later = now + secs(60);
         pm.complete_big_ledger_peer_request(
             later,
-            BigLedgerPeerAnswer::PublicRoots([blp(3)].into(), secs(60)),
+            LedgerPeerAnswer::PublicRoots([blp(3)].into(), secs(60)),
         );
         assert_eq!(wait_until_due(&pm, later), 2, "none new: the backoff");
     }

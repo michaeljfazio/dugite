@@ -648,11 +648,11 @@ fn picks_are_stake_weighted_with_replacement() {
         vec![RelayAccessPoint::Address(addr("198.18.0.2:1"))],
     );
     let maps = SourceMaps {
-        all_peers_nonempty: true,
+        all: big.clone(),
         big,
         cached_slot: None,
     };
-    let picks = pick_big_ledger_peers(&mut rng(), &maps, 9000);
+    let picks = pick_ledger_peers(&mut rng(), &maps, LedgerPeersKind::Big, 9000);
     assert_eq!(picks.len(), 9000, "n draws, with replacement");
     let second = picks
         .iter()
@@ -661,10 +661,58 @@ fn picks_are_stake_weighted_with_replacement() {
     assert!((7700..8300).contains(&second), "about 8000: {second}");
     // An empty all-peers map gives nothing.
     let none = SourceMaps {
-        all_peers_nonempty: false,
+        all: BigPeerMap::new(),
         ..maps
     };
-    assert!(pick_big_ledger_peers(&mut rng(), &none, 5).is_empty());
+    assert!(pick_ledger_peers(&mut rng(), &none, LedgerPeersKind::Big, 5).is_empty());
+}
+
+/// Ordinary ledger peers are picked from every pool, by the square root of its stake
+/// (`accPoolStake`, `recomputeRelativeStake SingAllLedgerPeers`).
+#[test]
+fn ordinary_picks_are_weighted_by_the_square_root_of_the_stake() {
+    let relay = |i: u8| RelayAccessPoint::Address(addr(&format!("198.18.0.{i}:1")));
+    let pool = |stake, i| LedgerPool {
+        stake,
+        relays: vec![relay(i)],
+    };
+    // The first holds 99%, so it is the only big pool.
+    let pools = vec![pool(9900, 1), pool(100, 2), pool(0, 3)];
+    let (maps, _) = stake_map_over_source(
+        &SourceMaps::default(),
+        Some(1),
+        UseLedgerPeers::Always,
+        None,
+        || pools,
+    );
+    assert_eq!(maps.big.len(), 1);
+    assert_eq!(maps.all.len(), 2, "the pool with no stake adds no key");
+    assert_eq!(maps.all.keys().last(), Some(&ratio(1, 1)));
+    let count = |kind, i| {
+        let picks = pick_ledger_peers(&mut rng(), &maps, kind, 10_000);
+        assert_eq!(picks.len(), 10_000);
+        picks.iter().filter(|p| **p == relay(i)).count()
+    };
+    // 10 / (99.5 + 10) of the draws; by the stake it would be one in a hundred.
+    let second = count(LedgerPeersKind::All, 2);
+    assert!((800..1030).contains(&second), "about 913: {second}");
+    assert_eq!(count(LedgerPeersKind::All, 3), 0);
+    assert_eq!(count(LedgerPeersKind::Big, 2), 0);
+}
+
+#[test]
+fn a_snapshot_serves_ordinary_requests_too() {
+    let snap = snapshot_at(100);
+    let (maps, source) = stake_map_over_source(
+        &SourceMaps::default(),
+        Some(1),
+        UseLedgerPeers::Always,
+        Some(&snap),
+        Vec::new,
+    );
+    assert_eq!(source, Source::Snapshot);
+    let picks = pick_ledger_peers(&mut rng(), &maps, LedgerPeersKind::All, 3);
+    assert_eq!(picks, vec![snap.pools[0].relays[0].clone(); 3]);
 }
 
 #[test]
@@ -675,11 +723,11 @@ fn a_draw_past_the_last_key_picks_nothing() {
         vec![RelayAccessPoint::Address(addr("198.18.0.1:1"))],
     );
     let maps = SourceMaps {
-        all_peers_nonempty: true,
+        all: big.clone(),
         big,
         cached_slot: None,
     };
-    let picks = pick_big_ledger_peers(&mut rng(), &maps, 1000);
+    let picks = pick_ledger_peers(&mut rng(), &maps, LedgerPeersKind::Big, 1000);
     assert!(
         picks.len() < 10,
         "almost every draw is past 1/100000: {}",
@@ -941,17 +989,32 @@ async fn the_worker_keeps_its_maps_for_their_lifetime() {
     };
     let mut w = worker(UseLedgerPeers::After(100), None, resolver.clone());
     let t0 = Instant::now();
-    let (addrs, ttl) = w.request(t0, 15, &ledger).await.expect("ledger source");
+    let (addrs, ttl) = w
+        .request(t0, LedgerPeersKind::Big, 15, &ledger)
+        .await
+        .expect("ledger source");
     assert_eq!(ttl, Duration::from_secs(5));
     assert!(!addrs.is_empty() && addrs.len() <= 15);
     assert_eq!(ledger.reads.load(Ordering::SeqCst), 1);
-    w.request(t0 + Duration::from_secs(1847), 15, &ledger).await;
+    w.request(
+        t0 + Duration::from_secs(1847),
+        LedgerPeersKind::Big,
+        15,
+        &ledger,
+    )
+    .await;
     assert_eq!(
         ledger.reads.load(Ordering::SeqCst),
         1,
         "still within 1847 s"
     );
-    w.request(t0 + Duration::from_secs(1848), 15, &ledger).await;
+    w.request(
+        t0 + Duration::from_secs(1848),
+        LedgerPeersKind::Big,
+        15,
+        &ledger,
+    )
+    .await;
     assert_eq!(
         ledger.reads.load(Ordering::SeqCst),
         2,
@@ -965,22 +1028,35 @@ async fn the_worker_keeps_its_maps_for_their_lifetime() {
         reads: AtomicUsize::new(0),
     };
     let mut w = worker(UseLedgerPeers::After(100), None, resolver);
-    assert!(w.request(t0, 15, &early).await.is_none());
+    assert!(w
+        .request(t0, LedgerPeersKind::Big, 15, &early)
+        .await
+        .is_none());
     assert_eq!(w.source(), Source::None);
     let later = Imm {
         slot: Some(100),
         ..early
     };
     assert!(
-        w.request(t0 + Duration::from_secs(30), 15, &later)
-            .await
-            .is_none(),
+        w.request(
+            t0 + Duration::from_secs(30),
+            LedgerPeersKind::Big,
+            15,
+            &later
+        )
+        .await
+        .is_none(),
         "30 s: not yet"
     );
     assert!(
-        w.request(t0 + Duration::from_secs(31), 15, &later)
-            .await
-            .is_some(),
+        w.request(
+            t0 + Duration::from_secs(31),
+            LedgerPeersKind::Big,
+            15,
+            &later
+        )
+        .await
+        .is_some(),
         "after 30 s"
     );
 }
@@ -1016,7 +1092,10 @@ async fn one_address_is_kept_per_domain() {
         reads: AtomicUsize::new(0),
     };
     let mut w = worker(UseLedgerPeers::Always, Some(snapshot), resolver);
-    let (addrs, _) = w.request(Instant::now(), 15, &ledger).await.unwrap();
+    let (addrs, _) = w
+        .request(Instant::now(), LedgerPeersKind::Big, 15, &ledger)
+        .await
+        .unwrap();
     assert_eq!(w.source(), Source::Snapshot);
     assert_eq!(
         addrs.len(),
@@ -1283,11 +1362,11 @@ fn the_draw_never_passes_ninety_percent() {
         vec![RelayAccessPoint::Address(addr("198.18.0.2:1"))],
     );
     let maps = SourceMaps {
-        all_peers_nonempty: true,
+        all: big.clone(),
         big,
         cached_slot: None,
     };
-    let picks = pick_big_ledger_peers(&mut rng(), &maps, 5000);
+    let picks = pick_ledger_peers(&mut rng(), &maps, LedgerPeersKind::Big, 5000);
     assert_eq!(picks.len(), 5000);
     assert!(picks
         .iter()

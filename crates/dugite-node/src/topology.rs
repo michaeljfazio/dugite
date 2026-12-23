@@ -343,14 +343,6 @@ impl Topology {
         peers
     }
 
-    /// Whether ledger-based peer discovery is enabled at the given slot
-    pub fn ledger_peers_enabled(&self, current_slot: u64) -> bool {
-        match self.use_ledger_after_slot {
-            Some(slot) if slot >= 0 => current_slot >= slot as u64,
-            _ => false,
-        }
-    }
-
     /// Haskell `UseBootstrapPeers`: a null or absent `bootstrapPeers` is
     /// `DontUseBootstrapPeers`; any list, the empty list included, is
     /// `UseBootstrapPeers` (cardano-diffusion 1.4.1.0
@@ -563,31 +555,6 @@ mod tests {
         };
         assert_eq!(group2.effective_hot_valency(), 2);
         assert_eq!(group2.effective_warm_valency(), 3); // hot + 1
-    }
-
-    #[test]
-    fn test_ledger_peers_enabled() {
-        let topo = Topology {
-            use_ledger_after_slot: Some(100),
-            ..Topology::default()
-        };
-        assert!(!topo.ledger_peers_enabled(50));
-        assert!(topo.ledger_peers_enabled(100));
-        assert!(topo.ledger_peers_enabled(200));
-
-        // Negative value disables
-        let topo2 = Topology {
-            use_ledger_after_slot: Some(-1),
-            ..Topology::default()
-        };
-        assert!(!topo2.ledger_peers_enabled(1000000));
-
-        // None disables
-        let topo3 = Topology {
-            use_ledger_after_slot: None,
-            ..Topology::default()
-        };
-        assert!(!topo3.ledger_peers_enabled(1000000));
     }
 
     #[test]

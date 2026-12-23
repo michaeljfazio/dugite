@@ -1,4 +1,4 @@
-//! Where big ledger peers come from, as cardano-node 11.2.4 decides it.
+//! Where ledger peers come from, as cardano-node 11.2.4 decides it.
 //!
 //! Everything here mirrors ouroboros-network 2.1.1.0 / cardano-diffusion
 //! 1.4.1.0 (revision f4bf3dd066553e48695800a4df0c5b0870060400, the pins of
@@ -34,55 +34,13 @@ use dugite_network::peer::discovery::{DnsResolver, SrvRecord};
 use dugite_primitives::transaction::Relay;
 use num_bigint::BigInt;
 use num_rational::BigRational;
-use num_traits::{One, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 use rand::{Rng, RngCore};
 
 mod big_pool_count;
+mod use_ledger_peers;
 pub use big_pool_count::big_ledger_pool_count;
-
-// ── Configuration: useLedgerAfterSlot ────────────────────────────────────────
-
-/// The topology's `useLedgerAfterSlot`, decoded as cardano-node does
-/// (ON `orphan-instances/Ouroboros/Network/OrphanInstances.hs` L250-257):
-/// a positive slot is `After slot`, `0` is `Always`, a negative value is
-/// `DontUseLedgerPeers`, and an absent key is `DontUseLedgerPeers` (L215).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UseLedgerPeers {
-    /// `DontUseLedgerPeers`.
-    Dont,
-    /// `UseLedgerPeers Always`.
-    Always,
-    /// `UseLedgerPeers (After slot)`.
-    After(u64),
-}
-
-impl UseLedgerPeers {
-    /// Decode the topology value.
-    pub fn from_topology(use_ledger_after_slot: Option<i64>) -> Self {
-        match use_ledger_after_slot {
-            None => UseLedgerPeers::Dont,
-            Some(s) if s < 0 => UseLedgerPeers::Dont,
-            Some(0) => UseLedgerPeers::Always,
-            Some(s) => UseLedgerPeers::After(s as u64),
-        }
-    }
-
-    /// `isLedgerPeersEnabled`.
-    pub fn is_enabled(self) -> bool {
-        !matches!(self, UseLedgerPeers::Dont)
-    }
-
-    /// `getLedgerPeers`' gate (ON `LedgerPeers.hs` L97-113): `Always`
-    /// regardless of the slot, `After slot` once the immutable tip is AT a
-    /// slot `>= slot`. Origin never passes an `After` gate.
-    pub fn ledger_peers_available(self, immutable_tip_slot: Option<u64>) -> bool {
-        match (self, immutable_tip_slot) {
-            (UseLedgerPeers::Always, _) => true,
-            (UseLedgerPeers::After(after), Some(cur)) => cur >= after,
-            _ => false,
-        }
-    }
-}
+pub use use_ledger_peers::UseLedgerPeers;
 
 // ── Relay access points ──────────────────────────────────────────────────────
 
@@ -691,17 +649,25 @@ pub fn check_peer_snapshot(
 
 // ── The source maps ──────────────────────────────────────────────────────────
 
-/// The big-ledger-peer map: accumulated stake -> relays. Built like
-/// `Map.fromAscList` (a later entry with an equal key wins).
+/// Which ledger peers a request is for (`LedgerPeersKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LedgerPeersKind {
+    /// Any pool's, by the square root of its stake.
+    All,
+    /// A big pool's, by its stake.
+    Big,
+}
+
+/// Accumulated stake -> relays. The one of the big ledger peers is built like
+/// `Map.fromAscList` (a later entry with an equal key wins), the one of all is
+/// [`all_map`].
 pub type BigPeerMap = BTreeMap<BigRational, Vec<RelayAccessPoint>>;
 
-/// The two maps `ledgerPeersThread` keeps, reduced to what big-ledger-peer
-/// requests read: whether the all-ledger-peers map is empty (`pickPeers`
-/// returns nothing when it is) and the big-ledger-peer map.
+/// The two maps `ledgerPeersThread` keeps.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceMaps {
-    /// Whether the all-ledger-peers map has an entry.
-    pub all_peers_nonempty: bool,
+    /// `peerMap`: every pool.
+    pub all: BigPeerMap,
     /// `bigPeerMap`.
     pub big: BigPeerMap,
     /// `cachedSlot`: the snapshot slot the maps were built from, if any.
@@ -722,6 +688,31 @@ fn big_map(pools: impl IntoIterator<Item = BigPool>) -> BigPeerMap {
         m.insert(p.accumulated, p.relays);
     }
     m
+}
+
+/// `accPoolStake` (ON `LedgerPeers.hs` L110-129) with `recomputeRelativeStake
+/// SingAllLedgerPeers` (`LedgerPeers/Utils.hs` L62-89): each pool weighs the square
+/// root of its stake, as a double. The stakes may be in any unit, as only their
+/// ratios count. Of two equal keys the first pool's stays, so a pool with no stake is
+/// not picked. If no pool has any, cardano-node divides by zero; the map is empty
+/// here.
+fn all_map(pools: impl Iterator<Item = (f64, Vec<RelayAccessPoint>)>) -> BigPeerMap {
+    let mut total = BigRational::zero();
+    let mut accumulated = Vec::new();
+    for (stake, relays) in pools {
+        let Some(weight) = BigRational::from_float(stake.sqrt()) else {
+            continue;
+        };
+        total += weight;
+        accumulated.push((total.clone(), relays));
+    }
+    let mut map = BigPeerMap::new();
+    if !total.is_zero() {
+        for (stake, relays) in accumulated {
+            map.entry(stake / &total).or_insert(relays);
+        }
+    }
+    map
 }
 
 /// `stakeMapWithSlotOverSource` (ON `LedgerPeers.hs` L403-445):
@@ -754,7 +745,12 @@ pub fn stake_map_over_source(
                 }
                 return (
                     SourceMaps {
-                        all_peers_nonempty: !snapshot.pools.is_empty(),
+                        all: all_map(
+                            snapshot
+                                .pools
+                                .iter()
+                                .map(|p| (p.relative.to_f64().unwrap_or(0.0), p.relays.clone())),
+                        ),
                         big: big_map(snapshot.pools.iter().cloned()),
                         cached_slot: Some(snapshot_slot),
                     },
@@ -767,7 +763,7 @@ pub fn stake_map_over_source(
         let pools = ledger();
         return (
             SourceMaps {
-                all_peers_nonempty: !pools.is_empty(),
+                all: all_map(pools.iter().map(|p| (p.stake as f64, p.relays.clone()))),
                 big: big_map(accumulate_big_ledger_stake(&pools)),
                 cached_slot: None,
             },
@@ -777,25 +773,29 @@ pub fn stake_map_over_source(
     (SourceMaps::default(), Source::None)
 }
 
-/// `pickPeers` for big ledger peers (ON `LedgerPeers.hs` L169-193): `n` draws
-/// WITH replacement, each `x = r / maxBound @Word64 * 0.9` for a uniform
-/// `r`, the pool at `Map.lookupGE x`, then one of its relays uniformly. No
-/// picks when the all-ledger-peers map is empty.
-pub fn pick_big_ledger_peers(
+/// `pickPeers` (ON `LedgerPeers.hs` L158-211): `n` draws WITH replacement, each
+/// `x = r / maxBound @Word64` for a uniform `r`, times 0.9 for big ledger peers, the
+/// pool at `Map.lookupGE x`, then one of its relays uniformly. No picks when the
+/// all-ledger-peers map is empty.
+pub fn pick_ledger_peers(
     rng: &mut impl RngCore,
     maps: &SourceMaps,
+    kind: LedgerPeersKind,
     n: usize,
 ) -> Vec<RelayAccessPoint> {
-    if !maps.all_peers_nonempty {
+    if maps.all.is_empty() {
         return Vec::new();
     }
-    let quota = big_ledger_peer_quota();
+    let (map, quota) = match kind {
+        LedgerPeersKind::All => (&maps.all, BigRational::one()),
+        LedgerPeersKind::Big => (&maps.big, big_ledger_peer_quota()),
+    };
     let max = BigInt::from(u64::MAX);
     let mut picked = Vec::with_capacity(n);
     for _ in 0..n {
         let r: u64 = rng.next_u64();
         let x = BigRational::new(BigInt::from(r), max.clone()) * &quota;
-        if let Some((_, relays)) = maps.big.range(x..).next() {
+        if let Some((_, relays)) = map.range(x..).next() {
             let ix = rng.random_range(0..relays.len());
             picked.push(relays[ix].clone());
         }
@@ -1114,8 +1114,7 @@ impl PeerSnapshotCheck {
     }
 }
 
-/// `ledgerPeersThread`'s state and its handling of one big-ledger-peer
-/// request (ON `LedgerPeers.hs` L225-357).
+/// `ledgerPeersThread`'s state and its handling of one request (ON `LedgerPeers.hs` L225-357).
 pub struct LedgerPeersWorker {
     use_ledger_peers: UseLedgerPeers,
     snapshot: Option<PeerSnapshot>,
@@ -1188,7 +1187,7 @@ impl LedgerPeersWorker {
     }
 
     fn life_time(&self) -> Duration {
-        if !self.maps.all_peers_nonempty && self.use_ledger_peers.is_enabled() {
+        if self.maps.all.is_empty() && self.use_ledger_peers.is_enabled() {
             SHORT_PEER_LIST_LIFE_TIME
         } else {
             LONG_PEER_LIST_LIFE_TIME
@@ -1219,28 +1218,33 @@ impl LedgerPeersWorker {
         self.built_at = Some(now);
     }
 
-    /// Answer a request for `n` big ledger peers: `None` when both maps are
+    /// Answer a request for `n` ledger peers: `None` when both maps are
     /// empty (the governor then gets public roots instead), else the picked
     /// addresses, domains resolved and one address kept per domain, with the
     /// TTL of [`LEDGER_PEERS_TTL`].
     pub async fn request(
         &mut self,
         now: Instant,
+        kind: LedgerPeersKind,
         n: usize,
         ledger: &dyn ImmutableLedger,
     ) -> Option<(BTreeSet<SocketAddr>, Duration)> {
         self.refresh(now, ledger);
-        self.answer(n).await
+        self.answer(kind, n).await
     }
 
     /// The answer from the current maps (call [`Self::refresh`] first). The
     /// split lets a caller hold its ledger lock only for the refresh, not
     /// across DNS.
-    pub async fn answer(&mut self, n: usize) -> Option<(BTreeSet<SocketAddr>, Duration)> {
-        if !self.maps.all_peers_nonempty && self.maps.big.is_empty() {
+    pub async fn answer(
+        &mut self,
+        kind: LedgerPeersKind,
+        n: usize,
+    ) -> Option<(BTreeSet<SocketAddr>, Duration)> {
+        if self.maps.all.is_empty() && self.maps.big.is_empty() {
             return None;
         }
-        let picked = pick_big_ledger_peers(&mut self.rng, &self.maps, n);
+        let picked = pick_ledger_peers(&mut self.rng, &self.maps, kind, n);
         let mut addrs: BTreeSet<SocketAddr> = BTreeSet::new();
         let mut domains = Vec::new();
         for p in picked {
