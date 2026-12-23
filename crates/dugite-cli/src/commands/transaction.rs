@@ -50,8 +50,7 @@ struct BuildArgs {
     ///
     /// When omitted and `--socket-path` is set the fee is computed
     /// automatically from protocol parameters (auto-balance mode).
-    /// When omitted without `--socket-path` a default of 200 000 lovelace
-    /// is used (offline / build-raw compatible behaviour).
+    /// Without `--socket-path` it is required.
     #[arg(long, value_parser = whole_number)]
     fee: Option<u64>,
     /// Time-to-live (slot number)
@@ -2019,7 +2018,10 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         let (min_fee_a, min_fee_b, coins_per_utxo_byte) = extract_fee_params(&params_json)?;
 
         // Sum the explicit outputs (lovelace only — for fee arithmetic).
-        let total_explicit_outputs: u64 = outputs.iter().map(|o| o.lovelace).sum();
+        let total_explicit_outputs = outputs
+            .iter()
+            .try_fold(0u64, |sum, output| sum.checked_add(output.lovelace))
+            .context("the amounts of the outputs are too large")?;
 
         // Build the output token map: aggregate tokens across all explicit
         // outputs so we can compute token change = input_tokens - output_tokens.
@@ -2027,7 +2029,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
         for output in &outputs {
             for (policy_hex, asset_name_hex, qty) in &output.tokens {
                 let policy_bytes = hex::decode(policy_hex)?;
-                let asset_bytes = hex::decode(asset_name_hex).unwrap_or_default();
+                let asset_bytes = hex::decode(asset_name_hex)?;
                 let entry = output_tokens
                     .entry((policy_bytes, asset_bytes))
                     .or_insert(0);
@@ -2127,8 +2129,7 @@ async fn cmd_build(args: BuildArgs, raw: bool) -> Result<()> {
 
         fee_final
     } else {
-        // Offline / build-raw fallback: use the cardano-cli default of 200 000.
-        200_000u64
+        bail!("--fee is required, but for `build` with --socket-path, which calculates the fee")
     };
 
     // ── Build the final tx body ─────────────────────────────────────────────

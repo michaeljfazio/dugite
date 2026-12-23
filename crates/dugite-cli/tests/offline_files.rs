@@ -144,3 +144,21 @@ fn vrf_and_kes_keys_have_the_form_of_cardano_cli() {
         }
     }
 }
+
+#[test]
+fn build_raw_needs_the_fee() {
+    let dir = tempfile::tempdir().unwrap();
+    let tx_in = format!("{}#0", "33".repeat(32));
+    let args = [
+        "transaction",
+        "build-raw",
+        "--tx-in",
+        &tx_in,
+        "--out-file",
+        "OUT",
+    ];
+    assert_eq!(run(dir.path(), &args), None);
+    assert!(!dir.path().join("OUT").exists());
+    let with_fee = [&args[..], &["--fee", "0"]].concat();
+    assert!(run(dir.path(), &with_fee).is_some());
+}
