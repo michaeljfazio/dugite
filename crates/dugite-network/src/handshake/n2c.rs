@@ -45,6 +45,19 @@ pub struct N2CVersionData {
     pub query: bool,
 }
 
+/// Haskell's `show` of the `NodeToClientVersionData` (ouroboros-network f4bf3dd066
+/// `Cardano/Network/NodeToClient/Version.hs` L116-120), which cardano-node puts in its refusals.
+impl std::fmt::Display for N2CVersionData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "NodeToClientVersionData {{networkMagic = NetworkMagic {}, query = {}}}",
+            self.network_magic,
+            if self.query { "True" } else { "False" },
+        )
+    }
+}
+
 impl N2CVersionData {
     /// Create version data for a standard (non-query) N2C connection.
     pub fn new(network_magic: u64) -> Self {

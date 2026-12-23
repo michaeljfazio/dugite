@@ -41,6 +41,31 @@ pub struct N2NVersionData {
     pub query: bool,
 }
 
+/// Haskell's `show` of the `NodeToNodeVersionData` (ouroboros-network f4bf3dd066
+/// `Cardano/Network/NodeToNode/Version.hs` L117-124), which cardano-node puts in its refusals.
+/// `perasSupport` is `PerasUnsupported` in every version before 16.
+impl std::fmt::Display for N2NVersionData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "NodeToNodeVersionData {{networkMagic = NetworkMagic {}, diffusionMode = {}, \
+             peerSharing = {}, query = {}, perasSupport = PerasUnsupported}}",
+            self.network_magic,
+            if self.initiator_only {
+                "InitiatorOnlyDiffusionMode"
+            } else {
+                "InitiatorAndResponderDiffusionMode"
+            },
+            if self.peer_sharing {
+                "PeerSharingEnabled"
+            } else {
+                "PeerSharingDisabled"
+            },
+            if self.query { "True" } else { "False" },
+        )
+    }
+}
+
 impl N2NVersionData {
     /// Create version data for a full (non-query) node connection.
     ///
