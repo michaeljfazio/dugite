@@ -10221,6 +10221,10 @@ mod forecast_horizon_intake_tests {
             dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
         );
         ledger.shelley_transition_epoch = 0;
+        lc.ledger_view
+            .store(Arc::new(super::super::ledger_view::LedgerView::from_state(
+                &ledger,
+            )));
         if !states_known {
             // The full check refuses the first header for its size, which ends no
             // session yet, and does not follow the peer past it.
