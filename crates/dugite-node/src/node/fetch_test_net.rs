@@ -151,7 +151,8 @@ pub(super) fn chain(parent: Option<&TestBlock>, len: u64, by: Leader) -> Vec<Tes
 /// The node's side, and the remote's responder ends.
 pub(super) struct Net {
     lc: ConnectionLifecycleManager,
-    pub(super) failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
+    /// Nobody reads the reports; the channel stays open.
+    _failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
     pm: NodePeerManager,
     conns: Vec<PeerConnection>,
     _db: tempfile::TempDir,
@@ -230,7 +231,7 @@ impl Net {
             chainsync: conn.chainsync_server_channel.take().unwrap(),
             blockfetch: conn.blockfetch_server_channel.take().unwrap(),
             lc,
-            failures,
+            _failures: failures,
             pm,
             conns: vec![conn],
             _db: dir,
@@ -279,6 +280,14 @@ impl Net {
             .send(chainsync::encode_message(msg))
             .await
             .unwrap();
+    }
+
+    /// Sweep the connections as `Node::run` does. Whether the peer's connection
+    /// lives, and how many failures are counted for it.
+    pub(super) async fn peer(&mut self) -> (bool, u32) {
+        self.lc.cleanup_dead_connections(&mut self.pm).await;
+        let failures = self.pm.inner.get_peer(&self.addr).unwrap().failure_count;
+        (self.lc.has_connection(&self.addr), failures)
     }
 
     /// Wait until the node knows that the peer's chain ends with `head`.

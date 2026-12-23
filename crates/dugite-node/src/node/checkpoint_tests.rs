@@ -82,7 +82,10 @@ async fn a_peer_block_that_contradicts_a_checkpoint_is_rejected() {
     assert_eq!(h.chain_db_tip_point().await, point(a));
     assert!(h.is_marked_invalid(bad.hash()).await);
     let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(kind, PeerFailureKind::ProtocolFault);
+    assert_eq!(
+        kind,
+        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+    );
 
     h.deliver(&second).await;
     assert_eq!(

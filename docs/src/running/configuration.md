@@ -206,6 +206,7 @@ the upstream defaults.
 | `AcceptedConnectionsLimit.delay` | float | 5.0 | Maximum delay in seconds applied above the soft limit |
 | `PerIpRateLimitN2n` | integer | 5 | Maximum concurrent N2N inbound connections per source IP. `0` disables per-IP limiting (not recommended) |
 | `ProtocolIdleTimeout` | float | 5.0 | Seconds an inbound connection may go unused by its peer (no mini-protocol running) before it is closed |
+| `TimeWaitTimeout` | float | 60.0 | Seconds a peer demoted to cold is not dialled again after its connection is closed, unless it dials us first |
 | `MaxN2cConnections` | integer | 16 | Maximum concurrent N2C (Unix socket) connections |
 | `BlockFetchMaxRange` | integer | max | Maximum blocks pulled by a single BlockFetch `MsgRequestRange`. Clamped to `[64, 2000]` at use; omitted means the 2000-block network cap. The `DUGITE_BLOCKFETCH_MAX_RANGE` env var overrides this field |
 | `AllowNonPublicLedgerPeers` | bool | false | dugite only. Accept ledger and big ledger peers at non-public IPs (loopback, private, link-local, CGNAT), for devnets whose pools register private relays. Off by default as SSRF hardening; cardano-node has no such filter. A relay at the node's own address or on port 0 is refused either way. The node logs a warning at startup when it is on. Read at startup |
@@ -222,13 +223,12 @@ raises the peer targets is not compared again. See
 (`acceptedConnectionsHardLimit`, `acceptedConnectionsSoftLimit`,
 `acceptedConnectionsDelay`) as aliases.
 
-The following three keys are **parsed for cardano-node config-file compatibility
+The following two keys are **parsed for cardano-node config-file compatibility
 but not currently enforced**. Setting them changes nothing; they are reserved so
 that a cardano-node config drops in without a parse error.
 
 | Field | Type | Default | Why it is inert |
 |-------|------|---------|-----------------|
-| `TimeWaitTimeout` | float | 60.0 | Dugite relies on the OS TCP `TIME_WAIT` |
 | `EgressPollInterval` | float | 0.0 | The governor runs on a fixed, tuned 2 s tick |
 | `ChainSyncIdleTimeout` | float | none | Dugite randomises the timeout between Haskell's `minChainSyncTimeout` / `maxChainSyncTimeout` bounds; a fixed override would defeat that |
 

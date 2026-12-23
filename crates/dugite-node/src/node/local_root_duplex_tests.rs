@@ -9,7 +9,7 @@
 use super::connection_lifecycle::ConnectionLifecycleManager;
 use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
-use super::{bind_n2n_listener, charge_failed_connect, outbound_pairing_addr};
+use super::{accept_n2n, bind_n2n_listener, charge_failed_connect, outbound_pairing_addr};
 use crate::config::DiffusionMode;
 use dugite_network::peer::governor::{
     Governor, GovernorAction, GovernorConfig, LocalRootGroupTarget,
@@ -63,7 +63,7 @@ impl TestNode {
     /// Dial `to` and register the connection on both nodes.
     async fn dial(&mut self, to: &mut TestNode) {
         let accept = async {
-            let (stream, peer) = to.listener.accept().await.unwrap();
+            let (stream, peer) = accept_n2n(&to.listener).await.unwrap();
             let conn = PeerConnection::accept(stream, peer, MAGIC, false, false)
                 .await
                 .unwrap();
@@ -220,7 +220,7 @@ async fn a_redial_after_a_handshake_timeout_comes_from_the_listen_address() {
     let neighbour = TestNode::new();
     let dial = || PeerConnection::connect(neighbour.addr, MAGIC, false, false, None, Some(us.addr));
 
-    let (hung, silent) = tokio::join!(dial(), neighbour.listener.accept());
+    let (hung, silent) = tokio::join!(dial(), accept_n2n(&neighbour.listener));
     let (_silent, peer) = silent.unwrap();
     assert_eq!(peer, us.addr);
     assert!(hung.is_err(), "nobody answered the handshake");
@@ -228,7 +228,7 @@ async fn a_redial_after_a_handshake_timeout_comes_from_the_listen_address() {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     let accept = async {
-        let accepted = neighbour.listener.accept();
+        let accepted = accept_n2n(&neighbour.listener);
         let (stream, peer) = tokio::time::timeout(Duration::from_secs(5), accepted)
             .await
             .expect("the redial did not reach the neighbour")
@@ -278,7 +278,7 @@ async fn an_initiator_only_connection_does_not_bind_the_listen_address() {
     let neighbour = TestNode::new();
     for (initiator_only, bound) in [(true, false), (false, true)] {
         let accept = async {
-            let (stream, peer) = neighbour.listener.accept().await.unwrap();
+            let (stream, peer) = accept_n2n(&neighbour.listener).await.unwrap();
             let conn = PeerConnection::accept(stream, peer, MAGIC, false, false).await;
             (peer, conn)
         };
@@ -296,4 +296,59 @@ async fn an_initiator_only_connection_does_not_bind_the_listen_address() {
         out.unwrap();
         assert_eq!(peer == us.addr, bound, "initiator_only={initiator_only}");
     }
+}
+
+/// Every accepted socket resets on close: cardano-node sets `SO_LINGER` 0 on
+/// the listener (`Diffusion/Utils.hs` `withSockets` runs `configureSocket`),
+/// and on Linux an accepted socket inherits it.
+#[tokio::test]
+async fn an_accepted_socket_resets_on_close() {
+    let us = TestNode::new();
+    let (_dialled, accepted) = tokio::join!(
+        tokio::net::TcpStream::connect(us.addr),
+        accept_n2n(&us.listener)
+    );
+    let (stream, _) = accepted.unwrap();
+    assert_eq!(
+        socket2::SockRef::from(&stream).linger().unwrap(),
+        Some(Duration::ZERO)
+    );
+}
+
+/// A root that dials us from its listen address and never starts the
+/// handshake does not block our own dial to it once we give up on it.
+///
+/// Like the test above for our own dial, this can pass on a default Linux
+/// without the fix; `an_accepted_socket_resets_on_close` is the guard there.
+#[tokio::test]
+async fn a_root_that_went_silent_can_be_dialled_at_once() {
+    let us = TestNode::new();
+    let neighbour = TestNode::new();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.set_reuseport(true).unwrap();
+    socket.bind(neighbour.addr).unwrap();
+    let (_silent, accepted) = tokio::join!(socket.connect(us.addr), accept_n2n(&us.listener));
+    let (stream, peer) = accepted.unwrap();
+    assert_eq!(peer, neighbour.addr);
+    let timed_out = PeerConnection::accept(stream, peer, MAGIC, false, false).await;
+    assert!(timed_out.is_err(), "nobody started the handshake");
+    // Let the aborted mux task drop the socket.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let accept = async {
+        let accepted = accept_n2n(&neighbour.listener);
+        let (stream, peer) = tokio::time::timeout(Duration::from_secs(5), accepted)
+            .await
+            .expect("our dial did not reach the root")
+            .unwrap();
+        let conn = PeerConnection::accept(stream, peer, MAGIC, false, false).await;
+        (peer, conn)
+    };
+    let dial = PeerConnection::connect(neighbour.addr, MAGIC, false, false, None, Some(us.addr));
+    let ((), (peer, _conn)) = tokio::join!(
+        async { dial.await.map(drop).expect("a dial at once") },
+        accept
+    );
+    assert_eq!(peer, us.addr);
 }

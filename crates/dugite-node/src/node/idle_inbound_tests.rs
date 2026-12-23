@@ -26,8 +26,8 @@ use super::networking::{LocalRootGroupInfo, NodePeerManager, PeerManagerConfig};
 use super::peer_connection::{PeerConnection, ServerProtocolOutcome, ServerProtocolTaskFn};
 use crate::config::{AcceptedConnectionsLimit, NodeConfig};
 
-const PING: [u8; 3] = [0x82, 0x00, 0x07];
-const PONG: [u8; 3] = [0x82, 0x01, 0x07];
+pub(super) const PING: [u8; 3] = [0x82, 0x00, 0x07];
+pub(super) const PONG: [u8; 3] = [0x82, 0x01, 0x07];
 const KEEPALIVE_DONE: [u8; 2] = [0x81, 0x02];
 const REQUEST_NEXT: [u8; 2] = [0x81, 0x00];
 const AWAIT_REPLY: [u8; 2] = [0x81, 0x01];
@@ -70,7 +70,7 @@ where
 }
 
 /// Connect to the node, waiting for its listener to come up.
-async fn connect(addr: SocketAddr, magic: u64, initiator_only: bool) -> PeerConnection {
+pub(super) async fn connect(addr: SocketAddr, magic: u64, initiator_only: bool) -> PeerConnection {
     let start = Instant::now();
     loop {
         match PeerConnection::connect(addr, magic, initiator_only, false, None, None).await {
@@ -93,7 +93,7 @@ async fn open_for(conn: &PeerConnection, limit: Duration) -> Option<Duration> {
     None
 }
 
-async fn recv(channel: &mut MuxChannel) -> Vec<u8> {
+pub(super) async fn recv(channel: &mut MuxChannel) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(20), channel.recv())
         .await
         .expect("an answer in time")
@@ -322,7 +322,7 @@ fn parked() -> ServerProtocolTaskFn {
 
 /// Seconds of test clock until the remote end sees the connection closed, up
 /// to `limit`. The clock is paused, the sockets are real.
-async fn closed_after(remote: &PeerConnection, limit: u64) -> Option<u64> {
+pub(super) async fn closed_after(remote: &PeerConnection, limit: u64) -> Option<u64> {
     for secs in 0..=limit {
         if !remote.is_alive() {
             return Some(secs);

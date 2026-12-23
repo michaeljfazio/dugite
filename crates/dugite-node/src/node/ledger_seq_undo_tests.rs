@@ -38,7 +38,10 @@ async fn assert_seq_usable(h: &Harness) {
 
 fn assert_peer_reported_once(h: &mut Harness) {
     let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!(kind, PeerFailureKind::ProtocolFault);
+    assert_eq!(
+        kind,
+        PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+    );
     assert!(h.peer_rx.try_recv().is_err(), "reported exactly once");
 }
 

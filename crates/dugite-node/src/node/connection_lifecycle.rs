@@ -728,33 +728,18 @@ pub(crate) fn should_rotate_unproductive_dynamo(
     }
 }
 
-/// Why a protocol task reported a peer to `peer_failure_tx` (#751).
+/// What a report on `peer_failure_tx` says about a peer.
 ///
-/// `ProtocolFault` is a PROVABLE protocol violation (mis-declared block
-/// sizes, undecodable blocks, agency/state violations): Haskell parity is
-/// a thrown exception that tears the whole bearer down, so the handler
-/// additionally runs full lifecycle demotion (`demote_to_cold`). Without
-/// the teardown the convicted peer keeps a hot connection with a dead
-/// BlockFetch worker, and its in-flight flood survives as a silent
-/// bandwidth sink (the dropped mux channel discards frames without
-/// closing TCP).
-///
-/// `Slow` is a performance failure (fetch/keepalive timeout, send
-/// failure): reputation/backoff PLUS connection teardown. Teardown was
-/// added (#sync-eval) after a `Slow` burst was found to collapse the peer
-/// set permanently: leaving the mux alive kept the peer in
-/// `lifecycle.connections`, so the governor's `has_connection` reconnect
-/// gate blocked re-promotion forever (the connection never died on its own
-/// because keepalive kept succeeding — the peer was fine, our ledger was the
-/// laggard). Tearing down lets the governor reconnect on the normal
-/// Cold→Warm schedule after the backoff `peer_failed()` applies. This now
-/// matches Haskell (which kills the bearer on timeouts and reconnects).
+/// A client whose protocol failed sends none: it returns
+/// `ClientProtocolOutcome::Failed`, which closes its own connection, and
+/// `connection_died` counts the failure once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerFailureKind {
-    /// Provable protocol violation — reputation + connection teardown.
-    ProtocolFault,
-    /// Timeout / transport failure — reputation only.
-    Slow,
+    /// Block apply found that the peer served a bad block on this connection: a
+    /// failure, and the peer's connections are closed. Nothing is done if that
+    /// connection is gone: its end was accounted for, and the peer may have
+    /// connected again.
+    ProtocolFault(ConnectionNumber),
     /// No failure: our ChainSync client ended cleanly. An expected outcome on
     /// public networks (stale or wrong-chain relays). The peer goes hot -> warm
     /// and keeps its connection.
@@ -774,10 +759,10 @@ use dugite_network::{TxIdAndSize, TxSource};
 use dugite_primitives::block::Block;
 use dugite_storage::ChainDB;
 
-use super::networking::{ConnectionDirection, NodePeerManager, PEER_FAILURE_COLLAPSE_WINDOW};
+use super::networking::{ConnectionDirection, NodePeerManager};
 use super::peer_connection::{
-    PeerConnection, PeerConnectionDirection, PeerConnectionError, ProtocolTaskFn,
-    ServerProtocolOutcome, ServerProtocolTaskFn,
+    catch_panic, ClientProtocolOutcome, ConnectionNumber, PeerConnection, PeerConnectionDirection,
+    PeerConnectionError, ProtocolTaskFn, ServerProtocolOutcome, ServerProtocolTaskFn,
 };
 use super::plausible_candidate::{is_plausible, LastVerdict};
 use super::serve::ChainDBBlockProvider;
@@ -1287,6 +1272,8 @@ where
 pub struct FetchedBlock {
     /// Address of the peer that served this block.
     pub peer: SocketAddr,
+    /// The connection it came on.
+    pub(crate) connection: ConnectionNumber,
     /// The fully deserialized block.
     pub block: Block,
     /// Tip slot reported by the peer at the time of fetch.
@@ -1332,6 +1319,24 @@ impl std::fmt::Display for ConnectError {
 /// channel. `Ok` carries the ready `PeerConnection` and measured handshake RTT;
 /// `Err` carries the peer address and the failure reason (see [`ConnectError`]).
 pub type ConnectResult = Result<(SocketAddr, PeerConnection, f64), (SocketAddr, ConnectError)>;
+
+/// Run a dial and send its result. The run loop does not dial an address again
+/// while a dial to it is under way, so a result always comes, after a panic too.
+async fn report_dial(
+    addr: SocketAddr,
+    dial: impl Future<Output = Result<(PeerConnection, f64), String>>,
+    tx: mpsc::Sender<ConnectResult>,
+) {
+    let dialled = catch_panic(addr, "dial", dial)
+        .await
+        .unwrap_or_else(|| Err("an error of this node".into()));
+    let result = match dialled {
+        Ok((conn, rtt_ms)) => Ok((addr, conn, rtt_ms)),
+        Err(e) => Err((addr, ConnectError::Io(e))),
+    };
+    // Ignore send errors — the main loop may have shut down.
+    let _ = tx.send(result).await;
+}
 
 // ─── Lifecycle Manager ──────────────────────────────────────────────────────
 
@@ -1394,6 +1399,8 @@ struct CleanEnd {
     result: Arc<std::sync::OnceLock<ChainSyncClientResult>>,
     /// Asked for by the governor: no failure is counted if it does not work.
     by_governor: bool,
+    /// Their connection ended, and the peer has another one.
+    died: bool,
     /// When `settle_clean_ends` first saw `stop`.
     since: Option<tokio::time::Instant>,
 }
@@ -1414,15 +1421,54 @@ impl CleanEnd {
     /// governor asked it to. One that got to `ForkTooDeep` or another end of its
     /// own while the governor's demotion was under way keeps its delay: the next
     /// promotion would end the same way.
+    ///
+    /// When their connection died, for whatever reason, the delay is at least that
+    /// of an error, so that a peer with another connection cannot cause the next
+    /// error at once: `epErrorDelay` for each protocol that `Errored`, and the
+    /// largest delay counts (`PeerStateActions.hs` L921-934). A demotion by the
+    /// governor that fails has none (`Governor/ActivePeers.hs`
+    /// `jobDemoteActivePeer`).
     fn repromote_delay(&self) -> Option<Duration> {
-        let result = *self.result.get()?;
-        if self.by_governor && result == ChainSyncClientResult::AskedToTerminate {
-            return None;
-        }
+        let ended = self
+            .result
+            .get()
+            .filter(|&&r| !(self.by_governor && r == ChainSyncClientResult::AskedToTerminate))
+            .map(|r| r.repromote_delay());
+        let error = (self.died && !self.by_governor).then_some(REPROMOTE_ERROR_DELAY);
+        let delay = error.max(ended)?;
         let fuzz = rand::Rng::random_range(&mut rand::rng(), 0.1..10.0);
-        Some(result.repromote_delay() + Duration::from_secs_f64(fuzz))
+        Some(delay + Duration::from_secs_f64(fuzz))
     }
 }
+
+/// `repromoteErrorDelay` (ouroboros-network 2.1.1.0 `Diffusion/Policies.hs`
+/// L82).
+const REPROMOTE_ERROR_DELAY: Duration = Duration::from_secs(10);
+
+/// `defaultTimeWaitTimeout` (ouroboros-network 2.1.1.0
+/// `ConnectionManager/Core.hs` L274).
+const DEFAULT_TIME_WAIT: Duration = Duration::from_secs(60);
+
+/// A PeerSharing request slot, given back when the request that holds it is over,
+/// however it ends: the slots are shared by every peer. A request carries it
+/// through the queue, so one that no client takes gives it back too.
+struct InFlightSlot(Arc<std::sync::atomic::AtomicU32>);
+
+impl InFlightSlot {
+    fn claim(in_flight: &Arc<std::sync::atomic::AtomicU32>) -> Self {
+        in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self(Arc::clone(in_flight))
+    }
+}
+
+impl Drop for InFlightSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// How many peers to ask for, and the slot of the request.
+type ShareRequest = (u8, InFlightSlot);
 
 /// Manages per-peer connections and temperature transitions.
 ///
@@ -1586,9 +1632,6 @@ pub struct ConnectionLifecycleManager {
 
     /// Created with each run of the hot protocols, by `make_chainsync_task`.
     clean_ends: HashMap<SocketAddr, CleanEnd>,
-    /// Peers lost while the governor demoted them, and when. Their protocols may
-    /// report the same loss after it.
-    lost_in_demotion: HashMap<SocketAddr, std::time::Instant>,
     /// Sync-time trusted-only establishment clamp — CHOKEPOINT enforcement.
     ///
     /// `Some(set)` while the node requires bootstrap peers (Haskell
@@ -1613,16 +1656,14 @@ pub struct ConnectionLifecycleManager {
     /// Shared mempool for TxSubmission2 tx relay to peers.
     mempool: Arc<Mempool>,
 
-    /// Channel for protocol tasks to report peer failures (e.g. fetch timeout).
-    ///
-    /// When a BlockFetch task times out on a peer, it sends the peer address here
-    /// so the main run loop can call `peer_failed()` for reputation scoring and
-    /// exponential backoff. This provides faster failure detection than waiting
-    /// for the mux to die via `cleanup_dead_connections()`.
-    /// Carries the failure kind: `ProtocolFault` convictions additionally
-    /// tear the connection down (#751 / Haskell parity), `Slow` is
-    /// reputation-only.
+    /// The run loop's channel of reports about peers. The ChainSync client says
+    /// here that it ended cleanly. A client that failed sends nothing, see
+    /// [`PeerFailureKind`].
     peer_failure_tx: mpsc::Sender<(SocketAddr, PeerFailureKind)>,
+
+    /// Signalled when a registered connection's mux ends. See
+    /// [`Self::death_notice`].
+    death_notice: Arc<tokio::sync::Notify>,
 
     /// Channel for KeepAlive tasks to report per-pong RTT measurements.
     ///
@@ -1683,6 +1724,12 @@ pub struct ConnectionLifecycleManager {
     /// See [`Self::set_idle_timeout`].
     idle_timeout: Duration,
 
+    /// Connections being closed or held, by remote address; see `closing_to`.
+    closing: HashMap<SocketAddr, Vec<CancellationToken>>,
+
+    /// `TimeWaitTimeout`: how long a peer we demoted to cold is not dialled.
+    time_wait: Duration,
+
     /// Per-peer PeerSharing client request channels.
     ///
     /// Inserted when the PeerSharing client task starts (at warm promotion).
@@ -1693,7 +1740,7 @@ pub struct ConnectionLifecycleManager {
     /// Matches Haskell's `PeerSharingRegistry` /
     /// `PeerSharingController.requestQueue` pattern from
     /// `ouroboros-network/lib/Ouroboros/Network/PeerSharing.hs`.
-    peersharing_request_txs: HashMap<ConnectionId, mpsc::Sender<u8>>,
+    peersharing_request_txs: HashMap<ConnectionId, mpsc::Sender<ShareRequest>>,
 
     /// Global count of PeerSharing requests currently in-flight across ALL peers.
     ///
@@ -1763,7 +1810,7 @@ impl ConnectionLifecycleManager {
     /// * `active_slots_coeff` — Shelley genesis active slots coefficient (0.05 on mainnet/preview)
     /// * `metrics` — Prometheus metrics handle for recording peer latencies
     /// * `mempool` — Shared mempool for TxSubmission2 tx relay
-    /// * `peer_failure_tx` — Channel for protocol tasks to report peer failures
+    /// * `peer_failure_tx` — The run loop's channel of reports about peers
     /// * `keepalive_rtt_tx` — Channel for KeepAlive tasks to report per-pong RTT
     /// * `gsm_event_tx` — GSM event sender for ChainSync tasks
     /// * `block_provider` — Shared block provider for server protocols
@@ -1826,7 +1873,6 @@ impl ConnectionLifecycleManager {
             active_fetcher: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             active_fetch_peer: Arc::new(std::sync::Mutex::new(None)),
             clean_ends: HashMap::new(),
-            lost_in_demotion: HashMap::new(),
             sync_trusted_clamp: Arc::new(arc_swap::ArcSwap::from_pointee(None)),
             max_fetched_slot: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             blockfetch_max_range,
@@ -1838,6 +1884,7 @@ impl ConnectionLifecycleManager {
             metrics,
             mempool,
             peer_failure_tx,
+            death_notice: Arc::new(tokio::sync::Notify::new()),
             keepalive_rtt_tx,
             gsm_event_tx,
             peer_registry,
@@ -1850,10 +1897,22 @@ impl ConnectionLifecycleManager {
             peer_manager_for_servers,
             local_listen_addr: None,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            closing: HashMap::new(),
+            time_wait: DEFAULT_TIME_WAIT,
             tx_validator,
             peersharing_request_txs: HashMap::new(),
             peersharing_in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
+    }
+
+    /// Set `TimeWaitTimeout`; see `closing_to`.
+    pub fn set_time_wait(&mut self, time_wait: Duration) {
+        self.time_wait = time_wait;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn time_wait(&self) -> Duration {
+        self.time_wait
     }
 
     /// Set our N2N listen address used by outbound connections for
@@ -1973,6 +2032,12 @@ impl ConnectionLifecycleManager {
         let initiator_only =
             peer_manager.effective_diffusion_mode(&addr) == DiffusionMode::InitiatorOnly;
 
+        // Up to `time_wait`, with the peer manager locked by the caller. The run
+        // loop never comes here: it dials with `spawn_connect`.
+        for closed in self.closing_to(&addr) {
+            closed.cancelled().await;
+        }
+
         // Time the TCP connect + handshake for RTT measurement.
         let connect_start = std::time::Instant::now();
 
@@ -2026,6 +2091,7 @@ impl ConnectionLifecycleManager {
             self.peersharing_request_txs.insert(cid, ps_tx);
         }
 
+        self.watch_connection(&conn);
         self.connections.insert(cid, conn);
         info!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "cold -> warm complete");
         Ok(())
@@ -2089,10 +2155,14 @@ impl ConnectionLifecycleManager {
         let connect_timeout = self.connect_timeout;
         let local_listen_addr = self.local_listen_addr;
         let metrics = Arc::clone(&self.metrics);
+        let closing = self.closing_to(&addr);
 
-        tokio::spawn(async move {
+        let dial = async move {
+            for closed in closing {
+                closed.cancelled().await;
+            }
             let start = std::time::Instant::now();
-            match PeerConnection::connect(
+            let conn = PeerConnection::connect(
                 addr,
                 network_magic,
                 initiator_only,
@@ -2101,18 +2171,12 @@ impl ConnectionLifecycleManager {
                 local_listen_addr,
             )
             .await
-            {
-                Ok(conn) => {
-                    let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    metrics.record_handshake_rtt(rtt_ms);
-                    // Ignore send errors — the main loop may have shut down.
-                    let _ = tx.send(Ok((addr, conn, rtt_ms))).await;
-                }
-                Err(e) => {
-                    let _ = tx.send(Err((addr, ConnectError::Io(e.to_string())))).await;
-                }
-            }
-        });
+            .map_err(|e| e.to_string())?;
+            let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
+            metrics.record_handshake_rtt(rtt_ms);
+            Ok((conn, rtt_ms))
+        };
+        tokio::spawn(report_dial(addr, dial, tx));
     }
 
     /// Register a peer that connected successfully in a background task as warm.
@@ -2163,7 +2227,7 @@ impl ConnectionLifecycleManager {
                     // not be inserted. Offload the shutdown (mirrors
                     // `demote_to_cold`'s `spawn_shutdown` pattern) rather
                     // than awaiting it inline here.
-                    Self::spawn_shutdown(vec![conn]);
+                    self.spawn_shutdown(vec![conn], Duration::ZERO);
                     return Err(LifecycleError::TrustedOnlyClamp(addr));
                 }
             }
@@ -2201,6 +2265,7 @@ impl ConnectionLifecycleManager {
             self.peersharing_request_txs.insert(cid, ps_tx);
         }
 
+        self.watch_connection(&conn);
         self.connections.insert(cid, conn);
         info!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "cold -> warm complete (background)");
         Ok(())
@@ -2294,7 +2359,7 @@ impl ConnectionLifecycleManager {
         // Create task closures BEFORE taking the mutable borrow on connections,
         // since the factory methods borrow `self` immutably.
         let chainsync_fn = self.make_chainsync_task(addr);
-        let blockfetch_fn = self.make_blockfetch_task(addr);
+        let blockfetch_fn = self.make_blockfetch_task(addr, self.connections[&cid].number());
         let txsubmission_fn = self.make_txsubmission_task(addr);
 
         let conn = self.connections.get_mut(&cid).unwrap();
@@ -2359,22 +2424,55 @@ impl ConnectionLifecycleManager {
     /// NOT await it inline (it would freeze the connection manager for an
     /// adversary-controlled duration); they remove the connections from the map
     /// synchronously and hand the owned values here instead.
-    fn spawn_shutdown(mut conns: Vec<PeerConnection>) {
-        if conns.is_empty() {
-            return;
-        }
-        tokio::spawn(async move {
-            for conn in &mut conns {
-                conn.shutdown().await;
-            }
+    ///
+    /// The next dial to the same remote waits until its connection is closed
+    /// and `hold` has passed; see [`Self::closing_to`].
+    fn spawn_shutdown(&mut self, conns: Vec<PeerConnection>, hold: Duration) {
+        self.closing.retain(|_, closing| {
+            closing.retain(|done| !done.is_cancelled());
+            !closing.is_empty()
         });
+        for mut conn in conns {
+            // A connection that had already failed is not held.
+            let hold = if conn.is_alive() {
+                hold
+            } else {
+                Duration::ZERO
+            };
+            let done = CancellationToken::new();
+            self.closing
+                .entry(conn.addr)
+                .or_default()
+                .push(done.clone());
+            tokio::spawn(async move {
+                // Dropped on a panic too.
+                let _done = done.drop_guard();
+                conn.shutdown().await;
+                drop(conn);
+                tokio::time::sleep(hold).await;
+            });
+        }
+    }
+
+    /// The connections to `addr` a dial has to wait for: they still hold the
+    /// address pair, or we demoted the peer less than `time_wait` ago.
+    ///
+    /// cardano-node (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs`):
+    /// `releaseOutboundConnection` leaves a connection in `TerminatingState`
+    /// (L2022), its cleanup closes the socket and then sleeps
+    /// `timeWaitTimeout` (L668), and `acquireOutboundConnection` retries in
+    /// that state (L1379). A connection that failed skips it (cleanup,
+    /// L604-640), and one the peer opens replaces it (L864).
+    fn closing_to(&self, addr: &SocketAddr) -> Vec<CancellationToken> {
+        self.closing.get(addr).cloned().unwrap_or_default()
     }
 
     /// Demote a warm peer to cold: stop all protocols, close connection.
     ///
     /// This is the Warm -> Cold transition from Haskell's `PeerStateActions`.
     /// Shuts down the entire connection (all protocol tasks + mux + TCP).
-    /// The `PeerConnection` is removed from the connections map.
+    /// The `PeerConnection` is removed from the connections map, and the peer
+    /// is not dialled again for `TimeWaitTimeout`.
     ///
     /// # Errors
     ///
@@ -2383,6 +2481,29 @@ impl ConnectionLifecycleManager {
         &mut self,
         addr: SocketAddr,
         peer_manager: &mut NodePeerManager,
+    ) -> Result<(), LifecycleError> {
+        self.close_peer(addr, peer_manager, self.time_wait).await
+    }
+
+    /// Close every connection to a peer that failed. As [`Self::demote_to_cold`],
+    /// but the next dial waits only for the close.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LifecycleError::NotConnected` if no connection exists.
+    pub async fn disconnect_failed(
+        &mut self,
+        addr: SocketAddr,
+        peer_manager: &mut NodePeerManager,
+    ) -> Result<(), LifecycleError> {
+        self.close_peer(addr, peer_manager, Duration::ZERO).await
+    }
+
+    async fn close_peer(
+        &mut self,
+        addr: SocketAddr,
+        peer_manager: &mut NodePeerManager,
+        hold: Duration,
     ) -> Result<(), LifecycleError> {
         // Cold transition closes EVERY connection to this remote — both
         // outbound and any duplex inbound. Matches Haskell's
@@ -2417,7 +2538,7 @@ impl ConnectionLifecycleManager {
                 closing.push(conn);
             }
         }
-        Self::spawn_shutdown(closing);
+        self.spawn_shutdown(closing, hold);
 
         // Clear candidate chain state.
         {
@@ -2451,6 +2572,7 @@ impl ConnectionLifecycleManager {
         peer_manager: &mut NodePeerManager,
     ) {
         match action {
+            // The run loop does not pass this one on: it dials in the background.
             GovernorAction::PromoteToWarm(addr) => {
                 if let Err(e) = self.promote_to_warm(addr, peer_manager).await {
                     warn!(%addr, error = %e, "failed to promote cold -> warm");
@@ -2508,7 +2630,7 @@ impl ConnectionLifecycleManager {
                         closing.push(conn);
                     }
                 }
-                Self::spawn_shutdown(closing);
+                self.spawn_shutdown(closing, Duration::ZERO);
                 self.clean_ends.remove(&addr);
                 peer_manager.inner.remove_peer(&addr);
             }
@@ -2560,40 +2682,43 @@ impl ConnectionLifecycleManager {
                 }
             } else if let Some(conn) = self.take_connection(&cid) {
                 // The peer has another connection, and stays.
-                Self::spawn_shutdown(vec![conn]);
+                self.spawn_shutdown(vec![conn], self.time_wait);
             }
         }
     }
 
-    /// A protocol task's report about its peer.
+    /// A report about a peer, see [`PeerFailureKind`].
     ///
-    /// `Ended` is no failure: see [`Self::settle_clean_ends`]. Any other
-    /// is recorded and closes the peer's connections, for a `Slow` failure too,
-    /// not just a `ProtocolFault`. While a connection stays in the map,
-    /// `has_connection` keeps the governor from dialling the peer again, even
-    /// after its backoff.
+    /// `Ended` is no failure: see [`Self::settle_clean_ends`]. A `ProtocolFault`
+    /// is recorded and closes the peer's connections, if the one that it is about
+    /// is still there.
     pub(crate) async fn peer_reported(
         &mut self,
         addr: SocketAddr,
         kind: PeerFailureKind,
         peer_manager: &mut NodePeerManager,
     ) {
-        if matches!(kind, PeerFailureKind::Ended(_)) {
+        let PeerFailureKind::ProtocolFault(number) = kind else {
             self.settle_clean_ends(peer_manager).await;
             return;
-        }
-        if !self.has_connection(&addr) && self.was_lost_in_demotion(&addr) {
-            debug!(%addr, ?kind, "another report of the loss during a demotion");
+        };
+        let connected = self
+            .connections
+            .iter()
+            .any(|(cid, conn)| cid.remote == addr && conn.number() == number);
+        if !connected {
+            debug!(%addr, "a report of a bad block from a connection that is gone");
             return;
         }
-        warn!(%addr, ?kind, "peer reported as failed by protocol task");
+        warn!(%addr, ?kind, "peer reported for a bad block");
         let by_governor = self.clean_ends.get(&addr).is_some_and(|e| e.by_governor);
         self.end_peer(addr, by_governor, peer_manager).await;
     }
 
     /// Close the connections of a peer whose protocols failed: a failure of the
     /// peer, unless it came while the governor demoted it
-    /// (`Governor/ActivePeers.hs`, `jobDemoteActivePeer`).
+    /// (`Governor/ActivePeers.hs`, `jobDemoteActivePeer`: its handler counts none,
+    /// whatever failed, an invalid block among it).
     async fn end_peer(
         &mut self,
         addr: SocketAddr,
@@ -2604,29 +2729,15 @@ impl ConnectionLifecycleManager {
             self.fail_peer(addr, peer_manager).await;
             return;
         }
-        self.note_lost_in_demotion(addr);
         if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
             debug!(%addr, error = %e, "closing after a failed demotion");
         }
     }
 
-    fn note_lost_in_demotion(&mut self, addr: SocketAddr) {
-        self.lost_in_demotion
-            .retain(|_, at| at.elapsed() < PEER_FAILURE_COLLAPSE_WINDOW);
-        self.lost_in_demotion
-            .insert(addr, std::time::Instant::now());
-    }
-
-    fn was_lost_in_demotion(&self, addr: &SocketAddr) -> bool {
-        self.lost_in_demotion
-            .get(addr)
-            .is_some_and(|at| at.elapsed() < PEER_FAILURE_COLLAPSE_WINDOW)
-    }
-
     /// Record a failure and close the peer's connections.
     async fn fail_peer(&mut self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
         peer_manager.peer_failed(&addr);
-        if let Err(e) = self.demote_to_cold(addr, peer_manager).await {
+        if let Err(e) = self.disconnect_failed(addr, peer_manager).await {
             // Not connected any more — bookkeeping only.
             debug!(%addr, error = %e, "peer-failure teardown: no live connection");
         }
@@ -2695,13 +2806,34 @@ impl ConnectionLifecycleManager {
         }
     }
 
+    /// Raise [`Self::death_notice`] when `conn`'s mux ends.
+    ///
+    /// A teardown we chose raises it as well, and changes nothing: those
+    /// connections have left the map before their mux is stopped.
+    fn watch_connection(&self, conn: &PeerConnection) {
+        let mux_ended = conn.mux_ended();
+        let death_notice = Arc::clone(&self.death_notice);
+        tokio::spawn(async move {
+            mux_ended.cancelled().await;
+            death_notice.notify_one();
+        });
+    }
+
+    /// Signalled as soon as a registered connection's mux ends, whatever ended
+    /// it: the run loop then calls [`Self::cleanup_dead_connections`] at once
+    /// instead of at its next sweep.
+    pub fn death_notice(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.death_notice)
+    }
+
     /// Remove dead connections whose mux has terminated.
     ///
     /// Checks `is_alive()` on every connection and removes any that have died
     /// (mux task completed due to TCP close, error, etc.). Updates the peer
     /// manager to reflect the disconnection and clears candidate chain state.
     ///
-    /// Should be called periodically from the connection manager loop.
+    /// The run loop calls it when [`Self::death_notice`] is raised, and on
+    /// its periodic sweep.
     ///
     /// # Failure accounting (#908)
     ///
@@ -2713,8 +2845,7 @@ impl ConnectionLifecycleManager {
     ///
     /// A death while the governor demotes the peer counts no failure, like any
     /// other failure of that demotion (see `end_peer`). Any other death must apply
-    /// the same `peer_failed()` accounting as a protocol-task failure report —
-    /// exponential backoff via
+    /// the `peer_failed()` accounting — exponential backoff via
     /// `next_connect_after` plus the `MAX_COLD_PEER_FAILURES` forget policy.
     /// Previously this path called only `peer_disconnected()`, which drops the
     /// peer straight to Cold with **no** backoff, so `eligible_cold` re-offered
@@ -2723,9 +2854,10 @@ impl ConnectionLifecycleManager {
     /// (`149.248.207.219:3002`, 45 occurrences in one 19 h preprod log).
     ///
     /// `peer_failed()` collapses repeat reports for the same teardown (see
-    /// [`PEER_FAILURE_COLLAPSE_WINDOW`](super::networking)), so a peer whose
-    /// protocol task ALSO reported the failure is still charged exactly one
-    /// failed connection attempt — matching Haskell's per-attempt backoff.
+    /// [`PEER_FAILURE_COLLAPSE_WINDOW`](super::networking::PEER_FAILURE_COLLAPSE_WINDOW)),
+    /// so a peer that block apply or the density rule reports at the same time is
+    /// still charged exactly one failed connection attempt — matching Haskell's
+    /// per-attempt backoff.
     pub async fn cleanup_dead_connections(&mut self, peer_manager: &mut NodePeerManager) {
         let dead_cids: Vec<ConnectionId> = self
             .connections
@@ -2753,10 +2885,11 @@ impl ConnectionLifecycleManager {
         let addr = cid.remote;
 
         let mut was_hot = false;
-        if let Some(mut conn) = self.take_connection(&cid) {
+        if let Some(conn) = self.take_connection(&cid) {
             was_hot = conn.has_hot_protocols();
-            // Best-effort shutdown (mux is already dead, but clean up tasks).
-            conn.shutdown().await;
+            // The mux is dead; its tasks are stopped off the held peer-manager
+            // lock, as in `demote_to_cold`.
+            self.spawn_shutdown(vec![conn], Duration::ZERO);
         }
 
         // Only update peer-manager state and clear candidate chain when the
@@ -2770,7 +2903,6 @@ impl ConnectionLifecycleManager {
             }
             let end = self.clean_ends.remove(&addr);
             if end.is_some_and(|end| end.by_governor) {
-                self.note_lost_in_demotion(addr);
                 peer_manager.peer_disconnected(&addr);
                 info!(%cid, "removed dead connection (last to peer), lost while the governor demoted it");
                 return;
@@ -2791,9 +2923,15 @@ impl ConnectionLifecycleManager {
             // `settle_clean_ends` makes the peer warm on the other one.
             // cardano-node can hold two connections with a peer as well, but
             // its governor follows one of them; losing it makes the peer cold
-            // with a failure.
-            if let Some(end) = self.clean_ends.get(&addr).filter(|_| was_hot) {
+            // with a failure (`Governor/Monitor.hs`, `connections`). Here the
+            // peer keeps its place on the other one, and the failure is counted
+            // all the same, unless the governor was demoting the peer.
+            if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
+                end.died = true;
                 end.stop.cancel();
+                if !end.by_governor {
+                    peer_manager.count_failure(&addr);
+                }
             }
         }
     }
@@ -2808,6 +2946,27 @@ impl ConnectionLifecycleManager {
     /// Check if any connection (inbound or outbound) exists for the given remote.
     pub fn has_connection(&self, addr: &SocketAddr) -> bool {
         self.has_any_to(*addr)
+    }
+
+    /// A client panics on the connection with the peer's hot protocols.
+    #[cfg(test)]
+    pub(crate) fn a_hot_client_panics(&self, addr: SocketAddr) {
+        self.connections
+            .iter()
+            .find(|(cid, conn)| cid.remote == addr && conn.has_hot_protocols())
+            .expect("a hot connection")
+            .1
+            .a_client_panics();
+    }
+
+    /// The numbers of the peer's connections.
+    #[cfg(test)]
+    pub(crate) fn connection_numbers(&self, addr: SocketAddr) -> Vec<ConnectionNumber> {
+        self.connections
+            .iter()
+            .filter(|(cid, _)| cid.remote == addr)
+            .map(|(_, conn)| conn.number())
+            .collect()
     }
 
     /// How many responders run for the peer, and how many it has started.
@@ -2851,9 +3010,14 @@ impl ConnectionLifecycleManager {
 
     /// Remove a connection, and its PeerSharing client with it: dropping the
     /// request channel ends the client's task.
+    ///
+    /// Its clients are cancelled at once, not when its shutdown gets to them: what
+    /// the caller then removes of the peer's state stays removed.
     fn take_connection(&mut self, cid: &ConnectionId) -> Option<PeerConnection> {
         self.peersharing_request_txs.remove(cid);
-        self.connections.remove(cid)
+        let conn = self.connections.remove(cid)?;
+        conn.cancel_token().cancel();
+        Some(conn)
     }
 
     /// Find the [`ConnectionId`] of an outbound connection to `remote`, if any.
@@ -2906,7 +3070,6 @@ impl ConnectionLifecycleManager {
     /// In Haskell, KeepAlive uses a 90-second interval and the Governor
     /// monitors RTT measurements from responses.
     fn make_keepalive_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
-        let peer_failure_tx = self.peer_failure_tx.clone();
         let keepalive_rtt_tx = self.keepalive_rtt_tx.clone();
         Box::new(move |mut channel, cancel| {
             Box::pin(async move {
@@ -2930,7 +3093,7 @@ impl ConnectionLifecycleManager {
                     biased;
                     _ = cancel.cancelled() => {
                         debug!(%addr, "keepalive task cancelled during startup delay");
-                        return;
+                        return ClientProtocolOutcome::Ended;
                     }
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                 }
@@ -2957,18 +3120,19 @@ impl ConnectionLifecycleManager {
                 )
                 .with_rtt_sender(rtt_tx);
                 match client.run(&mut channel).await {
-                    Ok(_rtt) => debug!(%addr, "keepalive task completed"),
-                    Err(dugite_network::error::ProtocolError::KeepAliveTimeout {
-                        consecutive_failures,
-                    }) => {
-                        warn!(
-                            %addr,
-                            consecutive_failures,
-                            "keepalive: peer unresponsive, reporting failure",
-                        );
-                        let _ = peer_failure_tx.try_send((addr, PeerFailureKind::Slow));
+                    Ok(_rtt) => {
+                        debug!(%addr, "keepalive task completed");
+                        ClientProtocolOutcome::Ended
                     }
-                    Err(e) => debug!(%addr, "keepalive error: {e}"),
+                    Err(e) => {
+                        if let dugite_network::error::ProtocolError::KeepAliveTimeout {
+                            consecutive_failures,
+                        } = &e
+                        {
+                            warn!(%addr, consecutive_failures, "keepalive: peer unresponsive");
+                        }
+                        ClientProtocolOutcome::Failed(e.to_string())
+                    }
                 }
             })
         })
@@ -3014,70 +3178,70 @@ impl ConnectionLifecycleManager {
         addr: SocketAddr,
         conn: &mut super::peer_connection::PeerConnection,
         cancel: tokio_util::sync::CancellationToken,
-    ) -> Option<mpsc::Sender<u8>> {
-        let mut channel = conn.take_peersharing_client_channel()?;
+    ) -> Option<mpsc::Sender<ShareRequest>> {
+        let channel = conn.take_peersharing_client_channel()?;
 
-        let (req_tx, mut req_rx) = mpsc::channel::<u8>(4);
+        let (req_tx, mut requests) = mpsc::channel::<ShareRequest>(4);
         let peer_manager = self.peer_manager_for_servers.clone();
-        let in_flight = self.peersharing_in_flight.clone();
 
-        tokio::spawn(async move {
-            use dugite_network::protocol::peersharing::client::PeerSharingClient;
-            debug!(%addr, "peersharing client task started");
+        let run: ProtocolTaskFn = Box::new(move |mut channel, cancel| {
+            Box::pin(async move {
+                use dugite_network::protocol::peersharing::client::PeerSharingClient;
+                debug!(%addr, "peersharing client task started");
 
-            loop {
-                // Wait for a request amount from the governor, or exit when
-                // the channel is closed (connection teardown) or cancelled.
-                let amount: u8 = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        debug!(%addr, "peersharing client task cancelled");
-                        break;
-                    }
-                    maybe_amount = req_rx.recv() => {
-                        match maybe_amount {
-                            Some(a) => a,
-                            None => {
-                                // Sender dropped (connection torn down by lifecycle manager).
-                                debug!(%addr, "peersharing client task: request channel closed, exiting");
-                                break;
+                loop {
+                    // Wait for a request amount from the governor, or exit when
+                    // the channel is closed (connection teardown) or cancelled.
+                    let next = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => None,
+                        next = requests.recv() => next,
+                    };
+                    let Some((amount, _slot)) = next else {
+                        debug!(%addr, "peersharing client task exited");
+                        return ClientProtocolOutcome::Ended;
+                    };
+
+                    debug!(%addr, amount, "peersharing: sending MsgShareRequest");
+                    let reply = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            debug!(%addr, "peersharing client task cancelled");
+                            return ClientProtocolOutcome::Ended;
+                        }
+                        r = tokio::time::timeout(
+                            PEERSHARING_REPLY_TIMEOUT,
+                            PeerSharingClient::request_peers(&mut channel, amount),
+                        ) => r,
+                    };
+                    match reply {
+                        Err(_) => {
+                            return ClientProtocolOutcome::Failed(
+                                "no reply within the time limit".into(),
+                            )
+                        }
+                        Ok(Err(e)) => return ClientProtocolOutcome::Failed(e.to_string()),
+                        Ok(Ok(peers)) if peers.is_empty() => {
+                            debug!(%addr, "PeerSharing: peer returned no addresses");
+                        }
+                        Ok(Ok(peers)) => {
+                            let discovered = peers.len();
+                            let mut pm = peer_manager.write().await;
+                            for peer_addr in peers {
+                                pm.add_shared_peer(peer_addr);
                             }
+                            drop(pm);
+                            info!(
+                                %addr,
+                                discovered,
+                                "PeerSharing: added peers to cold set"
+                            );
                         }
-                    }
-                };
-
-                debug!(%addr, amount, "peersharing: sending MsgShareRequest");
-                match PeerSharingClient::request_peers(&mut channel, amount).await {
-                    Ok(peers) if !peers.is_empty() => {
-                        let discovered = peers.len();
-                        let mut pm = peer_manager.write().await;
-                        for peer_addr in peers {
-                            pm.add_shared_peer(peer_addr);
-                        }
-                        drop(pm);
-                        info!(
-                            %addr,
-                            discovered,
-                            "PeerSharing: added peers to cold set"
-                        );
-                    }
-                    Ok(_) => {
-                        debug!(%addr, "PeerSharing: peer returned no addresses");
-                    }
-                    Err(e) => {
-                        debug!(%addr, "PeerSharing: request failed: {e}");
-                        // Protocol error — exit the task; mux cleanup handles
-                        // the channel.
-                        break;
                     }
                 }
-
-                // Release in-flight slot after each completed request.
-                in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            }
-
-            debug!(%addr, "peersharing client task exited");
+            })
         });
+        conn.spawn_client("peersharing", run, channel, cancel);
 
         Some(req_tx)
     }
@@ -3116,12 +3280,12 @@ impl ConnectionLifecycleManager {
             return;
         };
 
-        // Claim the in-flight slot before attempting the send so we never
-        // over-count (the task decrements on completion).
-        self.peersharing_in_flight
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-        match tx.try_send(Self::PEERSHARING_DEFAULT_AMOUNT) {
+        // A request that cannot be queued gives its slot back at once.
+        let request = (
+            Self::PEERSHARING_DEFAULT_AMOUNT,
+            InFlightSlot::claim(&self.peersharing_in_flight),
+        );
+        match tx.try_send(request) {
             Ok(()) => {
                 debug!(
                     %addr,
@@ -3131,9 +3295,7 @@ impl ConnectionLifecycleManager {
             }
             Err(_) => {
                 // Channel full (another request already in-flight for this peer)
-                // or closed (task exited). Release the slot we just claimed.
-                self.peersharing_in_flight
-                    .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                // or closed (task exited).
                 debug!(%addr, "PeerSharing: failed to dispatch request (task busy or closed)");
             }
         }
@@ -3179,6 +3341,16 @@ impl ConnectionLifecycleManager {
                 // that is closed; `clean_end.stop` lets it get to its `Done`
                 // state.
                 let run = async {
+                    // Only here, and not once the connection is closed: that
+                    // cancels first and then removes the entry, and nobody would
+                    // remove one that came later.
+                    {
+                        let mut chains = candidate_chains.write().await;
+                        if cancel.is_cancelled() {
+                            anyhow::bail!("the connection to {addr} was closed");
+                        }
+                        chains.entry(addr).or_default();
+                    }
                     let end = super::sync::chainsync_client_task(
                         &mut channel,
                         addr,
@@ -3221,7 +3393,7 @@ impl ConnectionLifecycleManager {
                     biased;
                     _ = cancel.cancelled() => {
                         debug!(%addr, "chainsync task cancelled");
-                        return;
+                        return ClientProtocolOutcome::Ended;
                     }
                     r = run => r
                 };
@@ -3238,14 +3410,13 @@ impl ConnectionLifecycleManager {
                                 peer_failure_tx.try_send((addr, PeerFailureKind::Ended(result)));
                         }
                     }
-                    // Without a report the connection would stay up with no
-                    // headers arriving (#499).
                     Err(e) => {
                         warn!(%addr, error = %e, "chainsync task failed");
-                        let _ = peer_failure_tx.try_send((addr, PeerFailureKind::Slow));
+                        return ClientProtocolOutcome::Failed(e.to_string());
                     }
                 }
                 debug!(%addr, "chainsync task exiting");
+                ClientProtocolOutcome::Ended
             })
         })
     }
@@ -3257,7 +3428,11 @@ impl ConnectionLifecycleManager {
     /// blocks are sent to the main run loop via `fetched_blocks_tx`.
     ///
     /// Real implementation will be provided by Task 3.
-    fn make_blockfetch_task(&self, addr: SocketAddr) -> ProtocolTaskFn {
+    fn make_blockfetch_task(
+        &self,
+        addr: SocketAddr,
+        connection: ConnectionNumber,
+    ) -> ProtocolTaskFn {
         let clean_end = self.clean_ends.get(&addr).cloned().unwrap_or_default();
         let fetched_blocks_tx = self.fetched_blocks_tx.clone();
         let candidate_chains = self.candidate_chains.clone();
@@ -3278,7 +3453,6 @@ impl ConnectionLifecycleManager {
         let active_fetch_peer = self.active_fetch_peer.clone();
         let _max_fetched_slot = self.max_fetched_slot.clone();
         let metrics_clone = self.metrics.clone();
-        let peer_failure_tx = self.peer_failure_tx.clone();
         // Operator-tunable upper clamp on the adaptive fetch-range size.
         let max_range = self.blockfetch_max_range;
         // CSJ dynamo rotation on starvation (Haskell demoteChainSyncJumpingDynamo).
@@ -4130,7 +4304,7 @@ impl ConnectionLifecycleManager {
                                     biased;
                                     _ = cancel.cancelled() => {
                                         debug!(%addr, "blockfetch worker: cancelled during pipeline prime");
-                                        return;
+                                        return ClientProtocolOutcome::Ended;
                                     }
                                     r = tokio::time::timeout(FETCH_RANGE_TIMEOUT, send_req) => r
                                 };
@@ -4154,8 +4328,9 @@ impl ConnectionLifecycleManager {
                                 // guard's Drop at `return` (a manual store(0)
                                 // would defeat its CAS and leave the
                                 // companion stale).
-                                let _ = peer_failure_tx.try_send((addr, PeerFailureKind::Slow));
-                                return;
+                                return ClientProtocolOutcome::Failed(
+                                    "range request not sent".into(),
+                                );
                             }
 
                             for range_idx in 0..ranges.len() {
@@ -4215,9 +4390,9 @@ impl ConnectionLifecycleManager {
                                         // size-lying peer buys no CPU either. The
                                         // resulting ProtocolError flows through the
                                         // normal fetch-failure path
-                                        // (record_fetch_failed + peer_failure_tx
-                                        // with ProtocolFault → reputation AND
-                                        // connection teardown), attributing the
+                                        // (record_fetch_failed + `Failed`, which
+                                        // closes the connection and counts a
+                                        // failure), attributing the
                                         // overrun to the peer instead of dying
                                         // generically at the mux ingress backstop.
                                         range_abort.on_block(block_cbor.len())?;
@@ -4231,6 +4406,7 @@ impl ConnectionLifecycleManager {
                                                 debug!(%addr, slot, block_no = block.block_number().0, "BlockFetch: block decoded");
                                                 decoded_blocks.push(FetchedBlock {
                                                     peer,
+                                                    connection,
                                                     block,
                                                     tip_slot: range_to_slot,
                                                     tip_hash: [0u8; 32],
@@ -4292,7 +4468,7 @@ impl ConnectionLifecycleManager {
                                     biased;
                                     _ = cancel.cancelled() => {
                                         debug!(%addr, "blockfetch worker: cancelled during recv_batch, releasing fetcher");
-                                        return;
+                                        return ClientProtocolOutcome::Ended;
                                     }
                                     timed = tokio::time::timeout(FETCH_RANGE_TIMEOUT, recv_batch_future) => timed
                                 };
@@ -4379,32 +4555,9 @@ impl ConnectionLifecycleManager {
                                                 state.record_fetch_failed(addr);
                                             }
                                         }
-                                        // #751: provable protocol violations
-                                        // (mis-declared sizes, undecodable
-                                        // blocks, blocks we did not ask for,
-                                        // agency/state violations) get
-                                        // connection teardown on top of
-                                        // reputation — Haskell parity, where
-                                        // every BlockFetch conviction is a
-                                        // thrown exception that kills the
-                                        // bearer. Transport-level recv errors
-                                        // stay reputation-only.
-                                        use dugite_network::error::ProtocolError as PE;
-                                        let kind = match &e {
-                                            PE::CborDecode { .. }
-                                            | PE::BoundsExceeded { .. }
-                                            | PE::AgencyViolation { .. }
-                                            | PE::InvalidMessage { .. }
-                                            | PE::IntegrityViolation { .. }
-                                            | PE::StateViolation { .. } => {
-                                                PeerFailureKind::ProtocolFault
-                                            }
-                                            _ => PeerFailureKind::Slow,
-                                        };
                                         // Slot release + companion clear via
                                         // the guard's Drop at `return`.
-                                        let _ = peer_failure_tx.try_send((addr, kind));
-                                        return;
+                                        return ClientProtocolOutcome::Failed(e.to_string());
                                     }
                                     Err(_elapsed) => {
                                         // Fetch deadline exceeded — peer is stalled or
@@ -4444,8 +4597,9 @@ impl ConnectionLifecycleManager {
                                         }
                                         // Slot release + companion clear via
                                         // the guard's Drop at `return`.
-                                        let _ = peer_failure_tx.try_send((addr, PeerFailureKind::Slow));
-                                        return;
+                                        return ClientProtocolOutcome::Failed(
+                                            "range timed out".into(),
+                                        );
                                     }
                                 }
 
@@ -4463,7 +4617,7 @@ impl ConnectionLifecycleManager {
                                         biased;
                                         _ = cancel.cancelled() => {
                                             debug!(%addr, "blockfetch worker: cancelled during pipeline refill");
-                                            return;
+                                            return ClientProtocolOutcome::Ended;
                                         }
                                         r = tokio::time::timeout(FETCH_RANGE_TIMEOUT, refill_req) => r
                                     };
@@ -4479,8 +4633,9 @@ impl ConnectionLifecycleManager {
                                             }
                                             // Slot release + companion clear
                                             // via the guard's Drop at `return`.
-                                            let _ = peer_failure_tx.try_send((addr, PeerFailureKind::Slow));
-                                            return;
+                                            return ClientProtocolOutcome::Failed(
+                                                "range request not sent".into(),
+                                            );
                                         }
                                     }
                                 }
@@ -4525,7 +4680,7 @@ impl ConnectionLifecycleManager {
                                         biased;
                                         _ = cancel.cancelled() => {
                                             debug!(%addr, slot, "blockfetch worker: cancelled while draining decoded blocks, releasing fetcher");
-                                            return;
+                                            return ClientProtocolOutcome::Ended;
                                         }
                                         r = fetched_blocks_tx.send(fetched) => r
                                     };
@@ -4537,7 +4692,7 @@ impl ConnectionLifecycleManager {
                                         // Channel closed means the run loop
                                         // exited. Slot release + companion
                                         // clear via the guard's Drop.
-                                        return;
+                                        return ClientProtocolOutcome::Ended;
                                     }
                                 }
                             }
@@ -4638,6 +4793,7 @@ impl ConnectionLifecycleManager {
                         }
                     }
                 }
+                ClientProtocolOutcome::Ended
             })
         })
     }
@@ -4669,14 +4825,16 @@ impl ConnectionLifecycleManager {
                     biased;
                     _ = cancel.cancelled() => {
                         debug!(%addr, "txsubmission2 task cancelled (outer guard)");
+                        ClientProtocolOutcome::Ended
                     }
                     result = dugite_network::TxSubmissionClient::run(&mut channel, &source, &clean_end.stop) => {
                         match result {
                             Ok(()) => {
                                 clean_end.one_is_done();
                                 debug!(%addr, "txsubmission2 client completed");
+                                ClientProtocolOutcome::Ended
                             }
-                            Err(e) => debug!(%addr, "txsubmission2 client error: {e}"),
+                            Err(e) => ClientProtocolOutcome::Failed(e.to_string()),
                         }
                     }
                 }
@@ -4942,6 +5100,11 @@ impl ConnectionLifecycleManager {
             self.settle_clean_ends(peer_manager).await;
         }
 
+        // The peer is back: a dial of ours that is waiting need not wait on.
+        for held in self.closing.remove(&addr).unwrap_or_default() {
+            held.cancel();
+        }
+
         // Record handshake RTT for Prometheus metrics.
         self.metrics.record_handshake_rtt(rtt_ms);
 
@@ -4989,11 +5152,17 @@ impl ConnectionLifecycleManager {
             self.peersharing_request_txs.insert(cid, ps_tx);
         }
 
+        self.watch_connection(&conn);
         self.connections.insert(cid, conn);
         info!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound cold -> warm complete");
         Ok(())
     }
 }
+
+/// How long a peer may take to answer `MsgShareRequest`: `timeLimitsPeerSharing`'s
+/// `SingBusy = longWait` (ouroboros-network 2.1.1.0
+/// `Protocol/PeerSharing/Codec.hs` L155-164, `Protocol/Limits.hs`: 60 s).
+const PEERSHARING_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 // ─── MempoolTxSource ─────────────────────────────────────────────────────────
 
@@ -6647,37 +6816,22 @@ pub(crate) mod tests {
         )
     }
 
-    /// When `chainsync_client_task` returns `Err` and the cancellation token
-    /// is NOT cancelled, the task must signal the peer manager via
-    /// `peer_failure_tx` so the governor can demote-and-re-promote.  Prior to
-    /// the fix the warn! was silent and the peer stayed “hot” forever.
+    /// A ChainSync client that fails says so in its outcome, which ends its
+    /// connection. It sends no report: read after the peer connected again, that
+    /// would close the new connection.
     #[tokio::test]
-    async fn chainsync_task_reports_failure_to_peer_manager_on_error() {
+    async fn a_failed_chainsync_client_fails_its_connection_and_sends_no_report() {
         use tokio_util::sync::CancellationToken;
         let (mut lc, mut peer_failure_rx) =
             ConnectionLifecycleManager::new_for_test_with_failure_rx();
         let addr: SocketAddr = "127.0.0.1:39499".parse().unwrap();
         let task = lc.make_chainsync_task(addr);
-        let channel = closed_ingress_channel();
-        let cancel = CancellationToken::new();
-        // Run the closure and wait for the failure report.  We don't await the
-        // closure first because some chainsync setup may yield before erroring;
-        // the failure-report send happens after chainsync_client_task returns.
-        let handle = tokio::spawn(task(channel, cancel));
-        let received =
-            tokio::time::timeout(std::time::Duration::from_secs(5), peer_failure_rx.recv())
-                .await
-                .expect("peer_failure_rx timed out");
-        assert_eq!(
-            received,
-            Some((addr, PeerFailureKind::Slow)),
-            "chainsync task must report failure to peer manager when bearer closes"
-        );
-        // Drain the spawned task; it should already be finishing.
-        tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+        let task = task(closed_ingress_channel(), CancellationToken::new());
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
             .await
-            .expect("the task ended when asked")
-            .expect("the task did not panic");
+            .expect("the task ends");
+        assert!(matches!(outcome, ClientProtocolOutcome::Failed(_)));
+        assert!(peer_failure_rx.try_recv().is_err());
     }
 
     /// When the task is cancelled (graceful shutdown), failure must NOT be
@@ -6818,44 +6972,30 @@ pub(crate) mod tests {
 
     // ─── PeerSharing governor dispatch tests ────────────────────────────────
 
-    /// Helper: build a minimal `dispatch_peersharing_request`-able state.
-    /// We only need `peersharing_request_txs` and `peersharing_in_flight` —
-    /// the rest of `ConnectionLifecycleManager` is not exercised by these tests.
-    struct PsDispatchState {
-        txs: HashMap<SocketAddr, mpsc::Sender<u8>>,
-        in_flight: Arc<std::sync::atomic::AtomicU32>,
-    }
+    /// `dispatch_peersharing_request` on a manager without connections.
+    struct PsDispatchState(ConnectionLifecycleManager);
 
     impl PsDispatchState {
         fn new() -> Self {
-            Self {
-                txs: HashMap::new(),
-                in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
-            }
+            Self(ConnectionLifecycleManager::new_for_test())
         }
 
-        /// Mirrors `ConnectionLifecycleManager::dispatch_peersharing_request`.
-        fn dispatch(&mut self, addr: SocketAddr) {
-            let in_flight = self.in_flight.load(std::sync::atomic::Ordering::Relaxed);
-            if in_flight >= ConnectionLifecycleManager::PEERSHARING_MAX_IN_FLIGHT {
-                return;
-            }
-            let Some(tx) = self.txs.get(&addr) else {
-                return;
+        fn insert(&mut self, addr: SocketAddr, tx: mpsc::Sender<ShareRequest>) {
+            let cid = ConnectionId {
+                local: peer(1),
+                remote: addr,
             };
-            self.in_flight
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match tx.try_send(ConnectionLifecycleManager::PEERSHARING_DEFAULT_AMOUNT) {
-                Ok(()) => {}
-                Err(_) => {
-                    self.in_flight
-                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
+            self.0.peersharing_request_txs.insert(cid, tx);
+        }
+
+        fn dispatch(&mut self, addr: SocketAddr) {
+            self.0.dispatch_peersharing_request(addr);
         }
 
         fn inflight(&self) -> u32 {
-            self.in_flight.load(std::sync::atomic::Ordering::Relaxed)
+            self.0
+                .peersharing_in_flight
+                .load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -6960,9 +7100,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn dispatch_sends_request_and_increments_inflight() {
         let addr = peer(3001);
-        let (tx, mut rx) = mpsc::channel::<u8>(4);
+        let (tx, mut rx) = mpsc::channel::<ShareRequest>(4);
         let mut state = PsDispatchState::new();
-        state.txs.insert(addr, tx);
+        state.insert(addr, tx);
 
         state.dispatch(addr);
 
@@ -6971,7 +7111,7 @@ pub(crate) mod tests {
             1,
             "in-flight counter must be 1 after one dispatch"
         );
-        let received = rx.recv().await.expect("channel must have one item");
+        let (received, _slot) = rx.recv().await.expect("channel must have one item");
         assert_eq!(
             received,
             ConnectionLifecycleManager::PEERSHARING_DEFAULT_AMOUNT,
@@ -6990,14 +7130,14 @@ pub(crate) mod tests {
         let addr_b = peer(3002);
         let addr_c = peer(3003);
 
-        let (tx_a, _rx_a) = mpsc::channel::<u8>(4);
-        let (tx_b, _rx_b) = mpsc::channel::<u8>(4);
-        let (tx_c, _rx_c) = mpsc::channel::<u8>(4);
+        let (tx_a, _rx_a) = mpsc::channel::<ShareRequest>(4);
+        let (tx_b, _rx_b) = mpsc::channel::<ShareRequest>(4);
+        let (tx_c, _rx_c) = mpsc::channel::<ShareRequest>(4);
 
         let mut state = PsDispatchState::new();
-        state.txs.insert(addr_a, tx_a);
-        state.txs.insert(addr_b, tx_b);
-        state.txs.insert(addr_c, tx_c);
+        state.insert(addr_a, tx_a);
+        state.insert(addr_b, tx_b);
+        state.insert(addr_c, tx_c);
 
         state.dispatch(addr_a); // in_flight → 1
         state.dispatch(addr_b); // in_flight → 2
@@ -7027,9 +7167,9 @@ pub(crate) mod tests {
     async fn dispatch_duplicate_guard_releases_inflight_on_full_channel() {
         let addr = peer(3001);
         // Channel with capacity 1 — fills after one dispatch.
-        let (tx, _rx) = mpsc::channel::<u8>(1);
+        let (tx, _rx) = mpsc::channel::<ShareRequest>(1);
         let mut state = PsDispatchState::new();
-        state.txs.insert(addr, tx);
+        state.insert(addr, tx);
 
         state.dispatch(addr); // fills the channel
         assert_eq!(state.inflight(), 1);
@@ -7048,8 +7188,8 @@ pub(crate) mod tests {
     /// Occurs when the connection is torn down between the governor tick and
     /// the dispatch call (e.g. `peersharing_request_txs` was cleaned up by
     /// `demote_to_cold` or `cleanup_dead_connections`).
-    #[test]
-    fn dispatch_unknown_peer_is_noop() {
+    #[tokio::test]
+    async fn dispatch_unknown_peer_is_noop() {
         let mut state = PsDispatchState::new();
         // No entry for this address.
         state.dispatch(peer(9999));
@@ -7058,6 +7198,52 @@ pub(crate) mod tests {
             0,
             "dispatch for unknown peer must not change in-flight counter"
         );
+    }
+
+    /// A client that panics during a request gives back the slot of that request
+    /// and of the ones queued behind it.
+    #[tokio::test]
+    async fn a_panic_gives_back_every_peersharing_slot() {
+        let mut state = PsDispatchState::new();
+        let (tx, mut requests) = mpsc::channel::<ShareRequest>(4);
+        state.insert(peer(3001), tx);
+        state.dispatch(peer(3001));
+        state.dispatch(peer(3001));
+        assert_eq!(state.inflight(), 2, "test setup");
+        let client = tokio::spawn(async move {
+            let _request = requests.recv().await.expect("a queued request");
+            panic!("a test");
+        });
+        assert!(client.await.unwrap_err().is_panic());
+        assert_eq!(state.inflight(), 0);
+    }
+
+    /// A request that is sent while its client ends is taken by nobody. The queue
+    /// is closed and drained, and the request arrives after that: a sender that
+    /// had its place already is not refused.
+    #[tokio::test]
+    async fn a_request_sent_while_the_client_ends_gives_its_slot_back() {
+        let in_flight = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (tx, mut requests) = mpsc::channel::<ShareRequest>(4);
+        let place = tx.try_reserve().unwrap();
+        requests.close();
+        assert!(requests.try_recv().is_err(), "nothing to drain yet");
+        place.send((8, InFlightSlot::claim(&in_flight)));
+        drop((requests, tx));
+        assert_eq!(in_flight.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// The run loop dials an address again only after the result of the last dial.
+    #[tokio::test]
+    async fn a_dial_that_panics_still_has_a_result() {
+        let addr = peer(3001);
+        let (tx, mut results) = mpsc::channel(1);
+        tokio::spawn(report_dial(addr, async { panic!("a test") }, tx));
+        let result = tokio::time::timeout(Duration::from_secs(5), results.recv()).await;
+        let Ok(Some(Err((from, ConnectError::Io(_))))) = result else {
+            panic!("no failed dial is reported");
+        };
+        assert_eq!(from, addr);
     }
 
     /// `PEERSHARING_MAX_IN_FLIGHT` is pinned to 2 to match Haskell's
@@ -7201,7 +7387,7 @@ pub(crate) mod tests {
         let (channel, ingress_tx, mut egress_rx) = make_mux_channel_pair();
 
         let cancel = CancellationToken::new();
-        let task_fn = lc.make_blockfetch_task(addr);
+        let task_fn = lc.make_blockfetch_task(addr, ConnectionNumber::NONE);
 
         // Inject a candidate chain entry so the blockfetch task has headers to fetch.
         peer_announced(&lc, addr, &[(1, [0x01; 32])]);
@@ -7308,7 +7494,7 @@ pub(crate) mod tests {
 
         let cancel = CancellationToken::new();
         let cancel_clone = cancel.clone();
-        let task_fn = lc.make_blockfetch_task(addr);
+        let task_fn = lc.make_blockfetch_task(addr, ConnectionNumber::NONE);
         let handle = tokio::spawn(task_fn(channel, cancel_clone));
 
         // Wait for the MsgRequestRange — the task has claimed the fetcher. Without
@@ -7533,7 +7719,7 @@ pub(crate) mod tests {
 
     /// Drive the node's real ChainSync client task (`make_chainsync_task` ->
     /// `chainsync_client_task`) over a mux channel: answer its `MsgFindIntersect`, then send a
-    /// `MsgRollForward` and report whether the task reported the peer as failed.
+    /// `MsgRollForward` and return whether the task failed.
     async fn chainsync_peer_is_dropped_after(wire_era: u64, header: &[u8]) -> bool {
         use dugite_network::mux::channel::MuxChannel;
         use dugite_network::mux::Direction;
@@ -7543,7 +7729,7 @@ pub(crate) mod tests {
         use tokio::sync::mpsc;
         use tokio_util::sync::CancellationToken;
 
-        let (mut lc, mut failure_rx) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+        let mut lc = ConnectionLifecycleManager::new_for_test();
         let addr: std::net::SocketAddr = "10.0.0.9:3001".parse().unwrap();
         let (egress_tx, mut egress_rx) =
             mpsc::channel::<(u16, Direction, tokio_util::bytes::Bytes)>(64);
@@ -7558,7 +7744,7 @@ pub(crate) mod tests {
         );
         let cancel = CancellationToken::new();
         let task = lc.make_chainsync_task(addr);
-        let handle = tokio::spawn(task(channel, cancel.clone()));
+        let mut handle = tokio::spawn(task(channel, cancel.clone()));
 
         // MsgFindIntersect goes out; answer with an intersection at Origin.
         let (_, _, find) = tokio::time::timeout(Duration::from_secs(5), egress_rx.recv())
@@ -7603,16 +7789,17 @@ pub(crate) mod tests {
             )
             .await
             .unwrap();
-        let dropped = tokio::time::timeout(Duration::from_secs(3), failure_rx.recv())
+        let failed = tokio::time::timeout(Duration::from_secs(3), &mut handle)
             .await
-            .map(|f| f.map(|(a, _)| a) == Some(addr))
-            .unwrap_or(false);
+            .is_ok_and(|outcome| matches!(outcome.unwrap(), ClientProtocolOutcome::Failed(_)));
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(2), handle)
-            .await
-            .expect("the task ended when asked")
-            .expect("the task did not panic");
-        dropped
+        if !failed {
+            tokio::time::timeout(Duration::from_secs(2), handle)
+                .await
+                .expect("the task ended when asked")
+                .expect("the task did not panic");
+        }
+        failed
     }
 
     /// #1473, through the node's real ChainSync client: a pre-Conway header that does not decode
@@ -7813,6 +8000,61 @@ pub(crate) mod tests {
         end.since = Some(end.since.expect("seen") - DEACTIVATE_TIMEOUT);
     }
 
+    /// An HFC-wrapped Babbage header (wire era tag 5, which the eager
+    /// validation skips) at `slot`.
+    pub(crate) fn header_at(block_no: u64, slot: u64) -> Vec<u8> {
+        // A real, decodable Babbage header: the ChainSync intake refuses one that does not
+        // decode, as cardano-node's codec does.
+        let inner = real_babbage_header(block_no, slot, false);
+        let mut out = Vec::new();
+        let mut e = minicbor::Encoder::new(&mut out);
+        e.array(2).unwrap();
+        e.u64(5).unwrap();
+        e.tag(minicbor::data::Tag::new(24)).unwrap();
+        e.bytes(&inner).unwrap();
+        out
+    }
+
+    /// Take the blocks that the peers promoted from now on deliver, those of the
+    /// preprod Byron era included.
+    pub(crate) fn take_fetched_blocks(
+        lc: &mut ConnectionLifecycleManager,
+    ) -> mpsc::Receiver<FetchedBlock> {
+        let (tx, rx) = mpsc::channel(4);
+        lc.fetched_blocks_tx = tx;
+        lc.byron_epoch_length = 21_600;
+        rx
+    }
+
+    /// Give the BlockFetch worker the header of `block`, as if it followed
+    /// `parent`, our tip, where the peer's ChainSync client follows it.
+    pub(crate) async fn announce_block(
+        lc: &ConnectionLifecycleManager,
+        addr: SocketAddr,
+        parent: [u8; 32],
+        block: &Block,
+    ) {
+        let our_length = lc.chain_db.read().await.get_tip_info().unwrap().2 .0;
+        lc.peer_registry
+            .get(&addr)
+            .expect("ChainSync runs")
+            .on_roll_forward(crate::genesis_peer_state::FragEntry {
+                slot: block.slot().0,
+                hash: *block.hash().as_bytes(),
+                block_no: our_length + 1,
+            });
+        let mut chains = lc.candidate_chains.write().await;
+        let state = chains.entry(addr).or_default();
+        state.pending_headers.push(PendingHeader {
+            slot: block.slot().0,
+            hash: *block.hash().as_bytes(),
+            // As far as BlockFetch reads it: `[era, header]`.
+            header_cbor: vec![0x82, block.era.to_era_index() as u8, 0xf6],
+            body_size: None,
+            prev_hash: Some(parent),
+        });
+    }
+
     /// Give the BlockFetch worker `n` headers of 5 MB blocks on top of `parent`, our
     /// tip, where the peer's ChainSync client follows it.
     /// Two of them do not fit into one range.
@@ -7868,6 +8110,11 @@ pub(crate) mod tests {
         lc.peer_manager_for_servers.clone()
     }
 
+    /// What closing the connection does to the candidate of `addr`.
+    pub(crate) async fn remove_candidate(lc: &ConnectionLifecycleManager, addr: SocketAddr) {
+        lc.candidate_chains.write().await.remove(&addr);
+    }
+
     /// Whether there is a candidate chain of `addr` to select from.
     pub(crate) async fn has_candidate(lc: &ConnectionLifecycleManager, addr: SocketAddr) -> bool {
         lc.candidate_chains.read().await.contains_key(&addr)
@@ -7913,7 +8160,7 @@ pub(crate) mod tests {
     /// A ChainSync client session the test peer keeps open.
     pub(crate) struct TestChainSyncSession {
         cancel: tokio_util::sync::CancellationToken,
-        handle: tokio::task::JoinHandle<()>,
+        handle: tokio::task::JoinHandle<ClientProtocolOutcome>,
         _ingress_tx: tokio::sync::mpsc::Sender<tokio_util::bytes::Bytes>,
         _egress_rx: tokio::sync::mpsc::Receiver<(
             u16,
@@ -8016,8 +8263,8 @@ pub(crate) mod tests {
                         return IntersectionOutcome::Ended(result);
                     }
                     m = egress_rx.recv(), if egress_open => {
-                        // The channel closes when the task ends; its failure
-                        // report follows on `failure_rx`.
+                        // The channel closes when the task ends. A clean end
+                        // follows on `failure_rx`, a failure does not.
                         let Some((_, _, bytes)) = m else {
                             egress_open = false;
                             continue;
@@ -9279,21 +9526,6 @@ mod forecast_horizon_intake_tests {
     /// Slots between consecutive served headers (mainnet/preview f = 0.05).
     const SLOT_STEP: u64 = 20;
 
-    /// An HFC-wrapped Babbage header (wire era tag 5, which the eager
-    /// validation skips) at `slot`.
-    fn header_at(block_no: u64, slot: u64) -> Vec<u8> {
-        // A real, decodable Babbage header: the ChainSync intake refuses one that does not
-        // decode, as cardano-node's codec does.
-        let inner = super::tests::real_babbage_header(block_no, slot, false);
-        let mut out = Vec::new();
-        let mut e = minicbor::Encoder::new(&mut out);
-        e.array(2).unwrap();
-        e.u64(5).unwrap();
-        e.tag(minicbor::data::Tag::new(24)).unwrap();
-        e.bytes(&inner).unwrap();
-        out
-    }
-
     /// A peer that agrees an intersection at Origin and answers every
     /// `MsgRequestNext` with the next header, forever.
     async fn serve_endless_headers(
@@ -9314,7 +9546,7 @@ mod forecast_horizon_intake_tests {
                     // The chain is anchored at Origin, so its first header is
                     // block number 0 (Haskell `expectedFirstBlockNo`).
                     ChainSyncMessage::MsgRollForward {
-                        header: header_at(n - 1, n * SLOT_STEP),
+                        header: super::tests::header_at(n - 1, n * SLOT_STEP),
                         tip_slot: 100_000_000,
                         tip_hash: [9u8; 32],
                         tip_block_number: 5_000_000,
@@ -9542,7 +9774,9 @@ mod byron_intake_tests {
         apply: bool,
         want: usize,
     ) -> Vec<u64> {
-        session_with(lc, addr, headers, apply, want, &Default::default()).await
+        session_with(lc, addr, headers, apply, want, &Default::default())
+            .await
+            .0
     }
 
     /// [`session`], leaving what the client accepted in `state`.
@@ -9553,7 +9787,7 @@ mod byron_intake_tests {
         apply: bool,
         want: usize,
         state: &std::sync::OnceLock<Arc<crate::genesis_peer_state::PeerChainState>>,
-    ) -> Vec<u64> {
+    ) -> (Vec<u64>, bool) {
         let (egress_tx, egress_rx) = mpsc::channel::<(u16, Direction, Bytes)>(1024);
         let (ingress_tx, ingress_rx) = mpsc::channel::<Bytes>(1024);
         let channel = MuxChannel::new(
@@ -9587,7 +9821,7 @@ mod byron_intake_tests {
                     tip_tx.send_replace(*max);
                 }
             }
-            if slots.len() >= want {
+            if slots.len() >= want || task.is_finished() {
                 break;
             }
             if slots.len() != last {
@@ -9598,12 +9832,13 @@ mod byron_intake_tests {
             }
         }
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(5), task)
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the task ended when asked")
             .expect("the task did not panic");
         server.abort();
-        slots
+        let failed = matches!(outcome, ClientProtocolOutcome::Failed(_));
+        (slots, failed)
     }
 
     fn manager() -> ConnectionLifecycleManager {
@@ -9643,19 +9878,13 @@ mod byron_intake_tests {
         for (port, bad) in [(39_704, 0usize), (39_705, 7)] {
             let mut checkpoints = real.clone();
             checkpoints.insert(bad as u64, Hash32::from_bytes([0xcc; 32]));
-            let (failure_tx, mut failures) = mpsc::channel(4);
             let mut lc = manager();
-            lc.peer_failure_tx = failure_tx;
             Arc::make_mut(&mut lc.consensus_seed).set_checkpoints(checkpoints);
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             let state = std::sync::OnceLock::new();
-            let reported = tokio::select! {
-                r = failures.recv() => r,
-                slots = session_with(&mut lc, addr, headers.clone(), true, all.len(), &state) => {
-                    panic!("header {bad} did not end the session: {} accepted", slots.len())
-                }
-            };
-            assert_eq!(reported.expect("the peer is reported").0, addr);
+            let (_, failed) =
+                session_with(&mut lc, addr, headers.clone(), true, all.len(), &state).await;
+            assert!(failed, "header {bad} ends the session");
             // Not from the candidate chain, which is gone when the client ends.
             let accepted = state.get().unwrap().fragment_snapshot().len();
             assert_eq!(accepted, bad, "only what came before header {bad}");
@@ -10240,5 +10469,151 @@ mod blockfetch_leftover_tests {
         );
         assert!(validator.0.lock().unwrap().is_empty(), "never validated");
         assert!(!mempool.contains(&tx.hash));
+    }
+}
+
+#[cfg(test)]
+mod redial_tests {
+    use super::*;
+    use crate::node::bind_n2n_listener;
+    use crate::node::networking::PeerManagerConfig;
+
+    const MAGIC: u64 = 764_824_073;
+
+    /// After we demote a peer to cold, we do not dial it again until the old
+    /// connection is closed and `TimeWaitTimeout` (60 s) has passed:
+    /// `releaseOutboundConnection` leaves it in `TerminatingState`
+    /// (ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L2022), its
+    /// cleanup closes the socket and then sleeps `timeWaitTimeout` (L668), and
+    /// `acquireOutboundConnection` retries in that state (L1379).
+    ///
+    /// With a client that ignores its stop signal the close itself takes
+    /// PROTOCOL_SHUTDOWN_TIMEOUT, and the old connection holds the address
+    /// pair for that long.
+    #[tokio::test]
+    async fn a_redial_waits_out_the_time_wait_of_our_own_demotion() {
+        for stubborn in [false, true] {
+            let (mut lc, mut pm, remote, _accepted) = connected(stubborn).await;
+            let addr = remote.local_addr().unwrap();
+            lc.demote_to_cold(addr, &mut pm).await.unwrap();
+            let (tx, mut rx) = mpsc::channel(1);
+            lc.spawn_connect(addr, false, tx);
+            tokio::select! {
+                _ = rx.recv() => panic!("the dial ended early, stubborn={stubborn}"),
+                _ = remote.accept() => panic!("dialled early, stubborn={stubborn}"),
+                () = tokio::time::sleep(Duration::from_secs(7)) => {}
+            }
+        }
+    }
+
+    /// The dial goes ahead once the old connection is closed and the time wait
+    /// is over; here the close takes 5 s.
+    #[tokio::test]
+    async fn a_redial_succeeds_after_the_close_and_the_time_wait() {
+        let (mut lc, mut pm, remote, _accepted) = connected(true).await;
+        lc.set_time_wait(Duration::from_secs(1));
+        let addr = remote.local_addr().unwrap();
+        let start = std::time::Instant::now();
+        lc.demote_to_cold(addr, &mut pm).await.unwrap();
+        redial(&lc, &remote).await;
+        assert!(start.elapsed() >= Duration::from_secs(6));
+    }
+
+    /// A connection that failed is not held for the time wait.
+    #[tokio::test]
+    async fn a_failed_peer_is_redialled_without_the_time_wait() {
+        let (mut lc, mut pm, remote, _accepted) = connected(false).await;
+        let addr = remote.local_addr().unwrap();
+        lc.disconnect_failed(addr, &mut pm).await.unwrap();
+        redial(&lc, &remote).await;
+    }
+
+    /// A demoted peer that dials us ends the wait: its connection holds the
+    /// address pair, so our own dial fails there and then.
+    #[tokio::test]
+    async fn a_demoted_peer_that_dials_us_ends_the_time_wait() {
+        let (mut lc, mut pm, remote, _accepted) = connected(false).await;
+        let addr = remote.local_addr().unwrap();
+        lc.demote_to_cold(addr, &mut pm).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        lc.spawn_connect(addr, false, tx);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rx.try_recv().is_err(), "the dial waits");
+
+        let ours = bind_n2n_listener(lc.local_listen_addr.unwrap()).unwrap();
+        let dial = PeerConnection::connect(
+            ours.local_addr().unwrap(),
+            MAGIC,
+            false,
+            false,
+            None,
+            Some(addr),
+        );
+        let (theirs, inbound) = tokio::join!(dial, accept(&ours));
+        let _theirs = theirs.unwrap();
+        lc.register_inbound_connection(addr, inbound, 1.0, &mut pm)
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert!(ended.expect("the wait ended").unwrap().is_err());
+        assert!(lc.has_connection(&addr));
+    }
+
+    /// Dial `remote` in the background and accept it there.
+    async fn redial(lc: &ConnectionLifecycleManager, remote: &tokio::net::TcpListener) {
+        let (tx, mut rx) = mpsc::channel(1);
+        lc.spawn_connect(remote.local_addr().unwrap(), false, tx);
+        let dialled = async {
+            match rx.recv().await.unwrap() {
+                Ok((_, conn, _)) => conn,
+                Err((_, ConnectError::Io(e) | ConnectError::PolicyRefused(e))) => {
+                    panic!("the redial failed: {e}")
+                }
+            }
+        };
+        let both = async { tokio::join!(dialled, accept(remote)) };
+        tokio::time::timeout(Duration::from_secs(15), both)
+            .await
+            .expect("the redial completes");
+    }
+
+    /// Our node, warm on a connection to a remote that accepts by hand.
+    async fn connected(
+        stubborn: bool,
+    ) -> (
+        ConnectionLifecycleManager,
+        NodePeerManager,
+        tokio::net::TcpListener,
+        PeerConnection,
+    ) {
+        let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let ours = bind_n2n_listener(loopback).unwrap().local_addr().unwrap();
+        let remote = bind_n2n_listener(loopback).unwrap();
+        let addr = remote.local_addr().unwrap();
+        let mut lc = ConnectionLifecycleManager::new_for_test();
+        lc.set_local_listen_addr(ours);
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+
+        let dial = PeerConnection::connect(addr, MAGIC, false, false, None, Some(ours));
+        let (conn, accepted) = tokio::join!(dial, accept(&remote));
+        let mut conn = conn.unwrap();
+        if stubborn {
+            conn.start_warm_protocols(Box::new(|_ch, _stop| Box::pin(std::future::pending())))
+                .unwrap();
+        }
+        let cid = ConnectionId {
+            local: conn.local_addr,
+            remote: addr,
+        };
+        pm.peer_connected(&addr, ConnectionDirection::Outbound);
+        lc.connections.insert(cid, conn);
+        (lc, pm, remote, accepted)
+    }
+
+    async fn accept(remote: &tokio::net::TcpListener) -> PeerConnection {
+        let (stream, peer) = remote.accept().await.unwrap();
+        PeerConnection::accept(stream, peer, MAGIC, false, false)
+            .await
+            .unwrap()
     }
 }
