@@ -1380,7 +1380,10 @@ pub enum ValidationError {
     RedeemerIndexOutOfRange { tag: String, index: u32, max: usize },
     #[error("Missing VKey witness for input credential: {0}")]
     MissingInputWitness(String),
-    #[error("Missing script witness for script-locked input: {0}")]
+    /// A needed script that the transaction does not provide, for any purpose: a spent
+    /// input, a certificate, a vote or a proposal's guardrail. Haskell's
+    /// `MissingScriptWitnessesUTXOW (Set ScriptHash)` names the script hashes only.
+    #[error("Missing script witness: no script with hash {0} is provided for the script-locked input, certificate, vote or proposal that needs it")]
     MissingScriptWitness(String),
     #[error("Missing VKey witness for withdrawal credential: {0}")]
     MissingWithdrawalWitness(String),
