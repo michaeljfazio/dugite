@@ -32,9 +32,7 @@ fn unsupported(command: &str, kind: &str) -> bool {
 /// The output is a different one for a reason that has nothing to do with the key.
 fn output_differs(command: &str) -> bool {
     [
-        "pool registration", // the owners are a tagged set in cardano-cli's
-        "drep registration", // no anchor: null in cardano-cli's, left out in ours
-        "drep update",
+        "pool registration",    // the owners are a tagged set in cardano-cli's
         "genesis initial-txin", // cardano-cli prints a transaction input
         "transaction sign",     // the witnesses are a tagged set in cardano-cli's
     ]

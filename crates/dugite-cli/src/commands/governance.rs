@@ -120,10 +120,10 @@ enum DRepSubcommand {
         #[arg(long)]
         key_reg_deposit_amt: u64,
         /// Optional anchor URL for DRep metadata
-        #[arg(long)]
+        #[arg(long, visible_alias = "drep-metadata-url")]
         anchor_url: Option<String>,
         /// Optional anchor data hash
-        #[arg(long)]
+        #[arg(long, visible_alias = "drep-metadata-hash")]
         anchor_data_hash: Option<String>,
         #[arg(long)]
         out_file: PathBuf,
@@ -141,9 +141,9 @@ enum DRepSubcommand {
     UpdateCertificate {
         #[arg(long)]
         drep_verification_key_file: PathBuf,
-        #[arg(long)]
+        #[arg(long, visible_alias = "drep-metadata-url")]
         anchor_url: Option<String>,
-        #[arg(long)]
+        #[arg(long, visible_alias = "drep-metadata-hash")]
         anchor_data_hash: Option<String>,
         #[arg(long)]
         out_file: PathBuf,
@@ -592,7 +592,7 @@ impl GovernanceCmd {
                         &anchor_url,
                         &anchor_data_hash,
                     )?;
-                    enc.array(if anchor.is_some() { 4 } else { 3 })?;
+                    enc.array(4)?;
                     enc.u32(16)?; // RegDRep tag
                                   // Credential: [0, key_hash] for verification key
                     enc.array(2)?;
@@ -600,19 +600,14 @@ impl GovernanceCmd {
                     enc.bytes(&key_hash)?;
                     enc.u64(key_reg_deposit_amt)?;
 
-                    if let Some((url, hash_bytes)) = anchor {
-                        enc.array(2)?;
-                        enc.str(url)?;
-                        enc.bytes(&hash_bytes)?;
-                    }
+                    // `anchor / nil`: the field is always there.
+                    match anchor {
+                        Some((url, hash)) => enc.array(2)?.str(url)?.bytes(&hash)?,
+                        None => enc.null()?,
+                    };
 
-                    let cert_env = serde_json::json!({
-                        "type": "CertificateConway",
-                        "description": "DRep Registration Certificate",
-                        "cborHex": hex::encode(&cert_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                    let description = "DRep Key Registration Certificate";
+                    std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                     println!(
                         "DRep registration certificate written to: {}",
                         out_file.display()
@@ -670,25 +665,20 @@ impl GovernanceCmd {
                         &anchor_url,
                         &anchor_data_hash,
                     )?;
-                    enc.array(if anchor.is_some() { 3 } else { 2 })?;
+                    enc.array(3)?;
                     enc.u32(18)?;
                     enc.array(2)?;
                     enc.u32(0)?;
                     enc.bytes(&key_hash)?;
 
-                    if let Some((url, hash_bytes)) = anchor {
-                        enc.array(2)?;
-                        enc.str(url)?;
-                        enc.bytes(&hash_bytes)?;
-                    }
+                    // `anchor / nil`: the field is always there.
+                    match anchor {
+                        Some((url, hash)) => enc.array(2)?.str(url)?.bytes(&hash)?,
+                        None => enc.null()?,
+                    };
 
-                    let cert_env = serde_json::json!({
-                        "type": "CertificateConway",
-                        "description": "DRep Update Certificate",
-                        "cborHex": hex::encode(&cert_cbor)
-                    });
-
-                    std::fs::write(&out_file, serde_json::to_string_pretty(&cert_env)?)?;
+                    let description = "DRep Key Update Certificate";
+                    std::fs::write(&out_file, certificate_text(description, &cert_cbor))?;
                     println!("DRep update certificate written to: {}", out_file.display());
                     Ok(())
                 }
@@ -1900,6 +1890,15 @@ fn encode_prev_action_id(
         ),
     }
     Ok(())
+}
+
+/// A certificate file, byte for byte as cardano-cli 11.7 writes it.
+pub(super) fn certificate_text(description: &str, cbor: &[u8]) -> String {
+    let cbor_hex = hex::encode(cbor);
+    format!(
+        "{{\n    \"type\": \"Certificate\",\n    \"description\": \"{description}\",\n    \
+         \"cborHex\": \"{cbor_hex}\"\n}}\n"
+    )
 }
 
 /// An anchor that may be left out. `options` are the names of its two options.
