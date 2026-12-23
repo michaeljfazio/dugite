@@ -3,6 +3,7 @@
 use super::PerQueryHandler;
 use crate::node::n2c_query::types::{NodeStateSnapshot, UtxoQueryProvider, UtxoSnapshot};
 use crate::node::n2c_query::QueryHandler;
+use dugite_network::protocol::local_state_query::server::FAILED_QUERY;
 use dugite_network::{QueryHandler as _, UtxoViewPoint};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -38,7 +39,7 @@ fn handler(on_walk: impl Fn() + Send + Sync + 'static, max_running: usize) -> Pe
     let mut handler = QueryHandler::new(11);
     handler.set_utxo_provider(Arc::new(OnWalk(on_walk)));
     handler.set_max_running_queries(max_running);
-    PerQueryHandler(Arc::new(RwLock::new(handler)))
+    PerQueryHandler::fixed(Arc::new(RwLock::new(handler)))
 }
 
 /// A handler whose whole-set queries each say that they have begun and then wait for one
@@ -140,7 +141,9 @@ async fn a_panic_in_a_query_is_an_error_of_that_query() {
         .recv_timeout(LONG)
         .expect("an answer, not a dead task");
     assert!(
-        answer.as_ref().is_err_and(|e| e.contains("panicked")),
+        answer
+            .as_ref()
+            .is_err_and(|e| e.starts_with(FAILED_QUERY) && e.contains("panicked")),
         "{answer:?}"
     );
     let (_task, answer) = ask(&handler);
@@ -201,7 +204,7 @@ fn endless_handler() -> (
         begun: Mutex::new(begun_tx),
         stopped: Mutex::new(stopped_tx),
     }));
-    let handler = Arc::new(PerQueryHandler(Arc::new(RwLock::new(handler))));
+    let handler = Arc::new(PerQueryHandler::fixed(Arc::new(RwLock::new(handler))));
     (handler, begun_rx, stopped_rx)
 }
 

@@ -287,6 +287,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_header_history_lost_total` | How often the header states of our own last k blocks were lost. Until k more blocks are applied, headers of a chain that leaves ours before that point cannot be judged. Must stay 0 |
 | `dugite_chainsync_own_chain_stalled_total` | ChainSync sessions ended, without blaming the peer, because our own chain did not move for 300 s while one of the peer's headers waited for it |
 | `dugite_era_rule_disagreements_total` | Blocks of our own chain that a replay applied although they start another era than the hard-fork rule gives. It must stay 0: the same block from a peer would be refused |
+| `dugite_query_state_builds_total` | Ledger states built for local clients: at most one per block, and only when a client acquires one |
 | `dugite_blocks_forged_total` | Total blocks forged by this node |
 | `dugite_leader_checks_total` | Total VRF leader checks performed |
 | `dugite_leader_checks_not_elected_total` | Leader checks where node was not elected |
@@ -347,6 +348,8 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_utxo_store_flush_last_us` | Most recent LSM flush of the UTxO store, microseconds |
 | `dugite_utxo_store_compaction_max_us` | Longest single LSM compaction of the UTxO store since start, microseconds |
 | `dugite_utxo_store_compaction_last_us` | Most recent LSM compaction of the UTxO store, microseconds |
+| `dugite_query_state_build_last_ms` / `dugite_query_state_build_max_ms` | Duration of the last, and of the longest, build of a ledger state for local clients since the node started |
+| `dugite_query_state_locked_last_ms` / `dugite_query_state_locked_max_ms` | The part of a build in which the ledger is locked and a block has to wait |
 | `dugite_ledger_replay_duration_seconds` | Duration of last ledger replay in seconds |
 | `dugite_gsm_state` | Genesis State Machine state, in both consensus modes: 0=PreSyncing, 1=Syncing, 2=CaughtUp. A Praos node that uses ledger peers or peer sharing and no `bootstrapPeers` stays at 0 for good, at the tip too, as cardano-node does: take `dugite_tip_age_seconds` for its health |
 | `dugite_consensus_mode` | 0=Praos, 1=Ouroboros Genesis |

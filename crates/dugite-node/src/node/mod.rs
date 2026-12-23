@@ -5,7 +5,8 @@
 //!
 //! - [`epoch`]  — Snapshot policy, ledger snapshot save/prune/restore
 //! - [`serve`]  — N2N/N2C server adapters (BlockProvider, TxValidator, metrics bridges)
-//! - [`query`]  — N2C LocalStateQuery response building (`update_query_state`)
+//! - [`query`]  — N2C LocalStateQuery response building
+//! - [`local_state`] — the ledger state a local client acquires, built when it asks
 //! - [`sync`]   — Pipelined ChainSync loop, block processing, rollback, replay
 
 // NOTE: these two module-level `dead_code` allows are themselves stale for
@@ -43,6 +44,7 @@ mod invalid_block_punishment;
 mod invalid_blocks;
 pub(crate) mod ledger_view;
 pub(crate) mod linked_task;
+pub(crate) mod local_state;
 pub(crate) mod n2c_query;
 pub(crate) mod networking;
 mod no_shared_chain;
@@ -1627,7 +1629,10 @@ pub struct Node {
     /// Receiver for KeepAlive RTT measurements from connected peers.
     /// The main run loop uses these to update PeerManager EWMA and RTT gauges.
     keepalive_rtt_rx: Option<mpsc::Receiver<(SocketAddr, f64)>>,
+    #[cfg(test)]
     pub(crate) query_handler: Arc<RwLock<QueryHandler>>,
+    /// The states local clients acquire.
+    pub(crate) local_states: Arc<local_state::LocalStates>,
     pub(crate) peer_manager: Arc<RwLock<NodePeerManager>>,
     pub(crate) socket_path: PathBuf,
     pub(crate) database_path: PathBuf,
@@ -1784,13 +1789,6 @@ pub struct Node {
     /// shutdown.  Matches Haskell's snapshot policy in Background.hs.
     pub(crate) bg_snapshot_scheduler: SnapshotScheduler,
 
-    /// Instant of last `update_query_state()` call.
-    ///
-    /// Rate-limits the per-block N2C snapshot rebuild to at most once per
-    /// second. Without this guard the O(n²) DRep delegator scan (8k DReps ×
-    /// 38k reward accounts) stalls the apply loop for every single block.
-    last_query_state_update: Instant,
-
     /// The protocol version and cost models the mempool's Phase-2 results were last
     /// validated under, recorded at EVERY applied block (whatever the mempool holds) and
     /// FORGOTTEN (`None`) after every rollback (`forget_phase2_basis`).
@@ -1819,7 +1817,8 @@ pub struct Node {
     /// an output of a block on both chains is invalid at the point rolled back to and valid
     /// after the switch, and Haskell's mempool never sees that point. A submitter judges
     /// its tx against the ledger as it is on the way, and against the old pool.
-    switching_fork: std::sync::atomic::AtomicBool,
+    /// Nor does a local client acquire a point on the way (`local_state`).
+    switching_fork: Arc<std::sync::atomic::AtomicBool>,
 
     /// Wall-clock of the last `sync_volatile_wal()` call.  Used by
     /// `process_forward_blocks` to bound the in-catch-up WAL loss window by
@@ -3728,6 +3727,8 @@ impl Node {
         qh.set_chain_db(chain_db.clone());
         qh.set_max_running_queries(args.config.max_n2c_connections);
         let query_handler = Arc::new(RwLock::new(qh));
+        let volatile_wal_sync_at_tip = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let switching_fork = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         // Load block producer credentials if key paths are provided.
         // If ANY block production flag is set, ALL three must be present — a partial
@@ -4025,6 +4026,22 @@ impl Node {
             }
             Arc::new(m)
         };
+        let local_states = Arc::new(local_state::LocalStates::new(
+            ledger_state.clone(),
+            ledger_seq.clone(),
+            era_history.clone(),
+            query_handler.clone(),
+            query::QueryConstants::new(
+                shelley_genesis.as_ref(),
+                args.config.network.system_start().to_string(),
+                network_magic,
+                consensus_security_param,
+            ),
+            volatile_wal_sync_at_tip.clone(),
+            switching_fork.clone(),
+            ledger_halt.subscribe(),
+            node_metrics.clone(),
+        ));
 
         // Log P2P configuration at startup for diagnostics.
         info!(
@@ -4180,7 +4197,9 @@ impl Node {
             startup_stop: None,
             startup_probe: None,
             keepalive_rtt_rx: None,
+            #[cfg(test)]
             query_handler,
+            local_states,
             peer_manager: Arc::new(RwLock::new({
                 let mut pm = NodePeerManager::new(PeerManagerConfig::default());
                 pm.set_gsm_event_tx(gsm_event_tx.clone());
@@ -4264,16 +4283,15 @@ impl Node {
                 ));
                 sched
             },
-            last_query_state_update: Instant::now(),
             mempool_phase2_basis: std::sync::Mutex::new(None),
             phase2_basis_forgotten_by_rollback: std::sync::atomic::AtomicBool::new(false),
-            switching_fork: std::sync::atomic::AtomicBool::new(false),
+            switching_fork,
             last_volatile_wal_sync: Instant::now(),
             last_leadership_slot: None,
             no_ledger_view_reported: false,
             no_forge_era_logged: None,
             ingestion_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            volatile_wal_sync_at_tip: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            volatile_wal_sync_at_tip,
             // Snapshot worker (issue #695): channel + handle are set
             // in `Node::run` once the tokio runtime is active.
             snapshot_tx: None,
@@ -5284,9 +5302,8 @@ impl Node {
             }
         }
 
-        // Initialize query state from current ledger so N2C queries
-        // work immediately (before we reach chain tip or the periodic timer fires)
-        self.update_query_state().await;
+        // The first local client should not have to wait for its state.
+        self.local_states.rebuild().await;
 
         // SIGHUP handler is set up after peer_manager initialization below
 
@@ -5336,7 +5353,7 @@ impl Node {
             let n2c_socket_path = self.socket_path.clone();
             let n2c_shutdown_rx = shutdown_rx.clone();
             let n2c_network_magic = self.network_magic;
-            let n2c_query_handler = self.query_handler.clone();
+            let n2c_local_states = self.local_states.clone();
             let n2c_mempool = self.mempool.clone();
             let n2c_metrics = self.metrics.clone();
             // Build the block provider for LocalChainSync
@@ -5469,7 +5486,7 @@ impl Node {
                                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                     let active = ActiveN2cConnection::new(conn_metrics.clone());
 
-                                    let qh = n2c_query_handler.clone();
+                                    let states = n2c_local_states.clone();
                                     let bp = n2c_block_provider.clone();
                                     let mp = n2c_mempool.clone();
                                     let tv = n2c_tx_validator.clone();
@@ -5492,7 +5509,7 @@ impl Node {
                                         #[cfg(test)]
                                         panics.in_connection();
                                         if let Err(e) = Self::handle_n2c_connection(
-                                            stream, magic, qh, bp, mp, tv, ann_rx,
+                                            stream, magic, states, bp, mp, tv, ann_rx,
                                             rb_rx, metrics, queries,
                                         )
                                         .await
@@ -9361,6 +9378,9 @@ impl Node {
         if settled {
             self.unsettled_selections = 0;
         }
+        // Before the flag is cleared: while catching up, a state made up to 30 s ago is given
+        // to local clients, and one from before the switch is of the abandoned chain.
+        self.local_states.forget().await;
         self.switching_fork
             .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Some(replay) = replay {
@@ -9965,9 +9985,10 @@ impl Node {
     /// would lose every tx that depends on a block of the chain about to come
     /// back. So no rollback judges the pool during a switch (`Node::switching_fork`).
     ///
-    /// `post_block_apply_updates` runs here and not per block, which keeps its
-    /// rate limiter on `update_query_state` effective.
+    /// `post_block_apply_updates` runs here and not per block.
     async fn follow_fork_switch(&mut self, replay: ForkReplay) {
+        // For the deferred flush; a switch has done it.
+        self.local_states.forget().await;
         // The node is shutting down, on a ledger that may be no chain's.
         if self.ledger_halted().is_some() {
             return;
@@ -9987,17 +10008,10 @@ impl Node {
         };
         // From the ledger and not from the stored block: Origin has none, and one that
         // cannot be read is still the tip.
-        let refreshed = self.last_query_state_update;
         let slot = tip.point.slot();
         let slot = slot.unwrap_or(dugite_primitives::time::SlotNo(0));
         self.post_block_apply_updates(era, slot, tip.block_number)
             .await;
-        // No block may follow soon, and the snapshot would show the abandoned tip as
-        // long. So the limit on its refresh does not hold here.
-        if !replayed && self.last_query_state_update == refreshed {
-            self.update_query_state().await;
-            self.last_query_state_update = Instant::now();
-        }
         // The transactions of EVERY replayed block are confirmed. A pooled tx that only
         // the last block's list would miss is refused as already spent, and its pooled
         // children leave with it.
@@ -11388,15 +11402,15 @@ impl Node {
     /// at live tip.
     ///
     /// Updates the Prometheus block_number/slot/tip_slot_time_ms/epoch gauges,
-    /// refreshes `compute_sync_progress`, and refreshes the N2C `NodeStateSnapshot`
-    /// (rate-limited to once per second to avoid the O(n²) DRep scan stalling
-    /// the apply loop). It does NOT touch the mempool's pool: that is
+    /// and refreshes `compute_sync_progress`. It does NOT touch the mempool's pool: that is
     /// [`Node::sync_mempool_with_ledger`], which the caller runs AFTER announcing the block.
+    /// Nor does it build the state for local queries: a client that acquires one does
+    /// ([`local_state`]).
     ///
     /// Both `apply_fetched_block` and `try_forge_block_at` MUST call this
     /// after a successful block adopt.  Before this helper existed the forge
-    /// path skipped every one of these updates, leaving Prometheus and N2C
-    /// tip queries stale on every own-forged block.
+    /// path skipped every one of these updates, leaving Prometheus stale on
+    /// every own-forged block.
     async fn post_block_apply_updates(
         &mut self,
         block_era: dugite_primitives::era::Era,
@@ -11438,6 +11452,9 @@ impl Node {
                 )
             };
             self.metrics.set_epoch(live_epoch);
+            self.local_states
+                .in_epoch(dugite_primitives::time::EpochNo(live_epoch))
+                .await;
             self.metrics.set_protocol_version(pv_major, pv_minor);
             // Keep the pots gauges as live as the epoch gauge.  This per-block
             // path runs at tip too (unlike the catch-up-only inline store in
@@ -11477,27 +11494,7 @@ impl Node {
 
         let t_after_metrics = if timing { Some(Instant::now()) } else { None };
 
-        // 2. N2C snapshot refresh, rate-limited by `query_state_refresh_interval`:
-        //    1 Hz at tip, 30 s during catch-up.  The rebuild is ~1.4 s at
-        //    mainnet scale and runs synchronously on the apply task, so the
-        //    catch-up cadence directly bounds bulk-sync throughput.  Same
-        //    at-tip signal as the WAL/snapshot/LedgerSeq catch-up modes
-        //    (updated per applied block in `apply_fetched_block`).
-        let at_tip = self
-            .volatile_wal_sync_at_tip
-            .load(std::sync::atomic::Ordering::Relaxed);
-        let query_state_ran =
-            if self.last_query_state_update.elapsed() >= query_state_refresh_interval(at_tip) {
-                self.update_query_state().await;
-                self.last_query_state_update = std::time::Instant::now();
-                true
-            } else {
-                false
-            };
-
-        let t_after_query_state = if timing { Some(Instant::now()) } else { None };
-
-        // 3. Ledger snapshot scheduler (Bug F fix, 2026-05-16).
+        // 2. Ledger snapshot scheduler (Bug F fix, 2026-05-16).
         //
         // Previously snapshots were only written by `process_forward_blocks`
         // (the bulk-sync code path) and by graceful shutdown.  The live-tip
@@ -11549,17 +11546,14 @@ impl Node {
         // step is dominating the apply loop at epoch 28-29 (issue #702).
         // Log lines use structured fields so they can be extracted with
         //   grep '"post_apply_timing"' node.log | jq ...
-        if let (Some(t0), Some(t1), Some(t3)) = (t_start, t_after_metrics, t_after_query_state) {
+        if let (Some(t0), Some(t1)) = (t_start, t_after_metrics) {
             let metrics_us = t1.duration_since(t0).as_micros();
-            let query_state_us = t3.duration_since(t1).as_micros();
-            let snapshot_us = t3.elapsed().as_micros();
+            let snapshot_us = t1.elapsed().as_micros();
             let total_us = t0.elapsed().as_micros();
             info!(
                 slot = block_slot.0,
                 block = block_number.0,
                 metrics_us,
-                query_state_ran,
-                query_state_us,
                 snapshot_us,
                 total_us,
                 "post_apply_timing"
@@ -11730,7 +11724,7 @@ impl Node {
     async fn handle_n2c_connection(
         stream: tokio::net::UnixStream,
         network_magic: u64,
-        query_handler: Arc<RwLock<QueryHandler>>,
+        local_states: Arc<local_state::LocalStates>,
         block_provider: Arc<serve::ChainDBBlockProvider>,
         mempool: Arc<Mempool>,
         tx_validator: Arc<serve::LedgerTxValidator>,
@@ -11871,9 +11865,8 @@ impl Node {
 
         // LocalStateQuery server. The shared handler's lock is never held across a
         // query or an await: see `PerQueryHandler`.
-        let lsq_handler = query_handler;
         let lsq_task = tokio::spawn(async move {
-            let wrapper = PerQueryHandler(lsq_handler);
+            let wrapper = PerQueryHandler::new(local_states);
             if let Err(e) = protocol::local_state_query::server::LocalStateQueryServer::run(
                 &mut sq_ch, &wrapper,
             )
@@ -13133,12 +13126,12 @@ pub(crate) fn refuse_injection_on_mainnet(
 
 /// The query handler as a local connection's LocalStateQuery server uses it.
 ///
-/// The shared handler's lock is held only for a moment: to pin the current state at
-/// `acquire`, and at each query to take a handler of the connection's own
-/// (`QueryHandler::detached`, a few `Arc` clones). The query itself runs with no lock on
-/// the shared handler. `Node::update_query_state` takes that lock for writing on the
-/// task that applies blocks, so a query that ran under the read guard made block apply
-/// wait for as long as it took: seconds for a large reply, for any local client.
+/// The state is that of the node's tip when the client acquires
+/// ([`local_state::LocalStates::current`]), which builds it if there is none yet.
+///
+/// The shared handler's lock is held only for a moment, to take a handler of the
+/// connection's own (`QueryHandler::detached`, a few `Arc` clones). The query itself runs
+/// with no lock on the shared handler, so a new state can be stored while it runs.
 ///
 /// A query answers from the state its acquisition pinned (the `Acquired` it is given),
 /// not from the handler's current one, so what it answers is unchanged.
@@ -13146,12 +13139,32 @@ pub(crate) fn refuse_injection_on_mainnet(
 /// The server's queries go through [`run_query`](dugite_network::QueryHandler::run_query):
 /// each runs on a thread of the blocking pool, so a long one takes no worker thread from
 /// the rest of the node.
-struct PerQueryHandler(Arc<RwLock<QueryHandler>>);
+struct PerQueryHandler {
+    shared: Arc<RwLock<QueryHandler>>,
+    /// `None` only in tests, for a handler whose state is given.
+    states: Option<Arc<local_state::LocalStates>>,
+}
 
 impl PerQueryHandler {
+    fn new(states: Arc<local_state::LocalStates>) -> Self {
+        PerQueryHandler {
+            shared: states.handler(),
+            states: Some(states),
+        }
+    }
+
+    /// Over a handler whose state no ledger renews.
+    #[cfg(test)]
+    fn fixed(shared: Arc<RwLock<QueryHandler>>) -> Self {
+        PerQueryHandler {
+            shared,
+            states: None,
+        }
+    }
+
     /// A handler of this connection's own; the shared one's lock is released on return.
     fn detached(&self) -> QueryHandler {
-        tokio::task::block_in_place(|| self.0.blocking_read().detached())
+        tokio::task::block_in_place(|| self.shared.blocking_read().detached())
     }
 }
 
@@ -13167,13 +13180,28 @@ impl dugite_network::QueryHandler for PerQueryHandler {
         // ChainDB, and the shared handler's lock must not be held meanwhile.
         dugite_network::QueryHandler::acquire(&self.detached(), target)
     }
+    /// On the state of the node's tip, which is built first when it has to be. That takes
+    /// seconds on a large ledger and happens on a blocking thread.
+    async fn run_acquire(
+        &self,
+        target: &dugite_network::protocol::local_state_query::AcquireTarget,
+    ) -> Result<
+        Result<Self::Acquired, dugite_network::protocol::local_state_query::AcquireFailure>,
+        String,
+    > {
+        let handler = match &self.states {
+            Some(states) => states.current().await?,
+            None => self.shared.read().await.detached(),
+        };
+        Ok(dugite_network::QueryHandler::acquire(&handler, target))
+    }
     /// Decode, answer and encode on a blocking thread.
     ///
     /// A blocking thread cannot be stopped from outside. When the connection ends while
     /// its query runs, dropping this future sets the query's `abandoned` flag, and the
     /// query keeps its permit until it is done: the permit counts running queries, not
-    /// waiting clients. A panic in the query is this one's error, which ends the
-    /// connection as any refused query does.
+    /// waiting clients. A panic in the query is this one's error, and reported as a
+    /// fault of this node; it ends the connection.
     ///
     /// The node's stop ends the local connections the same way. It waits for the runtime's
     /// blocking threads at its end, so a query whose length grows with the ledger must look
@@ -13184,12 +13212,13 @@ impl dugite_network::QueryHandler for PerQueryHandler {
         acquired: &Self::Acquired,
         query_cbor: &[u8],
     ) -> Result<Vec<u8>, String> {
-        let shared = self.0.read().await.detached();
+        use dugite_network::protocol::local_state_query::server::{failed_query, refused_query};
+        let shared = self.shared.read().await.detached();
         let permit = if n2c_query::has_constant_cost(query_cbor) {
             None
         } else {
             let permit = shared.running().acquire_owned().await;
-            Some(permit.map_err(|e| format!("no permit to run the query: {e}"))?)
+            Some(permit.map_err(|e| refused_query(format!("no permit to run the query: {e}")))?)
         };
         let abandoned = SetOnDrop(Arc::default());
         let handler = shared.abandoned_by(Arc::clone(&abandoned.0));
@@ -13200,7 +13229,7 @@ impl dugite_network::QueryHandler for PerQueryHandler {
             dugite_network::QueryHandler::handle_query(&handler, &acquired, &query_cbor)
         })
         .await
-        .unwrap_or_else(|e| Err(format!("the query did not finish: {e}")))
+        .unwrap_or_else(|e| Err(failed_query(format!("the query did not finish: {e}"))))
     }
     fn handle_query(
         &self,
@@ -13331,6 +13360,7 @@ fn protocol_error_kind(e: &dugite_network::error::ProtocolError) -> &'static str
         ProtocolError::InvalidMessage { .. } => "invalid message",
         ProtocolError::CborDecode { .. } => "decode error",
         ProtocolError::QueryRefused { .. } => "refused query",
+        ProtocolError::QueryFailed { .. } => "failed query",
         ProtocolError::StateViolation { .. } => "state violation",
         ProtocolError::Mux(mux) => mux_error_kind(mux),
         _ => "other",
@@ -13469,44 +13499,6 @@ pub(crate) fn next_forged_block_number(
     }
 }
 
-/// Minimum interval between N2C `LocalStateQuery` snapshot rebuilds.
-///
-/// The rebuild (`Node::update_query_state`) walks every delegation, pool,
-/// and DRep in the ledger state — ~1.4 s at mainnet epoch-334 scale — and
-/// runs synchronously on the apply task with the ledger read lock held.
-///
-/// At tip there is NO minimum: every applied block refreshes.
-///
-/// It used to be 1 Hz there, and the skip that produced was a defect.
-/// `MsgAcquire` pins this snapshot, so a skipped refresh leaves the acquired
-/// point behind the node's own chain — and because the refresh is driven only
-/// by block apply, it stays behind until the NEXT block, which across an
-/// empty-slot gap is unbounded. Measured on the devnet: 3.0 s and 4.0 s
-/// windows in which LocalStateQuery served a UTxO view older than the chain
-/// LocalTxSubmission was validating against, so the node helped build a
-/// transaction and then correctly rejected it.
-///
-/// Upstream cannot express that state: `ChainDB.allocInRegistryReadOnlyForkerAtPoint`
-/// allocates a forker against the CURRENT LedgerDB on every `MsgAcquire`
-/// (`Ouroboros/Consensus/Network/NodeToClient.hs`,
-/// `release-ouroboros-consensus-3.0.1.0`), and `answerQuery` reads only that
-/// forker — most queries are `QFNoTables`, answered purely from the pinned
-/// state. There is no cadence anywhere upstream, and `VolatileTip` can never
-/// lag the node's own adopted chain.
-///
-/// Removing the limit at tip is close to free, for the same reason the 1 Hz
-/// limit was called negligible: the rebuild is amortised over ~20 s block
-/// arrivals, so the limit almost never binds. The one case where it DID bind —
-/// two blocks under a second apart — is exactly the defect. Cost is unchanged
-/// in the common case and bounded by apply-task serialisation in a burst.
-///
-/// During catch-up the cadence is UNCHANGED. There the apply loop is the sync
-/// throughput bottleneck: an unconditional 1 Hz cadence stalled it for ~60 % of
-/// wall time on mainnet (a metronomic ~1.4 s pause every ~2.5 s, measured
-/// 2026-06-10), so it stays at the 30 s documented on `update_query_state`.
-/// The snapshot therefore still LAGS while catching up — but coherently, and
-/// it converges; that is a lag, not the torn read a per-field refresh would
-/// have introduced.
 /// Record the Phase-2 basis of the ledger now in force and say whether the Phase-2 results
 /// of the transactions still in the mempool are stale (the basis differs from the recorded
 /// one, or none was recorded).
@@ -13560,14 +13552,6 @@ pub(crate) fn forget_phase2_basis(
     *recorded = None;
     if advance {
         mempool.advance_phase2_generation();
-    }
-}
-
-pub(crate) fn query_state_refresh_interval(at_tip: bool) -> std::time::Duration {
-    if at_tip {
-        std::time::Duration::ZERO
-    } else {
-        std::time::Duration::from_secs(30)
     }
 }
 
@@ -15781,6 +15765,8 @@ mod local_query_tests;
 #[cfg(test)]
 mod local_root_duplex_tests;
 #[cfg(test)]
+mod local_state_tests;
+#[cfg(test)]
 mod mempool_backpressure_tests;
 #[cfg(test)]
 mod mempool_capacity_tests;
@@ -16736,8 +16722,8 @@ mod tests {
         assert_eq!(value, 42);
     }
 
-    /// N2C query-snapshot refresh cadence: EVERY block at tip, 30 s during
-    /// catch-up.
+    /// How old a state a local client may be given: the tip's own at tip, 30 s
+    /// during catch-up. (That it is then the tip's is tested in `local_state_tests`.)
     ///
     /// This test previously asserted 1 Hz at tip, and its own comment carried
     /// the premise that made the defect invisible — "effectively per block,
@@ -16762,12 +16748,12 @@ mod tests {
     #[test]
     fn query_state_refresh_never_skips_a_block_at_tip() {
         assert!(
-            super::query_state_refresh_interval(true).is_zero(),
+            super::local_state::max_age(true).is_zero(),
             "a non-zero at-tip interval lets two blocks under that interval \
              apart leave the acquired point behind the node's own chain"
         );
         assert_eq!(
-            super::query_state_refresh_interval(false),
+            super::local_state::max_age(false),
             std::time::Duration::from_secs(30),
             "catch-up cadence must stay 30 s — 1 Hz there cost ~60% of wall \
              time on mainnet bulk sync"
@@ -19302,7 +19288,9 @@ mod tests {
             "pulsing",
             NodeStateSnapshot {
                 era: 6,
-                possible_reward_update: PossibleRewardUpdateSnapshot::Pulsing(Box::new(model)),
+                possible_reward_update: super::query::LazyRewardUpdate::already(
+                    PossibleRewardUpdateSnapshot::Pulsing(Box::new(model)),
+                ),
                 ..Default::default()
             },
         )

@@ -248,7 +248,7 @@ async fn get_era_start_for_the_next_era_is_not_the_safe_zone_horizon() {
         let ls = h.node.ledger_state.read().await;
         let eh = h.node.era_history.read().await;
         (
-            h.node.build_era_summaries_with(&ls, &eh, None),
+            crate::node::query::build_era_summaries_with(&ls, &eh, None),
             crate::node::query::known_era_transition(&eh),
         )
     };
@@ -303,13 +303,16 @@ async fn a_known_hard_fork_ends_the_era_at_the_fork_epoch_and_starts_the_next() 
         ls.set_hard_fork_triggers([(Era::Dijkstra, fork_epoch)].into_iter().collect());
         fork_epoch
     };
-    assert_eq!(h.node.known_hard_fork_epoch().await, Some(fork_epoch));
+    assert_eq!(
+        h.node.ledger_state.read().await.known_hard_fork(),
+        Some(fork_epoch)
+    );
 
     let (summaries, known) = {
         let ls = h.node.ledger_state.read().await;
         let eh = h.node.era_history.read().await;
         (
-            h.node.build_era_summaries_with(&ls, &eh, Some(fork_epoch)),
+            crate::node::query::build_era_summaries_with(&ls, &eh, Some(fork_epoch)),
             crate::node::query::known_era_end_bound(&eh, fork_epoch),
         )
     };
@@ -382,10 +385,10 @@ async fn a_known_hard_fork_ends_the_era_at_the_fork_epoch_and_starts_the_next() 
 async fn no_known_hard_fork_leaves_one_final_era() {
     let mut h = Harness::new_with(10, 40, dugite_storage::StorageConfig::default()).await;
     let _ = h.bootstrap(Era::Conway, 10).await;
-    assert_eq!(h.node.known_hard_fork_epoch().await, None);
+    assert_eq!(h.node.ledger_state.read().await.known_hard_fork(), None);
     let ls = h.node.ledger_state.read().await;
     let eh = h.node.era_history.read().await;
-    let summaries = h.node.build_era_summaries_with(&ls, &eh, None);
+    let summaries = crate::node::query::build_era_summaries_with(&ls, &eh, None);
     assert_eq!(
         summaries.len(),
         eh.to_era_summary_exports().len(),
@@ -425,7 +428,7 @@ async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline
     ] {
         h.node.ledger_state.write().await.blocks_after_voting = Some(blocks as u32);
         assert_eq!(
-            h.node.known_hard_fork_epoch().await,
+            h.node.ledger_state.read().await.known_hard_fork(),
             known,
             "{blocks} blocks"
         );
@@ -435,7 +438,11 @@ async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline
     // or one past it), is not this fork.
     for major in [11u64, 13] {
         set_definite_future_pparams(&h, major).await;
-        assert_eq!(h.node.known_hard_fork_epoch().await, None, "major {major}");
+        assert_eq!(
+            h.node.ledger_state.read().await.known_hard_fork(),
+            None,
+            "major {major}"
+        );
     }
     {
         use dugite_ledger::state::FuturePParams;
@@ -446,7 +453,7 @@ async fn a_version_trigger_is_known_only_after_k_blocks_past_the_voting_deadline
             FuturePParams::PotentialPParamsUpdate(Some(Box::new(pp)));
     }
     assert_eq!(
-        h.node.known_hard_fork_epoch().await,
+        h.node.ledger_state.read().await.known_hard_fork(),
         None,
         "not yet definite"
     );
@@ -458,10 +465,17 @@ async fn a_voted_hard_fork_before_conway_is_known_too() {
     let mut h = Harness::new_with(8, 5, dugite_storage::StorageConfig::default()).await;
     let _ = h.bootstrap(Era::Babbage, 8).await;
     h.vote_hard_fork(9).await;
-    assert_eq!(h.node.known_hard_fork_epoch().await, None, "too few blocks");
+    assert_eq!(
+        h.node.ledger_state.read().await.known_hard_fork(),
+        None,
+        "too few blocks"
+    );
     h.schedule_hard_fork(9).await;
     let next = h.ledger_epoch().await + 1;
-    assert_eq!(h.node.known_hard_fork_epoch().await, Some(next));
+    assert_eq!(
+        h.node.ledger_state.read().await.known_hard_fork(),
+        Some(next)
+    );
 }
 
 /// The production wiring, end to end: `update_query_state` decides the known fork, builds the

@@ -146,7 +146,12 @@ impl QueryHandler {
     /// Update the snapshot from the current node state.
     /// This is a cheap Arc pointer swap — no deep cloning of the snapshot data.
     pub fn update_state(&mut self, snapshot: NodeStateSnapshot) {
-        self.state = Arc::new(snapshot);
+        self.replace_state(snapshot);
+    }
+
+    /// [`Self::update_state`], giving back the state until now.
+    pub(crate) fn replace_state(&mut self, snapshot: NodeStateSnapshot) -> Arc<NodeStateSnapshot> {
+        std::mem::replace(&mut self.state, Arc::new(snapshot))
     }
 
     /// Build a lightweight "shadow" handler that shares everything with `self`
@@ -162,7 +167,7 @@ impl QueryHandler {
     /// snapshot pinned at MsgAcquire time, and delegate to the SAME unmodified
     /// internal methods on that shadow. No lock is touched here and no ledger
     /// data is deep-cloned — only `Arc`/`Option<Arc<_>>` pointers are cloned.
-    fn with_pinned_state(&self, pinned_state: Arc<NodeStateSnapshot>) -> QueryHandler {
+    pub(crate) fn with_pinned_state(&self, pinned_state: Arc<NodeStateSnapshot>) -> QueryHandler {
         QueryHandler {
             state: pinned_state,
             utxo_provider: self.utxo_provider.clone(),
@@ -180,8 +185,12 @@ impl QueryHandler {
         self.with_pinned_state(Arc::clone(&self.state))
     }
 
+    #[cfg(test)]
+    pub(crate) fn shared_state(&self) -> Arc<NodeStateSnapshot> {
+        Arc::clone(&self.state)
+    }
+
     /// Get a reference to the current node state snapshot
-    #[allow(dead_code)] // used in tests
     pub fn state(&self) -> &NodeStateSnapshot {
         &self.state
     }

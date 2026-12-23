@@ -187,7 +187,7 @@ pub enum QueryResult {
         /// See [`QueryResult::DebugEpochState::non_myopic`].
         non_myopic: Box<NonMyopicSnapshot>,
         /// `NewEpochState[4]` — `nesRu` (#1071). See [`PossibleRewardUpdateSnapshot`].
-        possible_reward_update: Box<PossibleRewardUpdateSnapshot>,
+        possible_reward_update: std::sync::Arc<PossibleRewardUpdateSnapshot>,
         /// See [`QueryResult::DebugEpochState::ledger_detail`].
         ledger_detail: std::sync::Arc<LedgerStateDetail>,
     },
@@ -1635,7 +1635,7 @@ pub struct NodeStateSnapshot {
     /// recomputing anything.
     pub non_myopic: NonMyopicSnapshot,
     /// `NewEpochState[4]` — `nesRu` (#1071). See [`PossibleRewardUpdateSnapshot`].
-    pub possible_reward_update: PossibleRewardUpdateSnapshot,
+    pub possible_reward_update: crate::node::query::LazyRewardUpdate,
     /// Constitution anchor URL
     pub constitution_url: String,
     /// Constitution anchor data hash
@@ -1787,7 +1787,7 @@ impl Default for NodeStateSnapshot {
             committee: CommitteeSnapshot::default(),
             gen_delegs: Vec::new(),
             non_myopic: NonMyopicSnapshot::default(),
-            possible_reward_update: PossibleRewardUpdateSnapshot::default(),
+            possible_reward_update: Default::default(),
             constitution_url: String::new(),
             constitution_hash: vec![0u8; 32],
             constitution_script: None,

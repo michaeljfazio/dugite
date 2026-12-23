@@ -206,6 +206,22 @@ const LATENCY_BUCKETS_MS: &[f64] = &[
     1.0, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0,
 ];
 
+/// The last and the longest of the durations recorded since the node started, in
+/// milliseconds (part of one counts as nothing).
+#[derive(Debug, Default)]
+pub struct LastAndMax {
+    pub last_ms: AtomicU64,
+    pub max_ms: AtomicU64,
+}
+
+impl LastAndMax {
+    pub fn record(&self, duration: Duration) {
+        let ms = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(ms, Ordering::Relaxed);
+        self.max_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+}
+
 /// Prometheus-style histogram with fixed buckets.
 #[derive(Debug)]
 pub struct Histogram {
@@ -583,6 +599,12 @@ pub struct NodeMetrics {
     /// ChainSync sessions ended because our own chain did not move while a header
     /// waited for it. The peer is not at fault.
     pub chainsync_own_chain_stalled_total: AtomicU64,
+    /// States built for local clients (LocalStateQuery); see `node::local_state`.
+    pub query_state_builds_total: AtomicU64,
+    /// From the moment such a build had the ledger's lock to the finished state.
+    pub query_state_build: LastAndMax,
+    /// The part of it under the ledger's lock, for which a block has to wait.
+    pub query_state_locked: LastAndMax,
     // Block production metrics
     pub leader_checks_total: AtomicU64,
     pub leader_checks_not_elected: AtomicU64,
@@ -980,6 +1002,9 @@ impl NodeMetrics {
             header_check_state_mismatches_total: AtomicU64::new(0),
             header_history_lost_total: AtomicU64::new(0),
             chainsync_own_chain_stalled_total: AtomicU64::new(0),
+            query_state_builds_total: AtomicU64::new(0),
+            query_state_build: LastAndMax::default(),
+            query_state_locked: LastAndMax::default(),
             leader_checks_total: AtomicU64::new(0),
             leader_checks_not_elected: AtomicU64::new(0),
             forge_failures: AtomicU64::new(0),
@@ -2002,6 +2027,11 @@ impl NodeMetrics {
                 &era_rule_disagreements,
             ),
             (
+                "dugite_query_state_builds_total",
+                "Ledger states built for local clients (LocalStateQuery)",
+                &self.query_state_builds_total,
+            ),
+            (
                 "dugite_leader_checks_total",
                 "Total VRF leader checks performed",
                 &self.leader_checks_total,
@@ -2479,6 +2509,26 @@ impl NodeMetrics {
                 "dugite_utxo_store_compaction_last_us",
                 "Most recent completed LSM compaction of the UTxO store, microseconds",
                 &dugite_lsm::timing::PROCESS.compaction.last_us,
+            ),
+            (
+                "dugite_query_state_build_last_ms",
+                "Duration of the last build of a ledger state for local clients",
+                &self.query_state_build.last_ms,
+            ),
+            (
+                "dugite_query_state_build_max_ms",
+                "Longest build of a ledger state for local clients since the node started",
+                &self.query_state_build.max_ms,
+            ),
+            (
+                "dugite_query_state_locked_last_ms",
+                "Time the last build of a state for local clients held the ledger's lock",
+                &self.query_state_locked.last_ms,
+            ),
+            (
+                "dugite_query_state_locked_max_ms",
+                "Longest time a build of a state for local clients held the ledger's lock",
+                &self.query_state_locked.max_ms,
             ),
             (
                 "dugite_ledger_replay_duration_seconds",

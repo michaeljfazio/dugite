@@ -352,6 +352,12 @@ pub enum ProtocolError {
         /// The query and why it is not answered, with what the user can do about it.
         reason: String,
     },
+    /// This node failed while it answered a local state query, or while it made the state to
+    /// acquire: a panic. Its own fault, not the client's, and not a refusal.
+    QueryFailed {
+        /// What failed.
+        reason: String,
+    },
     /// Protocol state machine is in an unexpected state for the operation.
     StateViolation {
         /// Name of the mini-protocol.
@@ -458,6 +464,9 @@ impl fmt::Display for ProtocolError {
             }
             Self::QueryRefused { reason } => {
                 write!(f, "LocalStateQuery: query refused: {reason}")
+            }
+            Self::QueryFailed { reason } => {
+                write!(f, "LocalStateQuery: this node failed to answer: {reason}")
             }
             Self::StateViolation {
                 protocol,
