@@ -564,8 +564,6 @@ pub struct NodeMetrics {
     pub header_check_unmeasured_byron_total: AtomicU64,
     /// ChainSync headers whose signatures were not judged: Shelley to Alonzo.
     pub header_check_unmeasured_older_era_total: AtomicU64,
-    /// ChainSync headers not judged: they do not decode.
-    pub header_check_unmeasured_undecodable_total: AtomicU64,
     /// Headers on which the full header check and the ledger agree.
     pub header_check_confirmed_total: AtomicU64,
     /// Headers the full header check would refuse although the ledger applied their block; must stay 0.
@@ -971,7 +969,6 @@ impl NodeMetrics {
             header_check_unmeasured_unfinished_total: AtomicU64::new(0),
             header_check_unmeasured_byron_total: AtomicU64::new(0),
             header_check_unmeasured_older_era_total: AtomicU64::new(0),
-            header_check_unmeasured_undecodable_total: AtomicU64::new(0),
             header_check_confirmed_total: AtomicU64::new(0),
             header_check_false_refusals_total: AtomicU64::new(0),
             header_check_missed_total: AtomicU64::new(0),
@@ -1510,7 +1507,7 @@ impl NodeMetrics {
     /// [`Finding::ALL`].
     fn followed_with(&self, finding: Finding) -> &AtomicU64 {
         use LeftOut::*;
-        let [passed, refused, out_of_place, no_state, wait, undecodable, byron, older_era] =
+        let [passed, refused, out_of_place, no_state, wait, byron, older_era] =
             &self.chainsync_headers_followed;
         match finding {
             Finding::Passed => passed,
@@ -1518,7 +1515,6 @@ impl NodeMetrics {
             Finding::LeftOut(OutOfPlace) => out_of_place,
             Finding::LeftOut(NoState) => no_state,
             Finding::LeftOut(Wait) => wait,
-            Finding::LeftOut(Undecodable) => undecodable,
             Finding::LeftOut(Byron) => byron,
             Finding::LeftOut(OlderEra) => older_era,
         }
@@ -1951,11 +1947,6 @@ impl NodeMetrics {
                 "dugite_header_check_unmeasured_older_era_total",
                 "ChainSync headers whose signatures were not judged: Shelley to Alonzo",
                 &self.header_check_unmeasured_older_era_total,
-            ),
-            (
-                "dugite_header_check_unmeasured_undecodable_total",
-                "ChainSync headers not judged: they do not decode",
-                &self.header_check_unmeasured_undecodable_total,
             ),
             (
                 "dugite_header_check_confirmed_total",

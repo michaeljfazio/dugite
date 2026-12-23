@@ -17,8 +17,10 @@ use tokio_util::sync::CancellationToken;
 use super::connection_lifecycle::PendingHeader;
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
-use super::header_shadow::{Finding, HeaderShadow, LeftOut, PeerShadow, WireHeader};
-use super::header_shadow_tests::{at, chain, header_of, send, send_wire, session, sibling, tagged};
+use super::header_shadow::{Finding, HeaderShadow, LeftOut, PeerShadow};
+use super::header_shadow_tests::{
+    at, byron, chain, header_of, send, send_wire, session, sibling, tagged,
+};
 use super::header_wait::{wait_for_header, Gate, Tips, OWN_CHAIN_STALL};
 use super::vrf_output_tests::{conway_wire_header, signed_block};
 use crate::metrics::NodeMetrics;
@@ -401,16 +403,12 @@ async fn a_tie_of_byron_tips_goes_to_the_boundary_block() {
         // Another block than ours, near enough to be followed.
         let last = (parent.slot.0 + 1, Hash32::from_bytes([7; 32]));
         let mut peer = session(&h, &at((parent.slot.0, parent.header_hash)));
-        let arrived = WireHeader {
-            tip: HeaderTip {
-                slot: SlotNo(last.0),
-                hash: last.1,
-                block_no: ours.block_number,
-            },
-            prev_hash: Some(parent.header_hash),
-            wrapped: &wire,
+        let tip = HeaderTip {
+            slot: SlotNo(last.0),
+            hash: last.1,
+            block_no: ours.block_number,
         };
-        send_wire(&mut peer, &arrived).await;
+        send_wire(&mut peer, &byron(tip, parent.header_hash)).await;
         // Byron's range is 2k slots from the last block both chains have.
         let end = parent.slot.0 + 1 + 2 * 2160;
         assert_eq!(

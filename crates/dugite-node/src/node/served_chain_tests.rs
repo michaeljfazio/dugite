@@ -2,7 +2,7 @@
 //! `ChainDBBlockProvider` on a real store, read back by our own client's code.
 
 use super::serve::ChainDBBlockProvider;
-use super::sync::extract_hash_from_header;
+use super::wire_header::WireHeader;
 use dugite_network::codec::Point;
 use dugite_network::protocol::blockfetch::server::BlockFetchServer;
 use dugite_network::protocol::blockfetch::{self, BlockFetchMessage};
@@ -203,7 +203,7 @@ async fn a_peer_syncs_byron_from_us() {
         for (i, (_, block)) in stored.iter().enumerate() {
             let header = peer.next_header().await;
             assert_eq!(
-                extract_hash_from_header(&header),
+                WireHeader::read(&header, 0).expect("a header").facts.hash,
                 *block.hash().as_bytes(),
                 "{case}: header {i}"
             );
@@ -214,7 +214,7 @@ async fn a_peer_syncs_byron_from_us() {
         peer.intersect(points[0].clone()).await;
         let header = peer.next_header().await;
         assert_eq!(
-            extract_hash_from_header(&header),
+            WireHeader::read(&header, 0).expect("a header").facts.hash,
             *stored[1].1.hash().as_bytes(),
             "{case}: the block after the boundary block"
         );

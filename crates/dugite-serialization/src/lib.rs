@@ -24,7 +24,7 @@ pub use decode::{
     decode_native_script_cbor, decode_native_script_cbor_for_era, decode_plutus_data_cbor,
     decode_transaction, decode_transaction_for_era, decode_transaction_input,
     decode_transaction_output, decode_wire_wrapped_block_header, decode_wrapped_block_header,
-    plutus_data_element_spans, reference_native_script_original_bytes,
+    plutus_data_element_spans, reference_native_script_original_bytes, unwrap_wire_header,
     witness_native_script_original_bytes,
 };
 
