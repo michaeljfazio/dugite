@@ -359,26 +359,7 @@ impl N2CClient {
         enc.u32(2).map_err(cbor_err)?; // GetChainBlockNo (top-level tag 2)
         self.send_acquired_query(buf).await?;
         let result = self.recv_query().await?;
-        // Response: MsgResult [4, WithOrigin BlockNo]
-        // WithOrigin: Origin = word(0), At n = array(2)[1, n]
-        let mut dec = minicbor::Decoder::new(&result);
-        strip_msg_result(&mut dec)?;
-        match dec.datatype().unwrap_or(minicbor::data::Type::Undefined) {
-            minicbor::data::Type::U8
-            | minicbor::data::Type::U16
-            | minicbor::data::Type::U32
-            | minicbor::data::Type::U64 => {
-                // Origin encoded as bare word(0)
-                Ok(dec.u64().unwrap_or(0))
-            }
-            _ => {
-                // At n encoded as array(2)[1, n]
-                let _ = dec.array();
-                let _disc = dec.u64().unwrap_or(0);
-                dec.u64()
-                    .map_err(|e| protocol_err(format!("bad block_no: {e}")))
-            }
-        }
+        parse_block_no_result(&result)
     }
 
     /// Query protocol parameters (`GetCurrentPParams` -- Shelley query tag 3).
@@ -1620,6 +1601,19 @@ fn parse_chain_point_result(payload: &[u8]) -> Result<Option<(u64, Vec<u8>)>, Ne
     }
 }
 
+/// Parse a `GetChainBlockNo` MsgResult: `WithOrigin BlockNo`, `[0]` for the origin, which is
+/// block 0 here, or `[1, block number]`.
+fn parse_block_no_result(payload: &[u8]) -> Result<u64, NetworkError> {
+    let bad = |e: minicbor::decode::Error| protocol_err(format!("bad block number: {e}"));
+    let mut dec = minicbor::Decoder::new(payload);
+    strip_msg_result(&mut dec)?;
+    match (dec.array().map_err(bad)?, dec.u8().map_err(bad)?) {
+        (Some(1), 0) => Ok(0),
+        (Some(2), 1) => dec.u64().map_err(bad),
+        other => Err(protocol_err(format!("not a block number: {other:?}"))),
+    }
+}
+
 /// Parse a `GetEpochNo` MsgResult into a `u64`.
 fn parse_epoch_result(payload: &[u8]) -> Result<u64, NetworkError> {
     let mut dec = minicbor::Decoder::new(payload);
@@ -2502,6 +2496,23 @@ mod tests {
         let mut a_text = reply;
         a_text[5] = 0x61;
         assert!(parse_protocol_params_cbor(&a_text).is_err());
+    }
+
+    /// The forms cardano-cli 11.7.0.0 reads and refuses for the same bytes.
+    #[test]
+    fn a_block_number_that_does_not_decode_is_not_block_0() {
+        assert_eq!(parse_block_no_result(&[0x82, 4, 0x81, 0]).unwrap(), 0);
+        assert_eq!(parse_block_no_result(&[0x82, 4, 0x82, 1, 7]).unwrap(), 7);
+        for bad in [
+            &[0x82, 4, 0][..],
+            &[0x82, 4, 0x81, 7],
+            &[0x82, 4, 0x82, 0, 7],
+            &[0x82, 4, 0x82, 1],
+            &[0x82, 4, 0x61, 0x78],
+            &[0x82, 3, 0x81, 0],
+        ] {
+            assert!(parse_block_no_result(bad).is_err(), "{bad:02x?}");
+        }
     }
 
     /// GetLedgerTip bare-Point golden vector (issue #407).
