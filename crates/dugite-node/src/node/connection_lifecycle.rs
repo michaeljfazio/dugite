@@ -187,6 +187,7 @@ pub(crate) fn txsubmission_server_task(
     mempool: Arc<Mempool>,
     metrics: Arc<NodeMetrics>,
     tx_validator: Arc<dyn TxValidator>,
+    init_delay: Duration,
 ) -> ServerProtocolTaskFn {
     Arc::new(move |mut channel, cancel: CancellationToken| {
         let mempool = mempool.clone();
@@ -200,6 +201,7 @@ pub(crate) fn txsubmission_server_task(
                     mempool,
                     metrics,
                     tx_validator,
+                    init_delay,
                 ) => {
                     match result {
                         Ok(stats) => {
@@ -498,6 +500,7 @@ pub(crate) async fn run_n2n_txsubmission_server(
     mempool: Arc<Mempool>,
     metrics: Arc<NodeMetrics>,
     validator: Arc<dyn TxValidator>,
+    init_delay: Duration,
 ) -> Result<
     dugite_network::protocol::txsubmission::server::TxSubmissionStats,
     dugite_network::ProtocolError,
@@ -532,7 +535,7 @@ pub(crate) async fn run_n2n_txsubmission_server(
                 .map(|(_, tx)| *tx.hash.as_bytes())
         }
     };
-    dugite_network::TxSubmissionServer::run(channel, known, txid_of, on_tx).await
+    dugite_network::TxSubmissionServer::run_after(init_delay, channel, known, txid_of, on_tx).await
 }
 
 /// Decode one BlockFetch `MsgBlock` payload: the bytes inside its `#6.24` wrapper.
@@ -1499,6 +1502,11 @@ pub(super) const REPROMOTE_ERROR_DELAY: Duration = Duration::from_secs(10);
 /// `ConnectionManager/Core.hs` L274).
 const DEFAULT_TIME_WAIT: Duration = Duration::from_secs(60);
 
+/// `defaultTxSubmissionInitDelay` (ouroboros-network 2.1.1.0,
+/// `TxSubmission/Inbound/V2/Types.hs` L856-857): how long the TxSubmission2 server waits after a
+/// peer's `MsgInit` before it asks for the first tx ids.
+const DEFAULT_TX_SUBMISSION_INIT_DELAY: Duration = Duration::from_secs(60);
+
 /// Manages per-peer connections and temperature transitions.
 ///
 /// Matches Haskell `PeerStateActions`: temperature-based protocol activation
@@ -1761,6 +1769,9 @@ pub struct ConnectionLifecycleManager {
 
     /// `TimeWaitTimeout`: how long a peer we demoted to cold is not dialled.
     time_wait: Duration,
+    /// `TxSubmissionInitDelay`: the wait before the first request for tx ids on every
+    /// connection's TxSubmission2 server.
+    tx_submission_init_delay: Duration,
 
     /// Per-peer PeerSharing client request channels.
     ///
@@ -1939,12 +1950,23 @@ impl ConnectionLifecycleManager {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             closing: HashMap::new(),
             time_wait: DEFAULT_TIME_WAIT,
+            tx_submission_init_delay: DEFAULT_TX_SUBMISSION_INIT_DELAY,
             tx_validator,
             peersharing_request_txs: HashMap::new(),
             peersharing_slots: Arc::new(tokio::sync::Semaphore::new(
                 Self::PEERSHARING_MAX_IN_FLIGHT,
             )),
         }
+    }
+
+    /// Set `TxSubmissionInitDelay`. Zero is no wait.
+    pub fn set_tx_submission_init_delay(&mut self, delay: Duration) {
+        self.tx_submission_init_delay = delay;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tx_submission_init_delay(&self) -> Duration {
+        self.tx_submission_init_delay
     }
 
     /// Set `TimeWaitTimeout`; see `closing_to`.
@@ -5222,6 +5244,7 @@ impl ConnectionLifecycleManager {
             self.mempool.clone(),
             self.metrics.clone(),
             self.tx_validator.clone(),
+            self.tx_submission_init_delay,
         )
     }
 
@@ -5681,7 +5704,7 @@ impl ConnectionLifecycleManager {
         let tmp2 = tempfile::tempdir().expect("tempdir2");
         let chain_db2 = dugite_storage::ChainDB::open(tmp2.path()).expect("ChainDB::open2 in test");
 
-        Self::new(
+        let mut lc = Self::new(
             764_824_073, // mainnet magic — arbitrary for tests
             false,
             std::time::Duration::from_secs(10),
@@ -5723,7 +5746,11 @@ impl ConnectionLifecycleManager {
             Arc::new(NoOpTxValidator),
             BLOCKFETCH_MAX_RANGE,
             std::time::Duration::from_secs(10),
-        )
+        );
+        // `NoTxSubmissionInitDelay`, as cardano-node's own test networks set it: a test
+        // that wants the wait sets it with the setter the configuration uses.
+        lc.set_tx_submission_init_delay(Duration::ZERO);
+        lc
     }
 
     /// Variant of [`new_for_test`] that returns the peer-failure receiver
@@ -5765,7 +5792,7 @@ impl ConnectionLifecycleManager {
         let tmp2 = tempfile::tempdir().expect("tempdir2");
         let chain_db2 = dugite_storage::ChainDB::open(tmp2.path()).expect("ChainDB::open2 in test");
 
-        let lc = Self::new(
+        let mut lc = Self::new(
             764_824_073,
             false,
             std::time::Duration::from_secs(10),
@@ -5808,6 +5835,9 @@ impl ConnectionLifecycleManager {
             BLOCKFETCH_MAX_RANGE,
             std::time::Duration::from_secs(10),
         );
+        // `NoTxSubmissionInitDelay`, as cardano-node's own test networks set it: a test
+        // that wants the wait sets it with the setter the configuration uses.
+        lc.set_tx_submission_init_delay(Duration::ZERO);
         (lc, peer_failure_rx)
     }
 

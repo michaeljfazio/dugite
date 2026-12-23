@@ -212,7 +212,43 @@ impl TxSubmissionServer {
     /// it sends no further request and acknowledges nothing of the reply until every tx of it
     /// has been handled. The peer can still answer the requests already sent; what it offers is
     /// bounded by the window.
+    ///
+    /// This is the server with no wait before its first request, Haskell's
+    /// `NoTxSubmissionInitDelay`. A node runs [`Self::run_after`] with its configured delay.
     pub async fn run<K, I, F, Fut>(
+        channel: &mut MuxChannel,
+        known: K,
+        txid_of: I,
+        on_tx: F,
+    ) -> Result<TxSubmissionStats, ProtocolError>
+    where
+        K: Fn(&[u8; 32]) -> bool + Send,
+        I: Fn(u8, &[u8]) -> Result<[u8; 32], String> + Send,
+        F: FnMut(u8, [u8; 32], Vec<u8>) -> Fut + Send,
+        Fut: std::future::Future<Output = TxAdmission> + Send,
+    {
+        Self::run_after(std::time::Duration::ZERO, channel, known, txid_of, on_tx).await
+    }
+
+    /// [`Self::run`], with a wait of `init_delay` before the first request for tx ids.
+    ///
+    /// ouroboros-network 2.1.1.0, `TxSubmission/Inbound/V1.hs` L139-144 (the V2 inbound has the
+    /// same lines, `V2.hs` L158-162):
+    ///
+    /// ```text
+    /// txSubmissionInbound tracer initDelay (NumTxIdsToAck maxUnacked) mpReader mpWriter _version =
+    ///     TxSubmissionServerPipelined $ do
+    ///       case initDelay of
+    ///         TxSubmissionInitDelay delay -> threadDelay delay
+    ///         NoTxSubmissionInitDelay     -> return ()
+    ///       continueWithStateM (serverIdle Zero) initialServerState
+    /// ```
+    ///
+    /// The wait comes after the peer's `MsgInit`, for every peer alike. cardano-node takes it
+    /// from its `TxSubmissionInitDelay` configuration key, 60 seconds when the key is absent
+    /// (`defaultTxSubmissionInitDelay`, `V2/Types.hs` L856-857). A zero delay does not wait.
+    pub async fn run_after<K, I, F, Fut>(
+        init_delay: std::time::Duration,
         channel: &mut MuxChannel,
         known: K,
         txid_of: I,
@@ -238,6 +274,12 @@ impl TxSubmissionServer {
                 expected: "MsgInit".to_string(),
                 actual: format!("{init_msg:?}"),
             });
+        }
+
+        // `threadDelay delay`, before `serverIdle`. The peer has nothing to send meanwhile: the
+        // agency is ours.
+        if !init_delay.is_zero() {
+            tokio::time::sleep(init_delay).await;
         }
 
         let mut window = Window::default();
@@ -569,6 +611,57 @@ mod tests {
             }
             Err(_) => None,
         }
+    }
+
+    /// The first `MsgRequestTxIds` is sent `init_delay` after the peer's `MsgInit`, and nothing
+    /// before it (`threadDelay delay` ahead of `serverIdle`, `Inbound/V1.hs` L141-144).
+    #[tokio::test(start_paused = true)]
+    async fn the_first_request_waits_for_the_init_delay() {
+        use std::time::Duration;
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let _server = tokio::spawn(async move {
+            TxSubmissionServer::run_after(
+                Duration::from_secs(60),
+                &mut channel,
+                |_| false,
+                id_of,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Accepted },
+            )
+            .await
+        });
+        send(&ingress_tx, TxSubmissionMessage::MsgInit).await;
+        let start = tokio::time::Instant::now();
+        let early = tokio::time::timeout(Duration::from_millis(59_999), egress_rx.recv()).await;
+        assert!(early.is_err(), "a request before the delay is over");
+        let (_, _, bytes) = tokio::time::timeout(Duration::from_secs(1), egress_rx.recv())
+            .await
+            .expect("the request once the delay is over")
+            .expect("the server is running");
+        assert_eq!(start.elapsed(), Duration::from_secs(60));
+        assert!(matches!(
+            decode_message(&bytes).unwrap(),
+            TxSubmissionMessage::MsgRequestTxIds { blocking: true, .. }
+        ));
+    }
+
+    /// No delay, no wait: the request follows `MsgInit` at once (`NoTxSubmissionInitDelay`).
+    #[tokio::test(start_paused = true)]
+    async fn without_an_init_delay_the_first_request_is_sent_at_once() {
+        let (mut channel, mut egress_rx, ingress_tx) = make_test_channel();
+        let _server = tokio::spawn(async move {
+            TxSubmissionServer::run_after(
+                std::time::Duration::ZERO,
+                &mut channel,
+                |_| false,
+                id_of,
+                |_era, _tx_id, _tx_bytes| async { TxAdmission::Accepted },
+            )
+            .await
+        });
+        send(&ingress_tx, TxSubmissionMessage::MsgInit).await;
+        let start = tokio::time::Instant::now();
+        egress_rx.recv().await.expect("the first request");
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
     }
 
     /// `timeLimitsTxSubmission2` (ouroboros-network 2.1.1.0

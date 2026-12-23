@@ -621,6 +621,8 @@ async fn a_parked_tx_handler_leaves_the_rest_of_the_connection_running() {
             f.mempool.clone(),
             f.metrics.clone(),
             validator,
+            // `NoTxSubmissionInitDelay`: these tests are not about the wait.
+            std::time::Duration::ZERO,
         ),
         super::connection_lifecycle::keepalive_server_task(listen_addr),
         idle_responder(),
@@ -1098,6 +1100,8 @@ async fn parked_peer(f: &Arc<Fixture>, tx: &[u8], outbound: bool) -> ParkedPeer 
             f.mempool.clone(),
             f.metrics.clone(),
             validator,
+            // `NoTxSubmissionInitDelay`: these tests are not about the wait.
+            std::time::Duration::ZERO,
         ),
         super::connection_lifecycle::keepalive_server_task(listen_addr),
         idle_responder(),

@@ -197,6 +197,12 @@ a KES key that the certificate does not name.
 **A database of another network is refused** before it is opened (the magic in
 `protocolMagicId` differs from the configuration's). Nothing is changed.
 
+**Transactions of a peer that has just connected arrive up to 60 seconds later**, as
+with cardano-node: the node now waits `TxSubmissionInitDelay` (default 60 s) before it
+asks a new peer for its first transaction ids. Blocks are not affected. On a private
+network or a test network that should not wait, set `"TxSubmissionInitDelay": 0` in the
+node configuration, as you would for cardano-node.
+
 **Update dashboards and alerts.** `dugite_rollback_count_total` is gone. Use
 `dugite_ledger_reorg_total` for chain switches of the ledger;
 `dugite_chainsync_rollback_messages_total` counts the rollback messages of peers,
