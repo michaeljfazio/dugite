@@ -446,6 +446,7 @@ pub(crate) async fn admit_n2n_tx(
                 TxAdmission::TimedOut { elapsed }
             }
             Ok(Err(e)) => {
+                // `admit_when_room` judges the tx again on a stale basis and never returns it.
                 if matches!(e, dugite_network::AdmitError::StaleBasis) {
                     debug!(
                         %addr,
@@ -10821,7 +10822,9 @@ mod blockfetch_leftover_tests {
         metrics: &NodeMetrics,
         validator: &dyn TxValidator,
     ) -> dugite_network::TxAdmission {
+        // With a timer: a submitter whose basis keeps moving pauses between its validations.
         tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("runtime")
             .block_on(admit_n2n_tx(
@@ -11055,7 +11058,8 @@ mod blockfetch_leftover_tests {
     /// N2N admission reads the generation BEFORE it validates: a basis change that lands during
     /// the validation makes the insert stale, and the tx is validated again, not refused.
     /// Reading the stamp after `validate_tx` would see the new generation, insert at once, and
-    /// validate once. A basis that never settles is bounded.
+    /// validate once. However often the basis moves, the tx is validated once more for each move
+    /// and admitted: it is never refused for it.
     #[test]
     fn an_n2n_tx_overtaken_by_a_basis_change_is_validated_again() {
         use dugite_network::TxAdmission;
@@ -11068,10 +11072,11 @@ mod blockfetch_leftover_tests {
         for (advance_first, want, validations) in [
             (1, TxAdmission::Accepted, 2),
             (
-                usize::MAX,
-                TxAdmission::Rejected,
-                1 + dugite_network::MAX_STALE_BASIS_RETRIES,
+                dugite_network::MAX_STALE_BASIS_RETRIES + 1,
+                TxAdmission::Accepted,
+                dugite_network::MAX_STALE_BASIS_RETRIES + 2,
             ),
+            (17, TxAdmission::Accepted, 18),
         ] {
             let mempool =
                 std::sync::Arc::new(Mempool::new(dugite_mempool::MempoolConfig::default()));
