@@ -353,6 +353,9 @@ pub struct NodePeerManager {
     /// Tracks the lifecycle state of each connection. Used to compute
     /// `ConnectionManagerCounters` via `to_counters()`.
     conn_states: HashMap<SocketAddr, ConnectionState>,
+    /// The peers that our governor has promoted over a connection which they
+    /// opened, for as long as they are connected. See [`Self::connection_state`].
+    promoted_inbound: std::collections::HashSet<SocketAddr>,
     /// Our own listen address (to prevent self-connections).
     local_addr: Option<SocketAddr>,
     /// Configured local root peer groups.
@@ -478,6 +481,7 @@ impl NodePeerManager {
             sync_trusted_clamp_active: std::sync::atomic::AtomicBool::new(false),
             genesis_mode: std::sync::atomic::AtomicBool::new(false),
             conn_states: HashMap::new(),
+            promoted_inbound: std::collections::HashSet::new(),
             local_addr: None,
             local_root_groups: Vec::new(),
             local_root_flags: Vec::new(),
@@ -1068,6 +1072,49 @@ impl NodePeerManager {
         &self.big_ledger_peers
     }
 
+    /// The peer has no connection any more.
+    fn forget_connections(&mut self, addr: &SocketAddr) {
+        self.conn_states.remove(addr);
+        self.promoted_inbound.remove(addr);
+    }
+
+    /// The state of a peer's connection as cardano-node counts it.
+    ///
+    /// When the governor promotes a peer over a connection which that peer opened,
+    /// the connection manager acquires it (`acquireOutboundConnection`,
+    /// ouroboros-network 2.1.1.0 `ConnectionManager/Core.hs` L1335-1367:
+    /// `InboundState Duplex` becomes `DuplexState`), and the peer is in the
+    /// governor's established set from then on.
+    ///
+    /// This holds for local roots only. The same is true in cardano-node of any peer
+    /// that its governor knows and promotes, but there a peer which must go under the
+    /// trusted-only clamp loses only our half of the connection. Here the clamp
+    /// closes the connection of every untrusted outbound peer, so counting others
+    /// would cut off nodes that follow us.
+    fn connection_state(&self, addr: &SocketAddr) -> Option<ConnectionState> {
+        let state = *self.conn_states.get(addr)?;
+        let acquired = matches!(
+            state,
+            ConnectionState::InboundIdle(DataFlow::Duplex)
+                | ConnectionState::InboundState(DataFlow::Duplex)
+        ) && self.promoted_inbound.contains(addr)
+            && self
+                .local_root_groups
+                .iter()
+                .any(|g| g.addrs.contains(addr));
+        Some(if acquired {
+            ConnectionState::DuplexConn
+        } else {
+            state
+        })
+    }
+
+    fn connection_states(&self) -> impl Iterator<Item = ConnectionState> + '_ {
+        self.conn_states
+            .keys()
+            .filter_map(|addr| self.connection_state(addr))
+    }
+
     /// Mark a peer as connected.
     ///
     /// Sets the connection state to `OutboundIdle(Duplex)` or
@@ -1127,7 +1174,7 @@ impl NodePeerManager {
         if !self.inner.cooling_to_cold(addr) {
             self.inner.demote_to_cold(addr);
         }
-        self.conn_states.remove(addr);
+        self.forget_connections(addr);
         // Clear any fresh-inbound tracking — if they reconnect we restart
         // the maturation window cleanly.
         self.fresh_inbound.remove(addr);
@@ -1174,12 +1221,12 @@ impl NodePeerManager {
             // Same teardown, second reporter — the backoff and forget
             // accounting have already been applied for this attempt.
             // Still ensure the peer is out of the established pool.
-            self.conn_states.remove(addr);
+            self.forget_connections(addr);
             self.inner.demote_to_cold(addr);
             return;
         }
 
-        self.conn_states.remove(addr);
+        self.forget_connections(addr);
         if self.failed_too_often(addr) {
             self.forget_failed(addr);
         } else {
@@ -1283,8 +1330,12 @@ impl NodePeerManager {
     /// Transition an inbound idle connection to active (responder protocols running).
     ///
     /// Called when promoting warm → hot on an inbound connection.
-    /// `InboundIdle(df)` → `InboundState(df)`.
+    /// `InboundIdle(df)` → `InboundState(df)`. While it is connected the peer counts
+    /// as outbound too, see [`Self::connection_state`].
     pub fn mark_inbound_active(&mut self, addr: &SocketAddr) {
+        if self.conn_states.contains_key(addr) {
+            self.promoted_inbound.insert(*addr);
+        }
         if let Some(state) = self.conn_states.get(addr) {
             let new_state = match state {
                 ConnectionState::InboundIdle(df) => ConnectionState::InboundState(*df),
@@ -1389,8 +1440,7 @@ impl NodePeerManager {
     }
     /// Count outbound connections (including DuplexConn, which counts as both).
     pub fn outbound_peer_count(&self) -> usize {
-        self.conn_states
-            .values()
+        self.connection_states()
             .filter(|s| {
                 matches!(
                     s,
@@ -1404,8 +1454,7 @@ impl NodePeerManager {
     }
     /// Count inbound connections (including DuplexConn, which counts as both).
     pub fn inbound_peer_count(&self) -> usize {
-        self.conn_states
-            .values()
+        self.connection_states()
             .filter(|s| {
                 matches!(
                     s,
@@ -1418,8 +1467,7 @@ impl NodePeerManager {
     }
     /// Count duplex connections (negotiated Duplex DataFlow or in DuplexConn state).
     pub fn duplex_peer_count(&self) -> usize {
-        self.conn_states
-            .values()
+        self.connection_states()
             .filter(|s| s.data_flow() == Some(DataFlow::Duplex))
             .count()
     }
@@ -1427,7 +1475,7 @@ impl NodePeerManager {
     /// Compute aggregated connection manager counters matching Haskell's
     /// `ConnectionManagerCounters`.
     pub fn connection_manager_counters(&self) -> ConnectionManagerCounters {
-        self.conn_states.values().map(|s| s.to_counters()).sum()
+        self.connection_states().map(|s| s.to_counters()).sum()
     }
     pub fn active_big_ledger_peer_count(&self) -> usize {
         // Haskell HAA: `activeNumBigLedgerPeers >= minNumberOfBigLedgerPeers`
@@ -1490,11 +1538,11 @@ impl NodePeerManager {
     }
 
     /// Whether `addr` is an OUTBOUND connection (Haskell's outbound governor
-    /// only tracks connections it established; peers that connected TO us
-    /// are not in its `establishedPeers`).
+    /// only tracks connections it established or acquired; other peers that
+    /// connected TO us are not in its `establishedPeers`).
     fn is_outbound_conn(&self, addr: &SocketAddr) -> bool {
         matches!(
-            self.conn_states.get(addr),
+            self.connection_state(addr),
             Some(
                 ConnectionState::OutboundIdle(_)
                     | ConnectionState::OutboundUni
@@ -2372,6 +2420,40 @@ mod tests {
         pm2.peer_connected(&public, ConnectionDirection::Outbound);
         pm2.inner.promote_to_hot(&public);
         assert!(!pm2.haa_satisfied(5));
+    }
+
+    /// A trustable local root that dialled us, and that our governor promoted over
+    /// that connection, is an established peer for the HAA while it is connected,
+    /// also when it is warm again or loses a second connection. Any other peer that
+    /// dialled us is not one, and the clamp does not touch it.
+    #[test]
+    fn a_local_root_promoted_over_its_own_connection_counts_as_outbound() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let root = add_hot_local_root(&mut pm, "127.0.0.1:3002", true);
+        pm.peer_disconnected(&root);
+        let follower: SocketAddr = "8.8.4.4:3001".parse().unwrap();
+        for addr in [root, follower] {
+            pm.peer_connected(&addr, ConnectionDirection::Inbound);
+        }
+        assert!(pm.view_established_peers().is_empty(), "not promoted yet");
+        assert_eq!((pm.outbound_peer_count(), pm.inbound_peer_count()), (0, 2));
+
+        for addr in [root, follower] {
+            pm.inner.promote_to_hot(&addr);
+            pm.mark_inbound_active(&addr);
+        }
+        assert_eq!(pm.view_established_peers(), vec![root]);
+        assert_eq!((pm.outbound_peer_count(), pm.inbound_peer_count()), (1, 2));
+        assert!(!pm.untrusted_established_outbound().contains(&follower));
+
+        pm.inner.demote_to_warm(&root);
+        pm.connections_changed(&root, true, true);
+        pm.connections_changed(&root, false, true);
+        assert_eq!(pm.view_established_peers(), vec![root], "still established");
+
+        pm.peer_disconnected(&root);
+        pm.peer_connected(&root, ConnectionDirection::Inbound);
+        assert!(pm.view_established_peers().is_empty(), "a new connection");
     }
 
     // ─── #920 — untrusted_established_outbound() enumeration helper ───────
