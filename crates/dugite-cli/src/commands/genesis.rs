@@ -45,10 +45,15 @@ enum GenesisSubcommand {
     /// confirmed against `cardano-cli conway genesis --help`). #1008.
     #[command(name = "initial-txin")]
     InitialTxIn {
+        #[arg(long = "verification-key-file", alias = "genesis-utxo-verify-key-file")]
+        verification_key_file: PathBuf,
         #[arg(long)]
-        genesis_utxo_verify_key_file: PathBuf,
+        mainnet: bool,
+        #[arg(long, conflicts_with = "mainnet")]
+        testnet_magic: Option<u32>,
+        /// Write the input to a file and not to stdout
         #[arg(long)]
-        out_file: PathBuf,
+        out_file: Option<PathBuf>,
     },
     /// Hash a genesis file
     Hash {
@@ -591,25 +596,29 @@ impl GenesisCmd {
                 Ok(())
             }
             GenesisSubcommand::InitialTxIn {
-                genesis_utxo_verify_key_file,
+                verification_key_file,
+                mainnet,
+                testnet_magic,
                 out_file,
             } => {
-                let hash = key_file::GENESIS_UTXO.read_hash(&genesis_utxo_verify_key_file)?;
+                if !mainnet
+                    && testnet_magic.is_none()
+                    && std::env::var_os("CARDANO_NODE_NETWORK_ID").is_none()
+                {
+                    anyhow::bail!("give the network: --mainnet or --testnet-magic");
+                }
+                let network = super::envelope::resolve_network(mainnet, testnet_magic, None)?;
+                let key_hash = key_file::GENESIS_UTXO.read_hash(&verification_key_file)?;
 
-                let mut output = Vec::new();
-                let mut enc = minicbor::Encoder::new(&mut output);
-                enc.array(2)?;
-                enc.bytes(hash.as_bytes())?;
-                enc.u32(0)?; // output index
-
-                let result = serde_json::json!({
-                    "cborHex": hex::encode(&output),
-                    "description": "Genesis initial UTxO",
-                    "type": "GenesisUTxO"
-                });
-
-                std::fs::write(&out_file, serde_json::to_string_pretty(&result)?)?;
-                println!("Genesis initial UTxO written to: {}", out_file.display());
+                // `initialFundsPseudoTxIn`: the "transaction" of an initial output is the hash of
+                // its address, here the enterprise address of the key.
+                let header = 0x60 | network.to_u8();
+                let address = [&[header][..], key_hash.as_bytes()].concat();
+                let tx_in = format!("{}#0", dugite_primitives::hash::blake2b_256(&address));
+                match out_file {
+                    Some(path) => std::fs::write(path, tx_in)?,
+                    None => println!("{tx_in}"),
+                }
                 Ok(())
             }
             GenesisSubcommand::Hash { genesis_file } => {

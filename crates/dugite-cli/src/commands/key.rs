@@ -119,7 +119,7 @@ enum KeySubcommand {
     /// Get a verification key from a signing key. This supports all key
     /// types.
     ///
-    /// #1091. Scoped to STANDARD (non-extended, 32-byte) Ed25519 keys —
+    /// #1091. Scoped to the VRF and KES keys and STANDARD (non-extended, 32-byte) Ed25519 keys —
     /// verified live against real cardano-cli 11.0.0.0 on both a payment
     /// key (`PaymentSigningKeyShelley_ed25519` ->
     /// `PaymentVerificationKeyShelley_ed25519`) and a DRep key
@@ -384,9 +384,19 @@ impl KeyCmd {
                 signing_key_file,
                 verification_key_file,
             } => {
-                let (kind, sk) =
-                    key_file::read_signing_key(&signing_key_file, key_file::SIGNING_TYPES)?;
-                let vk_bytes = sk.verification_key().to_bytes();
+                let types = [key_file::SIGNING_TYPES, key_file::NODE_SIGNING_TYPES].concat();
+                let (kind, mut key) = key_file::read_key(&signing_key_file, &types)?;
+                let vk_bytes = if kind.starts_with("Kes") {
+                    key.resize(dugite_crypto::kes::KES_SECRET_KEY_BUFFER_SIZE, 0);
+                    dugite_crypto::kes::kes_sk_to_pk(&key)?
+                } else if kind.starts_with("Vrf") {
+                    let seed: [u8; 32] = key[..32].try_into()?;
+                    dugite_crypto::vrf::generate_vrf_keypair_from_secret(&seed).public_key
+                } else {
+                    PaymentSigningKey::from_bytes(&key)?
+                        .verification_key()
+                        .to_bytes()
+                };
 
                 let out_type = kind.replacen("SigningKey", "VerificationKey", 1);
                 let envelope = serde_json::json!({

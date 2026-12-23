@@ -351,7 +351,7 @@
   },
   {
    "command": "genesis initial-txin",
-   "args": "genesis initial-txin --genesis-utxo-verify-key-file KEY --out-file OUT",
+   "args": "genesis initial-txin --verification-key-file KEY --testnet-magic 42 --out-file OUT",
    "accepted": {
     "GenesisUTxOVerificationKey_ed25519": "63c030627e221fa3f71f14ff17e9ad60a933804aaec97e98d2ef17f5c74c2457#0"
    }

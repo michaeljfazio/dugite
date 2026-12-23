@@ -26,15 +26,17 @@ fn unsupported(command: &str, kind: &str) -> bool {
         && ["Extended", "Byron", "Kes", "Vrf"]
             .iter()
             .any(|part| kind.contains(part));
-    byron_address || signature
+    // `key verification-key` takes the KES and VRF keys.
+    let derived =
+        command == "key verification-key" && ["Kes", "Vrf"].iter().any(|k| kind.starts_with(k));
+    byron_address || (signature && !derived)
 }
 
 /// The output is a different one for a reason that has nothing to do with the key.
 fn output_differs(command: &str) -> bool {
     [
-        "pool registration",    // the owners are a tagged set in cardano-cli's
-        "genesis initial-txin", // cardano-cli prints a transaction input
-        "transaction sign",     // the witnesses are a tagged set in cardano-cli's
+        "pool registration", // the owners are a tagged set in cardano-cli's
+        "transaction sign",  // the witnesses are a tagged set in cardano-cli's
     ]
     .iter()
     .any(|prefix| command.starts_with(prefix))
@@ -66,6 +68,8 @@ fn run(dir: &Path, args: &str, kind: &str) -> Option<String> {
         return None;
     }
     Some(match std::fs::read_to_string(&out) {
+        // `genesis initial-txin` writes no envelope.
+        Ok(text) if text.ends_with("#0") => text,
         Ok(text) => serde_json::from_str::<Value>(&text).unwrap()["cborHex"]
             .as_str()
             .unwrap()
