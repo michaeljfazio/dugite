@@ -20,7 +20,7 @@ use dugite_primitives::time::{BlockNo, SlotNo};
 
 use super::announce_order_tests::{fund, input};
 use super::era_tag_tests::{
-    pool_credentials, try_build_node, try_build_node_with_config, Harness, EPOCH_LENGTH,
+    close_node, pool_credentials, try_build_node, try_build_node_with_config, Harness, EPOCH_LENGTH,
 };
 use super::restart_rollback_tests::node_config_with;
 use super::startup_replay_tests::{
@@ -600,7 +600,7 @@ async fn a_gap_behind_the_ledger_is_repaired(storage: dugite_storage::StorageCon
     assert!(err.contains("has a gap"), "{err}");
     assert!(!clean_marker(dir.path()).exists());
     node.flush_chain_db_for_shutdown().await;
-    drop(node);
+    close_node(node).await;
 
     // Cut, without the blocks after it.
     let cut = copy_of(dir.path());
@@ -753,6 +753,7 @@ async fn an_upgrade_with_a_gap_far_below_the_tip(storage: dugite_storage::Storag
                 assert_eq!(node.ledger_state.read().await.tip.point, good);
                 starts.push(ledger(&node).await);
                 node.flush_chain_db_for_shutdown().await;
+                close_node(node).await;
             }
             starts
         };
@@ -785,7 +786,7 @@ async fn an_upgrade_with_a_gap_far_below_the_tip(storage: dugite_storage::Storag
             assert_eq!(node.ledger_state.read().await.tip.point, good, "{what}");
             has_the_ledger(&node, expected, &format!("{what}, up to the cut")).await;
             node.flush_chain_db_for_shutdown().await;
-            drop(node);
+            close_node(node).await;
             let marker = std::fs::read(clean_marker(dir.path())).expect("closed as clean");
             assert!(!marker.is_empty(), "{what}: this version's marker");
             let files = chunk_files(dir.path());

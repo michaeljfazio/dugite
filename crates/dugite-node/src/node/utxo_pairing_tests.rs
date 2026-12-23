@@ -1386,9 +1386,7 @@ async fn a_removed_store_is_not_brought_back_by_the_latest_alias_on_later_starts
     assert!(latest.exists(), "control: the alias is on disk");
     std::fs::remove_dir_all(db.join("utxo-store")).expect("remove store");
 
-    // Each start runs on a copy of the database the previous one left: the
-    // lock a dropped node held is released in the background, and a second
-    // `Node::new` on the same directory could meet it.
+    // Each start runs on a copy of the database the previous one left.
     let mut current = db.clone();
     let mut keep = Vec::new();
     for start in 1..=3 {
@@ -1415,7 +1413,8 @@ async fn a_removed_store_is_not_brought_back_by_the_latest_alias_on_later_starts
             Point::Origin,
             "start {start}: genesis, never an LSM snapshot over a store that disagrees"
         );
-        drop(node);
+        // The third start opens the store that this node has.
+        super::era_tag_tests::close_node(node).await;
         let ndb = next.path().join("db");
         assert!(
             !ndb.join(super::start_point::LATEST_SNAPSHOT).exists()
