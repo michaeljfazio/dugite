@@ -36,26 +36,6 @@ fn is_address_pair_in_use(e: &std::io::Error) -> bool {
         || (cfg!(target_os = "linux") && e.kind() == std::io::ErrorKind::AddrNotAvailable)
 }
 
-/// See [`TcpBearer::reset_on_close`]. Holds a duplicate of the socket, so the
-/// connection stays open until this is armed or dropped.
-pub struct ResetOnClose(Socket);
-
-impl ResetOnClose {
-    /// Set `SO_LINGER` 0, as cardano-node does on every N2N socket
-    /// (ouroboros-network 2.1.1.0 `Socket.hs` L160-167).
-    ///
-    /// Both ends of an N2N connection are bound to listen addresses, so a
-    /// socket left in TIME_WAIT would block the next connection between the
-    /// same two nodes. An accepted socket is armed only once its handshake is
-    /// done: until then it keeps the ordinary close, which lets a `MsgRefuse`
-    /// reach the peer.
-    pub fn arm(self) -> Result<(), BearerError> {
-        self.0
-            .set_linger(Some(Duration::ZERO))
-            .map_err(BearerError::Io)
-    }
-}
-
 /// TCP bearer wrapping a tokio `TcpStream` with Cardano-specific socket options.
 pub struct TcpBearer {
     stream: TcpStream,
@@ -143,13 +123,15 @@ impl TcpBearer {
         self.stream.local_addr()
     }
 
-    /// A handle that makes this bearer's socket reset when it is closed.
+    /// Set `SO_LINGER` 0, as cardano-node does on every N2N socket
+    /// (ouroboros-network 2.1.1.0 `Socket.hs` L160-167).
     ///
-    /// See [`ResetOnClose::arm`] for when to arm it.
-    pub fn reset_on_close(&self) -> Result<ResetOnClose, BearerError> {
+    /// Both ends of an N2N connection are bound to listen addresses, so a
+    /// socket left in TIME_WAIT would block the next connection between the
+    /// same two nodes. The node sets it on accepted sockets itself.
+    pub fn reset_on_close(&self) -> Result<(), BearerError> {
         SockRef::from(&self.stream)
-            .try_clone()
-            .map(ResetOnClose)
+            .set_linger(Some(Duration::ZERO))
             .map_err(BearerError::Io)
     }
 

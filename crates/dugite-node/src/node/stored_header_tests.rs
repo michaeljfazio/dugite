@@ -157,7 +157,13 @@ async fn assert_bridge_rejected(h: &mut Harness, tip: (u64, Hash32), bad: (u64, 
     assert!(h.is_marked_invalid(&bad.1).await, "cached invalid");
     assert_eq!(h.chain_db_tip_point().await, point(tip), "chain truncated");
     let (peer, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
-    assert_eq!((peer, kind), (server(), PeerFailureKind::ProtocolFault));
+    assert_eq!(
+        (peer, kind),
+        (
+            server(),
+            PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+        )
+    );
 }
 
 /// An honest block stored on top of `parent` at a slot where the pool leads.
@@ -940,7 +946,10 @@ async fn assert_fork_replay_reports_the_sender(spoil: fn(&[u8], &Harness) -> Vec
     assert_eq!(h.chain_db_tip_point().await, x);
     assert_eq!(
         h.peer_rx.try_recv().ok(),
-        Some((sender, PeerFailureKind::ProtocolFault)),
+        Some((
+            sender,
+            PeerFailureKind::ProtocolFault(super::peer_connection::ConnectionNumber::NONE)
+        )),
         "the peer that delivered the bad header is reported"
     );
     assert!(h.peer_rx.try_recv().is_err(), "and nobody else");

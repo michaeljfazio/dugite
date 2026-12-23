@@ -261,8 +261,6 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     lc.byron_epoch_length = h.node.byron_epoch_length;
     lc.security_param = K;
     lc.active_slots_coeff = (1, 2);
-    let (failure_tx, mut failures) = mpsc::channel(8);
-    lc.peer_failure_tx = failure_tx;
 
     // The Genesis governor on the same registry and ChainDB, in Syncing.
     let marker = h.dir.path().join("caught_up.marker");
@@ -347,12 +345,9 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
         honest_state.fragment_snapshot().len() == honest.len()
     })
     .await;
-    let mut failed = Vec::new();
+    let forger_session = sessions.last().unwrap();
     eventually("the forger's session settles", || {
-        while let Ok((addr, _)) = failures.try_recv() {
-            failed.push(addr);
-        }
-        failed.contains(&forger_addr) || forger_state.fragment_snapshot().len() == forged.len()
+        forger_session.1.is_finished() || forger_state.fragment_snapshot().len() == forged.len()
     })
     .await;
     let forged_accepted = forger_state.fragment_snapshot().len();
@@ -385,12 +380,18 @@ async fn the_full_check_refuses_a_keyless_forger_and_no_honest_header_in_genesis
     })
     .await;
 
-    for (server, task, cancel) in sessions {
+    let mut failed = Vec::new();
+    for ((server, task, cancel), addr) in sessions.into_iter().zip([honest_addr, forger_addr]) {
+        // A client that failed has ended by itself.
+        let ended = task.is_finished();
         cancel.cancel();
-        tokio::time::timeout(Duration::from_secs(5), task)
+        let outcome = tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("the task ended when asked")
             .expect("the task did not panic");
+        if ended && matches!(outcome, ClientProtocolOutcome::Failed(_)) {
+            failed.push(addr);
+        }
         server.abort();
     }
     governor.abort();

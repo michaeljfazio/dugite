@@ -87,6 +87,7 @@ async fn stop_and_recover_restores_channels_on_fake_connection() {
                 // Wait for cancellation — exercises the cancel→await path in
                 // stop_hot_protocols_and_recover.
                 cancel.cancelled().await;
+                dugite_node::node::peer_connection::ClientProtocolOutcome::Ended
             })
         })
     }
@@ -138,6 +139,7 @@ async fn hot_task_names_match_spawn_order() {
         Box::new(move |_ch, cancel| {
             Box::pin(async move {
                 cancel.cancelled().await;
+                dugite_node::node::peer_connection::ClientProtocolOutcome::Ended
             })
         })
     }
@@ -248,6 +250,7 @@ async fn hundred_hot_warm_hot_cycles_no_channel_unavailable() {
             Box::new(move |_ch, cancel| {
                 Box::pin(async move {
                     cancel.cancelled().await;
+                    dugite_node::node::peer_connection::ClientProtocolOutcome::Ended
                 })
             })
         }

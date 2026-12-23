@@ -396,7 +396,9 @@ async fn a_block_the_deferred_phase_2_flush_rejects_is_not_left_on_the_chain() {
         (reported, kind),
         (
             peer,
-            super::connection_lifecycle::PeerFailureKind::ProtocolFault
+            super::connection_lifecycle::PeerFailureKind::ProtocolFault(
+                super::peer_connection::ConnectionNumber::NONE
+            )
         )
     );
 }
@@ -550,7 +552,9 @@ async fn the_deferred_phase_2_flush_rejects_a_block_with_a_fatal_collect_error()
         (reported, kind),
         (
             peer,
-            super::connection_lifecycle::PeerFailureKind::ProtocolFault
+            super::connection_lifecycle::PeerFailureKind::ProtocolFault(
+                super::peer_connection::ConnectionNumber::NONE
+            )
         )
     );
 }

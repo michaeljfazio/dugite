@@ -456,7 +456,7 @@ pub enum BigLedgerPeerAnswer {
 /// The unit Haskell's outbound governor backs off on is a failed *connection
 /// attempt*, not an error report: `jobPromoteColdPeer` applies exactly one
 /// `nextConnectTimes` entry per attempt. A single dugite teardown can raise two
-/// reports — the protocol task's `peer_failure_tx` and the connection-lifecycle
+/// reports — a bad block it served, or the density rule, and the connection-lifecycle
 /// GC that reaps the now-dead mux — so without a collapse window one death would
 /// double-count towards both the exponential backoff exponent and the
 /// `MAX_COLD_PEER_FAILURES` forget threshold.
@@ -1163,44 +1163,26 @@ impl NodePeerManager {
     /// first: one teardown can be reported by both the protocol task and the
     /// dead-connection GC, and Haskell backs off per connection *attempt* (#908).
     pub fn peer_failed(&mut self, addr: &SocketAddr) {
-        let now = std::time::Instant::now();
-        if let Some(&last) = self.last_failure_at.get(addr) {
-            if now.duration_since(last) < PEER_FAILURE_COLLAPSE_WINDOW {
-                // Same teardown, second reporter — the backoff and forget
-                // accounting have already been applied for this attempt.
-                // Still ensure the peer is out of the established pool.
-                self.conn_states.remove(addr);
-                self.inner.demote_to_cold(addr);
-                return;
-            }
-        }
-        // Bound the map: entries older than the collapse window carry no
-        // information, and cold-churn `ForgetPeer` removes peers via
-        // `inner.remove_peer` without passing through here.
-        if self.last_failure_at.len() > 1_024 {
-            self.last_failure_at
-                .retain(|_, &mut t| now.duration_since(t) < PEER_FAILURE_COLLAPSE_WINDOW);
-        }
-        self.last_failure_at.insert(*addr, now);
-
-        // `KnownPeers.reportFailures` (ouroboros-network 2.1.1.0
-        // `State/KnownPeers.hs` L452-505): the count is incremented, and the
-        // peer is forgotten when its count BEFORE this failure had already
-        // reached `policyMaxConnectionRetries` (5) — on the sixth failure in
-        // a row — unless it is a local or public root. A failure also drops a
-        // pending clear of the count (`incrementFailCount`).
-        self.clear_fail_count_at.remove(addr);
         let should_forget = self.inner.get_peer(addr).is_some_and(|p| {
             p.failure_count >= MAX_COLD_PEER_FAILURES
                 && !matches!(p.source, PeerSource::Topology | PeerSource::Dns)
         });
-
-        if let Some(peer) = self.inner.get_peer_mut(addr) {
-            peer.record_failure();
+        if !self.count_failure(addr) {
+            // Same teardown, second reporter — the backoff and forget
+            // accounting have already been applied for this attempt.
+            // Still ensure the peer is out of the established pool.
+            self.conn_states.remove(addr);
+            self.inner.demote_to_cold(addr);
+            return;
         }
 
         self.conn_states.remove(addr);
 
+        // `KnownPeers.reportFailures` (ouroboros-network 2.1.1.0
+        // `State/KnownPeers.hs` L452-505): the peer is forgotten when its
+        // count BEFORE this failure had already reached
+        // `policyMaxConnectionRetries` (5) — on the sixth failure in a row —
+        // unless it is a local or public root.
         if should_forget {
             // Non-root peer exceeded max retries — remove from known set entirely.
             // It will only re-appear if re-discovered via ledger or peer sharing.
@@ -1216,6 +1198,34 @@ impl NodePeerManager {
         } else {
             self.inner.demote_to_cold(addr);
         }
+    }
+
+    /// Count a failure of a peer: its fail count, the backoff that follows from
+    /// it and its reputation. The peer keeps its state, and is not forgotten: it
+    /// may have another connection. `false`: this teardown is counted already.
+    pub fn count_failure(&mut self, addr: &SocketAddr) -> bool {
+        let now = std::time::Instant::now();
+        if let Some(&last) = self.last_failure_at.get(addr) {
+            if now.duration_since(last) < PEER_FAILURE_COLLAPSE_WINDOW {
+                return false;
+            }
+        }
+        // Bound the map: entries older than the collapse window carry no
+        // information, and cold-churn `ForgetPeer` removes peers via
+        // `inner.remove_peer` without passing through here.
+        if self.last_failure_at.len() > 1_024 {
+            self.last_failure_at
+                .retain(|_, &mut t| now.duration_since(t) < PEER_FAILURE_COLLAPSE_WINDOW);
+        }
+        self.last_failure_at.insert(*addr, now);
+
+        // A failure also drops a pending clear of the count
+        // (`KnownPeers.incrementFailCount`).
+        self.clear_fail_count_at.remove(addr);
+        if let Some(peer) = self.inner.get_peer_mut(addr) {
+            peer.record_failure();
+        }
+        true
     }
 
     /// Mark a connection as duplex (both initiator and responder active).
@@ -2049,6 +2059,26 @@ mod tests {
             !pm.inner.peers_eligible_to_connect().contains(&addr),
             "the collapsed reports must still leave the backoff armed"
         );
+    }
+
+    /// The loss of one of two connections counts, but the peer keeps its state and
+    /// its place in the table. It is forgotten when a failure leaves it without one.
+    #[test]
+    fn a_failure_of_one_of_two_connections_only_counts() {
+        let mut pm = NodePeerManager::new(PeerManagerConfig::default());
+        let addr: SocketAddr = "203.0.113.12:3001".parse().unwrap();
+        pm.inner.add_peer(addr, PeerSource::Ledger);
+        pm.inner.promote_to_warm(&addr);
+        for n in 1..=MAX_COLD_PEER_FAILURES + 1 {
+            assert!(pm.count_failure(&addr));
+            assert!(!pm.count_failure(&addr), "the same teardown");
+            let peer = pm.inner.get_peer(&addr).expect("not forgotten");
+            assert_eq!(peer.failure_count, n);
+            assert_eq!(peer.state, PeerState::Warm);
+            pm.last_failure_at.remove(&addr);
+        }
+        pm.peer_failed(&addr);
+        assert!(pm.inner.get_peer(&addr).is_none(), "forgotten");
     }
 
     /// The forget policy (`MAX_COLD_PEER_FAILURES`) must count attempts, not

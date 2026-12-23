@@ -1256,7 +1256,7 @@ pub static KNOWN_PARAMS: &[ParamDef] = &[
         section: "Advanced",
         param_type: ParamType::U64 { min: 1, max: 3600 },
         default: "60",
-        description: "Duration in seconds a connection stays in TIME_WAIT after close.",
+        description: "Seconds a peer demoted to cold is not dialled again after its connection is closed.",
         tuning_hint: "60 seconds (default) matches Haskell. Rarely needs changing.",
         reloadability: Reloadability::Restart,
     },
