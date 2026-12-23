@@ -6340,40 +6340,20 @@ impl Node {
             // Read at each accept: a SIGHUP changes the local roots.
             let pm_for_accept = self.peer_manager.clone();
 
-            // A-001 / A-002 (security audit 2026-05-19): gate every inbound
-            // connection through a Semaphore (global cap) and a ConnectionManager
-            // (per-IP cap + state tracking) before spawning a handler task.
-            //
-            // Previously `accepted_connections_limit` was parsed from config but
-            // never consulted at the accept point — `ConnectionManager::accept_inbound`
-            // was dead code. Now it is the single mandatory gate.
-            //
-            // Haskell `cardano-node` enforces limits in `Server.run` via
-            // `ConnectionLimits` (maxAcceptedConnections + maxAcceptedConnectionsPerHost)
-            // acquired before the TCP fd enters the handshake pipeline.
-            let n2n_acl = self.config.accepted_connections_limit.unwrap_or_default();
-            let n2n_max_inbound = n2n_acl.hard_limit as usize;
-            // Graduated admission band: below soft_limit accept immediately;
-            // between soft and hard apply a delay ramping linearly to `delay`
-            // seconds. Matches Haskell AcceptedConnectionsLimit.
-            let n2n_soft_limit = (n2n_acl.soft_limit as usize).min(n2n_max_inbound);
-            let n2n_accept_delay = n2n_acl.delay.max(0.0);
+            // The global limit is on all inbound connections, from the accept to
+            // their end, and is applied before each accept (see `crate::accept_limit`).
+            let n2n_limit = self.config.accepted_connections_limit.unwrap_or_default();
+            let n2n_inbound = crate::accept_limit::InboundConnections::default();
             // Per-IP concurrent-connection limit, now driven by the
             // `PerIpRateLimitN2n` config field (default 5, matching Haskell
             // maxAcceptedConnectionsPerHost) instead of a hardcoded constant.
             let n2n_per_ip_limit: usize = self.config.per_ip_rate_limit_n2n;
 
-            // The semaphore doubles as a backpressure signal: when all permits
-            // are taken the accept() call still proceeds (we don't want to stop
-            // calling accept() as that would fill the OS SYN backlog), but the
-            // spawn is immediately rejected by the ConnectionManager check below.
-            let n2n_conn_semaphore =
-                std::sync::Arc::new(tokio::sync::Semaphore::new(n2n_max_inbound));
-
             // Shared ConnectionManager for per-IP rate limiting.
             let n2n_conn_mgr = std::sync::Arc::new(dugite_network::ConnectionManager::new(
                 dugite_network::ConnectionManagerConfig {
-                    max_inbound: n2n_max_inbound,
+                    // The global limit is not kept here.
+                    max_inbound: usize::MAX,
                     max_outbound: 20,
                     per_ip_rate_limit: n2n_per_ip_limit,
                     network_magic: n2n_network_magic,
@@ -6391,7 +6371,10 @@ impl Node {
                 // is enforced via the shared ConnectionManager (n2n_conn_mgr).
                 loop {
                     tokio::select! {
-                        accept_result = accept_failures.pause_before(accept_n2n(&tcp_listener)) => {
+                        accept_result = async {
+                            n2n_inbound.before_accept(&n2n_limit).await;
+                            accept_failures.pause_before(accept_n2n(&tcp_listener)).await
+                        } => {
                             match accept_result {
                                 Ok((stream, peer_addr)) => {
                                     // G1 (#547): per-IP sliding-window rate limit
@@ -6424,19 +6407,9 @@ impl Node {
                                         continue;
                                     }
 
-                                    // A-001 / A-002 (#541): gate through ConnectionManager
-                                    // for global max-inbound + per-IP concurrent-count.
+                                    // A-002 (#541): the per-IP concurrent count.
                                     match n2n_conn_mgr.accept_inbound(peer_addr).await {
                                         Ok(()) => {}
-                                        Err(dugite_network::ConnectionError::MaxConnectionsReached) => {
-                                            info!(
-                                                %peer_addr,
-                                                max = n2n_max_inbound,
-                                                "N2N inbound rejected: max connections reached"
-                                            );
-                                            drop(stream);
-                                            continue;
-                                        }
                                         Err(dugite_network::ConnectionError::RateLimited(_)) => {
                                             debug!(
                                                 %peer_addr,
@@ -6453,44 +6426,8 @@ impl Node {
                                         }
                                     }
 
-                                    // Acquire a semaphore permit (non-blocking try variant).
-                                    // The permit is dropped when the connection task exits,
-                                    // freeing the slot for the next inbound connection.
-                                    let permit = match n2n_conn_semaphore.clone().try_acquire_owned() {
-                                        Ok(p) => p,
-                                        Err(_) => {
-                                            // All permits taken — ConnectionManager already
-                                            // enforces max_inbound; this is a double-check.
-                                            info!(
-                                                %peer_addr,
-                                                "N2N inbound rejected: semaphore full"
-                                            );
-                                            n2n_conn_mgr.remove_connection(&peer_addr).await;
-                                            drop(stream);
-                                            continue;
-                                        }
-                                    };
-
-                                    // Graduated admission delay (Haskell
-                                    // AcceptedConnectionsLimit / Ouroboros.Network.Server
-                                    // .RateLimiting): once the inbound count is in the
-                                    // [soft_limit, hard_limit) band, throttle the accept
-                                    // rate with a delay that ramps linearly from 0 (at soft)
-                                    // to `delay` seconds (at hard). hard_limit itself is
-                                    // still a hard cap (semaphore + ConnectionManager above).
-                                    if n2n_accept_delay > 0.0 && n2n_max_inbound > n2n_soft_limit {
-                                        let used = n2n_max_inbound
-                                            .saturating_sub(n2n_conn_semaphore.available_permits());
-                                        if used > n2n_soft_limit {
-                                            let frac = (used - n2n_soft_limit) as f64
-                                                / (n2n_max_inbound - n2n_soft_limit) as f64;
-                                            let delay_secs = n2n_accept_delay * frac.min(1.0);
-                                            tokio::time::sleep(
-                                                std::time::Duration::from_secs_f64(delay_secs),
-                                            )
-                                            .await;
-                                        }
-                                    }
+                                    // Counts from here to the end of the connection.
+                                    let slot = n2n_inbound.slot();
 
                                     // A-007 (security audit 2026-05-19): downgrade to debug.
                                     // One INFO log per TCP SYN at 100 conn/s = ~50 KB/s of
@@ -6516,9 +6453,6 @@ impl Node {
                                     // task before the inner handshake timeout
                                     // is ever started.
                                     tokio::spawn(async move {
-                                        // `permit` is held for the lifetime of this task.
-                                        // Dropping it at end of scope releases the semaphore slot.
-                                        let _permit = permit;
                                         let handshake = async {
                                             #[cfg(test)]
                                             panics.in_connection();
@@ -6531,7 +6465,8 @@ impl Node {
                                             )
                                             .await;
                                             match result {
-                                                Ok(Ok(conn)) => {
+                                                Ok(Ok(mut conn)) => {
+                                                    conn.count_as_inbound(slot);
                                                     let rtt_ms =
                                                         start.elapsed().as_secs_f64() * 1000.0;
                                                     let _ =
@@ -7714,31 +7649,8 @@ impl Node {
                 // starts server protocol tasks on the duplex channels.
                 Some(result) = inbound_accept_rx.recv() => {
                     match result {
-                        Ok((addr, mut conn, rtt_ms)) => {
-                            // #865: enforce a hard cap on ESTABLISHED inbound
-                            // connections, not merely concurrent handshakes. The
-                            // accept semaphore/ConnectionManager slot are freed the
-                            // instant the handshake completes, so a botnet that
-                            // completes handshakes could otherwise hold unbounded
-                            // live inbound connections and exhaust memory/FDs. The
-                            // cap is the same `accepted_connections_limit.hard_limit`
-                            // the handshake window uses. Computed before the
-                            // `self.connection_lifecycle` mutable borrow below.
-                            let inbound_cap = self
-                                .config
-                                .accepted_connections_limit
-                                .unwrap_or_default()
-                                .hard_limit as usize;
+                        Ok((addr, conn, rtt_ms)) => {
                             if let Some(ref mut lifecycle) = self.connection_lifecycle {
-                                if lifecycle.inbound_connection_count() >= inbound_cap {
-                                    warn!(
-                                        %addr,
-                                        max = inbound_cap,
-                                        established = lifecycle.inbound_connection_count(),
-                                        "established inbound connection cap reached — rejecting"
-                                    );
-                                    conn.shutdown().await;
-                                } else {
                                     let mut pm = peer_manager.write().await;
                                     match lifecycle.register_inbound_connection(addr, conn, rtt_ms, &mut pm).await {
                                         Ok(()) => {
@@ -7751,7 +7663,6 @@ impl Node {
                                             warn!(%addr, "inbound registration failed: {e}");
                                         }
                                     }
-                                }
                             }
                         }
                         Err((addr, reason)) => {

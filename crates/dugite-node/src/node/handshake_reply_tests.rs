@@ -537,8 +537,6 @@ where
 
 /// An answered query takes no inbound slot while its peer holds it open:
 /// Haskell drops it from the connection manager's state before it waits.
-/// (The entry that holds the peer's place in the per-IP count is the one that
-/// counts against the hard limit.)
 #[test]
 fn an_answered_query_frees_its_slot() {
     let one_slot = |config: &mut NodeConfig| {
@@ -560,8 +558,8 @@ fn an_answered_query_frees_its_slot() {
         )
         .await;
         assert_reply(receive(&mut querier).await, QUERY_REPLY);
-        // The node frees the slot just after it has written the reply, so an
-        // attempt or two may still find it taken. A slot held for the querier's
+        // The node frees the slot just after it has written the reply. Until then
+        // the next peer waits in the listen queue. A slot held for the querier's
         // 20 s is not free by the limit.
         let proposal = proposal(&[(14, n2n_data(magic, false))]);
         let start = Instant::now();

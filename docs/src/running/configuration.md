@@ -234,8 +234,8 @@ the upstream defaults.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `AcceptedConnectionsLimit.hardLimit` | integer | 512 | Refuse new inbound connections beyond this count |
-| `AcceptedConnectionsLimit.softLimit` | integer | 384 | Start delaying new inbound connections at this count |
+| `AcceptedConnectionsLimit.hardLimit` | integer | 512 | Accept no new inbound connection while this many are open; new peers wait in the listen queue |
+| `AcceptedConnectionsLimit.softLimit` | integer | 384 | Start delaying new inbound connections when this many are open |
 | `AcceptedConnectionsLimit.delay` | float | 5.0 | Maximum delay in seconds applied above the soft limit |
 | `PerIpRateLimitN2n` | integer | 5 | Maximum concurrent N2N inbound connections per source IP. `0` disables per-IP limiting (not recommended) |
 | `ProtocolIdleTimeout` | float | 5.0 | Seconds an inbound connection may go unused by its peer (no mini-protocol running) before it is closed |
