@@ -91,7 +91,8 @@ impl MuxHandle {
             self.senders.get(&(protocol_id, direction))?;
 
         // Create a fresh mpsc pair for the new task cycle.
-        let (new_tx, new_rx) = mpsc::channel::<Bytes>(ingress::INGRESS_CHANNEL_CAPACITY);
+        let (new_tx, new_rx) =
+            mpsc::channel::<Bytes>(ingress::ingress_channel_capacity(*ingress_limit));
 
         // Swap the sender AND reset the byte counter under a SINGLE hold of the
         // sender lock. The IngressTask performs its `fetch_add` + `try_send`
@@ -224,7 +225,8 @@ impl<B: Bearer> Mux<B> {
         direction: Direction,
         ingress_limit: usize,
     ) -> MuxChannel {
-        let (ingress_tx, ingress_rx) = mpsc::channel::<Bytes>(ingress::INGRESS_CHANNEL_CAPACITY);
+        let (ingress_tx, ingress_rx) =
+            mpsc::channel::<Bytes>(ingress::ingress_channel_capacity(ingress_limit));
 
         // Wrap the sender in a SwappableSender so MuxHandle::resubscribe() can
         // atomically install a fresh receiver after hot protocol tasks exit.
@@ -744,15 +746,75 @@ mod tests {
         assert_eq!(msg2, vec![0x81, 0x02]);
     }
 
-    /// Regression lock: INGRESS_CHANNEL_CAPACITY must exceed the default pipeline depth (300).
-    ///
-    /// Verified at compile time: if the constant is lowered below 300,
-    /// ChainSync pipelining will stall the ingress task.
-    const _: () = assert!(
-        ingress::INGRESS_CHANNEL_CAPACITY > 300,
-        "INGRESS_CHANNEL_CAPACITY must exceed default pipeline depth 300 \
-         to prevent ingress stall under pipelining"
-    );
+    /// Runs a mux over `sdus`, all for one channel with this limit that nobody reads.
+    async fn run_unread(limit: usize, sdus: Vec<Vec<u8>>) -> (Result<(), MuxError>, MuxChannel) {
+        let sdus = sdus
+            .into_iter()
+            .map(|payload| (2, Direction::InitiatorDir, payload))
+            .collect();
+        let mut mux = Mux::new(build_mock_bearer_with_sdus(sdus), true);
+        let ch = mux.subscribe(2, Direction::ResponderDir, limit);
+        (mux.run().await, ch)
+    }
+
+    /// Bytes end a connection, not the number of SDUs: the smallest ones fill the queue to its
+    /// limit, and one more is an overrun by its bytes.
+    #[tokio::test]
+    async fn an_ingress_queue_holds_as_many_sdus_as_its_byte_limit_admits() {
+        const SDUS: usize = 10_000;
+        let smallest = vec![0x01];
+        let each = HEADER_SIZE + 1;
+        let limit = SDUS * each;
+        let (ended, mut ch) = run_unread(limit, vec![smallest.clone(); SDUS]).await;
+        ended.unwrap();
+        for _ in 0..SDUS {
+            assert_eq!(ch.recv().await.unwrap(), smallest);
+        }
+        assert!(matches!(ch.recv().await, Err(MuxError::BearerClosed)));
+
+        let (ended, _ch) = run_unread(limit, vec![smallest.clone(); SDUS + 1]).await;
+        match ended {
+            Err(MuxError::IngressQueueOverrun {
+                bytes, limit: l, ..
+            }) => {
+                assert_eq!((bytes, l), (limit + each, limit));
+            }
+            other => panic!("expected an overrun, got {other:?}"),
+        }
+
+        // Up to the bound on what the queue itself takes.
+        let most = ingress::MAX_UNREAD_SDUS;
+        let (ended, _ch) = run_unread(48 * 1024 * 1024, vec![smallest.clone(); most]).await;
+        ended.unwrap();
+        let (ended, _ch) = run_unread(48 * 1024 * 1024, vec![smallest; most + 1]).await;
+        assert!(matches!(ended, Err(MuxError::IngressQueueOverrun { .. })));
+    }
+
+    /// An SDU without a payload ends the connection. It is never the first data of a channel,
+    /// which starts a responder and its time limit; what came before it can still be read.
+    #[tokio::test]
+    async fn an_sdu_without_a_payload_ends_the_connection() {
+        let (ended, mut ch) = run_unread(65_536, vec![vec![], vec![0x01]]).await;
+        assert!(
+            matches!(
+                ended,
+                Err(MuxError::InvalidHeader {
+                    protocol_id: 2,
+                    payload_len: 0
+                })
+            ),
+            "{ended:?}"
+        );
+        assert!(matches!(
+            ch.wait_for_data().await,
+            Err(MuxError::BearerClosed)
+        ));
+
+        let (ended, mut ch) = run_unread(65_536, vec![vec![0x01], vec![]]).await;
+        assert!(matches!(ended, Err(MuxError::InvalidHeader { .. })));
+        ch.wait_for_data().await.unwrap();
+        assert_eq!(ch.recv().await.unwrap(), [0x01]);
+    }
 
     /// #866: aborting the mux `run()` task must CANCEL its reader/writer child
     /// tasks (not detach them), which drops the bearer halves and closes the

@@ -214,7 +214,8 @@ per-protocol sections below give the upstream number.
 
 What a peer may have sent on a mini-protocol that is not read yet. The headers of
 the SDUs count too, 8 bytes each. More than the limit ends the connection
-(`IngressQueueOverRun`). The limit differs by direction: a client receives the
+(`IngressQueueOverRun`). In dugite more than 65 536 unread SDUs do too; Haskell has no
+such limit. An SDU without a payload ends the connection. The limit differs by direction: a client receives the
 replies, a server the requests.
 
 `framed(n)` is `n + 8 × ⌈n / 12288⌉`; all but the PeerSharing client's have a

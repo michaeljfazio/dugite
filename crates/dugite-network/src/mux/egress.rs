@@ -448,18 +448,6 @@ mod tests {
         assert_eq!(&captured[8..], msg.as_slice());
     }
 
-    /// Verify that an empty message body produces a zero-length SDU.
-    #[tokio::test]
-    async fn zero_length_message_produces_zero_payload_sdu() {
-        let captured =
-            run_egress_capturing(12288, vec![(2, Direction::InitiatorDir, vec![])]).await;
-
-        // Should be one SDU: header + 0 bytes
-        assert_eq!(captured.len(), HEADER_SIZE);
-        let header = decode_header(captured[..8].try_into().unwrap());
-        assert_eq!(header.payload_length, 0);
-    }
-
     /// Verify that every SDU in a segmented message carries the same protocol_id and direction.
     #[tokio::test]
     async fn all_segments_carry_correct_protocol_and_direction() {

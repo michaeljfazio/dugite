@@ -2525,6 +2525,68 @@ mod tests {
         }
     }
 
+    /// All that a peer may have sent at our own request fits, whatever number of SDUs it takes,
+    /// while nothing of it is read: the connection stays, and all of it can be read then.
+    #[tokio::test]
+    async fn a_full_window_that_is_not_read_does_not_end_the_connection() {
+        use dugite_network::mux::segment::{encode_header, SduHeader};
+        use tokio::io::AsyncWriteExt;
+
+        /// A CBOR byte string that takes `len` bytes with its header.
+        fn message(len: usize) -> Vec<u8> {
+            let mut message = vec![0x5a];
+            message.extend(u32::try_from(len - 5).unwrap().to_be_bytes());
+            message.resize(len, 0);
+            message
+        }
+        let headers = vec![1_400; 300];
+        // Five replies with two ids each, and five with two txs each.
+        let txs: Vec<usize> = [100, 2 * 65_540].repeat(5);
+        // Two ranges of 2,000 blocks, 200 in each of two SDUs, with `MsgStartBatch` and
+        // `MsgBatchDone` as five bytes: 4,404 SDUs.
+        let mut range = vec![5];
+        range.extend((0..2_000).map(|i| if i % 10 == 0 { 13_000 } else { 1_000 }));
+        range.push(5);
+        for (protocol, direction, window) in [
+            (PROTOCOL_N2N_CHAINSYNC, Direction::InitiatorDir, headers),
+            (PROTOCOL_N2N_TXSUBMISSION, Direction::ResponderDir, txs),
+            (
+                PROTOCOL_N2N_BLOCKFETCH,
+                Direction::InitiatorDir,
+                range.repeat(2),
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (peer, accepted) =
+                tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+            let mut peer = peer.unwrap();
+            let mut mux = Mux::new(TcpBearer::new(accepted.unwrap().0).unwrap(), true);
+            let mut unread = subscribe_n2n(&mut mux, protocol, direction);
+            let running = tokio::spawn(mux.run());
+
+            for len in &window {
+                for payload in message(*len).chunks(12_288) {
+                    let header = SduHeader {
+                        timestamp: 0,
+                        protocol_id: protocol,
+                        direction: direction.flip(),
+                        payload_length: u16::try_from(payload.len()).unwrap(),
+                    };
+                    let frame = [&encode_header(&header)[..], payload].concat();
+                    peer.write_all(&frame).await.unwrap();
+                }
+            }
+            peer.shutdown().await.unwrap();
+            // It ends because the peer has ended it, not with an error.
+            let ended = tokio::time::timeout(Duration::from_secs(20), running).await;
+            ended.expect("the mux ends").unwrap().unwrap();
+            for len in window {
+                assert_eq!(unread.recv_at_most(len).await.unwrap().len(), len);
+            }
+        }
+    }
+
     // ── warm→hot promotion race regression tests (#516) ─────────────────────
     //
     // Root cause: `MuxChannel` is single-use.  Once `start_hot_protocols`

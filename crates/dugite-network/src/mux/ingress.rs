@@ -45,14 +45,25 @@ use crate::protocol::PROTOCOL_HANDSHAKE;
 /// mini-protocol tasks without closing TCP or the mux bearer.
 pub type SwappableSender = Arc<Mutex<mpsc::Sender<Bytes>>>;
 
-/// Capacity of each per-protocol ingress mpsc channel (item count).
+/// The most unread SDUs of one protocol, see [`ingress_channel_capacity`].
+pub(crate) const MAX_UNREAD_SDUS: usize = 65_536;
+
+/// How many SDUs the ingress channel of a protocol with this byte limit has room for: as many
+/// as the limit admits, since each counts at least its header ([`queued_bytes`]). So bytes end
+/// a connection, not SDUs, as in Haskell, whose queue has no limit on their number
+/// (`queueIngress`, network-mux 1.2.0.0 `Mux/Types.hs` L302).
 ///
-/// Sized to cover BlockFetch's per-block frame count: with ~12 KB SDUs the
-/// 24 MB byte limit fits in ~2000 items; 4096 leaves headroom for fragmented
-/// frames and pipelined ChainSync bursts (default pipeline depth 300).
-/// Used both in `Mux::subscribe()` and in `MuxHandle::resubscribe()` to
-/// create fresh channels of the same capacity.
-pub(crate) const INGRESS_CHANNEL_CAPACITY: usize = 4096;
+/// Above [`MAX_UNREAD_SDUS`] we differ. A queued SDU takes about 50 bytes besides its payload,
+/// so a peer that sends 48 MiB of unread tiny ones would cost several times that. Haskell
+/// merges short chunks against it, we do not. The number only comes before the byte limit of
+/// the BlockFetch client, and there only if the SDUs have less than 760 bytes on average. What
+/// that client has in flight is far from it: two ranges of 2,000 blocks and 8 MiB each are at
+/// most 4,000 SDUs for the blocks, 1,366 more for the long ones, and 4 for the batches.
+///
+/// The channel allocates as it fills.
+pub(crate) fn ingress_channel_capacity(limit: usize) -> usize {
+    (limit / HEADER_SIZE).clamp(1, MAX_UNREAD_SDUS)
+}
 
 /// Reserved protocol ID that is silently discarded on ingress.
 const RESERVED_PROTOCOL_ID: u16 = 1;
@@ -166,14 +177,22 @@ impl IngressTask {
                 });
             }
 
-            let payload = if header.payload_length > 0 {
+            // An SDU without a payload ends the connection, whatever its protocol: its
+            // header does not decode ("short SDU", `decodeSDUHeader`, network-mux 1.2.0.0
+            // `Mux/Codec.hs` L70-83). So no chunk in a channel is empty, and
+            // `MuxChannel::wait_for_data` returns only once there are bytes.
+            if header.payload_length == 0 {
+                return Err(MuxError::InvalidHeader {
+                    protocol_id: header.protocol_id,
+                    payload_len: 0,
+                });
+            }
+
+            let payload =
                 tokio::time::timeout_at(deadline, read_fn(header.payload_length as usize))
                     .await
                     .map_err(|_| MuxError::SduReadTimeout)?
-                    .map_err(MuxError::Bearer)?
-            } else {
-                Vec::new()
-            };
+                    .map_err(MuxError::Bearer)?;
 
             // Flip direction: what the remote sent as InitiatorDir, we receive as ResponderDir
             let local_direction = header.direction.flip();
@@ -199,13 +218,6 @@ impl IngressTask {
 
             match self.routes.get_mut(&key) {
                 Some(route) => {
-                    // A-012 (security audit 2026-05-19): a zero-length payload is not
-                    // queued, so it does not count either.
-                    if payload.is_empty() {
-                        // Zero-length SDUs are valid per spec (keep-alive in some
-                        // implementations). Accept silently with no counter change.
-                        continue;
-                    }
                     let queued = queued_bytes(payload.len());
 
                     // Hold the SwappableSender lock across the ENTIRE
@@ -253,8 +265,7 @@ impl IngressTask {
                     match send_result {
                         Ok(()) => {} // delivered successfully
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            // Channel full — protocol is not consuming fast enough.
-                            // Revert counter and return fatal overrun error.
+                            // More than `MAX_UNREAD_SDUS`.
                             route.bytes_in_flight.fetch_sub(queued, Ordering::Relaxed);
                             return Err(MuxError::IngressQueueOverrun {
                                 protocol_id: header.protocol_id,
@@ -608,15 +619,12 @@ mod tests {
         );
     }
 
-    /// A handshake frame, empty or not, after the handshake's channel is gone. Any
-    /// other protocol's channel may come back.
+    /// A handshake frame after the handshake's channel is gone. Any other protocol's
+    /// channel may come back.
     #[tokio::test]
     async fn a_handshake_frame_after_the_handshake_terminates_the_connection() {
-        for (protocol, payload, ends) in [
-            (PROTOCOL_HANDSHAKE, &[0x80][..], true),
-            (PROTOCOL_HANDSHAKE, &[][..], true),
-            (8, &[0x80][..], false),
-        ] {
+        for (protocol, ends) in [(PROTOCOL_HANDSHAKE, true), (8, false)] {
+            let payload = &[0x80];
             let (tx, rx) = mpsc::channel(32);
             drop(rx);
             let route = IngressRoute {
@@ -639,7 +647,7 @@ mod tests {
             match result {
                 Err(MuxError::UnknownProtocol(PROTOCOL_HANDSHAKE)) if ends => {}
                 Ok(()) if !ends => {}
-                other => panic!("protocol {protocol}, {payload:?}: {other:?}"),
+                other => panic!("protocol {protocol}: {other:?}"),
             }
         }
     }
