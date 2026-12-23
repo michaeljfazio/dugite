@@ -484,12 +484,12 @@ mod tests {
         // advances even for headers the fragment logic drops.
         let st = PeerChainState::new(FragAnchor::Point(100, h(0xaa)));
         st.on_roll_forward(e(105, 1));
-        // Stale duplicate (same slot, different hash) is not appended…
-        st.on_roll_forward(e(105, 9));
+        // A stale header (an earlier slot) is not appended…
+        st.on_roll_forward(e(104, 9));
         let frag = st.fragment_snapshot();
         assert_eq!(frag.len(), 1);
         // …but csLatestSlot still reflects the peer's latest claim.
-        assert_eq!(st.latest_slot(), Some(WithOrigin::At(105)));
+        assert_eq!(st.latest_slot(), Some(WithOrigin::At(104)));
     }
 
     /// Only the Byron main block after an EBB has the slot of the header before it.

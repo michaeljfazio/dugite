@@ -20,7 +20,7 @@ use super::empty_topology_tests::{counted_clock, with_hang_guard};
 use super::era_tag_tests::Harness;
 use super::forge_clock_tests::{capture_logs, one_log_test_at_a_time};
 use super::networking::{NodePeerManager, PeerManagerConfig};
-use super::peer_connection::PeerConnection;
+use super::peer_connection::{ClientProtocolOutcome, PeerConnection};
 use super::sync::ChainSyncClientResult;
 use crate::csj::CsjRegistry;
 use crate::genesis_peer_state::{CandidateFragment, FragAnchor, WithOrigin};
@@ -39,7 +39,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Barrier, RwLock};
+use tokio::task::JoinError;
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 
@@ -61,11 +62,18 @@ fn ours(n: u64) -> Wire {
     }
 }
 
+/// How a client ended: cleanly, or with the error that ends the connection too.
+type End = Result<ChainSyncClientResult, String>;
+
 /// Our node: blocks `1..=len`, the first `immutable` of them in the
 /// ImmutableDB, and the ledger at the point `ledger`.
 struct Us {
     lc: ConnectionLifecycleManager,
     failures: mpsc::Receiver<(SocketAddr, PeerFailureKind)>,
+    /// What the tasks of the clients return.
+    outcomes: mpsc::UnboundedReceiver<Result<ClientProtocolOutcome, JoinError>>,
+    outcomes_tx: mpsc::UnboundedSender<Result<ClientProtocolOutcome, JoinError>>,
+    db: Arc<RwLock<ChainDB>>,
     _dir: tempfile::TempDir,
 }
 
@@ -107,15 +115,20 @@ impl Us {
                 block_number: BlockNo(ledger_tip.0),
             };
         }
+        let db = Arc::new(RwLock::new(db));
         let (lc, failures) = lifecycle_on(
-            Arc::new(RwLock::new(db)),
+            db.clone(),
             Arc::new(RwLock::new(ledger)),
             crate::genesis_peer_state::PeerStateRegistry::new(),
             K,
         );
+        let (outcomes_tx, outcomes) = mpsc::unbounded_channel();
         Self {
             lc,
             failures,
+            outcomes,
+            outcomes_tx,
+            db,
             _dir: dir,
         }
     }
@@ -138,26 +151,60 @@ impl Us {
             Arc::new(AtomicUsize::new(0)),
         );
         let cancel = CancellationToken::new();
-        spawn_chainsync(&mut self.lc, addr, channel, cancel.clone());
+        let client = spawn_chainsync(&mut self.lc, addr, channel, cancel.clone());
+        let (outcomes, given_up) = (self.outcomes_tx.clone(), cancel.clone());
+        tokio::spawn(async move {
+            let outcome = client.await;
+            // Not that of a client whose peer the test has dropped.
+            if !given_up.is_cancelled() {
+                let _ = outcomes.send(outcome);
+            }
+        });
         Peer {
+            _cancel: cancel.drop_guard(),
             egress,
             ingress,
-            _cancel: cancel.drop_guard(),
             asked: 0,
             answered: 0,
         }
     }
 
+    /// Our blocks up to number `n` of 100 are copied to the ImmutableDB.
+    async fn make_immutable(&self, n: u64) {
+        let mut db = self.db.write().await;
+        db.flush_to_immutable_batch_retain(100 - n, 1_000).unwrap();
+        assert_eq!(db.get_immutable_tip_point(), Some(point((n, hash(0, n)))));
+    }
+
     /// How the client ended.
-    async fn ended(&mut self) -> PeerFailureKind {
-        let report = tokio::time::timeout(Duration::from_secs(5), self.failures.recv());
-        report.await.expect("the client ends").unwrap().1
+    async fn ended(&mut self) -> End {
+        let end = tokio::time::timeout(Duration::from_secs(5), self.next_end());
+        end.await.expect("the client ends")
     }
 
     /// Whether the client goes on for a while.
     async fn goes_on(&mut self) -> bool {
-        let report = tokio::time::timeout(Duration::from_millis(300), self.failures.recv());
-        report.await.is_err()
+        let end = tokio::time::timeout(Duration::from_millis(300), self.next_end());
+        end.await.is_err()
+    }
+
+    /// A clean end is reported by the client, a failure is what its task returns.
+    async fn next_end(&mut self) -> End {
+        loop {
+            tokio::select! {
+                biased;
+                report = self.failures.recv() => match report.expect("open").1 {
+                    PeerFailureKind::Ended(result) => return Ok(result),
+                    other => panic!("{other:?}"),
+                },
+                outcome = self.outcomes.recv() => {
+                    match outcome.expect("open").expect("the client did not panic") {
+                        ClientProtocolOutcome::Failed(error) => return Err(error),
+                        ClientProtocolOutcome::Ended => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -167,9 +214,10 @@ fn peer_addr() -> SocketAddr {
 
 /// The server's end of a ChainSync session.
 struct Peer {
+    /// The first field, to be dropped before the channels are.
+    _cancel: tokio_util::sync::DropGuard,
     egress: mpsc::Receiver<(u16, Direction, Bytes)>,
     ingress: mpsc::Sender<Bytes>,
-    _cancel: tokio_util::sync::DropGuard,
     /// Requests for a header that were read, and replies to them.
     asked: usize,
     answered: usize,
@@ -243,13 +291,16 @@ impl Peer {
     }
 
     /// Answer every request that is still open, for which an ending client waits,
-    /// up to its `MsgDone`.
-    async fn answer_all(&mut self, at: Wire) {
+    /// up to its `MsgDone`. `false`: it ended without one; [`Us::ended`] tells why.
+    async fn answer_all(&mut self, at: Wire) -> bool {
         loop {
             let message = tokio::time::timeout(Duration::from_millis(300), self.egress.recv());
             if let Ok(message) = message.await {
-                match self.read(&message.expect("the client is up").2) {
-                    ChainSyncMessage::MsgDone => return,
+                let Some(message) = message else {
+                    return false;
+                };
+                match self.read(&message.2) {
+                    ChainSyncMessage::MsgDone => return true,
                     _ => continue,
                 }
             }
@@ -346,7 +397,7 @@ async fn an_intersection_that_is_not_one_of_our_last_k_blocks_is_an_error() {
             peer.found(ours(at), ours(tip)).await;
             let end = us.ended().await;
             assert!(
-                !matches!(end, PeerFailureKind::Ended(_)),
+                end.is_err(),
                 "{state}: an intersection at {at}, the peer's tip at {tip}: {end:?}"
             );
         }
@@ -371,11 +422,7 @@ async fn a_peer_far_behind_us_is_followed_once_it_has_caught_up() {
             let offer = peer.offer().await;
             assert_eq!(peer.answer(&offer, behind).await, None, "{state}");
             let end = us.ended().await;
-            assert_eq!(
-                end,
-                PeerFailureKind::Ended(ChainSyncClientResult::ForkTooDeep),
-                "{state}"
-            );
+            assert_eq!(end, Ok(ChainSyncClientResult::ForkTooDeep), "{state}");
         }
         let mut peer = us.follow();
         let offer = peer.offer().await;
@@ -410,7 +457,7 @@ async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
         let mut peer = us.follow();
         peer.offer().await;
         peer.found(ours(90), jump.clone()).await;
-        assert_eq!(peer.offer().await, [jump.clone()]);
+        assert_eq!(peer.offer().await, std::slice::from_ref(&jump));
         peer.found(jump.clone(), jump.clone()).await;
         assert!(peer.is_silent().await, "a jumper asks for no header");
 
@@ -432,7 +479,7 @@ async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
             assert!(us.goes_on().await);
         } else {
             assert_eq!(peer.answer(&offer, 30).await, None);
-            let end = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
+            let end = Ok(ChainSyncClientResult::NoMoreIntersection);
             assert_eq!(us.ended().await, end);
         }
     }
@@ -454,7 +501,7 @@ async fn a_header_that_does_not_extend_the_peers_chain_ends_the_session() {
         peer.roll_back(ours(100)).await;
         peer.header(101, first).await;
         let end = us.ended().await;
-        assert!(!matches!(end, PeerFailureKind::Ended(_)), "{end:?}");
+        assert!(end.is_err(), "{end:?}");
     }
 
     // After a rollback: a second child of the block rolled back to, a block of
@@ -474,7 +521,7 @@ async fn a_header_that_does_not_extend_the_peers_chain_ends_the_session() {
         let parent = [Some(tip), Some(b101), Some(b102), None][case];
         peer.header_in_slot(102, 106, parent).await;
         let end = us.ended().await;
-        assert!(!matches!(end, PeerFailureKind::Ended(_)), "{case}: {end:?}");
+        assert!(end.is_err(), "{case}: {end:?}");
     }
 }
 
@@ -485,7 +532,7 @@ async fn a_header_that_does_not_extend_the_peers_chain_ends_the_session() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_goes_to_a_point_of_the_peers_chain_or_ends_the_session() {
     let foreign = |slot: u64| Wire::Specific(slot, [0xAB; 32]);
-    let past = PeerFailureKind::Ended(ChainSyncClientResult::RolledBackPastIntersection);
+    let past = Ok(ChainSyncClientResult::RolledBackPastIntersection);
     // The intersection is our block 90, of 100. The window starts at block 60.
     for (immutable, to, taken) in [
         (0, ours(90), true),
@@ -534,26 +581,30 @@ async fn a_rollback_goes_to_a_point_of_the_peers_chain_or_ends_the_session() {
                 assert_eq!(candidate_of(&us.lc, peer_addr()).await.1, 1, "{case}");
                 continue;
             }
-            peer.answer_all(ours(90)).await;
-            assert_eq!(us.ended().await, past, "{case}");
+            let done = peer.answer_all(ours(90)).await;
+            assert_eq!((us.ended().await, done), (past.clone(), true), "{case}");
             assert!(!has_candidate(&us.lc, peer_addr()).await, "{case}");
         }
     }
 }
 
-/// Agree on our tip, take a header of the peer, and let it roll back to `to`.
-async fn end_by_rolling_back(us: &mut Us, addr: SocketAddr, to: Wire) {
+/// Agree on our tip, take a header of the peer, and let it roll back to `to`. In the
+/// session our blocks up to `immutable` become immutable.
+async fn end_by_rolling_back(us: &mut Us, addr: SocketAddr, to: Wire, immutable: Option<u64>) {
     let mut peer = us.follow_at(addr);
     peer.offer().await;
+    if let Some(n) = immutable {
+        us.make_immutable(n).await;
+    }
     peer.found(ours(100), Wire::Specific(1_000, [0x77; 32]))
         .await;
     peer.roll_back(ours(100)).await;
     peer.header_in_slot(101, 101, Some(*hash(0, 100).as_bytes()))
         .await;
     peer.roll_back(to.clone()).await;
-    peer.answer_all(ours(100)).await;
-    let past = PeerFailureKind::Ended(ChainSyncClientResult::RolledBackPastIntersection);
-    assert_eq!(us.ended().await, past, "{to:?}");
+    let done = peer.answer_all(ours(100)).await;
+    let past = Ok(ChainSyncClientResult::RolledBackPastIntersection);
+    assert_eq!((us.ended().await, done), (past, true), "{to:?}");
 }
 
 /// What an operator sees who is on the wrong chain: one warning for each session that
@@ -564,18 +615,21 @@ async fn end_by_rolling_back(us: &mut Us, addr: SocketAddr, to: Wire) {
 async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     let _one = one_log_test_at_a_time().await;
     let (logs, _guard) = capture_logs();
-    // Our window goes back to block 60, below the immutable tip, as after an import.
-    let mut us = Us::new(100, 80, (100, hash(0, 100)));
+    // We offer our blocks from 60 on.
+    let mut us = Us::new(100, 50, (100, hash(0, 100)));
     let addr = |i: usize| SocketAddr::from(([192, 0, 2, 100 + i as u8], 3001));
-    let lines_of = |addr: SocketAddr, tip: u64| {
+    let lines_of = |addr: SocketAddr, immutable: u64, tip: u64| {
         let mut lines = logs.lines_with(&format!("peer_addr={addr} "));
         lines.retain(|l| l.contains("no longer following"));
         for line in &lines {
             for part in [
-                format!("our_immutable_tip={} ", point((80, hash(0, 80)))),
+                format!(
+                    "our_immutable_tip={} ",
+                    point((immutable, hash(0, immutable)))
+                ),
                 format!("our_tip_block=100 peer_tip_slot={tip} peer_tip_block={tip} "),
             ] {
-                assert!(line.contains(&part), "no {part} in {line}");
+                assert!(format!("{line} ").contains(&part), "no {part} in {line}");
             }
         }
         let count = |level| lines.iter().filter(|l| l.contains(level)).count();
@@ -583,22 +637,18 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
     };
 
     let foreign = |slot: u64| Wire::Specific(slot, [0xAB; 32]);
-    // Points that the peer made up or never said that it has, and one of its chain.
-    let points = [
-        foreign(70),
-        foreign(79),
-        foreign(1),
-        ours(59),
-        Wire::Origin,
-        ours(70),
-    ];
+    // Points that the peer made up or never said that it has.
+    let points = [foreign(70), foreign(79), foreign(1), ours(59), Wire::Origin];
     for (i, to) in points.into_iter().enumerate() {
-        end_by_rolling_back(&mut us, addr(i), to.clone()).await;
-        assert_eq!(lines_of(addr(i), 1_000), [1, 0], "{to:?}");
+        end_by_rolling_back(&mut us, addr(i), to.clone(), None).await;
+        assert_eq!(lines_of(addr(i), 50, 1_000), [1, 0], "{to:?}");
     }
+    // One of its chain, which our immutable tip has passed since.
+    end_by_rolling_back(&mut us, addr(5), ours(70), Some(80)).await;
+    assert_eq!(lines_of(addr(5), 80, 1_000), [1, 0]);
 
     // `ForkTooDeep`.
-    let deep = PeerFailureKind::Ended(ChainSyncClientResult::ForkTooDeep);
+    let deep = Ok(ChainSyncClientResult::ForkTooDeep);
     for (i, tip, lines) in [
         (10, 1_000, [1, 0]),
         (12, 100, [1, 0]),
@@ -614,19 +664,21 @@ async fn each_peer_on_another_chain_is_one_warning_with_both_tips() {
         })
         .await;
         assert_eq!(us.ended().await, deep);
-        assert_eq!(lines_of(addr(i), tip), lines, "tip {tip}");
+        assert_eq!(lines_of(addr(i), 80, tip), lines, "tip {tip}");
     }
 
-    // The intersection has become immutable: the peer is on our chain.
+    // Our immutable tip passes the intersection: the peer is on our chain.
     let mut peer = us.follow_at(addr(11));
     peer.offer().await;
-    peer.found(ours(70), Wire::Specific(1_000, [0x77; 32]))
+    peer.found(ours(85), Wire::Specific(1_000, [0x77; 32]))
         .await;
-    peer.roll_back(ours(70)).await;
-    peer.answer_all(ours(70)).await;
-    let none = PeerFailureKind::Ended(ChainSyncClientResult::NoMoreIntersection);
-    assert_eq!(us.ended().await, none);
-    assert_eq!(lines_of(addr(11), 1_000), [0, 0]);
+    peer.requested().await;
+    us.make_immutable(90).await;
+    peer.roll_back(ours(85)).await;
+    let done = peer.answer_all(ours(85)).await;
+    let none = Ok(ChainSyncClientResult::NoMoreIntersection);
+    assert_eq!((us.ended().await, done), (none, true));
+    assert_eq!(lines_of(addr(11), 90, 1_000), [0, 0]);
 
     let metrics = metrics_of(&us.lc).to_prometheus();
     for (reason, count) in [
@@ -660,7 +712,7 @@ async fn a_node_that_no_peer_shares_a_chain_with_says_so() {
         let mut peer = us.follow();
         let offer = peer.offer().await;
         assert_eq!(peer.answer(&offer, 30).await, None);
-        us.ended().await;
+        assert_eq!(us.ended().await, Ok(ChainSyncClientResult::ForkTooDeep));
         us.lc
             .notice_if_no_peer_shares_our_chain(after(minutes))
             .await;
@@ -718,7 +770,7 @@ async fn a_header_in_no_later_slot_ends_the_session() {
         }
         peer.header_in_slot(n, slot, Some(parent)).await;
         let end = us.ended().await;
-        assert!(!matches!(end, PeerFailureKind::Ended(_)), "{slot}: {end:?}");
+        assert!(end.is_err(), "{slot}: {end:?}");
     }
 }
 
@@ -745,7 +797,7 @@ async fn a_new_node_follows_a_long_chain_from_genesis() {
     // It has read them all: number 21 does not follow number 19.
     peer.header(21, last).await;
     let end = us.ended().await;
-    assert!(!matches!(end, PeerFailureKind::Ended(_)), "{end:?}");
+    assert!(end.is_err(), "{end:?}");
 }
 
 // ── Two nodes ───────────────────────────────────────────────────────────────
@@ -962,13 +1014,13 @@ async fn a_store_behind_the_ledger_is_filled_from_the_network() {
 
 /// A peer of a running node, played by hand on an accepted connection. It agrees on
 /// the node's tip `tip`. With `back_to` it rolls back to that point, for the whole
-/// session; without, it has nothing new. Returns once the session has ended, or after
+/// session, after it has met the test twice at the barrier; without, it has nothing new. Returns once the session has ended, or after
 /// the first request that has to wait.
 async fn play_server(
     listener: tokio::net::TcpListener,
     magic: u64,
     tip: Wire,
-    back_to: Option<Wire>,
+    back_to: Option<(Wire, Arc<Barrier>)>,
 ) -> (PeerConnection, MuxChannel) {
     let (stream, addr) = listener.accept().await.unwrap();
     let conn = PeerConnection::accept(stream, addr, magic, false, false).await;
@@ -993,7 +1045,12 @@ async fn play_server(
                 ChainSyncMessage::MsgAwaitReply
             }
             ChainSyncMessage::MsgRequestNext => {
-                let point = std::mem::replace(&mut to, back_to.clone().unwrap_or(Wire::Origin));
+                if let (1, Some((point, meet))) = (asked, &back_to) {
+                    meet.wait().await;
+                    meet.wait().await;
+                    to = point.clone();
+                }
+                let point = to.clone();
                 asked += 1;
                 ChainSyncMessage::MsgRollBackward {
                     point,
@@ -1017,11 +1074,25 @@ async fn play_server(
 /// immutable tip, as anyone can who knows the chain. Each loses its session, and no
 /// more: the connections stay, a sixth peer is followed, and the node runs on.
 /// cardano-node: `RolledBackPastIntersection` ends that one client.
+///
+/// The block is one that we never offered.
 #[test]
 fn peers_that_roll_back_below_our_immutable_tip_do_not_stop_the_node() {
-    with_hang_guard("rollbacks_below_the_immutable_tip", || async {
+    five_peers_roll_back("rollbacks_below_the_immutable_tip", 6, 6, 3);
+}
+
+/// The same with a block that we offered, and that our immutable tip has passed since:
+/// it is on the chain of each peer.
+#[test]
+fn peers_that_roll_back_to_a_block_that_became_immutable_do_not_stop_the_node() {
+    five_peers_roll_back("rollbacks_to_a_new_immutable_block", 3, 8, 5);
+}
+
+/// Our node has nine blocks, `immutable` of them in the ImmutableDB, and `then` once the
+/// five peers have agreed on our tip. After that they roll back to block `back_to`.
+fn five_peers_roll_back(name: &'static str, immutable: usize, then: u64, back_to: usize) {
+    with_hang_guard(name, move || async move {
         const BLOCKS: u64 = 9;
-        const IMMUTABLE: usize = 6;
         let mut h = Harness::new_with(PV, K, dugite_storage::StorageConfig::default()).await;
         let mut chain: Vec<(Vec<u8>, (u64, Hash32), Hash32)> = Vec::new();
         let mut tip = (0, Hash32::ZERO);
@@ -1038,13 +1109,13 @@ fn peers_that_roll_back_below_our_immutable_tip_do_not_stop_the_node() {
         // The same chain with its first blocks in the ImmutableDB, as after an import.
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
-        let batch: Vec<_> = chain[..IMMUTABLE]
+        let batch: Vec<_> = chain[..immutable]
             .iter()
             .zip(1..)
             .map(|((cbor, (slot, h), _), n)| (SlotNo(*slot), h, BlockNo(n), cbor.as_slice(), false))
             .collect();
         db.put_blocks_batch(&batch).unwrap();
-        for ((cbor, (slot, h), prev), n) in chain.iter().zip(1..).skip(IMMUTABLE) {
+        for ((cbor, (slot, h), prev), n) in chain.iter().zip(1..).skip(immutable) {
             db.add_block(*h, SlotNo(*slot), BlockNo(n), *prev, cbor.clone())
                 .unwrap();
         }
@@ -1071,23 +1142,48 @@ fn peers_that_roll_back_below_our_immutable_tip_do_not_stop_the_node() {
 
         let magic = h.node.network_magic;
         let wire = |(slot, hash): (u64, Hash32)| Wire::Specific(slot, *hash.as_bytes());
-        let (tip, old) = (wire(tip), wire(chain[2].1));
+        let (tip, old) = (wire(tip), wire(chain[back_to - 1].1));
         let metrics = h.node.metrics.clone();
+        let (chain_db, meet) = (h.node.chain_db.clone(), Arc::new(Barrier::new(6)));
+        let new_immutable = point(chain[then as usize - 1].1);
         let peers = async {
             let good = listeners.pop().unwrap();
             let good = tokio::spawn(play_server(good, magic, tip.clone(), None));
             let mut sessions = Vec::new();
             for listener in listeners {
-                let server = play_server(listener, magic, tip.clone(), Some(old.clone()));
+                let server = play_server(
+                    listener,
+                    magic,
+                    tip.clone(),
+                    Some((old.clone(), meet.clone())),
+                );
                 sessions.push(tokio::spawn(server));
             }
+            meet.wait().await;
+            {
+                let mut db = chain_db.write().await;
+                db.flush_to_immutable_batch_retain(BLOCKS - then, BLOCKS)
+                    .unwrap();
+                assert_eq!(db.get_immutable_tip_point(), Some(new_immutable));
+            }
+            meet.wait().await;
             let mut ended = Vec::new();
             for session in sessions {
                 ended.push(session.await.unwrap());
             }
             let (good, mut its_channel) = good.await.unwrap();
             // More than two rounds of the governor, which come every two seconds.
-            let more = tokio::time::timeout(Duration::from_secs(5), its_channel.recv()).await;
+            let more = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let message = its_channel.recv().await.expect("the node is up");
+                    // The client asks for more headers ahead of time.
+                    match decode_message(&message).unwrap() {
+                        ChainSyncMessage::MsgRequestNext => {}
+                        other => return other,
+                    }
+                }
+            });
+            let more = more.await;
             assert!(more.is_err(), "the good peer's session has ended: {more:?}");
             assert!(good.is_alive());
             for (conn, _) in &ended {
