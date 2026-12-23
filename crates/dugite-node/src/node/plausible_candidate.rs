@@ -204,16 +204,23 @@ fn judge(
             };
             let theirs = match db.read_volatile_view(&Hash32::from_bytes(head.hash)) {
                 Some(stored) => stored,
-                None => pending
-                    .iter()
-                    .rev()
-                    .find(|h| h.hash == head.hash)
-                    .and_then(|h| view_of_wire_header(h, head.block_no))
-                    .ok_or(Unknown::Header)?,
+                None => {
+                    view_of_pending(pending, &head.hash, head.block_no).ok_or(Unknown::Header)?
+                }
             };
             ours.prefers(&theirs)
         }
     })
+}
+
+/// The view of one of a peer's headers whose blocks we have not stored.
+pub(super) fn view_of_pending(
+    pending: &[PendingHeader],
+    hash: &[u8; 32],
+    block_no: u64,
+) -> Option<SelectView> {
+    let header = pending.iter().rev().find(|h| h.hash == *hash)?;
+    view_of_wire_header(header, block_no)
 }
 
 /// What the chain order reads from a header as ChainSync carries it. The era, and

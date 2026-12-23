@@ -2866,6 +2866,126 @@ mod tests {
             .is_ok());
     }
 
+    /// Each refusal below is logged once at WARN, and not at all above `debug` by an
+    /// engine whose verdict decides nothing. The other refusals have the same test
+    /// in dugite-node, on signed headers.
+    #[test]
+    fn refusals_are_logged_at_debug_when_they_decide_nothing() {
+        #[derive(Clone, Default)]
+        struct Log(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Log {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let log = Log::default();
+        let to = log.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || to.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::INFO)
+                .finish(),
+        );
+        tracing::callsite::rebuild_interest_cache();
+
+        fn check(p: &OuroborosPraos, h: &BlockHeader, now: u64, pv: u64) -> ConsensusError {
+            p.validate_header(h, SlotNo(now), ValidationMode::Replay, Some(pv))
+                .unwrap_err()
+        }
+        type Refuse = fn(&mut OuroborosPraos) -> ConsensusError;
+        let refusals: [(&str, Refuse); 8] = [
+            ("rejecting future block", |p| {
+                check(p, &make_valid_header(200), 100, 9)
+            }),
+            ("empty issuer verification key", |p| {
+                let mut h = make_valid_header(100);
+                h.issuer_vkey = vec![];
+                check(p, &h, 200, 9)
+            }),
+            ("empty VRF key", |p| {
+                let mut h = make_valid_header(100);
+                h.vrf_vkey = vec![];
+                check(p, &h, 200, 9)
+            }),
+            ("node is obsolete", |p| {
+                check(p, &make_valid_header(100), 200, 12)
+            }),
+            ("node is obsolete", |p| {
+                p.validate_header_full(
+                    &make_valid_header(100),
+                    SlotNo(200),
+                    None,
+                    None,
+                    ValidationMode::Replay,
+                    Some(12),
+                    None,
+                )
+                .unwrap_err()
+            }),
+            ("block header size exceeds", |p| {
+                p.validate_envelope(SlotNo(100), 0, Some(1101), 90_112, 1100)
+                    .unwrap_err()
+            }),
+            ("opcert", |p| {
+                let mut h = make_valid_header(100);
+                h.operational_cert.sequence_number = 3;
+                p.set_strict_verification(true);
+                p.opcert_counters.insert(blake2b_224(&h.issuer_vkey), 5);
+                let info = make_issuer_info(&h);
+                let e = p
+                    .validate_header_full(
+                        &h,
+                        SlotNo(200),
+                        Some(&info),
+                        None,
+                        ValidationMode::Replay,
+                        Some(9),
+                        None,
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(e, ConsensusError::OpcertSequenceRegression { .. }),
+                    "{e:?}"
+                );
+                e
+            }),
+            ("KES key expired", |p| {
+                let slot = KES_PERIOD_SLOTS * 63;
+                let mut h = make_valid_header(slot);
+                h.operational_cert.kes_period = 0;
+                check(p, &h, slot, 9)
+            }),
+        ];
+        for (text, refuse) in refusals {
+            let mut lines = Vec::new();
+            for at_debug in [false, true] {
+                let mut p = OuroborosPraos::new(11);
+                if at_debug {
+                    p.log_refusals_at_debug();
+                }
+                let e = refuse(&mut p);
+                let logged =
+                    String::from_utf8(std::mem::take(&mut *log.0.lock().unwrap())).unwrap();
+                lines.push((e.to_string(), logged));
+            }
+            let [(decides, loud), (not, quiet)] = &lines[..] else {
+                unreachable!()
+            };
+            assert_eq!(decides, not, "{text}: the same verdict");
+            assert_eq!(quiet, "", "{text}");
+            assert_eq!(loud.lines().count(), 1, "{text}: {loud}");
+            assert!(
+                loud.contains(" WARN ") && loud.contains(text),
+                "{text}: {loud}"
+            );
+        }
+    }
+
     #[test]
     fn test_opcert_counter_regression_strict() {
         let mut praos = OuroborosPraos::new(11);

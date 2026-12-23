@@ -113,6 +113,33 @@ impl Summary {
             time_left_pico: pico_per_slot - time_in_slot_pico,
         })
     }
+
+    /// Haskell `slotToWallclock` (`History/Qry.hs` L622-624, L776-780): when
+    /// `slot` begins. A slot is known iff it lies strictly before its era's end
+    /// (the `ESlotLength` guard, L425-429), so the horizon's own slot is not.
+    pub fn slot_to_wallclock(
+        &self,
+        slot: SlotNo,
+        system_start: &SystemStart,
+    ) -> Result<chrono::DateTime<chrono::Utc>, PastHorizonError> {
+        let past = || PastHorizonError {
+            msg: format!("slot {} is past the horizon", slot.0),
+        };
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.contains_slot(slot.0))
+            .ok_or_else(past)?;
+        let into_era = u128::from(slot.0 - entry.start.slot)
+            * u128::from(entry.params.slot_length_ms)
+            * 1_000_000_000;
+        let nanos = (entry.start.time_pico + into_era) / 1_000;
+        // An unbounded era holds slots whose time no clock can show.
+        let secs = i64::try_from(nanos / 1_000_000_000).map_err(|_| past())?;
+        chrono::Duration::new(secs, (nanos % 1_000_000_000) as u32)
+            .and_then(|d| system_start.utc_time.checked_add_signed(d))
+            .ok_or_else(past)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1654,6 +1681,23 @@ mod horizon_tests {
         assert!(summary
             .wallclock_to_slot(at_ms(9_999_000), &start())
             .is_err());
+    }
+
+    /// `slotToWallclock` has the same exclusive end: slot 1299 is the last with a
+    /// time, and it is where `wallclock_to_slot` puts that time.
+    #[test]
+    fn a_slot_has_a_time_up_to_the_horizon() {
+        let summary = eh().summary_at_tip(Some(SlotNo(1000)));
+        let last = summary.slot_to_wallclock(SlotNo(1299), &start()).unwrap();
+        assert_eq!(last, at_ms(1_299_000));
+        assert_eq!(
+            summary.wallclock_to_slot(last, &start()).unwrap().slot,
+            SlotNo(1299)
+        );
+        for slot in [1300, u64::MAX] {
+            let time = summary.slot_to_wallclock(SlotNo(slot), &start());
+            assert!(time.is_err(), "slot {slot}: {time:?}");
+        }
     }
 
     /// Within the safe zone the slot is computed, with the time spent in it and

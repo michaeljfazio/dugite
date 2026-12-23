@@ -702,10 +702,12 @@ const TRUSTED_CATCHUP_CHILD: &str = "DUGITE_STORED_HEADER_TESTS_TRUSTED_CATCHUP_
 /// its own process. So a trusted-catchup test runs its body in a child process
 /// of this test binary, the only process with the variable set.
 ///
+/// `test` is its path under `node`.
+///
 /// Returns `true` in the child, which then runs the body. In the parent it runs
 /// the child, requires that exactly this one test ran and passed there, and
 /// returns `false`.
-fn run_in_trusted_catchup_child(test: &str) -> bool {
+pub(super) fn run_in_trusted_catchup_child(test: &str) -> bool {
     if std::env::var_os(TRUSTED_CATCHUP_CHILD).is_some() {
         assert_eq!(
             std::env::var("DUGITE_TRUSTED_CATCHUP").as_deref(),
@@ -714,7 +716,7 @@ fn run_in_trusted_catchup_child(test: &str) -> bool {
         );
         return true;
     }
-    let name = format!("node::stored_header_tests::{test}");
+    let name = format!("node::{test}");
     let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
         .args([name.as_str(), "--exact", "--test-threads=1"])
         .env(TRUSTED_CATCHUP_CHILD, "1")
@@ -736,7 +738,7 @@ fn run_in_trusted_catchup_child(test: &str) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
     if !run_in_trusted_catchup_child(
-        "trusted_catchup_replay_still_refuses_an_inflated_block_number",
+        "stored_header_tests::trusted_catchup_replay_still_refuses_an_inflated_block_number",
     ) {
         return;
     }
@@ -789,8 +791,9 @@ async fn trusted_catchup_replay_still_refuses_an_inflated_block_number() {
 /// replay and in the gap bridge.
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_catchup_still_holds_stored_blocks_to_the_checkpoints() {
-    if !run_in_trusted_catchup_child("trusted_catchup_still_holds_stored_blocks_to_the_checkpoints")
-    {
+    if !run_in_trusted_catchup_child(
+        "stored_header_tests::trusted_catchup_still_holds_stored_blocks_to_the_checkpoints",
+    ) {
         return;
     }
     let other = Hash32::from_bytes([0xcc; 32]);
@@ -824,7 +827,7 @@ async fn trusted_catchup_still_holds_stored_blocks_to_the_checkpoints() {
 #[tokio::test(flavor = "multi_thread")]
 async fn replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip() {
     if !run_in_trusted_catchup_child(
-        "replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip",
+        "stored_header_tests::replay_stops_without_refusing_a_block_that_does_not_extend_the_ledger_tip",
     ) {
         return;
     }

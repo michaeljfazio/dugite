@@ -5404,6 +5404,10 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
+        let header_shadow = Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
+            NodeMetrics::new(),
+        )));
+        header_shadow.publish(&ledger_state);
 
         // chain_db was moved into block_provider; open a separate one for the
         // lifecycle manager's own reference.
@@ -5424,9 +5428,7 @@ impl ConnectionLifecycleManager {
             ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
-            Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
-                NodeMetrics::new(),
-            ))),
+            header_shadow,
             432_000,
             2160,
             (1, 20),
@@ -5486,6 +5488,10 @@ impl ConnectionLifecycleManager {
             super::ledger_view::LedgerView::from_state(&ledger_state),
         ));
         let (ledger_tip_slot_tx, _initial_rx) = tokio::sync::watch::channel(0u64);
+        let header_shadow = Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
+            NodeMetrics::new(),
+        )));
+        header_shadow.publish(&ledger_state);
 
         let tmp2 = tempfile::tempdir().expect("tempdir2");
         let chain_db2 = dugite_storage::ChainDB::open(tmp2.path()).expect("ChainDB::open2 in test");
@@ -5504,9 +5510,7 @@ impl ConnectionLifecycleManager {
             ledger_view,
             ledger_tip_slot_tx,
             Arc::new(dugite_consensus::praos::OuroborosPraos::new(10)),
-            Arc::new(super::header_shadow::HeaderShadow::new(Arc::new(
-                NodeMetrics::new(),
-            ))),
+            header_shadow,
             432_000,
             2160,
             (1, 20),
@@ -8193,6 +8197,10 @@ pub(crate) mod tests {
         lc.ledger_tip_slot_tx = node.ledger_tip_slot_tx.clone();
         lc.consensus_seed = Arc::new(node.consensus.clone());
         lc.header_shadow = node.header_shadow.clone();
+        // As `Node::run` does before it connects to anyone.
+        let ledger = node.ledger_state.try_read().expect("nobody writes it");
+        lc.header_shadow.publish(&ledger);
+        drop(ledger);
         lc.byron_epoch_length = node.byron_epoch_length;
         lc.security_param = node.consensus.security_param;
         lc.active_slots_coeff = (1, 2);
@@ -9594,12 +9602,41 @@ mod forecast_horizon_intake_tests {
     /// below `4k/f` (172 800), and a reconnect after a fault does not move it.
     #[tokio::test(flavor = "multi_thread")]
     async fn intake_stops_at_three_k_over_f_while_the_ledger_is_stuck() {
+        assert_eq!(intake_with_a_stuck_ledger(true).await, 0);
+    }
+
+    /// The same when the header states of the peer's chain are not known: the bound
+    /// is then the one from our own tip.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn intake_stops_at_three_k_over_f_without_a_header_state() {
+        let without = intake_with_a_stuck_ledger(false).await;
+        assert!(without > 6_000, "only {without} headers had no state");
+    }
+
+    /// Returns how many of the headers came when the state before them was not known.
+    async fn intake_with_a_stuck_ledger(states_known: bool) -> u64 {
         let mut lc = ConnectionLifecycleManager::new_for_test();
         let (sw3, sw4) = {
             let v = lc.ledger_view.load();
             (v.stability_window_3kf, v.randomness_stabilisation_window)
         };
         assert_eq!((sw3, sw4), (129_600, 172_800), "mainnet parameters");
+        // The headers are Babbage's. In Byron's slots, where the default ledger
+        // starts, the range is 2k.
+        let mut ledger = dugite_ledger::LedgerState::new(
+            dugite_primitives::protocol_params::ProtocolParameters::mainnet_defaults(),
+        );
+        ledger.shelley_transition_epoch = 0;
+        if !states_known {
+            // The full check refuses the first header for its size, which ends no
+            // session yet, and does not follow the peer past it.
+            ledger.epochs.protocol_params.max_block_header_size = 1;
+        }
+        let metrics = Arc::new(NodeMetrics::new());
+        lc.header_shadow = Arc::new(super::super::header_shadow::HeaderShadow::new(
+            metrics.clone(),
+        ));
+        lc.header_shadow.publish(&ledger);
         let addr: SocketAddr = "127.0.0.1:39601".parse().unwrap();
 
         let first = highest_accepted_slot(&mut lc, addr).await;
@@ -9618,6 +9655,9 @@ mod forecast_horizon_intake_tests {
         lc.candidate_chains.write().await.remove(&addr);
         let second = highest_accepted_slot(&mut lc, addr).await;
         assert!(second < sw3, "reconnect moved the horizon: {second}");
+        metrics
+            .header_check_unmeasured_no_state_total
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -9638,6 +9678,9 @@ mod forecast_horizon_intake_tests {
 /// transition state.
 #[cfg(test)]
 mod byron_intake_tests {
+    use super::super::byron_body_proof_tests::{
+        decode, genesis_ledger, preprod_byron_era, PREPROD_MAGIC,
+    };
     use super::*;
     use dugite_network::mux::Direction;
     use dugite_network::protocol::chainsync::{
@@ -9715,9 +9758,9 @@ mod byron_intake_tests {
     }
 
     /// Run a ChainSync session against the served era. With `apply` the ledger
-    /// keeps up (the tip watch follows the highest accepted slot, as block apply
-    /// moves it); without it the ledger is stuck at Origin. Returns the accepted
-    /// header slots once intake stops growing.
+    /// keeps up (it applies the blocks of the accepted headers, and is published
+    /// as block apply does); without it the ledger is stuck at Origin. Returns the
+    /// accepted header slots once intake stops growing.
     async fn session(
         lc: &mut ConnectionLifecycleManager,
         addr: SocketAddr,
@@ -9755,6 +9798,11 @@ mod byron_intake_tests {
         let server = tokio::spawn(serve(egress_rx, ingress_tx, headers));
         let chains = lc.candidate_chains.clone();
         let tip_tx = lc.ledger_tip_slot_tx.clone();
+        let mut ledger = genesis_ledger("preprod", PREPROD_MAGIC);
+        let mut blocks = preprod_byron_era()
+            .iter()
+            .map(|cbor| decode(cbor))
+            .collect::<std::collections::VecDeque<_>>();
         let deadline = std::time::Instant::now() + Duration::from_secs(90);
         let mut last = 0usize;
         let mut still_since = std::time::Instant::now();
@@ -9768,8 +9816,14 @@ mod byron_intake_tests {
                 .map(|c| c.pending_headers.iter().map(|h| h.slot).collect())
                 .unwrap_or_default();
             if apply {
-                if let Some(max) = slots.iter().max() {
-                    tip_tx.send_replace(*max);
+                while let Some(block) =
+                    blocks.pop_front_if(|b| slots.iter().any(|slot| b.slot().0 <= *slot))
+                {
+                    ledger
+                        .apply_block(&block, dugite_ledger::BlockValidationMode::ApplyOnly)
+                        .expect("a real block applies");
+                    lc.header_shadow.publish(&ledger);
+                    tip_tx.send_replace(block.slot().0);
                 }
             }
             if slots.len() >= want || task.is_finished() {
