@@ -278,14 +278,23 @@ fn due(era: Era) -> Option<Gate> {
     Some(Gate::Ready { due: Some(era) })
 }
 
-/// A session at our tip on a node that starts from a snapshot of `h`'s ledger, and so
-/// has no block and no view from before it.
-async fn after_an_import(h: &Harness, tip: (u64, Hash32)) -> PeerShadow {
+/// `h`'s ledger as a node has it that starts from its snapshot.
+async fn restarted_ledger(h: &Harness) -> dugite_ledger::LedgerState {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("ledger");
     let ls = h.node.ledger_state.read().await;
     ls.save_snapshot(&path).unwrap();
-    let loaded = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+    let mut loaded = dugite_ledger::LedgerState::load_snapshot(&path).unwrap();
+    // A snapshot does not carry k. The node sets it after every load.
+    loaded.apply_genesis_config(ls.genesis_config.as_ref().expect("the node applied one"));
+    assert_eq!(loaded.security_param, ls.security_param);
+    loaded
+}
+
+/// A session at our tip on a node that starts from a snapshot of `h`'s ledger, and so
+/// has no block and no view from before it.
+async fn after_an_import(h: &Harness, tip: (u64, Hash32)) -> PeerShadow {
+    let loaded = restarted_ledger(h).await;
     let shadow = HeaderShadow::new(Arc::new(NodeMetrics::new()));
     shadow.publish(&loaded);
     let addr = "127.0.0.1:1".parse().unwrap();

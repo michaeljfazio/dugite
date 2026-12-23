@@ -721,13 +721,18 @@ async fn the_density_rule_ends_a_thin_peer_whose_next_header_waits() {
         })
     })
     .await;
-    let (thin_server, thin_task, thin_cancel) = start(&mut lc, thin_addr, tip, thin);
+    // Its second header comes only once the test has its state: the governor removes
+    // it from the registry with the verdict.
+    let pace = Arc::new(tokio::sync::Semaphore::new(1));
+    let (thin_server, thin_task, thin_cancel) =
+        start_paced(&mut lc, thin_addr, tip, thin, pace.clone());
     let mut thin_state = None;
     eventually("the thin peer registers", || {
         thin_state = registry.get(&thin_addr);
         thin_state.is_some()
     })
     .await;
+    pace.add_permits(1);
 
     let evicted = tokio::time::timeout(Duration::from_secs(20), genesis.actions.recv())
         .await
