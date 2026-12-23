@@ -575,8 +575,8 @@ impl Node {
 
     /// Set the mempool's capacity from the ledger's protocol parameters and era
     /// (`computeMempoolCapacity`, which Haskell evaluates on every ledger state the mempool
-    /// syncs with). Called at startup and after every block applied and every rollback. The
-    /// era history and the ledger are read one after the other, never nested.
+    /// syncs with). Called at startup, in the mempool's sync after every block applied, and
+    /// after every rollback.
     ///
     /// As in Haskell the parameters are those of the ledger ticked to the next slot
     /// ([`super::forge_snapshot::mempool_params`]): a change that takes effect at an epoch
