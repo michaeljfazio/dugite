@@ -23,7 +23,7 @@ use dugite_primitives::hash::Hash32;
 use dugite_primitives::protocol_params::ProtocolParameters;
 
 use super::era_tag_tests::triggers_up_to;
-use crate::genesis::{ByronGenesis, ShelleyGenesis};
+use crate::genesis::{AlonzoGenesis, ByronGenesis, ConwayGenesis, ShelleyGenesis};
 
 const PREPROD_MAGIC: u64 = 1;
 const PREVIEW_MAGIC: u64 = 2;
@@ -200,4 +200,256 @@ fn a_chain_that_starts_after_shelley_has_no_avvm_output() {
         assert_eq!(ledger.epochs.reserves.0, supply, "{start:?}");
         assert_eq!(ledger.epochs.pending_avvm_return, 0, "{start:?}");
     }
+}
+
+/// The triggers the shipped preview `config.json` names: Shelley to Alonzo at epoch 0,
+/// so the chain starts in Alonzo. They decide before the magic does; a test that passes
+/// no trigger pins only the magic's table.
+#[test]
+fn the_shipped_preview_configuration_starts_in_alonzo_with_one_output() {
+    let config = crate::config::NodeConfig::load(&shipped("preview", "config.json"))
+        .expect("the shipped preview configuration loads");
+    let triggers = config.hard_fork_triggers();
+    assert_eq!(triggers, triggers_up_to(Era::Alonzo));
+    // 0 is the answer for a magic nobody knows, so the triggers alone carry the start.
+    assert_eq!(dugite_ledger::start_era(&triggers, 0), Era::Alonzo);
+
+    let byron = byron_outputs("preview");
+    let funded: u64 = byron.iter().map(|(_, coin)| coin).sum();
+    let shelley = shelley_genesis("preview");
+    let ledger = fresh_ledger(&byron, &shelley, PREVIEW_MAGIC, triggers);
+
+    assert_eq!(ledger.era, Era::Alonzo);
+    assert_eq!(census(&ledger), (1, 0, 0, funded));
+    assert_eq!(
+        ledger.epochs.reserves.0,
+        shelley.max_lovelace_supply - funded
+    );
+}
+
+// ─── The parameters of the start era ─────────────────────────────────────────
+
+/// The genesis files of our devnet (`create-testnet-data`: protocol version 10, an
+/// Alonzo `extraConfig` with PlutusV1 and PlutusV2).
+fn devnet(file: &str) -> PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/local-devnet-genesis")
+        .join(file)
+}
+
+/// The cost models of a fresh ledger, `(current, previous)`, each as
+/// `[PlutusV1, PlutusV2, PlutusV3]`.
+type Models = [Option<Vec<i64>>; 3];
+
+fn models(p: &ProtocolParameters) -> Models {
+    let m = &p.cost_models;
+    [
+        m.plutus_v1.clone(),
+        m.plutus_v2.clone(),
+        m.plutus_v3.clone(),
+    ]
+}
+
+/// A fresh ledger from the three era genesis files, assembled in the order of
+/// `Node::new` and `run_dump_snapshot`: the Shelley, Alonzo and Conway fields, the
+/// previous parameters copied, then the Alonzo `extraConfig` on the current ones.
+fn fresh_ledger_of(
+    shelley: &ShelleyGenesis,
+    alonzo: &AlonzoGenesis,
+    conway: &ConwayGenesis,
+    magic: u64,
+    triggers: std::collections::BTreeMap<Era, u64>,
+) -> LedgerState {
+    let mut params = ProtocolParameters::mainnet_defaults();
+    shelley.apply_to_protocol_params(&mut params);
+    alonzo.apply_to_protocol_params(&mut params);
+    conway.apply_to_protocol_params(&mut params);
+    let previous = params.clone();
+    alonzo.apply_extra_config_cost_models(&mut params);
+    let config = super::Node::build_genesis_config(
+        Some(shelley),
+        Some(Hash32::from_bytes([0x07; 32])),
+        magic,
+        21_600,
+        20_000,
+        Some(dugite_ledger::eras::ConwayGenesisInit {
+            committee_members: conway.committee_members(),
+            committee_threshold: Some(conway.committee_threshold()),
+            constitution: Some(conway.to_ledger_constitution()),
+            plutus_v3_cost_model: Some(conway.plutus_v3_cost_model.clone()),
+        }),
+        triggers,
+    );
+    super::Node::init_fresh_ledger(
+        &params,
+        &previous,
+        Some(shelley),
+        &config,
+        &[],
+        None,
+        &Default::default(),
+    )
+}
+
+fn load_three(path: impl Fn(&str) -> PathBuf) -> (ShelleyGenesis, AlonzoGenesis, ConwayGenesis) {
+    (
+        ShelleyGenesis::load_with_hash(&path("shelley-genesis.json"))
+            .expect("shelley")
+            .0,
+        AlonzoGenesis::load(&path("alonzo-genesis.json")).expect("alonzo"),
+        ConwayGenesis::load(&path("conway-genesis.json")).expect("conway"),
+    )
+}
+
+/// The four shipped networks start with the cost models they always had: none of
+/// PlutusV3 on mainnet, preprod (both start in Byron) and preview (Alonzo), and the
+/// Conway genesis model on the devnet, which starts in Conway, in the current and the
+/// previous parameters. PlutusV2 is on the devnet only, from `extraConfig`, and only in
+/// the current parameters.
+#[test]
+fn the_shipped_networks_start_with_the_cost_models_they_had() {
+    for (network, magic, start) in [
+        ("mainnet", 764_824_073, Era::Byron),
+        ("preprod", PREPROD_MAGIC, Era::Byron),
+        ("preview", PREVIEW_MAGIC, Era::Alonzo),
+    ] {
+        let config = crate::config::NodeConfig::load(&shipped(network, "config.json"))
+            .unwrap_or_else(|e| panic!("{network}: {e:#}"));
+        let (shelley, alonzo, conway) = load_three(|file| shipped(network, file));
+        assert!(!conway.plutus_v3_cost_model.is_empty(), "{network}");
+
+        let ledger = fresh_ledger_of(
+            &shelley,
+            &alonzo,
+            &conway,
+            magic,
+            config.hard_fork_triggers(),
+        );
+
+        assert_eq!(ledger.era, start, "{network}");
+        let v1 = Some(alonzo.cost_models.plutus_v1.clone());
+        let expected: Models = [v1, None, None];
+        assert_eq!(
+            models(&ledger.epochs.protocol_params),
+            expected,
+            "{network}"
+        );
+        assert_eq!(
+            models(&ledger.epochs.prev_protocol_params),
+            expected,
+            "{network}"
+        );
+    }
+
+    // The devnet: every trigger at 0 up to Conway (its config templates).
+    let (shelley, alonzo, conway) = load_three(devnet);
+    let ledger = fresh_ledger_of(&shelley, &alonzo, &conway, 42, triggers_up_to(Era::Conway));
+    assert_eq!(ledger.era, Era::Conway);
+    assert_eq!(ledger.epochs.protocol_params.protocol_version_major, 10);
+    let extra = alonzo
+        .extra_config
+        .as_ref()
+        .expect("the devnet extraConfig");
+    let v3 = Some(conway.plutus_v3_cost_model.clone());
+    assert_eq!(
+        models(&ledger.epochs.protocol_params),
+        [
+            extra.cost_models.plutus_v1.clone(),
+            extra.cost_models.plutus_v2.clone(),
+            v3.clone()
+        ]
+    );
+    assert!(extra.cost_models.plutus_v2.is_some());
+    assert_eq!(
+        models(&ledger.epochs.prev_protocol_params),
+        [Some(alonzo.cost_models.plutus_v1.clone()), None, v3]
+    );
+}
+
+/// A genesis that names a protocol version before Conway, on a chain that starts in
+/// Conway: preview's files (major 6) with every trigger at 0. cardano-node runs the
+/// Babbage-to-Conway translation at the start, so PlutusV3 is in the current and the
+/// previous parameters, and the protocol version stays 6. No block of such a chain
+/// changes the era to Conway, so nothing else would supply the model.
+#[test]
+fn a_chain_that_starts_in_conway_has_the_v3_cost_model_whatever_version_its_genesis_names() {
+    let (shelley, alonzo, conway) = load_three(|file| shipped("preview", file));
+    let v3 = Some(conway.plutus_v3_cost_model.clone());
+
+    let ledger = fresh_ledger_of(&shelley, &alonzo, &conway, 42, triggers_up_to(Era::Conway));
+    assert_eq!(ledger.era, Era::Conway);
+    assert_eq!(ledger.epochs.protocol_params.protocol_version_major, 6);
+    assert_eq!(ledger.epochs.protocol_params.cost_models.plutus_v3, v3);
+    assert_eq!(ledger.epochs.prev_protocol_params.cost_models.plutus_v3, v3);
+}
+
+/// A genesis that names protocol version 10, on a chain that reaches Conway later or
+/// by no trigger at all: the devnet's files with the triggers cut short. cardano-node
+/// has no PlutusV3 cost model before the Babbage-to-Conway block, in either set of
+/// parameters; PlutusV1 and PlutusV2 are untouched.
+#[test]
+fn a_chain_that_starts_before_conway_has_no_v3_cost_model_whatever_version_its_genesis_names() {
+    let (shelley, alonzo, conway) = load_three(devnet);
+    let extra = alonzo
+        .extra_config
+        .as_ref()
+        .expect("the devnet extraConfig");
+
+    for start in [Era::Shelley, Era::Alonzo, Era::Babbage] {
+        let mut triggers = triggers_up_to(start);
+        let ledger = fresh_ledger_of(&shelley, &alonzo, &conway, 42, triggers.clone());
+        assert_eq!(ledger.era, start);
+        assert_eq!(ledger.epochs.protocol_params.protocol_version_major, 10);
+        assert_eq!(
+            models(&ledger.epochs.protocol_params),
+            [
+                extra.cost_models.plutus_v1.clone(),
+                extra.cost_models.plutus_v2.clone(),
+                None
+            ],
+            "{start:?}"
+        );
+        assert_eq!(
+            models(&ledger.epochs.prev_protocol_params),
+            [Some(alonzo.cost_models.plutus_v1.clone()), None, None],
+            "{start:?}"
+        );
+
+        // Conway by a trigger at a later epoch is still not a start in Conway.
+        if start == Era::Babbage {
+            triggers.insert(Era::Conway, 2);
+            let ledger = fresh_ledger_of(&shelley, &alonzo, &conway, 42, triggers);
+            assert_eq!(ledger.era, Era::Babbage);
+            assert_eq!(ledger.epochs.protocol_params.cost_models.plutus_v3, None);
+            assert_eq!(
+                ledger.epochs.prev_protocol_params.cost_models.plutus_v3,
+                None
+            );
+        }
+    }
+}
+
+/// `extraConfig.costModels` is applied to the current parameters after the
+/// translations: where it names PlutusV3 it wins there, and the previous parameters
+/// keep the Conway genesis model.
+#[test]
+fn an_extra_config_v3_cost_model_wins_in_the_current_parameters_only() {
+    let (shelley, _, conway) = load_three(devnet);
+    let mut alonzo: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(devnet("alonzo-genesis.json")).unwrap()).unwrap();
+    let own = vec![7i64; conway.plutus_v3_cost_model.len()];
+    alonzo["extraConfig"]["costModels"]["PlutusV3"] = serde_json::json!(own);
+    let alonzo: AlonzoGenesis = serde_json::from_value(alonzo).expect("the genesis parses");
+    assert_ne!(own, conway.plutus_v3_cost_model);
+
+    let ledger = fresh_ledger_of(&shelley, &alonzo, &conway, 42, triggers_up_to(Era::Conway));
+
+    assert_eq!(
+        ledger.epochs.protocol_params.cost_models.plutus_v3,
+        Some(own)
+    );
+    assert_eq!(
+        ledger.epochs.prev_protocol_params.cost_models.plutus_v3,
+        Some(conway.plutus_v3_cost_model.clone())
+    );
 }
