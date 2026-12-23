@@ -2138,6 +2138,7 @@ impl ConnectionLifecycleManager {
 
         self.watch_connection(&conn);
         self.connections.insert(cid, conn);
+        self.connections_changed(addr, peer_manager);
         info!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "cold -> warm complete");
         Ok(())
     }
@@ -2313,6 +2314,7 @@ impl ConnectionLifecycleManager {
 
         self.watch_connection(&conn);
         self.connections.insert(cid, conn);
+        self.connections_changed(addr, peer_manager);
         info!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "cold -> warm complete (background)");
         Ok(())
     }
@@ -2620,16 +2622,25 @@ impl ConnectionLifecycleManager {
         match action {
             // The run loop does not pass this one on: it dials in the background.
             GovernorAction::PromoteToWarm(addr) => {
-                if let Err(e) = self.promote_to_warm(addr, peer_manager).await {
-                    warn!(%addr, error = %e, "failed to promote cold -> warm");
-                    peer_manager.peer_failed(&addr);
+                match self.promote_to_warm(addr, peer_manager).await {
+                    Ok(()) => {}
+                    // Our own rule: no failure of the peer.
+                    Err(e @ LifecycleError::TrustedOnlyClamp(_)) => debug!("{e}"),
+                    Err(e) => {
+                        warn!(%addr, error = %e, "failed to promote cold -> warm");
+                        peer_manager.peer_failed(&addr);
+                    }
                 }
             }
             GovernorAction::PromoteToHot(addr) => {
-                if let Err(e) = self.promote_to_hot(addr, peer_manager).await {
-                    // The connection may be in a bad state.
-                    warn!(%addr, error = %e, "failed to promote warm -> hot");
-                    self.fail_peer(addr, peer_manager).await;
+                match self.promote_to_hot(addr, peer_manager).await {
+                    Ok(()) => {}
+                    Err(e @ LifecycleError::TrustedOnlyClamp(_)) => debug!("{e}"),
+                    Err(e) => {
+                        // The connection may be in a bad state.
+                        warn!(%addr, error = %e, "failed to promote warm -> hot");
+                        self.fail_peer(addr, peer_manager).await;
+                    }
                 }
             }
             GovernorAction::DemoteToWarm(addr) => {
@@ -2729,6 +2740,7 @@ impl ConnectionLifecycleManager {
             } else if let Some(conn) = self.take_connection(&cid) {
                 // The peer has another connection, and stays.
                 self.spawn_shutdown(vec![conn], self.time_wait);
+                self.connections_changed(cid.remote, peer_manager);
             }
         }
     }
@@ -2998,9 +3010,13 @@ impl ConnectionLifecycleManager {
             // `settle_clean_ends` makes the peer warm on the other one.
             // cardano-node can hold two connections with a peer as well, but
             // its governor follows one of them; losing it makes the peer cold
-            // with a failure (`Governor/Monitor.hs`, `connections`). Here the
-            // peer keeps its place on the other one, and the failure is counted
-            // all the same, unless the governor was demoting the peer.
+            // with a failure (ouroboros-network 2.1.1.0 `Governor/Monitor.hs`
+            // L186-201, `connections`). It connects again after 10 s plus 0.1 to
+            // 4 s, however often that has happened: only the delay after a failed
+            // dial grows (`Governor/EstablishedPeers.hs` L525-530). Here the peer
+            // stays warm on the other one, and waits 10 s plus 0.1 to 10 s. The
+            // failure is counted all the same, unless the governor was demoting
+            // the peer, and at the sixth in a row the peer is forgotten.
             if let Some(end) = self.clean_ends.get_mut(&addr).filter(|_| was_hot) {
                 end.died = true;
                 end.stop.cancel();
@@ -3008,7 +3024,25 @@ impl ConnectionLifecycleManager {
                     peer_manager.count_failure(&addr);
                 }
             }
+            self.connections_changed(addr, peer_manager);
+            if was_hot && peer_manager.failed_too_often(&addr) {
+                // We have no connection with a peer that we do not know.
+                info!(%addr, "forgetting a peer that failed too often");
+                if let Err(e) = self.disconnect_failed(addr, peer_manager).await {
+                    debug!(%addr, error = %e, "closing the other connection of a failed peer");
+                }
+                peer_manager.forget_failed(&addr);
+            }
         }
+    }
+
+    /// The peer has got or lost a connection, and has at least one.
+    fn connections_changed(&self, addr: SocketAddr, peer_manager: &mut NodePeerManager) {
+        let theirs = self
+            .connections
+            .iter()
+            .any(|(c, p)| c.remote == addr && p.direction == PeerConnectionDirection::Inbound);
+        peer_manager.connections_changed(&addr, self.has_outbound_to(addr), theirs);
     }
 
     /// Get the number of active physical connections.
@@ -5269,10 +5303,7 @@ impl ConnectionLifecycleManager {
 
         let existing_to_peer = self.has_any_to(addr);
         if existing_to_peer {
-            // Duplex pair: peer-manager already knows about this remote (via
-            // an outbound). Don't overwrite the logical OutboundIdle state;
-            // mark it Duplex instead so demote_to_cold etc. tear down both.
-            peer_manager.mark_peer_duplex(&addr);
+            // `connections_changed` below counts it.
             info!(%cid, "duplex pair established (existing connection to peer)");
         } else {
             peer_manager.peer_connected(&addr, ConnectionDirection::Inbound);
@@ -5294,6 +5325,7 @@ impl ConnectionLifecycleManager {
 
         self.watch_connection(&conn);
         self.connections.insert(cid, conn);
+        self.connections_changed(addr, peer_manager);
         info!(%cid, rtt_ms = format_args!("{rtt_ms:.0}"), "inbound cold -> warm complete");
         Ok(())
     }
