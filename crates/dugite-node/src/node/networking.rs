@@ -1600,6 +1600,21 @@ impl NodePeerManager {
             .collect()
     }
 
+    /// The peers to close when the node falls below CaughtUp: every untrusted
+    /// established one if only trusted peers are allowed now (`restriction`), and
+    /// none otherwise. cardano-node demotes them only while `requiresBootstrapPeers`
+    /// (cardano-diffusion 1.4.1.0 `PeerSelection/Bootstrap.hs` L44-46), which never
+    /// holds without bootstrap peers, so never in Genesis mode.
+    pub fn swept_by_clamp(
+        &self,
+        restriction: Option<&std::collections::HashSet<SocketAddr>>,
+    ) -> Vec<SocketAddr> {
+        match restriction {
+            Some(_) => self.untrusted_established_outbound(),
+            None => Vec::new(),
+        }
+    }
+
     /// Replace the topology's association-mode inputs, `useLedgerAfterSlot`
     /// and `bootstrapPeers`, after a topology reload (SIGHUP); the next
     /// [`Self::association_mode`] reads them.

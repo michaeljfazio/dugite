@@ -970,6 +970,49 @@ fn the_request_gate_is_requires_bootstrap_peers() {
     });
 }
 
+/// A Genesis node that falls below CaughtUp keeps its peers, big ledger peers and
+/// ordinary ones: without bootstrap peers no restriction to trusted peers holds. With
+/// one, the untrusted peers go. The restriction and the choice of peers are the ones
+/// that `Node::run` makes when the state changes.
+#[test]
+fn falling_behind_closes_peers_only_under_the_trusted_only_clamp() {
+    with_hang_guard("blp_fall_behind", || async {
+        let mut h = Harness::new(PV).await;
+        let path = h.dir.path().join("topology.json");
+        let big: SocketAddr = "198.18.9.3:3001".parse().unwrap();
+        let ordinary: SocketAddr = "198.18.9.4:3001".parse().unwrap();
+        for (bootstrap, swept) in [
+            ("null", vec![]),
+            (
+                r#"[ { "address": "198.18.9.1", "port": 3001 } ]"#,
+                vec![big, ordinary],
+            ),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"{{ "bootstrapPeers": {bootstrap}, "localRoots": [], "publicRoots": [] }}"#
+                ),
+            )
+            .unwrap();
+            h.node.topology = Topology::load(&path).expect("a valid topology");
+            let mut pm = NodePeerManager::new(Default::default());
+            pm.add_ledger_peer(ordinary);
+            pm.add_big_ledger_peer(big);
+            for addr in [big, ordinary] {
+                pm.peer_connected(&addr, ConnectionDirection::Outbound);
+                pm.inner.promote_to_hot(&addr);
+            }
+            for state in [GenesisSyncState::Syncing, GenesisSyncState::PreSyncing] {
+                let restriction = h.node.compute_sync_trusted_restriction(true, state, &pm);
+                let mut closed = pm.swept_by_clamp(restriction.as_ref());
+                closed.sort();
+                assert_eq!(closed, swept, "bootstrap peers {bootstrap}, {state:?}");
+            }
+        }
+    });
+}
+
 // ── The snapshot against our chain ──────────────────────────────────────────
 
 /// The snapshot's block is looked for among the immutable blocks, at its slot or
