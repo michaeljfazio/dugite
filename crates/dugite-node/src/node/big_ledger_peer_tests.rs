@@ -1039,6 +1039,74 @@ fn with_no_source_a_request_adds_the_public_roots() {
     });
 }
 
+/// Answers nothing for `silent.example`, and `ip` for any other name.
+struct SilentForOne {
+    asked: Arc<tokio::sync::Notify>,
+    ip: std::net::IpAddr,
+}
+
+#[async_trait::async_trait]
+impl dugite_network::peer::discovery::DnsResolver for SilentForOne {
+    async fn srv_lookup(
+        &self,
+        host: &str,
+    ) -> Result<Vec<dugite_network::peer::discovery::SrvRecord>, String> {
+        if host == "silent.example" {
+            self.asked.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(vec![])
+    }
+    async fn a_aaaa_lookup(&self, host: &str) -> Vec<std::net::IpAddr> {
+        if host == "silent.example" {
+            std::future::pending::<()>().await;
+        }
+        vec![self.ip]
+    }
+}
+
+/// A public root whose name is never answered: the request ends all the same, with
+/// the other roots (cardano-node gives a query 3 s), and meanwhile a SIGHUP can
+/// take the worker.
+#[test]
+fn a_public_root_that_is_never_answered_holds_up_neither_request_nor_worker() {
+    with_hang_guard("blp_silent_public_root", || async {
+        let (h, _) = relay(USE_LEDGER_AFTER - 1000, USE_LEDGER_AFTER - 1000).await;
+        let root: SocketAddr = "198.18.3.7:3001".parse().unwrap();
+        let asked = Arc::new(tokio::sync::Notify::new());
+        let m = Machinery::with_worker(
+            crate::ledger_peers::UseLedgerPeers::After(USE_LEDGER_AFTER),
+            None,
+            Arc::new(SilentForOne {
+                asked: asked.clone(),
+                ip: root.ip(),
+            }),
+        );
+        let roots = ["silent.example", "relays.example"].map(|n| (n.to_string(), 3001));
+        let task = super::big_ledger_peer_step(
+            &h.node.peer_manager,
+            &m.worker,
+            &h.node.ledger_seq,
+            Instant::now(),
+            sync_target_known(&h),
+            true,
+            &HashSet::new(),
+            &[],
+            roots.to_vec(),
+        )
+        .await
+        .expect("a request starts");
+        asked.notified().await;
+        assert!(m.worker.try_lock().is_ok(), "the worker is free");
+        assert!(!task.is_finished(), "the request still waits");
+        let added = tokio::time::timeout(Duration::from_secs(60), task)
+            .await
+            .expect("the request ends")
+            .unwrap();
+        assert_eq!(added, vec![root]);
+    });
+}
+
 /// A request whose job fails takes the exception path: after one answer
 /// with no new peer (backoff 1, 2 s), a failure steps the backoff the
 /// failure way (`min 1 0 - 1 = -1`) and the next request waits 2 s, where
