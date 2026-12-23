@@ -1754,7 +1754,7 @@ impl Mempool {
     /// involuntary removal). Cascaded descendant removals always publish
     /// `Evicted` regardless of the direct removal's reason.
     pub fn remove_tx(&self, tx_hash: &TransactionHash) -> Option<Transaction> {
-        self.remove_tx_inner(tx_hash, true, MempoolRemoveReason::Manual)
+        self.remove_tx_inner(tx_hash, true, MempoolRemoveReason::Manual, &mut Vec::new())
     }
 
     /// Like [`remove_tx`](Self::remove_tx) but tags the published
@@ -1764,7 +1764,7 @@ impl Mempool {
         tx_hash: &TransactionHash,
         reason: MempoolRemoveReason,
     ) -> Option<Transaction> {
-        self.remove_tx_inner(tx_hash, true, reason)
+        self.remove_tx_inner(tx_hash, true, reason, &mut Vec::new())
     }
 
     /// Inner removal logic.
@@ -1775,11 +1775,14 @@ impl Mempool {
     ///
     /// `reason` tags the `MempoolEvent::Removed` published on success.
     /// Cascaded descendants always publish `Evicted`.
+    ///
+    /// Every hash that leaves is appended to `left`: the tx, then its descendants.
     fn remove_tx_inner(
         &self,
         tx_hash: &TransactionHash,
         cascade: bool,
         reason: MempoolRemoveReason,
+        left: &mut Vec<TransactionHash>,
     ) -> Option<Transaction> {
         let (_, entry) = match self.txs.remove(tx_hash) {
             Some(pair) => pair,
@@ -1835,6 +1838,7 @@ impl Mempool {
         );
 
         let removed_tx = entry.tx;
+        left.push(*tx_hash);
 
         // Issue #672 M0.2: publish the direct removal before cascading so
         // subscribers observe the causal parent-then-children order.
@@ -1908,6 +1912,7 @@ impl Mempool {
                 for child_hash in &all_children {
                     if let Some((_, child_entry)) = self.txs.remove(child_hash) {
                         child_count += 1;
+                        left.push(*child_hash);
                         self.order_tombstones.write().insert(*child_hash);
 
                         for input in spent_inputs(&child_entry.tx) {
@@ -2573,9 +2578,9 @@ impl Mempool {
     /// piecemeal post-block cleanup (remove_txs + revalidate_against_inputs +
     /// evict_expired) with a single pass that catches all invalidity reasons.
     ///
-    /// Returns the hashes the closure rejected. A rejected tx's in-pool descendants leave with
-    /// it (the removal cascades along spending edges) but are NOT listed; use
-    /// [`revalidate_atomically`](Self::revalidate_atomically) for the full list.
+    /// Returns every hash that left the pool: each tx the closure rejected, followed by the
+    /// in-pool descendants that left with it (the closure never sees those), in the pool's
+    /// order. The caller logs them, because it knows the reasons.
     pub fn revalidate_all<F>(&self, mut is_valid: F) -> Vec<TransactionHash>
     where
         F: FnMut(&Transaction) -> bool,
@@ -2583,21 +2588,21 @@ impl Mempool {
         // Snapshot FIFO order to iterate deterministically (skip tombstoned)
         let hashes: Vec<TransactionHash> = self.tx_hashes_ordered();
         let mut removed = Vec::new();
+        // Built only if a tx leaves with more than one descendant: the cascade finds them in no
+        // fixed order.
+        let mut place: Option<std::collections::HashMap<TransactionHash, usize>> = None;
 
-        for hash in hashes {
-            let valid = self.txs.get(&hash).map(|entry| is_valid(&entry.tx));
+        for hash in &hashes {
+            let valid = self.txs.get(hash).map(|entry| is_valid(&entry.tx));
             if valid == Some(false) {
-                self.remove_tx_with_reason(&hash, MempoolRemoveReason::Evicted);
-                removed.push(hash);
+                let descendants = removed.len() + 1;
+                self.remove_tx_inner(hash, true, MempoolRemoveReason::Evicted, &mut removed);
+                if removed.len() > descendants + 1 {
+                    let place =
+                        place.get_or_insert_with(|| hashes.iter().copied().zip(0..).collect());
+                    removed[descendants..].sort_by_key(|hash| place.get(hash).copied());
+                }
             }
-        }
-
-        if !removed.is_empty() {
-            info!(
-                removed = removed.len(),
-                remaining = self.len(),
-                "Mempool: revalidation removed invalid transactions"
-            );
         }
         removed
     }
