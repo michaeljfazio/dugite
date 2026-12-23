@@ -177,12 +177,9 @@ pub struct TopologyPeer {
     /// and the bootstrap set from `source == Bootstrap`.
     #[allow(dead_code)]
     pub trustable: bool,
-    /// Exercised directly by the `test_detailed_peers` unit test below; no
-    /// production reader currently consults it. The live PeerSharing gate
-    /// (`NodePeerManager::is_advertisable`) does not read this per-peer copy
-    /// but the flags that `NodePeerManager::set_local_root_flags` takes from
-    /// `LocalRootGroup::advertise`, at startup and on `SIGHUP`.
-    #[allow(dead_code)]
+    /// Whether PeerSharing may give this peer to others. Read for the public
+    /// roots; those of the local roots reach the peer manager by
+    /// `NodePeerManager::set_local_root_flags`.
     pub advertise: bool,
     /// Whether this peer is behind a firewall (inbound-only)
     pub _behind_firewall: bool,
