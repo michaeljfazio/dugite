@@ -254,23 +254,10 @@ pub fn decode_wrapped_block_header(
     }
 }
 
-/// Decode an N2N WIRE-wrapped block header (`MsgRollForward` payload).
-///
-/// The wire wrap is `[hfc_index(uint), tag24(bytes(inner_header))]` where
-/// `hfc_index` is the 0-based hard-fork-combinator `NS` position with Byron
-/// COMBINED at index 0:
-///   0 Byron, 1 Shelley, 2 Allegra, 3 Mary, 4 Alonzo, 5 Babbage,
-///   6 Conway, 7 Dijkstra.
-///
-/// This differs by ONE from the STORAGE block wrap (Byron splits into
-/// EBB=0/main=1, pushing Shelley to 2 … Conway to 7) used by
-/// [`decode_wrapped_block_header`]. dugite's own ChainSync server performs
-/// the storage→wire conversion (`storage_era_tag_to_hfc_index`); this is the
-/// matching wire-side decoder. Byron wire headers (index 0) use a different
-/// envelope entirely and are rejected here.
-pub fn decode_wire_wrapped_block_header(
-    wrapped_cbor: &[u8],
-) -> Result<dugite_primitives::block::BlockHeader, SerializationError> {
+/// Read the envelope of a header off the N2N wire, `[hfc_index, #6.24(header)]`: the
+/// index and the bytes of the header, which the block hash covers. Byron's envelope is
+/// another one and is refused here.
+pub fn unwrap_wire_header(wrapped_cbor: &[u8]) -> Result<(u64, &[u8]), SerializationError> {
     use minicbor::Decoder;
 
     let mut dec = Decoder::new(wrapped_cbor);
@@ -319,7 +306,27 @@ pub fn decode_wire_wrapped_block_header(
             bytes: wrapped_cbor.len() - dec.position(),
         });
     }
+    Ok((hfc_index, inner))
+}
 
+/// Decode an N2N WIRE-wrapped block header (`MsgRollForward` payload).
+///
+/// The wire wrap is `[hfc_index(uint), tag24(bytes(inner_header))]` where
+/// `hfc_index` is the 0-based hard-fork-combinator `NS` position with Byron
+/// COMBINED at index 0:
+///   0 Byron, 1 Shelley, 2 Allegra, 3 Mary, 4 Alonzo, 5 Babbage,
+///   6 Conway, 7 Dijkstra.
+///
+/// This differs by ONE from the STORAGE block wrap (Byron splits into
+/// EBB=0/main=1, pushing Shelley to 2 … Conway to 7) used by
+/// [`decode_wrapped_block_header`]. dugite's own ChainSync server performs
+/// the storage→wire conversion (`storage_era_tag_to_hfc_index`); this is the
+/// matching wire-side decoder. Byron wire headers (index 0) use a different
+/// envelope entirely and are rejected here.
+pub fn decode_wire_wrapped_block_header(
+    wrapped_cbor: &[u8],
+) -> Result<dugite_primitives::block::BlockHeader, SerializationError> {
+    let (hfc_index, inner) = unwrap_wire_header(wrapped_cbor)?;
     match hfc_index {
         1 => era_shelley::decode_shelley_block_header(inner),
         2..=4 => era_alonzo::decode_alonzo_block_header(inner),

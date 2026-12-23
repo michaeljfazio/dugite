@@ -8536,13 +8536,13 @@ pub(crate) mod tests {
                 hash: *hash.as_bytes(),
                 block_no,
             });
-            let (body_size, prev_hash) = super::super::sync::extract_header_fetch_info(header);
+            let read = super::super::wire_header::WireHeader::read(header, 0).expect("a header");
             pending.push(PendingHeader {
                 slot: *slot,
                 hash: *hash.as_bytes(),
                 header_cbor: header.clone(),
-                body_size,
-                prev_hash,
+                body_size: read.body_size(),
+                prev_hash: Some(read.facts.prev_hash),
                 block_no: None,
                 is_ebb: false,
             });

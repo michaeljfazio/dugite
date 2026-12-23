@@ -58,6 +58,7 @@ pub(crate) mod start_point;
 pub(crate) mod sync;
 pub mod tip_broadcast;
 pub(crate) mod topology_roots;
+mod wire_header;
 
 use anyhow::Result;
 use futures::FutureExt;
@@ -15839,6 +15840,8 @@ mod txsubmission_reply_match_tests;
 mod utxo_pairing_tests;
 #[cfg(test)]
 mod vrf_output_tests;
+#[cfg(test)]
+mod wire_header_tests;
 #[cfg(test)]
 mod write_failure_tests;
 

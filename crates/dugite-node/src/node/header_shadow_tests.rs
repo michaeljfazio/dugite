@@ -17,11 +17,11 @@ use tokio_util::sync::CancellationToken;
 
 use super::era_tag_tests::{Harness, EPOCH_LENGTH};
 use super::header_check_tests::{eventually, node, read, wins, CONWAY, K};
-use super::header_shadow::{
-    Finding, HeaderShadow, LeftOut, PeerShadow, Unfinished, WireHeader, HELD,
-};
+use super::header_shadow::{Finding, HeaderShadow, LeftOut, PeerShadow, Unfinished, HELD};
 use super::header_wait::OWN_CHAIN_STALL;
+use super::sync::HeaderFacts;
 use super::vrf_output_tests::{conway_wire_header, signed_block};
+use super::wire_header::WireHeader;
 use crate::metrics::NodeMetrics;
 
 pub(super) fn session(h: &Harness, at: &Point) -> PeerShadow {
@@ -43,20 +43,32 @@ pub(super) fn header_of(wrapped: &[u8]) -> BlockHeader {
 }
 
 /// The next header of a peer that stays, and what was found of it.
-pub(super) async fn send_wire(peer: &mut PeerShadow, arrived: &WireHeader<'_>) -> Finding {
+pub(super) async fn send_wire(peer: &mut PeerShadow, arrived: &WireHeader) -> Finding {
     peer.roll_forward(arrived, &CancellationToken::new(), pending())
         .await
         .expect("the check ends")
 }
 
 pub(super) async fn send(peer: &mut PeerShadow, wrapped: &[u8]) -> Finding {
-    let header = header_of(wrapped);
-    let arrived = WireHeader {
-        tip: HeaderTip::from(&header),
-        prev_hash: Some(header.prev_hash),
-        wrapped,
-    };
+    let arrived = WireHeader::read(wrapped, 0).expect("a header");
     send_wire(peer, &arrived).await
+}
+
+/// A Byron header that says no more than this.
+pub(super) fn byron(tip: HeaderTip, parent: Hash32) -> WireHeader {
+    WireHeader {
+        facts: HeaderFacts {
+            slot: tip.slot.0,
+            hash: *tip.hash.as_bytes(),
+            prev_hash: *parent.as_bytes(),
+            block_no: tip.block_no.0,
+            byron: true,
+            byron_ebb: false,
+        },
+        era: Era::Byron,
+        size: 0,
+        header: None,
+    }
 }
 
 /// The same header with another signature, and so another hash.
@@ -100,7 +112,7 @@ pub(super) async fn chain(
 }
 
 /// Everything a header that arrived can be counted as.
-fn outcomes(m: &NodeMetrics) -> [(&'static str, &AtomicU64); 10] {
+fn outcomes(m: &NodeMetrics) -> [(&'static str, &AtomicU64); 9] {
     [
         ("accepted", &m.header_check_accepted_total),
         ("refused", &m.header_check_refused_total),
@@ -111,7 +123,6 @@ fn outcomes(m: &NodeMetrics) -> [(&'static str, &AtomicU64); 10] {
         ("unfinished", &m.header_check_unmeasured_unfinished_total),
         ("byron", &m.header_check_unmeasured_byron_total),
         ("older era", &m.header_check_unmeasured_older_era_total),
-        ("undecodable", &m.header_check_unmeasured_undecodable_total),
     ]
 }
 
@@ -156,7 +167,6 @@ fn every_finding_of_a_followed_header_has_its_own_count() {
         "out_of_place",
         "no_state",
         "wait",
-        "undecodable",
         "byron",
         "older_era",
     ];
@@ -194,16 +204,6 @@ async fn a_header_that_is_not_judged_has_not_passed() {
     peer.anchor(&at(tip));
     let found = send(&mut peer, &conway_wire_header(&far)).await;
     assert_eq!(found, not(LeftOut::Wait));
-
-    peer.anchor(&at(tip));
-    let first = header_of(header(0));
-    let arrived = WireHeader {
-        tip: HeaderTip::from(&first),
-        prev_hash: Some(first.prev_hash),
-        wrapped: &[0x82, 0x09, 0x80],
-    };
-    let found = send_wire(&mut peer, &arrived).await;
-    assert_eq!(found, not(LeftOut::Undecodable));
 }
 
 /// One session after another, with every way a header can go.
@@ -227,28 +227,9 @@ async fn every_header_that_arrives_is_counted_once() {
     send(&mut peer, &tagged(header(0), 5)).await;
     peer.anchor(&at(tip));
     let first = header_of(header(0));
-    send_wire(
-        &mut peer,
-        &WireHeader {
-            tip: HeaderTip::from(&first),
-            prev_hash: Some(first.prev_hash),
-            wrapped: &[0x82, 0x00, 0x80],
-        },
-    )
-    .await;
+    send_wire(&mut peer, &byron(HeaderTip::from(&first), first.prev_hash)).await;
     // Nothing is known after a refusal.
     send(&mut peer, header(1)).await;
-    // Not a header.
-    peer.anchor(&at(tip));
-    send_wire(
-        &mut peer,
-        &WireHeader {
-            tip: HeaderTip::from(&first),
-            prev_hash: Some(first.prev_hash),
-            wrapped: &[0x82, 0x09, 0x80],
-        },
-    )
-    .await;
     // Past the forecast range, and what follows.
     let far = signed_block(&h, CONWAY, tip.0 + 1 + 6 * K, 2, tip.1, |_| {}).await;
     peer.anchor(&at(tip));
@@ -263,7 +244,6 @@ async fn every_header_that_arrives_is_counted_once() {
             ("out of place", 1),
             ("no state", 2),
             ("wait", 1),
-            ("undecodable", 1),
         ]
     );
     assert_eq!(alarms(&m), (0, 0, 0));
@@ -836,27 +816,20 @@ async fn byron_headers_are_followed_and_wait_past_twice_k_slots() {
     let slots: Vec<u64> = headers[..6].iter().map(|h| h.slot.0).collect();
     assert_eq!(slots, [0, 2, 2163, 4325, 6480, 8641], "control: the blocks");
     let send = async |peer: &mut PeerShadow, i: usize| {
-        let arrived = WireHeader {
-            tip: HeaderTip::from(&headers[i]),
-            prev_hash: Some(headers[i].prev_hash),
-            wrapped: &[0x82, 0x00, 0x80],
-        };
+        let arrived = byron(HeaderTip::from(&headers[i]), headers[i].prev_hash);
         send_wire(peer, &arrived).await;
     };
 
     // The first slot that is too far, and the one before it.
     for (slot, outcome) in [(TOO_FAR - 1, "byron"), (TOO_FAR, "wait")] {
         let before = counted(&m);
+        let tip = HeaderTip {
+            slot: SlotNo(slot),
+            ..HeaderTip::from(&headers[0])
+        };
         send_wire(
             &mut session(&h, &Point::Origin),
-            &WireHeader {
-                tip: HeaderTip {
-                    slot: SlotNo(slot),
-                    ..HeaderTip::from(&headers[0])
-                },
-                prev_hash: Some(headers[0].prev_hash),
-                wrapped: &[0x82, 0x00, 0x80],
-            },
+            &byron(tip, headers[0].prev_hash),
         )
         .await;
         let new: Vec<_> = counted(&m)
