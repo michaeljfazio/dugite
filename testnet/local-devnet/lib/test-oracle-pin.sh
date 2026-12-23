@@ -13,6 +13,9 @@
 #   7. RED: cardano-node reports another version -> refused.
 #   8. RED: cardano-node dies at exec (no version output) -> refused.
 #   9. RED: cardano-cli from another git rev -> refused.
+#  10. RED: a replaced binary with a regenerated manifest -> refused.
+#
+# Cases 2-9 pin the manifest as it is, so each is refused for its own reason.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -34,10 +37,11 @@ make_release() {
     (cd "$d" && shasum -a 256 bin/cardano-node bin/cardano-cli bin/libsodium.23.dylib > SHA256-ALL.txt)
 }
 
-# expect <label> <want: pass|refuse> <dir>
+# expect <label> <want: pass|refuse> <dir> [manifest-sha256]
 expect() {
-    local got err
-    if err="$(verify_pinned_oracle "$3" 11.2.4 2>&1)"; then got=pass; else got=refuse; fi
+    local got err pin="${4:-}"
+    [ -n "$pin" ] || pin="$(shasum -a 256 "$3/SHA256-ALL.txt" 2>/dev/null | awk '{ print $1 }' || true)"
+    if err="$(verify_pinned_oracle "$3" 11.2.4 "${pin:-none}" 2>&1)"; then got=pass; else got=refuse; fi
     if [ "$got" = "$2" ]; then
         echo "ok:   $1 -> $got${err:+ ($(printf '%s' "$err" | tr '\n' ' ' | sed 's/  */ /g'))}"
     else
@@ -80,6 +84,12 @@ expect "8. cardano-node killed at exec" refuse "$D"
 
 make_release "$D" 11.2.4 0000000000000000000000000000000000000000
 expect "9. cardano-cli from another git rev" refuse "$D"
+
+make_release "$D" 11.2.4 "$REV"
+PIN="$(shasum -a 256 "$D/SHA256-ALL.txt" | awk '{ print $1 }')"
+printf 'replaced\n' >> "$D/bin/libsodium.23.dylib"
+(cd "$D" && shasum -a 256 bin/cardano-node bin/cardano-cli bin/libsodium.23.dylib > SHA256-ALL.txt)
+expect "10. replaced file, regenerated manifest" refuse "$D" "$PIN"
 
 if [ "$FAIL" = 0 ]; then
     echo "ALL PASS"

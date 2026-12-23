@@ -28,10 +28,14 @@
 # all answer "" are not in parity, they are unmeasured.
 #
 # Usage: wait-tip-parity.sh [--timeout-seconds N] [--stable-samples N] [--label TEXT]
+#                           [--min-block N] [--same-hash]
+# By default the nodes agree when their block numbers are equal. --same-hash also
+# requires one block hash; --min-block refuses agreement below that block.
 set -uo pipefail
 
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 . ./lib/common.sh
+. ./lib/tip-parity.sh
 set -e # as before common.sh stopped setting it; relaxed below
 # Refuse an oracle outside the LD_ORACLE line before doing anything.
 require_oracle
@@ -42,11 +46,15 @@ unsetopt ERR_EXIT ERR_RETURN 2>/dev/null || true
 TIMEOUT=180
 STABLE=2          # consecutive agreeing samples, so a momentary crossing does not count
 LABEL="tip-parity"
+MIN_BLOCK=0
+SAME_HASH=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --timeout-seconds) TIMEOUT="$2"; shift 2 ;;
         --stable-samples)  STABLE="$2";  shift 2 ;;
         --label)           LABEL="$2";   shift 2 ;;
+        --min-block)       MIN_BLOCK="$2"; shift 2 ;;
+        --same-hash)       SAME_HASH=1;  shift ;;
         *) echo "unknown arg: $1"; exit 2 ;;
     esac
 done
@@ -83,7 +91,7 @@ block_of() {
         return 0                      # unreadable -> empty -> NOT counted as parity
     fi
     wait "$q" 2>/dev/null
-    jq -r '.block // empty' <"$tmp" 2>/dev/null
+    jq -r 'if .block and .hash then "\(.block):\(.hash)" else empty end' <"$tmp" 2>/dev/null
     rm -f "$tmp"
 }
 
@@ -97,10 +105,10 @@ while [ "$(date +%s)" -lt "$deadline" ]; do
     d=$(block_of "$LD_DUGITE_BP_SOCK")
     c=$(block_of "$LD_CARDANO_BP_SOCK")
     last="relay=${r:-unreadable} dugite-bp=${d:-unreadable} cardano-bp=${c:-unreadable}"
-    if [ -n "$r" ] && [ -n "$d" ] && [ -n "$c" ] && [ "$r" = "$d" ] && [ "$d" = "$c" ]; then
+    if tips_agree "$MIN_BLOCK" "$SAME_HASH" "$r" "$d" "$c"; then
         agree=$(( agree + 1 ))
         if [ "$agree" -ge "$STABLE" ]; then
-            echo "$LABEL: in parity at block $r ($agree consecutive samples)"
+            echo "$LABEL: in parity at block ${r%%:*} ($agree consecutive samples)"
             exit 0
         fi
     else

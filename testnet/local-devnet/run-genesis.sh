@@ -21,6 +21,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 #   CARDANO_NODE_BIN=<dir>/bin/cardano-node CARDANO_CLI_BIN=<dir>/bin/cardano-cli ./setup.sh
 LD_GENESIS_ORACLE_DIR="${LD_GENESIS_ORACLE_DIR:-$HOME/.cache/dugite-oracle/cardano-node-11.2.4}"
 LD_GENESIS_ORACLE_VERSION="11.2.4"
+# SHA-256 of the release copy's SHA256-ALL.txt. The manifest alone would accept
+# a replaced binary with a regenerated manifest.
+LD_GENESIS_ORACLE_MANIFEST_SHA256="24780e25abeb1aa7a357afaadb2c7b6afaca5784dae7c9924be5c6ee5b6dd8f2"
 _pinned_node="$LD_GENESIS_ORACLE_DIR/bin/cardano-node"
 _pinned_cli="$LD_GENESIS_ORACLE_DIR/bin/cardano-cli"
 if [ -n "${CARDANO_NODE_BIN:-}" ] && [ "$CARDANO_NODE_BIN" != "$_pinned_node" ]; then
@@ -46,6 +49,7 @@ log_info "=== Local devnet run (Genesis round) ==="
 # few seconds; it runs once per round.
 log_info "Verifying the pinned cardano-node $LD_GENESIS_ORACLE_VERSION in $LD_GENESIS_ORACLE_DIR (shasum -a 256 -c SHA256-ALL.txt)"
 verify_pinned_oracle "$LD_GENESIS_ORACLE_DIR" "$LD_GENESIS_ORACLE_VERSION" \
+    "$LD_GENESIS_ORACLE_MANIFEST_SHA256" \
     || die "the pinned cardano-node $LD_GENESIS_ORACLE_VERSION in $LD_GENESIS_ORACLE_DIR failed verification; refusing to start"
 log_info "Pinned oracle verified: checksums OK, cardano-node $LD_GENESIS_ORACLE_VERSION"
 
@@ -69,6 +73,11 @@ fi
 log_info "Genesis start ${SKEW}s from now — OK"
 
 assert_ports_free
+# A database that a relay has run on carries the caught-up marker: the relay
+# then starts in CaughtUp and the honest-availability check is never evaluated.
+for _db in "$LD_STATE/dugite-relay.db" "$LD_STATE/cardano-bp.db"; do
+    [ ! -e "$_db" ] || die "$_db exists from an earlier run; run ./setup.sh again, then this script"
+done
 mkdir -p "$LD_STATE" "$LD_LOGS"
 rm -f "$LD_STATE"/*.pid "$LD_STATE"/*.sock
 
@@ -250,54 +259,31 @@ done
 # candidate, which on this devnet holds between consecutive blocks. The poll
 # returns as soon as every relay is CaughtUp, so a healthy run waits only for
 # the slowest relay.
+GENESIS_PARITY_MIN_BLOCK=5
 GSM_WINDOW="${LD_GENESIS_GSM_WINDOW:-120}"
 GSM_START=$(date -u '+%s')
 if [ "$GENESIS_EPOCH" -gt "$GSM_START" ]; then GSM_START="$GENESIS_EPOCH"; fi
 GSM_DEADLINE=$((GSM_START + GSM_WINDOW))
+# shellcheck disable=SC2034 # read by gsm_read_relay
 CARDANO_BP_PROM_PORT="$(jq -r '.hasPrometheus[1] // empty' "$CARDANO_BP_CONFIG")"
-
-read_relay_gsm() { # read_relay_gsm <relay> — prints a lib/gsm-check.sh state word
-    local st=""
-    case "$1" in
-        dugite-relay)
-            st="$(curl -s --max-time 3 "http://127.0.0.1:$LD_DUGITE_RELAY_METRICS_PORT/metrics" 2>/dev/null \
-                | gsm_read_dugite_metrics || true)" ;;
-        cardano-bp)
-            if [ -n "$CARDANO_BP_PROM_PORT" ]; then
-                st="$(curl -s --max-time 3 "http://127.0.0.1:$CARDANO_BP_PROM_PORT/metrics" 2>/dev/null \
-                    | gsm_read_cardano_metrics || true)"
-            fi
-            if [ -z "$st" ] && [ -f "$LD_LOGS/cardano-bp.log" ]; then
-                st="$(gsm_read_cardano_log < "$LD_LOGS/cardano-bp.log" || true)"
-            fi ;;
-    esac
-    echo "$st"
-}
 
 GSM_RELAYS="dugite-relay cardano-bp"
 log_info "GSM check: up to $((GSM_DEADLINE - $(date -u '+%s')))s for every relay ($GSM_RELAYS) to reach CaughtUp"
-while :; do
-    all_caught_up=1
-    for relay in $GSM_RELAYS; do
-        [ "$(read_relay_gsm "$relay")" = "CaughtUp" ] || all_caught_up=0
-    done
-    [ "$all_caught_up" = 1 ] && break
-    [ "$(date -u '+%s')" -ge "$GSM_DEADLINE" ] && break
-    sleep 5
-done
-
-gsm_failed=0
-for relay in $GSM_RELAYS; do
-    if verdict="$(gsm_verdict "$relay" "$(read_relay_gsm "$relay")")"; then
-        log_info "$verdict"
-    else
-        log_error "$verdict"
-        gsm_failed=1
-    fi
-done
-if [ "$gsm_failed" = 1 ]; then
+# shellcheck disable=SC2086 # two words, two relays
+if ! gsm_report="$(gsm_wait "$GSM_DEADLINE" 5 $GSM_RELAYS)"; then
+    printf '%s\n' "$gsm_report" | while IFS= read -r line; do log_error "$line"; done
     log_error "GSM check FAILED. The nodes are left running for inspection; stop them with ./stop.sh."
     exit 1
 fi
+printf '%s\n' "$gsm_report" | while IFS= read -r line; do log_info "$line"; done
+
+# ---- CaughtUp is not synced ----
+#
+# Both relays can reach CaughtUp at block 0, before the producer forges, and then
+# hold it for at least 20 minutes. So the round also requires all three nodes to
+# agree on one block, by hash, once the producer has forged several.
+"$SCRIPT_DIR/wait-tip-parity.sh" --min-block "$GENESIS_PARITY_MIN_BLOCK" --same-hash \
+    --timeout-seconds 300 --label genesis-parity \
+    || die "a relay did not follow the producer to block $GENESIS_PARITY_MIN_BLOCK; the nodes are left running, stop them with ./stop.sh"
 
 log_info "Devnet running. Logs: $LD_LOGS/. Stop with ./stop.sh."
