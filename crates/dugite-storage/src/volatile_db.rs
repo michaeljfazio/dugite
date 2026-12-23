@@ -1708,24 +1708,35 @@ impl VolatileDB {
         target_slot: u64,
         target_hash: Option<&Hash32>,
     ) -> Vec<Hash32> {
+        // The point just below the selected chain leaves nothing of it, and so does the
+        // origin (slot 0 without a hash). The slot does not say so: a Byron boundary
+        // block shares it with the first block after it, and a block can be in slot 0.
+        let first = self.selected_chain.front().and_then(|h| self.blocks.get(h));
+        let below_all = match target_hash {
+            Some(target) => first.is_some_and(|block| block.prev_hash == *target),
+            None => target_slot == 0,
+        };
         // Find the cut point in selected_chain
-        let cut_point = self
-            .selected_chain
-            .iter()
-            .position(|h| {
-                if let Some(block) = self.blocks.get(h) {
-                    if block.slot == target_slot {
-                        return target_hash.is_none_or(|th| h == th);
-                    }
-                }
-                false
-            })
-            .or_else(|| {
-                // Fallback: last block at or before target_slot
+        let cut_point = (!below_all)
+            .then(|| {
                 self.selected_chain
                     .iter()
-                    .rposition(|h| self.blocks.get(h).is_some_and(|b| b.slot <= target_slot))
-            });
+                    .position(|h| {
+                        if let Some(block) = self.blocks.get(h) {
+                            if block.slot == target_slot {
+                                return target_hash.is_none_or(|th| h == th);
+                            }
+                        }
+                        false
+                    })
+                    .or_else(|| {
+                        // Fallback: last block at or before target_slot
+                        self.selected_chain.iter().rposition(|h| {
+                            self.blocks.get(h).is_some_and(|b| b.slot <= target_slot)
+                        })
+                    })
+            })
+            .flatten();
 
         let rolled_back = match cut_point {
             Some(idx) => {
@@ -3494,6 +3505,29 @@ mod tests {
         let db = VolatileDB::open(&wal_dir, Durability::NoImmutableStore).unwrap();
         assert_eq!(db.len(), 0);
         assert!(db.is_empty());
+    }
+
+    /// A Byron boundary block that is already in the ImmutableDB shares its slot with the
+    /// first block of the selected chain. A rollback to it leaves nothing selected.
+    #[test]
+    fn a_rollback_to_the_boundary_block_below_the_chain_cuts_the_block_in_its_slot() {
+        let boundary = h(9);
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(1), 100, 10, boundary, b"b1".to_vec());
+        db.add_block(h(2), 200, 11, h(1), b"b2".to_vec());
+
+        assert_eq!(db.rollback_to_point(100, Some(&boundary)), [h(2), h(1)]);
+        assert_eq!((db.selected_chain_len(), db.get_tip()), (0, None));
+        assert!(db.has_block(&h(1)) && db.has_block(&h(2)));
+    }
+
+    /// The same for the origin, below a chain that begins in slot 0.
+    #[test]
+    fn a_rollback_to_the_origin_cuts_a_block_in_slot_0() {
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        db.add_block(h(1), 0, 1, h(9), b"b1".to_vec());
+        assert_eq!(db.rollback_to_point(0, None), [h(1)]);
+        assert_eq!((db.selected_chain_len(), db.get_tip()), (0, None));
     }
 
     #[test]

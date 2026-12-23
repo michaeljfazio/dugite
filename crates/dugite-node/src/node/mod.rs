@@ -4574,18 +4574,16 @@ impl Node {
             }
         }
 
-        let ledger_point = self.ledger_state.read().await.tip.point.clone();
+        let ledger_tip = self.ledger_state.read().await.tip.clone();
+        let ledger_point = ledger_tip.point.clone();
         let ledger_slot = ledger_point.slot().map(|s| s.0).unwrap_or(0);
-        let chain_slot = self
-            .chain_db
-            .read()
-            .await
-            .get_tip()
-            .point
-            .slot()
-            .map(|s| s.0)
-            .unwrap_or(0);
-        if chain_slot > ledger_slot {
+        let chain_tip = self.chain_db.read().await.get_tip();
+        let chain_slot = chain_tip.point.slot().map(|s| s.0).unwrap_or(0);
+        // With the ledger at a Byron boundary block, the block after it can have the same
+        // slot. Its number is higher: a boundary block has its predecessor's.
+        let ahead_in_the_same_slot =
+            chain_slot == ledger_slot && chain_tip.block_number > ledger_tip.block_number;
+        if chain_slot > ledger_slot || ahead_in_the_same_slot {
             let mut db = self.chain_db.write().await;
             // `rollback_to_point` falls back by slot: only cut when the ledger's
             // own block is on the selected chain, else it would cut to some other

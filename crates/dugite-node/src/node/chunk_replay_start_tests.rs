@@ -220,6 +220,78 @@ async fn ledger_at_a_mid_chain_ebb_applies_the_main_block_at_its_slot() {
     );
 }
 
+/// A start with the ledger at the epoch-1 EBB, over an ImmutableDB with the first
+/// `immutable` blocks of the boundary and the rest in the VolatileDB, as far as the
+/// settle step. Returns the tips of the ledger and of the ChainDB, and the node.
+async fn start_at_the_ebb(immutable: usize) -> (Point, Point, tempfile::TempDir, super::Node) {
+    let raw = mainnet_boundary();
+    let blocks: Vec<_> = raw.iter().map(|b| decode(b)).collect();
+    let at = |i: usize| Point::Specific(blocks[i].slot(), *blocks[i].hash());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("shelley-genesis.json"),
+        super::era_tag_tests::shelley_genesis_json(PV, BYRON_EPOCH_LENGTH / 10),
+    )
+    .unwrap();
+    let chunks = dir.path().join("db").join("immutable");
+    std::fs::create_dir_all(&chunks).unwrap();
+    write_chunks(&chunks, &raw[..immutable]);
+    let storage = dugite_storage::StorageConfig::default();
+    // Mainnet's magic: a node of the test network starts in Conway, and refuses these blocks.
+    let mut node =
+        super::era_tag_tests::try_build_node_for_magic(dir.path(), storage, MAINNET_MAGIC)
+            .expect("Node::new on a temp database");
+    node.byron_epoch_length = BYRON_EPOCH_LENGTH;
+    {
+        let mut db = node.chain_db.write().await;
+        assert_eq!(db.get_immutable_tip_point(), Some(at(immutable - 1)));
+        for (block, cbor) in blocks.iter().zip(&raw).skip(immutable) {
+            db.add_block(
+                *block.hash(),
+                block.slot(),
+                block.block_number(),
+                *block.prev_hash(),
+                cbor.clone(),
+            )
+            .expect("store");
+        }
+        assert_eq!(db.get_tip().point, at(2), "control: one block further");
+    }
+    *node.ledger_state.write().await = mainnet_ledger_at(at(1), blocks[1].block_number().0);
+    // As `Node::new` leaves it: the replay reads the ledger's slot from the published view.
+    node.publish_view_now().await;
+
+    let (_running, shutdown) = watch::channel(false);
+    node.replay_ledger_from_storage(shutdown.clone()).await;
+    node.settle_chain_db_with_ledger(&shutdown).await;
+    assert_eq!(node.ledger_halted(), None);
+    let ledger = node.ledger_state.read().await.tip.point.clone();
+    let chain = node.chain_db.read().await.get_tip().point;
+    (ledger, chain, dir, node)
+}
+
+/// A start with the ledger at an EBB, and the ImmutableDB one block further in the same
+/// slot: that block is final, and the ledger is caught up over it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_at_an_ebb_applies_the_final_block_in_its_slot() {
+    let main = decode(&mainnet_boundary()[2]);
+    let (ledger, chain, _dir, _node) = start_at_the_ebb(3).await;
+    assert_eq!(ledger, Point::Specific(main.slot(), *main.hash()));
+    assert_eq!(chain, ledger);
+}
+
+/// The same with that block in the VolatileDB: nothing has judged it, so it must not
+/// stay selected above the ledger. It stays stored, for the reselection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_at_an_ebb_takes_back_the_volatile_block_in_its_slot() {
+    let blocks = mainnet_boundary();
+    let (ebb, main) = (decode(&blocks[1]), decode(&blocks[2]));
+    let (ledger, chain, _dir, node) = start_at_the_ebb(2).await;
+    assert_eq!(ledger, Point::Specific(ebb.slot(), *ebb.hash()));
+    assert_eq!(chain, ledger, "the selection ends at the ledger's tip");
+    assert!(node.chain_db.read().await.has_block(main.hash()));
+}
+
 /// (c) A block that does not apply halts the replay instead of a warning and going
 /// on. The blocks before it stay applied and counted, no ledger snapshot is written,
 /// and it is no fault of the storage.
