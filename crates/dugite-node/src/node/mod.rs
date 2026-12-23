@@ -5145,6 +5145,7 @@ impl Node {
                 // loop) cannot accumulate unbounded tasks or JoinHandles.
                 let mut conn_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
                 let mut accept_count: usize = 0;
+                let mut accept_failures = crate::accept::AcceptFailures::new("N2C");
                 const PRUNE_INTERVAL: usize = 64;
 
                 loop {
@@ -5153,7 +5154,7 @@ impl Node {
                     conn_handles.retain(|h| !h.is_finished());
 
                     tokio::select! {
-                        accept_result = listener.accept() => {
+                        accept_result = accept_failures.pause_before(listener.accept()) => {
                             match accept_result {
                                 Ok((stream, _addr)) => {
                                     // C4 + G3: enforce connection limit via the
@@ -5218,9 +5219,7 @@ impl Node {
                                         conn_handles.retain(|h| !h.is_finished());
                                     }
                                 }
-                                Err(e) => {
-                                    warn!("N2C accept error: {e}");
-                                }
+                                Err(e) => accept_failures.note(&e),
                             }
                         }
                         _ = shutdown.changed() => {
@@ -6099,11 +6098,12 @@ impl Node {
             let n2n_inbound_tx = inbound_accept_tx.clone();
             tokio::spawn(async move {
                 let mut shutdown = n2n_shutdown_rx;
+                let mut accept_failures = crate::accept::AcceptFailures::new("N2N");
                 // Per-IP rate limiting (G1 sliding-window + A-002 concurrent-count)
                 // is enforced via the shared ConnectionManager (n2n_conn_mgr).
                 loop {
                     tokio::select! {
-                        accept_result = tcp_listener.accept() => {
+                        accept_result = accept_failures.pause_before(tcp_listener.accept()) => {
                             match accept_result {
                                 Ok((stream, peer_addr)) => {
                                     // G1 (#547): per-IP sliding-window rate limit
@@ -6262,9 +6262,7 @@ impl Node {
                                         cm.remove_connection(&peer_addr).await;
                                     });
                                 }
-                                Err(e) => {
-                                    warn!("N2N accept error: {e}");
-                                }
+                                Err(e) => accept_failures.note(&e),
                             }
                         }
                         _ = shutdown.changed() => {
