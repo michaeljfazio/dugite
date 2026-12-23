@@ -70,7 +70,8 @@ fn fresh_ledger(
         20_000,
         None,
         triggers,
-    );
+    )
+    .unwrap();
     super::Node::init_fresh_ledger(
         &params,
         &params,
@@ -211,7 +212,7 @@ fn the_shipped_preview_configuration_starts_in_alonzo_with_one_output() {
         .expect("the shipped preview configuration loads");
     let triggers = config.hard_fork_triggers();
     assert_eq!(triggers, triggers_up_to(Era::Alonzo));
-    // 0 is the answer for a magic nobody knows, so the triggers alone carry the start.
+    // The triggers alone carry the start.
     assert_eq!(dugite_ledger::start_era(&triggers, 0), Era::Alonzo);
 
     let byron = byron_outputs("preview");
@@ -279,7 +280,8 @@ fn fresh_ledger_of(
             plutus_v3_cost_model: Some(conway.plutus_v3_cost_model.clone()),
         }),
         triggers,
-    );
+    )
+    .unwrap();
     super::Node::init_fresh_ledger(
         &params,
         &previous,

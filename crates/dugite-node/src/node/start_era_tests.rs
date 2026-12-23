@@ -75,8 +75,15 @@ fn every_node_configuration_starts_its_chain_in_the_first_era_of_its_network() {
             continue;
         };
         *seen.entry(network).or_default() += 1;
-        let transition = super::epoch::shelley_transition_epoch_for_magic(magic);
-        let starts = dugite_ledger::start_era(&config.hard_fork_triggers(), transition);
+        let triggers = config.hard_fork_triggers();
+        let transition = match super::epoch::first_shelley_epoch(magic, &triggers) {
+            Ok(epoch) => epoch,
+            Err(e) => {
+                wrong.push(format!("{}: {e:#}", path.display()));
+                continue;
+            }
+        };
+        let starts = dugite_ledger::start_era(&triggers, transition);
         if starts != era {
             wrong.push(format!(
                 "{}: {network} starts in {era}, this in {starts}",
@@ -110,7 +117,8 @@ fn the_configurations_in_the_documentation_start_in_the_right_era() {
         let path = dir.path().join("config.json");
         std::fs::write(&path, json).unwrap();
         let config = NodeConfig::load(&path).unwrap_or_else(|e| panic!("{network}: {e:#}"));
-        let transition = super::epoch::shelley_transition_epoch_for_magic(magic_of(network));
+        let transition =
+            super::epoch::shelley_transition_epoch_for_magic(magic_of(network)).unwrap();
         let starts = dugite_ledger::start_era(&config.hard_fork_triggers(), transition);
         assert_eq!(starts, era, "{network}: {json}");
         seen += 1;
@@ -305,6 +313,7 @@ async fn a_chain_in_the_volatile_database_only_is_compared_too() {
     let old = NodeConfig {
         shelley_genesis_file: Some("shelley-genesis.json".into()),
         network_magic: Some(42),
+        test_shelley_hard_fork_at_epoch: Some(0),
         ..NodeConfig::default()
     };
     let error = match try_build_node_as_configured(dir.path(), Default::default(), old, None) {
@@ -349,7 +358,8 @@ async fn an_empty_database_of_a_public_network_is_refused_too() {
         assert_eq!(genesis.to_hex(), hash, "{network}");
         let config = repo().join(format!("config/{network}/config.json"));
         let config = NodeConfig::load(&config).unwrap();
-        let transition = super::epoch::shelley_transition_epoch_for_magic(magic_of(network));
+        let transition =
+            super::epoch::shelley_transition_epoch_for_magic(magic_of(network)).unwrap();
         check_stored_chain(empty.path(), CHUNK_SIZE, &config, Some(genesis), transition)
             .unwrap_or_else(|e| panic!("{network}: {e:#}"));
     }
@@ -362,4 +372,129 @@ async fn an_empty_database_of_a_public_network_is_refused_too() {
         0,
     )
     .unwrap();
+}
+
+/// A private network, its magic of no known network, with the Shelley era configured at
+/// `shelley_at`: preview's Byron genesis (k = 432, slots of 20 s) and a Shelley genesis with
+/// epochs of 86400 slots of 1 s, from 2022-06-01.
+fn private_network(shelley_at: Option<u64>) -> (tempfile::TempDir, NodeConfig) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("shelley-genesis.json"),
+        super::era_history_startup_tests::genesis_json(86_400, 432),
+    )
+    .unwrap();
+    std::fs::copy(
+        repo().join("config/preview/byron-genesis.json"),
+        dir.path().join("byron-genesis.json"),
+    )
+    .unwrap();
+    let config = NodeConfig {
+        byron_genesis_file: Some("byron-genesis.json".into()),
+        shelley_genesis_file: Some("shelley-genesis.json".into()),
+        network_magic: Some(42),
+        test_shelley_hard_fork_at_epoch: shelley_at,
+        ..NodeConfig::default()
+    };
+    (dir, config)
+}
+
+/// Two Byron epochs on a private network. The numbers are those of cardano-node: a Byron
+/// epoch has 10 k slots of the Byron genesis' length (`byronEraParams`), and an era starts
+/// where the one before it ends (`HardFork/History/Summary.hs`, `mkUpperBound`): slot
+/// 2 x 4320 = 8640, after 8640 x 20 s = 172800 s.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_network_with_two_byron_epochs_has_them_everywhere() {
+    use dugite_primitives::time::{EpochNo, SlotNo, SystemStart};
+    let (dir, config) = private_network(Some(2));
+    let node = try_build_node_as_configured(dir.path(), Default::default(), config, None)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+
+    let history = node.era_history.read().await;
+    let eras: Vec<_> = history
+        .entries()
+        .iter()
+        .map(|e| {
+            let bound = |b: &dugite_consensus::era_history::Bound| {
+                (b.epoch, b.slot, b.time_pico / 1_000_000_000_000)
+            };
+            (e.era, bound(&e.start), e.end.as_ref().map(bound))
+        })
+        .collect();
+    let fork = (2, 8_640, 172_800);
+    assert_eq!(
+        eras,
+        [
+            (Era::Byron, (0, 0, 0), Some(fork)),
+            (Era::Shelley, fork, None)
+        ]
+    );
+    let start = chrono::DateTime::parse_from_rfc3339("2022-06-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let system_start = SystemStart { utc_time: start };
+    let ledger = node.ledger_state.read().await;
+    assert_eq!(ledger.era, Era::Byron);
+    // (slot, epoch, slot in the epoch, seconds since the start)
+    for (slot, epoch, in_epoch, seconds) in [
+        (0, 0, 0, 0),
+        (4_319, 0, 4_319, 86_380),
+        (4_320, 1, 0, 86_400),
+        (8_639, 1, 4_319, 172_780),
+        (8_640, 2, 0, 172_800),
+        (8_641, 2, 1, 172_801),
+        (8_640 + 86_399, 2, 86_399, 259_199),
+        (8_640 + 86_400, 3, 0, 259_200),
+    ] {
+        assert_eq!(
+            history.slot_to_epoch(SlotNo(slot)).unwrap(),
+            (EpochNo(epoch), in_epoch),
+            "slot {slot}"
+        );
+        let time = history.slot_to_wallclock(SlotNo(slot), &system_start);
+        assert_eq!(
+            (time.unwrap() - start).num_seconds(),
+            seconds,
+            "slot {slot}"
+        );
+        assert_eq!(ledger.epoch_of_slot(slot), epoch, "slot {slot}");
+    }
+    assert_eq!(ledger.first_slot_of_epoch(3), 95_040);
+    // The slot times that Plutus scripts see: of the ledger, and of a submitted transaction.
+    let submitted = node.ledger_tx_validator().slot_config;
+    for config in [&ledger.slot_config, &submitted] {
+        assert_eq!(config.zero_slot, 8_640);
+        assert_eq!(
+            config.zero_time,
+            start.timestamp_millis() as u64 + 172_800_000
+        );
+        assert_eq!(config.slot_length, 1_000);
+    }
+}
+
+/// Without the setting the node cannot know where Byron ends on such a network. It stops
+/// before it creates a database, and does not take the chain for one without Byron.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unknown_network_without_the_shelley_epoch_is_refused() {
+    let (dir, config) = private_network(None);
+    let error = match try_build_node_as_configured(dir.path(), Default::default(), config, None) {
+        Ok(_) => panic!("the node started"),
+        Err(e) => format!("{e:#}"),
+    };
+    for part in [
+        "is not known for the network with magic 42",
+        "Set \"TestShelleyHardForkAtEpoch\"",
+        "to the epoch in which it left Byron",
+    ] {
+        assert!(error.contains(part), "{part}\n{error}");
+    }
+    assert!(!dir.path().join("db").exists());
+
+    // The controls: with the setting it starts, in the era that it gives.
+    for (epoch, era) in [(0, Era::Shelley), (1, Era::Byron)] {
+        let (dir, config) = private_network(Some(epoch));
+        let node = try_build_node_as_configured(dir.path(), Default::default(), config, None)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(node.ledger_state.read().await.era, era);
+    }
 }

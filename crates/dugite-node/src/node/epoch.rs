@@ -10,18 +10,48 @@ use super::Node;
 // ─── Shelley transition epoch ────────────────────────────────────────────────
 
 /// Return the number of Byron epochs before the Shelley hard fork for known
-/// Cardano networks, identified by network magic.
+/// Cardano networks, identified by network magic. `None` for any other network.
 ///
 /// Based on CNCLI's `guess_shelley_transition_epoch`.
-pub fn shelley_transition_epoch_for_magic(network_magic: u64) -> u64 {
+pub fn shelley_transition_epoch_for_magic(network_magic: u64) -> Option<u64> {
     match network_magic {
-        764824073 => 208, // mainnet
-        1 => 4,           // preprod
-        2 => 0,           // preview (no Byron era)
-        4 => 0,           // sanchonet
-        141 => 2,         // guild
-        _ => 0,           // unknown — assume no Byron era (safest default)
+        764824073 => Some(208), // mainnet
+        1 => Some(4),           // preprod
+        2 => Some(0),           // preview (no Byron era)
+        4 => Some(0),           // sanchonet
+        141 => Some(2),         // guild
+        _ => None,
     }
+}
+
+/// The epoch in which the Shelley era starts: the configured
+/// `TestShelleyHardForkAtEpoch`, else the known one of the network.
+///
+/// cardano-node 11.2.4 (`Cardano/Node/Protocol/Cardano.hs`) takes the setting, too, and
+/// without it `CardanoTriggerHardForkAtDefaultVersion`: the chain starts in Byron and leaves
+/// it when a Byron update adopts protocol version 2. The Byron update state is not read
+/// here, so on a network that is not known the epoch is not known without the setting.
+/// That is an error, and never "no Byron era": every epoch number and slot time would be
+/// wrong on a network that has one.
+pub fn first_shelley_epoch(
+    network_magic: u64,
+    triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+) -> anyhow::Result<u64> {
+    triggers
+        .get(&dugite_primitives::era::Era::Shelley)
+        .copied()
+        .or_else(|| shelley_transition_epoch_for_magic(network_magic))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "The epoch in which the Shelley era starts is not known for the network with \
+                 magic {network_magic}. Set \"TestShelleyHardForkAtEpoch\" in the node \
+                 configuration: to 0 if the network has no Byron era, otherwise to the epoch \
+                 in which it left Byron. Without the setting cardano-node starts such a \
+                 network in Byron and finds that epoch in the chain, which this node cannot. \
+                 (A configuration with a \"Configuration\" section has it under \"Testing\" \
+                 in it.)"
+            )
+        })
 }
 
 // ─── Per-network HFC era transition table ────────────────────────────────────
@@ -67,7 +97,9 @@ pub const PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER: u64 = 9_999_999;
 /// - Preprod (1): Shelley 4, Allegra 5, Mary 6, Alonzo 7, Babbage 12, Conway 163.
 /// - Preview (2): no Byron; Allegra/Mary/Alonzo at epoch 0, Babbage 3, Conway
 ///   646, Dijkstra at `PREVIEW_DIJKSTRA_EPOCH_PLACEHOLDER` (HFI pending). #465.
-/// - Any other network: instant transitions through Conway at the Shelley start.
+/// - Any other network: instant transitions through Conway at the Shelley start. For a
+///   network that is not known that is epoch 0 here, and `record_clamped` moves it to the
+///   start the history has.
 pub fn era_transitions_for_magic(network_magic: u64) -> Vec<(dugite_primitives::era::Era, u64)> {
     use dugite_primitives::era::Era;
     match network_magic {
@@ -100,7 +132,7 @@ pub fn era_transitions_for_magic(network_magic: u64) -> Vec<(dugite_primitives::
         _ => {
             // Generic testnet: instant transitions through Conway, at the epoch
             // the Shelley era itself starts (not before it).
-            let start = shelley_transition_epoch_for_magic(network_magic);
+            let start = shelley_transition_epoch_for_magic(network_magic).unwrap_or(0);
             vec![
                 (Era::Allegra, start),
                 (Era::Mary, start),
@@ -261,8 +293,12 @@ pub fn reconcile_era_history(
 /// (`era_starts`, #1323): those are used as they are, and only eras it never
 /// crossed into (the one the chain began in, and its predecessors) come from the
 /// per-network table.
+///
+/// `shelley_start` is the epoch the Shelley era starts in ([`first_shelley_epoch`]).
+#[allow(clippy::too_many_arguments)]
 pub fn initial_era_history(
     network_magic: u64,
+    shelley_start: u64,
     byron_params: dugite_consensus::era_history::EraParams,
     shelley_params: dugite_consensus::era_history::EraParams,
     snapshot_era: dugite_primitives::era::Era,
@@ -276,7 +312,7 @@ pub fn initial_era_history(
     let mut eh = dugite_consensus::era_history::EraHistory::from_genesis(
         byron_params,
         shelley_params,
-        shelley_transition_epoch_for_magic(network_magic),
+        shelley_start,
     );
     if !snapshot_has_tip {
         return eh;
@@ -709,27 +745,50 @@ mod tests {
 
     #[test]
     fn test_shelley_transition_mainnet() {
-        assert_eq!(shelley_transition_epoch_for_magic(764824073), 208);
+        assert_eq!(shelley_transition_epoch_for_magic(764824073), Some(208));
     }
 
     #[test]
     fn test_shelley_transition_preprod() {
-        assert_eq!(shelley_transition_epoch_for_magic(1), 4);
+        assert_eq!(shelley_transition_epoch_for_magic(1), Some(4));
     }
 
     #[test]
     fn test_shelley_transition_preview_no_byron() {
-        assert_eq!(shelley_transition_epoch_for_magic(2), 0);
+        assert_eq!(shelley_transition_epoch_for_magic(2), Some(0));
     }
 
     #[test]
     fn test_shelley_transition_sanchonet_no_byron() {
-        assert_eq!(shelley_transition_epoch_for_magic(4), 0);
+        assert_eq!(shelley_transition_epoch_for_magic(4), Some(0));
     }
 
     #[test]
-    fn test_shelley_transition_unknown_defaults_to_zero() {
-        assert_eq!(shelley_transition_epoch_for_magic(999999), 0);
+    fn an_unknown_network_has_no_shelley_epoch_of_its_own() {
+        assert_eq!(shelley_transition_epoch_for_magic(999999), None);
+    }
+
+    /// The setting goes before the network, and an unknown network needs it.
+    #[test]
+    fn the_first_shelley_epoch_is_the_configured_one() {
+        use dugite_primitives::era::Era;
+        use std::collections::BTreeMap;
+        let none = BTreeMap::new();
+        let at = |epoch| BTreeMap::from([(Era::Shelley, epoch)]);
+        assert_eq!(first_shelley_epoch(1, &none).unwrap(), 4);
+        assert_eq!(first_shelley_epoch(1, &at(0)).unwrap(), 0);
+        assert_eq!(first_shelley_epoch(999_999, &at(0)).unwrap(), 0);
+        assert_eq!(first_shelley_epoch(999_999, &at(2)).unwrap(), 2);
+        // Another era's epoch does not tell it.
+        for triggers in [none, BTreeMap::from([(Era::Conway, 0)])] {
+            let error = first_shelley_epoch(999_999, &triggers)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("magic 999999") && error.contains("TestShelleyHardForkAtEpoch"),
+                "{error}"
+            );
+        }
     }
 
     // ── era_transitions_for_magic — #465 regression coverage ──────────────────
@@ -952,7 +1011,16 @@ mod tests {
     /// time of each era's start.
     fn assert_history_matches_chain(c: &Chain, snapshot_era: Era) {
         let (byron, shelley) = params(c);
-        let eh = initial_era_history(c.magic, byron, shelley, snapshot_era, true, &[], 0);
+        let eh = initial_era_history(
+            c.magic,
+            c.shelley_epoch,
+            byron,
+            shelley,
+            snapshot_era,
+            true,
+            &[],
+            0,
+        );
         let byron_slots = c.shelley_epoch * c.byron_epoch_slots;
         let mut seen = vec![Era::Byron];
         for (era, epoch, first_block_time) in c.eras {
@@ -1037,7 +1105,7 @@ mod tests {
     #[test]
     fn era_transition_tables_never_start_an_era_before_shelley() {
         for magic in [764_824_073, 1, 2, 4, 141, 42, 999_999] {
-            let start = shelley_transition_epoch_for_magic(magic);
+            let start = shelley_transition_epoch_for_magic(magic).unwrap_or(0);
             let table = era_transitions_for_magic(magic);
             let mut prev = (Era::Shelley, start);
             for (era, epoch) in table {
@@ -1058,7 +1126,16 @@ mod tests {
     fn a_genesis_ledger_seeds_no_era_transitions() {
         for chain in [&PREPROD, &MAINNET, &PREVIEW] {
             let (byron, shelley) = params(chain);
-            let eh = initial_era_history(chain.magic, byron, shelley, Era::Conway, false, &[], 0);
+            let eh = initial_era_history(
+                chain.magic,
+                chain.shelley_epoch,
+                byron,
+                shelley,
+                Era::Conway,
+                false,
+                &[],
+                0,
+            );
             assert_eq!(eh.current_era(), Era::Shelley, "magic {}", chain.magic);
             assert_eq!(eh.len(), 2);
         }
@@ -1082,6 +1159,7 @@ mod tests {
                 for tip in [false, true] {
                     let _ = initial_era_history(
                         magic,
+                        shelley_transition_epoch_for_magic(magic).unwrap_or(0),
                         byron.clone(),
                         shelley.clone(),
                         era,

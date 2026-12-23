@@ -123,10 +123,11 @@ protocol version in the Shelley genesis does not.
 | a network of your own | the same lines as in the configuration of its cardano-nodes |
 
 Every era up to the first one of the chain needs its line. With Conway at `0` alone the
-chain starts in Shelley. Dugite has no table entry for a network of your own, so without
-lines it starts in Shelley, not in Byron. A Byron era on such a network is not supported
-yet: with `TestShelleyHardForkAtEpoch` above `0` the chain starts in Byron, but dugite
-counts its epochs and slot times as if there were no Byron epochs (issue #2004). Dugite makes blocks from the Babbage era on. On
+chain starts in Shelley. A network of your own always needs `TestShelleyHardForkAtEpoch`:
+`0` if it has no Byron era, otherwise the epoch in which it left Byron. Epoch numbers and
+slot times follow from it. cardano-node can do without the line, starts the chain in Byron
+and finds that epoch in the chain. Dugite cannot, and refuses to start without it. If the
+cardano-nodes of the network do not have the line, add it for dugite only. Dugite makes blocks from the Babbage era on. On
 a chain that is in an earlier era, a block producer follows the chain, logs `Not forging`
 once, and forges when the chain reaches Babbage.
 

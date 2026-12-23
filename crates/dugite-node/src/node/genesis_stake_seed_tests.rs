@@ -23,9 +23,9 @@ use dugite_primitives::time::{BlockNo, SlotNo};
 use super::era_tag_tests::triggers_up_to;
 use crate::genesis::ShelleyGenesis;
 
-/// Local devnet magic: not in the known-network table, so the Shelley
-/// transition epoch is 0 — the genesis ledger is Shelley-based, as with
-/// `TestShelleyHardForkAtEpoch: 0` in the devnet's cardano-node config.
+/// Local devnet magic: not in the known-network table. With
+/// `TestShelleyHardForkAtEpoch: 0`, as in the devnet's configuration, the genesis
+/// ledger is Shelley-based.
 pub(super) const DEVNET_MAGIC: u64 = 42;
 pub(super) const EPOCH_LENGTH: u64 = 200;
 /// Block cadence in slots: 40 blocks per epoch, all from the genesis pool.
@@ -139,9 +139,12 @@ fn genesis_ledger() -> LedgerState {
 }
 
 /// A ledger at genesis for `genesis` under `magic`, through the production
-/// `init_fresh_ledger` path. The magic selects the Shelley transition epoch.
+/// `init_fresh_ledger` path. The magic selects the Shelley transition epoch; the
+/// devnet's, which is of no known network, has it configured at 0.
 fn ledger_for(genesis: &ShelleyGenesis, magic: u64) -> LedgerState {
-    ledger_with_triggers(genesis, magic, &[])
+    let known = super::epoch::shelley_transition_epoch_for_magic(magic).is_some();
+    let triggers: &[(Era, u64)] = if known { &[] } else { &[(Era::Shelley, 0)] };
+    ledger_with_triggers(genesis, magic, triggers)
 }
 
 /// [`ledger_for`] with configured hard-fork epochs, which go before the magic's.
@@ -160,7 +163,8 @@ fn ledger_with_triggers(
         20_000,
         None,
         triggers.iter().copied().collect(),
-    );
+    )
+    .unwrap();
     super::Node::init_fresh_ledger(
         &params,
         &params,

@@ -124,7 +124,10 @@ to it: ...
 and exits before it opens the database, so no snapshot is set aside and no store is
 wiped, however often a supervisor starts it. Add the lines and start again. With an empty
 database, a node of mainnet, preprod or preview is refused in the same way (`does not fit
-preview's chain`). For any other network there is nothing to compare: the node starts and
+preview's chain`). A network of your own needs
+`TestShelleyHardForkAtEpoch` in any case, `0` or the epoch in which it left Byron: without
+it the node stops with `The epoch in which the Shelley era starts is not known`. Beyond
+that there is nothing to compare on such a network: the node starts and
 refuses the first block of every peer, with `the chain starts in the era that the Test<Era>HardForkAtEpoch settings
 of the node configuration give, and its first block is of another`.
 

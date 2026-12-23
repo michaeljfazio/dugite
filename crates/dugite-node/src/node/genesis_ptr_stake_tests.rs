@@ -60,7 +60,8 @@ fn boot_with_triggers(pv: u64, triggers: &std::collections::BTreeMap<Era, u64>) 
         1000,
         None,
         triggers.clone(),
-    );
+    )
+    .unwrap();
     super::Node::init_fresh_ledger(
         &params,
         &params,
@@ -285,7 +286,8 @@ fn the_previous_parameters_at_genesis_follow_the_start_era() {
             1000,
             None,
             triggers_up_to(start),
-        );
+        )
+        .unwrap();
         let ledger = super::Node::init_fresh_ledger(
             &params,
             &params,

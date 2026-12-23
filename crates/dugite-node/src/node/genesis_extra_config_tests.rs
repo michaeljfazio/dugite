@@ -189,32 +189,29 @@ fn a_mainnet_genesis_is_refused_only_where_the_injection_runs() {
 
 /// A custom network with `networkId` Mainnet that began in Byron and whose magic the
 /// node does not know: with the Shelley epoch in its configuration it is not refused.
-/// Without it the node takes Shelley from epoch 0, refuses, and the error names the
-/// setting.
+/// Without it the start stops before this check, with an error that names the setting.
 #[test]
 fn a_mainnet_genesis_on_an_unknown_magic_starts_with_its_shelley_epoch_configured() {
     use dugite_primitives::era::Era;
     let mainnet: crate::genesis::ShelleyGenesis =
         serde_json::from_str(&fixture_without_sources("Mainnet")).expect("the genesis parses");
-    // What `shelley_transition_epoch_for_magic` answers for a magic it does not know.
-    let unknown_magic = super::epoch::shelley_transition_epoch_for_magic(42);
-    assert_eq!(unknown_magic, 0);
+    let check = |triggers: std::collections::BTreeMap<Era, u64>| {
+        let epoch = super::epoch::first_shelley_epoch(42, &triggers)?;
+        super::refuse_injection_on_mainnet(&mainnet, &triggers, epoch)
+    };
+    check([(Era::Shelley, 5)].into()).expect("Shelley at epoch 5: the chain starts in Byron");
 
-    let configured: std::collections::BTreeMap<Era, u64> = [(Era::Shelley, 5)].into();
-    super::refuse_injection_on_mainnet(&mainnet, &configured, unknown_magic)
-        .expect("Shelley at epoch 5: the chain starts in Byron");
-
-    let err = super::refuse_injection_on_mainnet(&mainnet, &Default::default(), unknown_magic)
-        .expect_err("no setting: Shelley is taken from epoch 0");
+    let err = check(Default::default()).expect_err("no setting: the epoch is not known");
     let err = format!("{err:#}");
     assert!(err.contains("TestShelleyHardForkAtEpoch"), "{err}");
-    assert!(err.contains("magic it does not know"), "{err}");
 
-    // A trigger at 0 is the configuration's own word: no hint to set it.
-    let at_zero: std::collections::BTreeMap<Era, u64> = [(Era::Shelley, 0)].into();
-    let err = super::refuse_injection_on_mainnet(&mainnet, &at_zero, unknown_magic)
-        .expect_err("Shelley at epoch 0");
-    assert!(!format!("{err:#}").contains("TestShelleyHardForkAtEpoch"));
+    let err = check([(Era::Shelley, 0)].into()).expect_err("Shelley at epoch 0");
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("Injection of initial data is not allowed on Mainnet")
+            && !err.contains("TestShelleyHardForkAtEpoch"),
+        "{err}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

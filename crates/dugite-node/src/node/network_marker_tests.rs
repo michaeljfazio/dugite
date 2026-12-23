@@ -110,13 +110,13 @@ fn every_database_under_every_configuration() {
     for (configured, magic, config, _) in &networks {
         assert!(config.byron_genesis_hash.is_some(), "control: {configured}");
         let chunk_size = immutable_chunk_size(2160);
-        let genesis = super::genesis_start(config, None, chunk_size, *magic);
+        let triggers = config.hard_fork_triggers();
+        let shelley_epoch = super::epoch::first_shelley_epoch(*magic, &triggers).unwrap();
+        let genesis = super::genesis_start(config, None, chunk_size, shelley_epoch);
         assert_eq!(
             genesis.byron_slots > 0,
-            dugite_ledger::start_era(
-                &config.hard_fork_triggers(),
-                super::epoch::shelley_transition_epoch_for_magic(*magic)
-            ) == dugite_primitives::era::Era::Byron,
+            dugite_ledger::start_era(&triggers, shelley_epoch)
+                == dugite_primitives::era::Era::Byron,
             "{configured}: the start era of the ledger"
         );
         for (stored, stored_magic, _, block) in &networks {
