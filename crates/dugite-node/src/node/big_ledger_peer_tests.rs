@@ -1963,13 +1963,12 @@ fn node_run_applies_allow_non_public_ledger_peers() {
     });
 }
 
-// ── The peer-snapshot notices and the SIGHUP Genesis discard ────────────────
+// ── The topology notices and the SIGHUP Genesis discard ────────────────
 
-/// The INFO-and-above log of `Node::log_ignored_peer_snapshot_notices` for a
-/// node with a `peerSnapshotFile` or not, `useLedgerAfterSlot` =
-/// `use_ledger_after`, forging credentials or not, in Genesis mode or Praos
-/// mode.
-fn snapshot_notices(
+/// The INFO-and-above log of `Topology::log_notices` for a topology with a
+/// `peerSnapshotFile` or not, `useLedgerAfterSlot` = `use_ledger_after`, forging
+/// credentials or not, in Genesis mode or Praos mode.
+fn topology_notices(
     use_ledger_after: i64,
     snapshot: bool,
     producer: bool,
@@ -1977,7 +1976,7 @@ fn snapshot_notices(
 ) -> String {
     let buf = LogBuf::default();
     let out = buf.clone();
-    with_hang_guard("snapshot_notices", move || async move {
+    with_hang_guard("topology_notices", move || async move {
         let subscriber = tracing_subscriber::fmt()
             .with_writer(buf)
             .with_ansi(false)
@@ -1986,78 +1985,77 @@ fn snapshot_notices(
         crate::test_log::keep_callsites_live();
         let _guard = tracing::subscriber::set_default(subscriber);
         tracing::callsite::rebuild_interest_cache();
-        let mut h = Harness::new(PV).await;
-        let path = h.dir.path().join("topology.json");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topology.json");
         let mut topology = topology_with(closed_loopback_addr(), None, use_ledger_after);
         if !snapshot {
             topology = topology.replace(",\n  \"peerSnapshotFile\": \"peer-snapshot.json\"", "");
             assert!(!topology.contains("peerSnapshotFile"), "{topology}");
         }
         std::fs::write(&path, topology).unwrap();
-        h.node.topology = Topology::load(&path).expect("a valid topology");
-        assert_eq!(h.node.topology.peer_snapshot_file.is_some(), snapshot);
-        h.node.has_forging_credentials = producer;
-        h.node.consensus_mode = if genesis { "genesis" } else { "praos" }.into();
-        h.node.log_ignored_peer_snapshot_notices();
+        let topology = Topology::load(&path).expect("a valid topology");
+        assert_eq!(topology.peer_snapshot_file.is_some(), snapshot);
+        topology.log_notices(genesis, producer);
     });
     let log = String::from_utf8(out.0.lock().unwrap().clone()).unwrap();
     log
 }
 
-/// cardano-node 11.2.4 `TopologyP2P.hs` `readTopologyFile` L71-88, for a
-/// topology with a `peerSnapshotFile`: with ledger peers off a producer is
-/// told (INFO) that both are disabled, and in Praos mode either role is
-/// warned that the file is ignored, with a role-specific remedy. With
-/// ledger peers on, or without a `peerSnapshotFile` (`isJust
-/// peerSnapshotPath`), there is no such notice.
+/// Each notice of `readTopologyFile` (cardano-node 11.2.4 `TopologyP2P.hs`), in every
+/// case: ledger peers on or off, a `peerSnapshotFile` or none, both roles, both modes.
 #[test]
-fn the_ignored_snapshot_notices_are_cardano_nodes() {
+fn the_topology_notices_are_cardano_nodes() {
     const PREFIX: &str = "Cardano.Node.Configuration.Topology.readTopologyFile: ";
+    const LEDGER_PEERS_BP: &str = "Use of ledger peers is not recommended for BP operation";
     const DISABLED: &str = "Ledger peers and peer snapshot, although specified in the topology \
                             file, are disabled in line with recommended BP operation";
-    const IGNORED: &str =
-        "Peer snapshot file specified but topology disables ledger peers - ignoring file. ";
-    const FIX_BP: &str = "To turn off this message remove peerSnapshotFile from the topology file.";
-    const FIX_RELAY: &str = "To turn off this message enable the use of ledger peers or remove \
-                             peerSnapshotFile from the topology file.";
-    let lines = |log: &str| -> Vec<String> {
-        log.lines()
-            .filter(|l| l.contains(PREFIX))
-            .map(|l| l.to_string())
-            .collect()
-    };
-    for producer in [false, true] {
-        for genesis in [false, true] {
-            let none = snapshot_notices(-1, false, producer, genesis);
-            assert!(
-                lines(&none).is_empty(),
-                "no peerSnapshotFile, producer={producer} genesis={genesis}: {none}"
-            );
-            let on = snapshot_notices(USE_LEDGER_AFTER as i64, true, producer, genesis);
-            assert!(
-                lines(&on).is_empty(),
-                "ledger peers on, producer={producer} genesis={genesis}: {on}"
-            );
-            let off = lines(&snapshot_notices(-1, true, producer, genesis));
-            let info = off
-                .iter()
-                .filter(|l| l.contains(" INFO ") && l.contains(&format!("{PREFIX}{DISABLED}")))
-                .count();
-            let fix = if producer { FIX_BP } else { FIX_RELAY };
-            let warn = off
-                .iter()
-                .filter(|l| l.contains(" WARN ") && l.contains(&format!("{PREFIX}{IGNORED}{fix}")))
-                .count();
-            let expected = (
-                usize::from(producer),
-                usize::from(!genesis),
-                usize::from(producer) + usize::from(!genesis),
-            );
-            assert_eq!(
-                (info, warn, off.len()),
-                expected,
-                "ledger peers off, producer={producer} genesis={genesis}: {off:?}"
-            );
+    const IGNORED_BP: &str =
+        "Peer snapshot file specified but topology disables ledger peers - ignoring file. To \
+         turn off this message remove peerSnapshotFile from the topology file.";
+    const IGNORED_RELAY: &str =
+        "Peer snapshot file specified but topology disables ledger peers - ignoring file. To \
+         turn off this message enable the use of ledger peers or remove peerSnapshotFile from \
+         the topology file.";
+    const USE_BOTH: &str = "It is recommended to use ledger peers and peer snapshot file for \
+                            relay operations in Genesis mode";
+    const USE_SNAPSHOT: &str =
+        "It is recommended to specify an up-to-date ledger peer snapshot file for relay \
+         operations in Genesis mode when the use of ledger peers is enabled.";
+    let on = USE_LEDGER_AFTER as i64;
+    for (producer, genesis, ledger_peers, snapshot, expected) in [
+        (false, false, on, false, vec![]),
+        (false, false, on, true, vec![]),
+        (false, false, -1, false, vec![]),
+        (false, false, -1, true, vec![("WARN", IGNORED_RELAY)]),
+        (false, true, on, false, vec![("WARN", USE_SNAPSHOT)]),
+        (false, true, on, true, vec![]),
+        (false, true, -1, false, vec![("WARN", USE_BOTH)]),
+        (false, true, -1, true, vec![("WARN", USE_BOTH)]),
+        (true, false, on, false, vec![("WARN", LEDGER_PEERS_BP)]),
+        (true, false, on, true, vec![("WARN", LEDGER_PEERS_BP)]),
+        (true, false, -1, false, vec![]),
+        (
+            true,
+            false,
+            -1,
+            true,
+            vec![("INFO", DISABLED), ("WARN", IGNORED_BP)],
+        ),
+        (true, true, on, false, vec![("WARN", LEDGER_PEERS_BP)]),
+        (true, true, on, true, vec![("WARN", LEDGER_PEERS_BP)]),
+        (true, true, -1, false, vec![]),
+        (true, true, -1, true, vec![("INFO", DISABLED)]),
+    ] {
+        let log = topology_notices(ledger_peers, snapshot, producer, genesis);
+        let lines: Vec<&str> = log.lines().filter(|l| l.contains(PREFIX)).collect();
+        let context = format!(
+            "producer={producer} genesis={genesis} useLedgerAfterSlot={ledger_peers} \
+             snapshot={snapshot}: {log}"
+        );
+        assert_eq!(lines.len(), expected.len(), "{context}");
+        for (line, (level, notice)) in lines.iter().zip(expected) {
+            assert!(line.contains(&format!(" {level} ")), "{context}");
+            assert!(line.ends_with(&format!("{PREFIX}{notice}")), "{context}");
         }
     }
 }
