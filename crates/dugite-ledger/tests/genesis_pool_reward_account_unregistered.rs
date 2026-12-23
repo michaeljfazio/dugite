@@ -144,7 +144,7 @@ fn genesis_ledger() -> (LedgerState, UtxoSet) {
         metadata_url: None,
         metadata_hash: None,
     });
-    ledger.seed_genesis_delegation(delegator().key(), op.hash());
+    ledger.seed_genesis_delegation(delegator().key(), op.hash(), None);
 
     ledger
         .utxo

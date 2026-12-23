@@ -24,6 +24,12 @@ fn point(p: (u64, Hash32)) -> Point {
     Point::Specific(SlotNo(p.0), p.1)
 }
 
+/// The output that decides between two chains of the same length.
+fn vrf_output(h: &Harness, cbor: &[u8]) -> Vec<u8> {
+    let block = h.decode(cbor).expect("decodes");
+    block.header.vrf_result.output.clone()
+}
+
 fn assert_peer_reported_once(h: &mut Harness) {
     let (_, kind) = h.peer_rx.try_recv().expect("the serving peer is reported");
     assert_eq!(kind, PeerFailureKind::ProtocolFault);
@@ -576,10 +582,20 @@ async fn after_a_failed_fork_replay_the_tip_keeps_its_blocks_number_and_the_chai
     let x3 = extend(&mut h, x2.0 + 1, 4, x2.1).await;
     assert_eq!(h.node.ledger_state.read().await.tip.block_number.0, 3);
 
-    // P: a sibling of x3 (position 4), as long as the selected chain: stored only.
-    let (p_slot, p_cbor) = h
-        .honest_leader_block(Era::Conway, PV, x3.0 + 1, x3.0 + 200, 4, x2.1)
-        .await;
+    // P: a sibling of x3 (position 4), as long as the selected chain: stored
+    // only, so one whose VRF output loses the tiebreak (the lower output wins).
+    let x3_cbor = h.node.chain_db.read().await.get_block(&x3.1).unwrap();
+    let x3_vrf = vrf_output(&h, &x3_cbor.expect("x3 is stored"));
+    let mut from = x3.0 + 1;
+    let (p_slot, p_cbor) = loop {
+        let (slot, cbor) = h
+            .honest_leader_block(Era::Conway, PV, from, x3.0 + 200, 4, x2.1)
+            .await;
+        if vrf_output(&h, &cbor) > x3_vrf {
+            break (slot, cbor);
+        }
+        from = slot + 1;
+    };
     let p = h.deliver(&p_cbor).await;
     assert_eq!(
         h.ledger_tip_point().await,

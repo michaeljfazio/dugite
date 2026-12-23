@@ -30,10 +30,10 @@ fn genesis_with_pointer_fund() -> ShelleyGenesis {
             "epochLength": {EPOCH_LENGTH}, "slotLength": 1,
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62, "slotsPerKESPeriod": 129600,
-            "updateQuorum": 1,
+            "genDelegs": {{}}, "updateQuorum": 1,
             "initialFunds": {{ "{addr}": {FUND} }},
             "protocolParams": {{
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": {{ "tag": "NeutralNonce" }}, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100,
                 "keyDeposit": 2000000, "poolDeposit": 500000000,
                 "eMax": 18, "nOpt": 150, "a0": 0.3, "rho": 0.003, "tau": 0.2,

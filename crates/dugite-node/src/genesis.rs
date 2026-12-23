@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use dugite_ledger::SlotConfig;
+use dugite_primitives::hash::{Hash28, Hash32};
 use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::GenesisSlotLength;
 use dugite_primitives::transaction::Rational;
 use dugite_primitives::value::Lovelace;
 use num_bigint::{BigInt, BigUint};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use tracing::{debug, info, warn};
 
@@ -566,10 +567,96 @@ where
     }
 }
 
-/// Shelley genesis configuration (compatible with cardano-node shelley-genesis.json)
+/// Haskell `ListMap k v` (cardano-ledger 95b369053fd3, `libs/cardano-data/src/Data/ListMap.hs`
+/// L109-122): a JSON object as a list of parsed pairs. One key or value that does not parse
+/// refuses the file.
+///
+/// The order is aeson's `KM.toList`, ascending by key text, not the order in the file: the
+/// document is a `Data.Map` before `ListMap` sees it. Only an injection FILE keeps its own
+/// order (see [`read_injection_file`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListMap<K, V>(pub Vec<(K, V)>);
+
+impl<K, V> Default for ListMap<K, V> {
+    fn default() -> Self {
+        ListMap(Vec::new())
+    }
+}
+
+impl<K, V> ListMap<K, V> {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, (K, V)> {
+        self.0.iter()
+    }
+}
+
+/// `FromJSONKey`: a type a genesis object key parses into.
+pub trait GenesisKey: Sized {
+    fn from_key(key: &str) -> std::result::Result<Self, String>;
+}
+
+/// `KeyHash`: `hashFromTextAsHex`, hex of exactly the hash's length.
+impl GenesisKey for Hash28 {
+    fn from_key(key: &str) -> std::result::Result<Self, String> {
+        Hash28::from_hex(key).map_err(|e| format!("invalid key hash {key:?}: {e}"))
+    }
+}
+
+impl<'de, K: GenesisKey, V: Deserialize<'de>> Deserialize<'de> for ListMap<K, V> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        BTreeMap::<String, V>::deserialize(d)?
+            .into_iter()
+            .map(|(k, v)| Ok((K::from_key(&k).map_err(serde::de::Error::custom)?, v)))
+            .collect::<std::result::Result<_, _>>()
+            .map(ListMap)
+    }
+}
+
+/// An `initialFunds` address, as the bytes the file gives.
+///
+/// `parseAddr` (cardano-ledger 95b369053fd3, `Cardano/Ledger/Address.hs` L250-261):
+///
+/// ```haskell
+/// parseAddr t = do
+///   bytes <- either badHex return (B16.decode (Text.encodeUtf8 t))
+///   decodeAddr bytes
+///   where
+///     badHex h = fail $ "Addresses are expected in hex encoding for now: " ++ show h
+/// ```
+///
+/// Hex only, never bech32, and `decodeAddr` is the strict decoder: no byte left over, a
+/// pointer in range, and no reward account (which is not an `Addr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenesisAddress(pub Vec<u8>);
+
+impl GenesisKey for GenesisAddress {
+    fn from_key(key: &str) -> std::result::Result<Self, String> {
+        use dugite_primitives::Address;
+        let bytes = hex::decode(key).map_err(|e| {
+            format!("initialFunds: addresses are expected in hex encoding, got {key:?}: {e}")
+        })?;
+        match Address::from_bytes_at_decoder_version(&bytes, 9) {
+            Ok(Address::Reward(_)) => Err(format!(
+                "initialFunds: {key} is a reward account, not an address"
+            )),
+            Ok(_) => Ok(GenesisAddress(bytes)),
+            Err(e) => Err(format!("initialFunds: invalid address {key}: {e}")),
+        }
+    }
+}
+
+/// Shelley genesis configuration (compatible with cardano-node shelley-genesis.json).
+///
+/// Required and optional keys are those of `FromJSON ShelleyGenesis` (cardano-ledger
+/// 95b369053fd3, `Shelley/Genesis.hs` L494-513): `genDelegs` and `initialFunds` are `.:`,
+/// `staking` and `extraConfig` are `.:?`.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelleyGenesis {
+    #[serde(deserialize_with = "within::<u32, _>")]
     pub network_magic: u64,
     #[serde(deserialize_with = "deserialize_network_id")]
     pub network_id: String,
@@ -587,13 +674,10 @@ pub struct ShelleyGenesis {
     pub protocol_params: ShelleyGenesisProtocolParams,
     /// Genesis delegation keys: genesis_credential_hash → (delegate_hash, vrf_hash).
     /// Present on all networks; used for BFT overlay in early Shelley.
-    #[serde(default)]
-    pub gen_delegs: HashMap<String, GenDelegPair>,
-    /// Initial UTxO set for the Shelley era. Keys are bech32-encoded Shelley
-    /// addresses, values are lovelace amounts. Empty on mainnet/preview/preprod;
-    /// used by custom devnets.
-    #[serde(default)]
-    pub initial_funds: HashMap<String, u64>,
+    pub gen_delegs: ListMap<Hash28, GenDelegPair>,
+    /// Initial UTxO set for the Shelley era: address to lovelace. Empty on
+    /// mainnet/preview/preprod; used by custom devnets.
+    pub initial_funds: ListMap<GenesisAddress, u64>,
     /// Initial staking configuration: pool registrations and stake delegations.
     /// Absent on mainnet/preview/preprod; used by custom devnets.
     #[serde(default)]
@@ -616,11 +700,11 @@ pub struct ShelleyGenesis {
 #[serde(rename_all = "camelCase")]
 pub struct ShelleyExtraConfig {
     #[serde(default)]
-    pub initial_funds: Option<InjectionData<u64>>,
+    pub initial_funds: Option<InjectionData<GenesisAddress, u64>>,
     #[serde(default)]
-    pub stake_pools: Option<InjectionData<ShelleyGenesisPool>>,
+    pub stake_pools: Option<InjectionData<Hash28, ShelleyGenesisPool>>,
     #[serde(default)]
-    pub stake_credentials: Option<InjectionData<String>>,
+    pub stake_credentials: Option<InjectionData<Hash28, Hash28>>,
 }
 
 /// `InjectionData k v` as JSON (same file, L833-846): an object with either
@@ -629,77 +713,306 @@ pub struct ShelleyExtraConfig {
 /// hash-checked); neither is `NoInjection`; BOTH `file` and `data` is a parse
 /// error.
 #[derive(Debug, Clone, Deserialize)]
-pub struct InjectionData<V> {
+#[serde(bound(deserialize = "K: GenesisKey, V: Deserialize<'de>"))]
+pub struct InjectionData<K, V> {
     #[serde(default)]
     pub file: Option<Vec<String>>,
     #[serde(default)]
     pub hash: Option<String>,
     #[serde(default = "no_injected_data")]
-    pub data: Option<HashMap<String, V>>,
+    pub data: Option<ListMap<K, V>>,
 }
 
-fn no_injected_data<V>() -> Option<HashMap<String, V>> {
+fn no_injected_data<K, V>() -> Option<ListMap<K, V>> {
     None
 }
 
 /// A genesis delegation pair: delegate key hash and VRF key hash.
 #[derive(Debug, Clone, Deserialize)]
 pub struct GenDelegPair {
-    pub delegate: String,
-    pub vrf: String,
+    pub delegate: Hash28,
+    pub vrf: Hash32,
 }
 
-/// Initial staking configuration from Shelley genesis.
+/// Initial staking configuration from Shelley genesis. Both keys are required
+/// (`FromJSON ShelleyGenesisStaking`, `Shelley/Genesis.hs` L521-526).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ShelleyGenesisStaking {
-    /// Pool registrations: pool_id_hex → pool parameters.
-    #[serde(default)]
-    pub pools: HashMap<String, ShelleyGenesisPool>,
-    /// Stake delegations: stake_credential_hex → pool_id_hex.
-    #[serde(default)]
-    pub stake: HashMap<String, String>,
+    /// Pool registrations: pool id to pool parameters.
+    pub pools: ListMap<Hash28, ShelleyGenesisPool>,
+    /// Stake delegations: stake key hash to pool id.
+    pub stake: ListMap<Hash28, Hash28>,
 }
 
-/// A pool registration entry in Shelley genesis staking config.
+/// A pool registration entry in Shelley genesis staking config: `FromJSON
+/// (StakePoolParams era)` (cardano-ledger 95b369053fd3, `State/StakePool.hs` L589-604):
+///
+/// ```haskell
+/// -- Preserved for backward-compatibility,
+/// -- "publicKey" and "rewardAccount" are old misnomers.
+/// StakePoolParams
+///   <$> ((obj .: "poolId") <|> (obj .: "publicKey"))
+///   <*> obj .: "vrf"
+///   <*> obj .:? "blsKey" .!= SNothing
+///   <*> obj .: "pledge"
+///   <*> obj .: "cost"
+///   <*> obj .: "margin"
+///   <*> ((obj .: "accountAddress") <|> (obj .: "rewardAccount"))
+///   <*> obj .: "owners"
+///   <*> obj .: "relays"
+///   <*> obj .: "metadata"
+/// ```
+///
+/// `publicKey` is the POOL ID under its old name, not the VRF key hash. The pool is
+/// registered under the key of its map entry, not under this field (`Map.insert poolId`,
+/// `Shelley/Transition.hs` L534-540).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(try_from = "RawGenesisPool")]
 pub struct ShelleyGenesisPool {
+    pub vrf: Hash32,
+    pub pledge: u64,
     pub cost: u64,
     /// `ppMargin :: UnitInterval`
-    #[serde(deserialize_with = "de_pool_margin")]
     pub margin: AlonzoRational,
-    #[serde(default)]
-    #[allow(dead_code)] // deserialized but not used for ledger state
-    pub metadata: Option<serde_json::Value>,
-    #[serde(default)]
-    pub owners: Vec<String>,
-    pub pledge: u64,
-    /// VRF key hash (hex-encoded). Older cardano-cli emits this under
-    /// `publicKey`; cardano-cli 11.0.0.0+ emits it as `vrf`.
-    #[serde(alias = "vrf")]
-    pub public_key: String,
-    #[serde(default)]
-    #[allow(dead_code)] // deserialized but not used for ledger state
-    pub relays: Vec<serde_json::Value>,
-    /// Reward account. Older cardano-cli emits this under `rewardAccount`;
-    /// cardano-cli 11.0.0.0+ emits it under `accountAddress`.
-    #[serde(alias = "accountAddress")]
-    pub reward_account: serde_json::Value,
+    pub account_address: GenesisAccountAddress,
+    pub owners: BTreeSet<Hash28>,
+    pub relays: Vec<GenesisRelay>,
+    pub metadata: Option<GenesisPoolMetadata>,
 }
 
-/// Protocol parameters as specified in Shelley genesis
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawGenesisPool {
+    pool_id: Option<Hash28>,
+    public_key: Option<Hash28>,
+    vrf: Hash32,
+    #[serde(default)]
+    bls_key: Option<serde_json::Value>,
+    pledge: u64,
+    cost: u64,
+    #[serde(deserialize_with = "de_pool_margin")]
+    margin: AlonzoRational,
+    account_address: Option<GenesisAccountAddress>,
+    reward_account: Option<GenesisAccountAddress>,
+    owners: BTreeSet<Hash28>,
+    relays: Vec<GenesisRelay>,
+    // `Option::deserialize` makes the key required, and `null` still `None`.
+    #[serde(deserialize_with = "Option::deserialize")]
+    metadata: Option<GenesisPoolMetadata>,
+}
+
+impl TryFrom<RawGenesisPool> for ShelleyGenesisPool {
+    type Error = String;
+
+    fn try_from(raw: RawGenesisPool) -> std::result::Result<Self, String> {
+        if raw.pool_id.or(raw.public_key).is_none() {
+            return Err("genesis pool: missing field `poolId`".into());
+        }
+        if raw.bls_key.is_some() {
+            // Haskell keeps the key; the ledger state here has nowhere to put it.
+            return Err("genesis pool: `blsKey` is not supported".into());
+        }
+        let account_address = raw
+            .account_address
+            .or(raw.reward_account)
+            .ok_or("genesis pool: missing field `accountAddress`")?;
+        Ok(ShelleyGenesisPool {
+            vrf: raw.vrf,
+            pledge: raw.pledge,
+            cost: raw.cost,
+            margin: raw.margin,
+            account_address,
+            owners: raw.owners,
+            relays: raw.relays,
+            metadata: raw.metadata,
+        })
+    }
+}
+
+/// `FromJSON AccountAddress` (`Cardano/Ledger/Address.hs` L231-237): `network` and
+/// `credential`, both required.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GenesisAccountAddress {
+    #[serde(deserialize_with = "deserialize_network_id")]
+    network: String,
+    credential: GenesisCredential,
+}
+
+/// `FromJSON (Credential kr)` (`Cardano/Ledger/Credential.hs` L159-165).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+enum GenesisCredential {
+    #[serde(rename = "scriptHash", alias = "script hash")]
+    Script(Hash28),
+    #[serde(rename = "keyHash", alias = "key hash")]
+    Key(Hash28),
+}
+
+impl GenesisAccountAddress {
+    /// The 29 bytes of the reward address.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let (script_bit, hash) = match self.credential {
+            GenesisCredential::Key(h) => (0x00, h),
+            GenesisCredential::Script(h) => (0x10, h),
+        };
+        let network = u8::from(self.network == "Mainnet");
+        let mut bytes = vec![0xe0 | script_bit | network];
+        bytes.extend_from_slice(hash.as_bytes());
+        bytes
+    }
+}
+
+/// `FromJSON StakePoolRelay` (`State/StakePool.hs` L374-394).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub enum GenesisRelay {
+    #[serde(rename = "single host address")]
+    SingleHostAddr {
+        port: Option<u16>,
+        #[serde(rename = "IPv4")]
+        ipv4: Option<std::net::Ipv4Addr>,
+        #[serde(rename = "IPv6")]
+        ipv6: Option<std::net::Ipv6Addr>,
+    },
+    #[serde(rename = "single host name")]
+    SingleHostName {
+        port: Option<u16>,
+        #[serde(rename = "dnsName")]
+        dns_name: String,
+    },
+    #[serde(rename = "multi host name")]
+    MultiHostName {
+        #[serde(rename = "dnsName")]
+        dns_name: String,
+    },
+}
+
+impl GenesisRelay {
+    pub fn to_ledger(&self) -> dugite_primitives::transaction::Relay {
+        use dugite_primitives::transaction::Relay;
+        match self.clone() {
+            GenesisRelay::SingleHostAddr { port, ipv4, ipv6 } => Relay::SingleHostAddr {
+                port,
+                ipv4: ipv4.map(|ip| ip.octets()),
+                // The ledger holds the wire bytes: four little-endian `Word32`s.
+                ipv6: ipv6.map(|ip| {
+                    let mut octets = ip.octets();
+                    octets.chunks_exact_mut(4).for_each(<[u8]>::reverse);
+                    octets
+                }),
+            },
+            GenesisRelay::SingleHostName { port, dns_name } => {
+                Relay::SingleHostName { port, dns_name }
+            }
+            GenesisRelay::MultiHostName { dns_name } => Relay::MultiHostName { dns_name },
+        }
+    }
+}
+
+/// `FromJSON PoolMetadata` (`State/StakePool.hs` L345-350): the hash is hex of any length.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GenesisPoolMetadata {
+    pub url: String,
+    #[serde(deserialize_with = "de_hex")]
+    pub hash: Vec<u8>,
+}
+
+/// `parseJsonBase16` (`State/StakePool.hs` L352-357).
+fn de_hex<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Vec<u8>, D::Error> {
+    let text = String::deserialize(d)?;
+    hex::decode(&text).map_err(|e| serde::de::Error::custom(format!("invalid hex {text:?}: {e}")))
+}
+
+/// `extraEntropy`: `parseNonce` of the Shelley genesis parameters (cardano-ledger
+/// 8af7a3a915, `Shelley/Genesis.hs` L427-437), an object with `"tag": "NeutralNonce"`, or
+/// `"tag": "Nonce"` and the hash under `"contents"`. Holds the ledger's own form, where
+/// [`Hash32::ZERO`] is `NeutralNonce`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawNonce")]
+pub struct GenesisNonce(pub Hash32);
+
+#[derive(Deserialize)]
+struct RawNonce {
+    tag: String,
+    #[serde(default)]
+    contents: Option<serde_json::Value>,
+}
+
+impl TryFrom<RawNonce> for GenesisNonce {
+    type Error = String;
+
+    fn try_from(raw: RawNonce) -> std::result::Result<Self, String> {
+        match raw.tag.as_str() {
+            "NeutralNonce" => Ok(Self(Hash32::ZERO)),
+            "Nonce" => {
+                let contents = raw
+                    .contents
+                    .ok_or("protocolParams.extraEntropy: missing field `contents`")?;
+                let hash: Hash32 = serde_json::from_value(contents)
+                    .map_err(|e| format!("protocolParams.extraEntropy: {e}"))?;
+                if hash == Hash32::ZERO {
+                    // Haskell keeps this apart from `NeutralNonce`; the ledger state cannot.
+                    return Err("protocolParams.extraEntropy: an all-zero nonce is not \
+                                supported"
+                        .into());
+                }
+                Ok(Self(hash))
+            }
+            tag => Err(format!("protocolParams.extraEntropy: unknown tag `{tag}`")),
+        }
+    }
+}
+
+/// A number Haskell reads as a narrower type than the `u64` it is kept in: `Word32` for
+/// `networkMagic` (`Shelley/Genesis.hs` L309), and per `Shelley/PParams.hs` L106-118 `Word32`
+/// for `maxBlockBodySize`, `maxTxSize` and `eMax` and `Word16` for `maxBlockHeaderSize` and
+/// `nOpt`. A larger one is refused.
+fn within<'de, T, D>(d: D) -> std::result::Result<u64, D::Error>
+where
+    T: Deserialize<'de> + Into<u64>,
+    D: serde::Deserializer<'de>,
+{
+    T::deserialize(d).map(Into::into)
+}
+
+/// `Version` (cardano-ledger 8af7a3a915, `Cardano/Ledger/Binary/Version.hs` L63, L86-87):
+/// at most `MaxVersion`.
+fn de_protocol_major<'de, D>(d: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    const MAX_VERSION: u64 = 13;
+    let major = u64::deserialize(d)?;
+    if major > MAX_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "protocolVersion.major: {major} is above the highest version, {MAX_VERSION}"
+        )));
+    }
+    Ok(major)
+}
+
+/// `.:? key .!= mempty`: a missing or `null` amount is 0.
+fn null_as_zero<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
+    Ok(Option::<u64>::deserialize(d)?.unwrap_or(0))
+}
+
+/// Protocol parameters of the Shelley genesis. Required and optional keys are those of
+/// `FromJSON LegacyJSONPParams` (cardano-ledger 8af7a3a915, `Shelley/Genesis.hs` L403-425):
+/// only `minUTxOValue` and `minPoolCost` may be left out.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShelleyGenesisProtocolParams {
     pub min_fee_a: u64,
     pub min_fee_b: u64,
+    #[serde(deserialize_with = "within::<u32, _>")]
     pub max_block_body_size: u64,
+    #[serde(deserialize_with = "within::<u32, _>")]
     pub max_tx_size: u64,
+    #[serde(deserialize_with = "within::<u16, _>")]
     pub max_block_header_size: u64,
     pub key_deposit: u64,
     pub pool_deposit: u64,
+    #[serde(deserialize_with = "within::<u32, _>")]
     pub e_max: u64,
-    #[serde(alias = "nOpt")]
+    #[serde(alias = "nOpt", deserialize_with = "within::<u16, _>")]
     pub n_opt: u64,
     /// `NonNegativeInterval`
     #[serde(deserialize_with = "de_a0")]
@@ -708,23 +1021,26 @@ pub struct ShelleyGenesisProtocolParams {
     pub rho: AlonzoRational,
     #[serde(deserialize_with = "de_tau")]
     pub tau: AlonzoRational,
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub min_pool_cost: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_zero")]
     pub min_u_tx_o_value: u64,
     /// Decentralisation parameter (d). 1 = fully federated, 0 = fully decentralised.
     /// Deprecated since Babbage (always 0 in Conway).
     #[serde(
         alias = "decentralisationParam",
-        default = "zero_ratio",
         deserialize_with = "de_decentralisation_param"
     )]
     pub decentralisation_param: AlonzoRational,
+    pub extra_entropy: GenesisNonce,
     pub protocol_version: ProtocolVersion,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProtocolVersion {
+    #[serde(deserialize_with = "de_protocol_major")]
     pub major: u64,
+    #[serde(deserialize_with = "within::<u32, _>")]
     pub minor: u64,
 }
 
@@ -829,7 +1145,7 @@ impl ShelleyGenesis {
 
         let (legacy_pools, legacy_stake, had_staking) = match self.staking.take() {
             Some(s) => (s.pools, s.stake, true),
-            None => (HashMap::new(), HashMap::new(), false),
+            None => (ListMap::default(), ListMap::default(), false),
         };
         let pools = resolve_injection(
             "stakePools",
@@ -870,27 +1186,17 @@ impl ShelleyGenesis {
     /// used to seed the delegation anyway, pointing at a pool that does not
     /// exist.
     ///
-    /// Pool ids are compared as bytes (hex is case-insensitive). An entry whose
-    /// hex does not decode is left to the seeding code, which skips it.
     pub fn check_delegations_target_registered_pools(&self) -> Result<()> {
         let Some(staking) = &self.staking else {
             return Ok(());
         };
-        let registered: std::collections::HashSet<Vec<u8>> = staking
-            .pools
-            .keys()
-            .filter_map(|k| hex::decode(k).ok())
-            .collect();
-        let mut delegations: Vec<(&String, &String)> = staking.stake.iter().collect();
-        delegations.sort();
-        for (cred, pool) in delegations {
-            if let Ok(pool_bytes) = hex::decode(pool) {
-                if !registered.contains(&pool_bytes) {
-                    anyhow::bail!(
-                        "Delegation of {cred} to an unregistered stake pool {pool}: the \
-                         genesis staking delegates to a pool it does not register"
-                    );
-                }
+        let registered: BTreeSet<Hash28> = staking.pools.iter().map(|(id, _)| *id).collect();
+        for (cred, pool) in staking.stake.iter() {
+            if !registered.contains(pool) {
+                anyhow::bail!(
+                    "Delegation of {cred} to an unregistered stake pool {pool}: the \
+                     genesis staking delegates to a pool it does not register"
+                );
             }
         }
         Ok(())
@@ -994,79 +1300,39 @@ impl ShelleyGenesis {
 
     /// Convert genesis delegations to wire-format triples for N2C encoding.
     ///
-    /// Each entry is (genesis_key_hash_28, delegate_key_hash_28, vrf_hash_32)
-    /// as raw bytes. Entries that fail hex-decoding or have wrong lengths are
-    /// skipped with a warning.
+    /// Each entry is (genesis_key_hash_28, delegate_key_hash_28, vrf_hash_32) as raw bytes.
     pub fn gen_delegs_entries(&self) -> Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> {
-        let mut entries = Vec::with_capacity(self.gen_delegs.len());
-        for (genesis_hash_hex, pair) in &self.gen_delegs {
-            let genesis_hash = match hex::decode(genesis_hash_hex) {
-                Ok(b) if b.len() == 28 => b,
-                _ => {
-                    warn!(
-                        hash = %genesis_hash_hex,
-                        "Shelley genesis: skipping genDeleg with invalid genesis key hash"
-                    );
-                    continue;
-                }
-            };
-            let delegate_hash = match hex::decode(&pair.delegate) {
-                Ok(b) if b.len() == 28 => b,
-                _ => {
-                    warn!(
-                        hash = %pair.delegate,
-                        "Shelley genesis: skipping genDeleg with invalid delegate hash"
-                    );
-                    continue;
-                }
-            };
-            let vrf_hash = match hex::decode(&pair.vrf) {
-                Ok(b) if b.len() == 32 => b,
-                _ => {
-                    warn!(
-                        hash = %pair.vrf,
-                        "Shelley genesis: skipping genDeleg with invalid VRF hash"
-                    );
-                    continue;
-                }
-            };
-            entries.push((genesis_hash, delegate_hash, vrf_hash));
-        }
-        entries
+        self.gen_delegs
+            .iter()
+            .map(|(genesis, pair)| {
+                (
+                    genesis.as_bytes().to_vec(),
+                    pair.delegate.as_bytes().to_vec(),
+                    pair.vrf.as_bytes().to_vec(),
+                )
+            })
+            .collect()
     }
 
     /// Extract initial UTxO entries from Shelley genesis `initialFunds`.
     ///
-    /// Each entry maps a Shelley address (bech32 or hex-encoded) to a lovelace
-    /// amount. The resulting `GenesisUtxoEntry` can be fed to
-    /// `seed_genesis_utxos()` since the Haskell node uses the same TxId
-    /// derivation as Byron genesis: `TxId = Blake2b_256(raw_address_bytes)`,
-    /// `TxIx = 0`.
+    /// The resulting `GenesisUtxoEntry` can be fed to `seed_genesis_utxos()` since the
+    /// Haskell node uses the same TxId derivation as Byron genesis:
+    /// `TxId = Blake2b_256(raw_address_bytes)`, `TxIx = 0`.
+    ///
+    /// No zero-value skip, for the same reason as Byron's:
+    /// `Cardano/Ledger/Shelley/Genesis.hs::genesisUTxO` is an unfiltered comprehension over
+    /// `sgInitialFunds`, keying each TxIn on the address via `initialFundsPseudoTxIn`.
+    /// Omitting a zero-value entry leaves an input cardano-node has and dugite does not.
     pub fn initial_utxos(&self) -> Vec<GenesisUtxoEntry> {
-        let mut entries = Vec::with_capacity(self.initial_funds.len());
-        for (addr_str, lovelace) in &self.initial_funds {
-            // No zero-value skip, for the same reason as Byron's:
-            // `Cardano/Ledger/Shelley/Genesis.hs::genesisUTxO` is an unfiltered
-            // comprehension over `sgInitialFunds`, keying each TxIn on the
-            // address via `initialFundsPseudoTxIn`. Omitting a zero-value entry
-            // leaves an input cardano-node has and dugite does not.
-            // Try bech32 first, then hex (Haskell accepts both formats)
-            let address = if let Ok((_hrp, data)) = bech32::decode(addr_str) {
-                data
-            } else if let Ok(data) = hex::decode(addr_str) {
-                data
-            } else {
-                warn!(
-                    address = %addr_str,
-                    "Shelley genesis: skipping initialFunds entry with unparseable address"
-                );
-                continue;
-            };
-            entries.push(GenesisUtxoEntry {
-                address,
+        let entries: Vec<_> = self
+            .initial_funds
+            .iter()
+            .map(|(address, lovelace)| GenesisUtxoEntry {
+                address: address.0.clone(),
                 lovelace: *lovelace,
-            });
-        }
+            })
+            .collect();
         if !entries.is_empty() {
             let total: u64 = entries.iter().map(|e| e.lovelace).sum();
             info!(
@@ -1079,14 +1345,33 @@ impl ShelleyGenesis {
     }
 }
 
+/// Refuse two genesis files that disagree on the security parameter.
+///
+/// This is stricter than cardano-node. There the chain also has ONE k, but the check is only
+/// `k = assert (kByron == kShelley) kByron` (ouroboros-consensus 5.5.0.0,
+/// `Ouroboros/Consensus/Cardano/Node.hs` L790-791, with `kByron` L613-614 and `kShelley`
+/// L662-663), and GHC drops the assert from an optimised build: a released cardano-node
+/// starts on such files and runs on the Byron value. dugite reads the Shelley one for its
+/// rollback window, so it refuses rather than run with a different window.
+pub fn check_one_security_param(byron: &ByronGenesis, shelley: &ShelleyGenesis) -> Result<()> {
+    let (byron_k, shelley_k) = (byron.security_param(), shelley.security_param);
+    anyhow::ensure!(
+        byron_k == shelley_k,
+        "the Byron genesis protocolConsts.k is {byron_k} but the Shelley genesis securityParam \
+         is {shelley_k}: the chain has one security parameter. dugite is stricter than \
+         cardano-node here, which would run on the Byron value; make the two files agree"
+    );
+    Ok(())
+}
+
 /// `resolveInjectionSource` for one field. See [`ShelleyGenesis::resolve_extra_config`].
-fn resolve_injection<V: serde::de::DeserializeOwned + Clone>(
+fn resolve_injection<K: GenesisKey + Clone, V: serde::de::DeserializeOwned + Clone>(
     name: &str,
-    source: Option<&InjectionData<V>>,
-    legacy: HashMap<String, V>,
+    source: Option<&InjectionData<K, V>>,
+    legacy: ListMap<K, V>,
     base_dir: Option<&Path>,
     mainnet: bool,
-) -> Result<HashMap<String, V>> {
+) -> Result<ListMap<K, V>> {
     let Some(source) = source else {
         return Ok(legacy);
     };
@@ -1122,12 +1407,14 @@ fn resolve_injection<V: serde::de::DeserializeOwned + Clone>(
 /// `InjectionFromFile`: read the JSON object in `<base_dir>/<segments>`, and check the
 /// file's Blake2b-256 against the declared hash (`foldInjectionData`,
 /// `Shelley/Genesis.hs` L849-931: `InjectionHashMismatch` L857, `InjectionParseError` L864, `foldInjectionData` L874-931).
-fn read_injection_file<V: serde::de::DeserializeOwned>(
+///
+/// Haskell streams the file (`streamJsonObject`, L896-926), so its pairs keep the FILE's order.
+fn read_injection_file<K: GenesisKey, V: serde::de::DeserializeOwned>(
     name: &str,
     segments: &[String],
     expected_hash: &str,
     base_dir: Option<&Path>,
-) -> Result<HashMap<String, V>> {
+) -> Result<ListMap<K, V>> {
     let base = base_dir.with_context(|| {
         format!("extraConfig.{name}: a file source needs the genesis file's directory")
     })?;
@@ -1154,8 +1441,39 @@ fn read_injection_file<V: serde::de::DeserializeOwned>(
             path.display()
         );
     }
-    serde_json::from_slice(&bytes)
+    serde_json::from_slice::<FileOrder<K, V>>(&bytes)
+        .map(|entries| ListMap(entries.0))
         .with_context(|| format!("Parse error in injection file {}", path.display()))
+}
+
+/// The pairs of a JSON object in the order the document gives them.
+struct FileOrder<K, V>(Vec<(K, V)>);
+
+impl<'de, K: GenesisKey, V: Deserialize<'de>> Deserialize<'de> for FileOrder<K, V> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        struct Pairs<K, V>(std::marker::PhantomData<(K, V)>);
+        impl<'de, K: GenesisKey, V: Deserialize<'de>> serde::de::Visitor<'de> for Pairs<K, V> {
+            type Value = Vec<(K, V)>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, V>()? {
+                    let key = K::from_key(&key).map_err(serde::de::Error::custom)?;
+                    pairs.push((key, value));
+                }
+                Ok(pairs)
+            }
+        }
+        d.deserialize_map(Pairs(std::marker::PhantomData))
+            .map(FileOrder)
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -3464,9 +3782,9 @@ mod tests {
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 5,
+            "genDelegs": {}, "initialFunds": {}, "updateQuorum": 5,
             "protocolParams": {
-                "minFeeA": 44,
+                "extraEntropy": { "tag": "NeutralNonce" }, "decentralisationParam": 0, "minFeeA": 44,
                 "minFeeB": 155381,
                 "maxBlockBodySize": 65536,
                 "maxTxSize": 16384,
@@ -3552,8 +3870,8 @@ mod tests {
                     "systemStart": "2022-10-25T00:00:00Z", "activeSlotsCoeff": 0.05,
                     "securityParam": 10, "epochLength": 500, "slotLength": {slot_length},
                     "maxLovelaceSupply": 45000000000000000, "maxKESEvolutions": 62,
-                    "slotsPerKESPeriod": 129600, "updateQuorum": 5,
-                    "protocolParams": {{"minFeeA": 44, "minFeeB": 155381,
+                    "slotsPerKESPeriod": 129600, "genDelegs": {{}}, "initialFunds": {{}}, "updateQuorum": 5,
+                    "protocolParams": {{"extraEntropy": {{ "tag": "NeutralNonce" }}, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381,
                         "maxBlockBodySize": 65536, "maxTxSize": 16384,
                         "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                         "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
@@ -3748,9 +4066,9 @@ mod tests {
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 5,
+            "genDelegs": {}, "initialFunds": {}, "updateQuorum": 5,
             "protocolParams": {
-                "minFeeA": 44,
+                "extraEntropy": { "tag": "NeutralNonce" }, "decentralisationParam": 0, "minFeeA": 44,
                 "minFeeB": 155381,
                 "maxBlockBodySize": 65536,
                 "maxTxSize": 16384,
@@ -4003,9 +4321,9 @@ mod tests {
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 5,
+            "initialFunds": {}, "updateQuorum": 5,
             "protocolParams": {
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": { "tag": "NeutralNonce" }, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                 "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
                 "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
@@ -4024,7 +4342,7 @@ mod tests {
         }"#;
 
         let genesis: ShelleyGenesis = serde_json::from_str(json).unwrap();
-        assert_eq!(genesis.gen_delegs.len(), 2);
+        assert_eq!(genesis.gen_delegs.0.len(), 2);
 
         let entries = genesis.gen_delegs_entries();
         assert_eq!(entries.len(), 2);
@@ -4071,9 +4389,9 @@ mod tests {
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 5,
+            "genDelegs": {}, "updateQuorum": 5,
             "protocolParams": {
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": { "tag": "NeutralNonce" }, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                 "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
                 "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
@@ -4086,7 +4404,7 @@ mod tests {
         }"#;
 
         let genesis: ShelleyGenesis = serde_json::from_str(json).unwrap();
-        assert_eq!(genesis.initial_funds.len(), 2);
+        assert_eq!(genesis.initial_funds.0.len(), 2);
 
         let utxos = genesis.initial_utxos();
         assert_eq!(utxos.len(), 2);
@@ -4116,9 +4434,9 @@ mod tests {
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 5,
+            "genDelegs": {}, "initialFunds": {}, "updateQuorum": 5,
             "protocolParams": {
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": { "tag": "NeutralNonce" }, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                 "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
                 "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
@@ -4126,33 +4444,34 @@ mod tests {
             },
             "staking": {
                 "pools": {
-                    "00000000000000000000000000000001": {
+                    "00000000000000000000000000000000000000000000000000000001": {
                         "cost": 340000000,
                         "margin": 0.02,
                         "metadata": null,
-                        "owners": ["00000000000000000000000000000099"],
+                        "owners": ["00000000000000000000000000000000000000000000000000000099"],
                         "pledge": 100000000,
-                        "publicKey": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
+                        "poolId": "00000000000000000000000000000000000000000000000000000001",
+                        "vrf": "62d546a35e1be66a2b06e29558ef33f4222f1c466adbb59b52d800964d4e60ec",
                         "relays": [],
                         "rewardAccount": {
-                            "credential": { "keyHash": "00000000000000000000000000000099" },
+                            "credential": { "keyHash": "00000000000000000000000000000000000000000000000000000099" },
                             "network": "Testnet"
                         }
                     }
                 },
                 "stake": {
-                    "00000000000000000000000000000099": "00000000000000000000000000000001"
+                    "00000000000000000000000000000000000000000000000000000099": "00000000000000000000000000000000000000000000000000000001"
                 }
             }
         }"#;
 
         let genesis: ShelleyGenesis = serde_json::from_str(json).unwrap();
         let staking = genesis.staking.as_ref().unwrap();
-        assert_eq!(staking.pools.len(), 1);
-        assert_eq!(staking.stake.len(), 1);
+        assert_eq!(staking.pools.0.len(), 1);
+        assert_eq!(staking.stake.0.len(), 1);
 
         // Verify pool fields
-        let pool = staking.pools.values().next().unwrap();
+        let pool = &staking.pools.0[0].1;
         assert_eq!(pool.cost, 340000000);
         assert_eq!(pool.pledge, 100000000);
         assert_eq!(pool.owners.len(), 1);
@@ -4173,9 +4492,9 @@ mod tests {
             "maxLovelaceSupply": 45000000000000000,
             "maxKESEvolutions": 62,
             "slotsPerKESPeriod": 129600,
-            "updateQuorum": 5,
+            "genDelegs": {}, "initialFunds": {}, "updateQuorum": 5,
             "protocolParams": {
-                "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
+                "extraEntropy": { "tag": "NeutralNonce" }, "decentralisationParam": 0, "minFeeA": 44, "minFeeB": 155381, "maxBlockBodySize": 65536,
                 "maxTxSize": 16384, "maxBlockHeaderSize": 1100, "keyDeposit": 2000000,
                 "poolDeposit": 500000000, "eMax": 18, "nOpt": 150, "a0": 0.3,
                 "rho": 0.003, "tau": 0.2, "minPoolCost": 340000000,
@@ -4221,6 +4540,7 @@ mod tests {
                 rho: AlonzoRational::new(3, 1000),
                 tau: AlonzoRational::new(1, 5),
                 decentralisation_param: AlonzoRational::new(1, 2),
+                extra_entropy: GenesisNonce(Hash32::ZERO),
                 min_pool_cost: 340000000,
                 min_u_tx_o_value: 1000000,
                 protocol_version: ProtocolVersion { major: 2, minor: 0 },
@@ -4335,6 +4655,7 @@ mod tests {
                 rho: AlonzoRational::new(3, 1000),
                 tau: AlonzoRational::new(1, 5),
                 decentralisation_param: AlonzoRational::new(0, 1),
+                extra_entropy: GenesisNonce(Hash32::ZERO),
                 min_pool_cost: 340000000,
                 min_u_tx_o_value: 1000000,
                 protocol_version: ProtocolVersion { major: 8, minor: 0 },
@@ -4597,9 +4918,13 @@ mod tests {
             .collect();
         funds.sort();
         let staking = g.staking.clone().unwrap_or_default();
-        let mut pools: Vec<_> = staking.pools.keys().cloned().collect();
+        let mut pools: Vec<_> = staking.pools.iter().map(|(id, _)| id.to_hex()).collect();
         pools.sort();
-        let mut stake: Vec<_> = staking.stake.into_iter().collect();
+        let mut stake: Vec<_> = staking
+            .stake
+            .iter()
+            .map(|(cred, pool)| (cred.to_hex(), pool.to_hex()))
+            .collect();
         stake.sort();
         (funds, pools, stake)
     }
@@ -4646,7 +4971,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Legacy initialFunds non-empty AND extraConfig.initialFunds present.
         let json = with(CLI_11_7_GENESIS, |v| {
-            v["initialFunds"] = serde_json::json!({ "00".repeat(29): 1 });
+            v["initialFunds"] = serde_json::json!({ format!("60{}", "00".repeat(28)): 1 });
         });
         let e = ShelleyGenesis::load_with_hash(&write_genesis(dir.path(), &json)).unwrap_err();
         assert!(

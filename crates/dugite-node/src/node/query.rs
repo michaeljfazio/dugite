@@ -15,7 +15,6 @@ pub(crate) fn genesis_config_snapshot(
 ) -> super::n2c_query::GenesisConfigSnapshot {
     use super::n2c_query::{GenesisConfigSnapshot, ShelleyPParamsSnapshot};
     let gp = &g.protocol_params;
-    // Convert a0 from f64 to rational
     let (a0_num, a0_den) = (gp.a0.numerator(), gp.a0.denominator());
     let (rho_num, rho_den) = (gp.rho.numerator(), gp.rho.denominator());
     let (tau_num, tau_den) = (gp.tau.numerator(), gp.tau.denominator());
@@ -52,8 +51,10 @@ pub(crate) fn genesis_config_snapshot(
             rho_den,
             tau_num,
             tau_den,
-            d_num: 0,
-            d_den: 1,
+            d_num: gp.decentralisation_param.numerator(),
+            d_den: gp.decentralisation_param.denominator(),
+            extra_entropy: (gp.extra_entropy.0 != dugite_primitives::hash::Hash32::ZERO)
+                .then(|| gp.extra_entropy.0.as_ref().to_vec()),
             protocol_version_major: gp.protocol_version.major,
             protocol_version_minor: gp.protocol_version.minor,
             min_utxo_value: gp.min_u_tx_o_value,

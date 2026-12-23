@@ -47,12 +47,18 @@ fn with_the_pool(genesis: String) -> String {
     let stake = hex::encode([0x22; 28]);
     let address = format!("00{}{stake}", hex::encode([0x33; 28]));
     let vrf = hex::encode(vrf.as_bytes());
-    let body = genesis.trim_end().strip_suffix('}').expect("an object");
+    // The harness has an empty `initialFunds`; a second one would be refused.
+    let without_funds = genesis.replacen(r#""initialFunds": {},"#, "", 1);
+    assert_ne!(without_funds, genesis, "the harness genesis has changed");
+    let body = without_funds
+        .trim_end()
+        .strip_suffix('}')
+        .expect("an object");
     format!(
         r#"{body}, "initialFunds": {{ "{address}": 10000000000000 }},
         "staking": {{ "stake": {{ "{stake}": "{pool}" }}, "pools": {{ "{pool}": {{
           "cost": 0, "margin": 0, "metadata": null, "owners": [], "pledge": 0,
-          "publicKey": "{vrf}", "relays": [],
+          "publicKey": "{pool}", "vrf": "{vrf}", "relays": [],
           "rewardAccount": {{ "credential": {{ "keyHash": "{stake}" }}, "network": "Testnet" }}
         }} }} }} }}"#
     )
