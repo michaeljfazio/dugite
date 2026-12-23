@@ -183,11 +183,20 @@ impl N2CClient {
     /// Sends `MsgAcquire` (tag 8) with VolatileTip target on the
     /// LocalStateQuery channel and waits for `MsgAcquired` (tag 1).
     pub async fn acquire(&mut self) -> Result<(), NetworkError> {
-        // MsgAcquire VolatileTip = [8] (just the tag, no target payload)
+        self.acquire_tip(8).await // MsgAcquire VolatileTip
+    }
+
+    /// Acquire the ledger state at the last block that the node cannot roll back.
+    pub async fn acquire_immutable_tip(&mut self) -> Result<(), NetworkError> {
+        self.acquire_tip(10).await // MsgAcquire ImmutableTip
+    }
+
+    async fn acquire_tip(&mut self, message: u32) -> Result<(), NetworkError> {
+        // `[tag]`: neither target has a payload.
         let mut buf = Vec::new();
         let mut enc = minicbor::Encoder::new(&mut buf);
         enc.array(1).map_err(cbor_err)?;
-        enc.u32(8).map_err(cbor_err)?; // MsgAcquire VolatileTip
+        enc.u32(message).map_err(cbor_err)?;
         self.send_query(buf).await?;
 
         let resp = self.recv_query().await?;
@@ -458,7 +467,9 @@ impl N2CClient {
         enc.array(2).map_err(cbor_err)?;
         enc.u32(15).map_err(cbor_err)?; // GetUTxOByTxIn
                                         // tag(258) Set<TxIn> where TxIn = [tx_hash, output_index]
-        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        if self.sets_have_a_tag().await? {
+            enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        }
         enc.array(inputs.len() as u64).map_err(cbor_err)?;
         for (tx_hash, index) in inputs {
             enc.array(2).map_err(cbor_err)?;
@@ -481,7 +492,9 @@ impl N2CClient {
         let mut enc = minicbor::Encoder::new(&mut inner);
         enc.array(2).map_err(cbor_err)?;
         enc.u32(6).map_err(cbor_err)?; // GetUTxOByAddress
-        enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        if self.sets_have_a_tag().await? {
+            enc.tag(minicbor::data::Tag::new(258)).map_err(cbor_err)?;
+        }
         enc.array(addresses.len() as u64).map_err(cbor_err)?;
         for address in addresses {
             enc.bytes(address).map_err(cbor_err)?;
@@ -1186,6 +1199,12 @@ impl N2CClient {
             .map_err(|_| protocol_err(format!("the node reported era index {era}")))?;
         self.block_query_era = Some(era);
         Ok(era)
+    }
+
+    /// Whether a `Set` in a query has the tag 258. Before Conway (protocol version 9) the ledger's
+    /// decoder refuses it.
+    async fn sets_have_a_tag(&mut self) -> Result<bool, NetworkError> {
+        Ok(self.current_block_query_era().await? >= 6)
     }
 
     /// The node's current era for the other protocols. `GetCurrentEra` is a LocalStateQuery query,

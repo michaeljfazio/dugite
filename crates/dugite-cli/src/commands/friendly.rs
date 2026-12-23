@@ -97,7 +97,7 @@ pub fn encode_yaml(value: &Value) -> String {
     json_yaml(&json_value(value))
 }
 
-fn json_value(value: &Value) -> Json {
+pub(super) fn json_value(value: &Value) -> Json {
     match value {
         Value::Null => Json::Null,
         Value::Bool(b) => Json::Bool(*b),
