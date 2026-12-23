@@ -3396,6 +3396,7 @@ impl ConnectionLifecycleManager {
         let clean_end = CleanEnd::default();
         self.clean_ends.insert(addr, clean_end.clone());
         let candidate_chains = self.candidate_chains.clone();
+        let peer_manager = self.peer_manager_for_servers.clone();
         let chain_db = self.chain_db.clone();
         let ledger_view = self.ledger_view.clone();
         let ledger_tip_rx = self.ledger_tip_slot_tx.subscribe();
@@ -3435,6 +3436,7 @@ impl ConnectionLifecycleManager {
                         }
                         chains.entry(addr).or_default();
                     }
+                    let trustable = peer_manager.read().await.is_trustable_local_root(&addr);
                     let end = super::sync::chainsync_client_task(
                         &mut channel,
                         addr,
@@ -3455,6 +3457,7 @@ impl ConnectionLifecycleManager {
                         lop_params,
                         historicity_cutoff_secs,
                         csj,
+                        trustable,
                     )
                     .await;
                     // Before the drain, which can last until the peer's next
@@ -3466,7 +3469,7 @@ impl ConnectionLifecycleManager {
                         &mut channel,
                         addr,
                         end.outstanding,
-                        end.awaiting_since,
+                        end.limit,
                     )
                     .await?;
                     anyhow::Ok(end.result)
@@ -8475,6 +8478,240 @@ pub(crate) mod tests {
                 _egress_rx: egress_rx,
             },
         )
+    }
+
+    /// The server of a streaming ChainSync client, played by the test. Its chain
+    /// is ours, 20 blocks, and `ahead` more, so that the client has `ahead`
+    /// requests in flight, at least one.
+    struct PlayedServer {
+        lc: ConnectionLifecycleManager,
+        /// The client's task.
+        client: tokio::task::JoinHandle<ClientProtocolOutcome>,
+        to_client: mpsc::Sender<tokio_util::bytes::Bytes>,
+        from_client: mpsc::Receiver<(u16, dugite_network::Direction, tokio_util::bytes::Bytes)>,
+        ahead: u64,
+        _db_dir: tempfile::TempDir,
+    }
+
+    const PLAYED: &str = "10.0.0.17:3001";
+    const OUR_TIP: u64 = 20;
+
+    impl PlayedServer {
+        async fn start(ahead: u64, trustable: bool, pending: usize) -> Self {
+            use dugite_network::protocol::chainsync::ChainSyncMessage;
+            use dugite_primitives::hash::Hash32;
+            use dugite_primitives::time::{BlockNo, SlotNo};
+            let addr: SocketAddr = PLAYED.parse().unwrap();
+            let (mut lc, _) = ConnectionLifecycleManager::new_for_test_with_failure_rx();
+            lc.security_param = 40;
+            let db_dir = tempfile::tempdir().unwrap();
+            let mut db = dugite_storage::ChainDB::open(db_dir.path()).unwrap();
+            let mut prev = Hash32::ZERO;
+            for n in 1..=OUR_TIP {
+                let hash = fork_test_hash(0, n);
+                db.add_block(hash, SlotNo(n), BlockNo(n), prev, vec![0])
+                    .unwrap();
+                prev = hash;
+            }
+            *lc.chain_db.write().await = db;
+            lc.peer_manager_for_servers
+                .write()
+                .await
+                .add_local_root_group(super::super::networking::LocalRootGroupInfo {
+                    name: "roots".into(),
+                    addrs: vec![addr],
+                    hot_valency: 1,
+                    warm_valency: 1,
+                    diffusion_mode: None,
+                    behind_firewall: false,
+                    trustable,
+                });
+            let (egress_tx, from_client) = mpsc::channel(64);
+            let (to_client, ingress_rx) = mpsc::channel(64);
+            let channel = dugite_network::MuxChannel::new(
+                2,
+                dugite_network::Direction::InitiatorDir,
+                egress_tx,
+                ingress_rx,
+                1 << 20,
+                Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            );
+            let client = spawn_chainsync(&mut lc, addr, channel, CancellationToken::new());
+            let mut server = Self {
+                lc,
+                client,
+                to_client,
+                from_client,
+                ahead,
+                _db_dir: db_dir,
+            };
+            let find = server.next().await;
+            assert!(matches!(find, ChainSyncMessage::MsgFindIntersect(_)));
+            server
+                .send(ChainSyncMessage::MsgIntersectFound {
+                    point: Self::our_tip(),
+                    tip_slot: OUR_TIP + ahead,
+                    tip_hash: [9; 32],
+                    tip_block_number: OUR_TIP + ahead,
+                })
+                .await;
+            server.expect_requests(1).await;
+            if pending > 0 {
+                let mut chains = server.lc.candidate_chains.write().await;
+                let state = chains.get_mut(&addr).expect("a candidate");
+                state
+                    .pending_headers
+                    .extend((0..pending as u64).map(|n| PendingHeader {
+                        slot: OUR_TIP,
+                        hash: *fork_test_hash(7, n).as_bytes(),
+                        header_cbor: vec![],
+                        body_size: None,
+                        prev_hash: None,
+                    }));
+            }
+            server
+        }
+
+        fn our_tip() -> dugite_network::codec::Point {
+            dugite_network::codec::Point::Specific(OUR_TIP, *fork_test_hash(0, OUR_TIP).as_bytes())
+        }
+
+        async fn next(&mut self) -> dugite_network::protocol::chainsync::ChainSyncMessage {
+            let sent = tokio::time::timeout(Duration::from_secs(5), self.from_client.recv());
+            let (_, _, bytes) = sent.await.expect("a message").expect("the client runs");
+            dugite_network::protocol::chainsync::decode_message(&bytes).unwrap()
+        }
+
+        async fn expect_requests(&mut self, n: u64) {
+            use dugite_network::protocol::chainsync::ChainSyncMessage;
+            for _ in 0..n {
+                assert!(matches!(
+                    self.next().await,
+                    ChainSyncMessage::MsgRequestNext
+                ));
+            }
+        }
+
+        async fn send(&self, msg: dugite_network::protocol::chainsync::ChainSyncMessage) {
+            let bytes = dugite_network::protocol::chainsync::encode_message(&msg);
+            self.to_client.send(bytes.into()).await.unwrap();
+        }
+
+        /// Answer one request: a rollback to our tip.
+        async fn answer(&self) {
+            self.send(
+                dugite_network::protocol::chainsync::ChainSyncMessage::MsgRollBackward {
+                    point: Self::our_tip(),
+                    tip_slot: OUR_TIP + self.ahead,
+                    tip_hash: [9; 32],
+                    tip_block_number: OUR_TIP + self.ahead,
+                },
+            )
+            .await;
+        }
+
+        async fn at_tip(&self) {
+            self.send(dugite_network::protocol::chainsync::ChainSyncMessage::MsgAwaitReply)
+                .await;
+        }
+
+        /// Seconds until the client fails, which closes the connection, if it does
+        /// within `limit`.
+        async fn fails_within(&mut self, limit: u64) -> Option<u64> {
+            let start = tokio::time::Instant::now();
+            let end = tokio::time::timeout(Duration::from_secs(limit), &mut self.client).await;
+            let end = end.ok()?.expect("the client did not panic");
+            assert!(matches!(end, ClientProtocolOutcome::Failed(_)), "{end:?}");
+            Some(start.elapsed().as_secs())
+        }
+    }
+
+    /// `StNext StCanAwait`: the server has 10 s for each message, counted from
+    /// its last one when more requests are in flight, also if it is trustable.
+    #[tokio::test(start_paused = true)]
+    async fn a_streaming_server_has_ten_seconds_for_its_next_message() {
+        for trustable in [false, true] {
+            // Before its first answer.
+            let mut server = PlayedServer::start(3, trustable, 0).await;
+            assert_eq!(server.fails_within(3600).await, Some(10));
+            // With three requests in flight.
+            let mut server = PlayedServer::start(3, trustable, 0).await;
+            server.answer().await;
+            server.expect_requests(3).await;
+            for _ in 0..3 {
+                assert_eq!(server.fails_within(9).await, None);
+                server.answer().await;
+            }
+            assert_eq!(server.fails_within(3600).await, Some(10));
+        }
+    }
+
+    /// `StNext StMustReply`: a server at its tip has 601-911 s for its next
+    /// block, and a trustable one has no limit. After the block the 10 s hold
+    /// again.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_at_its_tip_has_ten_to_fifteen_minutes_for_a_block() {
+        let mut limits = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let mut server = PlayedServer::start(1, false, 0).await;
+            server.at_tip().await;
+            let after = server.fails_within(3600).await.expect("a limit");
+            assert!((601..=911).contains(&after), "{after} s");
+            limits.insert(after);
+        }
+        assert!(limits.len() > 1, "drawn each time");
+
+        for (trustable, wait) in [(false, 600), (true, 50_000)] {
+            let mut server = PlayedServer::start(1, trustable, 0).await;
+            server.at_tip().await;
+            assert_eq!(server.fails_within(wait).await, None);
+            server.answer().await;
+            server.expect_requests(1).await;
+            assert_eq!(server.fails_within(3600).await, Some(10));
+        }
+    }
+
+    /// Haskell's codec has no `MsgAwaitReply` in `StMustReply`. A server that
+    /// could repeat it would never run out of time.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_may_say_only_once_that_it_is_at_its_tip() {
+        let mut server = PlayedServer::start(1, false, 0).await;
+        server.at_tip().await;
+        assert_eq!(server.fails_within(500).await, None);
+        server.at_tip().await;
+        assert_eq!(server.fails_within(3600).await, Some(0));
+    }
+
+    /// Our own slowness is not the server's: its time starts when we wait for
+    /// it, and what it sent while we were busy is in time.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_we_are_busy_does_not_count_against_the_server() {
+        let mut server = PlayedServer::start(2, false, 0).await;
+        let chains = server.lc.candidate_chains.clone();
+        let busy = chains.write().await;
+        server.answer().await;
+        assert_eq!(server.fails_within(60).await, None);
+        drop(busy);
+        server.expect_requests(2).await;
+        assert_eq!(server.fails_within(9).await, None);
+
+        // Both answers come while the first is handled.
+        let busy = chains.write().await;
+        server.answer().await;
+        server.answer().await;
+        assert_eq!(server.fails_within(1000).await, None);
+        drop(busy);
+        assert_eq!(server.fails_within(3600).await, Some(10));
+    }
+
+    /// While our own backlog keeps us from asking, the server owes us nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_we_ask_nothing_has_no_limit() {
+        let backlog = super::super::sync::PENDING_HEADERS_PAUSE;
+        let mut server = PlayedServer::start(5, false, backlog).await;
+        server.answer().await;
+        assert_eq!(server.fails_within(30).await, None);
+        assert!(server.from_client.try_recv().is_err(), "nothing asked");
     }
 
     /// Haskell's offsets for a chain of `len` blocks above an Origin anchor,

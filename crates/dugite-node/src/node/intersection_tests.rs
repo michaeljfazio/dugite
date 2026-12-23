@@ -810,10 +810,14 @@ async fn a_node_that_no_peer_shares_a_chain_with_says_so() {
 
     assert!(us.goes_on().await, "both peers are still being asked");
 
-    // The last peer has our chain.
+    // The last peer has our chain. That is enough, though others still have not.
     peer.answer(&offer, 100).await;
     peer.requested().await;
-    for minutes in [10, 11, 20] {
+    for minutes in [10, 12, 14, 16, 18, 20] {
+        let mut other = us.follow_at("192.0.2.19:3001".parse().unwrap());
+        let offer = other.offer().await;
+        assert_eq!(other.answer(&offer, 30).await, None);
+        assert_eq!(us.ended().await, Ok(ChainSyncClientResult::ForkTooDeep));
         us.lc
             .notice_if_no_peer_shares_our_chain(after(minutes))
             .await;
