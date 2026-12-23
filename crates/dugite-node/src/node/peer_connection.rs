@@ -1673,6 +1673,21 @@ impl PeerConnection {
         self.in_our_use = true;
     }
 
+    /// Our governor gives this connection up, and the peer goes on using it.
+    pub fn release_from_use(&mut self) {
+        self.in_our_use = false;
+    }
+
+    /// Whether our governor has this connection.
+    pub fn is_in_our_use(&self) -> bool {
+        self.in_our_use
+    }
+
+    /// Whether the peer runs a mini-protocol on this connection.
+    pub fn is_used_by_peer(&self) -> bool {
+        self.remote_use.borrow().running > 0
+    }
+
     /// Whether neither side uses this connection, and the peer has not for
     /// `idle_timeout`.
     pub fn unused_for(&self, idle_timeout: Duration) -> bool {
