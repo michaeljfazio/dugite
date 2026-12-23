@@ -71,6 +71,20 @@ See the published documentation page for setup, usage, and verification:
 
 Design spec: `docs/superpowers/specs/2026-05-16-local-testnet-design.md`
 
+## Fork-depth round (`fork-depth-round.sh`)
+
+Rolls two followers (dugite-relay and cardano-arbiter) back exactly N blocks,
+without sudo: the producers are kept apart by topology, stopped with SIGSTOP and
+joined by SIGHUP. Run it at k and at k+1:
+
+```sh
+./fork-depth-round.sh --depth 40   # both followers switch and log a rollback of 40
+./fork-depth-round.sh --depth 41   # both refuse the longer chain
+```
+
+It runs `setup.sh` itself. Exit 0 pass, 1 fail, 3 nothing measured. Logs go to
+`evidence-archive/fork-depth/`.
+
 ## Genesis round (`run-genesis.sh`)
 
 This round runs one oracle only, the cardano-node 11.2.4 release copy in
