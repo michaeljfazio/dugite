@@ -194,6 +194,29 @@ is not the hash of the datum: with a datum in the detailed schema, `--script-dat
 a Plutus script address with such a hash as its datum hash **cannot be spent**, with the old datum
 bytes neither, because no datum has that hash.
 
+**Script hashes that dugite-cli printed before this release can be wrong.** Compute them again with
+`dugite-cli hash script`, which now agrees with cardano-cli, before you send anything to an address or
+policy made from one:
+
+- a Plutus script file with **two** CBOR byte strings around the program, as older cardano-cli
+  versions wrote it, got another hash than the script has on chain (`hash script`, and every
+  `--*-script-file` that makes a credential). An output at an address with the old hash cannot be
+  spent with that script.
+- a native script with a list of **24 or more** scripts got the hash of another encoding than
+  cardano-cli's (also in `transaction policyid`).
+
+**Reference scripts and script witnesses of dugite-cli up to this release, v2.8.0 included, are wrong
+for a Plutus script file with one CBOR byte string around the program**, as compilers write it.
+`--tx-out-reference-script-file` and `--tx-in-script-file` took that byte string off. For the
+`cborHex` `450101002499` the output held `0101002499`, and now holds `450101002499`, as with
+cardano-cli. Such a reference script does not have the hash of the script, so no input can use it. The
+ledger refuses a transaction with it (`MalformedReferenceScripts`, or `MalformedScriptWitnesses` for a
+witness): if you kept one that dugite-cli built, signed or not, build it again. Files with two byte
+strings gave the right bytes here.
+
+A script file must now be a complete text envelope (`type`, `description`, `cborHex`) or a native
+script as JSON. `hash script` and `--tx-in-script-file` refuse a Plutus script that does not decode.
+
 ### v2.4.3
 
 **Drop-in.** `SNAPSHOT_VERSION` is unchanged at **31**. No re-sync, no

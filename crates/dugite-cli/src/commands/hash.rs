@@ -13,6 +13,7 @@
 //!
 //! `#1008`/`#1006` CLI surface-parity backlog.
 
+use super::script_file::Script;
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
 use dugite_primitives::hash::blake2b_256;
@@ -49,7 +50,7 @@ enum HashSubcommand {
     },
     /// Compute the hash of a script (to then pass it to other commands)
     Script {
-        /// Filepath of the script (native-script JSON or a Plutus text envelope)
+        /// Filepath of the script (native-script JSON or a text envelope)
         #[arg(long)]
         script_file: PathBuf,
         #[arg(long)]
@@ -110,58 +111,6 @@ pub(crate) fn fetch_url_bytes(url: &str) -> Result<Vec<u8>> {
     })
 }
 
-/// Compute the canonical Plutus/native script hash for `--script-file`.
-///
-/// Detects the file shape purely from the JSON `type` field:
-///   - `"PlutusScriptV1"`/`"PlutusScriptV2"`/`"PlutusScriptV3"` → a
-///     cardano-cli text envelope. `cborHex` is hex-decoded AS-IS (no
-///     re-wrapping/unwrapping) and hashed as `blake2b_224(tag || bytes)`.
-///     cardano-api's `serialiseToCBOR` for a Plutus script is a deliberate
-///     identity over the already-CBOR-bstr-wrapped flat bytes, so `cborHex`
-///     IS the exact hash input after the tag byte (oracle-verified against
-///     `cardano-ledger-core/.../Plutus/Language.hs` + empirically against a
-///     real mainnet script hash AND the vendored plutus-examples fixture;
-///     see `hash_cli.rs`). Do NOT strip a CBOR byte-string header here —
-///     that produces a DIFFERENT (wrong) hash.
-///   - anything else → a native (multisig/timelock) script JSON, the same
-///     shape `transaction policyid` accepts. Re-encoded via
-///     `encode_native_script` and hashed as `blake2b_224(0x00 || cbor)`.
-pub(crate) fn hash_script_file(path: &std::path::Path) -> Result<dugite_primitives::hash::Hash28> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("failed to read '{}': {e}", path.display()))?;
-    let json: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("'{}' is not valid JSON: {e}", path.display()))?;
-
-    let type_str = json.get("type").and_then(|v| v.as_str());
-    let plutus_tag = match type_str {
-        Some("PlutusScriptV1") => Some(1u8),
-        Some("PlutusScriptV2") => Some(2u8),
-        Some("PlutusScriptV3") => Some(3u8),
-        _ => None,
-    };
-
-    if let Some(tag) = plutus_tag {
-        let cbor_hex = json
-            .get("cborHex")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Plutus script envelope missing 'cborHex' field"))?;
-        let raw = hex::decode(cbor_hex.trim())
-            .map_err(|e| anyhow::anyhow!("invalid 'cborHex' hex: {e}"))?;
-        let mut tagged = Vec::with_capacity(1 + raw.len());
-        tagged.push(tag);
-        tagged.extend_from_slice(&raw);
-        return Ok(dugite_primitives::hash::blake2b_224(&tagged));
-    }
-
-    // Native script JSON — same parser `transaction policyid` uses.
-    let native_script = crate::commands::transaction::parse_json_native_script(&json)?;
-    let script_cbor = dugite_serialization::encode::encode_native_script(&native_script);
-    let mut tagged = Vec::with_capacity(1 + script_cbor.len());
-    tagged.push(0x00);
-    tagged.extend_from_slice(&script_cbor);
-    Ok(dugite_primitives::hash::blake2b_224(&tagged))
-}
-
 impl HashCmd {
     pub fn run(self) -> Result<()> {
         match self.command {
@@ -216,7 +165,7 @@ impl HashCmd {
                 script_file,
                 out_file,
             } => {
-                let hash = hash_script_file(&script_file)?;
+                let hash = Script::read_checked(&script_file)?.hash();
                 let hex_str = hash.to_hex();
                 match out_file {
                     Some(p) => std::fs::write(&p, &hex_str)

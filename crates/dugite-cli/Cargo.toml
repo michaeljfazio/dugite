@@ -23,6 +23,7 @@ path = "src/bin/capture_ratification_fixture.rs"
 dugite-primitives = { workspace = true }
 dugite-crypto = { workspace = true }
 dugite-serialization = { workspace = true }
+dugite-uplc = { workspace = true }
 dugite-network = { workspace = true }
 dugite-consensus = { workspace = true }
 clap = { workspace = true }

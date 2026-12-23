@@ -1457,6 +1457,7 @@ dependencies = [
  "dugite-network",
  "dugite-primitives",
  "dugite-serialization",
+ "dugite-uplc",
  "hex",
  "minicbor 0.26.5",
  "num-bigint",

@@ -48,7 +48,7 @@ transaction build-raw` work unchanged.
 | `--read-only-tx-in-reference` | Reference input visible to Plutus scripts but not consumed (CIP-31), format `tx_hash#index` (can be repeated) |
 | `--tx-out-inline-datum-value` | Inline datum (CIP-32) of the `--tx-out` before it, as JSON without a schema: `42` is a number, `{"int": 42}` is a map |
 | `--tx-out-inline-datum-file` | File with the inline datum of the `--tx-out` before it, in the detailed JSON schema: `{"int": 42}` |
-| `--tx-out-reference-script-file` | Reference script (CIP-33) of the `--tx-out` before it |
+| `--tx-out-reference-script-file` | Reference script (CIP-33), native or Plutus, of the `--tx-out` before it |
 | `--vote-file` | Vote file to include (Conway governance, can be repeated) |
 | `--proposal-file` | Governance proposal file to include (Conway governance, can be repeated) |
 | `--calculate-plutus-script-cost` | Evaluate Plutus script execution costs and write the result to a JSON file. Requires `--socket-path` to evaluate against live ledger state |
@@ -304,11 +304,24 @@ dugite-cli transaction assemble \
 
 ## Policy ID
 
-Compute the policy ID (Blake2b-224 hash) of a native script:
+Compute the policy ID (Blake2b-224 hash) of a native script or a Plutus script:
 
 ```bash
 dugite-cli transaction policyid --script-file policy.script
 ```
+
+## Script Files
+
+Every option that takes a script file reads the same files as cardano-cli:
+
+- a native script as JSON, or a text envelope of type `SimpleScript`;
+- a text envelope of type `PlutusScriptV1`, `PlutusScriptV2` or `PlutusScriptV3`. The program may be
+  wrapped in one or in two CBOR byte strings; both files give the same script and the same hash.
+
+`hash script`, `transaction policyid` and `--tx-in-script-file` refuse a Plutus script that does not
+decode. As in cardano-cli, `--tx-out-reference-script-file` and `--stake-script-file` do not look
+inside: a reference script or a script credential made from a broken file can lock funds for good, so
+check the file with `hash script` first. `--tx-in-script-file` takes only Plutus scripts.
 
 ## Hash Script Data
 

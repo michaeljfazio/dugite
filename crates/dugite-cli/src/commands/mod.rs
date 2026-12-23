@@ -20,6 +20,7 @@ pub mod ping;
 pub(crate) mod pool_args;
 pub mod query;
 mod script_data;
+mod script_file;
 pub(crate) mod secret_file;
 pub mod stake_address;
 pub(crate) mod stake_address_info;

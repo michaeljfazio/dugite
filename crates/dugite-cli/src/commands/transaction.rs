@@ -1,3 +1,4 @@
+use super::script_file::Script;
 use super::tx_outs::{self, Datum};
 use super::{key_file, script_data};
 use anyhow::{bail, Result};
@@ -7,7 +8,7 @@ use dugite_primitives::transaction::{ExUnits, PlutusData};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use super::tx_metadata;
+use super::tx_metadata::{self, Json};
 
 /// Multi-asset token map: `(policy_id_bytes, asset_name_bytes) → quantity`.
 ///
@@ -325,8 +326,8 @@ pub(crate) struct ParsedTxOutput {
     pub(crate) tokens: Vec<(String, String, u64)>,
     /// Inline datum CBOR bytes (CIP-32), set via --tx-out-inline-datum-value/file
     pub(crate) inline_datum_cbor: Option<Vec<u8>>,
-    /// Reference script (CIP-33): (PlutusVersion, raw_script_bytes)
-    pub(crate) script_ref: Option<(PlutusVersion, Vec<u8>)>,
+    /// Reference script (CIP-33)
+    pub(crate) script_ref: Option<Script>,
 }
 
 /// Parse a tx output string into address, lovelace, and optional native tokens.
@@ -741,22 +742,11 @@ fn build_tx_body_cbor(
                 enc.bytes(datum_cbor)?;
             }
 
-            // Key 3: script_ref — #6.24([script_type, script_bytes])
-            if let Some((ref version, ref script_bytes)) = output.script_ref {
+            // Key 3: script_ref — #6.24([script_type, script])
+            if let Some(ref script) = output.script_ref {
                 enc.u32(3)?;
-                let script_type: u64 = match version {
-                    PlutusVersion::V1 => 1,
-                    PlutusVersion::V2 => 2,
-                    PlutusVersion::V3 => 3,
-                };
-                // Build the inner [type, bytes] CBOR, then wrap in tag(24)(bytes)
-                let mut inner = Vec::new();
-                let mut senc = minicbor::Encoder::new(&mut inner);
-                senc.array(2)?;
-                senc.u64(script_type)?;
-                senc.bytes(script_bytes)?;
                 enc.tag(minicbor::data::Tag::new(24))?;
-                enc.bytes(&inner)?;
+                enc.bytes(&script.reference_cbor())?;
             }
         } else if output.tokens.is_empty() {
             // Simple output: [address, amount]
@@ -946,24 +936,21 @@ fn parse_mint_args(mint_args: &[String]) -> Result<Vec<MintEntry>> {
 /// - "after" / "InvalidBefore": valid after slot
 /// - "before" / "InvalidHereafter": valid before slot
 ///
-/// `pub(crate)` so `commands::hash::hash_script_file` (`hash script`, #1008)
-/// can share this exact parser with `transaction policyid` — both compute
-/// the identical `blake2b_224(0x00 || cbor)` native-script hash and must
-/// never drift into two copies that disagree.
+/// Called by `script_file`, the one reader of script files.
 pub(crate) fn parse_json_native_script(
-    json: &serde_json::Value,
+    json: &Json,
 ) -> Result<dugite_primitives::transaction::NativeScript> {
     use dugite_primitives::transaction::NativeScript;
 
-    let script_type = json["type"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Native script missing 'type' field"))?;
+    let Some(Json::String(script_type)) = field(json, "type") else {
+        bail!("Native script missing 'type' field");
+    };
 
-    match script_type {
+    match script_type.as_str() {
         "sig" | "ScriptPubkey" => {
-            let key_hash_hex = json["keyHash"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("sig script missing 'keyHash'"))?;
+            let Some(Json::String(key_hash_hex)) = field(json, "keyHash") else {
+                bail!("sig script missing 'keyHash'");
+            };
             let key_hash_bytes = hex::decode(key_hash_hex)
                 .map_err(|e| anyhow::anyhow!("Invalid keyHash hex: {e}"))?;
             if key_hash_bytes.len() != 28 {
@@ -983,24 +970,24 @@ pub(crate) fn parse_json_native_script(
             Ok(NativeScript::ScriptAny(scripts))
         }
         "atLeast" | "ScriptNOfK" => {
-            let required = json["required"]
-                .as_i64()
-                .ok_or_else(|| anyhow::anyhow!("atLeast script missing 'required'"))?;
+            let required = integer_field::<i64>(json, "required")?;
             let scripts = parse_json_script_list(json)?;
+            if required > scripts.len() as i64 {
+                bail!(
+                    "atLeast script requires {required} of {} scripts",
+                    scripts.len()
+                );
+            }
             Ok(NativeScript::ScriptNOfK(required, scripts))
         }
         "after" | "InvalidBefore" => {
-            let slot = json["slot"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("after script missing 'slot'"))?;
+            let slot = integer_field::<u64>(json, "slot")?;
             Ok(NativeScript::InvalidBefore(
                 dugite_primitives::time::SlotNo(slot),
             ))
         }
         "before" | "InvalidHereafter" => {
-            let slot = json["slot"]
-                .as_u64()
-                .ok_or_else(|| anyhow::anyhow!("before script missing 'slot'"))?;
+            let slot = integer_field::<u64>(json, "slot")?;
             Ok(NativeScript::InvalidHereafter(
                 dugite_primitives::time::SlotNo(slot),
             ))
@@ -1010,15 +997,31 @@ pub(crate) fn parse_json_native_script(
 }
 
 fn parse_json_script_list(
-    json: &serde_json::Value,
+    json: &Json,
 ) -> Result<Vec<dugite_primitives::transaction::NativeScript>> {
-    let scripts_arr = json["scripts"]
-        .as_array()
-        .ok_or_else(|| anyhow::anyhow!("Script missing 'scripts' array"))?;
+    let Some(Json::Array(scripts_arr)) = field(json, "scripts") else {
+        bail!("Script missing 'scripts' array");
+    };
     scripts_arr
         .iter()
         .map(parse_json_native_script)
         .collect::<Result<Vec<_>>>()
+}
+
+fn field<'a>(json: &'a Json, name: &str) -> Option<&'a Json> {
+    match json {
+        Json::Object(fields) => fields.get(name),
+        _ => None,
+    }
+}
+
+/// An integer in any notation: `5`, `5.0` and `0.5e1` are the same number.
+fn integer_field<T: TryFrom<num_bigint::BigInt>>(json: &Json, name: &str) -> Result<T> {
+    let Some(Json::Number(literal)) = field(json, name) else {
+        bail!("Native script without a number '{name}'");
+    };
+    T::try_from(script_data::integer(literal)?)
+        .map_err(|_| anyhow::anyhow!("'{name}' is out of range: {literal}"))
 }
 
 // ─── Plutus script witness support ─────────────────────────────────────────
@@ -1029,6 +1032,17 @@ pub(crate) enum PlutusVersion {
     V1,
     V2,
     V3,
+}
+
+impl PlutusVersion {
+    /// The tag that stands for the language in a script hash and in a reference script.
+    pub(crate) fn tag(self) -> u8 {
+        match self {
+            Self::V1 => 1,
+            Self::V2 => 2,
+            Self::V3 => 3,
+        }
+    }
 }
 
 /// All the information needed to build the Plutus witness for one script input.
@@ -1049,80 +1063,6 @@ pub(crate) struct ScriptWitness {
     /// the body's input `Set` (ascending, duplicates dropped), not its
     /// command-line position.
     pub(crate) redeemer_index: u32,
-}
-
-/// Load a Plutus script from a cardano-cli text-envelope file.
-///
-/// The envelope `type` field must start with "PlutusScriptV1", "PlutusScriptV2",
-/// or "PlutusScriptV3".  The `cborHex` field is the double-CBOR encoding used
-/// by cardano-cli: the outer CBOR wraps a byte-string whose content is the
-/// flat-encoded script bytes.  We strip the outer CBOR byte-string wrapper and
-/// return the inner bytes together with the version.
-pub(crate) fn load_plutus_script(path: &PathBuf) -> Result<(PlutusVersion, Vec<u8>)> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| anyhow::anyhow!("Cannot read script file '{}': {e}", path.display()))?;
-    let env: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| anyhow::anyhow!("Invalid JSON in script file '{}': {e}", path.display()))?;
-
-    let type_str = env["type"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing 'type' field in '{}'", path.display()))?;
-
-    let version = if type_str.starts_with("PlutusScriptV1") {
-        PlutusVersion::V1
-    } else if type_str.starts_with("PlutusScriptV2") {
-        PlutusVersion::V2
-    } else if type_str.starts_with("PlutusScriptV3") {
-        PlutusVersion::V3
-    } else {
-        bail!(
-            "Unsupported script type '{}' in '{}'. \
-             Expected PlutusScriptV1, PlutusScriptV2, or PlutusScriptV3.",
-            type_str,
-            path.display()
-        );
-    };
-
-    let cbor_hex = env["cborHex"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("Missing 'cborHex' in '{}'", path.display()))?;
-    let outer_cbor = hex::decode(cbor_hex)
-        .map_err(|e| anyhow::anyhow!("Invalid hex in 'cborHex' of '{}': {e}", path.display()))?;
-
-    // cardano-cli wraps the flat script in a CBOR byte-string (#6.XX(bytes(...))).
-    // We may have:
-    //   - Just bytes(N): the flat bytes directly
-    //   - tag(N) bytes(N): tagged flat bytes (some versions wrap with a short tag)
-    // Unwrap one level of CBOR to get the raw script bytes.
-    let script_bytes = cbor_unwrap_bytes(&outer_cbor).unwrap_or(outer_cbor);
-
-    Ok((version, script_bytes))
-}
-
-/// Strip a CBOR byte-string (or tag + byte-string) wrapper from `data` and
-/// return the contained bytes.  Returns `None` if the outermost item is not
-/// a byte-string or a single-tag wrapping a byte-string.
-fn cbor_unwrap_bytes(data: &[u8]) -> Option<Vec<u8>> {
-    let mut dec = minicbor::Decoder::new(data);
-    // Try to consume an optional CBOR tag (major type 6) without advancing the
-    // position if the next item is not a tag.  We save the position first so
-    // we can reset if `tag()` fails or if the item after the tag is not bytes.
-    let pos_before = dec.position();
-
-    let has_tag = matches!(dec.datatype(), Ok(minicbor::data::Type::Tag));
-    if has_tag {
-        // Consume the tag and fall through to the byte-string read below.
-        let _ = dec.tag();
-    } else {
-        // No tag — reset in case `datatype()` moved the cursor (it shouldn't,
-        // but be defensive).
-        dec.set_position(pos_before);
-    }
-
-    if let Ok(b) = dec.bytes() {
-        return Some(b.to_vec());
-    }
-    None
 }
 
 /// Parse a `--tx-in-execution-units` string like `"1000000,500000000"`.
@@ -1915,7 +1855,7 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
             output.script_ref = out
                 .reference_script_file
                 .as_ref()
-                .map(load_plutus_script)
+                .map(|path| Script::read(path))
                 .transpose()?;
             Ok(output)
         })
@@ -1974,7 +1914,13 @@ async fn cmd_build(args: BuildArgs) -> Result<()> {
 
     let mut script_witnesses: Vec<ScriptWitness> = Vec::with_capacity(script_witness_count);
     for i in 0..script_witness_count {
-        let (version, script_bytes) = load_plutus_script(&tx_in_script_file[i])?;
+        let script_file = &tx_in_script_file[i];
+        let Script::Plutus(version, script_bytes) = Script::read_checked(script_file)? else {
+            bail!(
+                "--tx-in-script-file takes a Plutus script, '{}' has a native one",
+                script_file.display()
+            );
+        };
 
         let datum_cbor = if i < tx_in_datum_file.len() {
             script_data::from_json_file(&tx_in_datum_file[i])?
@@ -2892,18 +2838,7 @@ impl TransactionCmd {
                 Ok(())
             }
             TxSubcommand::Policyid { script_file } => {
-                let content = std::fs::read_to_string(&script_file)?;
-                let json: serde_json::Value = serde_json::from_str(&content)?;
-
-                let native_script = parse_json_native_script(&json)?;
-                let script_cbor =
-                    dugite_serialization::encode::encode_native_script(&native_script);
-                // Script hash = blake2b_224(prefix_tag || cbor_bytes)
-                // Native script prefix tag = 0x00 (PlutusV1=0x01, V2=0x02, V3=0x03)
-                let mut hash_input = vec![0x00];
-                hash_input.extend_from_slice(&script_cbor);
-                let hash = dugite_primitives::hash::blake2b_224(&hash_input);
-                println!("{}", hash.to_hex());
+                println!("{}", Script::read_checked(&script_file)?.hash().to_hex());
                 Ok(())
             }
             TxSubcommand::HashScriptData {
@@ -3267,13 +3202,19 @@ mod tests {
         assert!(parse_mint_args(&args).is_err());
     }
 
+    fn parse_native(
+        json: &serde_json::Value,
+    ) -> Result<dugite_primitives::transaction::NativeScript> {
+        parse_json_native_script(&tx_metadata::parse_json(&json.to_string()).unwrap())
+    }
+
     #[test]
     fn test_parse_json_native_script_sig() {
         let json = serde_json::json!({
             "type": "sig",
             "keyHash": "e09d36c79dec9bd1b3d9e152247701cd0bb860b5ebfd1de8ece6f3d3"
         });
-        let script = parse_json_native_script(&json).unwrap();
+        let script = parse_native(&json).unwrap();
         match script {
             dugite_primitives::transaction::NativeScript::ScriptPubkey(hash) => {
                 let expected =
@@ -3294,7 +3235,7 @@ mod tests {
                 { "type": "after", "slot": 1000 }
             ]
         });
-        let script = parse_json_native_script(&json).unwrap();
+        let script = parse_native(&json).unwrap();
         match &script {
             dugite_primitives::transaction::NativeScript::ScriptAll(scripts) => {
                 assert_eq!(scripts.len(), 2);
@@ -3306,7 +3247,7 @@ mod tests {
     #[test]
     fn test_parse_json_native_script_time_locks() {
         let json = serde_json::json!({ "type": "after", "slot": 500 });
-        let script = parse_json_native_script(&json).unwrap();
+        let script = parse_native(&json).unwrap();
         assert_eq!(
             script,
             dugite_primitives::transaction::NativeScript::InvalidBefore(
@@ -3315,7 +3256,7 @@ mod tests {
         );
 
         let json = serde_json::json!({ "type": "before", "slot": 999 });
-        let script = parse_json_native_script(&json).unwrap();
+        let script = parse_native(&json).unwrap();
         assert_eq!(
             script,
             dugite_primitives::transaction::NativeScript::InvalidHereafter(
@@ -3335,7 +3276,7 @@ mod tests {
                 { "type": "sig", "keyHash": "c".repeat(56) }
             ]
         });
-        let script = parse_json_native_script(&json).unwrap();
+        let script = parse_native(&json).unwrap();
         match &script {
             dugite_primitives::transaction::NativeScript::ScriptNOfK(n, scripts) => {
                 assert_eq!(*n, 2);
@@ -3348,10 +3289,10 @@ mod tests {
     #[test]
     fn test_parse_json_native_script_invalid() {
         let json = serde_json::json!({ "type": "unknown" });
-        assert!(parse_json_native_script(&json).is_err());
+        assert!(parse_native(&json).is_err());
 
         let json = serde_json::json!({ "no_type": true });
-        assert!(parse_json_native_script(&json).is_err());
+        assert!(parse_native(&json).is_err());
     }
 
     #[test]
@@ -3361,7 +3302,7 @@ mod tests {
             "type": "sig",
             "keyHash": "e09d36c79dec9bd1b3d9e152247701cd0bb860b5ebfd1de8ece6f3d3"
         });
-        let script = parse_json_native_script(&json).unwrap();
+        let script = parse_native(&json).unwrap();
         let cbor = dugite_serialization::encode::encode_native_script(&script);
 
         // The CBOR should be: [0, h'e09d36c79dec9bd1b3d9e152247701cd0bb860b5ebfd1de8ece6f3d3']
@@ -4193,26 +4134,6 @@ mod tests {
         assert!(parse_execution_units("abc,def").is_err());
     }
 
-    // ── CBOR byte unwrapping tests ────────────────────────────────────────────
-
-    #[test]
-    fn test_cbor_unwrap_bytes_plain() {
-        // Encode bytes(b"hello") and check we get "hello" back
-        let mut buf = Vec::new();
-        minicbor::Encoder::new(&mut buf).bytes(b"hello").unwrap();
-        let result = cbor_unwrap_bytes(&buf).unwrap();
-        assert_eq!(result, b"hello");
-    }
-
-    #[test]
-    fn test_cbor_unwrap_bytes_not_bytes() {
-        // A CBOR uint is not a byte string
-        let mut buf = Vec::new();
-        minicbor::Encoder::new(&mut buf).u32(42).unwrap();
-        // Should fall through to None because it's not bytes
-        assert!(cbor_unwrap_bytes(&buf).is_none());
-    }
-
     // ── Script data hash computation tests ──────────────────────────────────
 
     fn test_cost_models() -> dugite_primitives::transaction::CostModels {
@@ -4788,7 +4709,7 @@ mod tests {
             lovelace: 5_000_000,
             tokens: vec![],
             inline_datum_cbor: None,
-            script_ref: Some((PlutusVersion::V2, script_bytes.clone())),
+            script_ref: Some(Script::Plutus(PlutusVersion::V2, script_bytes.clone())),
         }];
         let cbor = build_tx_body_cbor(
             &inputs,
@@ -4927,7 +4848,7 @@ mod tests {
             lovelace: 10_000_000,
             tokens: vec![],
             inline_datum_cbor: Some(datum_cbor),
-            script_ref: Some((PlutusVersion::V3, vec![0xff; 16])),
+            script_ref: Some(Script::Plutus(PlutusVersion::V3, vec![0xff; 16])),
         }];
         let cbor = build_tx_body_cbor(
             &inputs,
@@ -4993,19 +4914,6 @@ mod tests {
     fn test_parse_execution_units_empty_steps() {
         // Trailing comma with empty steps must fail
         assert!(parse_execution_units("1000000,").is_err());
-    }
-
-    // ── cbor_unwrap_bytes: tagged bytestring ─────────────────────────────────
-
-    #[test]
-    fn test_cbor_unwrap_bytes_tagged_bytestring() {
-        // tag(24) + bytestring — cbor_unwrap_bytes should strip the tag
-        let mut buf = Vec::new();
-        let mut enc = minicbor::Encoder::new(&mut buf);
-        enc.tag(minicbor::data::Tag::new(24)).unwrap();
-        enc.bytes(&[0x01, 0x02]).unwrap();
-        let result = cbor_unwrap_bytes(&buf).unwrap();
-        assert_eq!(result, vec![0x01, 0x02]);
     }
 
     // ── parse_tx_input: boundary cases ──────────────────────────────────────
