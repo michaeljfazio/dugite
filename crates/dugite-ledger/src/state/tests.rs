@@ -21035,6 +21035,71 @@ fn a_rollback_inside_the_pulsing_window_restores_nes_ru() {
     }
 }
 
+/// One block that crosses the epoch boundary and lies past the new epoch's mark (4k/f)
+/// ends one pulser and starts the next. A rollback to it rebuilds the state from the
+/// deltas, with the new epoch's frozen terms, and the chain goes on as it did.
+///
+/// The ledger rules allow such a block. An unmodified cardano-node neither forges one nor
+/// takes one from a peer, as it is past the forecast range of its parent; one that is in the
+/// ChainDB is applied. The test proves that going forward and rolling back agree with each
+/// other, not that they match cardano-node: that freezes the new pulser from the state before
+/// the boundary (the known gap at `EpochSubState::rupd_pulser_started`).
+#[test]
+fn a_rollback_to_a_block_that_crosses_the_boundary_and_the_mark_restores_its_pulser() {
+    // Epoch 0 has its pulser from slot 45 on. 150 is slot 50 of epoch 1, 250 of epoch 2.
+    let slots = [10u64, 45, 150, 155, 160, 250];
+    let outcome = |state: &LedgerState| {
+        (
+            state.epochs.rupd_pulser_started,
+            state.epochs.rupd_monetary,
+            state.epochs.rupd_pulses,
+            nes_ru_of(state),
+            state.epochs.treasury,
+            state.epochs.reserves,
+        )
+    };
+    let mut state = ledger_with_a_pulser_to_run();
+    let mut seq: Option<crate::ledger_seq::LedgerSeq> = None;
+    let mut forward = Vec::new();
+    let mut prev = Hash32::ZERO;
+    for (i, slot) in slots.iter().enumerate() {
+        let b = make_test_block(*slot, i as u64 + 1, prev, vec![]);
+        prev = *b.hash();
+        let d = state
+            .apply_block_with_delta(&b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        match seq.as_mut() {
+            Some(seq) => seq.push(d),
+            None => {
+                seq = Some(crate::ledger_seq::LedgerSeq::with_defaults(
+                    state.clone_without_utxos(),
+                    1000,
+                ))
+            }
+        }
+        forward.push((b, state.epoch, outcome(&state)));
+    }
+    let (old, new) = (&forward[1], &forward[2]);
+    assert_eq!((old.1, new.1), (EpochNo(0), EpochNo(1)), "control");
+    assert!(old.2 .0 && new.2 .0, "control: a pulser before and after");
+    assert_ne!(old.2 .1, new.2 .1, "control: not the same terms");
+
+    let mut seq = seq.unwrap();
+    let target = Point::Specific(new.0.slot(), *new.0.hash());
+    state
+        .rollback_via_seq(&mut seq, &target)
+        .expect("the target is in the window");
+    assert_eq!(state.tip.point, target);
+    assert_eq!(outcome(&state), new.2);
+    for (b, _, want) in &forward[3..] {
+        let d = state
+            .apply_block_with_delta(b, BlockValidationMode::ApplyOnly)
+            .unwrap();
+        seq.push(d);
+        assert_eq!(&outcome(&state), want, "slot {}", b.slot().0);
+    }
+}
+
 /// The arm of `nesRu` and the pulses taken, after each block.
 fn arms_through(slots: &[u64]) -> (LedgerState, Vec<Block>, Vec<(&'static str, u64)>) {
     let mut state = ledger_with_a_pulser_to_run();

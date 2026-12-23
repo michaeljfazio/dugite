@@ -393,14 +393,20 @@ pub struct EpochSubState {
     /// `start_after` makes Haskell start a pulser frozen over PRE-rotation
     /// `bprev`/`ssStakeGo`/`ssFee`, and apply it at the following boundary.
     ///
-    /// dugite would instead compute at that boundary from POST-rotation state —
-    /// different inputs, different update. A bool cannot represent "a pulser
-    /// exists, frozen over the previous epoch's environment"; only the real
-    /// `Pulsing(RewardSnapShot, Pulser)` can.
+    /// dugite freezes that pulser from POST-rotation state (`apply.rs`, after the
+    /// boundary) — different inputs, different pots at the following boundary. Only
+    /// a freeze taken from the state before the boundary would match.
     ///
-    /// Reachable on an outage longer than one stabilisation window that spans a
-    /// boundary — 320+ slots on the devnet, i.e. within chaos-round territory.
-    /// NOT fixed by this field, and recorded here rather than left silent.
+    /// Such a block's parent lies more than 4k/f slots back. The ledger rules allow
+    /// it, and cardano-node's chain selection does too: it ticks the parent's state
+    /// to the block's slot, however far that is (`applyChainTickLedgerResult`,
+    /// ouroboros-consensus 5.5.0.0 `Ledger/Extended.hs` L226-262). What keeps one off
+    /// a network of unmodified nodes is the forecast range of 3k/f, in two other
+    /// places: the forge makes no block (`getLedgerView`, `NodeKernel/Forge.hs`
+    /// L327-353), and ChainSync does not hand over the header
+    /// (`projectLedgerView`, `ChainSync/Client.hs` L1867-1885). An outage alone does
+    /// not make one. A block that gets into the store another way is applied by
+    /// both nodes, and the pots then differ. NOT fixed by this field.
     pub rupd_pulser_started: bool,
 
     /// The monetary half of `startStep`, FROZEN at the 4k/f mark (Phase 1a).
