@@ -74,9 +74,7 @@ use dugite_primitives::value::Lovelace;
 /// captured state.
 ///
 /// `#[allow(dead_code)]` covers fields not yet consumed by call-site
-/// migration. The fields are foundational for both the in-flight
-/// `Node::view` adoption (issue #651 P2) and the eager-validation
-/// integration in #652 P1.
+/// migration (issue #651 P2).
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct LedgerView {
@@ -113,10 +111,7 @@ pub struct LedgerView {
     /// Reward accounts: credential -> accumulated rewards.
     /// `imbl::HashMap` so `from_state` is O(1) structural clone — no iterate+collect.
     pub reward_accounts: ImblHashMap<Hash32, Lovelace>,
-    /// Epoch snapshots (mark / set / go). Used by reward calculations and
-    /// by the eager-validation forecast path (issue #652) for the active
-    /// stake distribution at a header's slot — the *set* snapshot is the
-    /// one observed in-epoch.
+    /// Epoch snapshots (mark / set / go). Used by reward calculations.
     pub snapshots: Arc<dugite_ledger::state::EpochSnapshots>,
     /// Governance state (Conway+). Arc-shared.
     pub governance: Arc<dugite_ledger::state::GovernanceState>,
@@ -141,9 +136,7 @@ pub struct LedgerView {
 
     // ── Op-cert counters (snapshot of body-apply authoritative view) ──────
     /// Per-pool op-cert counter snapshot, captured from the live
-    /// `OuroborosPraos.opcert_counters` at view-publish time. Eager
-    /// per-peer validation (#652 Phase 1) does NOT mutate this — only
-    /// the body-apply path does. Per-peer state evolves locally.
+    /// `LedgerState` at view-publish time.
     pub opcert_counters: Arc<HashMap<Hash28, u64>>,
 
     // ── Stability / consensus-window constants ────────────────────────────
@@ -217,52 +210,6 @@ impl LedgerView {
     #[allow(dead_code)] // wired by call-site migration follow-ups
     pub fn tip_slot(&self) -> u64 {
         self.last_applied_slot.map(|s| s.0).unwrap_or(0)
-    }
-
-    /// Epoch containing `slot`. Mirrors `LedgerState::epoch_of_slot` exactly —
-    /// the view captures the same three era-history fields, so header-side
-    /// epoch arithmetic agrees with the apply path bit for bit.
-    pub fn epoch_of_slot(&self, slot: u64) -> u64 {
-        let byron_slots = self
-            .byron_epoch_length
-            .saturating_mul(self.shelley_transition_epoch);
-        if slot < byron_slots {
-            slot.checked_div(self.byron_epoch_length).unwrap_or(0)
-        } else {
-            let shelley_slots = slot - byron_slots;
-            self.shelley_transition_epoch
-                .saturating_add(shelley_slots / self.epoch_length)
-        }
-    }
-
-    /// The stake snapshot that governs leader election for `header_epoch`.
-    ///
-    /// Haskell (`references/era-rules/shelley-core.md` §NEWEPOCH step 4):
-    /// `pd' = ssStakeMarkPoolDistr (esSnapshots es)` — computed from the
-    /// **pre-EPOCH** snapshots, so the distribution active in epoch `E` is the
-    /// snapshot captured at the start of epoch `E-1`. After SNAP rotates, that
-    /// same snapshot is `ssStakeSet`.
-    ///
-    /// Every `StakeSnapshot` records the epoch it was captured in, so the
-    /// selection is a direct lookup rather than positional guesswork: pick the
-    /// snapshot with `epoch == header_epoch - 1`. While the ledger is still in
-    /// epoch `E` and ChainSync is streaming epoch `E+1` headers (the normal
-    /// catch-up window), that snapshot is `mark`, not `set`.
-    ///
-    /// Returns `None` when no captured snapshot describes that epoch — the
-    /// caller must then SKIP eager validation and defer to the authoritative
-    /// body-apply path, never reject.
-    pub fn snapshot_for_epoch(
-        &self,
-        header_epoch: u64,
-    ) -> Option<&dugite_ledger::state::StakeSnapshot> {
-        let want = header_epoch.checked_sub(1)?;
-        // The shared selector decides WHICH snapshot (mark for the epoch after
-        // the view's, else set). The epoch tag and non-empty guards below only
-        // turn a stale or unpopulated view into a skip.
-        self.snapshots
-            .issuer_snapshot(self.epoch.0, header_epoch)
-            .filter(|s| s.epoch.0 == want && !s.pool_stake.is_empty())
     }
 }
 

@@ -1531,9 +1531,8 @@ pub struct Node {
     /// contention surface.
     pub(crate) ledger_view: Arc<arc_swap::ArcSwap<ledger_view::LedgerView>>,
     /// Watch channel publishing the ledger tip slot after every successful
-    /// apply (issue #654 — wake-on-tip-advance back-pressure for eager
-    /// per-peer header validation). Senders are the apply paths; receivers
-    /// are per-peer chainsync tasks parking on forecast-horizon exhaustion.
+    /// apply (issue #654). Senders are the apply paths; receivers are the
+    /// ChainSync clients.
     /// Payload is `tip.point.slot()` flattened to `u64` (origin → 0).
     pub(crate) ledger_tip_slot_tx: tokio::sync::watch::Sender<u64>,
     /// Tests only: this node's volatile retention window, in place of
@@ -5179,17 +5178,9 @@ impl Node {
         // Reseed the consensus engine's opcert counters from the post-replay
         // ledger state.
         //
-        // Block validation does NOT read the engine's map: the live, fork-replay
-        // and stored-block header checks all judge a header against the parent
-        // state's counters (`ls.consensus.opcert_counters`, Haskell's
-        // `csCounters`; see `validate_header_with_chain_counters`). The engine's
-        // map is only the baseline the eager per-peer header path seeds its
-        // counters from (`seed_peer_counter_from_global`), and that path would
-        // otherwise start from the startup snapshot's values: a pool that rotated
-        // its opcert during the replayed range would look over-incremented (the
-        // preprod block 718744 case, got=31 last_seen=29), which the eager layer
-        // defers rather than rejects, but needlessly. So take the per-pool max of
-        // (engine value, ledger post-replay value).
+        // No header check reads the engine's map: each judges a header against the counters
+        // of the state at its parent (Haskell's `csCounters`). It is kept in step, by the
+        // per-pool max, so that it says nothing older than the ledger.
         {
             let ls = self.ledger_state.read().await;
             let ledger_counters = &ls.consensus.opcert_counters;
@@ -6592,15 +6583,8 @@ impl Node {
                 .map(|cs| cs.ledger_can_reach_origin_flag())
                 .unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false))),
             self.ingestion_paused.clone(),
-            self.ledger_view.clone(),
             self.ledger_tip_slot_tx.clone(),
-            // Issue #654 P1.b — read-only seed Praos engine for the
-            // per-peer eager-validation path. `Node.consensus` is mutated
-            // by the body-apply path only; per-peer state isolation is
-            // enforced by `validate_header_full_with_counters`'s
-            // clone-and-swap. Snapshot via Arc::new + clone — the seed
-            // does not need to track Node.consensus.update_tip() because
-            // validate_header_full uses its parameters, not `self.tip`.
+            // Only its parameters are read, so it need not follow `self.consensus`.
             Arc::new(self.consensus.clone()),
             self.header_shadow.clone(),
             self.byron_epoch_length,
