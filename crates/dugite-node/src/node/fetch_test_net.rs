@@ -183,6 +183,7 @@ async fn dial(
     );
     pm.inner.add_peer(addr, PeerSource::Ledger);
     lc.register_warm_connection(addr, dialled.unwrap(), 1.0, pm)
+        .await
         .unwrap();
     lc.promote_to_hot(addr, pm).await.unwrap();
     (addr, conn)

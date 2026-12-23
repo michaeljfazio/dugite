@@ -14,7 +14,7 @@ use super::connection_lifecycle::tests::{
     rollbacks_counted, set_active_slots_and_csj, take_fetched_blocks,
     use_up_the_deactivate_timeout,
 };
-use super::connection_lifecycle::{ConnectionLifecycleManager, PeerFailureKind};
+use super::connection_lifecycle::{ConnectionLifecycleManager, LifecycleError, PeerFailureKind};
 use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::PeerConnection;
 use dugite_network::codec::Point;
@@ -180,6 +180,7 @@ impl Us {
                 self.pm.inner.add_peer(listen, PeerSource::Ledger);
                 self.lc
                     .register_warm_connection(listen, dialled, 1.0, &mut self.pm)
+                    .await
                     .unwrap();
                 (listen, accepted)
             }
@@ -206,6 +207,17 @@ impl Us {
             .unwrap();
         assert_eq!(self.lc.connection_count(), before, "the same addresses");
         theirs
+    }
+
+    /// A dial of ours has completed.
+    async fn register_dial(
+        &mut self,
+        addr: SocketAddr,
+        conn: PeerConnection,
+    ) -> Result<(), LifecycleError> {
+        self.lc
+            .register_warm_connection(addr, conn, 1.0, &mut self.pm)
+            .await
     }
 
     /// The client of a removed connection is cancelled with it, and ends by itself a
@@ -1135,6 +1147,7 @@ async fn the_direction_of_a_peer_is_that_of_its_connections() {
                     let ((_, ours), (_, theirs)) = Us::connect().await;
                     us.lc
                         .register_warm_connection(addr, ours, 1.0, &mut us.pm)
+                        .await
                         .unwrap();
                     theirs
                 }
@@ -1347,6 +1360,7 @@ async fn a_dial_that_completes_late_starts_no_second_client() {
         let ((_, ours), (_, mut other)) = Us::connect().await;
         us.lc
             .register_warm_connection(addr, ours, 1.0, &mut us.pm)
+            .await
             .unwrap();
         us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
         assert_eq!(us.lc.connection_count(), 2);
@@ -1485,6 +1499,106 @@ async fn a_peer_that_connects_again_from_the_same_port_starts_as_warm() {
             );
         }
     }
+}
+
+/// We dial a peer from our listening port, and hold a connection with the same
+/// addresses. The kernel has one connection for one pair of addresses, so the one
+/// we hold has died: the peer is on the new one, as when it dials us.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dial_takes_the_place_of_a_dead_connection_with_the_same_addresses() {
+    for opened in [Opened::ByUs, Opened::ByThem] {
+        for hot in [false, true] {
+            let case = format!("opened by us: {}, hot: {hot}", opened == Opened::ByUs);
+            let mut us = Us::new();
+            let (addr, mut old) = us.warm_peer(opened).await;
+            if hot {
+                let mut remote = us.promote(addr, old).await;
+                assert_eq!(remote.stream_from_our_tip(0).await, 1);
+                old = remote.conn;
+            }
+            let dead = us.lc.connection_numbers(addr);
+            old.shutdown().await;
+            let ((_, mut ours), (_, mut theirs)) = Us::connect().await;
+            ours.local_addr = old.addr;
+            us.register_dial(addr, ours).await.expect(&case);
+
+            assert_eq!(us.lc.connection_count(), 1, "{case}");
+            assert_ne!(us.lc.connection_numbers(addr), dead, "{case}");
+            assert_eq!(us.state(addr), PeerState::Warm, "{case}");
+            assert_eq!(us.failures_of(addr), 1, "the death of the old one: {case}");
+            assert!(!has_candidate(&us.lc, addr).await, "{case}");
+            us.sweep().await;
+            assert_eq!(directions(&us), (1, 0), "{case}");
+            assert!(theirs.is_alive(), "{case}");
+            us.lc.promote_to_hot(addr, &mut us.pm).await.unwrap();
+            let mut chainsync = theirs.chainsync_server_channel.take().unwrap();
+            let find = decode_message(&recv(&mut chainsync).await).unwrap();
+            assert!(
+                matches!(find, ChainSyncMessage::MsgFindIntersect(_)),
+                "{case}"
+            );
+        }
+    }
+}
+
+/// A connection that ended while it waited to be registered takes no one's place: the
+/// one we hold with the same addresses is newer, and alive.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_ended_before_its_registration_is_dropped() {
+    for held in [Opened::ByUs, Opened::ByThem] {
+        for stale in [Opened::ByUs, Opened::ByThem] {
+            let ours = |o| o == Opened::ByUs;
+            let case = format!("ours: held {}, stale {}", ours(held), ours(stale));
+            let mut us = Us::new();
+            let (addr, remote) = us.warm_peer(held).await;
+            let numbers = us.lc.connection_numbers(addr);
+            let ((_, mut ended), (_, mut theirs)) = Us::connect().await;
+            (ended.local_addr, ended.addr) = (remote.addr, addr);
+            theirs.shutdown().await;
+            tokio::time::timeout(Duration::from_secs(5), ended.mux_ended().cancelled())
+                .await
+                .expect(&case);
+
+            let registered = match stale {
+                Opened::ByUs => us.register_dial(addr, ended).await,
+                Opened::ByThem => {
+                    us.lc
+                        .register_inbound_connection(addr, ended, 1.0, &mut us.pm)
+                        .await
+                }
+            };
+            assert!(
+                matches!(registered, Err(LifecycleError::AlreadyClosed(a)) if a == addr),
+                "{case}: {registered:?}"
+            );
+            assert_eq!(us.lc.connection_numbers(addr), numbers, "{case}");
+            assert!(remote.is_alive(), "{case}");
+            assert_eq!(us.state(addr), PeerState::Warm, "{case}");
+            assert_eq!(us.failures_of(addr), 0, "{case}");
+        }
+    }
+}
+
+/// The death of the old connection is the peer's sixth failure in a row, which has it
+/// forgotten. The new connection makes it known again, but not as a root, which would
+/// never be forgotten.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_forgotten_as_we_dial_it_again_does_not_become_a_root() {
+    let mut us = Us::new();
+    let (addr, mut old) = us.warm_peer(Opened::ByUs).await;
+    us.pm.inner.get_peer_mut(&addr).unwrap().failure_count = 5;
+    old.shutdown().await;
+    let ((_, mut ours), _theirs) = Us::connect().await;
+    ours.local_addr = old.addr;
+    us.register_dial(addr, ours).await.unwrap();
+    assert_eq!(
+        us.failures_of(addr),
+        0,
+        "control: forgotten and known again"
+    );
+    assert_eq!(us.state(addr), PeerState::Warm);
+    let source = us.pm.inner.get_peer(&addr).unwrap().source;
+    assert_eq!(source, PeerSource::PeerSharing);
 }
 
 /// With a second connection to the peer, which lives on, it is no failure.
@@ -1677,6 +1791,7 @@ async fn a_dugite_node_far_behind_us_keeps_its_connection() {
     us.pm.inner.add_peer(addr, PeerSource::Ledger);
     us.lc
         .register_warm_connection(addr, dialled, 1.0, &mut us.pm)
+        .await
         .unwrap();
     them.lc
         .register_inbound_connection(peer, accepted, 1.0, &mut them.pm)

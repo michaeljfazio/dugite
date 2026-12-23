@@ -7621,7 +7621,7 @@ impl Node {
                                 let mut pm = peer_manager.write().await;
                                 match lifecycle.register_warm_connection(
                                     addr, conn, rtt_ms, &mut pm,
-                                ) {
+                                ).await {
                                     Ok(()) => {
                                         // Promote straight to hot (matching
                                         // Haskell's established→active path).
@@ -7646,6 +7646,11 @@ impl Node {
                                     // immediately re-eligible once the clamp lifts.
                                     Err(LifecycleError::TrustedOnlyClamp(_)) => {
                                         debug!(%addr, "background connect raced the trusted-only clamp; discarding");
+                                    }
+                                    Err(LifecycleError::AlreadyClosed(_)) => {
+                                        debug!(%addr, "background connect ended before its registration");
+                                        charge_failed_connect(Some(&*lifecycle), &mut pm, &addr);
+                                        self.update_peer_metrics(&pm);
                                     }
                                     Err(e) => {
                                         warn!(%addr, "register_warm_connection failed: {e}");

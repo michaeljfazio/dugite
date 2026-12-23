@@ -1802,6 +1802,8 @@ pub enum LifecycleError {
     /// `requiresBootstrapPeers`). Benign: the peer becomes eligible again
     /// once the node reaches CaughtUp.
     TrustedOnlyClamp(SocketAddr),
+    /// The connection ended while it waited to be registered.
+    AlreadyClosed(SocketAddr),
 }
 
 impl std::fmt::Display for LifecycleError {
@@ -1814,6 +1816,9 @@ impl std::fmt::Display for LifecycleError {
                 f,
                 "trusted-only clamp refused {addr} (genesis sync below CaughtUp)"
             ),
+            Self::AlreadyClosed(addr) => {
+                write!(f, "the connection to {addr} ended before it was registered")
+            }
         }
     }
 }
@@ -2105,16 +2110,7 @@ impl ConnectionLifecycleManager {
             local: conn.local_addr,
             remote: addr,
         };
-        // Simultaneous-open guard: an inbound with the same ConnectionId
-        // could have raced our connect. Inbound wins (Haskell `Overwritten`),
-        // so we yield and drop the outbound here — its bearer closes on drop.
-        if self.connections.contains_key(&cid) {
-            info!(
-                %cid,
-                "simultaneous open: inbound already registered, dropping outbound"
-            );
-            return Err(LifecycleError::AlreadyConnected(addr));
-        }
+        self.settle_dead_one(cid, peer_manager).await;
         if !self.has_any_to(addr) {
             peer_manager.peer_connected(&addr, ConnectionDirection::Outbound);
         }
@@ -2220,7 +2216,7 @@ impl ConnectionLifecycleManager {
 
     /// Register a peer that connected successfully in a background task as warm.
     ///
-    /// This is the fast, synchronous post-connect step: starts the KeepAlive
+    /// This is the fast post-connect step: starts the KeepAlive
     /// warm protocol on the ready connection and updates the peer manager.
     /// It must be called from the main run loop after receiving an `Ok` result
     /// from a [`Self::spawn_connect`] task.
@@ -2231,13 +2227,21 @@ impl ConnectionLifecycleManager {
     /// was registered in the meantime (e.g., from a concurrent inbound connect).
     /// The caller should silently discard the duplicate `PeerConnection` in that
     /// case — it will be dropped and the mux will close gracefully.
-    pub fn register_warm_connection(
+    pub async fn register_warm_connection(
         &mut self,
         addr: SocketAddr,
         mut conn: PeerConnection,
         rtt_ms: f64,
         peer_manager: &mut NodePeerManager,
     ) -> Result<(), LifecycleError> {
+        let cid = ConnectionId {
+            local: conn.local_addr,
+            remote: addr,
+        };
+        Self::refuse_closed(&conn)?;
+        // First: the dead one can be an outbound connection too.
+        self.settle_dead_one(cid, peer_manager).await;
+
         // Reject only when another outbound to this remote exists. An
         // inbound from the same peer can coexist (different ConnectionId).
         if self.has_outbound_to(addr) {
@@ -2270,23 +2274,6 @@ impl ConnectionLifecycleManager {
                     return Err(LifecycleError::TrustedOnlyClamp(addr));
                 }
             }
-        }
-
-        let cid = ConnectionId {
-            local: conn.local_addr,
-            remote: addr,
-        };
-
-        // Simultaneous-open: an inbound with the same ConnectionId got
-        // there first. Haskell's `Overwritten` rule: inbound wins, outbound
-        // throws `ConnectionExists`. We yield by dropping our outbound — the
-        // mux's bearer is still owned by `conn` and will close on drop.
-        if self.connections.contains_key(&cid) {
-            info!(
-                %cid,
-                "simultaneous open: inbound already registered, dropping outbound"
-            );
-            return Err(LifecycleError::AlreadyConnected(addr));
         }
 
         let keepalive_fn = self.make_keepalive_task(addr);
@@ -2957,6 +2944,26 @@ impl ConnectionLifecycleManager {
             self.connection_died(cid, peer_manager).await;
         }
         self.settle_clean_ends(peer_manager).await;
+    }
+
+    /// A connection waits in a queue before it is registered, and can end there. Then
+    /// one that we hold with the same addresses may be newer than it, and alive.
+    fn refuse_closed(new: &PeerConnection) -> Result<(), LifecycleError> {
+        if new.mux_ended().is_cancelled() {
+            return Err(LifecycleError::AlreadyClosed(new.addr));
+        }
+        Ok(())
+    }
+
+    /// A new connection has the addresses `cid`. If we hold one with the same, that
+    /// one has died and was not swept yet: TCP has one connection for one pair of
+    /// addresses. It is settled as the sweep would have done.
+    async fn settle_dead_one(&mut self, cid: ConnectionId, peer_manager: &mut NodePeerManager) {
+        if self.connections.contains_key(&cid) {
+            warn!(%cid, "a new connection takes the place of a dead one with the same addresses");
+            self.connection_died(cid, peer_manager).await;
+            self.settle_clean_ends(peer_manager).await;
+        }
     }
 
     /// Remove a connection that died and settle what it leaves of its peer.
@@ -5249,14 +5256,8 @@ impl ConnectionLifecycleManager {
             local: conn.local_addr,
             remote: addr,
         };
-
-        // The peer cannot have two connections with the same addresses: the one
-        // we hold has died and was not swept yet.
-        if self.connections.contains_key(&cid) {
-            warn!(%cid, "inbound connection takes the place of a dead one with the same addresses");
-            self.connection_died(cid, peer_manager).await;
-            self.settle_clean_ends(peer_manager).await;
-        }
+        Self::refuse_closed(&conn)?;
+        self.settle_dead_one(cid, peer_manager).await;
 
         // The peer is back: a dial of ours that is waiting need not wait on.
         for held in self.closing.remove(&addr).unwrap_or_default() {
@@ -6476,7 +6477,9 @@ pub(crate) mod tests {
         lc.store_sync_trusted_clamp(Some([trusted_addr].into_iter().collect()));
 
         let conn = PeerConnection::fake_for_test(untrusted_addr);
-        let result = lc.register_warm_connection(untrusted_addr, conn, 1.0, &mut pm);
+        let result = lc
+            .register_warm_connection(untrusted_addr, conn, 1.0, &mut pm)
+            .await;
 
         assert!(
             matches!(result, Err(LifecycleError::TrustedOnlyClamp(addr)) if addr == untrusted_addr),
@@ -6504,7 +6507,9 @@ pub(crate) mod tests {
         // requires — use `fake_with_hot_channels` so the happy path can
         // actually complete registration.
         let conn = PeerConnection::fake_with_hot_channels(trusted_addr);
-        let result = lc.register_warm_connection(trusted_addr, conn, 1.0, &mut pm);
+        let result = lc
+            .register_warm_connection(trusted_addr, conn, 1.0, &mut pm)
+            .await;
 
         assert!(
             result.is_ok(),

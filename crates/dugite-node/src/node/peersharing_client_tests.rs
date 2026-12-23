@@ -373,6 +373,7 @@ async fn net_with(outbound: bool, ours: bool, theirs: bool, initiator_only: bool
     let (addr, mut conn) = if outbound {
         pm.inner.add_peer(addr, PeerSource::Dns);
         lc.register_warm_connection(addr, dialled, 1.0, &mut pm)
+            .await
             .unwrap();
         (addr, accepted)
     } else {

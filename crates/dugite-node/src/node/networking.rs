@@ -1064,11 +1064,8 @@ impl NodePeerManager {
     /// connections negotiate `Duplex` data flow.
     pub fn peer_connected(&mut self, addr: &SocketAddr, direction: ConnectionDirection) {
         if self.inner.get_peer(addr).is_none() {
-            let source = match direction {
-                ConnectionDirection::Inbound => PeerSource::PeerSharing,
-                ConnectionDirection::Outbound => PeerSource::Topology,
-            };
-            self.inner.add_peer(*addr, source);
+            // Not a root: those stay known. One that we dialled was forgotten since.
+            self.inner.add_peer(*addr, PeerSource::PeerSharing);
         }
         self.inner.promote_to_warm(addr);
         let state = match direction {

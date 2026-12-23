@@ -974,6 +974,7 @@ async fn connect(a: &mut Side, b: &mut Side) -> (SocketAddr, SocketAddr) {
     );
     a.pm.inner.add_peer(to_b, PeerSource::Ledger);
     a.lc.register_warm_connection(to_b, dialled.unwrap(), 1.0, &mut a.pm)
+        .await
         .unwrap();
     b.lc.register_inbound_connection(to_a, accepted, 1.0, &mut b.pm)
         .await
