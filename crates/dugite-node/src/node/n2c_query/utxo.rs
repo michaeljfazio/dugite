@@ -78,7 +78,7 @@ pub(crate) fn handle_utxo_by_address(
         // turns into a protocol error: the client sees the connection torn down, not an
         // error reply it can read.
         if all_utxos.len() > MAX_UTXO_QUERY_ENTRIES {
-            return QueryResult::Error(format!(
+            return QueryResult::refused(format!(
                 "GetUTxOByAddress: result too large (more than {MAX_UTXO_QUERY_ENTRIES} \
                  entries); narrow the set of addresses"
             ));
@@ -97,11 +97,11 @@ pub(crate) fn handle_utxo_by_address(
 /// written without the field nor written in a later era's shape.
 fn utxo_reply(state: &NodeStateSnapshot, utxos: Vec<UtxoSnapshot>, query: &str) -> QueryResult {
     let Some(era) = ShelleyBasedEra::from_hfc_index(state.era) else {
-        return QueryResult::Error(format!("{query}: no Shelley-based era {}", state.era));
+        return QueryResult::refused(format!("{query}: no Shelley-based era {}", state.era));
     };
     for utxo in &utxos {
         if let Some(field) = field_outside_era(era, utxo) {
-            return QueryResult::Error(format!(
+            return QueryResult::refused(format!(
                 "{query}: output {}#{} carries {field}, which a {era:?} TxOut cannot hold",
                 hex::encode(&utxo.tx_hash),
                 utxo.output_index
@@ -166,7 +166,7 @@ fn unpinnable(query: &str, at: &UtxoViewPoint) -> QueryResult {
         "UTxO query: the acquired chain point has fallen out of the volatile \
          window; refusing to answer from a different ledger point"
     );
-    QueryResult::Error(format!(
+    QueryResult::refused(format!(
         "{query}: the acquired chain point is no longer available; \
          re-acquire and retry"
     ))
@@ -195,7 +195,7 @@ pub(crate) fn handle_utxo_whole_unless(
     debug!("Query: GetUTxOWhole");
     let query = "GetUTxOWhole";
     let Some(era) = ShelleyBasedEra::from_hfc_index(state.era) else {
-        return QueryResult::Error(format!("{query}: no Shelley-based era {}", state.era));
+        return QueryResult::refused(format!("{query}: no Shelley-based era {}", state.era));
     };
     let mut reply = super::encoding::UtxoMapWriter::new(era);
     if let Some(provider) = utxo_provider {
@@ -227,7 +227,7 @@ pub(crate) fn handle_utxo_whole_unless(
             return unpinnable(query, &at);
         }
         if let Some(refused) = refused {
-            return QueryResult::Error(refused);
+            return QueryResult::refused(refused);
         }
     }
     QueryResult::UtxoEncoded(reply.finish())
@@ -594,7 +594,20 @@ mod tests {
             )
         };
         match ask(MAX_UTXO_QUERY_ENTRIES + 1) {
-            QueryResult::Error(msg) => assert!(msg.contains("result too large"), "{msg}"),
+            QueryResult::Error(msg) => {
+                assert!(msg.contains("result too large"), "{msg}");
+                // What the log then says: a refused query with the limit, which a user
+                // can act on, and not a decode error.
+                use dugite_network::protocol::local_state_query::server::refusal_reason;
+                let reason = refusal_reason(&msg).expect("marked as a refusal");
+                let shown = dugite_network::error::ProtocolError::QueryRefused {
+                    reason: reason.to_string(),
+                }
+                .to_string();
+                assert!(shown.contains("query refused: GetUTxOByAddress"), "{shown}");
+                assert!(shown.contains("more than 500000 entries"), "{shown}");
+                assert!(!shown.contains("CBOR decode error"), "{shown}");
+            }
             _ => panic!("over the bound must be refused"),
         }
         match ask(MAX_UTXO_QUERY_ENTRIES) {
