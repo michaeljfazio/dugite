@@ -556,12 +556,20 @@ fn run_validate(path: &Path) -> Result<()> {
         }
     }
 
+    // dugite-node refuses the limits cardano-node refuses, so they are an error of the
+    // node's check below. The warning is for a file the node's check ends on earlier,
+    // for another reason, and is not said twice.
+    let node = check_as_the_node(path, &mut warnings).map_err(|e| format!("{e:#}"));
     if let Some(refused) = loaded.limits_cardano_node_refuses() {
-        warnings.push(format!("  {refused}"));
+        let said = node
+            .as_ref()
+            .is_err_and(|e| e.contains("AcceptedConnectionsLimit"));
+        if !said {
+            warnings.push(format!("  {refused}"));
+        }
     }
-
-    if let Err(e) = check_as_the_node(path, &mut warnings) {
-        errors.push(format!("  dugite-node refuses the file: {e:#}"));
+    if let Err(e) = node {
+        errors.push(format!("  dugite-node refuses the file: {e}"));
     }
 
     if !warnings.is_empty() {
