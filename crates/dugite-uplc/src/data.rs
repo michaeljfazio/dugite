@@ -504,19 +504,36 @@ fn encode_constr<W: minicbor::encode::Write>(
             return encode_args(e, args);
         }
     }
-    // General tag-102 form: `encodeTag 102 <> encodeListLen 2 <>
-    // encodeInteger n <> encode ds`. `encodeInteger` here is the exact
-    // same arbitrary-precision integer encoding used for `Data::I` — for
-    // an in-range tag this reproduces the plain `e.u64(tag)` byte-exact
-    // (regression-tested), and for an out-of-range tag (never
-    // on-chain-decodable — decode always requires Word64, see
-    // `decode_tagged`) it degrades "softly" to the bignum/negint form
-    // rather than panicking, matching Haskell's `encodeInteger` which
-    // has no upper/lower bound.
+    // General tag-102 form: `encodeTag 102 <> encodeListLen 2 <> tagEncoding
+    // <> encode ds`. `tagEncoding` is `encodeWord64` in range and cborg's own
+    // `encodeInteger` outside it (`PlutusCore/Data.hs` L150-160, plutus
+    // 1.71.0.0), NOT the chunking `encodeInteger` that `I` uses.
     e.tag(Tag::new(102))?;
     e.array(2)?;
-    encode_integer(e, tag)?;
+    encode_constr_tag(e, tag)?;
     encode_args(e, args)?;
+    Ok(())
+}
+
+/// cborg's `encodeInteger`: the same bytes as [`encode_integer`], except that
+/// a bignum's magnitude is one definite byte string however long it is
+/// (`Codec/CBOR/Write.hs`, `integerMP`). Only a `Constr` tag outside `Word64`
+/// is written this way; no decoder accepts such a tag.
+fn encode_constr_tag<W: minicbor::encode::Write>(
+    e: &mut Encoder<W>,
+    n: &BigInt,
+) -> Result<(), minicbor::encode::Error<W::Error>> {
+    // CBOR holds `n` itself, or `-1 - n` for a negative `n`.
+    let (bignum_tag, value) = if n.sign() == Sign::Minus {
+        (3, -BigInt::from(1) - n)
+    } else {
+        (2, n.clone())
+    };
+    if value.bits() <= 64 {
+        return encode_integer(e, n);
+    }
+    e.tag(Tag::new(bignum_tag))?;
+    e.bytes(&value.to_bytes_be().1)?;
     Ok(())
 }
 
@@ -1198,6 +1215,51 @@ mod tests {
             redecoded_huge.is_err(),
             "a bignum-tagged constr-102 tag must be rejected on decode (Word64-only): \
              {redecoded_huge:?}"
+        );
+    }
+
+    /// A `Constr` tag outside `Word64` is cborg's plain `encodeInteger`: one
+    /// definite byte string, also above 64 bytes. `I` of the same number is
+    /// chunked. The expected bytes follow from the CBOR head rules: `58 40` and
+    /// `58 41` are definite byte strings of 64 and 65 bytes, `c2`/`c3` the
+    /// bignum tags, `5f .. ff` an indefinite byte string.
+    #[test]
+    fn a_constr_tag_wider_than_64_bytes_is_one_definite_byte_string() {
+        let cbor = |d: Data| hex::encode(d.to_cbor().unwrap());
+        let two_512: BigInt = BigInt::from(1) << 512;
+        let ff64 = "ff".repeat(64);
+        let one_00_64 = format!("01{}", "00".repeat(64));
+        for (tag, want) in [
+            // 64 bytes of magnitude, positive and negative.
+            (&two_512 - 1, format!("c25840{ff64}")),
+            (-&two_512, format!("c35840{ff64}")),
+            // 65 bytes.
+            (two_512.clone(), format!("c25841{one_00_64}")),
+            (-&two_512 - 1, format!("c35841{one_00_64}")),
+        ] {
+            assert_eq!(
+                cbor(Data::Constr(tag.clone(), vec![])),
+                format!("d86682{want}80"),
+                "tag {tag}"
+            );
+        }
+        // The edges of CBOR's own integers stay plain integers.
+        let two_64: BigInt = BigInt::from(1) << 64;
+        for (tag, want) in [
+            (&two_64 - 1, "1bffffffffffffffff"),
+            (-&two_64, "3bffffffffffffffff"),
+            (two_64.clone(), "c249010000000000000000"),
+            (-&two_64 - 1, "c349010000000000000000"),
+        ] {
+            assert_eq!(
+                cbor(Data::Constr(tag.clone(), vec![])),
+                format!("d86682{want}80"),
+                "tag {tag}"
+            );
+        }
+        assert_eq!(
+            cbor(Data::I(two_512)),
+            format!("c25f5840{}4100ff", &one_00_64[..128])
         );
     }
 
