@@ -17,6 +17,7 @@ use dugite_ledger::state::{FuturePParams, ProposalState};
 use dugite_primitives::block::Point;
 use dugite_primitives::era::Era;
 use dugite_primitives::hash::Hash32;
+use dugite_primitives::protocol_params::ProtocolParameters;
 use dugite_primitives::time::{EpochNo, SlotNo};
 use dugite_primitives::transaction::{
     Anchor, GovAction, GovActionId, ProposalProcedure, ProtocolParamUpdate,
@@ -66,6 +67,19 @@ pub(super) async fn refill_mark(h: &Harness) {
 /// and `futurePParams` is definite at the new value (what Haskell's
 /// `predictFuturePParams` holds from the previous boundary on).
 async fn schedule_body_size_change(h: &Harness, current_limit: u64, new_limit: u64) {
+    schedule(h, current_limit, new_limit, |next| {
+        FuturePParams::DefinitePParamsUpdate(next)
+    })
+    .await;
+}
+
+/// As [`schedule_body_size_change`], with `futurePParams` as `future` wraps the new parameters.
+async fn schedule(
+    h: &Harness,
+    current_limit: u64,
+    new_limit: u64,
+    future: impl FnOnce(Box<ProtocolParameters>) -> FuturePParams,
+) {
     let gid = GovActionId {
         transaction_id: Hash32::from_bytes([0xcc; 32]),
         action_index: 0,
@@ -79,7 +93,7 @@ async fn schedule_body_size_change(h: &Harness, current_limit: u64, new_limit: u
         ..Default::default()
     };
     let gov = std::sync::Arc::make_mut(&mut ls.gov.governance);
-    gov.future_pparams = FuturePParams::DefinitePParamsUpdate(Box::new(next.clone()));
+    gov.future_pparams = future(Box::new(next.clone()));
     let pulser = gov
         .drep_pulsing_state
         .as_mut()
@@ -229,5 +243,55 @@ async fn a_raised_limit_holds_for_a_block_after_an_empty_epoch() {
         h.ledger_tip_point().await,
         Point::Specific(SlotNo(slot), *b.hash()),
         "judged by the first boundary's limit, not the pre-tick one"
+    );
+}
+
+/// An epoch with one block only, its first, in a chain whose epochs (100 slots) are shorter than
+/// `6k/f` (480): the change that its own boundary predicted is still `PotentialPParamsUpdate` at
+/// the tip. The tick into the next epoch settles it before it adopts the parameters
+/// (`solidifyNextEpochPParams`, `Shelley/Rules/Tick.hs` L176), and the forecast has to do the
+/// same (`Conway/Rules/Tickf.hs`): the node forges the next epoch's first block, and accepts it,
+/// under the new limit. No block fits the limit in force at the tip.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_block_after_a_one_block_epoch_is_forged_under_the_pending_parameters() {
+    const NEW_LIMIT: u64 = 70_000;
+    let (mut h, tip) = node_in_epoch_one().await;
+    h.enable_forging().await;
+    let left_by_the_boundary = {
+        let ls = h.node.ledger_state.read().await;
+        ls.gov.governance.future_pparams.clone()
+    };
+    assert_eq!(
+        left_by_the_boundary,
+        FuturePParams::PotentialPParamsUpdate(None),
+        "control: the epoch's first block leaves the prediction unsettled"
+    );
+    schedule(&h, 1, NEW_LIMIT, |next| {
+        FuturePParams::PotentialPParamsUpdate(Some(next))
+    })
+    .await;
+
+    let first = 2 * EPOCH_LENGTH;
+    let params = {
+        let ls = h.node.ledger_state.read().await;
+        assert_eq!(ls.block_capacity_after_tick(first).0, NEW_LIMIT);
+        ls.protocol_params_after_tick(first)
+    };
+
+    let (slot, hash) = h
+        .forge_first_block_in(first, first + 100)
+        .await
+        .expect("the first block of epoch 2 is forged and accepted");
+    assert!(slot >= first && slot > tip.0);
+    assert_eq!(
+        h.ledger_tip_point().await,
+        Point::Specific(SlotNo(slot), hash)
+    );
+    let ls = h.node.ledger_state.read().await;
+    assert_eq!(ls.epoch, EpochNo(2));
+    assert_eq!(ls.epochs.protocol_params.max_block_body_size, NEW_LIMIT);
+    assert_eq!(
+        ls.epochs.protocol_params, params,
+        "the forecast is what the block's own tick adopted"
     );
 }
