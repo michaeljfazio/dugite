@@ -5799,7 +5799,7 @@ pub(crate) async fn chainsync_client_task(
                         // The session waits for the check, and for room to run it: the
                         // peer does not answer for that time either.
                         lop_bucket.pause(std::time::Instant::now());
-                        let checked = shadow.roll_forward(&super::header_shadow::WireHeader {
+                        let found = shadow.roll_forward(&super::header_shadow::WireHeader {
                             tip: dugite_ledger::state::header_state::HeaderTip {
                                 slot: dugite_primitives::time::SlotNo(slot),
                                 hash: dugite_primitives::hash::Hash32::from_bytes(hash),
@@ -5812,32 +5812,32 @@ pub(crate) async fn chainsync_client_task(
                         }, &cancel, channel.closed())
                         .await;
                         lop_bucket.resume(std::time::Instant::now());
-                        use super::header_shadow::Checked;
-                        match checked {
-                            Checked::Done => {}
-                            // No header goes on that nobody could check.
-                            Checked::Failed | Checked::Stalled => {
+                        use super::header_shadow::Unfinished;
+                        let found = match found {
+                            Ok(found) => found,
+                            // No header goes on whose check did not end.
+                            Err(why @ (Unfinished::Failed | Unfinished::Stalled)) => {
                                 warn!(
                                     %peer_addr,
                                     slot,
-                                    why = ?checked,
+                                    ?why,
                                     "ChainSync: we could not check a header; ending the session, \
                                      the peer is not at fault"
                                 );
                                 return Ok(ChainSyncClientResult::OwnChainStalled
                                     .with_outstanding(outstanding, limit));
                             }
-                            Checked::Cancelled => {
+                            Err(Unfinished::Cancelled) => {
                                 return Ok(ChainSyncClientResult::AskedToTerminate
                                     .with_outstanding(outstanding, limit));
                             }
-                            Checked::Closed => {
+                            Err(Unfinished::Closed) => {
                                 return Err(anyhow::anyhow!(
                                     "ChainSync: {peer_addr} closed the connection while a header \
                                      waited for its check"
                                 ));
                             }
-                        }
+                        };
 
                         // Issue #654 P1.b — eager per-peer header
                         // validation (everything but the VRF, opcert and
@@ -5990,6 +5990,7 @@ pub(crate) async fn chainsync_client_task(
                             hash,
                             block_no: header_block_no,
                         });
+                        metrics.record_chainsync_header_followed(found);
 
                         // CSJ: the next jump can go up to this header
                         // (`updateJumpInfoSTM`, `Client.hs` L1521).

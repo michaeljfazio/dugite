@@ -1,3 +1,4 @@
+use crate::node::header_shadow::{Finding, LeftOut};
 use crate::node::sync::ChainSyncClientResult;
 use dugite_network::accept::{limit_key, AcceptFailures, LogLimit};
 use std::collections::HashMap;
@@ -475,6 +476,9 @@ pub struct NodeMetrics {
     pub chainsync_rollback_messages: AtomicU64,
     /// ChainSync sessions that ended without a failure, by `ChainSyncClientResult`.
     chainsync_sessions_ended: [AtomicU64; ChainSyncClientResult::ALL.len()],
+    /// ChainSync headers that were followed, and their blocks fetched, by what the full
+    /// header check had found of them.
+    chainsync_headers_followed: [AtomicU64; Finding::ALL.len()],
     /// Actual ledger-level chain-switch (reorg) events: every call to
     /// `Node::handle_ledger_rollback`, which is reached ONLY from a
     /// VolatileDB `TriggeredFork` chain switch or from `abandon_failed_fork`
@@ -927,6 +931,7 @@ impl NodeMetrics {
             mempool_bytes: AtomicU64::new(0),
             chainsync_rollback_messages: AtomicU64::new(0),
             chainsync_sessions_ended: Default::default(),
+            chainsync_headers_followed: Default::default(),
             ledger_reorg_total: AtomicU64::new(0),
             blocks_forged: AtomicU64::new(0),
             delegation_count: AtomicU64::new(0),
@@ -1488,6 +1493,34 @@ impl NodeMetrics {
             NoMoreIntersection => none_left,
             RolledBackPastIntersection => rolled_back,
             OwnChainStalled => stalled,
+        }
+    }
+
+    /// A ChainSync header of which the full check found `finding` was followed: it is in
+    /// the peer's chain as we know it, and its block is fetched.
+    pub(crate) fn record_chainsync_header_followed(&self, finding: Finding) {
+        self.followed_with(finding).fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn chainsync_headers_followed(&self, finding: Finding) -> u64 {
+        self.followed_with(finding).load(Ordering::Relaxed)
+    }
+
+    /// As [`Self::count_of`]: a new finding needs an arm here and an entry in
+    /// [`Finding::ALL`].
+    fn followed_with(&self, finding: Finding) -> &AtomicU64 {
+        use LeftOut::*;
+        let [passed, refused, out_of_place, no_state, wait, undecodable, byron, older_era] =
+            &self.chainsync_headers_followed;
+        match finding {
+            Finding::Passed => passed,
+            Finding::Refused => refused,
+            Finding::LeftOut(OutOfPlace) => out_of_place,
+            Finding::LeftOut(NoState) => no_state,
+            Finding::LeftOut(Wait) => wait,
+            Finding::LeftOut(Undecodable) => undecodable,
+            Finding::LeftOut(Byron) => byron,
+            Finding::LeftOut(OlderEra) => older_era,
         }
     }
 
@@ -2739,6 +2772,18 @@ impl NodeMetrics {
             let count = self.chainsync_sessions_ended(result);
             out.push_str(&format!(
                 "dugite_chainsync_sessions_ended_total{{reason=\"{reason}\"}} {count}\n"
+            ));
+        }
+
+        out.push_str(
+            "# HELP dugite_chainsync_headers_followed_total ChainSync headers that became part \
+             of a peer's chain as we follow it, also when we have their blocks, by what the full header check (not enforced yet) found\n",
+        );
+        out.push_str("# TYPE dugite_chainsync_headers_followed_total counter\n");
+        for (finding, check) in Finding::ALL {
+            let count = self.chainsync_headers_followed(finding);
+            out.push_str(&format!(
+                "dugite_chainsync_headers_followed_total{{check=\"{check}\"}} {count}\n"
             ));
         }
 

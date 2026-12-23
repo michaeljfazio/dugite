@@ -318,6 +318,7 @@ Returns the nested-object JSON layout that cardano-node's EKG (`System.Remote.Mo
 | `dugite_validation_errors_total{error="..."}` | Transaction validation errors, broken down by error type |
 | `dugite_protocol_errors_total{error="..."}` | Protocol-level errors by type (e.g. handshake failures, connection errors) |
 | `dugite_config_reload_total{result="..."}` | SIGHUP-triggered config reloads by result |
+| `dugite_chainsync_headers_followed_total{check="..."}` | ChainSync headers that became part of a peer's chain as we follow it, by what the full header check found of them. Their blocks are fetched, unless we have them already. `passed`: it accepts them. `refused`: it would refuse them. The others went on without being judged: `out_of_place`, `no_state`, `wait` and `undecodable` for the reasons of the counters above, `byron` and `older_era` because the check does not verify the headers of those eras |
 | `dugite_chainsync_sessions_ended_total{reason="..."}` | ChainSync sessions with an upstream peer that ended without a failure. `fork_too_deep`: the peer had none of our last k blocks; `rolled_back_past_intersection`: it rolled back to a point that we cannot follow it to. `own_chain_stalled`: its next header could not be judged, because our own chain did not move for five minutes; look for the reason in this node, not at the peer. If these grow and no peer is followed, the node or its peers may be on the wrong chain |
 
 ### Gauges

@@ -20,7 +20,9 @@
 //!   block (`dugite_header_check_state_mismatches_total`).
 //!
 //! All three must stay 0. A header that is refused is still accepted by the
-//! session: a peer can send forged headers as before.
+//! session: a peer can send forged headers as before. How many headers went on to
+//! be followed and fetched, and what the check had found of each, is counted in
+//! `dugite_chainsync_headers_followed_total`, by [`Finding`].
 //!
 //! # What a run has measured
 //!
@@ -200,33 +202,55 @@ enum Outcome {
     Refused,
     /// Accepted, as before.
     Repeated,
-    /// The header names another predecessor than the one it was sent after.
-    OutOfPlace,
-    Unmeasured(Unmeasured),
+    LeftOut(LeftOut),
+    Unfinished(Unfinished),
 }
 
-enum Unmeasured {
+/// Why a header was not judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeftOut {
+    /// The header names another predecessor than the one it was sent after.
+    OutOfPlace,
     /// The header state before it is not known.
     NoState,
     /// Our own chain is not far enough to judge it. It is not judged later.
     Wait,
-    /// The check did not come to an end. It ends the session.
-    Unfinished,
+    Undecodable,
     Byron,
     /// From Shelley to Alonzo.
     OlderEra,
-    Undecodable,
 }
 
-/// How the check of a header ended for the session that brought it.
+/// What the check found of a header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Finding {
+    Passed,
+    Refused,
+    LeftOut(LeftOut),
+}
+
+impl Finding {
+    /// Each of them with its `check` in the metrics.
+    pub(crate) const ALL: [(Self, &'static str); 8] = [
+        (Self::Passed, "passed"),
+        (Self::Refused, "refused"),
+        (Self::LeftOut(LeftOut::OutOfPlace), "out_of_place"),
+        (Self::LeftOut(LeftOut::NoState), "no_state"),
+        (Self::LeftOut(LeftOut::Wait), "wait"),
+        (Self::LeftOut(LeftOut::Undecodable), "undecodable"),
+        (Self::LeftOut(LeftOut::Byron), "byron"),
+        (Self::LeftOut(LeftOut::OlderEra), "older_era"),
+    ];
+}
+
+/// Why nobody knows what is to be found of a header. It ends the session that
+/// brought it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
-pub(crate) enum Checked {
-    /// Judged, or left out for a reason that is counted.
-    Done,
+pub(crate) enum Unfinished {
     /// The check panicked: nobody knows whether the header is right.
     Failed,
-    /// No other check made room for this one in [`OWN_CHAIN_STALL`].
+    /// The checks that ran made no room for this one in [`OWN_CHAIN_STALL`].
     Stalled,
     Cancelled,
     Closed,
@@ -548,16 +572,16 @@ impl HeaderShadow {
         check: impl FnOnce() -> T + Send + 'static,
         cancel: &CancellationToken,
         closed: impl Future<Output = ()>,
-    ) -> Result<T, Checked> {
+    ) -> Result<T, Unfinished> {
         let permit = tokio::select! {
             biased;
-            _ = cancel.cancelled() => return Err(Checked::Cancelled),
+            _ = cancel.cancelled() => return Err(Unfinished::Cancelled),
             permit = Arc::clone(&self.permits).acquire_owned() => permit,
-            _ = closed => return Err(Checked::Closed),
-            _ = tokio::time::sleep(OWN_CHAIN_STALL) => return Err(Checked::Stalled),
+            _ = closed => return Err(Unfinished::Closed),
+            _ = tokio::time::sleep(OWN_CHAIN_STALL) => return Err(Unfinished::Stalled),
         };
         let Ok(permit) = permit else {
-            return Err(Checked::Failed);
+            return Err(Unfinished::Failed);
         };
         let check = move || {
             let _permit = permit;
@@ -572,10 +596,10 @@ impl HeaderShadow {
         tokio::task::spawn_blocking(check).await.map_err(|e| {
             if e.is_panic() {
                 error!("The check of a header panicked, its session ends: {e}");
-                Checked::Failed
+                Unfinished::Failed
             } else {
                 // The runtime shuts down.
-                Checked::Cancelled
+                Unfinished::Cancelled
             }
         })
     }
@@ -790,15 +814,13 @@ impl PeerShadow {
         })
     }
 
-    /// The peer's next header. Anything but [`Checked::Done`] ends the session, the
-    /// header not judged.
+    /// The peer's next header, and what was found of it. The error ends the session.
     pub(crate) async fn roll_forward(
         &mut self,
         arrived: &WireHeader<'_>,
         cancel: &CancellationToken,
         closed: impl Future<Output = ()>,
-    ) -> Checked {
-        let mut ended = Checked::Done;
+    ) -> Result<Finding, Unfinished> {
         // The next headers of a chain are judged also when a signature in it is wrong.
         let mut signed_wrong = false;
         let outcome = match self.judge(arrived) {
@@ -813,65 +835,65 @@ impl PeerShadow {
                         signed_wrong = matches!(outcome, Outcome::Refused);
                         outcome
                     }
-                    Err(why) => {
-                        ended = why;
-                        Outcome::Unmeasured(Unmeasured::Unfinished)
-                    }
+                    Err(why) => Outcome::Unfinished(why),
                 }
             }
             outcome => outcome,
         };
         self.at = Point::Specific(arrived.tip.slot, arrived.tip.hash);
-        use Unmeasured::*;
+        use LeftOut::*;
         // A chain is followed past a header that is right as far as we can tell.
         let followed = match &outcome {
             Outcome::Check(..) | Outcome::Accepted | Outcome::Repeated => true,
             Outcome::Refused => signed_wrong,
-            Outcome::OutOfPlace => false,
-            Outcome::Unmeasured(why) => match why {
-                Byron | OlderEra => true,
-                NoState | Wait | Undecodable | Unfinished => false,
-            },
+            Outcome::LeftOut(Byron | OlderEra) => true,
+            Outcome::LeftOut(OutOfPlace | NoState | Wait | Undecodable) => false,
+            Outcome::Unfinished(_) => false,
         };
         if !followed {
             self.chain = None;
         }
         let m = &self.shadow.shared.metrics;
         count(&m.header_check_received_total, 1);
-        let counter = match outcome {
-            Outcome::Check(..) | Outcome::Accepted => &m.header_check_accepted_total,
-            Outcome::Refused => &m.header_check_refused_total,
-            Outcome::Repeated => &m.header_check_repeated_total,
-            Outcome::OutOfPlace => &m.header_check_out_of_place_total,
-            Outcome::Unmeasured(why) => match why {
-                NoState => &m.header_check_unmeasured_no_state_total,
-                Wait => &m.header_check_unmeasured_wait_total,
-                Unfinished => &m.header_check_unmeasured_unfinished_total,
-                Byron => &m.header_check_unmeasured_byron_total,
-                OlderEra => &m.header_check_unmeasured_older_era_total,
-                Undecodable => &m.header_check_unmeasured_undecodable_total,
-            },
+        let (counter, found) = match outcome {
+            Outcome::Check(..) | Outcome::Accepted => {
+                (&m.header_check_accepted_total, Ok(Finding::Passed))
+            }
+            Outcome::Repeated => (&m.header_check_repeated_total, Ok(Finding::Passed)),
+            Outcome::Refused => (&m.header_check_refused_total, Ok(Finding::Refused)),
+            Outcome::Unfinished(why) => (&m.header_check_unmeasured_unfinished_total, Err(why)),
+            Outcome::LeftOut(why) => (
+                match why {
+                    OutOfPlace => &m.header_check_out_of_place_total,
+                    NoState => &m.header_check_unmeasured_no_state_total,
+                    Wait => &m.header_check_unmeasured_wait_total,
+                    Byron => &m.header_check_unmeasured_byron_total,
+                    OlderEra => &m.header_check_unmeasured_older_era_total,
+                    Undecodable => &m.header_check_unmeasured_undecodable_total,
+                },
+                Ok(Finding::LeftOut(why)),
+            ),
         };
         count(counter, 1);
-        ended
+        found
     }
 
     /// Everything but the cryptography.
     fn judge(&mut self, arrived: &WireHeader<'_>) -> Outcome {
-        use Outcome::Unmeasured as Not;
+        use Outcome::LeftOut as Not;
         let Ok((own, intersection)) = self.meet() else {
-            return Not(Unmeasured::NoState);
+            return Not(LeftOut::NoState);
         };
 
         let Some((era, size)) = era_and_size(arrived.wrapped) else {
-            return Not(Unmeasured::Undecodable);
+            return Not(LeftOut::Undecodable);
         };
         let header = if era == Era::Byron {
             None
         } else {
             match dugite_serialization::decode_wire_wrapped_block_header(arrived.wrapped) {
                 Ok(header) => Some(header),
-                Err(_) => return Not(Unmeasured::Undecodable),
+                Err(_) => return Not(LeftOut::Undecodable),
             }
         };
         let (id, slot, prev_hash) = match &header {
@@ -879,11 +901,11 @@ impl PeerShadow {
             None => ((arrived.tip.hash, era), arrived.tip.slot, arrived.prev_hash),
         };
         let Some(prev_hash) = prev_hash else {
-            return Not(Unmeasured::Undecodable);
+            return Not(LeftOut::Undecodable);
         };
 
         let Some(chain) = &mut self.chain else {
-            return Not(Unmeasured::NoState);
+            return Not(LeftOut::NoState);
         };
         if let Some(oldest) = own.history.oldest() {
             chain.trim_before(oldest.slot);
@@ -895,7 +917,7 @@ impl PeerShadow {
             None => header.is_none() || prev_hash == Hash32::ZERO,
         };
         if !in_place {
-            return Outcome::OutOfPlace;
+            return Not(LeftOut::OutOfPlace);
         }
         let from = Chain {
             intersection,
@@ -909,7 +931,7 @@ impl PeerShadow {
             let epoch = own.clock.epoch_of_slot(slot);
             if self.assumed.get_or_insert((epoch, era)).1 != era {
                 self.assumed = None;
-                return Not(Unmeasured::NoState);
+                return Not(LeftOut::NoState);
             }
         }
 
@@ -918,7 +940,7 @@ impl PeerShadow {
                 return self.refuse(slot, id, wrong_era(slot, due, Era::Byron));
             }
             chain.follow_byron(&own.clock, arrived.tip);
-            return Not(Unmeasured::Byron);
+            return Not(LeftOut::Byron);
         };
         let prepared = prepare(
             &own.clock,
@@ -936,7 +958,7 @@ impl PeerShadow {
         let outcome = match prepared {
             Prepared::Wait(why) => return self.wait(slot, why),
             Prepared::Bad(e) => return self.refuse(slot, id, e),
-            Prepared::OlderEra => Not(Unmeasured::OlderEra),
+            Prepared::OlderEra => Not(LeftOut::OlderEra),
             Prepared::Check(check) => Outcome::Check(id, slot, check),
         };
         chain.follow(&own.clock, era, entropy, &header);
@@ -950,7 +972,7 @@ impl PeerShadow {
             ?why,
             "Header check (not enforced): would wait for our own chain"
         );
-        Outcome::Unmeasured(Unmeasured::Wait)
+        Outcome::LeftOut(LeftOut::Wait)
     }
 
     fn refuse(&mut self, slot: SlotNo, id: HeaderId, reason: ConsensusError) -> Outcome {
