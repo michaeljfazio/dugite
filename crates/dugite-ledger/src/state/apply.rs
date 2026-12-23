@@ -2321,7 +2321,7 @@ impl LedgerState {
         // queue, mirroring `genesis_delegates_before` immediately above.
         let future_gen_delegs_before = self.future_gen_delegs.clone();
         let rupd_addrs_rew_before = self.epochs.rupd_addrs_rew.clone();
-        let rupd_pulser_started_before = self.epochs.rupd_pulser_started;
+        let rupd_pulser_before = (self.epochs.rupd_pulser_started, self.epochs.rupd_monetary);
         // #1071: `None` for ~80% of blocks (outside the pulsing window), so
         // this clone is free there; inside the window it clones the frozen
         // `RewardSnapShot`, bounded by pool/credential counts and far smaller
@@ -2466,7 +2466,11 @@ impl LedgerState {
         // the other is #985's shape (a field current in what a delta touches,
         // stale in what none does). Writing both here means the pair is atomic
         // by construction rather than by a coincidence of change-detection.
-        if rupd_pulser_started_before != self.epochs.rupd_pulser_started {
+        //
+        // The flag alone does not show every change: a block over an epoch boundary that
+        // is already past the new epoch's mark finds it set and leaves it set, and the
+        // terms are the new epoch's.
+        if rupd_pulser_before != (self.epochs.rupd_pulser_started, self.epochs.rupd_monetary) {
             delta.rupd_pulser_started_snapshot = Some(self.epochs.rupd_pulser_started);
             delta.rupd_monetary_snapshot = Some(self.epochs.rupd_monetary);
         }
