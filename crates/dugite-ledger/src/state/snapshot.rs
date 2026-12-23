@@ -325,6 +325,41 @@ pub fn check_snapshot_backend_match(
 const QUARANTINE_SUFFIX_PREFIX: &str = "v";
 const QUARANTINE_SUFFIX_TAIL: &str = "-unreadable";
 
+/// Refuse a state whose active slot coefficient no genesis can have. The windows of the
+/// chain divide by it, and a zero one makes them endless.
+///
+/// The range is cardano-ledger's `PositiveUnitInterval`: from `1 / 10^19` to 1
+/// (95b369053fd3, `BaseTypes.hs` L509-510 and L530-532).
+fn check_active_slot_coefficients(state: &LedgerState) -> Result<(), LedgerError> {
+    const MAX_INVERSE: u128 = 10_000_000_000_000_000_000;
+    let gov = &state.gov.governance;
+    let future = match &gov.future_pparams {
+        super::FuturePParams::DefinitePParamsUpdate(pp)
+        | super::FuturePParams::PotentialPParamsUpdate(Some(pp)) => Some(&**pp),
+        _ => None,
+    };
+    let every = [
+        Some(&state.epochs.protocol_params),
+        Some(&state.epochs.prev_protocol_params),
+        future,
+        gov.ratify_plan().map(|plan| &plan.cur_pparams),
+    ];
+    for (numerator, denominator) in every
+        .into_iter()
+        .flatten()
+        .map(|pp| pp.active_slot_coeff_rational())
+    {
+        let (n, d) = (u128::from(numerator), u128::from(denominator));
+        if n == 0 || n > d || d > n * MAX_INVERSE {
+            return Err(LedgerError::EpochTransition(format!(
+                "Snapshot has the active slot coefficient {numerator}/{denominator}, which is \
+                 not between 1/10^19 and 1: the file is damaged or was not written by a node"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Rename `path` to `<path>.v{version}-unreadable` so that:
 ///
 ///   * the file is preserved for forensic inspection, and
@@ -999,6 +1034,7 @@ impl LedgerState {
             LedgerError::EpochTransition(format!("Failed to deserialize ledger state: {e}"))
         })?;
         let mut state = LedgerState::from(snapshot);
+        check_active_slot_coefficients(&state)?;
         // A registered stake credential must hold a deposit entry; the refund
         // checks fail closed without one (see
         // `CertSubState::accounts_without_deposit`). Snapshots written after a
@@ -1785,6 +1821,55 @@ mod tests {
             LedgerState::SNAPSHOT_VERSION,
         );
         assert_eq!(LedgerState::load_snapshot(&now).unwrap().era, Era::Byron);
+    }
+
+    /// A snapshot can carry a coefficient that no genesis can, with a checksum that is
+    /// right. Such a file is refused, wherever in it the parameters are.
+    #[test]
+    fn a_snapshot_with_an_impossible_active_slot_coefficient_is_refused() {
+        use crate::state::FuturePParams;
+        use dugite_primitives::transaction::Rational;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.bin");
+        let load = |place: &str, numerator: u64, denominator: u64| {
+            let mut state = LedgerState::new(ProtocolParameters::mainnet_defaults());
+            let f = Rational {
+                numerator,
+                denominator,
+            };
+            let mut with_f = ProtocolParameters::mainnet_defaults();
+            with_f.active_slots_coeff = f.clone();
+            let gov = std::sync::Arc::make_mut(&mut state.gov.governance);
+            match place {
+                "current" => state.epochs.protocol_params.active_slots_coeff = f,
+                "previous" => state.epochs.prev_protocol_params.active_slots_coeff = f,
+                "definite" => {
+                    gov.future_pparams = FuturePParams::DefinitePParamsUpdate(Box::new(with_f))
+                }
+                "potential" => {
+                    gov.future_pparams =
+                        FuturePParams::PotentialPParamsUpdate(Some(Box::new(with_f)))
+                }
+                _ => unreachable!(),
+            }
+            state.save_snapshot(&path).unwrap();
+            LedgerState::load_snapshot(&path).map(|_| ())
+        };
+        const E19: u64 = 10_000_000_000_000_000_000;
+        for place in ["current", "previous", "definite", "potential"] {
+            for (numerator, denominator) in [(1, 20), (1, 1), (1, E19)] {
+                load(place, numerator, denominator).unwrap_or_else(|e| panic!("{place}: {e}"));
+            }
+            for (numerator, denominator) in [(0, 1), (0, 0), (1, 0), (21, 20), (1, E19 + 1)] {
+                let e = load(place, numerator, denominator).unwrap_err().to_string();
+                assert!(
+                    e.contains(&format!(
+                        "active slot coefficient {numerator}/{denominator}"
+                    )),
+                    "{place}: {e}"
+                );
+            }
+        }
     }
 
     /// Version 48 changes `ProtocolParameters.active_slots_coeff` from an `f64` to an exact
