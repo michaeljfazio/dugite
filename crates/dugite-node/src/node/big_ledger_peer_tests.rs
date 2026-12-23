@@ -733,7 +733,8 @@ async fn restart_too_old_reaches_five_hot_big_ledger_peers(h: &Harness, m: &Mach
             let pm = h.node.peer_manager.read().await;
             let clamp = h
                 .node
-                .compute_sync_trusted_restriction(true, gsm.state(), &pm);
+                .bootstrap_peers_required(gsm.state())
+                .then(|| pm.trusted_peer_addrs());
             pm.set_sync_trusted_clamp_active(clamp.is_some());
             clamp
         };
@@ -981,9 +982,9 @@ fn the_request_gate_is_requires_bootstrap_peers() {
     });
 }
 
-/// A Genesis node that falls below CaughtUp keeps its peers, big ledger peers and
-/// ordinary ones: without bootstrap peers no restriction to trusted peers holds. With
-/// one, the untrusted peers go. The restriction and the choice of peers are the ones
+/// A node without bootstrap peers that falls below CaughtUp keeps its peers, big ledger
+/// peers and ordinary ones: no restriction to trusted peers holds. With one, the
+/// untrusted peers go. The restriction and the choice of peers are the ones
 /// that `Node::run` makes when the state changes.
 #[test]
 fn falling_behind_closes_peers_only_under_the_trusted_only_clamp() {
@@ -1015,8 +1016,13 @@ fn falling_behind_closes_peers_only_under_the_trusted_only_clamp() {
                 pm.inner.promote_to_hot(&addr);
             }
             for state in [GenesisSyncState::Syncing, GenesisSyncState::PreSyncing] {
-                let restriction = h.node.compute_sync_trusted_restriction(true, state, &pm);
-                let mut closed = pm.swept_by_clamp(restriction.as_ref());
+                let mut rule = super::bootstrap_peers::BootstrapPeersOnly::default();
+                rule.step(
+                    h.node.bootstrap_peers_required(state),
+                    false,
+                    Instant::now(),
+                );
+                let mut closed: Vec<_> = rule.given_up(&pm).into_iter().collect();
                 closed.sort();
                 assert_eq!(closed, swept, "bootstrap peers {bootstrap}, {state:?}");
             }

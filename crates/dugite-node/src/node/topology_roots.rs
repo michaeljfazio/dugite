@@ -31,6 +31,9 @@ struct State {
     /// Names only: an IP address needs no resolution. An entry is replaced by
     /// a later answer and kept when a lookup fails. Empty if none succeeded yet.
     resolved: HashMap<AccessPoint, Vec<SocketAddr>>,
+    /// The addresses that a name of the topology in force resolved to before, as long as
+    /// one is a bootstrap peer. A name that leaves the topology takes them with it.
+    former: HashMap<AccessPoint, std::collections::HashSet<SocketAddr>>,
 }
 
 impl State {
@@ -70,6 +73,7 @@ impl TopologyRoots {
             state: std::sync::RwLock::new(State {
                 topology,
                 resolved: HashMap::new(),
+                former: HashMap::new(),
             }),
         }
     }
@@ -98,6 +102,7 @@ impl TopologyRoots {
                 .map(|p| (p.address, p.port))
                 .collect();
             state.resolved.retain(|name, _| names.contains(name));
+            state.former.retain(|name, _| names.contains(name));
             state.topology = topology;
         }
         self.publish(pm).await;
@@ -126,7 +131,10 @@ impl TopologyRoots {
                 // The servers of a name rotate its records: no change of a group.
                 addrs.sort_unstable();
                 if !addrs.is_empty() {
-                    state.resolved.insert((address, port), addrs);
+                    let name = (address, port);
+                    if let Some(before) = state.resolved.insert(name.clone(), addrs) {
+                        state.former.entry(name).or_default().extend(before);
+                    }
                 } else if !state.resolved.contains_key(&(address.clone(), port)) {
                     // Once only: the loop tries again every five minutes.
                     warn!(
@@ -145,23 +153,42 @@ impl TopologyRoots {
     /// under one lock: its peers, the flags of the local roots and their groups.
     pub(crate) async fn publish(&self, pm: &RwLock<NodePeerManager>) {
         let mut pm = pm.write().await;
-        let state = self.read();
+        let mut state = self.write();
         let mut bootstrap_peers = std::collections::HashSet::new();
+        let mut former_bootstrap_peers = std::collections::HashSet::new();
+        let mut other_roots = std::collections::HashSet::new();
         let mut public_roots = HashMap::new();
+        let bootstrap_peers_in_use = pm.bootstrap_peers_in_use();
         for peer in state.topology.detailed_peers() {
+            let bootstrap = registers_as_bootstrap_peer(&peer);
+            if bootstrap {
+                let name = (peer.address.clone(), peer.port);
+                former_bootstrap_peers.extend(state.former.get(&name).into_iter().flatten());
+            }
             for addr in state.addrs(&peer.address, peer.port) {
+                if bootstrap {
+                    bootstrap_peers.insert(addr);
+                    if !bootstrap_peers_in_use {
+                        continue;
+                    }
+                } else {
+                    other_roots.insert(addr);
+                }
                 pm.add_config_peer(addr);
                 if peer.source == TopologyPeerSource::PublicRoot {
                     *public_roots.entry(addr).or_insert(true) &= peer.advertise;
                 }
                 // After `add_config_peer`, so that the peer table has it.
-                if registers_as_bootstrap_peer(&peer) {
+                if bootstrap {
                     pm.add_bootstrap_peer(addr);
-                    bootstrap_peers.insert(addr);
                 }
             }
         }
-        pm.retain_bootstrap_peers(&bootstrap_peers);
+        pm.retain_bootstrap_peers(&bootstrap_peers, &former_bootstrap_peers, &other_roots);
+        state.former.retain(|_, addrs| {
+            addrs.retain(|addr| pm.is_bootstrap_peer(addr));
+            !addrs.is_empty()
+        });
         public_roots.retain(|_, advertise| *advertise);
         pm.set_advertised_public_roots(public_roots.into_keys().collect());
         pm.set_local_root_flags(&state.topology.local_roots);
@@ -245,7 +272,7 @@ mod tests {
     }
 
     /// A reload replaces the bootstrap peers, as cardano-node does: one that is
-    /// gone from the topology is trusted no longer.
+    /// gone from the topology, and not connected, is trusted no longer.
     #[tokio::test]
     async fn a_reload_replaces_the_bootstrap_peers() {
         let pm = RwLock::new(NodePeerManager::new(PeerManagerConfig::default()));
