@@ -60,6 +60,11 @@ tracked per peer as "GSV" / "fetchyness" in `PeerManager`) are allowed to claim 
 so a momentarily-busy best peer can't stall the slot, while fetching still concentrates on the
 fastest peers rather than round-robining fairly.
 
+A peer is asked for blocks only while its chain is one that chain selection would prefer over
+ours: longer, or as long and winning the tiebreak of the era, and not forking off before our
+immutable tip (Haskell `plausibleCandidateChain`). This is judged again on every decision. The
+headers of a chain that is not better stay queued, so if it overtakes ours it is fetched whole.
+
 The BlockFetch protocol involves:
 1. **MsgRequestRange** — Request a range of blocks by header hash
 2. **MsgBlock** — Receive a block

@@ -33,6 +33,7 @@ pub(crate) mod n2c_query;
 pub(crate) mod networking;
 #[allow(dead_code)]
 pub(crate) mod peer_connection;
+mod plausible_candidate;
 pub(crate) mod query;
 mod refused;
 pub(crate) mod serve;
@@ -14632,6 +14633,8 @@ mod era_history_startup_tests;
 mod era_shape_tests;
 #[cfg(test)]
 mod era_tag_tests;
+#[cfg(test)]
+mod fetch_better_chain_tests;
 #[cfg(test)]
 mod fetch_test_net;
 #[cfg(test)]
