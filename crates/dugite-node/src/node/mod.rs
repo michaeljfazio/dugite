@@ -2800,9 +2800,16 @@ impl Node {
             dugite_storage::UtxoBackend::Lsm
         );
         let store_dir = args.database_path.join("utxo-store");
-        start_point::adopt_standalone_latest(&args.database_path);
-        // Before the store is read: a wipe that crashed leaves its tombstone.
-        start_point::remove_wipe_leftovers(&args.database_path);
+        // Without this list a start would begin at genesis and wipe the store.
+        if let Err(e) = start_point::list_ledger_snapshots(&args.database_path) {
+            let e = start_point::unreadable_folder(&args.database_path, e);
+            return Err(Self::unreadable_store_snapshot_error(&e));
+        }
+        // Read here only to refuse before the first change; whether the store is
+        // there is decided below, once no other process can hold it.
+        if lsm {
+            Self::store_dir_is_new(&store_dir)?;
+        }
         // A store a live process holds is not touched at all: not renamed,
         // not quarantined against, not wiped, not restored. Every decision
         // below that moves or deletes it comes after this. (ouroboros-consensus
@@ -2819,6 +2826,20 @@ impl Node {
             #[cfg(test)]
             tests_store_preflight::run_after_preflight();
         }
+        // No store directory, or an empty one (an operator deleted it, or a crash hit
+        // the wipe between moving the store aside and creating the new one).
+        // The same test as `UtxoStore::open` uses to decide the directory is
+        // new: absent, empty, or holding only the schema marker's temporary
+        // file (`rm -rf utxo-store/*`, a fresh volume mounted over it, a
+        // crash in `prepare_dir` after `create_dir_all`).
+        //
+        // A directory that cannot be read is neither: whether it holds the UTxOs of
+        // a ledger snapshot is unknown, and a start from genesis would wipe it.
+        let store_missing = lsm && Self::store_dir_is_new(&store_dir)?;
+        // The first changes: every refusal above says that nothing was changed.
+        // A wipe that crashed leaves its tombstone.
+        start_point::remove_wipe_leftovers(&args.database_path);
+        start_point::adopt_standalone_latest(&args.database_path);
         if lsm && store_dir.exists() {
             match dugite_ledger::state::migrate_legacy_utxo_store_snapshots(&store_dir) {
                 Ok(0) => {}
@@ -2826,6 +2847,9 @@ impl Node {
                     renamed,
                     "Named the UTxO store's snapshots by their tip slot"
                 ),
+                Err(dugite_ledger::state::LegacySnapshotError::Unreadable(e)) => {
+                    return Err(Self::unreadable_store_snapshot_error(&e));
+                }
                 Err(e) => {
                     return Err(anyhow::anyhow!(
                         "Renaming the UTxO store's snapshots at {} by their tip slot failed: {e}. \
@@ -2842,34 +2866,9 @@ impl Node {
         if !store_schema_current {
             wipe_utxo_store_before_replay = true;
         }
-        // No store directory, or an empty one (an operator deleted it, or a crash hit
-        // the wipe between moving the store aside and creating the new one).
-        // That is not a store written before labels existed: it holds nothing
-        // an LSM-form snapshot could pair with. Those snapshots are
-        // quarantined, so the node falls back to a snapshot that carries its
-        // own UTxOs, else to genesis, instead of replaying from genesis only
-        // when the snapshot is recent enough to fail the size probe, or
-        // refusing to start when it is not (#1376).
-        // The same test as `UtxoStore::open` uses to decide the directory is
-        // new: absent, empty, or holding only the schema marker's temporary
-        // file (`rm -rf utxo-store/*`, a fresh volume mounted over it, a
-        // crash in `prepare_dir` after `create_dir_all`).
-        let store_missing = lsm
-            && match dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store_dir) {
-                Ok(missing) => missing,
-                // Whether it holds the UTxOs of these snapshots is not known. No pair
-                // would be found, and the start from genesis would wipe the store.
-                Err(e) if start_point::a_snapshot_needs_the_store(&args.database_path) => {
-                    return Err(anyhow::anyhow!(
-                        "Failed to open the UTxO store at {}: {e}. The ledger snapshots hold \
-                         no UTxOs (they are in the store), so the UTxO set is unknown. The \
-                         store was not changed. Check the disk and permissions and restart, or delete \
-                         the database and re-import via `dugite-node mithril-import`.",
-                        store_dir.display()
-                    ));
-                }
-                Err(_) => false,
-            };
+        // It holds nothing an LSM-form snapshot could pair with. Those
+        // snapshots are quarantined, so the node falls back to a snapshot that
+        // carries its own UTxOs, else to genesis (#1376).
         if store_missing {
             let (kept, quarantined) =
                 Self::quarantine_snapshots_that_read_the_store(&args.database_path);
@@ -2898,7 +2897,7 @@ impl Node {
             let db = chain_db
                 .try_read()
                 .map_err(|_| anyhow::anyhow!("the ChainDB is locked during startup"))?;
-            let mut load_hash = |path: &std::path::Path| -> Option<dugite_primitives::Hash32> {
+            let mut load = |path: &std::path::Path| -> Option<start_point::Loaded> {
                 let state = LedgerState::load_snapshot(path).ok()?;
                 let hash = *state.tip.point.hash()?;
                 // Record it, so the next start and the pruner need no load.
@@ -2908,14 +2907,17 @@ impl Node {
                         warn!(snapshot = %path.display(), "Failed to record the snapshot's tip: {e}");
                     }
                 }
-                Some(hash)
+                Some(start_point::Loaded {
+                    hash,
+                    carries_utxos: !state.utxo.utxo_set.is_empty(),
+                })
             };
             let all = start_point::candidates_and_passed_over(
                 &args.database_path,
                 &db,
                 start_k,
                 &pairing,
-                &mut load_hash,
+                &mut load,
                 &mut passed_over,
             );
             for c in &all {
@@ -2925,6 +2927,7 @@ impl Node {
                         path: c.path.clone(),
                         slot: c.slot,
                         reason,
+                        unreadable: None,
                     });
                 }
             }
@@ -2936,6 +2939,16 @@ impl Node {
                 start_point::start_points(&all)
             }
         };
+        // Whether that snapshot has its pair is unknown. Going on would start
+        // from an older snapshot, or wipe the store with the pair in it and
+        // replay from genesis. Nothing has been moved or deleted yet.
+        // (ouroboros-consensus 5.5.0.0: `defaultListSnapshots`,
+        // `Storage/LedgerDB/Snapshots.hs` L318-323, and the open of a table
+        // snapshot, `LedgerDB/V2/LSM.hs` L574-581, let such an error through as
+        // an exception, which ends the start.)
+        if let Some(e) = passed_over.iter().find_map(|p| p.unreadable.as_ref()) {
+            return Err(Self::unreadable_store_snapshot_error(e));
+        }
         let any_snapshot_file = !start_point::ledger_snapshot_files(&args.database_path).is_empty();
         let chain_is_empty = chain_db
             .try_read()
@@ -2953,6 +2966,14 @@ impl Node {
         };
         let ledger_halt = watch::channel(None).0;
         let mut started: Option<LedgerState> = None;
+        let mut not_loaded = |c: &start_point::Candidate, reason: &'static str| {
+            passed_over.push(start_point::PassedOver {
+                path: c.path.clone(),
+                slot: c.slot,
+                reason,
+                unreadable: None,
+            });
+        };
         for candidate in &ordered {
             match Self::load_snapshot_with_backend_guard(
                 &candidate.path,
@@ -2964,8 +2985,11 @@ impl Node {
                     let Ok(mut state) = Self::kept_snapshot_carries_utxos(
                         &candidate.path,
                         state,
-                        !store_schema_current || store_missing,
+                        !store_schema_current
+                            || store_missing
+                            || (lsm && candidate.must_carry_utxos),
                     ) else {
+                        not_loaded(candidate, "it should carry its own UTxOs and has none");
                         continue;
                     };
                     fixup(&mut state);
@@ -2985,24 +3009,31 @@ impl Node {
                     started = Some(state);
                     break;
                 }
-                Ok(state) => warn!(
-                    snapshot = %candidate.path.display(),
-                    snapshot_tip = %state.tip,
-                    "Ledger snapshot's tip is not the selected chain's block at its slot; \
-                     trying an older one"
-                ),
-                Err(e) => warn!(
-                    snapshot = %candidate.path.display(),
-                    "Failed to load ledger snapshot: {e}; trying an older one"
-                ),
+                Ok(state) => {
+                    warn!(
+                        snapshot = %candidate.path.display(),
+                        snapshot_tip = %state.tip,
+                        "Ledger snapshot's tip is not the selected chain's block at its slot; \
+                         trying an older one"
+                    );
+                    not_loaded(
+                        candidate,
+                        "the tip in it is not the selected chain's block at its slot",
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        snapshot = %candidate.path.display(),
+                        "Failed to load ledger snapshot: {e}; trying an older one"
+                    );
+                    not_loaded(candidate, "it could not be loaded, see the warning above");
+                }
             }
         }
-        start_point::log_passed_over(
-            &passed_over,
-            started
-                .as_ref()
-                .map(|s| s.tip.point.slot().map(|s| s.0).unwrap_or(0)),
-        );
+        if let Some(state) = &started {
+            let start_slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
+            start_point::log_passed_over(&passed_over, start_slot);
+        }
         let mut ledger = match started {
             Some(state) => state,
             None => {
@@ -3017,10 +3048,12 @@ impl Node {
                         "no ledger snapshot that can be used is on the selected chain and final \
                          enough (k blocks deep, or on the immutable chain)"
                     };
+                    let passed = start_point::list_passed_over(&passed_over);
                     warn!(
                         reason,
-                        "The ledger is replayed from genesis over the stored blocks: {reason}. The \
-                         stored blocks stay and nothing is downloaded again. This takes a while; \
+                        "The ledger is replayed from genesis over the stored blocks: \
+                         {reason}.{passed} The stored blocks stay and nothing is \
+                         downloaded again. This takes a while; \
                          it saves ledger snapshots on the way, from which an interrupted replay \
                          goes on. Where Mithril snapshots exist, `dugite-node mithril-import` is \
                          faster. An older release that wrote this database cannot open it \
@@ -3151,7 +3184,15 @@ impl Node {
                      drives the reserves recompute to 0: MIR debit underflow panic)."
                 );
                 match start_point::wipe_utxo_store(&utxo_path) {
-                    Ok(()) => {}
+                    // After the wipe, not before: it fails for a store someone
+                    // holds, and then nothing may have changed. A kill in
+                    // between leaves no store, which sets the same snapshots
+                    // aside at the next start.
+                    Ok(()) => {
+                        #[cfg(test)]
+                        tests_store_preflight::run_after_wipe();
+                        Self::set_aside_unpaired_snapshots(&args.database_path, &passed_over);
+                    }
                     // Not the disk's fault and not the operator's to delete by
                     // hand: someone else has the store.
                     Err(start_point::WipeError::Lock(e)) => {
@@ -3167,7 +3208,9 @@ impl Node {
                             "Failed to wipe the stale UTxO store at {}: {e}. The UTxO set is \
                              rebuilt from an empty store, and starting over the stale one would \
                              merge two UTxO sources. Check the disk and permissions and restart, \
-                             or delete `utxo-store` by hand.",
+                             or delete the whole `utxo-store` directory by hand. The ledger \
+                             snapshots can stay: the next start uses none that needs this \
+                             store.",
                             utxo_path.display()
                         ));
                     }
@@ -3218,6 +3261,9 @@ impl Node {
                             }
                             Err(PairedRestoreFailure::Locked(e)) => {
                                 return Err(Self::utxo_store_locked_error(&utxo_path, &e, false));
+                            }
+                            Err(PairedRestoreFailure::Unreadable(e)) => {
+                                return Err(Self::unreadable_store_snapshot_error(&e));
                             }
                             Err(PairedRestoreFailure::NoPair(why)) => unrepaired = Some(why),
                         }
@@ -3321,7 +3367,8 @@ impl Node {
                 }
             }
         } else {
-            // In-memory UTxO backend (default).  Faster catch-up apply path
+            // In-memory UTxO backend, chosen by the operator (every storage
+            // profile uses the LSM store).  Faster catch-up apply path
             // but the UTxO set lives in the process RSS.  At preview scale
             // (~3M entries) this is fine on any modern dev box; at mainnet
             // scale (~15M entries × ~10 KB) it will exhaust 32 GB systems
@@ -3329,7 +3376,7 @@ impl Node {
             // pass `--utxo-backend lsm` (or set `utxo_backend = "lsm"` in
             // the storage config JSON) to enable the on-disk LSM store.
             warn!(
-                "UTxO backend = in-memory (default). RAM scales linearly with UTxO set size. \
+                "UTxO backend = in-memory (not the default). RAM scales linearly with UTxO set size. \
                  For mainnet, restart with `--utxo-backend lsm`. Restarts require reloading \
                  the latest ledger snapshot (or from-genesis replay if none exists)."
             );
@@ -12515,7 +12562,9 @@ impl Node {
         let name =
             dugite_ledger::state::utxo_store_snapshot_name(tip.slot().map(|s| s.0).unwrap_or(0));
         let want = dugite_ledger::state::utxo_snapshot_label(tip);
-        match dugite_ledger::state::utxo_store_snapshot_label(store_dir, &name) {
+        match dugite_ledger::state::utxo_store_snapshot_label(store_dir, &name)
+            .map_err(PairedRestoreFailure::Unreadable)?
+        {
             Some(label) if label == want => {}
             found => {
                 return Err(PairedRestoreFailure::NoPair(format!(
@@ -12538,6 +12587,46 @@ impl Node {
                 "restoring the store snapshot `{name}` failed: {e}"
             ))),
         }
+    }
+
+    /// [`dugite_ledger::utxo_store::UtxoStore::is_new_store_dir`]; a failed read
+    /// refuses the start.
+    fn store_dir_is_new(store_dir: &std::path::Path) -> Result<bool> {
+        #[cfg(test)]
+        let read = start_point::tests_failed_read::check(store_dir)
+            .map_err(dugite_ledger::utxo_store::UtxoStoreError::Io)
+            .and_then(|()| dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(store_dir));
+        #[cfg(not(test))]
+        let read = dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(store_dir);
+        read.map_err(|e| {
+            if e.is_out_of_file_handles() {
+                return Self::utxo_store_locked_error(store_dir, &e, true);
+            }
+            anyhow::anyhow!(
+                "Failed to open the UTxO store at {}: {e}. A ledger snapshot can keep its UTxOs \
+                 in it, so the node neither goes on without it nor wipes it. The store was not \
+                 changed. Check the disk and permissions and restart, or delete the database \
+                 and re-import via `dugite-node mithril-import`.",
+                store_dir.display()
+            )
+        })
+    }
+
+    /// The error that refuses to start because a folder, or the metadata of a
+    /// UTxO store snapshot, cannot be read. Nothing was wiped or set aside.
+    fn unreadable_store_snapshot_error(
+        e: &dugite_ledger::state::UnreadableStoreSnapshot,
+    ) -> anyhow::Error {
+        let remedy = if e.out_of_file_handles {
+            "Raise the limit on open files (`ulimit -n`) and restart."
+        } else {
+            "Check the disk and permissions and restart."
+        };
+        anyhow::anyhow!(
+            "The start stops: {e}. Without it the node cannot tell which ledger snapshot to \
+             start from. \
+             {remedy} The UTxO store was not wiped, and no ledger snapshot was set aside."
+        )
     }
 
     /// The error that refuses to start on a UTxO store another process holds, or
@@ -12597,9 +12686,10 @@ impl Node {
         database_path: &std::path::Path,
         store_dir: &std::path::Path,
     ) -> bool {
-        // Only a marker that names another layout condemns the store. A store
-        // that cannot be read at all is left to the open below, which refuses
-        // to start without the UTxO set instead of quarantining the snapshots.
+        // Only a marker that names another layout condemns the store. A folder
+        // that cannot be read has refused the start before this
+        // (`store_dir_is_new`), and a marker that cannot be read is left to the
+        // open below, which refuses a store it cannot check.
         let e = match dugite_ledger::utxo_store::UtxoStore::check_schema(store_dir) {
             Err(e @ dugite_ledger::utxo_store::UtxoStoreError::SchemaMismatch { .. }) => e,
             _ => return true,
@@ -12640,18 +12730,64 @@ impl Node {
         for path in paths {
             if Self::snapshot_carries_inline_utxos(&path) {
                 kept += 1;
-            } else if let Some(target) = LedgerState::quarantine_snapshot(&path) {
+            } else if Self::quarantine_with_sidecar(&path) {
                 quarantined += 1;
-                let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(&path);
-                if sidecar.exists() {
-                    let moved = dugite_ledger::SnapshotMeta::sidecar_path(&target);
-                    if let Err(e) = std::fs::rename(&sidecar, &moved) {
-                        warn!(sidecar = %sidecar.display(), "Failed to quarantine the snapshot sidecar: {e}");
-                    }
-                }
             }
         }
         (kept, quarantined)
+    }
+
+    /// Quarantine the ledger snapshot at `path` and its sidecar. Whether the
+    /// snapshot was renamed.
+    fn quarantine_with_sidecar(path: &std::path::Path) -> bool {
+        let Some(target) = LedgerState::quarantine_snapshot(path) else {
+            return false;
+        };
+        let sidecar = dugite_ledger::SnapshotMeta::sidecar_path(path);
+        if sidecar.exists() {
+            let moved = dugite_ledger::SnapshotMeta::sidecar_path(&target);
+            if let Err(e) = std::fs::rename(&sidecar, &moved) {
+                warn!(sidecar = %sidecar.display(), "Failed to quarantine the snapshot sidecar: {e}");
+            }
+        }
+        true
+    }
+
+    /// Set aside the ledger snapshots that were passed over because the UTxO
+    /// store has no snapshot at their tip. The store has just been wiped, so
+    /// none of them can get its pair back. The alias `ledger-snapshot.bin` of
+    /// one goes with it, or the next start would name it by its tip again.
+    ///
+    /// One that had its pair and was not chosen keeps its name, with its pair gone
+    /// with the store: the next start finds no pair for it and passes it over.
+    fn set_aside_unpaired_snapshots(
+        database_path: &std::path::Path,
+        passed_over: &[start_point::PassedOver],
+    ) {
+        let latest = database_path.join(start_point::LATEST_SNAPSHOT);
+        let mut quarantined = 0usize;
+        for p in passed_over
+            .iter()
+            .filter(|p| p.reason == start_point::NO_PAIR)
+        {
+            // In a copied database the alias is a file of its own.
+            let is_latest = std::fs::metadata(&latest)
+                .is_ok_and(|meta| start_point::same_file(&p.path, &latest, &meta))
+                || dugite_ledger::SnapshotMeta::load(&latest)
+                    .zip(dugite_ledger::SnapshotMeta::load(&p.path))
+                    .is_some_and(|(a, b)| a.state_checksum == b.state_checksum);
+            quarantined += usize::from(Self::quarantine_with_sidecar(&p.path));
+            if is_latest {
+                Self::quarantine_with_sidecar(&latest);
+            }
+        }
+        if quarantined > 0 {
+            warn!(
+                quarantined,
+                "Ledger snapshots that keep their UTxOs in the wiped UTxO store are set aside \
+                 (renamed, not deleted)"
+            );
+        }
     }
 
     /// Whether the snapshot at `snapshot_path` carries its UTxOs inline, so
@@ -19404,6 +19540,8 @@ pub(crate) fn classify_store_open_failure(
 /// Why no paired store snapshot could repair a damaged store.
 #[derive(Debug)]
 pub(crate) enum PairedRestoreFailure {
+    /// The metadata of the snapshot cannot be read.
+    Unreadable(dugite_ledger::state::UnreadableStoreSnapshot),
     /// Another process holds the store.
     Locked(dugite_ledger::utxo_store::UtxoStoreError),
     /// There is no snapshot paired with the tip, or it cannot be restored.
@@ -19419,10 +19557,20 @@ pub(crate) mod tests_store_preflight {
         /// is acquired after the preflight and before any wipe.
         pub(crate) static AFTER_PREFLIGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        /// Runs once, between the wipe of the store and the setting aside of
+        /// the snapshots that lost their pair with it.
+        pub(crate) static AFTER_WIPE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(crate) fn run_after_preflight() {
         if let Some(f) = AFTER_PREFLIGHT.with(|c| c.borrow_mut().take()) {
+            f();
+        }
+    }
+
+    pub(crate) fn run_after_wipe() {
+        if let Some(f) = AFTER_WIPE.with(|c| c.borrow_mut().take()) {
             f();
         }
     }

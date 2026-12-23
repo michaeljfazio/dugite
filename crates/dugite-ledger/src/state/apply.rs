@@ -4069,8 +4069,8 @@ mod tests {
         state.utxo.utxo_set.attach_store(store);
     }
 
-    /// A store not known to be at the ledger tip is flushed, but no snapshot
-    /// is labelled with the ledger tip: the next start would trust it.
+    /// A store not known to be at the ledger tip is not saved: the next start
+    /// would trust a snapshot labelled with the ledger tip.
     #[test]
     fn test_unpaired_store_is_never_labelled_with_the_ledger_tip() {
         let mut state = lsm_state();
@@ -4079,7 +4079,8 @@ mod tests {
         reattach(&mut state);
         assert!(!state.utxo.utxo_set.store_is_paired());
         state.tip.point = tip_at(5, 0xa2);
-        state.save_utxo_snapshot().unwrap();
+        let err = state.save_utxo_snapshot().expect_err("no save");
+        assert!(err.to_string().contains("not known to hold"), "{err}");
         let store = state.utxo.utxo_set.store().unwrap();
         assert_eq!(
             store
@@ -4152,7 +4153,7 @@ mod tests {
         let store_dir = state.utxo.utxo_set.store().unwrap().path().to_path_buf();
         assert_eq!(
             crate::state::utxo_store_snapshot_tip(&store_dir, 3),
-            Some((3, Hash32::from_bytes([0xc2; 32])))
+            Ok(Some((3, Hash32::from_bytes([0xc2; 32]))))
         );
         assert!(
             !state.adopt_snapshot_with_utxo_store(at_c1).unwrap(),
@@ -4210,6 +4211,34 @@ mod tests {
             0
         );
         assert!(dugite_lsm::list_snapshots(&dir).contains(&"ledger".to_string()));
+    }
+
+    /// A label that cannot be read stops the renaming before the first rename,
+    /// and the error names the file.
+    #[test]
+    fn test_an_unreadable_legacy_label_renames_nothing() {
+        let mut state = lsm_state();
+        let store = state.utxo.utxo_set.store_mut().unwrap();
+        store
+            .save_snapshot_labeled(
+                crate::state::LEGACY_UTXO_SNAPSHOT_PREV,
+                &crate::state::utxo_snapshot_label(&tip_at(4, 0xd1)),
+            )
+            .unwrap();
+        let dir = store.path().to_path_buf();
+        let meta = dugite_lsm::snapshot_metadata_path(&dir, crate::state::LEGACY_UTXO_SNAPSHOT);
+        // A directory in place of the file: the read fails for every user.
+        std::fs::create_dir_all(&meta).unwrap();
+        let err = crate::state::migrate_legacy_utxo_store_snapshots(&dir).unwrap_err();
+        assert!(matches!(
+            err,
+            crate::state::LegacySnapshotError::Unreadable(_)
+        ));
+        assert!(
+            err.to_string().contains(&meta.display().to_string()),
+            "{err}"
+        );
+        assert!(crate::state::utxo_store_pair_tips(&dir).is_empty());
     }
 
     /// Both legacy snapshots at one slot (two saves without a block between

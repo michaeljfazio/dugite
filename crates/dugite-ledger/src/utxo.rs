@@ -214,8 +214,8 @@ impl UtxoSet {
     ///
     /// The in-memory set always does: it is saved and loaded with the ledger
     /// state. An attached on-disk store does only once something has shown
-    /// it: a restore from a snapshot labelled with the ledger tip, or a
-    /// replay that brought an ahead store and the ledger to the same tip.
+    /// it: a restore from a snapshot labelled with the ledger tip, or being
+    /// filled from the ledger's own set while it was empty.
     /// Until then the store may be ahead of the ledger (a crash after
     /// blocks were applied past the last ledger snapshot), and a validating
     /// apply against it rejects honest blocks whose inputs it has already

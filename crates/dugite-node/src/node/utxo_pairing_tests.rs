@@ -360,7 +360,7 @@ async fn after_block(h: &mut Harness, i: usize, variant: Variant) {
             store.delete_snapshot(&name).expect("delete");
             store.save_snapshot("ledger").expect("legacy save");
             assert_eq!(store.list_snapshots(), vec!["ledger".to_string()]);
-            assert!(!store.has_labelled_snapshot(), "control: a pre-label store");
+            assert!(!store.has_labelled_snapshot(), "control: no label");
         }
         (Variant::NoLsmSnapshot, 0) => {
             let name =
@@ -537,6 +537,625 @@ async fn a_store_without_a_labelled_snapshot_starts_from_genesis() {
             );
         }
     }
+}
+
+/// An output no block of the chain created: what a block of another fork
+/// leaves in a store that nobody can place on the chain.
+fn foreign_input() -> TransactionInput {
+    TransactionInput {
+        transaction_id: Hash32::from_bytes([0x7e; 32]),
+        index: 3,
+    }
+}
+
+/// A ledger snapshot that loads, over a store that holds entries but no
+/// snapshot saved at its tip: the ledger starts from genesis over an empty
+/// store. Nothing the store held is served, least of all an output that no
+/// block of the chain created. The one warning names the snapshot and why it
+/// is not used.
+async fn a_store_without_a_pair_is_rebuilt(variant: Variant, n: usize) {
+    let _serial = super::forge_clock_tests::one_log_test_at_a_time().await;
+    let c = crash_n_ahead(lsm(), n, variant).await;
+    let db = c.image.path().join("db");
+    let files = super::start_point::ledger_snapshot_files(&db);
+    assert_eq!(files.len(), 1, "control: one ledger snapshot");
+    {
+        let mut store =
+            dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store")).expect("open");
+        store.insert(foreign_input(), out(&key(), 777_000_000));
+        store.flush().expect("flush");
+        assert!(!store.has_labelled_snapshot(), "control: no label");
+    }
+    let (logs, _guard) = super::forge_clock_tests::capture_logs();
+    let node = build_node(c.image.path(), c.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    let served = sorted_utxo(&node).await;
+    assert!(served.iter().all(|(i, _)| *i != foreign_input()));
+    assert!(c
+        .live_utxo
+        .iter()
+        .all(|(i, _)| !served.iter().any(|(s, _)| s == i)));
+    assert!(store_paired(&node).await, "the rebuild starts paired");
+
+    let warned = logs.lines_with("from genesis over the stored blocks");
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    let name = files[0].path.file_name().expect("name").to_string_lossy();
+    for part in [name.as_ref(), super::start_point::NO_PAIR] {
+        assert!(warned[0].contains(part), "{part}: {warned:?}");
+    }
+    assert!(!files[0].path.exists(), "the snapshot is set aside");
+    assert!(!db.join(super::start_point::LATEST_SNAPSHOT).exists());
+    let kept = std::fs::read_dir(&db)
+        .expect("read dir")
+        .filter(|e| {
+            let name = e.as_ref().expect("entry").file_name();
+            name.to_string_lossy().contains(name_stem(&files[0].path))
+        })
+        .count();
+    assert!(kept > 0, "set aside, not deleted");
+}
+
+fn name_stem(path: &std::path::Path) -> &str {
+    path.file_stem().and_then(|s| s.to_str()).expect("stem")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlabelled_store_snapshot_is_rebuilt_from_genesis() {
+    a_store_without_a_pair_is_rebuilt(Variant::LegacyLabel, 3).await;
+}
+
+/// The same for a snapshot that is not k (2) blocks deep.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unlabelled_store_under_a_shallow_snapshot_is_rebuilt_from_genesis() {
+    a_store_without_a_pair_is_rebuilt(Variant::LegacyLabel, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_without_any_snapshot_is_rebuilt_from_genesis() {
+    a_store_without_a_pair_is_rebuilt(Variant::NoLsmSnapshot, 3).await;
+}
+
+/// The start finds no snapshot final enough, wipes the store and replays from
+/// genesis, and the node is killed during that replay. The store then holds a
+/// part of the chain and no label, and the ledger snapshot that was not final
+/// enough is still there. The next start must not put that snapshot over the
+/// store: every output between the kill and the snapshot would be missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_during_a_genesis_replay_does_not_pair_the_store_with_an_old_snapshot() {
+    let c = crash_n_ahead(lsm(), 1, Variant::Paired).await;
+    let killed = tempfile::tempdir().expect("tempdir");
+    {
+        let node = build_node(c.image.path(), c.storage.clone());
+        assert_eq!(
+            node.ledger_state.read().await.tip.point,
+            Point::Origin,
+            "control: the snapshot is one block deep, short of k"
+        );
+        node.ledger_state
+            .write()
+            .await
+            .utxo
+            .utxo_set
+            .insert(key_input(), out(&key(), 5_000_000));
+        copy_image(c.image.path(), killed.path());
+    }
+    let db = killed.path().join("db");
+    assert!(
+        !super::start_point::ledger_snapshot_files(&db).is_empty(),
+        "control: the ledger snapshot is still there"
+    );
+    {
+        let copy = tempfile::tempdir().expect("tempdir");
+        copy_image(&db.join("utxo-store"), copy.path());
+        let store = dugite_ledger::utxo_store::UtxoStore::open(copy.path()).expect("open");
+        assert!(
+            store.contains(&key_input()),
+            "control: a part of the replay"
+        );
+        assert!(!store.has_labelled_snapshot(), "control: no label");
+    }
+    let node = build_node(killed.path(), c.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    let served = sorted_utxo(&node).await;
+    assert!(served.iter().all(|(i, _)| *i != key_input()));
+}
+
+/// A kill between the wipe of the store and the setting aside of its ledger
+/// snapshots: the next start comes to the same rebuild.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kill_between_the_wipe_and_the_setting_aside_ends_in_the_same_rebuild() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let killed = tempfile::tempdir().expect("tempdir");
+    let (from, to) = (c.image.path().to_path_buf(), killed.path().to_path_buf());
+    super::tests_store_preflight::AFTER_WIPE.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || copy_image(&from, &to)));
+    });
+    drop(build_node(c.image.path(), c.storage.clone()));
+    let db = killed.path().join("db");
+    assert!(
+        !db.join("utxo-store").exists() && !lsm_form_snapshots(&db).is_empty(),
+        "control: killed after the wipe, before the snapshots were set aside"
+    );
+    let (tip, lsm_left, tomb_left) = start_over(killed.path(), &c.storage).await;
+    assert_eq!(tip, Point::Origin);
+    assert!(lsm_left.is_empty(), "the snapshots are set aside");
+    assert!(!tomb_left);
+}
+
+/// The metadata of the store snapshot that pairs with the ledger snapshot
+/// cannot be read. Whether the pair exists is unknown, so the start is
+/// refused, names the file, and leaves every file as it was. Once the file can
+/// be read again the node starts from the pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_snapshot_label_refuses_the_start_and_changes_nothing() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let store = db.join("utxo-store");
+    let names = dugite_lsm::list_snapshots(&store);
+    assert_eq!(names.len(), 1, "control: one store snapshot");
+    let meta = dugite_lsm::snapshot_metadata_path(&store, &names[0]);
+    let aside = c.image.path().join("metadata.bin");
+    std::fs::rename(&meta, &aside).expect("move aside");
+    // A directory in place of the file: the read fails for every user.
+    std::fs::create_dir(&meta).expect("mkdir");
+    let before = all_but_the_volatile_log(&db);
+    let msg = refused(&c);
+    assert!(msg.contains(&meta.display().to_string()), "{msg}");
+    assert!(msg.contains("The UTxO store was not wiped"), "{msg}");
+    assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
+
+    std::fs::remove_dir(&meta).expect("rmdir");
+    std::fs::rename(&aside, &meta).expect("move back");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
+/// The same for a folder of store snapshots without permission to enter it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_folder_of_store_snapshots_refuses_the_start_and_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let before = all_but_the_volatile_log(&db);
+    let snapshots = db.join("utxo-store").join("snapshots");
+    let mode = |m| std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(m));
+    mode(0o000).expect("chmod");
+    // chmod does not stop root: skip where the directory is still readable.
+    if std::fs::read_dir(&snapshots).is_ok() {
+        mode(0o755).expect("chmod back");
+        eprintln!("skipped: running as a user that ignores directory permissions");
+        return;
+    }
+    let msg = refused(&c);
+    mode(0o755).expect("chmod back");
+    assert!(msg.contains(&snapshots.display().to_string()), "{msg}");
+    assert!(msg.contains("The UTxO store was not wiped"), "{msg}");
+    assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
+/// A database whose store has only a snapshot saved at another tip than its
+/// one ledger snapshot's: that ledger snapshot would be set aside.
+async fn a_store_with_only_foreign_labels() -> Crash {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let db = c.image.path().join("db");
+    let mut store =
+        dugite_ledger::utxo_store::UtxoStore::open(db.join("utxo-store")).expect("open");
+    let elsewhere = Point::Specific(SlotNo(1), Hash32::from_bytes([0xab; 32]));
+    store
+        .save_snapshot_labeled(
+            &dugite_ledger::state::utxo_store_snapshot_name(1),
+            &dugite_ledger::state::utxo_snapshot_label(&elsewhere),
+        )
+        .expect("save");
+    assert!(store.has_labelled_snapshot(), "control");
+    c
+}
+
+/// Control for the two refusals below: this start sets the snapshot aside.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_over_foreign_labels_sets_the_snapshot_aside() {
+    let c = a_store_with_only_foreign_labels().await;
+    let (tip, lsm_left, _) = start_over(c.image.path(), &c.storage).await;
+    assert_eq!(tip, Point::Origin);
+    assert!(lsm_left.is_empty(), "set aside with the wiped store");
+}
+
+/// A start that refuses because a label cannot be read sets nothing aside,
+/// not even a snapshot that is known to have no pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_refused_for_an_unreadable_label_sets_nothing_aside() {
+    let c = a_store_with_only_foreign_labels().await;
+    let db = c.image.path().join("db");
+    // A second ledger snapshot, whose store snapshot cannot be read.
+    let first = super::start_point::ledger_snapshot_files(&db).remove(0);
+    let slot = first.slot.expect("slot") + 1000;
+    let second = super::start_point::ledger_snapshot_path(&db, first.epoch, slot);
+    std::fs::copy(&first.path, &second).expect("copy");
+    let sidecar = dugite_ledger::SnapshotMeta::sidecar_path;
+    std::fs::copy(sidecar(&first.path), sidecar(&second)).expect("copy");
+    let name = dugite_ledger::state::utxo_store_snapshot_name(slot);
+    let meta = dugite_lsm::snapshot_metadata_path(&db.join("utxo-store"), &name);
+    std::fs::create_dir_all(&meta).expect("mkdir");
+    let before = all_but_the_volatile_log(&db);
+    let msg = refused(&c);
+    assert!(msg.contains(&meta.display().to_string()), "{msg}");
+    assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
+}
+
+/// Nor does a start that refuses because another process took the store after
+/// the start-up check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_refused_for_a_held_store_sets_nothing_aside() {
+    let c = a_store_with_only_foreign_labels().await;
+    let db = c.image.path().join("db");
+    let before = store_and_snapshots(&db);
+    let holder = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let slot = holder.clone();
+    let store = db.join("utxo-store");
+    super::tests_store_preflight::AFTER_PREFLIGHT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move || {
+            *slot.borrow_mut() =
+                Some(dugite_ledger::utxo_store::UtxoStore::open(&store).expect("hold"));
+        }));
+    });
+    let msg = refused(&c);
+    assert!(holder.borrow().is_some(), "control: the hook ran");
+    assert!(msg.contains("locked by another process"), "{msg}");
+    holder.borrow_mut().take();
+    assert_untouched(&before, &store_and_snapshots(&db), "store and snapshots");
+}
+
+/// A ledger snapshot that keeps its UTxOs in the store, beside a sidecar that
+/// says it carries them. Its content decides: it is not used without a pair,
+/// and the node starts from genesis instead of refusing at every start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidecar_that_wrongly_says_in_memory_does_not_stop_the_start() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let db = c.image.path().join("db");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    let mut meta = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
+    meta.backend = dugite_ledger::SnapshotBackend::DugiteMem.as_tag().into();
+    meta.write_atomic(&file.path).expect("write");
+    let node = build_node(c.image.path(), c.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+}
+
+/// Such a sidecar does not make a failed read of the pair harmless either: the
+/// snapshot needs that pair, so the start is refused and the store is kept.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_label_under_a_sidecar_that_says_in_memory_refuses_the_start() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    let mut sidecar = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
+    sidecar.backend = dugite_ledger::SnapshotBackend::DugiteMem.as_tag().into();
+    sidecar.write_atomic(&file.path).expect("write");
+    let store = db.join("utxo-store");
+    let name = dugite_lsm::list_snapshots(&store).remove(0);
+    let meta = dugite_lsm::snapshot_metadata_path(&store, &name);
+    std::fs::remove_file(&meta).expect("remove");
+    std::fs::create_dir(&meta).expect("mkdir");
+    let before = all_but_the_volatile_log(&db);
+    let msg = refused(&c);
+    assert!(msg.contains(&meta.display().to_string()), "{msg}");
+    assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
+}
+
+/// A label that can be read but not decoded is no pair: the ledger is computed
+/// again, the start is not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_store_snapshot_label_is_no_pair_and_starts_from_genesis() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let store = c.image.path().join("db").join("utxo-store");
+    let name = dugite_lsm::list_snapshots(&store).remove(0);
+    let meta = dugite_lsm::snapshot_metadata_path(&store, &name);
+    let whole = std::fs::read(&meta).expect("read");
+    std::fs::write(&meta, &whole[..5]).expect("write");
+    let (tip, lsm_left, _) = start_over(c.image.path(), &c.storage).await;
+    assert_eq!(tip, Point::Origin);
+    assert!(lsm_left.is_empty(), "the snapshot is set aside");
+}
+
+/// One failed listing of the database folder, whichever it is, never costs the
+/// store: the start is refused, or it goes on from the ledger snapshot. With an
+/// empty list instead of the error it would begin at genesis and wipe the store.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_listing_of_the_database_folder_never_costs_the_store() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let (mut refusals, mut reads) = (0, 0);
+    loop {
+        let dir = tempfile::tempdir().expect("tempdir");
+        copy_image(c.image.path(), dir.path());
+        let db = dir.path().join("db");
+        let before = all_but_the_volatile_log(&db);
+        super::start_point::tests_failed_read::arm(&db, libc::EACCES, reads);
+        let started = super::era_tag_tests::try_build_node(dir.path(), c.storage.clone());
+        if super::start_point::tests_failed_read::disarm() {
+            break;
+        }
+        match started {
+            Ok(node) => {
+                let tip = node.ledger_state.read().await.tip.point.clone();
+                assert_ne!(tip, Point::Origin, "read {reads}");
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(msg.contains(&db.display().to_string()), "{msg}");
+                assert!(msg.contains("The UTxO store was not wiped"), "{msg}");
+                assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
+                refusals += 1;
+            }
+        }
+        reads += 1;
+    }
+    assert!(
+        refusals >= 2,
+        "{refusals} of {reads} reads refuse the start"
+    );
+}
+
+/// The same on a real folder that can be entered but not listed.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_folder_that_cannot_be_listed_refuses_the_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let before = all_but_the_volatile_log(&db);
+    let mode = |m| std::fs::set_permissions(&db, std::fs::Permissions::from_mode(m));
+    mode(0o300).expect("chmod");
+    if std::fs::read_dir(&db).is_ok() {
+        mode(0o755).expect("chmod back");
+        eprintln!(
+            "NOT CHECKED: this user (root?) ignores directory permissions; \
+             a_failed_listing_of_the_database_folder_never_costs_the_store covers the case"
+        );
+        return;
+    }
+    let started = super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone());
+    mode(0o755).expect("chmod back");
+    assert!(started.is_err(), "Node::new must refuse to start");
+    assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
+}
+
+/// A store folder that cannot be read refuses the start, also when every ledger
+/// snapshot says (here: wrongly) that it carries its own UTxOs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unreadable_store_folder_refuses_the_start_whatever_the_sidecar_says() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    let store = db.join("utxo-store");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    for backend in [
+        dugite_ledger::SnapshotBackend::DugiteLsm,
+        dugite_ledger::SnapshotBackend::DugiteMem,
+    ] {
+        let mut sidecar = dugite_ledger::SnapshotMeta::load(&file.path).expect("sidecar");
+        sidecar.backend = backend.as_tag().into();
+        sidecar.write_atomic(&file.path).expect("write");
+        // The start reads the folder twice: before its first change, and again
+        // when no other process can hold the store.
+        for (os_error, after) in [(libc::EACCES, 0), (libc::EIO, 0), (libc::EIO, 1)] {
+            let before = all_but_the_volatile_log(&db);
+            super::start_point::tests_failed_read::arm(&store, os_error, after);
+            let msg = refused(&c);
+            assert!(msg.contains("Failed to open the UTxO store"), "{msg}");
+            assert_untouched(&before, &all_but_the_volatile_log(&db), "the database");
+        }
+    }
+}
+
+/// Without a file handle left the advice is a higher limit, never to delete
+/// anything: the database starts with one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_that_cannot_be_read_for_want_of_a_file_handle_names_the_limit() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let db = c.image.path().join("db");
+    for folder in [db.clone(), db.join("utxo-store")] {
+        super::start_point::tests_failed_read::arm(&folder, libc::EMFILE, 0);
+        let msg = refused(&c);
+        assert!(msg.contains("ulimit -n"), "{msg}");
+        assert!(msg.contains(&folder.display().to_string()), "{msg}");
+        assert!(!msg.to_lowercase().contains("delete"), "{msg}");
+    }
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+}
+
+/// Leave the snapshot at `numbered` only as `ledger-snapshot.bin`.
+fn keep_only_as_latest(db: &std::path::Path, numbered: &std::path::Path) {
+    let latest = db.join(super::start_point::LATEST_SNAPSHOT);
+    let sidecar = dugite_ledger::SnapshotMeta::sidecar_path;
+    for (from, to) in [
+        (sidecar(numbered), sidecar(&latest)),
+        (numbered.to_path_buf(), latest),
+    ] {
+        // Renaming one link of a file over another one does nothing.
+        if to.exists() {
+            std::fs::remove_file(&to).expect("remove");
+        }
+        std::fs::rename(&from, &to).expect("rename");
+        assert!(!from.exists(), "control: only the latest file is left");
+    }
+}
+
+/// A `ledger-snapshot.bin` that is no copy of a numbered snapshot, but an older
+/// one of its own, is a snapshot like any other: the start uses it, and it is
+/// not set aside with the newer one that lost its pair.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_latest_file_without_a_twin_is_a_snapshot_of_its_own() {
+    let s = switch_image_with(6, 0, StoreAt::Unlabelled, Some(3)).await;
+    let db = s.image.path().join("db");
+    let files = super::start_point::ledger_snapshot_files(&db);
+    assert_eq!(
+        files.len(),
+        2,
+        "control: a newer LSM-form, an older mem one"
+    );
+    assert_eq!(files[1].slot, s.snapshot_tip.slot().map(|s| s.0));
+    keep_only_as_latest(&db, &files[1].path);
+    let node = build_node(s.image.path(), s.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, s.snapshot_tip);
+    assert!(!files[0].path.exists(), "the newer one is set aside");
+    assert!(files[1].path.exists(), "the older one has its name again");
+    assert!(db.join(super::start_point::LATEST_SNAPSHOT).exists());
+}
+
+/// And one that keeps its UTxOs in the store and has no pair is set aside as
+/// one, under both names.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_latest_file_without_a_twin_and_without_a_pair_is_set_aside() {
+    let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
+    let db = c.image.path().join("db");
+    let file = super::start_point::ledger_snapshot_files(&db).remove(0);
+    keep_only_as_latest(&db, &file.path);
+    let node = build_node(c.image.path(), c.storage.clone());
+    assert_eq!(node.ledger_state.read().await.tip.point, Point::Origin);
+    assert!(!file.path.exists());
+    assert!(!db.join(super::start_point::LATEST_SNAPSHOT).exists());
+}
+
+/// No file handle left is a failed read too, and the remedy is the limit.
+#[test]
+fn an_unreadable_label_for_want_of_a_file_handle_names_the_limit() {
+    let e = dugite_ledger::state::UnreadableStoreSnapshot {
+        path: "snapshots/slot-1/metadata.bin".into(),
+        error: "Too many open files".to_string(),
+        out_of_file_handles: true,
+    };
+    let msg = super::Node::unreadable_store_snapshot_error(&e).to_string();
+    assert!(msg.contains("ulimit -n"), "{msg}");
+    assert!(msg.contains("slot-1"), "{msg}");
+}
+
+fn refused(c: &Crash) -> String {
+    super::era_tag_tests::try_build_node(c.image.path(), c.storage.clone())
+        .err()
+        .expect("Node::new must refuse to start")
+        .to_string()
+}
+
+/// An in-memory snapshot without a sidecar is known by its content. It needs
+/// no store snapshot, so a store without labels does not send it to genesis.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mem_snapshot_without_a_sidecar_is_used_over_an_unlabelled_store() {
+    let s = switch_image(4, 0, StoreAt::Tip).await;
+    let db = s.image.path().join("db");
+    for file in super::start_point::ledger_snapshot_files(&db) {
+        std::fs::remove_file(dugite_ledger::SnapshotMeta::sidecar_path(&file.path))
+            .expect("remove sidecar");
+    }
+    let (tip, _, _) = start_over(s.image.path(), &s.storage).await;
+    assert_eq!(tip, s.snapshot_tip, "the mem snapshot, not genesis");
+}
+
+// ── Every regular way to a save has a paired store ──────────────────────────
+
+/// The store snapshot saved at `tip` exists in the database at `db`.
+fn has_pair_at(db: &std::path::Path, tip: &Point) -> bool {
+    let slot = tip.slot().expect("not at Origin").0;
+    let label = dugite_ledger::state::utxo_store_snapshot_label(
+        &db.join("utxo-store"),
+        &dugite_ledger::state::utxo_store_snapshot_name(slot),
+    );
+    label.expect("readable") == Some(dugite_ledger::state::utxo_snapshot_label(tip))
+}
+
+/// A node on a new database starts from genesis with a paired store, and a
+/// save works before and after the first block.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_from_genesis_saves_with_a_pair() {
+    let mut h = Harness::new_with(PV, 2, lsm()).await;
+    let db = h.dir.path().join("db");
+    assert_eq!(h.ledger_tip_point().await, Point::Origin);
+    assert!(store_paired(&h.node).await);
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        super::epoch::save_snapshot_files(&mut ls, &db).expect("a save at genesis");
+    }
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    assert!(store_paired(&h.node).await);
+    h.node.save_ledger_snapshot().await;
+    assert!(has_pair_at(&db, &Point::Specific(SlotNo(tip.0), tip.1)));
+}
+
+/// The save at the end of the startup replay: after a restore of the pair,
+/// after an in-memory snapshot replaced a store (a conversion), after one
+/// without a store (an import), and after a killed drain.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_save_after_the_startup_replay_has_a_pair() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let o = restart_and_replay(&c).await;
+    assert_recovered(&c, &o);
+    assert!(has_pair_at(&c.image.path().join("db"), &c.final_tip));
+
+    for store_at in [StoreAt::Tip, StoreAt::Missing, StoreAt::PartialDrain] {
+        let s = switch_image(4, 0, store_at).await;
+        let db = s.image.path().join("db");
+        assert!(!has_pair_at(&db, &s.final_tip), "control: {store_at:?}");
+        let c = Crash {
+            image: s.image,
+            hashes: vec![],
+            final_tip: s.final_tip,
+            live_utxo: s.live_utxo,
+            storage: s.storage,
+        };
+        let o = restart_and_replay(&c).await;
+        assert_recovered(&c, &o);
+        assert!(has_pair_at(&db, &c.final_tip), "{store_at:?}");
+    }
+}
+
+/// The save after a rollback that went back to a snapshot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_after_a_rollback_to_a_snapshot_has_a_pair() {
+    let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
+    let mut node = build_node(c.image.path(), c.storage.clone());
+    let at_start = node.ledger_state.read().await.tip.point.clone();
+    let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+    node.replay_ledger_from_storage(shutdown_rx).await;
+    let slot = at_start.slot().expect("control: not genesis").0;
+    let adopted = node.adopt_paired_snapshot(slot).await;
+    assert!(matches!(
+        adopted,
+        super::sync::PairedSnapshot::Adopted { .. }
+    ));
+    assert_eq!(node.ledger_state.read().await.tip.point, at_start);
+    let db = c.image.path().join("db");
+    let mut ls = node.ledger_state.write().await;
+    super::epoch::save_snapshot_files(&mut ls, &db).expect("save");
+    assert!(has_pair_at(&db, &at_start));
+}
+
+/// A store that is not known to be at the ledger tip is not saved, and no
+/// ledger file is written without its pair. The refusal does not stop the
+/// node, so it cannot make it stop at every start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_with_an_unpaired_store_writes_nothing_and_does_not_halt() {
+    let mut h = Harness::new_with(PV, 2, lsm()).await;
+    let tip = h.bootstrap(Era::Conway, PV).await;
+    let db = h.dir.path().join("db");
+    let paired = |yes| {
+        let ledger = h.node.ledger_state.clone();
+        async move { ledger.write().await.utxo.utxo_set.set_store_paired(yes) }
+    };
+    paired(false).await;
+    h.node.save_ledger_snapshot().await;
+    {
+        let mut ls = h.node.ledger_state.write().await;
+        super::epoch::save_snapshot_files(&mut ls, &db).expect_err("refused");
+    }
+    assert!(super::start_point::ledger_snapshot_files(&db).is_empty());
+    assert!(!db.join(super::start_point::LATEST_SNAPSHOT).exists());
+    assert!(h.node.ledger_halted().is_none(), "the node goes on");
+    // Control: the same save with the store paired.
+    paired(true).await;
+    h.node.save_ledger_snapshot().await;
+    assert!(!super::start_point::ledger_snapshot_files(&db).is_empty());
+    extend(&mut h, tip.0 + 1, 2, tip.1).await;
 }
 
 pub(super) async fn store_paired(node: &crate::node::Node) -> bool {
@@ -826,7 +1445,8 @@ async fn a_labelled_store_that_pairs_with_no_ledger_snapshot_starts_from_genesis
 
 /// The UTxO store cannot be opened while the ledger snapshot holds no UTxOs
 /// (an LSM-mode snapshot keeps them in the store): the UTxO set is unknown,
-/// so the node refuses to start rather than run on an empty one.
+/// so the node refuses to start rather than run on an empty one. A file in the
+/// place of the store cannot say whether the snapshot has its pair either.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unopenable_store_under_an_lsm_ledger_snapshot_is_refused() {
     let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
@@ -837,7 +1457,8 @@ async fn an_unopenable_store_under_an_lsm_ledger_snapshot_is_refused() {
         .err()
         .expect("Node::new must refuse to run without the UTxO set");
     assert!(
-        err.to_string().contains("Failed to open the UTxO store"),
+        err.to_string().contains("The store was not changed")
+            && err.to_string().contains(&store.display().to_string()),
         "{err}"
     );
 }
@@ -867,8 +1488,7 @@ enum StoreAt {
     CrashedWipe,
     /// No `utxo-store` directory at all.
     Missing,
-    /// A store directory that holds entries and no labelled snapshot (as a
-    /// store written before labels does), for a probe that finds it too small.
+    /// A store directory that holds entries and no labelled snapshot.
     Unlabelled,
 }
 
@@ -1382,11 +2002,10 @@ async fn an_empty_store_directory_falls_back_to_a_mem_snapshot() {
     assert!(lsm_left.is_empty());
 }
 
-/// The refusal stays for a store that was opened (it has its schema marker)
-/// but holds nothing, under an LSM snapshot: the UTxO set is unknown and the
-/// node does not replay over it.
+/// A store that was opened (it has its schema marker) but holds nothing, under
+/// an LSM snapshot: it has no pair either, and the ledger starts from genesis.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_opened_but_empty_store_under_an_lsm_snapshot_is_still_refused() {
+async fn an_opened_but_empty_store_under_an_lsm_snapshot_starts_from_genesis() {
     let c = crash_n_ahead(lsm(), 3, Variant::Paired).await;
     let store = c.image.path().join("db").join("utxo-store");
     std::fs::remove_dir_all(&store).expect("remove store");
@@ -1395,12 +2014,9 @@ async fn an_opened_but_empty_store_under_an_lsm_snapshot_is_still_refused() {
         !dugite_ledger::utxo_store::UtxoStore::is_new_store_dir(&store).unwrap(),
         "control: not a new directory"
     );
-    let node = build_node(c.image.path(), c.storage.clone());
-    assert_eq!(
-        node.ledger_state.read().await.tip.point,
-        Point::Origin,
-        "it pairs with nothing: genesis, not the ledger snapshot over an empty store"
-    );
+    let (tip, lsm_left, _) = start_over(c.image.path(), &c.storage).await;
+    assert_eq!(tip, Point::Origin);
+    assert!(lsm_left.is_empty(), "the LSM-form snapshots are set aside");
 }
 
 /// A crash between moving the store aside and creating the new one, with its
@@ -1428,9 +2044,14 @@ async fn a_crashed_wipe_under_an_lsm_snapshot_starts_from_genesis() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unlabelled_store_does_not_end_the_search_before_a_mem_snapshot() {
     let s = switch_image_with(6, 0, StoreAt::Unlabelled, Some(3)).await;
+    assert_eq!(
+        lsm_form_snapshots(&s.image.path().join("db")).len(),
+        1,
+        "control: a newer LSM-form snapshot"
+    );
     let (tip, lsm_left, _) = start_over(s.image.path(), &s.storage).await;
     assert_eq!(tip, s.snapshot_tip, "the older mem snapshot, not genesis");
-    assert!(!lsm_left.is_empty(), "control: a newer LSM-form snapshot");
+    assert!(lsm_left.is_empty(), "it lost its store and is set aside");
     assert_restart_converges(&s).await;
 }
 
@@ -1641,6 +2262,17 @@ fn tree_listing(dir: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
     out
 }
 
+/// Every file of the database at `db` but the VolatileDB's log. Opening the
+/// ChainDB, which comes before the start point is chosen, drops blocks from it
+/// that no chain can reach any more.
+fn all_but_the_volatile_log(db: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
+    let mut all = tree_listing(db);
+    let listed = all.len();
+    all.retain(|(p, _)| p.file_name().is_none_or(|n| n != "volatile-wal.bin"));
+    assert_eq!(all.len() + 1, listed, "control: one log is left out");
+    all
+}
+
 /// The store and the ledger snapshots of the database at `db`.
 fn store_and_snapshots(db: &std::path::Path) -> Vec<(std::path::PathBuf, u64)> {
     let mut all = tree_listing(&db.join("utxo-store"));
@@ -1752,6 +2384,10 @@ async fn a_damaged_store_with_no_paired_snapshot_starts_from_genesis() {
         );
         let live = sorted_utxo(&node).await;
         assert!(live.is_empty(), "no output of the damaged store: {live:?}");
+        assert!(
+            lsm_form_snapshots(&c.image.path().join("db")).is_empty(),
+            "the snapshots that read it are set aside"
+        );
     }
 }
 
@@ -1924,8 +2560,8 @@ async fn a_restore_at_start_without_enough_file_handles_asks_for_more() {
     assert_recovered(&c, &o);
 }
 
-/// A live session holds the store: the size probe must not read that as
-/// "unusable", set the snapshots aside and wipe the store out from under it.
+/// A live session holds a store without labels: the snapshots are not set
+/// aside and the store is not wiped out from under it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_store_held_by_a_live_session_is_refused_at_start_and_not_wiped() {
     let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
@@ -2091,10 +2727,10 @@ async fn a_store_taken_after_the_start_up_check_is_not_wiped_for_a_genesis_repla
     assert_untouched(&before, &store_and_snapshots(&db), "the held store");
 }
 
-/// The same holder, taken after the start-up check, reaches the size probe:
-/// the snapshots are not set aside and the store is not wiped.
+/// The same holder over a store without labels, whose ledger snapshots would
+/// be set aside: the wipe refuses first, and they stay.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_store_taken_after_the_start_up_check_is_refused_by_the_probe() {
+async fn an_unlabelled_store_taken_after_the_start_up_check_changes_nothing() {
     let c = crash_n_ahead(lsm(), 3, Variant::NoLsmSnapshot).await;
     let db = c.image.path().join("db");
     let before = store_and_snapshots(&db);

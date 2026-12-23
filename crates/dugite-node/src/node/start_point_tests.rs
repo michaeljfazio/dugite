@@ -838,7 +838,8 @@ async fn the_replay_save_writes_the_paired_store_snapshot() {
     let label = dugite_ledger::state::utxo_store_snapshot_label(
         &database_path.join("utxo-store"),
         &dugite_ledger::state::utxo_store_snapshot_name(c.tip.0),
-    );
+    )
+    .expect("readable");
     assert_eq!(
         label,
         Some(dugite_ledger::state::utxo_snapshot_label(&point(c.tip)))
@@ -1138,4 +1139,83 @@ async fn a_short_replay_saves_no_snapshot_on_the_way() {
         .await;
     let files = super::start_point::ledger_snapshot_files(&db(crash.path()));
     assert_eq!(files.len(), 1, "the one at its end: {files:?}");
+}
+
+/// A replay from genesis is killed after it has saved snapshots, and a ledger
+/// snapshot from before it, newer than all of them, is still on disk without its
+/// store snapshot. The next start takes the replay's newest pair, not the old
+/// snapshot, and ends in the state of a replay that was never interrupted. So does
+/// a start after a kill between the two files of a save.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_replay_goes_on_from_its_own_snapshot_beside_an_old_one() {
+    let storage = lsm_storage();
+    let crash = killed_over_five_epochs(&storage).await;
+    let replayed = |dir: std::path::PathBuf| {
+        let storage = storage.clone();
+        async move {
+            let node = build_node(&dir, storage);
+            let start = node.ledger_state.read().await.tip.point.clone();
+            let (_stop, stopped) = tokio::sync::watch::channel(false);
+            node.replay_from_chunk_files(&db(&dir).join("immutable"), stopped)
+                .await;
+            assert_eq!(node.ledger_halted(), None);
+            (start, node)
+        }
+    };
+    let whole = tempfile::tempdir().expect("tempdir");
+    super::utxo_pairing_tests::copy_image(crash.path(), whole.path());
+    let (_, node) = replayed(whole.path().to_path_buf()).await;
+    let expected = whole_state(&node).await;
+    let end = node.ledger_state.read().await.tip.point.clone();
+    drop(node);
+    let end = end.slot().expect("control: not genesis").0;
+    let old = ledger_files_at(whole.path(), end);
+    assert_eq!(old.len(), 2, "control: the ledger file and its sidecar");
+
+    let kills = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let after_save: std::sync::Arc<dyn Fn(u64) + Send + Sync> = {
+        let (kills, live) = (kills.clone(), crash.path().to_path_buf());
+        std::sync::Arc::new(move |slot| {
+            let image = tempfile::tempdir().expect("tempdir");
+            super::utxo_pairing_tests::copy_image(&live, image.path());
+            kills.lock().push((slot, image));
+        })
+    };
+    let (start, node) = super::sync::AFTER_REPLAY_SNAPSHOT_FOR_TEST
+        .scope(after_save, replayed(crash.path().to_path_buf()))
+        .await;
+    assert_eq!(start, Point::Origin, "control: from genesis");
+    drop(node);
+    let mut kills = std::mem::take(&mut *kills.lock());
+    kills.retain(|(slot, _)| *slot < end);
+    assert!(kills.len() >= 5, "control: {} kills", kills.len());
+
+    for n in [0, 4] {
+        for ledger_file_written in [true, false] {
+            let (slot, image) = &kills[n];
+            let dir = tempfile::tempdir().expect("tempdir");
+            super::utxo_pairing_tests::copy_image(image.path(), dir.path());
+            for file in &old {
+                let to = db(dir.path()).join(file.file_name().unwrap());
+                std::fs::copy(file, to).expect("copy");
+            }
+            relink_latest(dir.path(), end);
+            if !ledger_file_written {
+                for file in ledger_files_at(dir.path(), *slot) {
+                    std::fs::remove_file(file).expect("remove");
+                }
+            }
+            let (start, node) = replayed(dir.path().to_path_buf()).await;
+            let want = match (ledger_file_written, n) {
+                (true, _) => Some(*slot),
+                (false, 0) => None,
+                (false, _) => Some(kills[n - 1].0),
+            };
+            assert_eq!(start.slot().map(|s| s.0), want, "kill {n}");
+            assert!(
+                whole_state(&node).await == expected,
+                "kill {n}, ledger file written: {ledger_file_written}"
+            );
+        }
+    }
 }

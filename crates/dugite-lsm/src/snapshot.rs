@@ -176,6 +176,15 @@ pub fn load_snapshot_metadata(snapshots_dir: &Path, name: &str) -> Result<Snapsh
     SnapshotMetadata::from_bytes(&meta_bytes)
 }
 
+/// See [`crate::find_snapshot_label`].
+pub fn find_snapshot_label(snapshots_dir: &Path, name: &str) -> std::io::Result<Option<String>> {
+    match fs::read(metadata_path(snapshots_dir, name)) {
+        Ok(bytes) => Ok(SnapshotMetadata::from_bytes(&bytes).ok().map(|m| m.label)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// Delete a snapshot directory and all its contents.
 pub fn delete_snapshot(snapshots_dir: &Path, name: &str) -> Result<()> {
     let snap_dir = snapshots_dir.join(name);
@@ -423,6 +432,37 @@ mod tests {
     /// A crash during a save leaves `<name>.staging` (complete or not) or a
     /// directory without `metadata.bin`. Neither is listed, so nothing reads
     /// a snapshot that was never finished.
+    /// Missing and undecodable metadata are "no snapshot"; a failed read is an
+    /// error.
+    #[test]
+    fn find_snapshot_label_tells_a_failed_read_from_a_missing_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = |name: &str| metadata_path(dir.path(), name);
+        let find = |name: &str| find_snapshot_label(dir.path(), name);
+        assert_eq!(find("absent").unwrap(), None);
+        assert_eq!(
+            find_snapshot_label(&dir.path().join("no-directory"), "x").unwrap(),
+            None
+        );
+        for name in ["whole", "short", "unreadable"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let whole = SnapshotMetadata {
+            label: "a label".to_string(),
+            runs: vec![(0, 1)],
+            next_run_id: 2,
+        }
+        .to_bytes()
+        .unwrap();
+        fs::write(meta("whole"), &whole).unwrap();
+        assert_eq!(find("whole").unwrap().as_deref(), Some("a label"));
+        fs::write(meta("short"), &whole[..5]).unwrap();
+        assert_eq!(find("short").unwrap(), None);
+        // A directory in place of the file: the read fails for every user.
+        fs::create_dir(meta("unreadable")).unwrap();
+        find("unreadable").expect_err("a failed read is not a missing snapshot");
+    }
+
     #[test]
     fn test_list_snapshots_skips_staging_and_incomplete_directories() {
         let dir = tempfile::tempdir().unwrap();

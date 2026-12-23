@@ -20,7 +20,7 @@ upgrade costs you:
 | UTxO store schema bumped | Same as a `SNAPSHOT_VERSION` bump, and the LSM UTxO store is **wiped and rebuilt** by the replay. |
 | Import format changed | **Full `mithril-import` required.** Replay cannot repair it. |
 
-The current value is **50**, defined at
+The current value is **51**, defined at
 `crates/dugite-ledger/src/state/snapshot.rs`.
 
 The LSM UTxO store, `<database-path>/utxo-store/`, has its own value layout,
@@ -42,6 +42,21 @@ a supervisor end it: the next start begins it again. `/live` stays 200 while the
 replay applies blocks. In versions up to v2.8.0 it turns 503 after
 `--liveness-threshold-secs` (600), so set the Helm value `livenessThresholdSecs: 0`
 if you start a replay with one of those.
+
+A ledger snapshot that keeps its UTxOs in the store is used only with the
+store snapshot saved at the same block. If no ledger snapshot can be used, the
+node logs `The ledger is replayed from genesis over the stored blocks` with the
+reason for each one, wipes `utxo-store/` and replays from genesis. The stored
+blocks are kept. Snapshots that lost their store snapshot are set aside like an
+unreadable one, by renaming them to `<name>.bin.v<NN>-unreadable`. If the store is
+wiped because the node starts from a snapshot that carries its own UTxOs, the
+ones that had a store snapshot keep their names, but no start uses them: their
+store snapshot is gone. Releases up to
+v2.8.0 used them with whatever the store held.
+
+If a store snapshot's metadata cannot be *read* (permissions, disk, open file
+limit), the node refuses to start, names the file, and neither wipes the store nor sets a snapshot
+aside.
 
 A version mismatch is never destructive. The unreadable snapshot is *renamed*,
 not deleted — to `<name>.bin.v<NN>-unreadable` — and the node logs:

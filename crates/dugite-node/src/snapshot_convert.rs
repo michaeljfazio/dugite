@@ -78,7 +78,7 @@ fn stream_source_lsm<F: FnMut(TransactionInput, TransactionOutput)>(
     let slot = state.tip.point.slot().map(|s| s.0).unwrap_or(0);
     let slot_name = dugite_ledger::state::utxo_store_snapshot_name(slot);
     let tip_label = dugite_ledger::state::utxo_snapshot_label(&state.tip.point);
-    let name = match dugite_ledger::state::utxo_store_snapshot_label(&store_path, &slot_name) {
+    let name = match dugite_ledger::state::utxo_store_snapshot_label(&store_path, &slot_name)? {
         Some(label) if label == tip_label => slot_name,
         Some(label) => {
             return Err(anyhow!(
@@ -288,7 +288,8 @@ mod tests {
         );
         assert!(lsm.join("utxo-store").exists());
         assert_eq!(
-            dugite_ledger::state::utxo_store_snapshot_label(&lsm.join("utxo-store"), "slot-0"),
+            dugite_ledger::state::utxo_store_snapshot_label(&lsm.join("utxo-store"), "slot-0")
+                .expect("readable"),
             Some(dugite_ledger::state::utxo_snapshot_label(
                 &lsm_state.tip.point
             )),

@@ -22,6 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
+use dugite_ledger::state::UnreadableStoreSnapshot;
 use dugite_primitives::hash::Hash32;
 use dugite_primitives::time::SlotNo;
 use tracing::{debug, info, warn};
@@ -46,13 +47,25 @@ pub(crate) struct SnapshotFile {
     pub path: PathBuf,
 }
 
-/// Every `ledger-snapshot-epoch*.bin` file, newest tip slot first; legacy
-/// names without a slot last.
+/// [`list_ledger_snapshots`], where a folder that cannot be read counts as one
+/// without snapshots: decide nothing destructive on this list.
 pub(crate) fn ledger_snapshot_files(database_path: &Path) -> Vec<SnapshotFile> {
-    let mut files: Vec<SnapshotFile> = std::fs::read_dir(database_path)
+    list_ledger_snapshots(database_path).unwrap_or_default()
+}
+
+/// Every `ledger-snapshot-epoch*.bin` file, newest tip slot first; legacy
+/// names without a slot last. An error is a failed read of the folder: which
+/// snapshots there are is unknown then.
+pub(crate) fn list_ledger_snapshots(database_path: &Path) -> std::io::Result<Vec<SnapshotFile>> {
+    #[cfg(test)]
+    tests_failed_read::check(database_path)?;
+    let entries = match std::fs::read_dir(database_path) {
+        Ok(entries) => entries.collect::<std::io::Result<Vec<_>>>()?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let mut files: Vec<SnapshotFile> = entries
         .into_iter()
-        .flatten()
-        .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
             let rest = name
@@ -74,7 +87,7 @@ pub(crate) fn ledger_snapshot_files(database_path: &Path) -> Vec<SnapshotFile> {
         })
         .collect();
     files.sort_by_key(|f| std::cmp::Reverse((f.slot.is_some(), f.slot, f.epoch)));
-    files
+    Ok(files)
 }
 
 /// How final a snapshot's tip is on the selected chain.
@@ -103,6 +116,9 @@ pub(crate) struct Candidate {
     pub depth: Depth,
     /// At or below the ImmutableDB tip: on every chain the node can still select.
     pub immutable: bool,
+    /// Listed without a UTxO store snapshot at its tip, because it says it
+    /// carries its own UTxOs. Once loaded it must have them.
+    pub must_carry_utxos: bool,
 }
 
 impl Candidate {
@@ -154,18 +170,64 @@ fn holds_its_utxos(path: &Path) -> bool {
         .is_some_and(|m| m.backend == dugite_ledger::SnapshotBackend::DugiteMem.as_tag())
 }
 
-/// Whether a ledger snapshot in `database_path` keeps its UTxOs in the store.
-pub(crate) fn a_snapshot_needs_the_store(database_path: &Path) -> bool {
-    ledger_snapshot_files(database_path)
-        .iter()
-        .any(|file| !holds_its_utxos(&file.path))
+/// A folder that cannot be read, for the refusal to start.
+pub(crate) fn unreadable_folder(
+    path: &Path,
+    e: std::io::Error,
+) -> dugite_ledger::state::UnreadableStoreSnapshot {
+    dugite_ledger::state::UnreadableStoreSnapshot {
+        path: path.to_path_buf(),
+        error: e.to_string(),
+        out_of_file_handles: dugite_ledger::utxo_store::UtxoStoreError::Io(e)
+            .is_out_of_file_handles(),
+    }
+}
+
+/// Test seam: one read of a folder fails. Thread-local; `Node::new` runs on the
+/// calling thread.
+#[cfg(test)]
+pub(crate) mod tests_failed_read {
+    use std::path::{Path, PathBuf};
+
+    thread_local! {
+        /// The folder, the OS error, and how many reads of it succeed before.
+        static FAILS: std::cell::RefCell<Option<(PathBuf, i32, usize)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(crate) fn arm(path: &Path, os_error: i32, after: usize) {
+        FAILS.with(|f| *f.borrow_mut() = Some((path.to_path_buf(), os_error, after)));
+    }
+
+    /// Whether the failure was not met yet. Disarms it.
+    pub(crate) fn disarm() -> bool {
+        FAILS.with(|f| f.borrow_mut().take().is_some())
+    }
+
+    pub(crate) fn check(path: &Path) -> std::io::Result<()> {
+        FAILS.with(|f| {
+            let mut f = f.borrow_mut();
+            match f.as_mut() {
+                Some((armed, _, after)) if armed == path && *after > 0 => {
+                    *after -= 1;
+                    Ok(())
+                }
+                Some((armed, os_error, _)) if armed == path => {
+                    let e = std::io::Error::from_raw_os_error(*os_error);
+                    *f = None;
+                    Err(e)
+                }
+                _ => Ok(()),
+            }
+        })
+    }
 }
 
 /// Every ledger snapshot whose tip is on the ChainDB's selected chain,
 /// newest first, with how deep it is.
 ///
 /// The tip hash comes from the sidecar, then from the paired store
-/// snapshot's label, and only then from `load_hash` (a full load; pass one
+/// snapshot's label, and only then from `load` (a full load; pass one
 /// that returns `None` where that is too costly). A file whose hash is
 /// unknown, whose tip is not the selected chain's block at its slot, or that
 /// lacks its store snapshot under [`StorePairing::Required`] is left out.
@@ -174,16 +236,16 @@ pub(crate) fn candidates(
     chain_db: &dugite_storage::ChainDB,
     k: u64,
     pairing: &StorePairing,
-    load_hash: &mut dyn FnMut(&Path) -> Option<Hash32>,
+    load: &mut dyn FnMut(&Path) -> Option<Loaded>,
 ) -> Vec<Candidate> {
-    candidates_and_passed_over(
-        database_path,
-        chain_db,
-        k,
-        pairing,
-        load_hash,
-        &mut Vec::new(),
-    )
+    candidates_and_passed_over(database_path, chain_db, k, pairing, load, &mut Vec::new())
+}
+
+/// What loading a ledger snapshot file says about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Loaded {
+    pub hash: Hash32,
+    pub carries_utxos: bool,
 }
 
 /// A ledger snapshot the node does not start from, and why.
@@ -192,6 +254,35 @@ pub(crate) struct PassedOver {
     pub path: PathBuf,
     pub slot: u64,
     pub reason: &'static str,
+    /// The read that failed, when that is the reason. Whether the snapshot
+    /// has its pair is then unknown: a start must not go on to an older one or
+    /// to genesis, which would delete the pair with the store.
+    pub unreadable: Option<UnreadableStoreSnapshot>,
+}
+
+/// The reason of a [`PassedOver`] snapshot that keeps its UTxOs in a store
+/// that has no snapshot saved at its tip.
+pub(crate) const NO_PAIR: &str = "it has no UTxO store snapshot saved at its tip";
+
+/// The passed-over snapshots, newest first, each with its reason, as a sentence
+/// for the warning of a start from genesis. Empty when there are none.
+pub(crate) fn list_passed_over(passed_over: &[PassedOver]) -> String {
+    if passed_over.is_empty() {
+        return String::new();
+    }
+    let mut newest_first: Vec<&PassedOver> = passed_over.iter().collect();
+    newest_first.sort_by_key(|p| std::cmp::Reverse(p.slot));
+    let snapshots: Vec<String> = newest_first
+        .iter()
+        .map(|p| {
+            format!(
+                "{} ({})",
+                p.path.file_name().unwrap_or_default().to_string_lossy(),
+                p.reason
+            )
+        })
+        .collect();
+    format!(" Not used: {}.", snapshots.join("; "))
 }
 
 /// Why a candidate of this depth is not a start point; `None` when it is
@@ -210,16 +301,17 @@ pub(crate) fn not_a_start_point(depth: Depth, immutable_db_is_empty: bool) -> Op
     }
 }
 
-/// Log, at info, every passed-over snapshot newer than the start point the
-/// node used (`start_slot`; `None` for genesis), with the reason. Without it
-/// an operator cannot tell why an older snapshot was restored.
-pub(crate) fn log_passed_over(passed_over: &[PassedOver], start_slot: Option<u64>) {
+/// Log, at info, every passed-over snapshot newer than the one the node
+/// starts from, with the reason. Without it an operator cannot tell why an
+/// older snapshot was restored. (A start from genesis: see
+/// [`list_passed_over`].)
+pub(crate) fn log_passed_over(passed_over: &[PassedOver], start_slot: u64) {
     for p in passed_over {
-        if start_slot.is_none_or(|s| p.slot > s) {
+        if p.slot > start_slot {
             info!(
                 snapshot = %p.path.display(),
                 slot = p.slot,
-                start_slot = ?start_slot,
+                start_slot,
                 reason = p.reason,
                 "Ledger snapshot newer than the start point passed over",
             );
@@ -234,53 +326,81 @@ pub(crate) fn candidates_and_passed_over(
     chain_db: &dugite_storage::ChainDB,
     k: u64,
     pairing: &StorePairing,
-    load_hash: &mut dyn FnMut(&Path) -> Option<Hash32>,
+    load: &mut dyn FnMut(&Path) -> Option<Loaded>,
     passed_over: &mut Vec<PassedOver>,
 ) -> Vec<Candidate> {
-    let mut pass = |path: &Path, slot: u64, reason: &'static str| {
-        passed_over.push(PassedOver {
-            path: path.to_path_buf(),
-            slot,
-            reason,
-        });
-    };
     let tip_block_no = chain_db.get_tip().block_number.0;
     let immutable_tip_block_no = chain_db.get_immutable_tip().block_number.0;
     let immutable_tip_slot = chain_db.get_immutable_tip_point().and_then(|p| p.slot());
     let has_immutable = immutable_tip_slot.is_some();
     let mut out = Vec::new();
-    for file in ledger_snapshot_files(database_path) {
+    let files = match list_ledger_snapshots(database_path) {
+        Ok(files) => files,
+        Err(e) => {
+            passed_over.push(PassedOver {
+                path: database_path.to_path_buf(),
+                slot: 0,
+                reason: "the database folder cannot be read",
+                unreadable: Some(unreadable_folder(database_path, e)),
+            });
+            return out;
+        }
+    };
+    for file in files {
         let Some(slot) = file.slot else { continue };
         if slot == 0 && sidecar_tip_hash(&file.path).is_none() {
             // An Origin snapshot: starting from genesis is the same thing.
             continue;
         }
-        let needs_store =
-            matches!(pairing, StorePairing::Required { .. }) && !holds_its_utxos(&file.path);
+        let sidecar_hash = sidecar_tip_hash(&file.path);
         let store_tip = match pairing {
             StorePairing::Required { store_dir } => {
-                dugite_ledger::state::utxo_store_snapshot_tip(store_dir, slot).map(|(_, h)| h)
+                match dugite_ledger::state::utxo_store_snapshot_tip(store_dir, slot) {
+                    Ok(tip) => tip.map(|(_, h)| h),
+                    // Whatever its sidecar says: that can be wrong, and then the
+                    // store would be wiped with the pair in it.
+                    Err(e) => {
+                        warn!(snapshot = %file.path.display(), "Ledger snapshot passed over: {e}");
+                        passed_over.push(PassedOver {
+                            path: file.path.clone(),
+                            slot,
+                            reason: "its UTxO store snapshot cannot be read",
+                            unreadable: Some(e),
+                        });
+                        continue;
+                    }
+                }
             }
             StorePairing::NotNeeded => None,
         };
-        let Some(hash) = sidecar_tip_hash(&file.path)
-            .or(store_tip)
-            .or_else(|| load_hash(&file.path))
-        else {
+        let mut pass = |path: &Path, slot: u64, reason: &'static str| {
+            passed_over.push(PassedOver {
+                path: path.to_path_buf(),
+                slot,
+                reason,
+                unreadable: None,
+            });
+        };
+        let mut loaded = None;
+        let Some(hash) = sidecar_hash.or(store_tip).or_else(|| {
+            loaded = load(&file.path);
+            loaded.map(|l| l.hash)
+        }) else {
             debug!(snapshot = %file.path.display(), "ledger snapshot tip unknown; not a candidate");
             pass(&file.path, slot, "its tip hash is unknown");
             continue;
         };
-        if needs_store && store_tip != Some(hash) {
+        let unpaired = matches!(pairing, StorePairing::Required { .. }) && store_tip != Some(hash);
+        // A file without a sidecar was loaded for its hash: its content says.
+        if unpaired
+            && !holds_its_utxos(&file.path)
+            && !loaded.is_some_and(|l: Loaded| l.carries_utxos)
+        {
             debug!(
                 snapshot = %file.path.display(),
                 "ledger snapshot has no UTxO store snapshot saved at its tip; not a candidate"
             );
-            pass(
-                &file.path,
-                slot,
-                "it has no UTxO store snapshot saved at its tip",
-            );
+            pass(&file.path, slot, NO_PAIR);
             continue;
         }
         // An index that cannot be read passes the snapshot over too. The ChainDB
@@ -308,6 +428,7 @@ pub(crate) fn candidates_and_passed_over(
             hash,
             depth,
             immutable: immutable_tip_slot.is_some_and(|tip| slot <= tip.0),
+            must_carry_utxos: unpaired,
         });
     }
     out
@@ -529,13 +650,13 @@ pub(crate) fn adopt_standalone_latest(database_path: &Path) {
 }
 
 #[cfg(unix)]
-fn same_file(a: &Path, _b: &Path, b_meta: &std::fs::Metadata) -> bool {
+pub(crate) fn same_file(a: &Path, _b: &Path, b_meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(a).is_ok_and(|m| m.dev() == b_meta.dev() && m.ino() == b_meta.ino())
 }
 
 #[cfg(not(unix))]
-fn same_file(a: &Path, b: &Path, _b_meta: &std::fs::Metadata) -> bool {
+pub(crate) fn same_file(a: &Path, b: &Path, _b_meta: &std::fs::Metadata) -> bool {
     std::fs::read(a).ok() == std::fs::read(b).ok()
 }
 
@@ -867,6 +988,7 @@ mod tests {
             hash: Hash32::from_bytes([slot as u8; 32]),
             depth,
             immutable: depth == Depth::Immutable,
+            must_carry_utxos: false,
         }
     }
 

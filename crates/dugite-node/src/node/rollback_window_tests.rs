@@ -648,7 +648,12 @@ async fn newest_candidate_at_or_before(h: &Harness, target: u64) -> Option<std::
         &mut |p| {
             dugite_ledger::LedgerState::load_snapshot(p)
                 .ok()
-                .and_then(|s| s.tip.point.hash().copied())
+                .and_then(|s| {
+                    Some(super::start_point::Loaded {
+                        hash: *s.tip.point.hash()?,
+                        carries_utxos: !s.utxo.utxo_set.is_empty(),
+                    })
+                })
         },
     )
     .into_iter()
