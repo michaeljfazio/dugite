@@ -3346,6 +3346,74 @@ mod proptests {
         ]
     }
 
+    /// The store of the properties that must flush and compact within one case.
+    ///
+    /// A case is at most 100 small entries (about 170 bytes of key and value on average), so
+    /// the memtable is 512 bytes: it is flushed about every third insert, and every fourth
+    /// flush is a compaction. The page is 4 KiB, which still holds the largest entry (63 + 255
+    /// bytes and its framing): with the default 64 KiB every run file of a few hundred bytes
+    /// was padded to 64 KiB.
+    ///
+    /// What a case costs is the files it creates, deletes and renames: three per run, a
+    /// manifest per flush and per compaction. That is fast on Linux and slow on a busy macOS
+    /// volume, so the memtable is not the 256 bytes it was, which flushed on nearly every
+    /// insert.
+    fn small_store_config() -> LsmConfig {
+        LsmConfig {
+            memtable_size: 512,
+            page_size: 4096,
+            wal_enabled: false,
+            fsync: false,
+            ..LsmConfig::default()
+        }
+    }
+
+    /// With [`small_store_config`], a workload the size of an average case still flushes
+    /// and compacts several times: 48 entries of 144 bytes fill the memtable every fourth
+    /// insert.
+    #[test]
+    fn the_small_store_flushes_and_compacts_several_times_per_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tree = LsmTree::open(dir.path(), small_store_config()).unwrap();
+        let first_run = tree.next_run_id;
+
+        for i in 0..48u8 {
+            let mut key = vec![0u8; 16];
+            key[0] = i;
+            tree.insert(&Key::new(key), &Value::new(vec![i; 128]))
+                .unwrap();
+        }
+
+        // Every run written, by a flush or by a compaction, takes the next id.
+        let written = tree.next_run_id - first_run;
+        let live: u64 = tree.levels.iter().map(|l| l.num_runs() as u64).sum();
+        // Runs that are no longer in a level were merged away by a compaction, four at a time.
+        let merged_away = written - live;
+        assert!(
+            written >= 12,
+            "{written} runs written for 48 inserts: the memtable is hardly ever flushed"
+        );
+        assert!(
+            merged_away >= 8,
+            "{merged_away} runs merged away ({written} written, {live} live): \
+             fewer than two compactions"
+        );
+        assert!(
+            tree.levels.iter().skip(1).any(|l| !l.is_empty()),
+            "no run below level 0"
+        );
+        for i in 0..48u8 {
+            let mut key = vec![0u8; 16];
+            key[0] = i;
+            assert_eq!(
+                tree.get(&Key::new(key))
+                    .unwrap()
+                    .map(|v| v.as_bytes().to_vec()),
+                Some(vec![i; 128])
+            );
+        }
+    }
+
     proptest! {
         /// Property: every inserted key can be read back unless subsequently deleted.
         #[test]
@@ -3353,12 +3421,7 @@ mod proptests {
             entries in prop::collection::vec((arb_key(), arb_value()), 1..50)
         ) {
             let dir = tempfile::tempdir().unwrap();
-            let config = LsmConfig {
-                memtable_size: 256,
-                wal_enabled: false,
-                fsync: false,
-                ..LsmConfig::default()
-            };
+            let config = small_store_config();
             let mut tree = LsmTree::open(dir.path(), config).unwrap();
 
             for (key, value) in &entries {
@@ -3408,12 +3471,7 @@ mod proptests {
             entries in prop::collection::vec((arb_key(), arb_value()), 1..30)
         ) {
             let dir = tempfile::tempdir().unwrap();
-            let config = LsmConfig {
-                memtable_size: 256,
-                wal_enabled: false,
-                fsync: false,
-                ..LsmConfig::default()
-            };
+            let config = small_store_config();
             let mut tree = LsmTree::open(dir.path(), config).unwrap();
 
             for (key, value) in &entries {
@@ -3441,12 +3499,7 @@ mod proptests {
             ops in prop::collection::vec(arb_op(), 1..100)
         ) {
             let dir = tempfile::tempdir().unwrap();
-            let config = LsmConfig {
-                memtable_size: 256,
-                wal_enabled: false,
-                fsync: false,
-                ..LsmConfig::default()
-            };
+            let config = small_store_config();
             let mut tree = LsmTree::open(dir.path(), config).unwrap();
 
             // Track expected state
