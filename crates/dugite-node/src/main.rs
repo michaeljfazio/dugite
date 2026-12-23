@@ -748,6 +748,14 @@ fn dump_snapshot_ledger(
         .map(|sg| sg.network_magic)
         .or(node_config.network_magic)
         .unwrap_or_else(|| node_config.network.magic());
+    // As `Node::new`: no dump of a ledger that no node builds.
+    if let Some(sg) = shelley_genesis_opt.as_ref() {
+        node::refuse_injection_on_mainnet(
+            sg,
+            &node_config.hard_fork_triggers(),
+            node::epoch::shelley_transition_epoch_for_magic(network_magic),
+        )?;
+    }
     let mut conway_injection = genesis::ConwayInjection::default();
     let mut conway_v3_cost_model: Option<Vec<i64>> = None;
     if let Some(ref genesis_path) = node_config.conway_genesis_file {

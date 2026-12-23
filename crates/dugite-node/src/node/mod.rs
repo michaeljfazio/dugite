@@ -2448,6 +2448,13 @@ impl Node {
                 args.config.network.magic()
             }
         });
+        if let Some(ref sg) = shelley_genesis {
+            refuse_injection_on_mainnet(
+                sg,
+                &args.config.hard_fork_triggers(),
+                epoch::shelley_transition_epoch_for_magic(network_magic),
+            )?;
+        }
         // Before the open, which may cut a chain it takes for damaged, and before a
         // replay from genesis, which would run another network's blocks over this
         // genesis. The marker is written once the database is open.
@@ -13296,6 +13303,69 @@ pub(crate) fn genesis_start(
             .collect(),
         byron_slots: shelley_epoch.saturating_mul(byron_epoch_length),
     }
+}
+
+/// Refuse a Shelley genesis with `networkId` Mainnet on a chain that does not start in
+/// Byron, whether or not it has anything to inject.
+///
+/// cardano-node injects the genesis funds and staking into the state of the era that is
+/// current at slot 0, if that era is Shelley-based (ouroboros-consensus 5.5.0.0
+/// `Ouroboros/Consensus/Cardano/Node.hs` L884-886 `hap perEraInjections st`, with the
+/// identity for Byron, and `shelleyInjection` L929-946 calling `L.injectIntoTestState`
+/// without a condition). The ledger's function refuses Mainnet before it looks at any
+/// source (cardano-ledger 8af7a3a915 `Shelley/Transition.hs` L251-253):
+/// ```haskell
+/// injectInitialFundsAndStaking hasFS injectCreds cfg nes = do
+///   let network = cfg ^. tcNetworkIDG
+///   when (network == Mainnet) $ throwIO InjectionNotAllowedOnMainnet
+/// ```
+/// and so do `registerInitialFunds` (L648-650), `injectStakePools` (L535),
+/// `injectStakeCredentials` (L278) and Conway's `injectDRepsThenDelegs`
+/// (`Conway/Transition.hs` L103). Empty sources make no difference.
+///
+/// Nothing else in cardano-node asks: its genesis readers check the hash and
+/// `validateGenesis` (epoch length, KES evolutions, quorum; cardano-node 11.2.4
+/// `Cardano/Node/Protocol/Shelley.hs`, cardano-ledger `Shelley/Genesis.hs` L718), and
+/// `protocolInfoCardano` refuses only more than one set of credentials on Mainnet
+/// (`Node.hs` L518-520). So a chain that starts in Byron, as mainnet does, is never
+/// asked, and is not refused here.
+///
+/// LIMIT: the start era is the configured one, not the chain's. A custom network with
+/// `networkId` Mainnet that began in Byron, has a magic this node does not know and no
+/// `TestShelleyHardForkAtEpoch` in its configuration is taken to start in Shelley and is
+/// refused here, where cardano-node (which leaves Byron by protocol version) starts it;
+/// a database of such a chain does not change that, since this runs before it is opened.
+/// The error names the setting that helps. The assumed start era of an unknown magic is
+/// a defect of its own, with its own issue.
+///
+/// (`ShelleyGenesis::load_with_hash` still refuses, on any chain, a Mainnet genesis
+/// that names an `extraConfig` source: stricter than cardano-node, which never reads
+/// the sources of a chain that starts in Byron.)
+pub(crate) fn refuse_injection_on_mainnet(
+    shelley: &ShelleyGenesis,
+    triggers: &std::collections::BTreeMap<dugite_primitives::era::Era, u64>,
+    shelley_transition_epoch: u64,
+) -> Result<()> {
+    let start = dugite_ledger::start_era(triggers, shelley_transition_epoch);
+    if shelley.network_id == "Mainnet" && start.is_shelley_based() {
+        // Without the setting the Shelley epoch is the one of the network's magic, and 0
+        // for a magic the node does not know (`epoch::shelley_transition_epoch_for_magic`).
+        let assumed = if triggers.contains_key(&dugite_primitives::era::Era::Shelley) {
+            ""
+        } else {
+            " The configuration has no TestShelleyHardForkAtEpoch, and dugite takes Shelley \
+             to begin at epoch 0 on a network whose magic it does not know. If this network \
+             began in Byron, set TestShelleyHardForkAtEpoch to the epoch in which Shelley \
+             began on it."
+        };
+        anyhow::bail!(
+            "Injection of initial data is not allowed on Mainnet: the Shelley genesis has \
+             networkId Mainnet and the chain starts in {start}, where the node injects the \
+             genesis funds and staking, empty or not. cardano-node refuses such a chain \
+             too. A chain with networkId Mainnet has to start in Byron.{assumed}"
+        );
+    }
+    Ok(())
 }
 
 /// Whether the chain's first block is in Conway or later ([`dugite_ledger::start_era`]).
