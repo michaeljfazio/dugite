@@ -561,3 +561,75 @@ fn a_refused_query_is_our_end_and_a_closed_socket_is_not() {
         assert!(!super::ended_by_this_node(&ProtocolError::Mux(gone)));
     }
 }
+
+// ── A local query does not hold the shared handler's lock ───────────────────────
+
+/// While a query of a local client runs (here: stuck in the UTxO provider), the shared
+/// query handler can be locked for writing, which is what `update_query_state` does on
+/// the task that applies blocks. Held under the read guard, the query made that wait
+/// until it was done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_running_local_query_does_not_hold_the_query_handlers_lock() {
+    use crate::node::n2c_query::types::{NodeStateSnapshot, UtxoQueryProvider, UtxoSnapshot};
+    use crate::node::n2c_query::QueryHandler;
+    use dugite_network::UtxoViewPoint;
+    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Says that the whole-set walk has begun, then waits to be let go.
+    struct Stuck {
+        begun: Mutex<mpsc::Sender<()>>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+    impl UtxoQueryProvider for Stuck {
+        fn utxos_at_address_bytes(
+            &self,
+            _addr_bytes: &[u8],
+            _at: &UtxoViewPoint,
+        ) -> Option<Vec<UtxoSnapshot>> {
+            Some(vec![])
+        }
+        fn utxos_all(&self, _at: &UtxoViewPoint) -> Option<Vec<UtxoSnapshot>> {
+            self.begun.lock().unwrap().send(()).unwrap();
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(30));
+            Some(vec![])
+        }
+    }
+
+    let (begun_tx, begun_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let mut handler = QueryHandler::new(11);
+    handler.set_utxo_provider(Arc::new(Stuck {
+        begun: Mutex::new(begun_tx),
+        release: Mutex::new(release_rx),
+    }));
+    let shared = Arc::new(tokio::sync::RwLock::new(handler));
+
+    let per_query = super::PerQueryHandler(shared.clone());
+    let query = tokio::task::spawn_blocking(move || {
+        let acquired = Arc::new(NodeStateSnapshot::default());
+        // GetUTxOWhole is block query 7 and has no argument.
+        dugite_network::QueryHandler::handle_block_query(&per_query, &acquired, 7, &[])
+    });
+    tokio::task::spawn_blocking(move || begun_rx.recv_timeout(Duration::from_secs(30)))
+        .await
+        .unwrap()
+        .expect("the query reached the provider");
+
+    // The query is in flight. The writer must not wait for it.
+    let locked = tokio::time::timeout(Duration::from_secs(5), shared.write()).await;
+    let in_time = locked.is_ok();
+    drop(locked);
+    release_tx.send(()).unwrap();
+    let answered = query.await.unwrap();
+    assert!(
+        in_time,
+        "the handler's write lock waited for a running query"
+    );
+    assert!(answered.is_ok(), "{answered:?}");
+}
