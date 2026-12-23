@@ -25,23 +25,101 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::genesis_peer_state::{CandidateFragment, WithOrigin};
+use crate::genesis_peer_state::{CandidateFragment, FragAnchor, WithOrigin};
 
 /// Snapshot of the dynamo's candidate state carried by every jump
 /// (Haskell `JumpInfo` — `jTheirFragment` is the candidate fragment; the
 /// anchor stands in for `jMostRecentIntersection`).
+///
+/// `jTheirFragment` starts at the block before our last k. Here a candidate starts at
+/// the intersection of the dynamo with us, which a jumper need not have: its chain may
+/// leave ours before that. So the part of our chain in between comes with it.
 #[derive(Debug, Clone)]
 pub struct JumpInfo {
+    /// Our blocks before the anchor of `fragment`, oldest first, from the block before
+    /// our last k (or Origin) on. The dynamo has them too.
+    before: imbl::Vector<FragAnchor>,
     pub fragment: CandidateFragment,
+    /// The block before our last k when the jump was made. Our chain grows after the
+    /// intersection, so it can come after the first point, also inside `fragment`.
+    /// Haskell's fragment starts there; what comes before it is not searched.
+    oldest: FragAnchor,
 }
 
 impl JumpInfo {
+    /// `ours`: our last k blocks and the one before them, up to the intersection with
+    /// the peer, oldest first. `oldest`: the block before our last k now.
+    fn new(
+        ours: &imbl::Vector<FragAnchor>,
+        fragment: CandidateFragment,
+        oldest: FragAnchor,
+    ) -> Self {
+        // The anchor is the intersection, a block of ours that the peer rolled back to,
+        // or a later block. Nothing goes before the last: the anchor is our immutable
+        // tip then.
+        let anchor = fragment.anchor;
+        let after = ours
+            .iter()
+            .rev()
+            .take_while(|p| p.slot() >= anchor.slot())
+            .position(|p| *p == anchor);
+        let before = match after {
+            Some(after) => ours.take(ours.len() - 1 - after),
+            None => imbl::Vector::new(),
+        };
+        JumpInfo {
+            before,
+            fragment,
+            oldest,
+        }
+    }
+
+    /// The number of blocks after the first point (Haskell `AF.length`).
+    fn len(&self) -> usize {
+        self.before.len() + self.fragment.len()
+    }
+
+    /// How many blocks after the first point the block `point` is.
+    fn position(&self, point: FragAnchor) -> Option<usize> {
+        let anchor = self.before.len();
+        if let Some(i) = self.before.iter().position(|p| *p == point) {
+            return Some(i);
+        }
+        if point == self.fragment.anchor {
+            return Some(anchor);
+        }
+        match point {
+            FragAnchor::Origin => None,
+            FragAnchor::Point(slot, hash) => {
+                Some(anchor + 1 + self.fragment.position(slot, &hash)?)
+            }
+        }
+    }
+
+    /// How many blocks after the first point the search starts.
+    fn start(&self) -> usize {
+        self.position(self.oldest).unwrap_or(0)
+    }
+
+    /// The first point and the `len` blocks after it (Haskell `AF.takeOldest`).
+    fn take_oldest(&self, len: usize) -> Self {
+        let mut taken = self.clone();
+        match self.before.get(len) {
+            Some(head) => {
+                taken.fragment = CandidateFragment::new(*head);
+                taken.before.truncate(len);
+            }
+            None => taken.fragment.entries.truncate(len - self.before.len()),
+        }
+        taken
+    }
+
     /// The point a jumper probes with `MsgFindIntersect` — the fragment
     /// head (Haskell: `AF.headPoint $ jTheirFragment jumpInfo`).
     pub fn tip_point(&self) -> Option<(u64, [u8; 32])> {
         match self.fragment.head() {
-            crate::genesis_peer_state::FragAnchor::Point(s, h) => Some((s, h)),
-            crate::genesis_peer_state::FragAnchor::Origin => None,
+            FragAnchor::Point(s, h) => Some((s, h)),
+            FragAnchor::Origin => None,
         }
     }
 
@@ -123,6 +201,9 @@ struct CsjPeer {
     /// Latest jump-info snapshot for this peer (Haskell `cschJumpInfo`) —
     /// the source for jumps when this peer is (or becomes) the dynamo.
     jump_info: Option<JumpInfo>,
+    /// Our last k blocks and the one before them, up to the intersection with this
+    /// peer, oldest first.
+    ours: imbl::Vector<FragAnchor>,
     /// Wakes the peer's task when its role / pending jump changes.
     notify: Arc<tokio::sync::Notify>,
 }
@@ -272,6 +353,7 @@ impl CsjRegistry {
                 role,
                 next_jump,
                 jump_info: None,
+                ours: imbl::Vector::new(),
                 notify: notify.clone(),
             },
         );
@@ -470,9 +552,30 @@ impl CsjRegistry {
         }
     }
 
+    /// The peer's chain and ours meet at the last of these points: our last k blocks and
+    /// the one before them, oldest first. To be called at each intersection, before
+    /// [`Self::update_jump_info`].
+    pub fn set_our_blocks(&self, addr: &SocketAddr, ours: impl Iterator<Item = FragAnchor>) {
+        if !self.enabled {
+            return;
+        }
+        let ours: imbl::Vector<FragAnchor> = ours.collect();
+        let mut inner = self.inner.lock().expect("csj lock");
+        if let Some(peer) = inner.peers.get_mut(addr) {
+            peer.ours = ours;
+        }
+    }
+
     /// `updateJumpInfo` — called whenever the peer's candidate fragment
     /// advances (any non-disengaged role keeps its snapshot current).
-    pub fn update_jump_info(&self, addr: &SocketAddr, fragment: CandidateFragment) {
+    ///
+    /// `oldest` is the block before our last k now.
+    pub fn update_jump_info(
+        &self,
+        addr: &SocketAddr,
+        fragment: CandidateFragment,
+        oldest: FragAnchor,
+    ) {
         if !self.enabled {
             return;
         }
@@ -483,7 +586,7 @@ impl CsjRegistry {
         if matches!(peer.role, CsjRole::Disengaged { .. }) {
             return;
         }
-        peer.jump_info = Some(JumpInfo { fragment });
+        peer.jump_info = Some(JumpInfo::new(&peer.ours, fragment, oldest));
     }
 
     /// A jumper's `MsgFindIntersect` round-trip completed
@@ -531,11 +634,9 @@ impl CsjRegistry {
                 }
                 JumperRole::Happy { last_good, .. } => {
                     // `mkGoodJumpInfo`: with no prior accepted jump, the
-                    // "good" start is the bad fragment's anchor
+                    // "good" start is the block before our last k
                     // (takeOldest 0 badFragment).
-                    let good = last_good.unwrap_or_else(|| JumpInfo {
-                        fragment: CandidateFragment::new(offered.fragment.anchor),
-                    });
+                    let good = last_good.unwrap_or_else(|| offered.take_oldest(offered.start()));
                     Self::look_for_intersection(&mut inner, *addr, good, offered);
                 }
                 JumperRole::FoundIntersection { .. } => {}
@@ -754,29 +855,13 @@ impl CsjRegistry {
     /// otherwise -> jump to AF.dropNewest (len `div` 2) badFragment
     /// ```
     fn look_for_intersection(inner: &mut Inner, addr: SocketAddr, good: JumpInfo, bad: JumpInfo) {
-        // Entries of `bad` strictly after good's tip.
-        let good_tip = good.tip_point();
-        let search_len = match good_tip {
-            None => bad.fragment.len(),
-            Some((gs, gh)) => {
-                let idx = bad
-                    .fragment
-                    .entries
-                    .iter()
-                    .position(|e| e.slot == gs && e.hash == gh);
-                match idx {
-                    Some(i) => bad.fragment.len() - (i + 1),
-                    // Good tip not ON bad's entries — it is bad's anchor
-                    // (initial bisection with anchor-only good).
-                    None => bad.fragment.len(),
-                }
-            }
-        };
+        // Blocks of `bad` strictly after good's tip. If that comes before the block before
+        // our last k, or is not on `bad`, the search starts at that block, which should
+        // be a good point too.
+        let good_at = bad.position(good.fragment.head()).unwrap_or(0);
+        let search_len = bad.len() - good_at.max(bad.start());
         if search_len <= 1 {
-            let bad_point = match bad.fragment.head() {
-                crate::genesis_peer_state::FragAnchor::Point(s, h) => (s, h),
-                crate::genesis_peer_state::FragAnchor::Origin => (0, [0u8; 32]),
-            };
+            let bad_point = bad.tip_point().unwrap_or((0, [0u8; 32]));
             let Some(peer) = inner.peers.get_mut(&addr) else {
                 return;
             };
@@ -789,9 +874,7 @@ impl CsjRegistry {
             return;
         }
         // Midpoint: drop the newest half of the bad fragment.
-        let keep = bad.fragment.len() - search_len / 2;
-        let mut mid_frag = bad.fragment.clone();
-        mid_frag.entries.truncate(keep);
+        let middle = bad.take_oldest(bad.len() - search_len / 2);
         let Some(peer) = inner.peers.get_mut(&addr) else {
             return;
         };
@@ -799,7 +882,7 @@ impl CsjRegistry {
             good,
             bad: bad.clone(),
         });
-        peer.next_jump = Some(JumpInfo { fragment: mid_frag });
+        peer.next_jump = Some(middle);
         peer.notify.notify_one();
     }
 
@@ -912,7 +995,7 @@ impl CsjRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::genesis_peer_state::{FragAnchor, FragEntry};
+    use crate::genesis_peer_state::FragEntry;
 
     fn h(b: u8) -> [u8; 32] {
         [b; 32]
@@ -935,9 +1018,11 @@ mod tests {
     }
 
     fn ji(anchor: FragAnchor, slots: &[(u64, u8)]) -> JumpInfo {
-        JumpInfo {
-            fragment: frag(anchor, slots),
-        }
+        JumpInfo::new(
+            &imbl::Vector::new(),
+            frag(anchor, slots),
+            FragAnchor::Origin,
+        )
     }
 
     /// Registry with jump size 100, two registered peers: p1 = dynamo,
@@ -989,7 +1074,11 @@ mod tests {
     fn dynamo_jump_trigger_at_jump_size_cadence() {
         let reg = two_peer_registry();
         // Dynamo candidate grows to slot 50: below the boundary (0+100).
-        reg.update_jump_info(&addr(1), frag(FragAnchor::Origin, &[(50, 1)]));
+        reg.update_jump_info(
+            &addr(1),
+            frag(FragAnchor::Origin, &[(50, 1)]),
+            FragAnchor::Origin,
+        );
         reg.on_roll_forward(&addr(1), (50, h(1)));
         assert!(matches!(
             reg.next_instruction(&addr(2)),
@@ -997,7 +1086,11 @@ mod tests {
         ));
         // Header at slot 101: succ(101)=102 > jumpSize+succ(Origin)=101 →
         // jump fires with the CURRENT jump info.
-        reg.update_jump_info(&addr(1), frag(FragAnchor::Origin, &[(50, 1), (101, 2)]));
+        reg.update_jump_info(
+            &addr(1),
+            frag(FragAnchor::Origin, &[(50, 1), (101, 2)]),
+            FragAnchor::Origin,
+        );
         reg.on_roll_forward(&addr(1), (101, h(2)));
         match reg.next_instruction(&addr(2)) {
             CsjInstruction::Jump(ji) => {
@@ -1010,6 +1103,7 @@ mod tests {
         reg.update_jump_info(
             &addr(1),
             frag(FragAnchor::Origin, &[(50, 1), (101, 2), (150, 3)]),
+            FragAnchor::Origin,
         );
         reg.on_roll_forward(&addr(1), (150, h(3)));
         assert!(matches!(
@@ -1022,7 +1116,7 @@ mod tests {
     fn accepted_jump_keeps_jumper_happy_and_replaces_fragment() {
         let reg = two_peer_registry();
         let offered = ji(FragAnchor::Origin, &[(101, 2)]);
-        reg.update_jump_info(&addr(1), offered.fragment.clone());
+        reg.update_jump_info(&addr(1), offered.fragment.clone(), FragAnchor::Origin);
         reg.on_roll_forward(&addr(1), (101, h(2)));
         let CsjInstruction::Jump(offered) = reg.next_instruction(&addr(2)) else {
             panic!("expected jump");
@@ -1037,7 +1131,7 @@ mod tests {
         let reg = two_peer_registry();
         // Dynamo fragment: 4 blocks at slots 10,20,30,40.
         let full = ji(FragAnchor::Origin, &[(10, 1), (20, 2), (30, 3), (40, 4)]);
-        reg.update_jump_info(&addr(1), full.fragment.clone());
+        reg.update_jump_info(&addr(1), full.fragment.clone(), FragAnchor::Origin);
         reg.on_roll_forward(&addr(1), (200, h(9))); // force jump broadcast
         let CsjInstruction::Jump(offer1) = reg.next_instruction(&addr(2)) else {
             panic!("expected jump")
@@ -1073,6 +1167,138 @@ mod tests {
         ));
     }
 
+    /// The jumper `addr(2)`, which has the blocks that `has` says, answers its jumps.
+    /// Returns the good point it is promoted with and the bad point.
+    fn search(
+        reg: &CsjRegistry,
+        has: impl Fn(FragAnchor) -> bool,
+    ) -> (FragAnchor, (u64, [u8; 32])) {
+        for _ in 0..20 {
+            match reg.next_instruction(&addr(2)) {
+                CsjInstruction::Jump(jump) => {
+                    let accepted = has(jump.fragment.head());
+                    reg.process_jump_result(&addr(2), jump, accepted);
+                }
+                CsjInstruction::JumpToGoodPoint(good) => {
+                    let inner = reg.inner.lock().unwrap();
+                    let CsjRole::Objector { bad_point, .. } = inner.peers[&addr(2)].role else {
+                        panic!("not the objector");
+                    };
+                    return (good.fragment.head(), bad_point);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("the search does not end");
+    }
+
+    /// The dynamo's chain leaves ours at our newest block, or at one that it rolled back
+    /// to. The search ends at the block where the jumper's chain leaves the dynamo's,
+    /// also when that is before (`mkGoodJumpInfo`, `lookForIntersection`).
+    #[test]
+    fn a_jumper_that_left_our_chain_before_the_dynamo_is_found_there() {
+        // Our blocks 1 to 9 in slots 10 to 90, and the dynamo's from slot 100 on.
+        let ours = |from: u8| (from..10).map(|b| FragAnchor::Point(u64::from(b) * 10, h(b)));
+        for from in [1, 0] {
+            let window = || (from == 0).then_some(FragAnchor::Origin).into_iter();
+            for (meets_at, left_at) in (1..10u8).flat_map(|m| (from..12).map(move |l| (m, l))) {
+                let reg = two_peer_registry();
+                reg.set_our_blocks(&addr(1), window().chain(ours(1)));
+                let anchor = FragAnchor::Point(u64::from(meets_at) * 10, h(meets_at));
+                let theirs = [(100, 10), (110, 11), (120, 12)];
+                reg.update_jump_info(&addr(1), frag(anchor, &theirs), FragAnchor::Origin);
+                reg.on_roll_forward(&addr(1), (300, h(30)));
+
+                // The dynamo's chain: ours up to `meets_at`, then its own.
+                let chain: Vec<u8> = (from..=meets_at).chain(10..=12).collect();
+                let (last, next) = match chain.iter().rposition(|b| *b <= left_at) {
+                    Some(i) => (chain[i], chain[i + 1]),
+                    None => unreachable!(),
+                };
+                let point = |b: u8| match b {
+                    0 => FragAnchor::Origin,
+                    b => FragAnchor::Point(u64::from(b) * 10, h(b)),
+                };
+                let has = |p| chain.iter().any(|b| *b <= last && point(*b) == p);
+                assert_eq!(
+                    search(&reg, has),
+                    (point(last), (u64::from(next) * 10, h(next))),
+                    "the dynamo leaves our chain at {meets_at}, the jumper its at {last}"
+                );
+            }
+        }
+    }
+
+    /// Our chain has grown since the intersection, block 5, and the block before our last
+    /// k has moved on. A jumper whose chain leaves ours before that is not searched any
+    /// further back. It rejects that block as its good point and is disengaged.
+    #[test]
+    fn no_jumper_is_searched_back_past_the_block_before_our_last_k() {
+        let point = |b: u8| FragAnchor::Point(u64::from(b) * 10, h(b));
+        for (oldest, left_at) in (1..12u8).flat_map(|o| (0..12).map(move |l| (o, l))) {
+            let reg = two_peer_registry();
+            reg.set_our_blocks(&addr(1), (1..=5).map(point));
+            let theirs: Vec<_> = (6..=12u8).map(|b| (u64::from(b) * 10, b)).collect();
+            reg.update_jump_info(&addr(1), frag(point(5), &theirs), point(oldest));
+            reg.on_roll_forward(&addr(1), (300, h(30)));
+
+            let has = |p| (1..=left_at).any(|b| point(b) == p);
+            let good = left_at.max(oldest);
+            let bad = (u64::from(good + 1) * 10, h(good + 1));
+            let context = format!("oldest {oldest}, left at {left_at}");
+            assert_eq!(search(&reg, has), (point(good), bad), "{context}");
+
+            assert_eq!(
+                reg.process_good_point_result(&addr(2), has(point(good))),
+                left_at >= oldest
+            );
+            let disengaged = reg.role_counts().3;
+            assert_eq!(disengaged, usize::from(left_at < oldest), "{context}");
+        }
+    }
+
+    /// The last jump that a jumper accepted is behind the block before our last k by now:
+    /// it stays the good point, and only what comes after that block is searched.
+    #[test]
+    fn an_old_good_point_is_kept_and_not_searched_from() {
+        let point = |b: u8| FragAnchor::Point(u64::from(b) * 10, h(b));
+        let reg = two_peer_registry();
+        reg.set_our_blocks(&addr(1), (1..=5).map(point));
+        reg.update_jump_info(&addr(1), frag(point(5), &[]), point(1));
+        reg.on_roll_forward(&addr(1), (300, h(30)));
+        let CsjInstruction::Jump(jump) = reg.next_instruction(&addr(2)) else {
+            panic!("a jump to block 5");
+        };
+        reg.process_jump_result(&addr(2), jump, true);
+
+        let theirs: Vec<_> = (6..=12u8).map(|b| (u64::from(b) * 10, b)).collect();
+        reg.update_jump_info(&addr(1), frag(point(5), &theirs), point(10));
+        reg.on_roll_forward(&addr(1), (500, h(50)));
+        let has = |p| (1..=7).any(|b| point(b) == p);
+        assert_eq!(search(&reg, has), (point(5), (110, h(11))));
+    }
+
+    /// Once the dynamo's candidate starts at our immutable tip, the search starts there.
+    #[test]
+    fn nothing_is_put_before_a_candidate_that_starts_after_the_intersection() {
+        let ours: imbl::Vector<_> = [(10, 1), (20, 2)]
+            .map(|(slot, b)| FragAnchor::Point(slot, h(b)))
+            .into_iter()
+            .collect();
+        let later = JumpInfo::new(
+            &ours,
+            frag(FragAnchor::Point(30, h(3)), &[(40, 4)]),
+            FragAnchor::Origin,
+        );
+        assert!(later.before.is_empty());
+        let at = JumpInfo::new(
+            &ours,
+            frag(FragAnchor::Point(20, h(2)), &[(40, 4)]),
+            FragAnchor::Origin,
+        );
+        assert_eq!(at.before, ours.take(1));
+    }
+
     #[test]
     fn objector_seat_goes_to_oldest_intersection() {
         let reg = CsjRegistry::new(true, 100);
@@ -1080,7 +1306,7 @@ mod tests {
         reg.register(addr(2), false, WithOrigin::Origin);
         reg.register(addr(3), false, WithOrigin::Origin);
         let full = ji(FragAnchor::Origin, &[(10, 1), (20, 2), (30, 3), (40, 4)]);
-        reg.update_jump_info(&addr(1), full.fragment.clone());
+        reg.update_jump_info(&addr(1), full.fragment.clone(), FragAnchor::Origin);
         reg.on_roll_forward(&addr(1), (200, h(9)));
 
         // Peer 2 converges to bad point (30,3) → objector.
@@ -1142,7 +1368,7 @@ mod tests {
     fn dynamo_rollback_behind_last_jump_disengages_with_restart() {
         let reg = two_peer_registry();
         let full = ji(FragAnchor::Origin, &[(101, 2)]);
-        reg.update_jump_info(&addr(1), full.fragment.clone());
+        reg.update_jump_info(&addr(1), full.fragment.clone(), FragAnchor::Origin);
         reg.on_roll_forward(&addr(1), (101, h(2))); // jump fired; lastJump=101
                                                     // Rollback to slot 50 < lastJumpSlot 101 → disengage + Restart;
                                                     // the jumper backfills as dynamo.
@@ -1238,7 +1464,11 @@ mod tests {
         let reg = CsjRegistry::new(true, 100);
         let old = reg.register(addr(1), false, WithOrigin::Origin);
         reg.register(addr(2), false, WithOrigin::Origin);
-        reg.update_jump_info(&addr(2), frag(FragAnchor::Origin, &[(10, 1)]));
+        reg.update_jump_info(
+            &addr(2),
+            frag(FragAnchor::Origin, &[(10, 1)]),
+            FragAnchor::Origin,
+        );
         let new = reg.register(addr(1), false, WithOrigin::Origin);
         // The first jump is the one of the new dynamo.
         let CsjInstruction::Jump(jump) = reg.next_instruction(&addr(1)) else {
@@ -1317,12 +1547,16 @@ mod tests {
         // Dynamo p1 has not delivered a header yet → no jump_info → None.
         assert_eq!(reg.fragment_head_slot(&addr(1)), None);
         // Feed p1 a candidate fragment whose head is slot 5_000.
-        reg.update_jump_info(&addr(1), frag(FragAnchor::Origin, &[(100, 1), (5_000, 2)]));
+        reg.update_jump_info(
+            &addr(1),
+            frag(FragAnchor::Origin, &[(100, 1), (5_000, 2)]),
+            FragAnchor::Origin,
+        );
         assert_eq!(reg.fragment_head_slot(&addr(1)), Some(5_000));
         // An unknown peer → None.
         assert_eq!(reg.fragment_head_slot(&addr(99)), None);
         // A jump_info whose fragment is empty (anchored at Origin) → None.
-        reg.update_jump_info(&addr(2), frag(FragAnchor::Origin, &[]));
+        reg.update_jump_info(&addr(2), frag(FragAnchor::Origin, &[]), FragAnchor::Origin);
         assert_eq!(reg.fragment_head_slot(&addr(2)), None);
     }
 }

@@ -22,7 +22,7 @@ use super::forge_clock_tests::{capture_logs, one_log_test_at_a_time};
 use super::networking::{NodePeerManager, PeerManagerConfig};
 use super::peer_connection::{ClientProtocolOutcome, PeerConnection};
 use super::sync::ChainSyncClientResult;
-use crate::csj::CsjRegistry;
+use crate::csj::{CsjInstruction, CsjRegistry};
 use crate::genesis_peer_state::{CandidateFragment, FragAnchor, PeerStateRegistry, WithOrigin};
 use crate::gsm::GenesisSyncState;
 use dugite_network::codec::Point as Wire;
@@ -488,6 +488,7 @@ async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
         csj.update_jump_info(
             &dynamo,
             CandidateFragment::new(FragAnchor::Point(150, [0x33; 32])),
+            FragAnchor::Origin,
         );
 
         let mut peer = us.follow();
@@ -519,6 +520,54 @@ async fn a_jumper_that_takes_over_asks_for_an_intersection_again() {
             assert_eq!(us.ended().await, end);
         }
     }
+}
+
+/// The dynamo's chain leaves ours at block 90, a jumper's at block 70. The jumper is
+/// found out at block 70: its jumps go back to the block before our last k
+/// (`mkGoodJumpInfo`, `Jumping.hs`), not only to the dynamo's intersection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_jumper_is_searched_back_to_the_block_before_our_last_k() {
+    let mut us = Us::new(100, 0, (100, hash(0, 100)));
+    in_genesis_state(&mut us.lc, GenesisSyncState::Syncing, None);
+    let csj = CsjRegistry::new(true, 1_000);
+    set_active_slots_and_csj(&mut us.lc, (1, 20), csj.clone());
+
+    let mut dynamo = us.follow();
+    dynamo.offer().await;
+    dynamo.found(ours(90), ours(90)).await;
+    dynamo.requested().await;
+    dynamo.roll_back(ours(90)).await;
+    let its_block = dynamo
+        .header_in_slot(91, 101, Some(*hash(0, 90).as_bytes()))
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while csj.fragment_head_slot(&peer_addr()) != Some(101) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the header is taken");
+
+    let jumper = "192.0.2.18:3001".parse().unwrap();
+    let _its_client = csj.register(jumper, false, WithOrigin::At(70));
+    let mut offered = Vec::new();
+    let good = loop {
+        assert!(offered.len() < 20, "{offered:?}");
+        match csj.next_instruction(&jumper) {
+            CsjInstruction::Jump(jump) => {
+                let point = jump.tip_point().expect("no jump to Origin");
+                offered.push(point);
+                let accepted = point.0 <= 70;
+                csj.process_jump_result(&jumper, jump, accepted);
+            }
+            CsjInstruction::JumpToGoodPoint(good) => break good.tip_point(),
+            other => panic!("{other:?} after {offered:?}"),
+        }
+    };
+    assert_eq!(offered[0], (101, its_block), "the dynamo's newest header");
+    assert_eq!(good, Some((70, *hash(0, 70).as_bytes())));
+    let oldest = 100 - K;
+    assert!(offered.iter().all(|p| p.0 > oldest), "{offered:?}");
 }
 
 /// The first header extends the intersection, each other one the header before
