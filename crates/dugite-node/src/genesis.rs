@@ -154,14 +154,6 @@ pub struct ByronTxFeePolicy {
 /// a thousandfold too small — i.e. accepted transactions cardano-node rejects.
 const BYRON_FEE_POLICY_NANO: u64 = 1_000_000_000;
 
-/// The protocol major version at which the Conway era begins.
-///
-/// Used to decide whether a genesis file *starts* in Conway. A network below
-/// this reaches Conway through the Babbage->Conway translation, which is where
-/// upstream injects Conway's upgrade parameters; one at or above it never makes
-/// that hop and needs them from genesis.
-const CONWAY_PROTOCOL_MAJOR: u64 = 9;
-
 impl ByronTxFeePolicy {
     /// `(summand_lovelace, (mult_num, mult_den))` in exact rational form.
     ///
@@ -2302,60 +2294,15 @@ impl ConwayGenesis {
         params.min_fee_ref_script_cost_per_byte =
             self.min_fee_ref_script_cost_per_byte.to_rational();
 
-        // PlutusV3 cost model from Conway genesis — ONLY when genesis itself
-        // declares a Conway-or-later protocol version.
-        //
-        // Upstream never puts V3 into the initial parameters. It arrives with
-        // the Babbage->Conway translation:
-        //
-        //   -- cardano-ledger, Conway/PParams.hs :: upgradeConwayPParams
-        //   cppCostModels = updateCostModels bppCostModels
-        //                     (mkCostModels [(PlutusV3, ucppPlutusV3CostModel)])
-        //
-        // a per-language INSERT over Babbage's {V1,V2}. dugite applied it at
-        // STARTUP instead, so every pre-Conway epoch carried a V3 cost model
-        // cardano-node does not have. MEASURED on preprod against the node's own
-        // state: epochs 7-13 (Alonzo and early Babbage) read
-        // `costModels {PlutusV1, PlutusV3}` where the oracle reads `{PlutusV1}`.
-        // #1046's mechanism exactly, one language later — an era's genesis field
-        // applied outside the era that introduces it.
-        //
-        // It cannot simply be deleted: `ConwayRules::on_era_transition` seeds V3
-        // only for `from_era == Babbage`, and a devnet whose genesis IS Conway
-        // never makes that hop, so nothing would ever seed it there — which is
-        // #764's failure (empty `language_views` => wrong `script_data_hash` on
-        // every V3 transaction).
-        //
-        // Note that gap is DUGITE'S, not upstream's. Consensus runs the whole
-        // translation chain even when every fork triggers at epoch 0:
-        // `injectInitialExtLedgerState` calls `State.extendToSlot ... (SlotNo 0)`,
-        // which walks the telescope one era at a time and so still executes
-        // Babbage->Conway (`HardFork/Combinator/Embed/Nary.hs`). dugite collapses
-        // that into a single hop, which is why it needs a startup seed where
-        // upstream needs none.
-        //
-        // The condition is DERIVED from genesis rather than pinned to a network:
-        // Conway is protocol version 9, so a genesis declaring major >= 9 begins
-        // in Conway and will get no Babbage->Conway translation; anything lower
-        // reaches Conway through that translation and must not have V3 early.
-        // Measured across the real files — mainnet 2, preprod 2, preview 6,
-        // devnet 10 — so the split lands exactly on the networks that need each
-        // branch.
-        let v3 = &self.plutus_v3_cost_model;
-        if params.protocol_version_major >= CONWAY_PROTOCOL_MAJOR {
-            debug!(
-                count = v3.len(),
-                pv = params.protocol_version_major,
-                "Loaded PlutusV3 cost model from Conway genesis (genesis begins in Conway)"
-            );
-            params.cost_models.plutus_v3 = Some(v3.clone());
-        } else {
-            debug!(
-                pv = params.protocol_version_major,
-                "Conway genesis carries a PlutusV3 cost model, but genesis begins \
-                 before Conway — leaving it to the Babbage->Conway translation"
-            );
-        }
+        // The PlutusV3 cost model is NOT applied here. Upstream never has it in the
+        // parameters it starts from: it arrives with the Babbage-to-Conway
+        // translation (`upgradeConwayPParams`), which runs at the start exactly when
+        // the chain starts in Conway, whatever protocol version the Shelley genesis
+        // names. `Node::init_fresh_ledger` does that by the start era; a chain that
+        // starts earlier gets the model at its Babbage-to-Conway block
+        // (`ConwayRules::on_era_transition`). Measured on preprod, when this applier
+        // set it: epochs 7 to 13 read `{PlutusV1, PlutusV3}` where cardano-node reads
+        // `{PlutusV1}`.
 
         // #1046: NO default PlutusV2 injection.
         //
@@ -3459,54 +3406,23 @@ mod tests {
         genesis
     }
 
-    /// A genesis that begins BEFORE Conway must not carry a PlutusV3 cost model
-    /// in its initial parameters. Upstream inserts V3 in `upgradeConwayPParams`,
-    /// i.e. at the Babbage->Conway translation, so any earlier epoch has none.
-    ///
-    /// RED under the previous code, which applied the field unconditionally:
-    /// measured on preprod, epochs 7-13 read `{PlutusV1, PlutusV3}` against
-    /// cardano-node's `{PlutusV1}`.
+    /// The Conway applier never touches the PlutusV3 model, whatever protocol version
+    /// the Shelley genesis named: mainnet and preprod name 2, preview 6, a
+    /// `create-testnet-data` devnet 10. Only the start era gives it
+    /// (`Node::init_fresh_ledger`, `genesis_start_translation_tests`).
     #[test]
-    fn conway_genesis_v3_cost_model_is_withheld_before_conway() {
+    fn the_conway_applier_leaves_the_v3_cost_model_to_the_start_era() {
         let g = conway_genesis_with_v3();
-        // mainnet and preprod declare major 2; preview declares 6.
-        for pv in [2u64, 6, 8] {
-            let mut params = ProtocolParameters::mainnet_defaults();
-            params.protocol_version_major = pv;
-            params.cost_models.plutus_v3 = None;
+        for pv in [2u64, 6, 8, 9, 10, 11, 12] {
+            for before in [None, Some(vec![1i64, 2])] {
+                let mut params = ProtocolParameters::mainnet_defaults();
+                params.protocol_version_major = pv;
+                params.cost_models.plutus_v3 = before.clone();
 
-            g.apply_to_protocol_params(&mut params);
+                g.apply_to_protocol_params(&mut params);
 
-            assert_eq!(
-                params.cost_models.plutus_v3, None,
-                "genesis at protocol major {pv} begins before Conway, so V3 must \
-                 wait for the Babbage->Conway translation that introduces it"
-            );
-        }
-    }
-
-    /// The other half, and the reason the field cannot simply be dropped:
-    /// `ConwayRules::on_era_transition` seeds V3 only for `from_era == Babbage`,
-    /// so a devnet whose genesis IS Conway never makes that hop. Withholding it
-    /// there would leave `language_views` empty and give every PlutusV3
-    /// transaction a wrong `script_data_hash` — #764's failure.
-    #[test]
-    fn conway_genesis_v3_cost_model_is_applied_when_genesis_begins_in_conway() {
-        let g = conway_genesis_with_v3();
-        // `create-testnet-data` writes major 10.
-        for pv in [CONWAY_PROTOCOL_MAJOR, 10, 11] {
-            let mut params = ProtocolParameters::mainnet_defaults();
-            params.protocol_version_major = pv;
-            params.cost_models.plutus_v3 = None;
-
-            g.apply_to_protocol_params(&mut params);
-
-            assert_eq!(
-                params.cost_models.plutus_v3,
-                Some(vec![11, 22, 33]),
-                "genesis at protocol major {pv} begins in Conway, so nothing else \
-                 will ever seed V3"
-            );
+                assert_eq!(params.cost_models.plutus_v3, before, "major {pv}");
+            }
         }
     }
 

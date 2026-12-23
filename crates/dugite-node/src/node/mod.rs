@@ -3179,8 +3179,14 @@ impl Node {
         // enactment gap (or an unsupported snapshot) — seeding the stale 251-entry
         // genesis model there would be WRONG, so we warn loudly instead and let the
         // governance replay path populate the correct expanded model.
+        //
+        // Only a ledger that IS in Conway or later: a genesis may name protocol
+        // version 9 or more on a chain that starts before Conway, which has no
+        // PlutusV3 cost model until its Babbage-to-Conway block, as with cardano-node
+        // (`init_fresh_ledger`).
         let pv = ledger.epochs.protocol_params.protocol_version_major;
         if pv >= 9
+            && ledger.era >= dugite_primitives::era::Era::Conway
             && ledger
                 .epochs
                 .protocol_params
@@ -13049,6 +13055,39 @@ impl Node {
         let starts_in_conway = start_era >= dugite_primitives::era::Era::Conway;
         if starts_in_conway {
             ledger.epochs.ptr_stake_excluded = true;
+        }
+        // The PlutusV3 cost model of a chain that starts in Conway or later.
+        //
+        // cardano-node never has V3 in the parameters it starts from. It arrives with
+        // the Babbage-to-Conway translation (cardano-ledger `Conway/PParams.hs`,
+        // `upgradeConwayPParams`):
+        //   cppCostModels = updateCostModels bppCostModels
+        //                     (mkCostModels [(PlutusV3, ucppPlutusV3CostModel)])
+        // a per-language insert, and `injectInitialExtLedgerState` (ouroboros-consensus
+        // 5.5.0.0, `HardFork/Combinator/Embed/Nary.hs`) runs that translation at the
+        // start exactly when Conway is triggered at epoch 0. The protocol version is
+        // carried across unchanged and plays no part, in either direction:
+        //   - genesis major below 9, Conway at epoch 0: the chain has no
+        //     Babbage-to-Conway block, so nothing else would give it the model, and
+        //     every PlutusV3 transaction would get a wrong `script_data_hash`;
+        //   - genesis major 9 or more, Conway later: the model comes at that block
+        //     (`ConwayRules::on_era_transition`) and must not be here before.
+        // The translation upgrades the previous parameters as it does the current
+        // ones, so both get the genesis model. `extraConfig.costModels` of the Alonzo
+        // genesis is applied to the current parameters after the translations (the
+        // caller has done it) and wins there if it names PlutusV3.
+        if starts_in_conway {
+            let v3 = genesis_config
+                .conway_genesis_init
+                .as_ref()
+                .and_then(|g| g.plutus_v3_cost_model.as_ref());
+            if let Some(v3) = v3 {
+                ledger.epochs.prev_protocol_params.cost_models.plutus_v3 = Some(v3.clone());
+                let current = &mut ledger.epochs.protocol_params.cost_models.plutus_v3;
+                if current.is_none() {
+                    *current = Some(v3.clone());
+                }
+            }
         }
         // Every genesis-derived term goes in through the one function (the same one a
         // snapshot restore and a Haskell import use), BEFORE the genesis funds are seeded.
