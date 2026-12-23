@@ -100,7 +100,7 @@ The VolatileDB is held in memory and backed by a write-ahead log (`volatile/`). 
 ChainDB is the unified interface for block storage. It coordinates the ImmutableDB and VolatileDB:
 
 1. New blocks arrive from peers and are added to the **VolatileDB**
-2. Once a block on the selected chain is more than **k** blocks deep, it may be flushed from the VolatileDB to the **ImmutableDB**. k is consensus's security parameter, the Shelley genesis `securityParam` (2160 on mainnet). The Byron genesis k fixes only the ImmutableDB chunk size (`10 * k` slots). At runtime the node keeps a wider window volatile (10 000 blocks by default, `DUGITE_VOLATILE_RETAIN`). On a graceful shutdown it flushes down to exactly k blocks below the tip (or k below the ledger tip when the ledger lags), so no block within k of the tip ever reaches the ImmutableDB.
+2. Once a block on the selected chain is more than **k** blocks deep, it may be flushed from the VolatileDB to the **ImmutableDB**. k is consensus's security parameter, the Shelley genesis `securityParam` (2160 on mainnet). The Byron genesis k fixes only the ImmutableDB chunk size (`10 * k` slots). At runtime the node keeps a wider window volatile (10 000 blocks by default, `DUGITE_VOLATILE_RETAIN`). On a graceful shutdown it flushes down to exactly k blocks below the tip (or k below the ledger tip when the ledger lags). It does so for 5 seconds at most, and the next session copies what is left. So no block within k of the tip ever reaches the ImmutableDB.
 3. Flushed blocks are removed from the VolatileDB
 
 The ChainDB write for a new block always happens **before** that block is applied to the ledger
@@ -237,7 +237,7 @@ Resolution order: profile defaults < config file overrides < CLI overrides.
 
 ### Background
 
-Early versions flushed the **whole** VolatileDB to the ImmutableDB on graceful shutdown. A forged block that had lost a slot battle could then be persisted permanently, contaminating the append-only ImmutableDB and breaking intersection on reconnect. That is no longer the case. The shutdown flush (`ChainDB::flush_k_deep_on_shutdown`) moves only selected-chain blocks more than k deep, as Haskell's `copyToImmutableDB` does, and Haskell's `closeDB` copies nothing at all. Fork blocks and the last k selected blocks stay in the VolatileDB across the restart. `restart_rollback_tests` in `dugite-node` pins this: after a stop the ImmutableDB ends exactly k blocks below the tip, a longer fork up to k deep is adopted after the restart, a deeper one is refused, and a kill -9 during the shutdown flush loses no block.
+Early versions flushed the **whole** VolatileDB to the ImmutableDB on graceful shutdown. A forged block that had lost a slot battle could then be persisted permanently, contaminating the append-only ImmutableDB and breaking intersection on reconnect. That is no longer the case. The shutdown flush moves only selected-chain blocks more than k deep, as Haskell's `copyToImmutableDB` does, and Haskell's `closeDB` copies nothing at all. Fork blocks and the last k selected blocks stay in the VolatileDB across the restart. `restart_rollback_tests` in `dugite-node` pins this: after a stop the ImmutableDB ends exactly k blocks below the tip, a longer fork up to k deep is adopted after the restart, a deeper one is refused, and a kill -9 during the shutdown flush loses no block.
 
 The detection and recovery paths below still guard databases written by those early versions, and Mithril imports.
 

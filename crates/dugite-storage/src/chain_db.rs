@@ -2131,32 +2131,6 @@ impl ChainDB {
         self.volatile.compact_wal();
     }
 
-    /// The graceful-shutdown flush: [`Self::flush_to_immutable`], i.e. ONLY the
-    /// selected-chain blocks more than k deep move to the ImmutableDB.
-    ///
-    /// It does NOT flush the whole VolatileDB (an early version did; this was
-    /// called `flush_all_to_immutable` then). The last k selected blocks and
-    /// every fork block stay in the VolatileDB, whose WAL is reopened at the
-    /// next start: the selection is rebuilt from it anchored at the ImmutableDB
-    /// tip, so a restarted node can still roll back up to k. Haskell's `closeDB`
-    /// copies nothing; its background `copyToImmutableDB` keeps the same k
-    /// (ouroboros-consensus 5.4.0.1 `ChainDB/Impl/Background.hs` L171-180).
-    pub fn flush_k_deep_on_shutdown(&mut self) -> Result<u64, ChainDBError> {
-        // Delegate to the k-depth-safe flush — same behavior as normal operation.
-        // This may leave some volatile blocks behind, but that's correct: those
-        // blocks are within the rollback window and should be re-validated.
-        let flushed = self.flush_to_immutable()?;
-
-        debug!(
-            flushed,
-            immutable_tip_slot = self.immutable_tip.map(|(s, _, _)| s.0).unwrap_or(0),
-            volatile_remaining = self.volatile.len(),
-            "ChainDB: flushed k-deep blocks to immutable (shutdown)"
-        );
-
-        Ok(flushed)
-    }
-
     /// Get historical points from older ImmutableDB chunks (canonical blocks).
     ///
     /// Used for fork recovery: when the immutable_tip is contaminated (orphan
@@ -3074,7 +3048,7 @@ mod tests {
     }
 
     #[test]
-    fn test_flush_k_deep_on_shutdown() {
+    fn no_flush_moves_a_block_that_is_not_k_deep() {
         let dir = tempfile::tempdir().unwrap();
         let mut db = ChainDB::open(dir.path()).unwrap();
 
@@ -3100,10 +3074,8 @@ mod tests {
         assert_eq!(db.flush_to_immutable().unwrap(), 0);
         assert_eq!(db.volatile.len(), 20);
 
-        // flush_all now delegates to flush_to_immutable which respects k-depth.
-        // With only 20 blocks (well under k=2160), nothing should be flushed.
-        // This matches Haskell behavior: shutdown never flushes beyond k.
-        let flushed = db.flush_k_deep_on_shutdown().unwrap();
+        // A batch, as the running node and its shutdown copy them, moves nothing either.
+        let flushed = db.flush_to_immutable_batch(50).unwrap();
         assert_eq!(flushed, 0);
         assert_eq!(db.volatile.len(), 20);
 
@@ -4235,8 +4207,8 @@ mod tests {
             let mut db =
                 ChainDB::open_with_config(dir.path(), &ImmutableConfig::default(), k).unwrap();
             build_chain(&mut db, 10);
-            // Exactly what the node's SIGTERM path does.
-            let flushed = db.flush_k_deep_on_shutdown().unwrap();
+            // A batch of the node's shutdown.
+            let flushed = db.flush_to_immutable_batch(50).unwrap();
             assert_eq!(flushed, 7, "blocks 1..=7 are k-deep and flushed");
             db.persist().unwrap();
         }
@@ -4307,7 +4279,7 @@ mod tests {
                 unreachable.cbor.clone(),
             )
             .unwrap();
-            db.flush_k_deep_on_shutdown().unwrap();
+            db.flush_to_immutable_batch(50).unwrap();
             db.persist().unwrap();
         }
         let (db, _warns) = reopen_capturing_unreachable_warns(dir.path(), k);
@@ -4484,7 +4456,7 @@ mod tests {
                 b"orphan".to_vec(),
             )
             .unwrap();
-            db.flush_k_deep_on_shutdown().unwrap();
+            db.flush_to_immutable_batch(50).unwrap();
             db.persist().unwrap();
         }
 
@@ -4551,7 +4523,7 @@ mod tests {
                     // The first number that is no longer a child of block 7.
                     rest.push(add(14, 9, make_hash(68)));
                 }
-                assert_eq!(db.flush_k_deep_on_shutdown().unwrap(), 7);
+                assert_eq!(db.flush_to_immutable_batch(50).unwrap(), 7);
                 block_7 = Point::Specific(SlotNo(7), chain[7]);
                 assert_eq!(db.get_immutable_tip().point, block_7, "control");
                 db.persist().unwrap();
@@ -4760,7 +4732,7 @@ mod tests {
             (false, make_hash(77), Some(5)),
             (false, make_hash(99), None),
         ] {
-            for way in 0..4 {
+            for way in 0..3 {
                 let dir = tempfile::tempdir().unwrap();
                 let mut db = ChainDB::open_with_genesis_parents(
                     dir.path(),
@@ -4787,8 +4759,7 @@ mod tests {
                 let result = match way {
                     0 => db.flush_to_immutable(),
                     1 => db.flush_to_immutable_batch(50),
-                    2 => db.flush_to_immutable_batch_retain(2, 50),
-                    _ => db.flush_k_deep_on_shutdown(),
+                    _ => db.flush_to_immutable_batch_retain(2, 50),
                 };
                 match copied {
                     Some(n) => assert_eq!(result.unwrap(), n),
@@ -4933,7 +4904,7 @@ mod tests {
             let flush = async {
                 let mut db = db.write().await;
                 let batch = db.flush_to_immutable_batch_retain(8, 50);
-                (batch, db.flush_k_deep_on_shutdown(), db.persist())
+                (batch, db.flush_to_immutable_batch(50), db.persist())
             };
             let ((batch, k_deep, persisted), _) = tokio::join!(biased; flush, async {
                 go.send(()).unwrap();

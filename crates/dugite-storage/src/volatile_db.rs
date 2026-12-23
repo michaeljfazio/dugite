@@ -90,6 +90,12 @@ const WAL_FILENAME: &str = "volatile-wal.bin";
 /// `floor + slack`.  This still guards the G4 unbounded-growth attack: a peer
 /// serving blocks that stay just below the k-depth flush threshold accumulates
 /// garbage that is reclaimed every slack window.
+///
+/// Over a larger live set the slack is the size of that set. Otherwise the log of a
+/// large backlog that is being copied to the ImmutableDB would be rewritten after
+/// every 400 MiB of it, each time with all that is left. This way a rewrite leaves
+/// at most half of the log, so all of them together write no more than its size. Only
+/// the first rewrite after a start, when no floor is known, can leave more.
 const WAL_COMPACTION_SLACK_BYTES: u64 = 400 * 1024 * 1024; // 400 MiB
 
 /// Manages the write-ahead log file for crash recovery.
@@ -245,14 +251,11 @@ impl WalWriter {
         Ok(())
     }
 
-    /// Rewrite the WAL with only the given entries (used after flush or rollback).
+    /// Rewrite the WAL with only the given blocks (used after flush or rollback).
     ///
     /// Writes to a temporary file and renames atomically so that a crash
     /// during rewrite cannot leave the WAL in a partially-written state.
-    fn rewrite(
-        &mut self,
-        entries: &[(u64, u64, Hash32, Hash32, Vec<u8>)], // (slot, block_no, hash, prev_hash, cbor)
-    ) -> io::Result<()> {
+    fn rewrite(&mut self, blocks: &HashMap<Hash32, VolatileBlock>) -> io::Result<()> {
         if self.durability_hold {
             return Err(durability_hold_error());
         }
@@ -265,8 +268,8 @@ impl WalWriter {
             let mut writer = BufWriter::new(file);
             #[cfg(test)]
             fault::point(fault::Step::Rewrite)?;
-            for (slot, block_no, hash, prev_hash, cbor) in entries {
-                write_entry(&mut writer, *slot, *block_no, hash, prev_hash, cbor)?;
+            for (hash, b) in blocks {
+                write_entry(&mut writer, b.slot, b.block_no, hash, &b.prev_hash, &b.cbor)?;
             }
             writer.flush()?;
             writer.get_ref().sync_data()?;
@@ -745,8 +748,12 @@ pub struct VolatileDB {
     wal_compaction_slack: u64,
     /// How flushed blocks are made durable before the WAL drops them.
     durability: Durability,
-    /// Currently-selected chain fragment, ordered oldest to newest.
-    selected_chain: Vec<Hash32>,
+    /// Currently-selected chain fragment, ordered oldest to newest. Blocks leave it at
+    /// both ends: at the front when they are copied to the ImmutableDB.
+    selected_chain: VecDeque<Hash32>,
+    /// How often a removal has looked at every block of `selected_chain`.
+    #[cfg(test)]
+    chain_scans: usize,
     /// Garbage collections to come, oldest first: when each is due, and the slot
     /// of the ImmutableDB tip when it was scheduled.
     gc_schedule: VecDeque<(Instant, u64)>,
@@ -775,7 +782,9 @@ impl VolatileDB {
             wal_size_floor: 0,
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             durability,
-            selected_chain: Vec::new(),
+            selected_chain: VecDeque::new(),
+            #[cfg(test)]
+            chain_scans: 0,
             gc_schedule: VecDeque::new(),
             views: HashMap::new(),
             stop: StopState::new(),
@@ -811,7 +820,9 @@ impl VolatileDB {
             wal_size_floor: 0,
             wal_compaction_slack: WAL_COMPACTION_SLACK_BYTES,
             durability,
-            selected_chain: Vec::new(),
+            selected_chain: VecDeque::new(),
+            #[cfg(test)]
+            chain_scans: 0,
             gc_schedule: VecDeque::new(),
             views: HashMap::new(),
             stop: StopState::new(),
@@ -856,7 +867,7 @@ impl VolatileDB {
             // Entries appended after the damage would never be read again. Haskell
             // truncates the file there too (`VolatileDB/Impl/State.hs`
             // `truncateError`).
-            wal.rewrite(&db.wal_entries())?;
+            wal.rewrite(&db.blocks)?;
             if damage.unfinished_write {
                 info!(
                     blocks_kept = db.blocks.len(),
@@ -887,14 +898,6 @@ impl VolatileDB {
         Ok(db)
     }
 
-    /// Every stored block as a WAL entry: slot, block number, hash, parent, bytes.
-    fn wal_entries(&self) -> Vec<(u64, u64, Hash32, Hash32, Vec<u8>)> {
-        self.blocks
-            .iter()
-            .map(|(h, b)| (b.slot, b.block_no, *h, b.prev_hash, b.cbor.clone()))
-            .collect()
-    }
-
     /// Control whether every WAL append issues an `fsync` (`sync_data`).
     ///
     /// When `true` (default), each block write is durable before the call
@@ -918,7 +921,7 @@ impl VolatileDB {
     ///
     /// No-op when the WAL is not open.
     pub fn sync_wal(&mut self) -> io::Result<()> {
-        self.write_log("synced", WalWriter::force_sync)?;
+        self.write_log("synced", |wal, _| wal.force_sync())?;
         Ok(())
     }
 
@@ -937,10 +940,11 @@ impl VolatileDB {
     fn write_log(
         &mut self,
         operation: &'static str,
-        write: impl FnOnce(&mut WalWriter) -> io::Result<()>,
+        write: impl FnOnce(&mut WalWriter, &HashMap<Hash32, VolatileBlock>) -> io::Result<()>,
     ) -> Result<(), StopCause> {
         self.stop.check()?;
-        match self.wal.as_mut().map(write) {
+        let written = self.wal.as_mut().map(|wal| write(wal, &self.blocks));
+        match written {
             None | Some(Ok(())) => Ok(()),
             Some(Err(e)) => {
                 if self.wal.as_ref().is_some_and(|wal| wal.torn) {
@@ -978,13 +982,13 @@ impl VolatileDB {
         if self.wal.is_none() {
             return Ok(());
         }
-        let remaining = self.wal_entries();
-        self.write_log("rewritten", |wal| wal.rewrite(&remaining))
+        self.write_log("rewritten", |wal, blocks| wal.rewrite(blocks))
     }
 
     /// G4: proactively compact the WAL once it has accumulated more than
     /// WAL_COMPACTION_SLACK_BYTES of reclaimable garbage ABOVE the live-set
-    /// floor (the WAL size recorded at the last compaction). This rewrites
+    /// floor (the WAL size recorded at the last compaction, or the live set at
+    /// the last GC if that is smaller), and more than that floor. This rewrites
     /// the WAL to contain only the current in-memory blocks, dropping
     /// finalized entries that survived after flush_to_immutable. Triggering
     /// on slack-above-floor (rather than an absolute cap the live set can
@@ -993,14 +997,13 @@ impl VolatileDB {
     /// collapse this avoids. Routine maintenance — logged at `debug!`.
     fn maybe_compact_wal(&mut self) {
         if let Some(ref wal) = self.wal {
-            let threshold = self
-                .wal_size_floor
-                .saturating_add(self.wal_compaction_slack);
+            let slack = self.wal_compaction_slack.max(self.wal_size_floor);
+            let threshold = self.wal_size_floor.saturating_add(slack);
             if wal.len > threshold {
                 debug!(
                     wal_bytes = wal.len,
                     floor_bytes = self.wal_size_floor,
-                    slack_bytes = self.wal_compaction_slack,
+                    slack_bytes = slack,
                     "WAL reclaimable-slack exceeded — compacting before next append"
                 );
                 self.compact_wal();
@@ -1109,7 +1112,7 @@ impl VolatileDB {
         // Bounds the log a peer can make grow with a chain that stays just below
         // the k-depth flush threshold.
         self.maybe_compact_wal();
-        self.write_log("appended to", |wal| {
+        self.write_log("appended to", |wal, _| {
             wal.append(slot, block_no, &hash, &prev_hash, &cbor)
         })?;
         if let Some(view) = view {
@@ -1244,12 +1247,12 @@ impl VolatileDB {
         // Limit on Eagerness permits — `allow_extend=false` defers adoption
         // while keeping the block stored; see `crate::loe_trim`).
         let extends = allow_extend
-            && match self.selected_chain.last() {
+            && match self.selected_chain.back() {
                 Some(tip_hash) => prev_hash == *tip_hash,
                 None => true,
             };
         if extends {
-            self.selected_chain.push(hash);
+            self.selected_chain.push_back(hash);
             self.block_no_index.insert(block_no, hash);
             self.tip = Some((slot, hash, block_no));
         }
@@ -1265,7 +1268,7 @@ impl VolatileDB {
             return 0;
         }
         let keep = max_depth as usize;
-        let dropped: Vec<Hash32> = self.selected_chain.split_off(keep);
+        let dropped: Vec<Hash32> = self.selected_chain.split_off(keep).into();
         for h in &dropped {
             if let Some(b) = self.blocks.get(h) {
                 self.block_no_index.remove(&b.block_no);
@@ -1274,7 +1277,7 @@ impl VolatileDB {
         // Refresh the tip from the new selection head.
         self.tip = self
             .selected_chain
-            .last()
+            .back()
             .and_then(|h| self.blocks.get(h).map(|b| (b.slot, *h, b.block_no)));
         dropped.len()
     }
@@ -1629,8 +1632,24 @@ impl VolatileDB {
             }
         }
 
-        // Trim flushed blocks from the front of selected_chain
-        self.selected_chain.retain(|h| !hash_set.contains(h));
+        // Copied blocks are at the front of the selected chain, so the rest of it is not
+        // looked at: that would cost the length of the chain for each batch.
+        let mut left = hash_set.len();
+        while self
+            .selected_chain
+            .front()
+            .is_some_and(|h| hash_set.contains(h))
+        {
+            self.selected_chain.pop_front();
+            left -= 1;
+        }
+        if left > 0 {
+            #[cfg(test)]
+            {
+                self.chain_scans += 1;
+            }
+            self.selected_chain.retain(|h| !hash_set.contains(h));
+        }
     }
 
     /// Remove all blocks at or below a given slot.
@@ -1718,7 +1737,7 @@ impl VolatileDB {
                         }
                     }
                 }
-                if let Some(tip_hash) = self.selected_chain.last() {
+                if let Some(tip_hash) = self.selected_chain.back() {
                     if let Some(block) = self.blocks.get(tip_hash) {
                         self.tip = Some((block.slot, *tip_hash, block.block_no));
                     }
@@ -1827,7 +1846,7 @@ impl VolatileDB {
         self.wal_size_floor = 0;
 
         // Noted when it fails, like a rewrite.
-        let _ = self.write_log("emptied", WalWriter::truncate);
+        let _ = self.write_log("emptied", |wal, _| wal.truncate());
     }
 
     /// Get the current tip.
@@ -1987,7 +2006,7 @@ impl VolatileDB {
     fn recompute_tip(&mut self) {
         self.tip = self
             .selected_chain
-            .last()
+            .back()
             .and_then(|h| self.blocks.get(h).map(|b| (b.slot, *h, b.block_no)));
     }
 
@@ -2092,7 +2111,7 @@ impl VolatileDB {
         // O(leaves) — almost always O(1) during bulk sync — instead of the old
         // O(volatile) scan + O(selected_chain) membership-set build that ran on
         // every block add.
-        let selected_tip = self.selected_chain.last();
+        let selected_tip = self.selected_chain.back();
         let result: Vec<(Hash32, BlockNo, SlotNo)> = self
             .leaves
             .iter()
@@ -2160,7 +2179,7 @@ impl VolatileDB {
         let Some(prev) = self.blocks.get(hash).map(|b| b.prev_hash) else {
             return false;
         };
-        match (self.selected_chain.last(), immutable_tip) {
+        match (self.selected_chain.back(), immutable_tip) {
             (Some(tip), _) => prev == *tip,
             (None, Some(imm)) => prev == *imm,
             (None, None) => self.is_genesis_parent(hash, &prev),
@@ -2224,7 +2243,7 @@ impl VolatileDB {
         let Some((slot, block_no)) = self.blocks.get(hash).map(|b| (b.slot, b.block_no)) else {
             return;
         };
-        self.selected_chain.push(*hash);
+        self.selected_chain.push_back(*hash);
         self.block_no_index.insert(block_no, *hash);
         self.tip = Some((slot, *hash, block_no));
     }
@@ -2299,8 +2318,9 @@ impl VolatileDB {
                     );
                     return None;
                 };
-                let rollback: Vec<Hash32> = self.selected_chain[(idx + 1)..]
-                    .iter()
+                let rollback: Vec<Hash32> = self
+                    .selected_chain
+                    .range((idx + 1)..)
                     .rev()
                     .copied()
                     .collect();
@@ -2432,12 +2452,12 @@ impl VolatileDB {
                                 new_chain_first_block_no = ?new_chain.first().and_then(|h| self.blocks.get(h)).map(|b| b.block_no),
                                 new_root_prev = ?new_root_prev.map(|h| h.to_hex()),
                                 selected_len = self.selected_chain.len(),
-                                selected_first = ?self.selected_chain.first().map(|h| h.to_hex()),
-                                selected_first_slot = ?self.selected_chain.first().and_then(|h| self.blocks.get(h)).map(|b| b.slot),
-                                selected_first_block_no = ?self.selected_chain.first().and_then(|h| self.blocks.get(h)).map(|b| b.block_no),
-                                selected_last = ?self.selected_chain.last().map(|h| h.to_hex()),
-                                selected_last_slot = ?self.selected_chain.last().and_then(|h| self.blocks.get(h)).map(|b| b.slot),
-                                selected_last_block_no = ?self.selected_chain.last().and_then(|h| self.blocks.get(h)).map(|b| b.block_no),
+                                selected_first = ?self.selected_chain.front().map(|h| h.to_hex()),
+                                selected_first_slot = ?self.selected_chain.front().and_then(|h| self.blocks.get(h)).map(|b| b.slot),
+                                selected_first_block_no = ?self.selected_chain.front().and_then(|h| self.blocks.get(h)).map(|b| b.block_no),
+                                selected_last = ?self.selected_chain.back().map(|h| h.to_hex()),
+                                selected_last_slot = ?self.selected_chain.back().and_then(|h| self.blocks.get(h)).map(|b| b.slot),
+                                selected_last_block_no = ?self.selected_chain.back().and_then(|h| self.blocks.get(h)).map(|b| b.block_no),
                                 immutable_anchor_hash = ?immutable_anchor.map(|(h, _)| h.to_hex()),
                                 immutable_anchor_slot = ?immutable_anchor.map(|(_, s)| s),
                                 // #1057: the two facts that decide whether the
@@ -2486,7 +2506,7 @@ impl VolatileDB {
         } else {
             self.selected_chain.clear();
         }
-        self.selected_chain.extend_from_slice(&apply);
+        self.selected_chain.extend(&apply);
 
         self.block_no_index.clear();
         for h in &self.selected_chain {
@@ -2658,7 +2678,7 @@ impl VolatileDB {
             path.push(next);
             stack.push(children.into_iter());
         }
-        self.selected_chain = best_chain;
+        self.selected_chain = best_chain.into();
         self.block_no_index.clear();
         for h in &self.selected_chain {
             if let Some(block) = self.blocks.get(h) {
@@ -5143,6 +5163,68 @@ mod tests {
             let one_block = (WAL_HEADER_SIZE + 1_000 + 4) as u64;
             assert_eq!(size(), if compacts { one_block } else { before });
         }
+    }
+
+    /// While a backlog goes, the rewrites of the log together write no more than the
+    /// size it had, and the log stays below twice the blocks that are left plus the slack.
+    #[test]
+    fn the_log_of_a_shrinking_backlog_is_rewritten_in_linear_time() {
+        const SLACK: u64 = 10_000;
+        const ENTRY: u64 = (WAL_HEADER_SIZE + 1_000 + 4) as u64;
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        let tmp = tempfile::tempdir().unwrap();
+        let mut db = VolatileDB::open(tmp.path(), Durability::NoImmutableStore).unwrap();
+        db.set_wal_compaction_slack(SLACK);
+        for n in 1..=200 {
+            db.add_block(h(n), n.into(), 1, h(250), vec![n; 1_000]);
+        }
+        db.compact_wal();
+        let size = || {
+            let wal = tmp.path().join(WAL_FILENAME);
+            std::fs::metadata(wal).unwrap().len()
+        };
+        let whole = size();
+        assert_eq!(whole, 200 * ENTRY, "control");
+
+        let (mut before, mut written, mut rewrites) = (whole, 0, 0);
+        // Each collection leaves more garbage than the slack.
+        for left in (0..20).rev().map(|n| n * 10) {
+            db.schedule_gc(201 - left);
+            db.expire_gc_schedule_for_test();
+            assert_eq!(db.collect_garbage(), 10, "control");
+            let live = left * ENTRY;
+            assert!(size() <= live + live.max(SLACK), "{left} blocks left");
+            if size() != before {
+                assert_eq!(size(), live, "{left} blocks left: a rewrite");
+                (before, written, rewrites) = (live, written + live, rewrites + 1);
+            }
+        }
+        assert!(rewrites > 2, "control: {rewrites}");
+        assert!(written <= whole, "{written} bytes written for {whole}");
+    }
+
+    /// To take copied blocks off the front of the selected chain, the rest of it is not
+    /// looked at. A block from the middle is found all the same.
+    #[test]
+    fn copied_blocks_leave_the_chain_without_a_look_at_the_rest() {
+        let h = |n: u8| Hash32::from_bytes([n; 32]);
+        let mut db = VolatileDB::new(Durability::NoImmutableStore);
+        for n in 1..=100 {
+            db.add_block(h(n), n.into(), n.into(), h(n - 1), vec![n]);
+        }
+        for first in (1..=81).step_by(20) {
+            db.remove_flushed_blocks(&(first..first + 20).map(h).collect::<Vec<_>>());
+            let left: Vec<Hash32> = (first + 20..=100).map(h).collect();
+            assert_eq!(db.selected_chain, left);
+        }
+        assert_eq!(db.chain_scans, 0);
+
+        for n in 101..=105 {
+            db.add_block(h(n), n.into(), n.into(), h(n - 1), vec![n]);
+        }
+        db.remove_flushed_blocks(&[h(101), h(103)]);
+        assert_eq!(db.selected_chain, [h(102), h(104), h(105)]);
+        assert_eq!(db.chain_scans, 1, "control");
     }
 
     /// A GC is due 60 to 70 s after a copy, and copies close together share one.
