@@ -256,6 +256,14 @@ raises the peer targets is not compared again. See
 (`acceptedConnectionsHardLimit`, `acceptedConnectionsSoftLimit`,
 `acceptedConnectionsDelay`) as aliases.
 
+As cardano-node does, the node refuses two forms of it at startup. In a flat
+file an `AcceptedConnectionsLimit` object must give all three members; leave the
+key out for the defaults. In an enveloped file members may be left out, but the
+soft limit must not be above the hard limit, with the defaults standing in for
+what is left out (so `HardLimit` alone must be at least 384). A flat file may
+have its soft limit above the hard one, as with cardano-node; the node then
+delays no connection and refuses at the hard limit.
+
 The following two keys are **parsed for cardano-node config-file compatibility
 but not currently enforced**. Setting them changes nothing; they are reserved so
 that a cardano-node config drops in without a parse error.
